@@ -106,6 +106,10 @@ impl SigningQuiesce for ObservingQuiesce {
         self.entered_notify.notify_waiters();
         self.inner.quiesce(pubkey, timeout).await
     }
+
+    fn close(&self, pubkey: &Pubkey) {
+        self.inner.close(pubkey);
+    }
 }
 
 impl ObservingQuiesce {

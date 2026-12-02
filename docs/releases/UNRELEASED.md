@@ -396,3 +396,7 @@ After a start past genesis, rvc now sends `prepare_beacon_proposer` before the b
 ## Beacon nodes: an unsupported endpoint does not lower the health score
 
 A 404, 405, or 501 answer to an optional beacon node endpoint no longer adds an error to the health score of that node. The optional endpoints are `produce_block_v4`, `prepare_beacon_proposer`, `register_validator`, and the proposer and builder preferences. rvc still marks the node incapable of that call until the next success for the call. A 5xx answer, a timeout, or a connection error still lowers the score, and other calls keep the old behavior (#1061). When each node of the tier is marked incapable of a call, rvc tries all of these nodes, the healthy nodes first. Thus a node that can serve the call again is tried also when its score is low.
+
+## Aggregation and keymanager DELETE: a disabled key signs no aggregate
+
+rvc now checks the `enabled` flag of a key again immediately before each aggregate-and-proof signature, on each fork. A key that is disabled during the aggregate fetch gets no aggregate signature and no submission. rvc logs the warning `skipping aggregate: validator was disabled before sign (D-3)` and adds 1 to `rvc_aggregations_total{status="failed"}`. If `DELETE /eth/v1/keystores` cannot write a disable to the validators file, it returns the same HTTP 500 as before, and the signer now also refuses each key that DELETE disabled (#1036).

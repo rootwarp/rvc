@@ -50,7 +50,8 @@ enum ProducedAggregate {
     Gloas(SignedElectraAggregateAndProof),
 }
 
-/// Why [`AggregationService::selection_proof`] gave no proof.
+/// Why [`AggregationService::selection_proof`] or
+/// [`AggregationService::sign_aggregate_under_permit`] gave no signature.
 #[derive(Debug)]
 enum ProofSkip {
     /// The sign deadline passed, or the slot is below the eviction cutoff.
@@ -594,6 +595,30 @@ impl AggregationService {
         Ok(proof)
     }
 
+    /// One aggregate-and-proof sign under a phase-2 permit.
+    ///
+    /// After the permit wait, this function checks D-3 again, immediately before it polls
+    /// `sign`. The owner sign in [`Self::selection_proof`] has the same check. A key that is
+    /// disabled during the aggregate fetch or the permit wait gets [`ProofSkip::Disabled`] and
+    /// no signer call.
+    async fn sign_aggregate_under_permit(
+        &self,
+        pubkey: &PublicKey,
+        fence: &beacon::DutyFence,
+        permits: &Phase2SignerPermits,
+        sign_deadline: tokio::time::Instant,
+        sign: impl std::future::Future<Output = Result<Signature, SignerError>>,
+    ) -> Result<Signature, ProofSkip> {
+        let pk_bytes = pubkey.to_bytes();
+        let sign = async move {
+            if !self.validator_store.is_signing_enabled(&pk_bytes) {
+                return Err(ProofSkip::Disabled);
+            }
+            sign.await.map_err(ProofSkip::Failed)
+        };
+        Ok(sign_with_phase2_permit(permits, sign_deadline, fence, sign).await?)
+    }
+
     /// Fetch attestation data + aggregate, then sign_and_wrap for the fork.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_sign_aggregate(
@@ -832,26 +857,28 @@ impl AggregationService {
             note_aggregations_failed(1);
             return None;
         }
-        let signature = match sign_with_phase2_permit(
-            permits,
-            sign_deadline,
-            fence,
-            super::slot_context::under_admission(
+        let signature = match self
+            .sign_aggregate_under_permit(
+                pubkey,
                 fence,
-                self.signer
-                    .sign_aggregate_and_proof(
-                        &message,
-                        pubkey,
-                        &self.config.fork_schedule,
-                        &self.config.genesis_validators_root,
-                    )
-                    .instrument(agg_span),
-            ),
-        )
-        .await
+                permits,
+                sign_deadline,
+                super::slot_context::under_admission(
+                    fence,
+                    self.signer
+                        .sign_aggregate_and_proof(
+                            &message,
+                            pubkey,
+                            &self.config.fork_schedule,
+                            &self.config.genesis_validators_root,
+                        )
+                        .instrument(agg_span),
+                ),
+            )
+            .await
         {
             Ok(sig) => sig,
-            Err(Phase2SignError::Cancelled) => {
+            Err(ProofSkip::Cancelled) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -860,7 +887,7 @@ impl AggregationService {
                 note_aggregations_failed(1);
                 return None;
             }
-            Err(Phase2SignError::Revoked) => {
+            Err(ProofSkip::Revoked) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -869,7 +896,11 @@ impl AggregationService {
                 note_aggregations_failed(1);
                 return None;
             }
-            Err(Phase2SignError::Failed(e)) => {
+            Err(ProofSkip::Disabled) => {
+                skip_disabled_aggregate(slot, validator_index);
+                return None;
+            }
+            Err(ProofSkip::Failed(e)) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -906,26 +937,28 @@ impl AggregationService {
             note_aggregations_failed(1);
             return None;
         }
-        let signature = match sign_with_phase2_permit(
-            permits,
-            sign_deadline,
-            fence,
-            super::slot_context::under_admission(
+        let signature = match self
+            .sign_aggregate_under_permit(
+                pubkey,
                 fence,
-                self.signer
-                    .sign_electra_aggregate_and_proof(
-                        &message,
-                        pubkey,
-                        &self.config.fork_schedule,
-                        &self.config.genesis_validators_root,
-                    )
-                    .instrument(agg_span),
-            ),
-        )
-        .await
+                permits,
+                sign_deadline,
+                super::slot_context::under_admission(
+                    fence,
+                    self.signer
+                        .sign_electra_aggregate_and_proof(
+                            &message,
+                            pubkey,
+                            &self.config.fork_schedule,
+                            &self.config.genesis_validators_root,
+                        )
+                        .instrument(agg_span),
+                ),
+            )
+            .await
         {
             Ok(sig) => sig,
-            Err(Phase2SignError::Cancelled) => {
+            Err(ProofSkip::Cancelled) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -934,7 +967,7 @@ impl AggregationService {
                 note_aggregations_failed(1);
                 return None;
             }
-            Err(Phase2SignError::Revoked) => {
+            Err(ProofSkip::Revoked) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -943,7 +976,11 @@ impl AggregationService {
                 note_aggregations_failed(1);
                 return None;
             }
-            Err(Phase2SignError::Failed(e)) => {
+            Err(ProofSkip::Disabled) => {
+                skip_disabled_aggregate(slot, validator_index);
+                return None;
+            }
+            Err(ProofSkip::Failed(e)) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -989,27 +1026,29 @@ impl AggregationService {
             }
         };
         let sign_slot = message.aggregate.data.slot;
-        let signature = match sign_with_phase2_permit(
-            permits,
-            sign_deadline,
-            fence,
-            super::slot_context::under_admission(
+        let signature = match self
+            .sign_aggregate_under_permit(
+                pubkey,
                 fence,
-                self.signer
-                    .sign_aggregate_and_proof_root(
-                        &object_root,
-                        sign_slot,
-                        pubkey,
-                        &self.config.fork_schedule,
-                        &self.config.genesis_validators_root,
-                    )
-                    .instrument(agg_span),
-            ),
-        )
-        .await
+                permits,
+                sign_deadline,
+                super::slot_context::under_admission(
+                    fence,
+                    self.signer
+                        .sign_aggregate_and_proof_root(
+                            &object_root,
+                            sign_slot,
+                            pubkey,
+                            &self.config.fork_schedule,
+                            &self.config.genesis_validators_root,
+                        )
+                        .instrument(agg_span),
+                ),
+            )
+            .await
         {
             Ok(sig) => sig,
-            Err(Phase2SignError::Cancelled) => {
+            Err(ProofSkip::Cancelled) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -1018,7 +1057,7 @@ impl AggregationService {
                 note_aggregations_failed(1);
                 return None;
             }
-            Err(Phase2SignError::Revoked) => {
+            Err(ProofSkip::Revoked) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -1027,7 +1066,11 @@ impl AggregationService {
                 note_aggregations_failed(1);
                 return None;
             }
-            Err(Phase2SignError::Failed(e)) => {
+            Err(ProofSkip::Disabled) => {
+                skip_disabled_aggregate(slot, validator_index);
+                return None;
+            }
+            Err(ProofSkip::Failed(e)) => {
                 warn!(
                     slot,
                     validator_index = %validator_index,
@@ -1286,6 +1329,16 @@ fn note_aggregations_failed(by: u64) {
     RVC_AGGREGATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).inc_by(by);
     #[cfg(any(test, feature = "test-utils"))]
     crate::test_metrics::add_agg_failed(by);
+}
+
+/// D-3 closed before an aggregate-and-proof sign. The selected duty counts as failed.
+fn skip_disabled_aggregate(slot: Slot, validator_index: &str) {
+    warn!(
+        slot,
+        validator_index = %validator_index,
+        "skipping aggregate: validator was disabled before sign (D-3)"
+    );
+    note_aggregations_failed(1);
 }
 
 fn skip_gloas_aggregate(
@@ -4176,5 +4229,307 @@ mod tests {
         assert_eq!(finished_output(owner).await, Some(Ok(probe.proof())));
         assert_eq!(key.cache.len(), 1, "the owner's proof is cached");
         assert!(guard.nothing_used(), "a waiter past its deadline does not aggregate");
+    }
+
+    // -----------------------------------------------------------------------
+    // #1036: D-3 is checked again under the phase-2 permit, just before each
+    // aggregate signer call.
+    // -----------------------------------------------------------------------
+
+    use bn_manager::MockMethod;
+
+    /// How long the mock beacon node holds each aggregate GET. The paused clock releases it.
+    const AGGREGATE_FETCH_HOLD: Duration = Duration::from_millis(100);
+
+    /// The fork of one aggregate signer call.
+    ///
+    /// The variant names are not `ForkName` variant names, so the fork-hazard scan does not
+    /// count these test matches as a `match` on `ForkName`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AggregateSignFork {
+        PreElectra,
+        AtElectra,
+        AtFulu,
+        AtGloas,
+    }
+
+    impl AggregateSignFork {
+        const ALL: [Self; 4] = [Self::PreElectra, Self::AtElectra, Self::AtFulu, Self::AtGloas];
+
+        fn epoch(self) -> u64 {
+            match self {
+                Self::PreElectra => 0,
+                Self::AtElectra => 50,
+                Self::AtFulu => 60,
+                Self::AtGloas => 70,
+            }
+        }
+
+        fn slot(self) -> Slot {
+            self.epoch() * SLOTS_PER_EPOCH
+        }
+
+        fn config(self) -> OrchestratorConfig {
+            match self {
+                Self::AtGloas => gloas_config(self.epoch()),
+                Self::PreElectra | Self::AtElectra | Self::AtFulu => create_test_config(),
+            }
+        }
+
+        fn aggregate(self) -> VersionedAggregateAttestation {
+            let slot = self.slot();
+            match self {
+                Self::PreElectra => {
+                    VersionedAggregateAttestation::PreElectra(pre_electra_attestation(slot))
+                }
+                Self::AtElectra => {
+                    VersionedAggregateAttestation::Electra(electra_attestation(slot))
+                }
+                Self::AtFulu => VersionedAggregateAttestation::Fulu(electra_attestation(slot)),
+                Self::AtGloas => VersionedAggregateAttestation::Gloas(electra_attestation(slot)),
+            }
+        }
+
+        /// The signer method of the aggregate and proof on this fork.
+        fn signer_method(self) -> &'static str {
+            match self {
+                Self::PreElectra => "sign_aggregate_and_proof",
+                Self::AtElectra | Self::AtFulu => "sign_electra_aggregate_and_proof",
+                Self::AtGloas => "sign_aggregate_and_proof_root",
+            }
+        }
+    }
+
+    /// What one pass did with its held aggregate GET.
+    #[derive(Debug, PartialEq, Eq)]
+    struct HeldFetchPass {
+        calls: Vec<&'static str>,
+        submits: usize,
+        failed: u64,
+    }
+
+    /// One pass on `fork` whose aggregate GET is held. With `disable`, D-3 closes while that
+    /// GET is pending. The recording signer admits each sign, as an open signer gate does.
+    async fn run_with_held_aggregate_fetch(
+        fork: AggregateSignFork,
+        disable: bool,
+    ) -> HeldFetchPass {
+        let pk = SecretKey::generate().public_key();
+        let pk_bytes = pk.to_bytes();
+        let pk_hex = format!("0x{}", hex::encode(pk_bytes));
+        let (slot, epoch) = (fork.slot(), fork.epoch());
+        let submits = Arc::new(AtomicUsize::new(0));
+        let beacon = Arc::new(
+            tracking_beacon(pk_hex, Arc::clone(&submits), slot, fork.aggregate())
+                .with_method_delay(MockMethod::GetAggregateAttestation, AGGREGATE_FETCH_HOLD),
+        );
+        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
+        let store = enabled_store(pk_bytes);
+        let rec = Arc::new(RecordingSigner::new());
+        let service = Arc::new(AggregationService::for_test(
+            rec.clone(),
+            beacon.clone(),
+            duty_tracker,
+            Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk)]))),
+            fork.config(),
+            Arc::clone(&store),
+        ));
+        let failed_before = crate::test_metrics::agg_failed();
+        let pass = tokio::spawn(async move {
+            service.maybe_produce_aggregations(slot, epoch, super::ample_slot_end()).await
+        });
+        let fetch_pending = wait_until(|| {
+            beacon
+                .call_stamps()
+                .iter()
+                .any(|stamp| stamp.method == MockMethod::GetAggregateAttestation)
+        })
+        .await;
+        if disable {
+            store.set_enabled(&pk_bytes, false);
+        }
+        tokio::time::advance(AGGREGATE_FETCH_HOLD).await;
+        let pass_joined = joined(pass).await;
+
+        assert!(fetch_pending, "{fork:?}: the aggregate GET is pending");
+        assert!(pass_joined, "{fork:?}: the pass finishes");
+        HeldFetchPass {
+            calls: rec.calls(),
+            submits: submits.load(Ordering::SeqCst),
+            failed: crate::test_metrics::agg_failed() - failed_before,
+        }
+    }
+
+    /// D-3 closes while the aggregate GET is pending, and the signer gate stays open. On each
+    /// fork, the key gets no aggregate signer call and no submission. The skip is one failed
+    /// aggregation.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn d3_closed_during_the_aggregate_fetch_signs_and_submits_nothing() {
+        let mut got = Vec::new();
+        for fork in AggregateSignFork::ALL {
+            got.push((fork, run_with_held_aggregate_fetch(fork, true).await));
+        }
+        let want = AggregateSignFork::ALL.map(|fork| {
+            (fork, HeldFetchPass { calls: vec!["sign_selection_proof"], submits: 0, failed: 1 })
+        });
+        assert_eq!(
+            got, want,
+            "on each fork, a key disabled during the aggregate fetch must get no aggregate \
+             signer call and no submission, and the skip must add 1 to the failed mirror"
+        );
+    }
+
+    /// Guard: with D-3 open, the same held GET gives one aggregate sign and one submission.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn enabled_key_signs_and_submits_the_held_aggregate_once() {
+        let mut got = Vec::new();
+        for fork in AggregateSignFork::ALL {
+            got.push((fork, run_with_held_aggregate_fetch(fork, false).await));
+        }
+        let want = AggregateSignFork::ALL.map(|fork| {
+            let calls = vec!["sign_selection_proof", fork.signer_method()];
+            (fork, HeldFetchPass { calls, submits: 1, failed: 0 })
+        });
+        assert_eq!(
+            got, want,
+            "on each fork, an enabled key must sign its aggregate once and submit it once"
+        );
+    }
+
+    /// Calls the aggregate sign of `fork` for one valid message. True when it returns a signed
+    /// aggregate.
+    async fn sign_one_aggregate(
+        service: &AggregationService,
+        fork: AggregateSignFork,
+        pk: &PublicKey,
+        permits: &Phase2SignerPermits,
+        sign_deadline: tokio::time::Instant,
+    ) -> bool {
+        let slot = fork.slot();
+        let fence = beacon::DutyFence::open();
+        let span = tracing::Span::none();
+        let selection_proof = vec![0xcd; 96];
+        match fork {
+            AggregateSignFork::PreElectra => {
+                let message = eth_types::AggregateAndProof {
+                    aggregator_index: 1,
+                    aggregate: pre_electra_attestation(slot),
+                    selection_proof,
+                };
+                service
+                    .sign_and_wrap_pre_electra(
+                        slot,
+                        "1",
+                        pk,
+                        message,
+                        span,
+                        &fence,
+                        permits,
+                        sign_deadline,
+                    )
+                    .await
+                    .is_some()
+            }
+            AggregateSignFork::AtElectra
+            | AggregateSignFork::AtFulu
+            | AggregateSignFork::AtGloas => {
+                let message = ElectraAggregateAndProof {
+                    aggregator_index: 1,
+                    aggregate: matching_electra_body(slot),
+                    selection_proof,
+                };
+                let signed = if matches!(fork, AggregateSignFork::AtGloas) {
+                    service
+                        .sign_and_wrap_gloas(
+                            slot,
+                            "1",
+                            pk,
+                            message,
+                            span,
+                            &fence,
+                            permits,
+                            sign_deadline,
+                        )
+                        .await
+                } else {
+                    service
+                        .sign_and_wrap_electra(
+                            slot,
+                            "1",
+                            pk,
+                            message,
+                            span,
+                            &fence,
+                            permits,
+                            sign_deadline,
+                        )
+                        .await
+                };
+                signed.is_some()
+            }
+        }
+    }
+
+    /// What one aggregate sign did after D-3 closed during its permit wait.
+    #[derive(Debug, PartialEq, Eq)]
+    struct PermitWaitSign {
+        signed: bool,
+        calls: Vec<&'static str>,
+        failed: u64,
+    }
+
+    /// One aggregate sign on `fork` that waits for the only phase-2 permit. D-3 closes during
+    /// that wait, and then the permit is released.
+    async fn disable_during_the_permit_wait(fork: AggregateSignFork) -> PermitWaitSign {
+        let permits = Phase2SignerPermits::new(1);
+        let sign_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let held = permits.acquire_until(sign_deadline).await.expect("the test holds a permit");
+        let pk = SecretKey::generate().public_key();
+        let pk_bytes = pk.to_bytes();
+        let store = enabled_store(pk_bytes);
+        let rec = Arc::new(RecordingSigner::new());
+        let beacon = Arc::new(MockBeaconNodeClient::new());
+        let service = AggregationService::for_test(
+            rec.clone(),
+            beacon.clone(),
+            Arc::new(DutyTracker::new(beacon, vec!["1".to_string()])),
+            Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk.clone())]))),
+            fork.config(),
+            Arc::clone(&store),
+        );
+        let failed_before = crate::test_metrics::agg_failed();
+        let sign = sign_one_aggregate(&service, fork, &pk, &permits, sign_deadline);
+        tokio::pin!(sign);
+        tokio::select! {
+            biased;
+            _ = &mut sign => panic!("{fork:?}: the sign finished while the only permit is held"),
+            _ = tokio::task::yield_now() => {}
+        }
+        store.set_enabled(&pk_bytes, false);
+        drop(held);
+        let signed = (&mut sign).await;
+        PermitWaitSign {
+            signed,
+            calls: rec.calls(),
+            failed: crate::test_metrics::agg_failed() - failed_before,
+        }
+    }
+
+    /// D-3 closes while an aggregate sign waits for the only phase-2 permit. The check runs
+    /// after that wait, so each aggregate signer gets no call.
+    #[tokio::test(flavor = "current_thread")]
+    async fn d3_closed_during_the_permit_wait_stops_each_aggregate_sign() {
+        let mut got = Vec::new();
+        for fork in AggregateSignFork::ALL {
+            got.push((fork, disable_during_the_permit_wait(fork).await));
+        }
+        let want = AggregateSignFork::ALL
+            .map(|fork| (fork, PermitWaitSign { signed: false, calls: Vec::new(), failed: 1 }));
+        assert_eq!(
+            got, want,
+            "on each fork, a key disabled during the permit wait must get no signer call and \
+             no signed aggregate, and the skip must add 1 to the failed mirror"
+        );
     }
 }

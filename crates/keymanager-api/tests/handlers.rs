@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Json, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use common::MockDoppelgangerMonitor;
 use rvc_keymanager_api::error::ApiError;
 use rvc_keymanager_api::handlers::{delete_keystores, AppState};
@@ -63,6 +65,8 @@ struct SpyVm {
     enabled: Mutex<HashMap<Pubkey, bool>>,
     sets: Mutex<Vec<(Pubkey, bool)>>,
     removes: Mutex<Vec<Pubkey>>,
+    /// The disable of this key is published in memory, and then its write fails.
+    failing_disable: Option<Pubkey>,
 }
 
 impl SpyVm {
@@ -71,7 +75,12 @@ impl SpyVm {
             enabled: Mutex::new(HashMap::new()),
             sets: Mutex::new(Vec::new()),
             removes: Mutex::new(Vec::new()),
+            failing_disable: None,
         }
+    }
+
+    fn with_failing_disable(pubkey: Pubkey) -> Self {
+        Self { failing_disable: Some(pubkey), ..Self::new() }
     }
 }
 
@@ -89,17 +98,27 @@ impl ValidatorManager for SpyVm {
         if let Some(slot) = self.enabled.lock().expect("vm").get_mut(pubkey) {
             *slot = enabled;
         }
+        if !enabled && self.failing_disable.as_ref() == Some(pubkey) {
+            return Err("validators file write failed".into());
+        }
         Ok(())
     }
 }
 
 struct SpyQuiesce {
     calls: Mutex<Vec<Pubkey>>,
+    closed: Mutex<Vec<Pubkey>>,
 }
 
 impl SpyQuiesce {
     fn new() -> Self {
-        Self { calls: Mutex::new(Vec::new()) }
+        Self { calls: Mutex::new(Vec::new()), closed: Mutex::new(Vec::new()) }
+    }
+
+    /// Keys whose signer gate is closed, by a quiesce or by a close.
+    fn gate_closed(&self, pubkey: &Pubkey) -> bool {
+        self.calls.lock().expect("quiesce").contains(pubkey)
+            || self.closed.lock().expect("closed").contains(pubkey)
     }
 }
 
@@ -108,6 +127,10 @@ impl SigningQuiesce for SpyQuiesce {
     async fn quiesce(&self, pubkey: &Pubkey, _: Duration) -> Result<(), QuiesceError> {
         self.calls.lock().expect("quiesce").push(*pubkey);
         Ok(())
+    }
+
+    fn close(&self, pubkey: &Pubkey) {
+        self.closed.lock().expect("closed").push(*pubkey);
     }
 }
 
@@ -233,6 +256,58 @@ async fn a_failed_delete_leaves_the_key_disabled_and_quiesced() {
     assert_eq!(quiesce.calls.lock().expect("quiesce").as_slice(), &[key]);
 }
 
+/// The disable of the second key is not persisted. DELETE returns the 500, and the signer
+/// gate of each key that it disabled is closed. A key after the failure and a key outside
+/// the request keep an open gate.
+#[tokio::test]
+async fn a_disable_persist_failure_closes_the_signer_gate_before_the_500() {
+    let (first, failing, later, outside) = (pk(1), pk(2), pk(3), pk(4));
+    let vm = Arc::new(SpyVm::with_failing_disable(failing));
+    for key in [first, failing, later, outside] {
+        vm.add_validator(key, true).unwrap();
+    }
+    let quiesce = Arc::new(SpyQuiesce::new());
+    let keys = Arc::new(Keys { present: vec![first, failing, later, outside], fail: None });
+    let slash = Arc::new(OkSlash { exported: Mutex::new(Vec::new()) });
+    let state = state_for(keys, Arc::clone(&vm), Arc::clone(&quiesce), Arc::clone(&slash));
+
+    let err = delete_keystores(
+        State(state),
+        Json(DeleteKeystoresRequest { pubkeys: vec![hex_pk(1), hex_pk(2), hex_pk(3)] }),
+    )
+    .await
+    .expect_err("a disable that is not persisted fails the DELETE");
+
+    assert!(
+        matches!(&err, ApiError::Internal(message)
+            if message == "validator disable was not persisted; no keystores deleted"),
+        "the error text of the 500 must not change: {err:?}"
+    );
+    assert_eq!(err.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let enabled = vm.enabled.lock().expect("vm").clone();
+    assert_eq!(
+        (enabled[&first], enabled[&failing], enabled[&later]),
+        (false, false, true),
+        "D-3 is closed for each key up to the failure"
+    );
+    for key in [first, failing] {
+        assert!(
+            quiesce.gate_closed(&key),
+            "key {}: the signer gate of a disabled key must be closed after the 500",
+            key[0]
+        );
+    }
+    for key in [later, outside] {
+        assert!(
+            !quiesce.gate_closed(&key),
+            "key {}: the signer gate of a key that is not disabled must stay open",
+            key[0]
+        );
+    }
+    assert!(quiesce.calls.lock().expect("quiesce").is_empty(), "no drain runs after the failure");
+    assert!(slash.exported.lock().expect("export").is_empty(), "no export runs after the failure");
+}
+
 #[tokio::test]
 async fn delete_quiesces_only_the_keys_that_exist() {
     let existing = pk(3);
@@ -306,6 +381,8 @@ impl SigningQuiesce for AdmitDuringDrain {
         }
         Ok(())
     }
+
+    fn close(&self, _: &Pubkey) {}
 }
 
 #[tokio::test]

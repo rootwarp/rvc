@@ -90,6 +90,8 @@ impl SigningQuiesce for NoopSigningQuiesce {
     async fn quiesce(&self, _pubkey: &Pubkey, _timeout: Duration) -> Result<(), QuiesceError> {
         Ok(())
     }
+
+    fn close(&self, _pubkey: &Pubkey) {}
 }
 
 /// Whether an import registers with [`ValidatorManager`].
@@ -223,6 +225,14 @@ impl DoppelgangerLifecycle {
     /// [`QuiesceError::DrainTimedOut`]; the key stays quiesced either way.
     pub async fn quiesce_for_delete(&self, pubkey: &Pubkey) -> Result<(), QuiesceError> {
         self.signing_quiesce.quiesce(pubkey, self.quiesce_timeout).await
+    }
+
+    /// Close the signer gate for `pubkey` and do not wait for a drain.
+    ///
+    /// DELETE calls this when a disable was not persisted. The key is disabled in memory, and
+    /// the signer must refuse it too. See [`SigningQuiesce::close`].
+    pub fn close_signing_for_delete(&self, pubkey: &Pubkey) {
+        self.signing_quiesce.close(pubkey);
     }
 
     /// Duration of the post-import enablement hold.

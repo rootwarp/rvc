@@ -275,9 +275,13 @@ async fn delete_keystores_inner(
     // under-lock gate is closed — not that non-slashable duties are idle. A
     // drain timeout aborts before export: nothing is migrated and nothing is
     // deleted.
-    for pubkey in &existing_keys {
+    for (at, pubkey) in existing_keys.iter().enumerate() {
         if let Err(e) = state.doppelganger.disable_for_delete(pubkey) {
             error!(error = %e, "failed to persist validator disable before delete");
+            // Each key up to this one is disabled in memory. The signer must refuse these keys too.
+            for disabled in &existing_keys[..=at] {
+                state.doppelganger.close_signing_for_delete(disabled);
+            }
             return Err(ApiError::Internal(
                 "validator disable was not persisted; no keystores deleted".into(),
             ));

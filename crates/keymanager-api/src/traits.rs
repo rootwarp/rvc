@@ -360,4 +360,11 @@ pub trait SigningQuiesce: Send + Sync {
     ///
     /// The pubkey remains quiesced on both `Ok` and [`QuiesceError::DrainTimedOut`].
     async fn quiesce(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError>;
+
+    /// Close the under-lock gate for `pubkey` and return immediately.
+    ///
+    /// This is the gate step of [`Self::quiesce`]. It does not wait for the slashable
+    /// per-pubkey lock. DELETE calls it when a disable was not persisted, before it returns
+    /// its error. Only the re-admission that ends a quiesce opens the gate again.
+    fn close(&self, pubkey: &Pubkey);
 }

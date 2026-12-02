@@ -255,27 +255,30 @@ impl SigningQuiesceAdapter {
     pub(crate) fn set_after_insert_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.after_insert.lock() = Some(hook);
     }
+
+    /// Insert `pubkey` into the registry if the membership check passes. Return `true` if it
+    /// inserts.
+    ///
+    /// This function holds the same mutex as the import readmit. It releases the mutex before
+    /// it returns, so a later drain does not block an import. readmit can clear only an entry
+    /// that was inserted before its own critical section.
+    fn close_gate(&self, pubkey: &Pubkey) -> bool {
+        let _guard = self.tracked_keys.lock();
+        let present = match &self.membership {
+            Some(composite) => composite.has_local_key(pubkey),
+            None => true,
+        };
+        if present {
+            self.registry.insert(pubkey);
+        }
+        present
+    }
 }
 
 #[async_trait]
 impl SigningQuiesce for SigningQuiesceAdapter {
     async fn quiesce(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
-        // Same mutex as import's readmit, dropped before the drain so an import
-        // is not blocked for the wait. readmit can only clear an entry inserted
-        // before its own critical section.
-        let inserted = {
-            let _guard = self.tracked_keys.lock();
-            let present = match &self.membership {
-                Some(composite) => composite.has_local_key(pubkey),
-                None => true,
-            };
-            if present {
-                self.registry.insert(pubkey);
-                true
-            } else {
-                false
-            }
-        };
+        let inserted = self.close_gate(pubkey);
         #[cfg(test)]
         if inserted {
             self.inserts.fetch_add(1, Ordering::SeqCst);
@@ -297,6 +300,10 @@ impl SigningQuiesce for SigningQuiesceAdapter {
         } else {
             Err(QuiesceError::DrainTimedOut { waited })
         }
+    }
+
+    fn close(&self, pubkey: &Pubkey) {
+        self.close_gate(pubkey);
     }
 }
 
@@ -556,6 +563,26 @@ async fn non_quiesced_pubkeys_are_unaffected() {
         !matches!(result, Err(signer::SignerError::BlockedByDoppelganger)),
         "non-quiesced pubkey must pass ensure_signing_enabled, got {result:?}"
     );
+}
+
+/// `close` shuts the gate the signer re-checks for one key while an in-flight signature holds
+/// that key's slashable lock. It does not wait for that lock. Another key keeps an open gate.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn close_shuts_the_signer_gate_of_one_key_without_a_drain() {
+    let closed = crypto::SecretKey::generate().public_key();
+    let open = crypto::SecretKey::generate().public_key();
+    let registry = Arc::new(QuiesceRegistry::new());
+    let gate = QuiescingEnablement::new(signer::always_enabled(), Arc::clone(&registry));
+    let signer = Arc::new(signer_for(signer::always_enabled()));
+    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer));
+    let in_flight = signer.acquire_signing_lock_for_test(&closed.to_bytes()).await;
+
+    adapter.close(&closed.to_bytes());
+
+    assert!(!gate.is_signing_enabled(&closed), "the closed key must be refused by the signer gate");
+    assert!(gate.is_signing_enabled(&open), "a key that is not closed must keep an open gate");
+    drop(in_flight);
 }
 
 /// The quiesce wrapper must not drop an exit-only inner back to every duty.
