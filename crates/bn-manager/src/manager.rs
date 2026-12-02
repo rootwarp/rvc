@@ -65,12 +65,40 @@ pub(crate) enum TrackerOutcome {
     /// A hard reject, or a fallback miss of the primary parent. A fee-only
     /// penalty is [`Self::Success`].
     Rejected,
-    /// Missing `/eth/v4` (404/405/501) or an unrecognised fork — skip this BN
-    /// for the operation until a later success re-probes it.
-    Incapable {
-        unrecognised_fork: bool,
-    },
+    /// The node does not serve the endpoint: a 404, 405, or 501 on an
+    /// operation in [`OPTIONAL_ENDPOINT_OPS`]. The health score does not move.
+    /// The node is incapable of the operation until a later success for it
+    /// (#1061).
+    Unsupported,
+    /// A 2xx with an `Eth-Consensus-Version` that the client does not know.
+    /// This is a health error. The node is incapable of the operation and of
+    /// [`bn_capability::FORK_RECOGNISED`]. A later success clears the
+    /// operation mark. Only a `produce_block_v4` success clears the fork mark.
+    UnrecognisedFork,
 }
+
+impl TrackerOutcome {
+    /// `true` when the outcome marks the node incapable of the operation.
+    fn marks_incapable(self) -> bool {
+        matches!(self, Self::Unsupported | Self::UnrecognisedFork)
+    }
+}
+
+/// Operations whose endpoint a beacon node may not serve (#1061).
+///
+/// A 404, 405, or 501 on one of them means that the node does not serve the
+/// endpoint. It is not a node fault. `produce_block_v4` is a new endpoint.
+/// The Beacon API deprecates `prepare_beacon_proposer` and
+/// `register_validator` from Gloas. The two preference endpoints are new in
+/// Gloas. On other operations, a 404 keeps its health error: on a data
+/// query, it means that the requested object does not exist.
+const OPTIONAL_ENDPOINT_OPS: &[&str] = &[
+    bn_capability::PRODUCE_BLOCK_V4,
+    "prepare_beacon_proposer",
+    "register_validators",
+    "submit_proposer_preferences",
+    "submit_builder_preferences",
+];
 
 /// D29: V4 production may fail over only on connect / timeout / 5xx — never after
 /// a 2xx (ParseError) or a 4xx that the BN understood.
@@ -104,20 +132,26 @@ fn is_unrecognised_fork(err: &BeaconError) -> bool {
     }
 }
 
-fn is_v4_capability_gap(op_name: &str, err: &BeaconError) -> bool {
-    op_name == bn_capability::PRODUCE_BLOCK_V4
+/// A 404, 405, or 501 on an operation in [`OPTIONAL_ENDPOINT_OPS`].
+fn is_unsupported_endpoint(op_name: &str, err: &BeaconError) -> bool {
+    OPTIONAL_ENDPOINT_OPS.contains(&op_name)
         && matches!(err, BeaconError::ApiError { status: 404 | 405 | 501, .. })
 }
 
+fn is_v4_capability_gap(op_name: &str, err: &BeaconError) -> bool {
+    op_name == bn_capability::PRODUCE_BLOCK_V4 && is_unsupported_endpoint(op_name, err)
+}
+
 /// The health outcome of an attempt error. A result after an admission move
-/// ([`BeaconError::RevokedInFlight`]) does not move the score (1044-B2).
+/// ([`BeaconError::RevokedInFlight`]) does not move the score (1044-B2). An
+/// endpoint that the node does not serve does not move the score (#1061).
 pub(crate) fn error_outcome(op_name: &str, err: &BeaconError) -> TrackerOutcome {
     if matches!(err, BeaconError::RevokedInFlight) {
         TrackerOutcome::Rejected
     } else if is_unrecognised_fork(err) {
-        TrackerOutcome::Incapable { unrecognised_fork: true }
-    } else if is_v4_capability_gap(op_name, err) {
-        TrackerOutcome::Incapable { unrecognised_fork: false }
+        TrackerOutcome::UnrecognisedFork
+    } else if is_unsupported_endpoint(op_name, err) {
+        TrackerOutcome::Unsupported
     } else {
         TrackerOutcome::Error
     }
@@ -384,7 +418,8 @@ const DEFAULT_SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(384);
 /// - **Failover**: sequential, one in-flight; retry connect / timeout / 5xx only —
 ///   `produce_block_v4` (D29). Never after a 2xx, never in parallel. 404/405/501
 ///   are a capability gap (missing `/eth/v4`) and do fail over; a later success
-///   re-probes. All-incapable is `NoEligibleBn`, never V3.
+///   re-probes. A gap adds no health error (#1061). All-incapable is
+///   `NoEligibleBn`, never V3.
 /// - **Broadcast**: send to **role-matching** BNs (subject to `BroadcastTopics`),
 ///   return on the first complete `Ok` — attestations, blocks, sync committee
 ///   messages, subscriptions, preparations, validator registrations. A partial
@@ -534,19 +569,24 @@ pub(crate) async fn record_outcomes(
             }
             TrackerOutcome::Rejected => {}
             TrackerOutcome::Error => trackers[idx].record_error(),
-            TrackerOutcome::Incapable { unrecognised_fork } => {
+            TrackerOutcome::Unsupported => mark_op_incapable(&mut trackers[idx], op_name),
+            TrackerOutcome::UnrecognisedFork => {
                 trackers[idx].record_error();
-                trackers[idx].mark_incapable(op_name);
+                mark_op_incapable(&mut trackers[idx], op_name);
+                trackers[idx].mark_incapable(bn_capability::FORK_RECOGNISED);
                 let endpoint = trackers[idx].endpoint().to_string();
-                if op_name == bn_capability::PRODUCE_BLOCK_V4 {
-                    publish_capability(&endpoint, bn_capability::PRODUCE_BLOCK_V4, false);
-                }
-                if unrecognised_fork {
-                    trackers[idx].mark_incapable(bn_capability::FORK_RECOGNISED);
-                    publish_capability(&endpoint, bn_capability::FORK_RECOGNISED, false);
-                }
+                publish_capability(&endpoint, bn_capability::FORK_RECOGNISED, false);
             }
         }
+    }
+}
+
+/// Mark the node incapable of `op_name`. Only `produce_block_v4` has a
+/// capability gauge, so only that operation publishes `0`.
+fn mark_op_incapable(tracker: &mut BnHealthTracker, op_name: &str) {
+    tracker.mark_incapable(op_name);
+    if op_name == bn_capability::PRODUCE_BLOCK_V4 {
+        publish_capability(tracker.endpoint(), bn_capability::PRODUCE_BLOCK_V4, false);
     }
 }
 
@@ -2047,7 +2087,7 @@ impl BnManager {
                     }
                     let outcome = error_outcome(op_name, &e);
                     failure_count += 1;
-                    if matches!(outcome, TrackerOutcome::Incapable { .. }) {
+                    if outcome.marks_incapable() {
                         incapable_count += 1;
                     }
                     record_outcomes(&self.health_trackers, op_name, &[(i, outcome)]).await;
@@ -9347,6 +9387,171 @@ mod tests {
             "invalid Eth-Consensus-Version: gloas2".to_string()
         )));
         assert!(!is_unrecognised_fork(&BeaconError::ParseError("bad json".to_string())));
+    }
+
+    /// #1061: the operations whose endpoint a beacon node may not serve.
+    const OPTIONAL_ENDPOINT_OP_NAMES: [&str; 5] = [
+        bn_capability::PRODUCE_BLOCK_V4,
+        "prepare_beacon_proposer",
+        "register_validators",
+        "submit_proposer_preferences",
+        "submit_builder_preferences",
+    ];
+
+    fn api_status(status: u16) -> BeaconError {
+        BeaconError::ApiError { status, message: "x".to_string() }
+    }
+
+    /// One node with one success and one error in its health window.
+    /// The error rate is 0.5. A new success makes it 1/3, a new error 2/3.
+    async fn half_failed_node() -> SharedHealthTrackers {
+        let trackers = new_shared_health_trackers(&["http://bn-1061:5052".to_string()]);
+        {
+            let mut guard = trackers.write().await;
+            guard[0].record_success(Duration::from_millis(10));
+            guard[0].record_error();
+        }
+        trackers
+    }
+
+    /// #1061: a 404, 405, or 501 on an optional endpoint adds no sample to
+    /// the health window. The node is incapable of that operation until a
+    /// later success for that operation.
+    #[tokio::test]
+    async fn not_served_status_on_an_optional_op_adds_no_health_sample() {
+        assert_eq!(
+            OPTIONAL_ENDPOINT_OPS,
+            &OPTIONAL_ENDPOINT_OP_NAMES[..],
+            "each optional endpoint must have this test"
+        );
+        for op in OPTIONAL_ENDPOINT_OP_NAMES {
+            for status in [404, 405, 501] {
+                let trackers = half_failed_node().await;
+                let score = trackers.read().await[0].score();
+                record_outcomes(&trackers, op, &[(0, error_outcome(op, &api_status(status)))])
+                    .await;
+                {
+                    let guard = trackers.read().await;
+                    assert_eq!(
+                        guard[0].error_rate(),
+                        0.5,
+                        "{op} {status}: the health window must not get a sample"
+                    );
+                    assert_eq!(guard[0].score(), score, "{op} {status}: the score must not move");
+                    assert!(
+                        !guard[0].is_capable(op),
+                        "{op} {status}: the node must be incapable of the operation"
+                    );
+                }
+                let success = TrackerOutcome::Success(Duration::from_millis(10));
+                record_outcomes(&trackers, op, &[(0, success)]).await;
+                let guard = trackers.read().await;
+                assert!(
+                    guard[0].is_capable(op),
+                    "{op} {status}: a later success must clear the incapable mark"
+                );
+            }
+        }
+    }
+
+    /// #1061: a 5xx or a transport failure on an optional endpoint is a node
+    /// fault. It must enter the health window. It must not mark the node
+    /// incapable.
+    #[tokio::test]
+    async fn server_and_transport_errors_on_an_optional_op_enter_the_health_window() {
+        let failures = [
+            api_status(500),
+            api_status(503),
+            BeaconError::Timeout,
+            BeaconError::OperationTimeout {
+                operation: "x".to_string(),
+                timeout: Duration::from_millis(1),
+            },
+            BeaconError::HttpError("connection refused".to_string()),
+        ];
+        for op in OPTIONAL_ENDPOINT_OP_NAMES {
+            for err in &failures {
+                let trackers = half_failed_node().await;
+                record_outcomes(&trackers, op, &[(0, error_outcome(op, err))]).await;
+                let guard = trackers.read().await;
+                assert!(
+                    (guard[0].error_rate() - 2.0 / 3.0).abs() < 1e-9,
+                    "{op} {err}: the health window must get one error, rate {}",
+                    guard[0].error_rate()
+                );
+                assert!(
+                    guard[0].is_capable(op),
+                    "{op} {err}: a node fault is not a capability gap"
+                );
+            }
+        }
+    }
+
+    /// #1061: outside the optional set, a 404, 405, or 501 keeps the old
+    /// health error. On a data query, a 404 means that the block, the state,
+    /// the aggregate, or the contribution does not exist. That answer must
+    /// not mark the node incapable, because the selection would then skip it.
+    #[tokio::test]
+    async fn not_served_status_on_other_ops_keeps_the_health_error() {
+        let ops = [
+            "get_block_root",
+            "get_block_header",
+            "get_fork",
+            "get_validators",
+            "get_genesis",
+            "get_aggregate_attestation",
+            "get_sync_committee_contribution",
+            "get_payload_attestation_data",
+            "get_attestation_data",
+            "get_attester_duties",
+            "get_proposer_duties",
+            "post_ptc_duties",
+            "post_validator_liveness",
+            "produce_block_v3",
+            "publish_block",
+            "publish_execution_payload_envelope",
+            "submit_attestation",
+            "submit_payload_attestations",
+        ];
+        for op in ops {
+            for status in [404, 405, 501] {
+                let trackers = half_failed_node().await;
+                record_outcomes(&trackers, op, &[(0, error_outcome(op, &api_status(status)))])
+                    .await;
+                let guard = trackers.read().await;
+                assert!(
+                    (guard[0].error_rate() - 2.0 / 3.0).abs() < 1e-9,
+                    "{op} {status}: the health window must get one error, rate {}",
+                    guard[0].error_rate()
+                );
+                assert!(guard[0].is_capable(op), "{op} {status}: the node must stay capable");
+            }
+        }
+    }
+
+    /// #1061: an unrecognised `Eth-Consensus-Version` keeps its health error
+    /// and its two incapable marks. A later success clears both marks.
+    #[tokio::test]
+    async fn unrecognised_fork_keeps_the_health_error_and_both_marks() {
+        let op = bn_capability::PRODUCE_BLOCK_V4;
+        let err = BeaconError::ParseError("invalid Eth-Consensus-Version: gloas2".to_string());
+        let trackers = half_failed_node().await;
+        record_outcomes(&trackers, op, &[(0, error_outcome(op, &err))]).await;
+        {
+            let guard = trackers.read().await;
+            assert!(
+                (guard[0].error_rate() - 2.0 / 3.0).abs() < 1e-9,
+                "an unrecognised fork must add one health error, rate {}",
+                guard[0].error_rate()
+            );
+            assert!(!guard[0].is_capable(op));
+            assert!(!guard[0].is_capable(bn_capability::FORK_RECOGNISED));
+        }
+        let success = TrackerOutcome::Success(Duration::from_millis(10));
+        record_outcomes(&trackers, op, &[(0, success)]).await;
+        let guard = trackers.read().await;
+        assert!(guard[0].is_capable(op));
+        assert!(guard[0].is_capable(bn_capability::FORK_RECOGNISED));
     }
 
     #[test]

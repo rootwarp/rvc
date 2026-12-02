@@ -41,7 +41,9 @@ pub struct BnHealthTracker {
     outcomes: VecDeque<bool>,
     window_size: usize,
     unhealthy_threshold: f64,
-    /// Operations this BN cannot serve (404/405/501 on `/eth/v4`, unrecognised fork).
+    /// Operations this BN cannot serve: a 404, 405, or 501 on an optional
+    /// endpoint, or an unrecognised fork. Only the query selection reads this
+    /// set. A broadcast ignores it.
     /// Sticky until a later success for that same operation — never latched forever.
     incapable: HashSet<String>,
     /// Remaining mixed-fleet skips before a re-probe for each flagged operation.

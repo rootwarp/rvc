@@ -2513,6 +2513,259 @@ async fn test_produce_block_v4_unrecognised_fork_excludes_from_next_selection() 
     assert_eq!(ok.received_requests().await.unwrap().len(), 1);
 }
 
+// -- #1061: an unsupported endpoint stays out of the health window --
+
+/// Optional POST endpoints: the manager operation name and the Beacon API path.
+const OPTIONAL_POSTS: [(&str, &str); 4] = [
+    ("prepare_beacon_proposer", "/eth/v1/validator/prepare_beacon_proposer"),
+    ("register_validators", "/eth/v1/validator/register_validator"),
+    ("submit_proposer_preferences", "/eth/v1/validator/proposer_preferences"),
+    ("submit_builder_preferences", "/eth/v1/validator/builder_preferences"),
+];
+
+async fn call_optional_post(manager: &BnManager, op: &str) -> Result<(), BeaconError> {
+    match op {
+        "prepare_beacon_proposer" => manager.prepare_beacon_proposer(&[]).await,
+        "register_validators" => manager.register_validators(&[]).await,
+        "submit_proposer_preferences" => manager.submit_proposer_preferences(&[]).await,
+        "submit_builder_preferences" => manager.submit_builder_preferences(&[]).await.map(|_| ()),
+        other => panic!("{other} is not an optional POST"),
+    }
+}
+
+/// The broadcast drain applies health after the call returns. Wait until
+/// node 0 has a failure sample for `op`: a health error or an incapable mark.
+async fn poll_failure_sample(manager: &BnManager, op: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        {
+            let trackers = manager.health_trackers().read().await;
+            if trackers[0].error_rate() > 0.0 || !trackers[0].is_capable(op) {
+                return;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "{op}: no failure sample arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until node 0 has a success sample (a latency value).
+async fn poll_success_sample(manager: &BnManager, op: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if manager.health_trackers().read().await[0].latency_ema_ms().is_some() {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{op}: no success sample arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// #1061: a 404, 405, or 501 on an optional POST adds no health error. The
+/// node becomes incapable of that operation. The broadcast does not read the
+/// mark, so the next call still reaches the node. Its success clears the mark.
+#[tokio::test]
+async fn test_optional_post_not_served_stays_out_of_the_health_window() {
+    for (op, endpoint_path) in OPTIONAL_POSTS {
+        for status in [404u16, 405, 501] {
+            let bn = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(endpoint_path))
+                .respond_with(ResponseTemplate::new(status).set_body_string("not served"))
+                .up_to_n_times(1)
+                .mount(&bn)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(endpoint_path))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&bn)
+                .await;
+            let manager = make_manager(&bn.uri());
+            let score = manager.health_trackers().read().await[0].score();
+
+            let first = call_optional_post(&manager, op).await;
+            assert!(
+                matches!(first, Err(BeaconError::ApiError { status: s, .. }) if s == status),
+                "{op} {status}: the call must return the beacon node answer, got {first:?}"
+            );
+            poll_failure_sample(&manager, op).await;
+            {
+                let trackers = manager.health_trackers().read().await;
+                assert_eq!(
+                    trackers[0].error_rate(),
+                    0.0,
+                    "{op} {status}: the health window must not get an error"
+                );
+                assert_eq!(trackers[0].score(), score, "{op} {status}: the score must not move");
+                assert!(
+                    !trackers[0].is_capable(op),
+                    "{op} {status}: the node must be incapable of the operation"
+                );
+            }
+
+            call_optional_post(&manager, op).await.expect("the second POST gets a 200");
+            poll_success_sample(&manager, op).await;
+            assert_eq!(
+                bn.received_requests().await.unwrap().len(),
+                2,
+                "{op} {status}: the broadcast must still send to an incapable node"
+            );
+            let trackers = manager.health_trackers().read().await;
+            assert!(
+                trackers[0].is_capable(op),
+                "{op} {status}: a later success must clear the incapable mark"
+            );
+            assert_eq!(trackers[0].error_rate(), 0.0, "{op} {status}: no error after the success");
+        }
+    }
+}
+
+/// #1061: a 500, a 503, a refused connection, or an attempt timeout on an
+/// optional POST is a node fault. It must enter the health window. It must
+/// not mark the node incapable.
+#[tokio::test]
+async fn test_optional_post_server_and_transport_errors_enter_the_health_window() {
+    for (op, endpoint_path) in OPTIONAL_POSTS {
+        for status in [500u16, 503] {
+            let bn = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(endpoint_path))
+                .respond_with(ResponseTemplate::new(status).set_body_string("down"))
+                .mount(&bn)
+                .await;
+            let manager = make_manager(&bn.uri());
+            assert!(call_optional_post(&manager, op).await.is_err(), "{op} {status}");
+            poll_failure_sample(&manager, op).await;
+            let trackers = manager.health_trackers().read().await;
+            assert_eq!(
+                trackers[0].error_rate(),
+                1.0,
+                "{op} {status}: the window must get an error"
+            );
+            assert!(trackers[0].is_capable(op), "{op} {status}: a 5xx is not a capability gap");
+        }
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let refused = format!("http://{}", closed.local_addr().expect("local address"));
+        drop(closed);
+        let manager = make_manager(&refused);
+        assert!(call_optional_post(&manager, op).await.is_err(), "{op}: connection refused");
+        poll_failure_sample(&manager, op).await;
+        {
+            let trackers = manager.health_trackers().read().await;
+            assert_eq!(trackers[0].error_rate(), 1.0, "{op}: a refused connection is an error");
+            assert!(trackers[0].is_capable(op), "{op}: a refused connection is not a gap");
+        }
+
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(endpoint_path))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&slow)
+            .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![slow.uri()]))
+            .unwrap()
+            .with_operation_timeouts(OperationTimeouts {
+                preparation: Duration::from_millis(100),
+                ..OperationTimeouts::default()
+            });
+        assert!(call_optional_post(&manager, op).await.is_err(), "{op}: the attempt times out");
+        poll_failure_sample(&manager, op).await;
+        let trackers = manager.health_trackers().read().await;
+        assert_eq!(trackers[0].error_rate(), 1.0, "{op}: an attempt timeout is an error");
+        assert!(trackers[0].is_capable(op), "{op}: an attempt timeout is not a gap");
+    }
+}
+
+/// #1061: the `produce_block_v4` gap marks the node incapable and publishes
+/// capability 0. It adds no health error. A later 200 clears the mark and
+/// publishes capability 1.
+#[tokio::test]
+async fn test_produce_block_v4_gap_publishes_zero_without_a_health_error() {
+    for status in [404u16, 405, 501] {
+        let bn = MockServer::start().await;
+        let slot = 60 + u64::from(status);
+        Mock::given(method("POST"))
+            .and(path(v4_blocks_path(slot)))
+            .respond_with(ResponseTemplate::new(status).set_body_string("no /eth/v4"))
+            .up_to_n_times(1)
+            .mount(&bn)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(v4_blocks_path(slot)))
+            .respond_with(v4_json_success(slot, 0x61, "6100"))
+            .mount(&bn)
+            .await;
+        let manager = make_manager(&bn.uri());
+        let endpoint = manager.health_trackers().read().await[0].endpoint().to_string();
+
+        let gap = manager.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await;
+        assert!(
+            matches!(gap, Err(BeaconError::NoEligibleBn { .. })),
+            "{status}: a single gap node must give NoEligibleBn, got {gap:?}"
+        );
+        {
+            let trackers = manager.health_trackers().read().await;
+            assert_eq!(
+                trackers[0].error_rate(),
+                0.0,
+                "{status}: the v4 gap must not add a health error"
+            );
+            assert!(!trackers[0].is_capable(bn_capability::PRODUCE_BLOCK_V4), "{status}");
+        }
+        assert_eq!(
+            capability_state(&endpoint, bn_capability::PRODUCE_BLOCK_V4),
+            0,
+            "{status}: the v4 gap must publish capability 0"
+        );
+
+        let block = manager
+            .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
+            .await
+            .expect("the re-probe gets a 200");
+        assert_eq!(block.execution_payload_value.as_deref(), Some("6100"));
+        assert!(
+            manager.health_trackers().read().await[0].is_capable(bn_capability::PRODUCE_BLOCK_V4)
+        );
+        assert_eq!(capability_state(&endpoint, bn_capability::PRODUCE_BLOCK_V4), 1, "{status}");
+    }
+}
+
+/// #1061: on `get_block_root`, a 404 means that the block does not exist.
+/// It keeps the old health error on each node that answers 404. It does not
+/// mark a node incapable, so the next call asks both nodes again.
+#[tokio::test]
+async fn test_get_block_root_404_keeps_the_health_error_and_both_nodes() {
+    let bns = [MockServer::start().await, MockServer::start().await];
+    for bn in &bns {
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/beacon/blocks/head/root"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("block not found"))
+            .mount(bn)
+            .await;
+    }
+    let manager = make_multi_manager(&[&bns[0].uri(), &bns[1].uri()]);
+    for round in 1..=2usize {
+        let result = manager.get_block_root("head").await;
+        assert!(
+            matches!(result, Err(BeaconError::ApiError { status: 404, .. })),
+            "round {round}: every node answers 404, got {result:?}"
+        );
+        for bn in &bns {
+            assert_eq!(
+                bn.received_requests().await.unwrap().len(),
+                round,
+                "round {round}: a data 404 must not remove a node from the selection"
+            );
+        }
+    }
+    let trackers = manager.health_trackers().read().await;
+    for tracker in trackers.iter() {
+        assert_eq!(tracker.error_rate(), 1.0, "a data 404 keeps the old health error");
+        assert!(tracker.is_capable("get_block_root"), "a data 404 is not a capability gap");
+    }
+}
+
 // -- Broadcast: submissions --
 
 #[tokio::test]

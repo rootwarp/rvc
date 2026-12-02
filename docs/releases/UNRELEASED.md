@@ -392,3 +392,7 @@ Startup now refuses a `[[validators]]` row with `fee_recipient = "0x000000000000
 ## Start past genesis: `prepare_beacon_proposer` before the first local proposal
 
 After a start past genesis, rvc now sends `prepare_beacon_proposer` before the block phase of the first processed slot, when a local key proposes in that slot. Thus the beacon node can use the configured fee recipient for that block (#1062). Before this fix, the first preparation went out only after the first slot, and a proposal in that slot could use the default fee recipient of the beacon node. rvc waits at most 1 s for this POST by default. If the POST fails or times out, or if the key has no validator index yet, rvc logs the result and continues to the block phase.
+
+## Beacon nodes: an unsupported endpoint does not lower the health score
+
+A 404, 405, or 501 answer to an optional beacon node endpoint no longer adds an error to the health score of that node. The optional endpoints are `produce_block_v4`, `prepare_beacon_proposer`, `register_validator`, and the proposer and builder preferences. rvc still marks the node incapable of that call until the next success for the call. A 5xx answer, a timeout, or a connection error still lowers the score, and other calls keep the old behavior (#1061).

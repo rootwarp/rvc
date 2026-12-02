@@ -225,7 +225,9 @@ rvc_bn_capability_state == 0
 
 **Fires when:** a **present** `(endpoint, capability)` sample is `0`
 (incapable) for `fork_recognised` or `produce_block_v4`. That `0` is written
-only after a probe (`record_outcomes`).
+only after a probe (`record_outcomes`). A 404, 405, or 501 answer to
+`produce_block_v4` writes `0`. It does not add an error to the health score
+of that node (#1061).
 
 **Boot-time `1` is optimistic, not a probe.** `BnManager::new`
 (`crates/bn-manager/src/manager.rs`) publishes `1` for both capabilities
