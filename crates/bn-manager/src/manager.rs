@@ -220,7 +220,8 @@ fn skip_capability(tracker: &BnHealthTracker, op_name: &str) -> bool {
     }
 }
 
-/// Capability skip, health cut, and health-score order. Same tail as
+/// Capability skip, health cut, and health-score order. When every node is
+/// incapable of `op_name`, there is no health cut. Same tail as
 /// [`BnManager::synced_indices`].
 fn order_selected(
     tier_filtered: Vec<usize>,
@@ -238,17 +239,17 @@ fn order_selected(
                 "all eligible BNs incapable of operation, re-probing"
             );
         }
-        let healthy: Vec<usize> =
-            tier_filtered.iter().copied().filter(|&i| health_guard[i].is_healthy()).collect();
-        let mut result = if healthy.is_empty() {
+        // Keep all tier-matching nodes. A node that answers "not served"
+        // gets no health sample, so it can stay healthy while a node that can
+        // serve the operation is unhealthy. The health order tries the
+        // healthy nodes first.
+        if tier_filtered.iter().all(|&i| !health_guard[i].is_healthy()) {
             error!(
                 bn_count = tier_filtered.len(),
                 "All BNs unhealthy, using all tier-matching BNs"
             );
-            tier_filtered
-        } else {
-            healthy
-        };
+        }
+        let mut result = tier_filtered;
         sort_indices_by_health(&mut result, health_guard);
         return result;
     }
@@ -1312,8 +1313,9 @@ impl BnManager {
     /// 3. If still empty, fall back to every admitted BN (query path only)
     /// 4. Capability is a hard exclude for one selection when a capable peer
     ///    remains; the next selection re-probes flagged BNs first (bounded
-    ///    schedule). If every remaining BN is incapable of `op_name`, those BNs
-    ///    are returned immediately so the caller can re-probe — never V3.
+    ///    schedule). If every remaining BN is incapable of `op_name`, all of
+    ///    those BNs are returned immediately, healthy BNs first, so the caller
+    ///    can re-probe — never V3.
     #[tracing::instrument(name = "bn_manager.synced_indices", skip_all, fields(role = %role, min_tier = %min_tier, op = op_name))]
     async fn synced_indices(
         &self,
@@ -9552,6 +9554,50 @@ mod tests {
         let guard = trackers.read().await;
         assert!(guard[0].is_capable(op));
         assert!(guard[0].is_capable(bn_capability::FORK_RECOGNISED));
+    }
+
+    /// Node A answers 404 to V4 two times. Node B answers 404 one time and
+    /// then gives a transport error. Both nodes are V4-incapable, A is healthy
+    /// and B is not. The re-probe must try A first and then B.
+    #[tokio::test]
+    async fn all_incapable_reprobe_keeps_an_unhealthy_node_after_the_healthy_one() {
+        let op = bn_capability::PRODUCE_BLOCK_V4;
+        let trackers = new_shared_health_trackers(&[
+            "http://bn-a:5052".to_string(),
+            "http://bn-b:5052".to_string(),
+        ]);
+        let gap = BeaconError::ApiError { status: 404, message: "Not Found".to_string() };
+        let refused = BeaconError::HttpError("connection refused".to_string());
+        record_outcomes(
+            &trackers,
+            op,
+            &[(0, error_outcome(op, &gap)), (1, error_outcome(op, &gap))],
+        )
+        .await;
+        record_outcomes(
+            &trackers,
+            op,
+            &[(0, error_outcome(op, &gap)), (1, error_outcome(op, &refused))],
+        )
+        .await;
+        let guard = trackers.read().await;
+        assert!(guard[0].is_healthy(), "node A must stay healthy after a V4 404");
+        assert!(!guard[1].is_healthy(), "node B must be unhealthy after the transport error");
+        assert!(!capable_of(&guard[0], op), "node A must be V4-incapable");
+        assert!(!capable_of(&guard[1], op), "node B must be V4-incapable");
+
+        let order = order_selected(vec![0, 1], op, &guard);
+
+        assert_eq!(
+            order,
+            vec![0, 1],
+            "the all-incapable re-probe must include node B when node A is V4-unsupported"
+        );
+        assert_eq!(
+            order_selected(vec![1, 0], op, &guard),
+            vec![0, 1],
+            "the all-incapable re-probe must try the healthy node first"
+        );
     }
 
     #[test]
