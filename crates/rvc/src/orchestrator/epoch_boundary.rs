@@ -47,7 +47,11 @@
 //! slot's epoch has a step pending. Before the first processed slot, while
 //! the clock reads before genesis, the task runs epoch 0's pending steps
 //! itself once per tick; that progress is epoch 0's, so slot 0 does not
-//! repeat it. Each pass is a root `epoch.boundary` span.
+//! repeat it. After a start past genesis, the slot loop sends one
+//! preparation before the block phase of its first slot when a local key
+//! proposes in it (#1062). That POST does not change the progress, so the
+//! first pass sends the preparations again. Each pass is a root
+//! `epoch.boundary` span.
 //!
 //! # Step order
 //!

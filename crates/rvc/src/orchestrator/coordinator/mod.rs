@@ -27,7 +27,7 @@ use crate::metrics::{
     RVC_PRE_PROPOSAL_COLD_FETCH_TOTAL,
 };
 use signer::{CircuitBreakerState, SignerService, ValidatorSigner};
-use timing::{due_ms, DeadlineBps, DeadlineSchedule, SlotClock, SLOTS_PER_EPOCH};
+use timing::{due_ms, DeadlineBps, DeadlineSchedule, SlotClock, TimingError, SLOTS_PER_EPOCH};
 
 use super::aggregation::AggregationService;
 use super::attestation::AttestationService;
@@ -41,7 +41,7 @@ use super::selection_proofs::SelectionProofCache;
 use super::slot_anchor::SlotAnchor;
 use super::slot_context::{fetch_head_root, SlotContext};
 use super::sync_committee::SyncCommitteeService;
-use super::utils::TimedOutcome;
+use super::utils::{self, TimedOutcome};
 use crate::pubkey_index::SharedPubkeyIndexRegistry;
 
 /// Shared, dynamically-updatable public key map.
@@ -644,7 +644,9 @@ where
     /// This function is the slot loop alone. Startup preparation is the
     /// runner's boot epoch: its passes prepare proposers, retried at each
     /// processed slot of that epoch, and a start before genesis prepares
-    /// epoch 0 before slot 0.
+    /// epoch 0 before slot 0. After a start past genesis, the first slot also
+    /// sends one bounded preparation before its block phase when a local key
+    /// proposes in it (#1062).
     pub async fn run(&mut self) -> Result<(), OrchestratorError> {
         info!("Starting duty orchestrator");
         self.run_slot_loop().await
@@ -664,6 +666,9 @@ where
         // Defence-in-depth behind the wall-based inter-slot wait. A backward
         // clock step must not re-run a slot whose phases already finished.
         let mut last_processed_slot: Option<Slot> = None;
+        // A clock read before genesis sets it. The runner's pre-genesis pass
+        // then prepares epoch 0, so the first slot sends no preparation.
+        let mut started_before_genesis = false;
 
         loop {
             if *self.shutdown_rx.borrow() {
@@ -674,6 +679,7 @@ where
             let current_slot = match self.clock.current_slot() {
                 Ok(slot) => slot,
                 Err(e) => {
+                    started_before_genesis |= matches!(e, TimingError::BeforeGenesis { .. });
                     warn!(error = %e, "Failed to get current slot, waiting...");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
@@ -754,6 +760,13 @@ where
                     )
                 }
             };
+            if last_processed_slot.is_none() && !started_before_genesis {
+                // The one POST before the phases: the runner prepares only
+                // after this slot (#1062).
+                self.prepare_before_first_proposal(current_slot, current_epoch)
+                    .instrument(slot_span.clone())
+                    .await;
+            }
             {
                 // M2: offset from slot start to entry of maybe_propose_block.
                 self.record_phase_block_start_offset(&anchor);
@@ -931,6 +944,62 @@ where
                 info!(slot, epoch, outcome = label, "Pre-proposal cold-cache proposer fetch");
             }
         }
+    }
+
+    /// Sends the proposer preparations before the block phase of the first
+    /// slot after a start past genesis, when a local key proposes in `slot`
+    /// (#1062). The epoch-boundary runner sends its first preparations only
+    /// after the phases of this slot. Without this POST, the beacon node can
+    /// build the block with its own fee recipient.
+    ///
+    /// The POST is bounded by the lower of `timeouts.preparation` and
+    /// `pre_proposal_deadline`. A failure or a timeout logs a WARN, and the
+    /// proposal continues. The POST does not change the runner's progress:
+    /// the runner's pass after this slot sends the preparations again, with
+    /// its own retry and index path.
+    async fn prepare_before_first_proposal(&self, slot: Slot, epoch: u64) {
+        if !self.has_local_proposal(slot).await {
+            return;
+        }
+        let bound = self.config.timeouts.preparation.min(self.config.pre_proposal_deadline);
+        match tokio::time::timeout(bound, self.duty_management.prepare_proposers(epoch)).await {
+            Ok(Ok(outcome)) => {
+                debug!(
+                    slot,
+                    epoch,
+                    ?outcome,
+                    "Proposer preparation before the first proposal finished"
+                );
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    slot,
+                    epoch,
+                    error = %e,
+                    "Proposer preparation before the first proposal failed; the proposal continues"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    slot,
+                    epoch,
+                    timeout_ms = bound.as_millis() as u64,
+                    "Proposer preparation before the first proposal timed out; the proposal \
+                     continues"
+                );
+            }
+        }
+    }
+
+    /// Whether a local key with signing enabled has the proposer duty of
+    /// `slot`: the duty checks of [`Self::maybe_propose_block`] before its
+    /// admission check.
+    async fn has_local_proposal(&self, slot: Slot) -> bool {
+        let Some(duty) = self.duty_tracker.get_proposer_duty(slot).await else {
+            return false;
+        };
+        utils::find_pubkey(&self.pubkey_map, &duty.pubkey)
+            .is_some_and(|pubkey| self.validator_store.is_signing_enabled(&pubkey.to_bytes()))
     }
 
     /// Clears attester/proposer duty caches when keymanager has notified a key

@@ -1702,9 +1702,10 @@ async fn test_slot_zero_boundary_resets_the_deps_circuit_breaker() {
 
 /// Records `produce` so a startup test can see the first proposer duty.
 ///
-/// Slot 2 is not an epoch boundary, so the post-duty epoch-boundary path does
-/// not send `prepare_beacon_proposer` before that proposal. Startup
-/// preparation runs on its own task and can overlap the proposal.
+/// Slot 2 is not an epoch boundary. The runner's first pass runs after the
+/// phases of the first processed slot. After a start past genesis, the slot
+/// loop sends one bounded preparation before the first local proposal
+/// (#1062).
 struct StartupOrderBlockBeacon {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
@@ -1997,6 +1998,8 @@ struct StartupFeeRun {
     boundary: Arc<EpochBoundaryRunner>,
     /// The last slot that `run` processed.
     processed: watch::Receiver<Option<Slot>>,
+    /// The index registry of `run`. A test can resolve validator 7 later.
+    registry: crate::pubkey_index::SharedPubkeyIndexRegistry,
 }
 
 /// This helper requests shutdown. Then it waits until `run` and the runner
@@ -2024,20 +2027,21 @@ async fn spawn_startup_runner(
     timeouts: OperationTimeouts,
     seed_duty: bool,
 ) -> StartupFeeRun {
-    spawn_startup_runner_with(mock, clock, timeouts, seed_duty, Some("7"), |log| {
+    spawn_startup_runner_with(mock, clock, timeouts, seed_duty.then_some(2), Some("7"), |log| {
         StartupOrderBlockBeacon { log }
     })
     .await
 }
 
 /// [`spawn_startup_runner`] with the block beacon that `blocks` builds from
-/// the order log. `index` is the index of validator 7 in the index registry.
-/// With `None`, the index registry is empty at boot.
+/// the order log. Validator 7 has a proposer duty at `duty`, when given.
+/// `index` is the index of validator 7 in the index registry. With `None`,
+/// the index registry is empty at boot.
 async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
     mock: bn_manager::MockBeaconNodeClient,
     clock: Arc<MockSlotClock>,
     timeouts: OperationTimeouts,
-    seed_duty: bool,
+    duty: Option<Slot>,
     index: Option<&'static str>,
     blocks: impl FnOnce(Arc<std::sync::Mutex<Vec<&'static str>>>) -> B,
 ) -> StartupFeeRun {
@@ -2048,19 +2052,15 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
     let local = SecretKey::generate();
     let local_pk = local.public_key().to_bytes();
     let local_hex = pubkey_hex(&local_pk);
-    let slot: Slot = 2;
-    let epoch = slot / ::timing::SLOTS_PER_EPOCH;
+    let duty_epoch = duty.map(|slot| slot / ::timing::SLOTS_PER_EPOCH);
 
-    let mock = mock.with_get_proposer_duties(move |e| {
-        if e == epoch && seed_duty {
-            Ok(beacon::DependentRootResponse {
-                dependent_root: ZERO_DEPENDENT_ROOT.to_string(),
-                execution_optimistic: false,
-                data: vec![proposer_duty(&local_hex, "7", slot)],
-            })
-        } else {
-            Ok(empty_dependent())
-        }
+    let mock = mock.with_get_proposer_duties(move |e| match duty {
+        Some(slot) if Some(e) == duty_epoch => Ok(beacon::DependentRootResponse {
+            dependent_root: ZERO_DEPENDENT_ROOT.to_string(),
+            execution_optimistic: false,
+            data: vec![proposer_duty(&local_hex, "7", slot)],
+        }),
+        _ => Ok(empty_dependent()),
     });
     let mock = Arc::new(mock);
     let beacon: Arc<dyn BeaconNodeClient> = mock.clone();
@@ -2090,7 +2090,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
     )));
 
     let duty_tracker = Arc::new(DutyTracker::new(mock.clone(), vec!["7".to_string()]));
-    if seed_duty {
+    if let Some(epoch) = duty_epoch {
         duty_tracker.fetch_proposer_duties(epoch).await.expect("seed proposer duty");
     }
 
@@ -2113,6 +2113,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
     if let Some(index) = index {
         deps.pubkey_index.write().insert(local_pk, index.to_string());
     }
+    let registry = Arc::clone(&deps.pubkey_index);
     let (mut orchestrator, handle) = DutyOrchestrator::new(deps);
     let boundary = Arc::clone(&orchestrator.epoch_boundary);
     let processed = orchestrator.processed_slot_tx.subscribe();
@@ -2130,6 +2131,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
         runner,
         boundary,
         processed,
+        registry,
     }
 }
 
@@ -2164,14 +2166,29 @@ async fn advance_until(follow: Option<&MockSlotClock>, mut done: impl FnMut() ->
 /// sign runs on the blocking pool: `advance` does not wait for it, but
 /// auto-advance does. Each wake is at most 1 ms away, so paused time still
 /// cannot jump past a mock hold.
-async fn park_until(mut done: impl FnMut() -> bool) -> bool {
-    for _ in 0..STARTUP_WAIT_STEPS {
+async fn park_until(done: impl FnMut() -> bool) -> bool {
+    park_for(None, STARTUP_WAIT_STEPS, done).await.is_some()
+}
+
+/// [`park_until`] with at most `steps` sleeps. `follow`, when given, moves
+/// 1 ms with each sleep. Returns the paused time when `done` held, or
+/// `None`. The time is the first wake that sees `done`, so it is at most
+/// one step after the event.
+async fn park_for(
+    follow: Option<&MockSlotClock>,
+    steps: u64,
+    mut done: impl FnMut() -> bool,
+) -> Option<tokio::time::Instant> {
+    for _ in 0..steps {
         if done() {
-            return true;
+            return Some(tokio::time::Instant::now());
+        }
+        if let Some(clock) = follow {
+            clock.advance_ms(1);
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    done()
+    done().then(tokio::time::Instant::now)
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2530,7 +2547,7 @@ async fn test_zero_indices_at_boot_do_not_re_register_every_slot() {
         }
     });
     let started =
-        spawn_startup_runner_with(mock, Arc::clone(&clock), fast_timeouts(), false, None, |log| {
+        spawn_startup_runner_with(mock, Arc::clone(&clock), fast_timeouts(), None, None, |log| {
             StartupOrderBlockBeacon { log }
         })
         .await;
@@ -2578,7 +2595,9 @@ async fn test_zero_indices_at_boot_do_not_re_register_every_slot() {
 /// W4-E4c: startup preparation is the boot epoch of the epoch-boundary
 /// runner. The scan reads the production part of `coordinator/mod.rs`, up to
 /// the declaration of the test module. That part must not contain a helper
-/// of the old startup future.
+/// of the old startup future. The one bounded POST before the first local
+/// proposal after a start past genesis (#1062) has no retry, so it is not a
+/// startup future.
 #[test]
 fn startup_prep_lives_only_in_the_runner() {
     const TEST_MODULE: &str = "#[cfg(test)]\npub(crate) mod tests;";
@@ -2628,9 +2647,10 @@ struct HeldPrepareBoot {
 
 /// Boots at proposal slot 2 with the startup `prepare_beacon_proposer` held
 /// for an hour in the mock and a beacon node that builds on `default_fee`.
-/// The block must be published while the hold is in place; then the hold is
-/// released. The slot clock is not moved, so the prepare lands in the boot
-/// epoch.
+/// The slot loop's early POST (#1062) reaches its bound, so the proposal
+/// continues. The block must be published while the hold is in place; then
+/// the hold is released. The slot clock is not moved, so the runner's
+/// prepare lands in the boot epoch.
 async fn boot_with_held_startup_prepare(default_fee: [u8; 20]) -> HeldPrepareBoot {
     use block_service::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL as PENALTY_TOTAL;
     use bn_manager::MockMethod;
@@ -2655,7 +2675,7 @@ async fn boot_with_held_startup_prepare(default_fee: [u8; 20]) -> HeldPrepareBoo
     let published = SignedBlocks::default();
     let blocks = DefaultFeeBlockBeacon { default_fee, published: Arc::clone(&published) };
     let started =
-        spawn_startup_runner_with(mock, clock, timeouts, true, Some("7"), |_log| blocks).await;
+        spawn_startup_runner_with(mock, clock, timeouts, Some(2), Some("7"), |_log| blocks).await;
 
     let proposed = park_until(|| {
         let signed = !published.lock().expect("published blocks").is_empty();
@@ -2788,6 +2808,427 @@ async fn test_proposal_before_startup_prepare_with_a_matching_fee_has_no_penalty
 
 fn local_pk_public(bytes: &[u8; 48]) -> PublicKey {
     PublicKey::from_bytes(bytes).expect("pubkey bytes")
+}
+
+// --- #1062: proposer preparation before the first proposal after a late start ---
+
+/// The DevNet start of #1062: rvc attached 6,010 ms into slot 2.
+const LATE_START_MS: u64 = 6_010;
+
+/// Most 1 ms steps of one late-start wait: one and a half slots.
+const LATE_START_WAIT_STEPS: u64 = 18_000;
+
+/// The start of the WARN for an early prepare POST that failed.
+const EARLY_PREPARE_FAILED: &str = "Proposer preparation before the first proposal failed";
+
+/// The start of the WARN for an early prepare POST that reached its bound.
+const EARLY_PREPARE_TIMED_OUT: &str = "Proposer preparation before the first proposal timed out";
+
+/// The beacon-node calls of a boot, in call order: "prepare" when the mock
+/// answers a prepare POST, and "produce" when a block request comes.
+type OrderLog = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+/// A slot clock `LATE_START_MS` into slot 2: a start past genesis.
+fn late_start_clock() -> Arc<MockSlotClock> {
+    let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
+    clock.set_slot_with_offset_ms(2, LATE_START_MS);
+    clock
+}
+
+/// Boots `run` and the runner task on `clock`, as
+/// [`spawn_startup_runner_with`] does. The mock answers the first
+/// `failures` prepare POSTs with 503, and each later one with `Ok`. The
+/// prepare handler and the block beacon write to the returned order log.
+async fn boot_logged(
+    mock: bn_manager::MockBeaconNodeClient,
+    clock: Arc<MockSlotClock>,
+    timeouts: OperationTimeouts,
+    duty: Option<Slot>,
+    index: Option<&'static str>,
+    failures: usize,
+) -> (StartupFeeRun, OrderLog) {
+    let order = OrderLog::default();
+    let answered = AtomicUsize::new(0);
+    let mock = mock.with_prepare_beacon_proposer({
+        let order = Arc::clone(&order);
+        move |_preparations| {
+            order.lock().expect("order log").push("prepare");
+            if answered.fetch_add(1, Ordering::SeqCst) < failures {
+                Err(beacon::BeaconError::ApiError { status: 503, message: "unavailable".into() })
+            } else {
+                Ok(())
+            }
+        }
+    });
+    let blocks = {
+        let order = Arc::clone(&order);
+        move |_log| StartupOrderBlockBeacon { log: order }
+    };
+    let started = spawn_startup_runner_with(mock, clock, timeouts, duty, index, blocks).await;
+    (started, order)
+}
+
+/// Whether `order` has a block request.
+fn produced(order: &OrderLog) -> bool {
+    order.lock().expect("order log").contains(&"produce")
+}
+
+/// The calls in `order` up to and including the first block request.
+fn up_to_first_produce(order: &OrderLog) -> Vec<&'static str> {
+    let order = order.lock().expect("order log");
+    let end = order.iter().position(|call| *call == "produce").map_or(order.len(), |at| at + 1);
+    order[..end].to_vec()
+}
+
+/// The index and the fee recipient of each preparation in one prepare POST.
+fn preparations_of(post: &[beacon::ProposerPreparation]) -> Vec<(String, String)> {
+    post.iter().map(|p| (p.validator_index.clone(), p.fee_recipient.clone())).collect()
+}
+
+/// Each prepare POST that the mock answered, as [`preparations_of`] gives it.
+fn prepare_posts(mock: &bn_manager::MockBeaconNodeClient) -> Vec<Vec<(String, String)>> {
+    mock.prepare_beacon_proposer_calls().iter().map(Vec::as_slice).map(preparations_of).collect()
+}
+
+/// Validator 7 with its configured fee recipient, as one prepare POST
+/// carries it.
+fn validator_seven() -> Vec<(String, String)> {
+    vec![("7".to_string(), fee_hex(&[0xff; 20]))]
+}
+
+/// The WARN events in `capture` that start with `prefix`.
+fn warns_with(capture: &BoundaryCapture, prefix: &str) -> Vec<String> {
+    let warns = capture.warns.lock();
+    warns
+        .iter()
+        .filter(|(_, warn)| warn.starts_with(prefix))
+        .map(|(_, warn)| warn.clone())
+        .collect()
+}
+
+/// #1062 AC1 and AC2. The DevNet run attached 6,010 ms into slot 2, and
+/// validator 7 proposed that slot. The beacon node must answer a prepare
+/// POST with validator 7's configured fee recipient before the block
+/// request of slot 2 comes. Before the fix, the runner sent the first
+/// prepare POST after the phases of slot 2, so the block request came
+/// first.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn late_start_prepares_before_the_first_local_proposal() {
+    let _metrics = m2_metric_lock().await;
+    let clock = late_start_clock();
+    let (started, order) = boot_logged(
+        retirement_beacon_base(),
+        Arc::clone(&clock),
+        fast_timeouts(),
+        Some(2),
+        Some("7"),
+        0,
+    )
+    .await;
+
+    let proposed = park_for(Some(&clock), LATE_START_WAIT_STEPS, || produced(&order)).await;
+    let calls = up_to_first_produce(&order);
+    let proposed_in = clock.current_slot().ok();
+    let posts = prepare_posts(&started.mock);
+    shut_down_both(started).await;
+
+    assert!(proposed.is_some(), "The slot loop must request the block of slot 2.");
+    assert_eq!(
+        calls,
+        ["prepare", "produce"],
+        "The beacon node must answer one prepare POST before the block request of slot 2. \
+         Calls: {calls:?}."
+    );
+    assert_eq!(proposed_in, Some(2), "The block request must come in slot 2.");
+    assert_eq!(
+        posts.first(),
+        Some(&validator_seven()),
+        "The first prepare POST must carry validator 7 with its configured fee recipient."
+    );
+}
+
+/// #1062: the early prepare POST of a late start answers 503. The slot
+/// loop must log one WARN and still request the block of slot 2. The
+/// runner's pass after the phases of slot 2 must send the preparation
+/// again, with validator 7's configured fee recipient.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn late_start_proposes_after_a_failed_early_prepare() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let _metrics = m2_metric_lock().await;
+    let capture = BoundaryCapture::default();
+    let subscriber = tracing_subscriber::registry::Registry::default().with(capture.clone());
+    let _default = tracing::subscriber::set_default(subscriber);
+    let clock = late_start_clock();
+    let (started, order) = boot_logged(
+        retirement_beacon_base(),
+        Arc::clone(&clock),
+        fast_timeouts(),
+        Some(2),
+        Some("7"),
+        1,
+    )
+    .await;
+    let mock = Arc::clone(&started.mock);
+
+    let proposed = park_for(Some(&clock), LATE_START_WAIT_STEPS, || produced(&order)).await;
+    let calls = up_to_first_produce(&order);
+    let resent = park_for(Some(&clock), LATE_START_WAIT_STEPS, || {
+        mock.prepare_beacon_proposer_calls().len() >= 2
+    })
+    .await;
+    let posts = prepare_posts(&mock);
+    shut_down_both(started).await;
+    let warns = warns_with(&capture, EARLY_PREPARE_FAILED);
+
+    assert!(proposed.is_some(), "The slot loop must request the block of slot 2.");
+    assert_eq!(
+        calls,
+        ["prepare", "produce"],
+        "The failed prepare POST must come before the block request of slot 2. Calls: {calls:?}."
+    );
+    assert_eq!(warns.len(), 1, "The failed early POST must log one WARN. WARN events: {warns:?}.");
+    assert!(resent.is_some(), "The runner must send the preparation again after slot 2.");
+    assert_eq!(
+        posts,
+        [validator_seven(), validator_seven()],
+        "The failed POST and the runner's POST must both carry validator 7 with its configured \
+         fee recipient."
+    );
+}
+
+/// #1062: the mock holds the first prepare POST for one hour. The early
+/// POST of a late start then reaches its bound. The bound is the
+/// pre-proposal deadline here, because the preparation timeout is longer.
+/// The prepare request must reach the beacon node before the block request
+/// of slot 2. The slot loop must log one WARN and request the block no
+/// later than the bound after the start. The held POST must not finish,
+/// and the runner's pass after the phases of slot 2 must send the
+/// preparation again.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn late_start_proposes_when_the_early_prepare_times_out() {
+    use bn_manager::MockMethod;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    const HOLD: Duration = Duration::from_secs(3_600);
+    // The test sees the block request at most one wait step late.
+    const STEP: Duration = Duration::from_millis(1);
+
+    let _metrics = m2_metric_lock().await;
+    let capture = BoundaryCapture::default();
+    let subscriber = tracing_subscriber::registry::Registry::default().with(capture.clone());
+    let _default = tracing::subscriber::set_default(subscriber);
+    let mut timeouts = fast_timeouts();
+    timeouts.preparation = 2 * HOLD;
+    let bound = DEFAULT_PRE_PROPOSAL_DEADLINE;
+    let clock = late_start_clock();
+    let mock = retirement_beacon_base().with_call_delays(MockMethod::PrepareBeaconProposer, [HOLD]);
+    let start = tokio::time::Instant::now();
+    let (started, order) =
+        boot_logged(mock, Arc::clone(&clock), timeouts, Some(2), Some("7"), 0).await;
+    let mock = Arc::clone(&started.mock);
+    let requests_until = |until: tokio::time::Instant| {
+        let stamps = mock.call_stamps();
+        let prepare = |stamp: &&bn_manager::MockCallStamp| {
+            stamp.method == MockMethod::PrepareBeaconProposer && stamp.at <= until
+        };
+        stamps.iter().filter(prepare).count()
+    };
+
+    let proposed = park_for(Some(&clock), LATE_START_WAIT_STEPS, || produced(&order))
+        .await
+        .expect("The slot loop must request the block of slot 2.");
+    let requests_first = requests_until(proposed);
+    let answered_first = mock.prepare_beacon_proposer_calls().len();
+    let resent = park_for(Some(&clock), LATE_START_WAIT_STEPS, || {
+        !mock.prepare_beacon_proposer_calls().is_empty()
+    })
+    .await;
+    let posts = prepare_posts(&mock);
+    shut_down_both(started).await;
+    let warns = warns_with(&capture, EARLY_PREPARE_TIMED_OUT);
+
+    assert_eq!(
+        requests_first, 1,
+        "One prepare request must reach the beacon node before the block request of slot 2."
+    );
+    let waited = proposed - start;
+    assert!(
+        waited <= bound + STEP,
+        "The block request must come no later than the {bound:?} bound after the start. It came \
+         {waited:?} after the start."
+    );
+    assert_eq!(
+        answered_first, 0,
+        "The held prepare POST must not finish before the block request."
+    );
+    assert_eq!(
+        warns.len(),
+        1,
+        "The early POST at its bound must log one WARN. WARN events: {warns:?}."
+    );
+    assert!(resent.is_some(), "The runner must send the preparation again after slot 2.");
+    assert_eq!(
+        posts,
+        [validator_seven()],
+        "Only the runner's prepare POST must finish, with validator 7 and its configured fee \
+         recipient."
+    );
+}
+
+/// #1062 AC3 guard: a late start 6,010 ms into slot 2, where no local key
+/// proposes. Validator 7 proposes slot 3. Slot 2 must send no prepare POST
+/// before its block phase, so each prepare span must open in a runner
+/// pass. Slot 3 is not the first processed slot, so it sends no
+/// preparation of its own: the block request of slot 3 must come after the
+/// one prepare POST of the runner's slot-2 pass.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn late_start_without_a_local_proposal_sends_no_prepare_before_the_block_phase() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let _metrics = m2_metric_lock().await;
+    let capture = BoundaryCapture::default();
+    let subscriber = tracing_subscriber::registry::Registry::default().with(capture.clone());
+    let _default = tracing::subscriber::set_default(subscriber);
+    let clock = late_start_clock();
+    let (started, order) = boot_logged(
+        retirement_beacon_base(),
+        Arc::clone(&clock),
+        fast_timeouts(),
+        Some(3),
+        Some("7"),
+        0,
+    )
+    .await;
+
+    let proposed = park_for(Some(&clock), LATE_START_WAIT_STEPS, || produced(&order)).await;
+    let calls = up_to_first_produce(&order);
+    let proposed_in = clock.current_slot().ok();
+    shut_down_both(started).await;
+    let writers: Vec<Option<Slot>> = capture
+        .spans
+        .lock()
+        .iter()
+        .filter(|(name, _)| *name == "orchestrator.prepare_proposers")
+        .map(|(_, pass)| *pass)
+        .collect();
+
+    assert!(proposed.is_some(), "The slot loop must request the block of slot 3.");
+    assert_eq!(proposed_in, Some(3), "The block request must come in slot 3.");
+    assert_eq!(
+        writers,
+        [Some(2)],
+        "The runner's slot-2 pass must send the only prepare POST. The pass slot of each \
+         prepare span: {writers:?}."
+    );
+    assert_eq!(
+        calls,
+        ["prepare", "produce"],
+        "The block request of slot 3 must come after the one prepare POST of the slot-2 pass. \
+         Calls: {calls:?}."
+    );
+}
+
+/// #1062 AC4 guard: a start 50 ms before genesis, with validator 7's
+/// proposal at slot 0. The runner's pre-genesis pass must send the epoch-0
+/// preparation, and slot 0 must add no prepare POST before its block
+/// request. `runner_prepares_epoch_zero_before_genesis` and
+/// `runner_prepares_epoch_zero_before_genesis_from_run` cover the
+/// pre-genesis pass itself.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn pre_genesis_start_adds_no_prepare_before_the_slot_zero_proposal() {
+    let _metrics = m2_metric_lock().await;
+    let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
+    clock.set_current_time_ms(TEST_GENESIS_TIME * 1_000 - 50);
+    let (started, order) = boot_logged(
+        retirement_beacon_base(),
+        Arc::clone(&clock),
+        fast_timeouts(),
+        Some(0),
+        Some("7"),
+        0,
+    )
+    .await;
+
+    let proposed = park_for(Some(&clock), LATE_START_WAIT_STEPS, || produced(&order)).await;
+    let calls = up_to_first_produce(&order);
+    let proposed_in = clock.current_slot().ok();
+    let posts = prepare_posts(&started.mock);
+    shut_down_both(started).await;
+
+    assert!(proposed.is_some(), "The slot loop must request the block of slot 0.");
+    assert_eq!(proposed_in, Some(0), "The block request must come in slot 0.");
+    assert_eq!(
+        calls,
+        ["prepare", "produce"],
+        "The pre-genesis pass must send the only prepare POST before the block request of slot \
+         0. Calls: {calls:?}."
+    );
+    assert_eq!(
+        posts,
+        [validator_seven()],
+        "The pre-genesis prepare POST must carry validator 7 with its configured fee recipient."
+    );
+}
+
+/// #1062: a late start 6,010 ms into slot 2, where validator 7 proposes and
+/// has no index yet. The early POST finds no index and sends nothing, and
+/// the slot loop still requests the block of slot 2. The runner's slot-2
+/// pass also finds no index. The index then resolves, and the runner's
+/// slot-3 pass must send the preparation with validator 7's configured fee
+/// recipient: the index path of the runner does not change.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn late_start_with_no_index_proposes_and_prepares_once_the_index_resolves() {
+    use bn_manager::MockMethod;
+
+    let _metrics = m2_metric_lock().await;
+    let clock = late_start_clock();
+    let (started, order) = boot_logged(
+        retirement_beacon_base(),
+        Arc::clone(&clock),
+        fast_timeouts(),
+        Some(2),
+        None,
+        0,
+    )
+    .await;
+    let mock = Arc::clone(&started.mock);
+    let prepare_requests = || {
+        let stamps = mock.call_stamps();
+        stamps.iter().filter(|stamp| stamp.method == MockMethod::PrepareBeaconProposer).count()
+    };
+
+    let proposed = park_for(Some(&clock), LATE_START_WAIT_STEPS, || produced(&order)).await;
+    // The registration step runs after PrepareProposers in the same pass.
+    let slot_two_pass = park_for(Some(&clock), LATE_START_WAIT_STEPS, || {
+        !mock.register_validators_calls().is_empty()
+    })
+    .await;
+    let pass_slot = clock.current_slot().ok();
+    let requests_with_no_index = prepare_requests();
+    started.registry.write().insert(started.local_pk, "7".to_string());
+    let prepared = park_for(Some(&clock), LATE_START_WAIT_STEPS, || {
+        !mock.prepare_beacon_proposer_calls().is_empty()
+    })
+    .await;
+    let prepared_in = clock.current_slot().ok();
+    let posts = prepare_posts(&mock);
+    shut_down_both(started).await;
+
+    assert!(proposed.is_some(), "With no index, the slot loop must request the block of slot 2.");
+    assert!(slot_two_pass.is_some(), "The runner's slot-2 pass must end its registration step.");
+    assert_eq!(pass_slot, Some(2), "The registration step must end in slot 2.");
+    assert_eq!(
+        requests_with_no_index, 0,
+        "With no index, no prepare request must reach the beacon node."
+    );
+    assert!(prepared.is_some(), "The runner must send the preparation after the index resolves.");
+    assert_eq!(prepared_in, Some(3), "The runner's slot-3 pass must send the preparation.");
+    assert_eq!(
+        posts,
+        [validator_seven()],
+        "The prepare POST must carry validator 7 with its configured fee recipient."
+    );
 }
 
 // --- W4-E3a: a failed boundary step retries at the next processed slot ---

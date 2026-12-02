@@ -388,3 +388,7 @@ After Gloas, rvc again sends `prepare_beacon_proposer` in each epoch. When build
 ## Validators file: a per-key zero `fee_recipient` fails startup and reload
 
 Startup now refuses a `[[validators]]` row with `fee_recipient = "0x0000000000000000000000000000000000000000"`. The error is `validator 0x<pubkey> in <path>: fee_recipient is the zero address (0x0000000000000000000000000000000000000000), which sends the EL fees and MEV rewards of this validator to the burn address.`, followed by the fix steps. A reload of the validators file refuses the same row and keeps the old values. If your file has such a row, set a real address or remove the `fee_recipient` line from that row (#1060).
+
+## Start past genesis: `prepare_beacon_proposer` before the first local proposal
+
+After a start past genesis, rvc now sends `prepare_beacon_proposer` before the block phase of the first processed slot, when a local key proposes in that slot. Thus the beacon node can use the configured fee recipient for that block (#1062). Before this fix, the first preparation went out only after the first slot, and a proposal in that slot could use the default fee recipient of the beacon node. rvc waits at most 1 s for this POST by default. If the POST fails or times out, or if the key has no validator index yet, rvc logs the result and continues to the block phase.
