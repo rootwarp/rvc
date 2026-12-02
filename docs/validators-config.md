@@ -85,7 +85,7 @@ There is no `block_selection_mode` key under `[defaults]`. The CLI flag `--block
 | Key | Type | Required | Default if omitted | Notes |
 |---|---|---|---|---|
 | `pubkey` | string | **yes** | — | 48-byte BLS pubkey hex, `0x` prefix optional. Used as the table key for lookups (all HTTP/Rust APIs address validators by this value). |
-| `fee_recipient` | string | no | inherits `[defaults].fee_recipient` | Same format/validation as above. |
+| `fee_recipient` | string | no | inherits `[defaults].fee_recipient` | Same format/validation as above. Startup and reload refuse the zero address, and the error names the row pubkey. |
 | `gas_limit` | integer | no | inherits `[defaults].gas_limit` | |
 | `builder_proposals` | bool | no | `false` | Whether this validator opts in to builder (MEV-boost) block production at all. No global default — off unless explicitly enabled per validator. See [Builder flag, boost, and what the relay keeps](#builder-flag-boost-and-what-the-relay-keeps). |
 | `builder_boost_factor` | integer | no | `100` | Weight applied to a blinded block when beacon nodes are ranked against each other. A local block keeps its raw value. `0` ranks every local block above every blinded block. `u64::MAX` ranks every blinded block above every local block. |

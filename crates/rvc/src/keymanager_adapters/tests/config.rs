@@ -303,6 +303,8 @@ fn test_config_persistence_concurrent_writes() {
             let pk = test_pubkey(i);
             let mut fr = [0u8; 20];
             fr[0] = i;
+            // A load refuses a zero per-key fee recipient (#1060).
+            fr[19] = 1;
             adapter.set_fee_recipient(&pk, fr).unwrap();
             adapter.set_gas_limit(&pk, 30_000_000 + i as u64 * 1_000_000).unwrap();
         }));

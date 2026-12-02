@@ -384,3 +384,7 @@ After Gloas, rvc needs a beacon node that serves `POST /eth/v4/validator/blocks/
 ## Gloas: `prepare_beacon_proposer` and `register_validator` continue after the fork
 
 After Gloas, rvc again sends `prepare_beacon_proposer` in each epoch. When builder registration is on, it also sends `register_validator` in each epoch. rvc sends these calls in addition to the proposer preferences. The Beacon API deprecates both calls from Gloas, and beacon-node support for them is optional after Gloas. A Lighthouse beacon node still uses this data for the fee recipient of a local payload. Before this fix, the beacon node used a junk fee recipient for rvc proposals after Gloas, and the execution fees of those blocks went to that address (#1053).
+
+## Validators file: a per-key zero `fee_recipient` fails startup and reload
+
+Startup now refuses a `[[validators]]` row with `fee_recipient = "0x0000000000000000000000000000000000000000"`. The error is `validator 0x<pubkey> in <path>: fee_recipient is the zero address (0x0000000000000000000000000000000000000000), which sends the EL fees and MEV rewards of this validator to the burn address.`, followed by the fix steps. A reload of the validators file refuses the same row and keeps the old values. If your file has such a row, set a real address or remove the `fee_recipient` line from that row (#1060).

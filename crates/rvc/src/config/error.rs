@@ -178,6 +178,26 @@ pub enum ConfigError {
     )]
     ZeroFeeRecipient,
 
+    /// A `[[validators]]` row sets `fee_recipient` to the zero address.
+    ///
+    /// Boot refuses the validators file. `pubkey` names the row. A zero
+    /// `[defaults]` value stays [`ConfigError::ZeroFeeRecipient`].
+    #[error(
+        "validator {} in {}: fee_recipient is the zero address \
+         (0x0000000000000000000000000000000000000000), which sends the EL fees \
+         and MEV rewards of this validator to the burn address. \
+         Set a non-zero fee_recipient in that [[validators]] row, or remove \
+         fee_recipient from the row to use [defaults] fee_recipient.",
+        pubkey_hex(.pubkey),
+        .file.display()
+    )]
+    ZeroValidatorFeeRecipient {
+        /// Pubkey of the `[[validators]]` row.
+        pubkey: [u8; 48],
+        /// Validators file that holds the row.
+        file: PathBuf,
+    },
+
     /// The validators config file exists and has no content.
     ///
     /// Boot refuses it. Recover from `validators.toml.rejected` by editing
@@ -241,6 +261,11 @@ fn classified_to_config(
         path,
         kind: classified.kind,
     }
+}
+
+/// Full `0x` hex of a validator pubkey, as the validators file writes it.
+fn pubkey_hex(pubkey: &[u8; 48]) -> String {
+    format!("0x{}", hex::encode(pubkey))
 }
 
 fn file_location(file: Option<&PathBuf>) -> String {

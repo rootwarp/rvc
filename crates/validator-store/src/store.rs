@@ -61,8 +61,11 @@ fn parse_hex_bytes<const N: usize>(s: &str) -> Result<[u8; N], ValidatorStoreErr
     bytes.try_into().map_err(|_| ValidatorStoreError::Config(format!("expected {N} bytes")))
 }
 
+/// The zero address. A fee recipient with this value burns the fees.
+const ZERO_ADDRESS: [u8; 20] = [0u8; 20];
+
 /// Fallback fee recipient when `[defaults]` omits `fee_recipient` (zero address).
-const DEFAULT_FEE_RECIPIENT: [u8; 20] = [0u8; 20];
+const DEFAULT_FEE_RECIPIENT: [u8; 20] = ZERO_ADDRESS;
 
 /// Fallback gas limit when `[defaults]` omits `gas_limit`.
 const DEFAULT_GAS_LIMIT: u64 = 30_000_000;
@@ -1205,9 +1208,10 @@ impl ValidatorStore {
 
     /// Re-read the validators file and merge it into the live store.
     ///
-    /// A parse error (the path RV-5.1 uses for an unknown key), or a missing
-    /// or zero `[defaults] fee_recipient`, returns before any write and
-    /// before the post-parse test hook. On success, a pubkey absent from the
+    /// A parse error (the path RV-5.1 uses for an unknown key), a zero
+    /// `fee_recipient` in a `[[validators]]` row, or a missing or zero
+    /// `[defaults] fee_recipient`, returns before any write and before the
+    /// post-parse test hook. On success, a pubkey absent from the
     /// file keeps its URL ownership and its live URL values. A pubkey the
     /// file contains keeps each owned field whose file value equals that
     /// field's `durable` baseline (the live value stays the URL value,
@@ -1237,7 +1241,7 @@ impl ValidatorStore {
             warn!(path = %path.display(), error = %e, "config parse error");
             e
         })?;
-        if new_defaults.fee_recipient == [0u8; 20] {
+        if new_defaults.fee_recipient == ZERO_ADDRESS {
             let err = ValidatorStoreError::ZeroDefaultFeeRecipient;
             warn!(path = %path.display(), error = %err, "config reload refused");
             return Err(err);
@@ -1377,7 +1381,7 @@ fn parse_validator(v: &TomlValidator) -> Result<ValidatorConfig, ValidatorStoreE
     let pubkey: [u8; 48] = eth_types::canonical::pubkey_hex::parse_pubkey_hex(&v.pubkey)
         .map(|pk| *pk.as_bytes())
         .map_err(|e| ValidatorStoreError::Config(e.to_string()))?;
-    let fee_recipient = v.fee_recipient.as_ref().map(|s| parse_hex_bytes(s)).transpose()?;
+    let fee_recipient = parse_row_fee_recipient(pubkey, v.fee_recipient.as_deref())?;
     let graffiti = v.graffiti.as_ref().map(|s| parse_graffiti(s));
 
     let config = ValidatorConfig {
@@ -1398,6 +1402,24 @@ fn parse_validator(v: &TomlValidator) -> Result<ValidatorConfig, ValidatorStoreE
     }
     ensure_config_toml_bounds(&config)?;
     Ok(config)
+}
+
+/// Parse the `fee_recipient` of the `[[validators]]` row of `pubkey`.
+///
+/// Load and reload both come here. The zero address is refused with an error
+/// that names the row, so no row can send its fees to the burn address.
+fn parse_row_fee_recipient(
+    pubkey: [u8; 48],
+    raw: Option<&str>,
+) -> Result<Option<[u8; 20]>, ValidatorStoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let fee_recipient: [u8; 20] = parse_hex_bytes(raw)?;
+    if fee_recipient == ZERO_ADDRESS {
+        return Err(ValidatorStoreError::ZeroValidatorFeeRecipient { pubkey });
+    }
+    Ok(Some(fee_recipient))
 }
 
 /// Truncate to 32 bytes and zero-pad. Used by the validators file and `--graffiti`.
@@ -6949,6 +6971,147 @@ builder_boost_factor = 175
         store.reload_config().unwrap();
         assert_eq!(store.default_fee_recipient(), nonzero);
         assert_ne!(store.default_fee_recipient(), [0u8; 20]);
+    }
+
+    /// The zero address with and without `0x`. `parse_hex_bytes` accepts both.
+    const ZERO_FEE_SPELLINGS: [&str; 2] =
+        ["0x0000000000000000000000000000000000000000", "0000000000000000000000000000000000000000"];
+
+    /// One `[[validators]]` row. `fee` is the raw `fee_recipient` text.
+    fn fee_row(pubkey: [u8; 48], fee: Option<&str>) -> String {
+        let fee = fee.map(|fee| format!("fee_recipient = \"{fee}\"\n")).unwrap_or_default();
+        format!("\n[[validators]]\npubkey = \"0x{}\"\n{fee}", hex::encode(pubkey))
+    }
+
+    fn fee_hex(fee: [u8; 20]) -> String {
+        format!("0x{}", hex::encode(fee))
+    }
+
+    /// A row with a zero fee recipient fails the load, and the error names that row.
+    ///
+    /// The zero row is the second row, after a row with a non-zero value.
+    #[test]
+    fn load_from_config_refuses_a_per_key_zero_fee_recipient() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let (kept, zero) = (test_pubkey(1), test_pubkey(2));
+        for spelling in ZERO_FEE_SPELLINGS {
+            let body = format!(
+                "{}{}{}",
+                fee_defaults(test_fee_recipient(1)),
+                fee_row(kept, Some(&fee_hex(test_fee_recipient(3)))),
+                fee_row(zero, Some(spelling)),
+            );
+            std::fs::write(&path, body).unwrap();
+            let err = match ValidatorStore::load_from_config(&path) {
+                Err(err) => err,
+                Ok(store) => panic!(
+                    "the load must refuse the zero fee recipient {spelling}; \
+                     the key resolves to {}",
+                    fee_hex(store.effective_fee_recipient(&zero))
+                ),
+            };
+            assert!(
+                matches!(err, ValidatorStoreError::ZeroValidatorFeeRecipient { pubkey } if pubkey == zero),
+                "the error must name the zero row ({spelling}): {err:?}"
+            );
+            let shown = err.to_string();
+            assert!(shown.contains(&format!("0x{}", hex::encode(zero))), "{shown}");
+            assert!(shown.contains(ZERO_FEE_SPELLINGS[0]), "{shown}");
+            assert!(!shown.contains(&hex::encode(kept)), "the error names another row: {shown}");
+        }
+    }
+
+    /// A non-zero row value and an absent row value both load.
+    ///
+    /// One past the zero address is a real address. No row resolves to the
+    /// zero address after the load.
+    #[test]
+    fn load_from_config_keeps_non_zero_and_absent_per_key_fee_recipients() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let (custom, low, inherit) = (test_pubkey(1), test_pubkey(2), test_pubkey(3));
+        let mut one_past_zero = [0u8; 20];
+        one_past_zero[19] = 1;
+        let body = format!(
+            "{}{}{}{}",
+            fee_defaults(test_fee_recipient(1)),
+            fee_row(custom, Some(&fee_hex(test_fee_recipient(3)))),
+            fee_row(low, Some(&hex::encode(one_past_zero))),
+            fee_row(inherit, None),
+        );
+        std::fs::write(&path, body).unwrap();
+        let store = ValidatorStore::load_from_config(&path).expect("non-zero rows must load");
+        assert_eq!(store.effective_fee_recipient(&custom), test_fee_recipient(3));
+        assert_eq!(store.effective_fee_recipient(&low), one_past_zero);
+        assert_eq!(store.get_config(&inherit).unwrap().fee_recipient, None);
+        assert_eq!(store.effective_fee_recipient(&inherit), test_fee_recipient(1));
+        for pubkey in [custom, low, inherit] {
+            assert_ne!(
+                store.effective_fee_recipient(&pubkey),
+                [0u8; 20],
+                "a loaded key must not resolve to the zero address"
+            );
+        }
+    }
+
+    /// A reload with a zero row fee is refused before the hook and the write.
+    ///
+    /// The key keeps its old non-zero fee. The new row and the new default
+    /// in the same file do not apply.
+    #[test]
+    fn a_reload_with_a_per_key_zero_fee_recipient_is_refused() {
+        let _clear = ClearHooks;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let (pk, added) = (test_pubkey(1), test_pubkey(2));
+        let old_fee = test_fee_recipient(4);
+        std::fs::write(
+            &path,
+            format!(
+                "{}{}",
+                fee_defaults(test_fee_recipient(1)),
+                fee_row(pk, Some(&fee_hex(old_fee)))
+            ),
+        )
+        .unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        let gen = store.validator_generation(&pk);
+        let next_gen = store.state.read().next_validator_gen;
+        let fired = reload_hook_flag();
+
+        for spelling in ZERO_FEE_SPELLINGS {
+            std::fs::write(
+                &path,
+                format!(
+                    "{}{}{}",
+                    fee_defaults(test_fee_recipient(9)),
+                    fee_row(added, None),
+                    fee_row(pk, Some(spelling)),
+                ),
+            )
+            .unwrap();
+            let result = store.reload_config();
+            assert!(
+                matches!(&result, Err(ValidatorStoreError::ZeroValidatorFeeRecipient { pubkey }) if *pubkey == pk),
+                "the reload must refuse the zero fee recipient {spelling}: {result:?}; \
+                 the key resolves to {}",
+                fee_hex(store.effective_fee_recipient(&pk))
+            );
+            assert!(
+                !fired.load(std::sync::atomic::Ordering::SeqCst),
+                "the post-parse hook must not run on a refused reload"
+            );
+            assert_eq!(store.effective_fee_recipient(&pk), old_fee, "the old fee must stay");
+            assert_ne!(store.effective_fee_recipient(&pk), [0u8; 20]);
+            assert_eq!(store.default_fee_recipient(), test_fee_recipient(1));
+            assert!(store.get_config(&added).is_none(), "a refused reload must not add a row");
+            assert_eq!(store.validator_generation(&pk), gen);
+            assert_eq!(store.state.read().next_validator_gen, next_gen);
+            let state = store.state.read();
+            assert!(state.url_owned.is_empty());
+            assert_eq!(state.remote_defaults, RemoteDefaults::default());
+        }
     }
 
     /// Every optional field, and a URL overlay, survives `disk_toml` and `snapshot_toml`.

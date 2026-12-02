@@ -58,8 +58,9 @@ fn run_after_load_hook(
 ///
 /// [`ValidatorStoreError::TomlParse`] is re-parsed from `raw` and passed
 /// through [`parse_error`], so boot names the file and drops the source line.
-/// Every other store error stays [`ConfigError::ValidatorStoreError`] and is
-/// prefixed with the path.
+/// A zero row fee recipient becomes [`ConfigError::ZeroValidatorFeeRecipient`]
+/// with the row pubkey and the path. Every other store error stays
+/// [`ConfigError::ValidatorStoreError`] and is prefixed with the path.
 fn validator_store_config_error(err: ValidatorStoreError, raw: &str, path: &Path) -> ConfigError {
     match err {
         ValidatorStoreError::TomlParse(_) => match validators_file_de_error(raw) {
@@ -69,6 +70,9 @@ fn validator_store_config_error(err: ValidatorStoreError, raw: &str, path: &Path
                 path.display()
             )),
         },
+        ValidatorStoreError::ZeroValidatorFeeRecipient { pubkey } => {
+            ConfigError::ZeroValidatorFeeRecipient { pubkey, file: path.to_path_buf() }
+        }
         other => ConfigError::ValidatorStoreError(format!("{}: {other}", path.display())),
     }
 }
@@ -522,7 +526,9 @@ fn open_doppelganger_holds(
 ) -> Result<HashSet<[u8; 48]>, String> {
     // `load_from_config` returns a sanitized [`ValidatorStoreError`]. `%err`
     // below is that Display: it names an unknown key and does not quote the
-    // source line. A parse failure still fails closed (`force_all`).
+    // source line. A parse failure still fails closed (`force_all`). A zero
+    // row fee recipient also fails closed here. Boot then refuses the file in
+    // `build_validator_store`.
     let store = ValidatorStore::load_from_config(path).map_err(|e| e.to_string())?;
     let mut open = HashSet::new();
     for pubkey in pubkey_map.read().keys() {
@@ -1210,7 +1216,8 @@ impl ServiceBuilder {
     /// is empty or whitespace. Returns [`ConfigError::ZeroFeeRecipient`] if the
     /// effective default fee recipient is the zero address. Operators must set
     /// a non-zero address in the validators config file passed via
-    /// `--validators-config`.
+    /// `--validators-config`. Returns [`ConfigError::ZeroValidatorFeeRecipient`]
+    /// if a `[[validators]]` row sets `fee_recipient` to the zero address.
     ///
     /// `--block-selection-mode` and the top-level TOML key `block_selection_mode`
     /// become the store's global default after builder settings apply. A
@@ -3110,6 +3117,111 @@ mod tests {
         );
     }
 
+    const ZERO_ADDRESS_HEX: &str = "0x0000000000000000000000000000000000000000";
+
+    /// A validators file with a non-zero default and the given `(pubkey, fee)` rows.
+    fn validators_with_fee_rows(rows: &[([u8; 48], Option<&str>)]) -> String {
+        let mut body = format!("[defaults]\nfee_recipient = \"0x{}\"\n", hex::encode([0xaau8; 20]));
+        for (pubkey, fee) in rows {
+            body.push_str(&format!("\n[[validators]]\npubkey = \"0x{}\"\n", hex::encode(pubkey)));
+            if let Some(fee) = fee {
+                body.push_str(&format!("fee_recipient = \"{fee}\"\n"));
+            }
+        }
+        body
+    }
+
+    /// A zero per-key fee recipient fails boot with a named error (#1060).
+    ///
+    /// The message names the zero address, the row pubkey and the file. It
+    /// does not name the other row.
+    #[test]
+    fn build_validator_store_refuses_a_per_key_zero_fee_recipient() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("validators.toml");
+        let (kept, zero_row) = ([0x11u8; 48], [0x22u8; 48]);
+        let kept_fee = format!("0x{}", hex::encode([0xbbu8; 20]));
+        std::fs::write(
+            &config_path,
+            validators_with_fee_rows(&[
+                (kept, Some(kept_fee.as_str())),
+                (zero_row, Some(ZERO_ADDRESS_HEX)),
+            ]),
+        )
+        .unwrap();
+        let err = match ServiceBuilder::new(create_minimal_config())
+            .build_validator_store(Some(&config_path))
+        {
+            Err(err) => err,
+            Ok(store) => panic!(
+                "boot must refuse a zero per-key fee recipient; the key resolves to 0x{}",
+                hex::encode(store.effective_fee_recipient(&zero_row))
+            ),
+        };
+        assert!(
+            matches!(
+                &err,
+                ConfigError::ZeroValidatorFeeRecipient { pubkey, file }
+                    if *pubkey == zero_row && file == &config_path
+            ),
+            "{err:?}"
+        );
+        let shown = err.to_string();
+        assert!(
+            shown.contains(ZERO_ADDRESS_HEX),
+            "the message must name the zero address: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("0x{}", hex::encode(zero_row))),
+            "the message must name the row pubkey: {shown}"
+        );
+        assert!(
+            shown.contains(&config_path.display().to_string()),
+            "the message must name the validators file: {shown}"
+        );
+        assert!(!shown.contains(&hex::encode(kept)), "the message names another row: {shown}");
+    }
+
+    /// After a boot that the process accepts, no key resolves to the zero address.
+    ///
+    /// Each row is a separate file. A zero row value, with or without `0x`,
+    /// fails boot. A non-zero row value and an absent row value boot.
+    #[test]
+    fn build_validator_store_accepts_no_zero_per_key_fee_recipient() {
+        let pubkey = [0x33u8; 48];
+        let custom = format!("0x{}", hex::encode([0xbbu8; 20]));
+        let bare_zero = "00".repeat(20);
+        let rows = [
+            ("non-zero row value", Some(custom.as_str()), Some([0xbbu8; 20])),
+            ("absent row value", None, Some([0xaau8; 20])),
+            ("zero row value", Some(ZERO_ADDRESS_HEX), None),
+            ("zero row value without 0x", Some(bare_zero.as_str()), None),
+        ];
+        for (label, fee, resolves_to) in rows {
+            let temp_dir = TempDir::new().unwrap();
+            let config_path = temp_dir.path().join("validators.toml");
+            std::fs::write(&config_path, validators_with_fee_rows(&[(pubkey, fee)])).unwrap();
+            let result = ServiceBuilder::new(create_minimal_config())
+                .build_validator_store(Some(&config_path));
+            match (result, resolves_to) {
+                (Ok(store), Some(fee)) => {
+                    let effective = store.effective_fee_recipient(&pubkey);
+                    assert_eq!(effective, fee, "{label}: the key must resolve to its fee");
+                    assert_ne!(effective, [0u8; 20], "{label}: the key resolves to zero");
+                }
+                (Err(err), None) => assert!(
+                    matches!(&err, ConfigError::ZeroValidatorFeeRecipient { pubkey: named, .. } if *named == pubkey),
+                    "{label}: {err:?}"
+                ),
+                (Ok(store), None) => panic!(
+                    "{label}: boot must fail; the key resolves to 0x{}",
+                    hex::encode(store.effective_fee_recipient(&pubkey))
+                ),
+                (Err(err), Some(_)) => panic!("{label}: boot must accept the file: {err:?}"),
+            }
+        }
+    }
+
     /// `enable = false` is an unknown key. Boot names that key and the validators path.
     #[test]
     fn build_validator_store_names_the_validators_file_on_an_unknown_key() {
@@ -3819,6 +3931,68 @@ mod tests {
             .unwrap_err();
         assert!(!err.contains("SECRET"), "pre-read error quotes the file: {err}");
         assert!(!err.contains('\n'), "pre-read error spans lines: {err}");
+    }
+
+    /// A zero per-key fee recipient fails the hold pre-read closed (#1060).
+    ///
+    /// Both keys have recent history, so a normal `register` marks them Safe.
+    /// The pre-read refuses the file, so every loaded key stays Pending. The
+    /// pre-read error names the row. Boot then refuses the same file with
+    /// `ZeroValidatorFeeRecipient`.
+    #[test]
+    #[tracing_test::traced_test]
+    fn per_key_zero_fee_recipient_keeps_every_loaded_key_pending_and_fails_boot() {
+        let gvr = [0x62u8; 32];
+        let (_sk_a, pk_a) = restart_keypair();
+        let (_sk_b, pk_b) = restart_keypair();
+        let paths = restart_paths();
+        write_validators(
+            &paths.validators,
+            &format!(
+                "[[validators]]\npubkey = \"0x{}\"\nfee_recipient = \"{ZERO_ADDRESS_HEX}\"\n",
+                hex::encode(pk_a.to_bytes()),
+            ),
+        );
+        let db = Arc::new(SlashingDb::open_in_memory().unwrap());
+        for pk in [&pk_a, &pk_b] {
+            seed_recent_attestation(&db, pk, &gvr);
+        }
+        let pubkey_map = map_of(&[pk_a.clone(), pk_b.clone()]);
+        let builder = builder_for(&paths, true);
+        let (_enablement, machine) =
+            builder.build_signing_enablement(db, gvr, RESTART_EPOCH, &pubkey_map, false);
+        let machine = machine.expect("doppelganger on");
+        assert_eq!(
+            machine.status(&pk_a),
+            doppelganger::ForwardWindowStatus::Pending,
+            "the key of the zero row must stay Pending"
+        );
+        assert_eq!(
+            machine.status(&pk_b),
+            doppelganger::ForwardWindowStatus::Pending,
+            "a key absent from the refused file must stay Pending"
+        );
+        assert!(logs_contain("cannot read validators file"));
+
+        let pk_a_hex = format!("0x{}", hex::encode(pk_a.to_bytes()));
+        let pre_read = match open_doppelganger_holds(&paths.validators, &pubkey_map, 0) {
+            Err(err) => err,
+            Ok(open) => panic!("the pre-read must refuse the file; open holds: {}", open.len()),
+        };
+        assert!(pre_read.contains(&pk_a_hex), "the pre-read error must name the row: {pre_read}");
+        assert!(pre_read.contains(ZERO_ADDRESS_HEX), "{pre_read}");
+
+        let boot = match builder.build_validator_store(Some(&paths.validators)) {
+            Err(err) => err,
+            Ok(_) => panic!("boot must refuse the zero per-key fee recipient"),
+        };
+        assert!(
+            matches!(
+                &boot,
+                ConfigError::ZeroValidatorFeeRecipient { pubkey, .. } if *pubkey == pk_a.to_bytes()
+            ),
+            "{boot:?}"
+        );
     }
 
     /// Restart of an interrupted import: open hold, recent slashing history.

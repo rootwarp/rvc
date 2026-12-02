@@ -332,7 +332,7 @@ pub enum ValidatorStoreError {
     /// Reload refused a missing or zero `[defaults] fee_recipient`.
     ///
     /// Boot keeps its own check in `ServiceBuilder::build_validator_store`.
-    /// `load_from_config` still accepts the zero address so tests and the
+    /// `load_from_config` still accepts a zero default so tests and the
     /// doppelganger-hold pre-read can open a file that has not been checked.
     #[error(
         "[defaults] fee_recipient is the zero address \
@@ -340,6 +340,25 @@ pub enum ValidatorStoreError {
          reload refuses a missing or zero default fee recipient"
     )]
     ZeroDefaultFeeRecipient,
+    /// A `[[validators]]` row sets `fee_recipient` to the zero address.
+    ///
+    /// Load and reload both refuse the file. Display names the row with the
+    /// full `0x` pubkey, the form that the validators file uses.
+    #[error(
+        "validator {} fee_recipient is the zero address \
+         (0x0000000000000000000000000000000000000000); set a non-zero address \
+         or remove fee_recipient from that [[validators]] row",
+        pubkey_hex(.pubkey)
+    )]
+    ZeroValidatorFeeRecipient {
+        /// Pubkey of the `[[validators]]` row.
+        pubkey: [u8; 48],
+    },
+}
+
+/// Full `0x` hex of a validator pubkey, as the validators file writes it.
+fn pubkey_hex(pubkey: &[u8; 48]) -> String {
+    format!("0x{}", hex::encode(pubkey))
 }
 
 #[cfg(test)]
