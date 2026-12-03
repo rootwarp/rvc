@@ -649,6 +649,15 @@ impl DutyManagementService {
     /// A proof from a sign that is in flight at a store disable or at a
     /// revocation goes into no cache entry and no POST.
     ///
+    /// A duty can wait in the cache for the proof of another owner, for
+    /// example an aggregation duty. After the wait, the duty does not check
+    /// its fence again (#1040). The watch check of each POST covers the wait.
+    /// The per-duty fence and `duties_watch` must read the same revocation
+    /// generation, as in `BnManager`. The caller reads the watch before each
+    /// fence, and the generation only goes up. Thus a revocation during the
+    /// wait also moves the watch, and no POST carries the duty from before
+    /// the revocation.
+    ///
     /// The subscriptions go in POSTs with a maximum of 512 subscriptions in
     /// each POST. A maximum of `SUBSCRIPTION_CHUNKS_IN_FLIGHT` (4) POSTs are
     /// in flight at the same time (RSA B4). Each POST has its own
@@ -2884,6 +2893,190 @@ mod tests {
             f.posts(),
             [vec![("0".to_string(), duty_slot(0).to_string())]],
             "The POST must contain only the duty of the local key 0."
+        );
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // #1040: a subscription that waits for the selection proof of an owner
+    // ──────────────────────────────────────────────────────────────────────────
+
+    use crate::orchestrator::selection_proofs::test_support::{
+        finished_output, join_bounded, spawn_get_or_sign, wait_until, CacheResult, Gate, SignProbe,
+    };
+
+    /// The result of [`pass_behind_an_owner`].
+    struct OwnerWait {
+        /// The result of the subscription call.
+        outcome: Result<(), OrchestratorError>,
+        /// `true` when the call waited for the owner.
+        waited: bool,
+        /// The result of the owner. `None` when the owner did not finish.
+        owner: Option<CacheResult>,
+        /// The proof that the owner signs.
+        proof: crypto::Signature,
+    }
+
+    impl OwnerWait {
+        /// Whether the owner completed with its proof.
+        fn owner_completed(&self) -> bool {
+            matches!(&self.owner, Some(Ok(proof)) if *proof == self.proof)
+        }
+    }
+
+    /// An aggregation owner starts the selection-proof sign of key 0 and
+    /// holds it. Then one subscription call starts for the epoch of the duty
+    /// of key 0. When the call waits for the owner, `during_wait` runs. Then
+    /// the owner completes.
+    async fn pass_behind_an_owner(f: &ManyKeys, during_wait: impl FnOnce()) -> OwnerWait {
+        let gate = Gate::new();
+        let probe = SignProbe::new(&gate);
+        let cache = Arc::clone(&f.service.selection_proofs);
+        let owner = spawn_get_or_sign(&cache, (duty_slot(0), f.keys[0]), probe.sign());
+        assert!(wait_until(|| probe.calls() == 1).await, "The owner must start its sign.");
+        let release = async {
+            let waited = wait_until(|| cache.waiter_registrations() == 1).await;
+            during_wait();
+            gate.open();
+            waited
+        };
+
+        let pass = f.service.submit_committee_subscriptions(SUBSCRIBED_EPOCH);
+        let (outcome, waited) = tokio::join!(pass, release);
+        let handles = [owner];
+        let _ = join_bounded(&handles).await;
+        let [owner] = handles;
+        OwnerWait { outcome, waited, owner: finished_output(owner).await, proof: probe.proof() }
+    }
+
+    /// Whether the accepted set of [`SUBSCRIBED_EPOCH`] holds no subscription.
+    fn accepts_nothing(service: &DutyManagementService) -> bool {
+        let accepted = service.accepted_subscriptions.lock();
+        accepted.get(&SUBSCRIBED_EPOCH).is_none_or(|(_, keys)| keys.is_empty())
+    }
+
+    /// #1040 (from #1038 R1 N1): an aggregation owner holds the
+    /// selection-proof sign of key 0. The subscription of key 0 waits for
+    /// that owner and does not sign. The admission generation moves during
+    /// the wait. Then the owner completes. The call read the duty before the
+    /// move. Thus no POST must carry that assignment, and the accepted set
+    /// must not hold it. The call must return `RevokedInFlight`. Then the
+    /// runner step stays pending (Harper B1). A retry with the duties read
+    /// after the move must POST the assignment one time.
+    ///
+    /// Part 2 does the same revocation on a real `BnManager`. The per-duty
+    /// fence and the revocation watch of the manager read one generation
+    /// counter.
+    ///
+    /// This test passes on the base code of #1040 too. The duty watch of the
+    /// call moves with each per-duty fence, and each POST checks that watch.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_revocation_during_the_wait_for_an_owner_sends_no_stale_subscription() {
+        let f = ManyKeys::new(1, make_config(), Vec::new()).await;
+        let admission = Arc::clone(&f.admission);
+
+        let wait = pass_behind_an_owner(&f, move || {
+            admission.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+
+        assert!(wait.waited, "The subscription must wait for the owner.");
+        assert!(
+            wait.owner_completed(),
+            "The owner must complete with its proof after the move: {:?}",
+            wait.owner
+        );
+        assert!(
+            f.remote.started().is_empty(),
+            "The subscription must not sign. It must use the proof of the owner."
+        );
+        assert!(
+            f.posts().is_empty(),
+            "No POST must carry the assignment of the duty read before the move."
+        );
+        assert!(
+            matches!(
+                wait.outcome,
+                Err(OrchestratorError::Beacon(beacon::BeaconError::RevokedInFlight))
+            ),
+            "The call must return RevokedInFlight. Then the runner step stays pending: {:?}",
+            wait.outcome
+        );
+        assert!(
+            accepts_nothing(&f.service),
+            "The accepted set must not hold the assignment of the duty read before the move."
+        );
+
+        let fetch = f.service.duty_tracker.fetch_duties_for_epoch(SUBSCRIBED_EPOCH).await;
+        fetch.expect("The duty fetch after the move must return the duties.");
+        let retry = f.service.submit_committee_subscriptions(SUBSCRIBED_EPOCH).await;
+
+        assert!(matches!(retry, Ok(())), "The retry must return Ok: {retry:?}");
+        assert_eq!(
+            f.posts(),
+            [vec![("0".to_string(), duty_slot(0).to_string())]],
+            "The retry must POST the assignment of the duty read after the move one time."
+        );
+        assert!(
+            f.remote.started().is_empty(),
+            "The retry must use the cached proof of the owner and must not sign."
+        );
+
+        let mut real = ManyKeys::new(1, make_config(), Vec::new()).await;
+        let config = bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]);
+        let manager = Arc::new(
+            bn_manager::BnManager::new(config).expect("The beacon node manager must start."),
+        );
+        assert!(
+            BeaconNodeClient::duty_fence(manager.as_ref()).is_ok(),
+            "Part 2: before the call, the node must be admitted."
+        );
+        let revoker = Arc::clone(&manager);
+        real.service.beacon = manager as Arc<dyn BeaconNodeClient>;
+
+        let wait = pass_behind_an_owner(&real, move || revoker.testing_revoke_admission(0)).await;
+
+        assert!(wait.waited, "Part 2: the subscription must wait for the owner.");
+        assert!(
+            wait.owner_completed(),
+            "Part 2: the owner must complete with its proof after the revocation: {:?}",
+            wait.owner
+        );
+        assert!(real.remote.started().is_empty(), "Part 2: the subscription must not sign.");
+        assert!(
+            matches!(
+                wait.outcome,
+                Err(OrchestratorError::Beacon(bn_manager::BeaconError::RevokedInFlight))
+            ),
+            "Part 2: the call must return RevokedInFlight: {:?}",
+            wait.outcome
+        );
+        assert!(
+            accepts_nothing(&real.service),
+            "Part 2: the accepted set must not hold the assignment of the duty read before the revocation."
+        );
+    }
+
+    /// Guard for #1040: no revocation occurs during the wait. The
+    /// subscription of key 0 must use the proof of the owner and must not
+    /// sign. The call must POST the assignment of key 0 one time and return
+    /// `Ok`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_subscription_that_waits_for_an_owner_posts_once() {
+        let f = ManyKeys::new(1, make_config(), Vec::new()).await;
+
+        let wait = pass_behind_an_owner(&f, || {}).await;
+
+        assert!(wait.waited, "The subscription must wait for the owner.");
+        assert!(wait.owner_completed(), "The owner must complete with its proof: {:?}", wait.owner);
+        assert!(
+            f.remote.started().is_empty(),
+            "The subscription must not sign. It must use the proof of the owner."
+        );
+        assert!(matches!(wait.outcome, Ok(())), "The call must return Ok: {:?}", wait.outcome);
+        assert_eq!(
+            f.posts(),
+            [vec![("0".to_string(), duty_slot(0).to_string())]],
+            "The call must POST the assignment of key 0 one time."
         );
     }
 }
