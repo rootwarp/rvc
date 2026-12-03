@@ -6310,18 +6310,23 @@ mod tests {
     }
 
     /// W4-D3d2 (fix round 1, F2): a result that is not exit 12 drops the
-    /// keystore lock guard, so a second lock attempt succeeds. The production
-    /// boot test checks that exit 12 keeps the lock.
+    /// keystore lock guard, so a second lock attempt succeeds. The results are
+    /// `Ok` and an error that is not a detection (#1042). The production boot
+    /// test checks that exit 12 keeps the lock.
     #[test]
     fn a_result_that_is_not_exit_12_releases_the_keystore_lock() {
         let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
-        let guard = crate::startup::acquire_keystore_lock(dir.path())
-            .expect("The test must take the keystore lock.");
-        crate::bootstrap::keep_keystore_lock_on_detection(&Ok(()), Some(guard));
-        assert!(
-            crate::startup::acquire_keystore_lock(dir.path()).is_ok(),
-            "A result that is not exit 12 must drop the keystore lock guard."
-        );
+        let failed = crate::bootstrap::BootstrapError::CriticalTaskFailed { task: "test" };
+        for res in [Ok(()), Err(failed)] {
+            let guard = crate::startup::acquire_keystore_lock(dir.path())
+                .expect("The test must take the keystore lock.");
+            crate::bootstrap::keep_keystore_lock_on_detection(&res, Some(guard));
+            assert!(
+                crate::startup::acquire_keystore_lock(dir.path()).is_ok(),
+                "A result that is not exit 12 must drop the keystore lock guard. The result is \
+                 {res:?}."
+            );
+        }
     }
 
     /// W4-D3d2 (fix round 1, F3): all three writes of drain round 1 park and
@@ -6477,6 +6482,70 @@ mod tests {
             .await;
     }
 
+    /// Make the directories `keys` and `db` in `root`, and write the keystore
+    /// of [`BOOT_KEY`], its password file and the validator file. Mount the
+    /// beacon node of [`mount_live_beacon_node`] on `server`. Return the config
+    /// of a production boot with detection and the keystore lock on.
+    async fn live_boot_config(
+        root: &std::path::Path,
+        server: &wiremock::MockServer,
+    ) -> crate::config::Config {
+        let (keys, db_dir) = (root.join("keys"), root.join("db"));
+        for dir in [&keys, &db_dir] {
+            std::fs::create_dir(dir).expect("The test must create the directory.");
+        }
+        let secret = crypto::SecretKey::from_bytes(&BOOT_KEY).expect("The key must be valid.");
+        let pubkey = format!("0x{}", hex::encode(secret.public_key().to_bytes()));
+        let keystore = crypto::Keystore::encrypt(
+            &secret,
+            BOOT_PASSWORD.as_bytes(),
+            "m/12381/3600/0/0/0",
+            crypto::EncryptionKdf::scrypt_cheap_for_tests(),
+        )
+        .and_then(|keystore| keystore.to_json())
+        .expect("The test must encrypt the keystore.");
+        std::fs::write(keys.join(format!("keystore-{pubkey}.json")), keystore)
+            .expect("The test must write the keystore.");
+        let password_file = root.join("password.txt");
+        std::fs::write(&password_file, format!("*={BOOT_PASSWORD}\n"))
+            .expect("The test must write the password file.");
+        let validators = root.join("validators.toml");
+        std::fs::write(
+            &validators,
+            format!(
+                "[defaults]\nfee_recipient = \"0x{}\"\n\n[[validators]]\npubkey = \"{pubkey}\"\n",
+                "11".repeat(20)
+            ),
+        )
+        .expect("The test must write the validator file.");
+        let genesis = crate::detection_marker::unix_secs_now() - 3_600;
+        mount_live_beacon_node(server, &pubkey, genesis).await;
+        crate::config::Config {
+            beacon_url: server.uri(),
+            beacon_nodes: vec![server.uri()],
+            network: crate::config::Network::Custom,
+            genesis_time: Some(genesis),
+            genesis_validators_root: Some(format!("0x{}", "11".repeat(32))),
+            keystore_path: keys,
+            password_file: Some(password_file),
+            slashing_db_path: db_dir.join("slashing.sqlite"),
+            allow_fresh_db: true,
+            doppelganger_detection: true,
+            metrics_port: 0,
+            validators_config: Some(validators),
+            ..Default::default()
+        }
+    }
+
+    /// The run options of a production boot with [`live_boot_config`].
+    fn live_boot_options() -> crate::bootstrap::RunOptions {
+        crate::bootstrap::RunOptions {
+            strict_permissions: false,
+            strict_slashing_semantics: false,
+            timeouts: bn_manager::OperationTimeouts::default(),
+        }
+    }
+
     /// W4-D3d2 fix round 2 (F2, F3): the production `bootstrap::run` with
     /// detection and keystore locking on. The beacon node answers "live" for
     /// the one key. The record write and the keystore marker write of each
@@ -6494,36 +6563,8 @@ mod tests {
     async fn production_boot_keeps_the_lock_and_starts_no_second_write_on_exit_12() {
         let root = tempfile::tempdir().expect("The test must create a temporary directory.");
         let (keys, db_dir) = (root.path().join("keys"), root.path().join("db"));
-        for dir in [&keys, &db_dir] {
-            std::fs::create_dir(dir).expect("The test must create the directory.");
-        }
-        let secret = crypto::SecretKey::from_bytes(&BOOT_KEY).expect("The key must be valid.");
-        let pubkey = format!("0x{}", hex::encode(secret.public_key().to_bytes()));
-        let keystore = crypto::Keystore::encrypt(
-            &secret,
-            BOOT_PASSWORD.as_bytes(),
-            "m/12381/3600/0/0/0",
-            crypto::EncryptionKdf::scrypt_cheap_for_tests(),
-        )
-        .and_then(|keystore| keystore.to_json())
-        .expect("The test must encrypt the keystore.");
-        std::fs::write(keys.join(format!("keystore-{pubkey}.json")), keystore)
-            .expect("The test must write the keystore.");
-        let password_file = root.path().join("password.txt");
-        std::fs::write(&password_file, format!("*={BOOT_PASSWORD}\n"))
-            .expect("The test must write the password file.");
-        let validators = root.path().join("validators.toml");
-        std::fs::write(
-            &validators,
-            format!(
-                "[defaults]\nfee_recipient = \"0x{}\"\n\n[[validators]]\npubkey = \"{pubkey}\"\n",
-                "11".repeat(20)
-            ),
-        )
-        .expect("The test must write the validator file.");
-        let genesis = crate::detection_marker::unix_secs_now() - 3_600;
         let server = wiremock::MockServer::start().await;
-        mount_live_beacon_node(&server, &pubkey, genesis).await;
+        let config = live_boot_config(root.path(), &server).await;
         let gate = crate::detection_marker::FsyncGate::with_watchdog(Duration::from_secs(60));
         let faults = crate::detection_marker::DirFaults {
             keystore_writes_gate: Some(Arc::clone(&gate)),
@@ -6531,26 +6572,7 @@ mod tests {
         };
         let _keystore_faults = dir_faults(&keys, faults);
         let fallback_faults = marker_writes_fail(&db_dir);
-        let config = crate::config::Config {
-            beacon_url: server.uri(),
-            beacon_nodes: vec![server.uri()],
-            network: crate::config::Network::Custom,
-            genesis_time: Some(genesis),
-            genesis_validators_root: Some(format!("0x{}", "11".repeat(32))),
-            keystore_path: keys.clone(),
-            password_file: Some(password_file),
-            slashing_db_path: db_dir.join("slashing.sqlite"),
-            allow_fresh_db: true,
-            doppelganger_detection: true,
-            metrics_port: 0,
-            validators_config: Some(validators),
-            ..Default::default()
-        };
-        let options = crate::bootstrap::RunOptions {
-            strict_permissions: false,
-            strict_slashing_semantics: false,
-            timeouts: bn_manager::OperationTimeouts::default(),
-        };
+        let options = live_boot_options();
         let log = ThreadLog::default();
         let _log = log.capture();
         let token = CancellationToken::new();
@@ -6597,8 +6619,9 @@ mod tests {
     }
 
     /// The name of the environment variable that gives the child process of
-    /// [`hung_keystore_write_still_exits_12_in_a_child_process`] its root
-    /// directory. The parent owns that directory.
+    /// [`hung_keystore_write_still_exits_12_in_a_child_process`] or of
+    /// [`exit_12_keeps_the_keystore_lock_during_the_runtime_shutdown`] its
+    /// root directory. The parent owns that directory.
     const DETECTION_EXIT_CHILD_ROOT: &str = "RVC_TEST_DETECTION_EXIT_CHILD_ROOT";
 
     /// The real-time limit of the parent for the child process. It is hang
@@ -7158,6 +7181,144 @@ mod tests {
         );
         assert!(drain.fallback_durable, "The fallback marker must be durable: {drain:?}.");
         assert!(parked, "The denylist write must still wait when the drain returns.");
+    }
+
+    /// The start of the stdout line that [`keystore_lock_child`] prints in the
+    /// runtime shutdown. The number of parked keystore writes follows.
+    const LOCK_CHILD_PARKED: &str = "keystore-lock-child: parked_writes=";
+
+    /// The child process of
+    /// [`exit_12_keeps_the_keystore_lock_during_the_runtime_shutdown`].
+    /// Without [`DETECTION_EXIT_CHILD_ROOT`] it returns at once.
+    ///
+    /// The child runs the production `bootstrap::run` on a multi-thread
+    /// runtime, as `main` does. The beacon node answers "live" for the one
+    /// key. The record write and the keystore marker write wait in a gate that
+    /// never opens (before the marker rename). The fallback write gives exit
+    /// 12.
+    ///
+    /// The child prints [`LOCK_CHILD_PARKED`] when only the threads of the
+    /// parked writes are left in the runtime. Each worker thread has then
+    /// stopped, so the runtime has dropped each of its tasks. The child exits
+    /// after the parent sends a line.
+    #[test]
+    #[ignore = "child of exit_12_keeps_the_keystore_lock_during_the_runtime_shutdown"]
+    fn keystore_lock_child() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Some(root) = std::env::var_os(DETECTION_EXIT_CHILD_ROOT) else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let gate = crate::detection_marker::FsyncGate::without_watchdog();
+        let faults = crate::detection_marker::DirFaults {
+            keystore_writes_gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+        let _faults = dir_faults(&root.join("keys"), faults);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let started = Arc::clone(&threads);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+            })
+            .on_thread_stop(move || {
+                let left = threads.fetch_sub(1, Ordering::SeqCst) - 1;
+                if left == gate.blocked() {
+                    println!("{LOCK_CHILD_PARKED}{left}");
+                }
+            })
+            .build()
+            .expect("The child must build its runtime.");
+        let res = crate::startup::block_on_then_shutdown(runtime, async {
+            let server = wiremock::MockServer::start().await;
+            let config = live_boot_config(&root, &server).await;
+            let (executor, shutdown_rx) = TaskExecutor::new(CancellationToken::new());
+            crate::bootstrap::run(config, live_boot_options(), executor, shutdown_rx).await
+        });
+        std::io::stdin().read_line(&mut String::new()).expect("The child must read the line.");
+        std::process::exit(res.err().map_or(0, |err| err.named_exit_code().unwrap_or(1)));
+    }
+
+    /// Try one time to take the keystore lock of `keys` from this process, and
+    /// do not wait for it. If the attempt gets the lock, release it at once.
+    fn try_keystore_lock(keys: &std::path::Path) -> std::io::Result<()> {
+        let file = std::fs::OpenOptions::new().write(true).open(keys.join(".rvc.lock"))?;
+        fd_lock::RwLock::new(file).try_write().map(drop)
+    }
+
+    /// #1042: the child process runs the production boot to a detection exit
+    /// while its two keystore writes are parked. The parent is the second
+    /// process. The parent requires these results:
+    ///
+    /// - In the runtime shutdown, after the runtime dropped its tasks, the two
+    ///   writes are still parked, and a lock attempt fails with `WouldBlock`.
+    /// - The exit status is exactly 12.
+    /// - After the exit, a lock attempt gets the lock.
+    ///
+    /// The child does not exit before the first attempt. The child takes the
+    /// lock only one time, so a lock that it holds at the attempt was held
+    /// during the full shutdown.
+    #[test]
+    fn exit_12_keeps_the_keystore_lock_during_the_runtime_shutdown() {
+        use std::io::{BufRead, Write};
+        use std::sync::mpsc::RecvTimeoutError;
+        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let keys = root.path().join("keys");
+        let name = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        let mut child = ChildGuard(
+            std::process::Command::new(std::env::current_exe().expect("The test binary path."))
+                .args([&format!("{name}::keystore_lock_child"), "--exact", "--ignored"])
+                .arg("--nocapture")
+                .env(DETECTION_EXIT_CHILD_ROOT, root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("The test must start the child process."),
+        );
+        let mut stdin = child.0.stdin.take().expect("The child must have a stdin pipe.");
+        let stdout = child.0.stdout.take().expect("The child must have a stdout pipe.");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lines = std::io::BufReader::new(stdout).lines().map_while(Result::ok);
+            lines.for_each(|line| drop(sender.send(line)));
+        });
+        let parked = std::iter::from_fn(|| receiver.recv_timeout(CHILD_WATCHDOG).ok())
+            .find_map(|line| Some(line.split_once(LOCK_CHILD_PARKED)?.1.to_string()));
+        let in_shutdown = try_keystore_lock(&keys);
+        let _ = stdin.write_all(b"\n");
+        let ended = loop {
+            if let Err(err) = receiver.recv_timeout(CHILD_WATCHDOG) {
+                break err;
+            }
+        };
+        if ended == RecvTimeoutError::Timeout {
+            let _ = child.0.kill();
+        }
+        let status = child.0.wait().ok().and_then(|status| status.code());
+        let after_exit = try_keystore_lock(&keys);
+
+        assert_eq!(
+            parked.as_deref(),
+            Some("2"),
+            "The child must report its two parked keystore writes in the runtime shutdown. Its \
+             exit status is {status:?}."
+        );
+        assert!(
+            in_shutdown.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock),
+            "A second process must not get the keystore lock while the child is in the runtime \
+             shutdown and its marker write is parked. The attempt gave {in_shutdown:?}."
+        );
+        assert_eq!(
+            status,
+            Some(EXIT_DOPPELGANGER_DETECTED),
+            "The child must exit with status 12 after the parent sends the line."
+        );
+        assert!(
+            after_exit.is_ok(),
+            "A second process must get the keystore lock after the child exits. The attempt gave \
+             {after_exit:?}."
+        );
     }
 
     /// A signal with the latch clear returns Ok and leaves the record clear.
