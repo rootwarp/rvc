@@ -1184,8 +1184,16 @@ async fn finalize_health_status(health_status: &SharedHealthStatus) {
 /// [`KeyAdmissionService::admit`] with [`AdmissionSource::RawSecret`].
 /// Denylist re-check lives inside `admit` (not duplicated here).
 ///
+/// A keystore import holds `TrackedKeys` and the denylist while it writes
+/// files. The task must not wait for these locks on a runtime worker: the
+/// drain could not abort it, and a hung keystore mount would hold exit 12
+/// (#1041). [`secret_provider::RefreshService::run`] calls `admit` on the
+/// blocking pool, and the denylist check of the task does not wait. An `admit`
+/// that gets the lock after a detection cannot open signing: the detection
+/// latch is set, and the key starts a forward window.
+///
 /// Returns whether a task was registered (ARCH-2g P1-5).
-fn spawn_secret_provider_refresh(
+pub(crate) fn spawn_secret_provider_refresh(
     config: &Config,
     secret_providers: Vec<Arc<dyn SecretProvider>>,
     local_pubkeys: HashSet<[u8; 48]>,
@@ -1197,7 +1205,7 @@ fn spawn_secret_provider_refresh(
     if refresh_interval > 0 && !secret_providers.is_empty() {
         let denylist_for_refresh = Arc::clone(&denylist);
         let is_denied: secret_provider::DenylistCheck =
-            Arc::new(move |pk: &[u8; 48]| denylist_for_refresh.contains(pk));
+            Arc::new(move |pk: &[u8; 48]| denylist_for_refresh.contains_or_busy(pk));
         let refresh_service = secret_provider::RefreshService::with_denylist(
             secret_providers,
             local_pubkeys,

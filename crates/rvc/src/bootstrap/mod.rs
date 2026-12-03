@@ -28,7 +28,7 @@ pub use run::run_with_slot_clock;
 #[cfg(test)]
 pub(crate) use run::{
     await_shutdown_and_drain_with_signal, drain_detection, keep_keystore_lock_on_detection,
-    DetectionShutdown, ShutdownInputs,
+    spawn_secret_provider_refresh, DetectionShutdown, ShutdownInputs,
 };
 pub use run::{run, RunOptions};
 pub use services::{build_services, ServiceHandles};

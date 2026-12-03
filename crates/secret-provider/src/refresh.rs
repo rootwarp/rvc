@@ -234,18 +234,24 @@ impl RefreshService {
     /// `known_pubkeys` and from every `known_ids` entry that maps to it, so the
     /// next refresh offers it again.
     ///
+    /// Each call runs on the blocking pool, so `on_new_key` can wait for a
+    /// lock. An abort of this future does not wait for a call that has
+    /// started: that call ends on its own thread. A panic in `on_new_key`
+    /// panics this future.
+    ///
     /// Returns the service after `cancel_token` fires.
-    pub async fn run<F>(mut self, mut on_new_key: F) -> Self
+    pub async fn run<F>(mut self, on_new_key: F) -> Self
     where
-        F: FnMut(SecretKey) -> bool,
+        F: Fn(SecretKey) -> bool + Send + Sync + 'static,
     {
+        let on_new_key = Arc::new(on_new_key);
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(self.interval) => {
                     let new_keys = self.refresh().await;
                     for sk in new_keys {
                         let pubkey = sk.public_key().to_bytes();
-                        if !on_new_key(sk) {
+                        if !offer_key(&on_new_key, sk).await {
                             self.forget_rejected_pubkey(&pubkey);
                         }
                     }
@@ -254,6 +260,20 @@ impl RefreshService {
             }
         }
         self
+    }
+}
+
+/// Call `on_new_key` on the blocking pool and return its answer.
+async fn offer_key<F>(on_new_key: &Arc<F>, sk: SecretKey) -> bool
+where
+    F: Fn(SecretKey) -> bool + Send + Sync + 'static,
+{
+    let on_new_key = Arc::clone(on_new_key);
+    match tokio::task::spawn_blocking(move || on_new_key(sk)).await {
+        Ok(kept) => kept,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        // The runtime stopped before the call started.
+        Err(_) => false,
     }
 }
 
@@ -557,6 +577,29 @@ mod tests {
             *seen.lock() >= 2,
             "a callback that returns false must see the key on a later refresh, saw {}",
             *seen.lock()
+        );
+    }
+
+    /// A panic in `on_new_key` must panic `run`, so the caller sees a failed
+    /// task.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_panic_in_on_new_key_panics_run() {
+        let provider = MockSecretProvider {
+            name: "test-provider".to_string(),
+            keys: vec![make_raw_key_entry("key-1", &SecretKey::generate())],
+            list_error: None,
+        };
+        let service = RefreshService::new(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            Duration::from_secs(30),
+            CancellationToken::new(),
+        );
+        let task = tokio::spawn(service.run(|_| panic!("injected on_new_key panic")));
+        let joined = tokio::time::timeout(Duration::from_secs(300), task).await;
+        assert!(
+            joined.is_ok_and(|joined| joined.is_err_and(|err| err.is_panic())),
+            "A panic in on_new_key must panic the task of run."
         );
     }
 

@@ -204,8 +204,11 @@ impl KeyAdmissionService {
     /// # Synchronous by necessity
     ///
     /// This method is **synchronous** (not `async`) so it is usable from
-    /// `RefreshService::run<F>(…, on_new_key: F) where F: FnMut(SecretKey) -> bool` —
-    /// a non-`async` bound (`crates/secret-provider`). Every store touched is
+    /// `RefreshService::run<F>(…, on_new_key: F) where F: Fn(SecretKey) -> bool` —
+    /// a non-`async` bound (`crates/secret-provider`). It can wait for the
+    /// key-set lock while an import writes files, so a runtime worker must not
+    /// call it. `RefreshService::run` calls it on the blocking pool, and the
+    /// keystore import runs there too. Every store touched is
     /// `parking_lot` / `watch`-guarded and synchronously updatable. The
     /// rejected alternative is changing `RefreshService`'s bound to an async
     /// callback (a `secret-provider` API break).

@@ -131,6 +131,15 @@ impl DeletionDenylist {
         self.keys.lock().contains(pubkey)
     }
 
+    /// Whether `pubkey` is denylisted. This does not wait for a file write.
+    ///
+    /// [`Self::insert`] and [`Self::remove`] lock the set until their file
+    /// write ends. While the set is locked, this returns `true` for each key.
+    /// The caller must skip the key then, and ask again later.
+    pub fn contains_or_busy(&self, pubkey: &[u8; 48]) -> bool {
+        self.keys.try_lock().is_none_or(|keys| keys.contains(pubkey))
+    }
+
     /// Snapshot of all denylisted pubkeys (for loaders that need a `HashSet`).
     pub fn snapshot(&self) -> HashSet<[u8; 48]> {
         self.keys.lock().clone()
@@ -431,6 +440,20 @@ mod tests {
     fn arm_dir_sync_fail(failing: &Path) -> ClearDirSyncFail {
         DENYLIST_DIR_SYNC_FAILS.with(|slot| slot.replace(Some(failing.to_path_buf())));
         ClearDirSyncFail
+    }
+
+    #[test]
+    fn contains_or_busy_denies_each_key_only_while_the_set_is_locked() {
+        let root = TempDir::new().unwrap();
+        let denylist = DeletionDenylist::load(root.path()).unwrap();
+        let [denied, other] = [1, 2].map(sample_pubkey);
+        denylist.insert(&denied).unwrap();
+        let answers = || [&denied, &other].map(|key| denylist.contains_or_busy(key));
+
+        let write = denylist.keys.lock();
+        assert_eq!(answers(), [true, true], "A locked set must deny each key.");
+        drop(write);
+        assert_eq!(answers(), [true, false], "A free set must deny only its keys.");
     }
 
     #[test]

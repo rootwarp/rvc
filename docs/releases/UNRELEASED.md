@@ -404,3 +404,7 @@ rvc now checks the `enabled` flag of a key again immediately before each aggrega
 ## Committee subscriptions: a revocation during the wait for an aggregation selection proof
 
 A committee subscription can wait for the selection proof that an aggregation duty signs for the same key and slot. If a beacon node loses its admission during that wait, the client sends no subscription with the duty from before the revocation, and the step tries again with current duties. The changes of #1043 and #1044 already give this behavior, and new tests now cover it (#1040). rvc behavior does not change.
+
+## Doppelganger exit 12: a blocked secret-provider refresh does not stop the exit
+
+When a secret-provider refresh waits for a keystore import, the shutdown drain now stops that refresh after 0.5 s and continues. Before this fix, a hung keystore mount could block the import and the refresh, and the process could hang before exit 12 (#1041). Signing stayed closed during that time. If rvc writes the deletion denylist while a refresh reads it, the refresh skips the key and tries it again in the next refresh.

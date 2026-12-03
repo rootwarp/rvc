@@ -594,7 +594,8 @@ reserved row stays. A BLS call that has already started, including a request
 already sent to a remote signer, can still return within the sign timeout.
 A non-slashable signature that passed its check before detection can still
 finish inside that timeout. A false positive stops every validator this
-process runs.
+process runs. If a secret-provider refresh waits for a keystore import, the
+shutdown drain stops that refresh after 0.5 s and continues.
 
 The marker is written in the validator data directory (the keystore
 directory). The file records the detected public keys, the epoch, and the

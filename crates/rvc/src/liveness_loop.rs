@@ -6676,18 +6676,26 @@ mod tests {
         })
     }
 
-    /// Start a windowed keystore import of the imported key into `keys`, with
-    /// the validator file `validators`. The import persists the disabled hold,
-    /// then waits in `gate` before it publishes the keystore.
-    fn park_windowed_import(
+    /// The stores that the keystore import and the secret-provider refresh
+    /// share.
+    struct ImportStores {
+        admissions: Arc<crate::key_admission::KeyAdmissionService>,
+        denylist: Arc<crate::deletion_denylist::DeletionDenylist>,
+        store: Arc<validator_store::ValidatorStore>,
+        pubkey_map: PubkeyMap,
+        tracked: Arc<TrackedKeys>,
+    }
+
+    /// Build a keystore adapter with a forward window for the directory `keys`
+    /// and the validator file `validators`. The adapter uses the returned
+    /// stores, as `run_with_clock` wires them.
+    fn import_adapter(
         keys: &std::path::Path,
         validators: &std::path::Path,
-        gate: &Arc<crate::detection_marker::FsyncGate>,
-    ) -> tokio::task::JoinHandle<Result<[u8; 48], keymanager_api::traits::ImportKeystoreError>>
-    {
-        use keymanager_api::traits::KeystoreManager;
-        let sk = child_key(2);
-        let pk_hex = format!("0x{}", hex::encode(sk.public_key().to_bytes()));
+        machine: Option<Arc<ForwardWindowMachine>>,
+    ) -> (crate::keymanager_adapters::KeystoreManagerAdapter, ImportStores) {
+        let tracked = Arc::new(TrackedKeys::new());
+        let pk_hex = format!("0x{}", hex::encode(child_key(2).public_key().to_bytes()));
         std::fs::create_dir(keys).expect("The test must create the import directory.");
         std::fs::write(
             validators,
@@ -6709,27 +6717,52 @@ mod tests {
         let denylist = Arc::new(crate::deletion_denylist::DeletionDenylist::empty_at(
             keys.join(".rvc.deleted_keys"),
         ));
-        let admissions = Arc::new(crate::key_admission::KeyAdmissionService::new(
-            Arc::clone(&pubkey_map),
-            key_gen.clone(),
-            Arc::clone(&composite),
-            store,
-            denylist,
-            None,
-            test_clock(),
-        ));
+        let admissions = Arc::new(
+            crate::key_admission::KeyAdmissionService::new(
+                Arc::clone(&pubkey_map),
+                key_gen.clone(),
+                Arc::clone(&composite),
+                Arc::clone(&store),
+                Arc::clone(&denylist),
+                machine,
+                test_clock(),
+            )
+            .with_tracked_keys(Arc::clone(&tracked)),
+        );
         let adapter = crate::keymanager_adapters::KeystoreManagerAdapter::new(
             keys.to_path_buf(),
             composite,
-            pubkey_map,
+            Arc::clone(&pubkey_map),
             key_gen,
         )
-        .with_admission_service(admissions);
+        .with_tracked_keys(Arc::clone(&tracked))
+        .with_denylist(Arc::clone(&denylist))
+        .with_admission_service(Arc::clone(&admissions));
         adapter.set_doppelganger_window(CHILD_WATCHDOG);
+        (adapter, ImportStores { admissions, denylist, store, pubkey_map, tracked })
+    }
+
+    /// Start a windowed import of the imported key with `adapter`. The import
+    /// persists the disabled hold, then waits in `gate` before it publishes
+    /// the keystore. It holds `TrackedKeys` while it waits.
+    fn park_windowed_import(
+        adapter: crate::keymanager_adapters::KeystoreManagerAdapter,
+        gate: &Arc<crate::detection_marker::FsyncGate>,
+    ) -> ImportTask {
         let parked = Arc::clone(gate);
         adapter.set_before_admit_hook(Arc::new(move || parked.wait_open(|| {})));
+        start_import(adapter)
+    }
+
+    /// The task of a keystore import.
+    type ImportTask =
+        tokio::task::JoinHandle<Result<[u8; 48], keymanager_api::traits::ImportKeystoreError>>;
+
+    /// Start an import of the imported key with `adapter`.
+    fn start_import(adapter: crate::keymanager_adapters::KeystoreManagerAdapter) -> ImportTask {
+        use keymanager_api::traits::KeystoreManager;
         let json = crypto::Keystore::encrypt(
-            &sk,
+            &child_key(2),
             b"testpass",
             "m/12381/3600/0/0/0",
             crypto::EncryptionKdf::scrypt_cheap_for_tests(),
@@ -6765,8 +6798,9 @@ mod tests {
         let hung = hung_keystore_fixture(&root, &child_key(0).public_key(), Arc::clone(&fsyncs));
         let res = crate::startup::block_on_then_shutdown(runtime, async {
             let _sign = park_slashable_sign(&hung.fallback.slashing_db_path, &holds);
-            let _import =
-                park_windowed_import(&root.join("import"), &root.join("validators.toml"), &holds);
+            let (adapter, _stores) =
+                import_adapter(&root.join("import"), &root.join("validators.toml"), None);
+            let _import = park_windowed_import(adapter, &holds);
             wait_until(|| holds.blocked() == 2).await;
             let token = CancellationToken::new();
             let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
@@ -6921,6 +6955,209 @@ mod tests {
             "A restart with this slashing database must refuse with exit 12, because of its \
              fallback marker. The error is {err}."
         );
+    }
+
+    /// A secret provider with one key, the second key of [`CHILD_KEYS`]. It
+    /// counts the fetches of that key.
+    struct OneKeyProvider(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl secret_provider::SecretProvider for OneKeyProvider {
+        fn name(&self) -> &str {
+            "one-key"
+        }
+
+        async fn list_keys(
+            &self,
+        ) -> Result<Vec<secret_provider::SecretKeyEntry>, secret_provider::SecretProviderError>
+        {
+            let id = "refreshed".to_string();
+            Ok(vec![secret_provider::SecretKeyEntry { id, pubkey_hex: None }])
+        }
+
+        async fn fetch_key(
+            &self,
+            _id: &str,
+        ) -> Result<secret_provider::KeyMaterial, secret_provider::SecretProviderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let key = zeroize::Zeroizing::new([CHILD_KEYS[1]; 32]);
+            Ok(secret_provider::KeyMaterial::RawKey(key))
+        }
+    }
+
+    /// The real-time limit of a drain that starts while an import write is
+    /// parked. A drain that does not wait for that import needs less than 1 s.
+    const PARKED_IMPORT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+    /// What the drain did while the import write was parked.
+    #[derive(Debug)]
+    struct ParkedImportDrain {
+        /// The exit code of the drain. `None` when the drain did not return in
+        /// [`PARKED_IMPORT_DRAIN_LIMIT`].
+        exit_code: Option<i32>,
+        /// The machine has the durable flag, and the owned fallback marker
+        /// holds the latched key.
+        fallback_durable: bool,
+    }
+
+    /// Start the registered secret-provider refresh with `stores`. Wait until
+    /// `refresh_waits` returns `true` for the number of key fetches. Then start
+    /// the boot-wired loop, which detects its key, and run the drain. Each
+    /// keystore marker write fails, so only the fallback marker can be durable.
+    async fn detect_behind_a_refresh(
+        root: &std::path::Path,
+        machine: &Arc<ForwardWindowMachine>,
+        stores: &ImportStores,
+        refresh_waits: impl Fn(usize) -> bool,
+    ) -> ParkedImportDrain {
+        let (keys, db_dir) = (root.join("keystore"), root.join("fallback"));
+        for dir in [&keys, &db_dir] {
+            std::fs::create_dir(dir).expect("The test must create the directory.");
+        }
+        let _keystore_faults = marker_writes_fail(&keys);
+        let token = CancellationToken::new();
+        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let config = crate::config::Config {
+            secret_provider: crate::config::SecretProviderConfig {
+                refresh_interval: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let started = crate::bootstrap::spawn_secret_provider_refresh(
+            &config,
+            vec![Arc::new(OneKeyProvider(Arc::clone(&fetches)))],
+            HashSet::new(),
+            Arc::clone(&stores.denylist),
+            Arc::clone(&stores.admissions),
+            &executor,
+        );
+        assert!(started, "The test must register the refresh task.");
+        let waits = || refresh_waits(fetches.load(Ordering::SeqCst));
+        wait_until(waits).await;
+        assert!(waits(), "The refresh must reach the lock that the import holds.");
+
+        let fallback = fallback_in(&db_dir);
+        let tracked = Arc::clone(&stores.tracked);
+        let detection = boot_wired_loop(machine, &keys, Some(fallback.clone()), tracked, &executor);
+        let drain = crate::bootstrap::await_shutdown_and_drain_with_signal(
+            drain_inputs(executor, shutdown_rx, token, Some(detection)),
+            std::future::pending(),
+        );
+        let drained = tokio::time::timeout(PARKED_IMPORT_DRAIN_LIMIT, drain).await;
+        let latched: Vec<String> =
+            machine.detected_hexes().iter().map(|key| format!("0x{key}")).collect();
+        let marker = present_marker(crate::detection_marker::inspect_fallback(&fallback).owned);
+        ParkedImportDrain {
+            exit_code: drained.ok().map(|(_, res)| res.err().map_or(0, |err| err.exit_code())),
+            fallback_durable: machine.detection_persisted()
+                && marker.is_some_and(|marker| marker.pubkeys == latched),
+        }
+    }
+
+    /// #1041: an import holds `TrackedKeys` while its write waits in a gate,
+    /// and the registered refresh waits for that lock to admit its key. The
+    /// boot-wired loop detects a different key. The test requires these
+    /// results:
+    ///
+    /// - The fallback marker is durable, and the drain returns exit 12 in
+    ///   [`PARKED_IMPORT_DRAIN_LIMIT`], while the import still waits.
+    /// - The imported key is disabled, with its hold.
+    /// - After the gate opens, the detached admission of the refreshed key
+    ///   ends. The refreshed key and the imported key must not sign.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_that_waits_for_a_parked_import_does_not_hold_exit_12() {
+        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let machine = machine();
+        let (adapter, stores) = import_adapter(
+            &root.path().join("import"),
+            &root.path().join("validators.toml"),
+            Some(Arc::clone(&machine)),
+        );
+        let gate = crate::detection_marker::FsyncGate::with_watchdog(CHILD_WATCHDOG);
+        let import = park_windowed_import(adapter, &gate);
+        wait_until(|| gate.blocked() == 1).await;
+
+        let waits = |_fetches| stores.tracked.contended() == 1;
+        let drain = detect_behind_a_refresh(root.path(), &machine, &stores, waits).await;
+        let parked = (gate.blocked(), gate.watchdog_fired());
+        let [refreshed, imported] = [1, 2].map(|index| child_key(index).public_key());
+        let import_gate_closed = {
+            let config = stores.store.get_config(&imported.to_bytes());
+            config.is_some_and(|row| !row.enabled && row.doppelganger_hold_until.is_some())
+        };
+        gate.open();
+        let import = import.await.expect("The import task must not panic.");
+        let admitted = || machine.status(&refreshed) == ForwardWindowStatus::Pending;
+        wait_until(admitted).await;
+
+        assert_eq!(
+            drain.exit_code,
+            Some(EXIT_DOPPELGANGER_DETECTED),
+            "The drain must return exit 12 within {PARKED_IMPORT_DRAIN_LIMIT:?} while the refresh \
+             waits for the import. The result is {drain:?}."
+        );
+        assert!(drain.fallback_durable, "The fallback marker must be durable: {drain:?}.");
+        assert_eq!(
+            (parked, import_gate_closed),
+            ((1, false), true),
+            "The import must still wait in the gate when the drain returns, and the imported key \
+             must be disabled, with its hold."
+        );
+        assert!(
+            import.is_ok() && admitted(),
+            "The import and the detached admission must end after the gate opens. The import \
+             result is {import:?}."
+        );
+        assert_eq!(
+            [&refreshed, &imported].map(|key| machine.is_signing_enabled(key)),
+            [false, false],
+            "A key that is admitted after the detection must not sign."
+        );
+    }
+
+    /// #1041: an import holds `TrackedKeys` and the deletion denylist while it
+    /// clears its key from that list. The new denylist file is a FIFO with no
+    /// reader, so the write does not return. The registered refresh reads the
+    /// denylist for its key. The fallback marker must be durable, and the
+    /// drain must return exit 12 in [`PARKED_IMPORT_DRAIN_LIMIT`].
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_behind_a_parked_denylist_write_does_not_hold_exit_12() {
+        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let import_dir = root.path().join("import");
+        let machine = machine();
+        let (adapter, stores) = import_adapter(
+            &import_dir,
+            &root.path().join("validators.toml"),
+            Some(Arc::clone(&machine)),
+        );
+        let imported = child_key(2).public_key().to_bytes();
+        for denied in [&imported, &[0x44; 48]] {
+            stores.denylist.insert(denied).expect("The test must write the denylist.");
+        }
+        let fifo = import_dir.join(".rvc.deleted_keys.tmp");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.is_ok_and(|status| status.success()), "The test must make the FIFO.");
+        let import = start_import(adapter);
+        wait_until(|| stores.pubkey_map.read().contains_key(&imported)).await;
+
+        let waits = |fetches| fetches == 1;
+        let drain = detect_behind_a_refresh(root.path(), &machine, &stores, waits).await;
+        let parked = !import.is_finished();
+        // An open for read and write does not wait, and it releases the writer.
+        let reader = std::fs::OpenOptions::new().read(true).write(true).open(fifo);
+        let _import = import.await.expect("The import task must not panic.");
+        drop(reader);
+
+        assert_eq!(
+            drain.exit_code,
+            Some(EXIT_DOPPELGANGER_DETECTED),
+            "The drain must return exit 12 within {PARKED_IMPORT_DRAIN_LIMIT:?} while the import \
+             writes the denylist. The result is {drain:?}."
+        );
+        assert!(drain.fallback_durable, "The fallback marker must be durable: {drain:?}.");
+        assert!(parked, "The denylist write must still wait when the drain returns.");
     }
 
     /// A signal with the latch clear returns Ok and leaves the record clear.
