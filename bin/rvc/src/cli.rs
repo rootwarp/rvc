@@ -1068,4 +1068,73 @@ metrics_port = 9090
             "Commands::Start must wrap Box<StartArgs> (keeps clippy size clean)"
         );
     }
+
+    /// `true` while this process has `file` open.
+    ///
+    /// On macOS, the metadata of a `/dev/fd` path has the device of `/dev/fd`. The metadata of the
+    /// opened path has the device of the file.
+    #[cfg(unix)]
+    fn is_open(file: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let same_inode = |path: &PathBuf| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.ino() == file.ino())
+        };
+        let same_file = |path: PathBuf| {
+            let opened = std::fs::OpenOptions::new().append(true).open(path);
+            opened
+                .and_then(|opened| opened.metadata())
+                .is_ok_and(|meta| (meta.dev(), meta.ino()) == (file.dev(), file.ino()))
+        };
+        let fds = std::fs::read_dir("/dev/fd").expect("The test must list the open files.");
+        fds.flatten().map(|fd| fd.path()).filter(same_inode).any(same_file)
+    }
+
+    /// The runtime shutdown grace starts when `dispatch` returns. The guard of the file log must
+    /// drop before that. Its drop ends the log worker after all earlier lines, thus a line that
+    /// comes after `dispatch` cannot get to the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_file_log_guard_drops_before_dispatch_returns() {
+        /// The real-time limit of the wait for the log worker. It is hang protection only.
+        const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let dir = rvc_test_support::real_tempdir().expect("The test must create a directory.");
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::create_dir(path("keystores")).expect("The test must create the keystore dir.");
+        let (log, keystores, db) = (path("node.log"), path("keystores"), path("missing.db"));
+        let cli = Cli::try_parse_from([
+            "rvc",
+            "start",
+            "--keystore-path",
+            &keystores,
+            "--slashing-db-path",
+            &db,
+            "--logfile",
+            &log,
+            "--beacon-url",
+            "http://127.0.0.1:9",
+        ])
+        .expect("The arguments must parse.");
+
+        let result = dispatch(cli).await;
+        info!("line after dispatch");
+
+        let refused = result.expect_err("A missing slashing database must refuse the start.");
+        assert!(refused.to_string().contains("slashing protection database"), "{refused}");
+        let file = std::fs::metadata(&log).expect("The log file must exist.");
+        let text = || std::fs::read_to_string(&log).expect("The test must read the log file.");
+        // One of these becomes true: the worker ends, or it writes the line.
+        let start = std::time::Instant::now();
+        while is_open(&file) && !text().contains("line after dispatch") {
+            assert!(start.elapsed() < WAIT_LIMIT, "The log worker must end or write the line.");
+            tokio::task::yield_now().await;
+        }
+        for line in ["rvc starting", "Failed to open slashing database"] {
+            assert!(text().contains(line), "The file must have the line `{line}` of dispatch.");
+        }
+        assert!(
+            !text().contains("line after dispatch"),
+            "The guard of the file log must drop before dispatch returns."
+        );
+    }
 }

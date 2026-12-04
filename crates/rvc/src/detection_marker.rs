@@ -1709,6 +1709,8 @@ struct PathSlot {
     spawned: AtomicUsize,
     #[cfg(test)]
     finished: AtomicUsize,
+    #[cfg(test)]
+    write: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// Ends the claim of a path when the blocking write ends: [`PATH_WRITTEN`]
@@ -1805,6 +1807,8 @@ impl DetectionPersister {
             in_flight.written = result.is_ok();
             result
         });
+        #[cfg(test)]
+        slot.write.lock().expect("write").replace(write.abort_handle());
         let joined = tokio::time::timeout(DETECTION_PERSIST_TIMEOUT, write).await;
         #[cfg(test)]
         if joined.is_ok() {
@@ -1830,6 +1834,15 @@ impl DetectionPersister {
     #[cfg(test)]
     pub(crate) fn finished(&self, path: PersistPath) -> usize {
         self.slot(path).finished.load(Ordering::SeqCst)
+    }
+
+    /// Cancel the last write of `path`. Tokio then drops a write that is still
+    /// in the blocking queue and does not run it.
+    #[cfg(test)]
+    fn cancel_write(&self, path: PersistPath) {
+        if let Some(write) = self.slot(path).write.lock().expect("write").as_ref() {
+            write.abort();
+        }
     }
 
     /// `true` while a blocking write of `path` has not ended.
@@ -6748,6 +6761,145 @@ mod tests {
             "The next round must write each path again. The report is {retry:?}."
         );
         assert_eq!(persister.spawned(PersistPath::Record), 2);
+    }
+
+    /// A runtime with paused time and one blocking thread.
+    fn one_blocking_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .expect("The test needs a runtime.")
+    }
+
+    /// Occupy a blocking thread of the runtime until the returned sender drops.
+    fn occupy_blocking_thread() -> std::sync::mpsc::Sender<()> {
+        let (hold, released) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || released.recv());
+        hold
+    }
+
+    #[test]
+    fn a_queued_fallback_write_times_out_and_keeps_its_path() {
+        let (_keys, _db, paths) = paths_with_a_fallback();
+        let fallback = paths.fallback.clone().expect("The paths have a fallback.");
+        let persister = DetectionPersister::new(paths);
+        let queued = DetectionMarker { epoch: 13, unix_secs: 130, pubkeys: vec![pubkey()] };
+        let fallback_timed_out =
+            |report: &PersistReport| report.fallback_marker.as_ref().is_some_and(timed_out);
+        one_blocking_thread().block_on(async {
+            let full_pool = occupy_blocking_thread();
+            let round = persister.persist(&queued);
+            tokio::pin!(round);
+            assert!(futures::poll!(&mut round).is_pending(), "Round 1 must wait for its writes.");
+            tokio::time::advance(DETECTION_PERSIST_TIMEOUT).await;
+            let std::task::Poll::Ready(first) = futures::poll!(&mut round) else {
+                panic!("Round 1 must end at the timeout.");
+            };
+            assert!(
+                fallback_timed_out(&first) && !first.durable(),
+                "The queued fallback write must time out. The report is {first:?}."
+            );
+            assert!(
+                persister.in_flight(PersistPath::FallbackMarker),
+                "The queued fallback write must keep its path after the timeout."
+            );
+            let retry = persister.persist(&queued);
+            tokio::pin!(retry);
+            let std::task::Poll::Ready(second) = futures::poll!(&mut retry) else {
+                panic!("Round 2 must not wait for the queued write.");
+            };
+            assert!(
+                fallback_timed_out(&second) && persister.spawned(PersistPath::FallbackMarker) == 1,
+                "Round 2 must time out at once and queue no second write. The report is {second:?}."
+            );
+            assert!(
+                matches!(inspect_fallback(&fallback).owned, MarkerInspect::Absent),
+                "The fallback write must still be in the queue."
+            );
+
+            drop(full_pool);
+            // The one thread runs its queue in order, so this ends after the queued writes.
+            tokio::task::spawn_blocking(|| ()).await.expect("The pool must run its queue.");
+            let third = persister.persist(&queued).await;
+            assert!(
+                matches!(third.fallback_marker, Some(Ok(())))
+                    && persister.spawned(PersistPath::FallbackMarker) == 1,
+                "Round 3 must count the late success of the queued write. The report is {third:?}."
+            );
+        });
+    }
+
+    #[test]
+    fn the_time_in_the_blocking_queue_counts_toward_the_path_timeout() {
+        let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
+        preallocate_detection_record(dir.path()).expect("The test must pre-allocate the record.");
+        let paths = DetectionPaths { keystore_dir: dir.path().to_path_buf(), fallback: None };
+        let persister = DetectionPersister::new(paths);
+        let marker = DetectionMarker { epoch: 14, unix_secs: 140, pubkeys: vec![pubkey()] };
+        let in_queue = Duration::from_secs(3);
+        one_blocking_thread().block_on(async {
+            let gate = FsyncGate::without_watchdog();
+            let faults = DirFaults {
+                path_gate: Some((PersistPath::Record, Arc::clone(&gate))),
+                ..DirFaults::default()
+            };
+            let _faults = arm_dir_faults(dir.path(), faults);
+            let full_pool = occupy_blocking_thread();
+            let round = persister.persist(&marker);
+            tokio::pin!(round);
+            assert!(futures::poll!(&mut round).is_pending(), "The round must wait for its writes.");
+            tokio::time::advance(in_queue).await;
+            assert_eq!(gate.blocked(), 0, "The record write must still be in the queue.");
+            drop(full_pool);
+            wait_until(|| gate.blocked() == 1).await;
+            assert_eq!(gate.blocked(), 1, "The record write must start after the queue wait.");
+
+            let rest = DETECTION_PERSIST_TIMEOUT - in_queue;
+            tokio::time::advance(rest - Duration::from_millis(1)).await;
+            assert!(
+                futures::poll!(&mut round).is_pending(),
+                "The round must still wait 1 ms before DETECTION_PERSIST_TIMEOUT."
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let std::task::Poll::Ready(report) = futures::poll!(&mut round) else {
+                panic!("The path timeout must include the time in the queue.");
+            };
+            assert!(
+                timed_out(&report.record),
+                "The record must time out. The report is {report:?}."
+            );
+        });
+    }
+
+    #[test]
+    fn a_queued_write_that_tokio_discards_frees_its_path() {
+        let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
+        preallocate_detection_record(dir.path()).expect("The test must pre-allocate the record.");
+        let paths = DetectionPaths { keystore_dir: dir.path().to_path_buf(), fallback: None };
+        let persister = DetectionPersister::new(paths);
+        let marker = DetectionMarker { epoch: 15, unix_secs: 150, pubkeys: vec![pubkey()] };
+        one_blocking_thread().block_on(async {
+            let full_pool = occupy_blocking_thread();
+            let round = persister.persist(&marker);
+            tokio::pin!(round);
+            assert!(futures::poll!(&mut round).is_pending(), "The round must wait for its writes.");
+            persister.cancel_write(PersistPath::Record);
+            assert!(persister.in_flight(PersistPath::Record), "The queued write keeps its path.");
+            drop(full_pool);
+            let report = round.await;
+            assert!(
+                matches!(&report.record, Err(PersistError::Io(err)) if err.to_string().contains("stopped"))
+                    && inspect_record(dir.path()) == RecordInspect::Clear
+                    && !persister.in_flight(PersistPath::Record),
+                "Tokio must drop the queued closure before it writes, and free the path. The \
+                 report is {report:?}."
+            );
+            let retry = persister.persist(&marker).await;
+            assert!(retry.record.is_ok(), "The next round must write the record. It is {retry:?}.");
+            assert_eq!(persister.spawned(PersistPath::Record), 2);
+        });
     }
 
     #[tokio::test(flavor = "current_thread")]
