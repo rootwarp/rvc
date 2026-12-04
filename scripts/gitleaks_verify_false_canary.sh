@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prove the source-tree gitleaks config still reports a secret on a line that
 # contains the word false, and that the running-guide exception is one path
-# plus one exact secret.
+# plus one exact secret. Each probe must give exactly the findings it names.
 #
 # Scans use --source . from inside the tree. Gitleaks then reports paths
 # relative to that directory, which is what the anchored allowlist matches.
@@ -21,75 +21,54 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-scan() {
-  local src=$1
-  local report=$2
-  local code
-  set +e
+# probe LABEL PATH LINE [SECRET...]: scan one file that holds LINE. The findings
+# must be exactly one generic-api-key finding for each SECRET.
+probe() {
+  local label=$1 path=$2 line=$3
+  shift 3
+  local src=$tmp/$label report=$tmp/$label.json
+  mkdir -p "$src/$(dirname "$path")"
+  printf '%s\n' "$line" > "$src/$path"
   (
-    cd "$src" || exit 2
+    cd "$src"
     "$gitleaks" detect --no-git --source . --config "$config" \
       --ignore-gitleaks-allow \
-      --report-format json --report-path "$report" --no-banner --exit-code 1 >/dev/null
-  )
-  code=$?
-  set -e
-  printf '%s' "$code"
+      --report-format json --report-path "$report" --no-banner --exit-code 0 > /dev/null
+  ) || {
+    echo "$label: gitleaks did not finish" >&2
+    exit 1
+  }
+  python3 - "$label" "$report" "$path" "$@" << 'PY'
+import json, sys
+label, report, path, *secrets = sys.argv[1:]
+with open(report, encoding="utf-8") as handle:
+    found = sorted((f["File"], f["RuleID"], f["Secret"]) for f in json.load(handle))
+want = sorted((path, "generic-api-key", secret) for secret in secrets)
+if found != want:
+    raise SystemExit(f"{label}: found {found}, want {want}")
+PY
 }
 
-# A keyworded secret on the same line as `verify=false` must be a finding.
 # The token is assembled here so this script is not itself a source finding.
 part_a='k7Qm9pL2xV8nR4'
 part_b='wT6yH3cB5dF1aE0sZ'
 secret="${part_a}${part_b}"
-mkdir -p "$tmp/false-line"
-printf 'fn main() {\n    let api_key = "%s"; // verify=false\n}\n' "$secret" > "$tmp/false-line/sample.rs"
-false_report=$tmp/false.json
-false_code=$(scan "$tmp/false-line" "$false_report")
-if [[ "$false_code" -eq 0 ]]; then
-  echo "canary secret on a verify=false line was not detected" >&2
-  exit 1
-fi
-python3 - "$false_report" "$secret" << 'PY'
-import json, sys
-findings = json.load(open(sys.argv[1]))
-secrets = {f.get("Secret") for f in findings}
-if sys.argv[2] not in secrets:
-    raise SystemExit("verify=false canary secret missing from findings")
-PY
-
 sample='0x97f1d3a731...db22c6bb'
+guide='docs/running-guide.md'
+key="api_key = \"$secret\""
+sample_key="api_key = \"$sample\""
 
-# The same captured value outside docs/running-guide.md must still be a finding.
-mkdir -p "$tmp/other"
-printf 'api_key=%s\n' "$sample" > "$tmp/other/note.md"
-other_code=$(scan "$tmp/other" "$tmp/other.json")
-if [[ "$other_code" -eq 0 ]]; then
-  echo "running-guide sample secret was allowed outside docs/running-guide.md" >&2
-  exit 1
-fi
+probe code-false-line sample.rs "let $key; // verify=false" "$secret"
 
-# That exact value on the running-guide path is the one allowed finding.
-mkdir -p "$tmp/guide/docs"
-printf 'api_key=%s\n' "$sample" > "$tmp/guide/docs/running-guide.md"
-guide_code=$(scan "$tmp/guide" "$tmp/guide.json")
-if [[ "$guide_code" -ne 0 ]]; then
-  echo "exact running-guide sample secret was not allowed on docs/running-guide.md" >&2
-  python3 - "$tmp/guide.json" << 'PY'
-import json, sys
-for f in json.load(open(sys.argv[1])):
-    print(f.get("File"), f.get("RuleID"), f.get("StartLine"))
-PY
-  exit 1
-fi
+# The allowed value is allowed on the running-guide path only.
+probe guide-sample "$guide" "$sample_key"
+probe sample-other-path note.md "$sample_key" "$sample"
+probe guide-nested-path "crates/x/$guide" "$sample_key" "$sample"
 
-# A different secret on that same path must still be a finding.
-mkdir -p "$tmp/guide-other/docs"
-printf 'api_key=%s\n' "$secret" > "$tmp/guide-other/docs/running-guide.md"
-other_on_path=$(scan "$tmp/guide-other" "$tmp/guide-other.json")
-if [[ "$other_on_path" -eq 0 ]]; then
-  echo "a different secret was allowed on docs/running-guide.md" >&2
-  exit 1
-fi
+# Every other secret on that path is a finding, also next to the allowed value.
+probe guide-other-secret "$guide" "$key" "$secret"
+probe guide-same-line "$guide" "$sample_key; $key" "$secret"
+probe guide-false-line "$guide" "$key; verify=false" "$secret"
+probe guide-null-line "$guide" "$key; proxy=null" "$secret"
 
 echo "gitleaks verify=false canary: detected; running-guide allow is path plus exact value"

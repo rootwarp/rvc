@@ -56,13 +56,20 @@ def _global_allowlist(config: dict) -> tuple[list[str], list[str]]:
     return paths, regexes
 
 
-def _rule_allows(config: dict, rule_id: str, rel: str, secret: str) -> bool:
+def _regex_target(entry: dict, secret: str, line: str) -> str:
+    """8.21.2 takes the key in any case, and the value only as ``line``."""
+    value = next((v for key, v in entry.items() if key.lower() == "regextarget"), None)
+    return line if value == "line" else secret
+
+
+def _rule_allows(config: dict, rule_id: str, rel: str, secret: str, line: str) -> bool:
     for rule in config.get("rules", []):
         if rule.get("id") != rule_id:
             continue
         for entry in rule.get("allowlists", []):
             path_hit = any(re.search(rx, rel) for rx in entry.get("paths", []))
-            regex_hit = any(re.search(rx, secret) for rx in entry.get("regexes", []))
+            target = _regex_target(entry, secret, line)
+            regex_hit = any(re.search(rx, target) for rx in entry.get("regexes", []))
             if str(entry.get("condition", "OR")).upper() == "AND":
                 if path_hit and regex_hit:
                     return True
@@ -81,9 +88,15 @@ def _chunks(data: bytes) -> list[str]:
     return out
 
 
-def _hits(fragment: str) -> list[tuple[str, str]]:
-    hits = [("generic-api-key", m.group(1)) for m in GENERIC.finditer(fragment)]
-    return hits + [("private-key", m.group(0)) for m in PEM.finditer(fragment)]
+def _hits(fragment: str) -> list[tuple[str, str, str]]:
+    """Return ``(rule id, secret, line)`` for each match."""
+
+    def line_of(match: re.Match[str]) -> str:
+        start = fragment.rfind("\n", 0, match.start()) + 1
+        return fragment[start:].split("\n", 1)[0]
+
+    hits = [("generic-api-key", m.group(1), line_of(m)) for m in GENERIC.finditer(fragment)]
+    return hits + [("private-key", m.group(0), line_of(m)) for m in PEM.finditer(fragment)]
 
 
 def _findings(config: dict, fragments: list[tuple[str, str]]) -> list[dict]:
@@ -92,10 +105,11 @@ def _findings(config: dict, fragments: list[tuple[str, str]]) -> list[dict]:
     for rel, fragment in fragments:
         if any(re.search(rx, rel) for rx in paths):
             continue
-        for rule_id, secret in _hits(fragment):
-            if any(re.search(rx, secret) for rx in regexes):
+        for rule_id, secret, line in _hits(fragment):
+            target = _regex_target(config.get("allowlist", {}), secret, line)
+            if any(re.search(rx, target) for rx in regexes):
                 continue
-            if _rule_allows(config, rule_id, rel, secret):
+            if _rule_allows(config, rule_id, rel, secret, line):
                 continue
             found.append({"File": rel, "RuleID": rule_id, "Secret": secret})
     return found
