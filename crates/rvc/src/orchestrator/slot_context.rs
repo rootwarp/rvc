@@ -15,7 +15,7 @@
 //! the current slot's root: that value is never a valid parent of a slot-N
 //! block (ADR-003).
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use beacon::{BeaconError, BlockHeaderSummary};
 use block_service::ExpectedParents;
@@ -23,8 +23,18 @@ use bn_manager::{BeaconNodeClient, CheckedHeader};
 use eth_types::{Epoch, Root, Slot};
 use metrics::definitions::{slot_context_parent_fallback, RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL};
 
+use super::head_events::HeadEventGate;
+
 /// Maximum slot-qualified parent attempts (`slot-1` … `slot-4`).
 const PARENT_WALKBACK_ATTEMPTS: u64 = 4;
+
+/// Waits before each new head root lookup after a 404 that follows a head event.
+/// Lighthouse needs 2 to 4 ms. Each 404 is a health error of the beacon node.
+const HEAD_ROOT_RETRY_WAITS_MS: [u64; 4] = [5, 20, 75, 150];
+
+/// Time limit of the whole retry. A lasting 404 then signs the parent root
+/// early enough for the aggregators.
+const HEAD_ROOT_RETRY_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Time limit of one parent lookup step.
 ///
@@ -155,7 +165,7 @@ impl SlotContext {
     pub(crate) async fn apply_phase2_head(&mut self, beacon: &dyn BeaconNodeClient) {
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(std::time::Duration::from_secs(60)).unwrap_or(now);
-        let fetched = fetch_head_root(beacon, self.slot, deadline).await;
+        let fetched = fetch_head_root(beacon, self.slot, deadline, &HeadEventGate::pair().1).await;
         if let Some(root) = fetched.or(self.parent_root) {
             self.set_head(root);
         }
@@ -199,21 +209,21 @@ pub(crate) async fn under_admission<T>(
 /// Beacon API `GET /eth/v1/beacon/blocks/{block_id}/root` with `block_id`
 /// equal to the decimal slot. A deadline at or before now does not send the
 /// request. The caller applies the parent fallback.
+///
+/// A beacon node can answer 404 for a short time after its own head event
+/// (#1107). While `heads` has a head event for `slot`, a 404 is retried for
+/// [`HEAD_ROOT_RETRY_LIMIT`], and not after the deadline.
 pub(crate) async fn fetch_head_root(
     beacon: &dyn BeaconNodeClient,
     slot: Slot,
     deadline: tokio::time::Instant,
+    heads: &HeadEventGate,
 ) -> Option<Root> {
     if tokio::time::Instant::now() >= deadline {
         warn!(slot, "head root deadline already passed; skipping the beacon node");
         return None;
     }
-    match tokio::time::timeout_at(
-        deadline,
-        fetch_slot_qualified_root(beacon, &slot.to_string(), slot),
-    )
-    .await
-    {
+    match tokio::time::timeout_at(deadline, fetch_slot_qualified_root(beacon, slot, heads)).await {
         Ok(root) => root,
         Err(_) => {
             warn!(slot, "head root fetch exceeded its deadline");
@@ -328,10 +338,29 @@ fn parse_phase2_root(hex_str: &str) -> Option<Root> {
 
 async fn fetch_slot_qualified_root(
     beacon: &dyn BeaconNodeClient,
-    block_id: &str,
     slot: Slot,
+    heads: &HeadEventGate,
 ) -> Option<Root> {
-    match beacon.get_block_root(block_id).await {
+    let block_id = slot.to_string();
+    let mut answer = beacon.get_block_root(&block_id).await;
+    if heads.has_head(slot) {
+        let retry = async {
+            for wait in HEAD_ROOT_RETRY_WAITS_MS {
+                if !matches!(answer, Err(BeaconError::ApiError { status: 404, .. })) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                if !heads.has_head(slot) {
+                    break;
+                }
+                answer = beacon.get_block_root(&block_id).await;
+            }
+        };
+        if tokio::time::timeout(HEAD_ROOT_RETRY_LIMIT, retry).await.is_err() {
+            debug!(slot, "block root retry after the head event reached its limit");
+        }
+    }
+    match answer {
         // Same rule as the parent lookup: an optimistic block is not used,
         // and the caller falls back to the t=0 parent. A missing flag is
         // accepted here, because this root does not narrow a parent set.
@@ -1246,7 +1275,9 @@ mod tests {
                 })
             }
         });
-        let fetched = fetch_head_root(&beacon, slot, tokio::time::Instant::now()).await;
+        let fetched =
+            fetch_head_root(&beacon, slot, tokio::time::Instant::now(), &HeadEventGate::pair().1)
+                .await;
         assert!(fetched.is_none());
         assert!(beacon.get_block_root_calls().is_empty());
         let mut ctx = ctx_with_parent(slot);
@@ -1342,7 +1373,7 @@ mod tests {
         let beacon = MockBeaconNodeClient::new()
             .with_slot_aware_block_root(41, &[], |_| format!("0x{}", "cd".repeat(32)));
         let deadline = tokio::time::Instant::now();
-        let fetched = fetch_head_root(&beacon, 40, deadline).await;
+        let fetched = fetch_head_root(&beacon, 40, deadline, &HeadEventGate::pair().1).await;
         assert!(fetched.is_none());
         assert!(beacon.get_block_root_calls().is_empty());
     }
@@ -1687,5 +1718,27 @@ mod tests {
             let added = series(reason) - before;
             assert!(added >= 1_000, "parent fallback {{reason={reason}}} rose by {added}");
         }
+    }
+
+    /// Each answer takes 200 ms. The first 404 comes at 200 ms.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn head_root_retry_limit_includes_slow_answers() {
+        let beacon = MockBeaconNodeClient::new()
+            .with_method_delay(MockMethod::GetBlockRoot, Duration::from_millis(200))
+            .with_slot_aware_block_root(40, &[], |_| hex_for_head());
+        let (bridge, heads) = HeadEventGate::pair();
+        bridge.publish(bn_manager::SseEvent::Head(bn_manager::HeadEvent {
+            slot: "40".to_string(),
+            block: hex_for_head(),
+            state: hex_for_head(),
+            epoch_transition: false,
+            previous_duty_dependent_root: hex_for_head(),
+            current_duty_dependent_root: hex_for_head(),
+            execution_optimistic: false,
+        }));
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(4);
+        assert!(fetch_head_root(&beacon, 40, deadline, &heads).await.is_none());
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
     }
 }

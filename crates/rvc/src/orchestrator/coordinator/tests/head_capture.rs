@@ -11,6 +11,7 @@ use eth_types::{
     is_sync_committee_aggregator, ForkName, SyncAggregatorSelectionData, SyncCommitteeDuty,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
 };
+use metrics::definitions::{slot_context_head_fallback, RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL};
 use std::sync::Mutex as StdMutex;
 use timing::{DeadlineBps, DeadlineSchedule, SlotClock, TimingError};
 use validator_store::ValidatorConfig;
@@ -1087,4 +1088,259 @@ async fn slot_end_already_passed_does_not_fetch_a_contribution_head() {
     orchestrator.capture_head_if_needed(&ctx, deadline, &gate).await;
     assert!(beacon.get_block_root_calls().is_empty());
     assert_eq!(ctx.lock().await.head_root, Some(parent));
+}
+
+struct HeadEventRun {
+    origin: tokio::time::Instant,
+    messages: Vec<HeadPublish>,
+    contributions: Vec<HeadPublish>,
+    root_calls: usize,
+    attestation_data_at: tokio::time::Instant,
+    /// New parent fallbacks of the head root: with a head event, and without one.
+    fallbacks: (u64, u64),
+}
+
+fn head_fallbacks() -> (u64, u64) {
+    let count = |reason| RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]).get();
+    (
+        count(slot_context_head_fallback::HEAD_EVENT),
+        count(slot_context_head_fallback::NO_HEAD_EVENT),
+    )
+}
+
+/// Slot 33 with the block root of `0xab`. `get_block_root` answers 404 until
+/// `visible_after`. The t=0 parent is `0x11`. `events` holds the time in ms and
+/// the slot of each head event.
+async fn run_with_head_events(
+    events: &'static [(u64, Slot)],
+    visible_after: Duration,
+) -> HeadEventRun {
+    let origin = tokio::time::Instant::now();
+    let fallbacks = head_fallbacks();
+    let slot: Slot = 33;
+    let deadlines = gloas_like_deadlines();
+    let config = create_test_config()
+        .with_timeouts(OperationTimeouts {
+            attestation_fetch: Duration::from_secs(4),
+            ..OperationTimeouts::default()
+        })
+        .with_deadline_schedule(DeadlineSchedule { pre_gloas: deadlines, gloas: deadlines });
+    let (secret, pubkey) =
+        find_aggregator(slot, &[0], &config.fork_schedule, config.genesis_validators_root);
+    let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
+    let messages = Arc::new(StdMutex::new(Vec::new()));
+    let contributions = Arc::new(StdMutex::new(Vec::new()));
+    let beacon = Arc::new(
+        MockBeaconNodeClient::new()
+            .with_slot_aware_block_root(slot + 1, &[], |_| hex_root(0x11))
+            .with_get_block_root(move |_| {
+                if origin.elapsed() < visible_after {
+                    return Err(beacon::BeaconError::ApiError {
+                        status: 404,
+                        message: "NOT_FOUND: beacon block".to_string(),
+                    });
+                }
+                Ok(beacon::BlockRootResponse {
+                    execution_optimistic: Some(false),
+                    data: beacon::BlockRootData { root: hex_root(0xab) },
+                })
+            })
+            .with_get_attester_duties(move |epoch, _| {
+                let duty = attester_duty(&pubkey_hex, slot);
+                Ok(DependentRootResponse {
+                    dependent_root: hex_root(0),
+                    execution_optimistic: false,
+                    data: if epoch == 1 { vec![duty] } else { Vec::new() },
+                })
+            })
+            .with_get_attestation_data(|requested, _| {
+                Ok(DataResponse { data: attestation_data(requested) })
+            })
+            .with_post_sync_committee_duties({
+                let duty_pk = pubkey.to_bytes();
+                move |_epoch, _| {
+                    Ok(ExecutionOptimisticResponse {
+                        execution_optimistic: false,
+                        data: vec![SyncCommitteeDuty {
+                            pubkey: duty_pk,
+                            validator_index: 1,
+                            validator_sync_committee_indices: vec![0],
+                        }],
+                    })
+                }
+            })
+            .with_submit_sync_committee_messages({
+                let messages = Arc::clone(&messages);
+                move |sent| {
+                    let at = tokio::time::Instant::now();
+                    messages
+                        .lock()
+                        .expect("messages")
+                        .extend(sent.iter().map(|m| HeadPublish { root: m.beacon_block_root, at }));
+                    Ok(())
+                }
+            })
+            .with_get_sync_committee_contribution(move |requested, subcommittee, root| {
+                Ok(DataResponse {
+                    data: eth_types::SyncCommitteeContribution {
+                        slot: requested,
+                        beacon_block_root: decode_root(&root),
+                        subcommittee_index: subcommittee,
+                        aggregation_bits: vec![0xff; 16],
+                        signature: vec![1u8; 96],
+                    },
+                })
+            })
+            .with_submit_contribution_and_proofs({
+                let contributions = Arc::clone(&contributions);
+                move |proofs| {
+                    let at = tokio::time::Instant::now();
+                    contributions.lock().expect("contributions").extend(proofs.iter().map(|p| {
+                        HeadPublish { root: p.message.contribution.beacon_block_root, at }
+                    }));
+                    Ok(())
+                }
+            }),
+    );
+    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
+    duty_tracker.fetch_sync_committee_duties(1).await.expect("sync duties");
+
+    let mut key_manager = KeyManager::new();
+    key_manager.insert(secret);
+    let signer = Arc::new(
+        SignerService::new(
+            Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
+            Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
+        )
+        .with_enablement(always_enabled()),
+    );
+    let store = Arc::new(ValidatorStore::new([0xaa; 20], 30_000_000));
+    store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).expect("add validator");
+    let mut map = HashMap::new();
+    map.insert(pubkey.to_bytes(), pubkey);
+    let clock = Arc::new(MockSlotClock::new(0, Duration::from_millis(SLOT_MS), 32));
+    clock.set_slot(slot);
+
+    let mut deps = OrchestratorDeps::for_test(
+        clock,
+        duty_tracker,
+        signer,
+        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        beacon.clone(),
+        create_mock_block_beacon(),
+        None,
+        store,
+        config,
+        Arc::new(parking_lot::RwLock::new(map)),
+    );
+    let (bridge, gate) = crate::orchestrator::HeadEventGate::pair();
+    deps.head_gate = gate;
+    let publish = move |slot: Slot| {
+        bridge.publish(bn_manager::SseEvent::Head(bn_manager::HeadEvent {
+            slot: slot.to_string(),
+            block: hex_root(0xab),
+            state: hex_root(0),
+            epoch_transition: false,
+            previous_duty_dependent_root: hex_root(0),
+            current_duty_dependent_root: hex_root(0),
+            execution_optimistic: false,
+        }));
+    };
+    let (now, later): (Vec<_>, Vec<_>) = events.iter().copied().partition(|(ms, _)| *ms == 0);
+    now.into_iter().for_each(|(_, slot)| publish(slot));
+    tokio::spawn(async move {
+        for (ms, slot) in later {
+            tokio::time::sleep_until(origin + Duration::from_millis(ms)).await;
+            publish(slot);
+        }
+        std::future::pending::<()>().await;
+    });
+    let (mut orchestrator, handle) = DutyOrchestrator::new(deps);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(origin + Duration::from_millis(SLOT_MS + 500)).await;
+        handle.shutdown();
+    });
+    orchestrator.run().await.expect("run");
+
+    let stamps = beacon.call_stamps();
+    let messages = messages.lock().expect("messages").clone();
+    let contributions = contributions.lock().expect("contributions").clone();
+    HeadEventRun {
+        origin,
+        messages,
+        contributions,
+        root_calls: stamps.iter().filter(|s| s.method == MockMethod::GetBlockRoot).count(),
+        attestation_data_at: stamps
+            .iter()
+            .find(|s| s.method == MockMethod::GetAttestationData)
+            .expect("attestation data")
+            .at,
+        fallbacks: {
+            let after = head_fallbacks();
+            (after.0 - fallbacks.0, after.1 - fallbacks.1)
+        },
+    }
+}
+
+/// Lighthouse answers 404 for 2 to 4 ms after its own head event (#1107).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_404_after_the_head_event_is_retried_until_the_block_is_visible() {
+    let _metrics = m2_metric_lock().await;
+    let run = run_with_head_events(&[(0, 33)], Duration::from_millis(4)).await;
+    assert_eq!(run.messages.len(), 1);
+    assert_eq!(run.messages[0].root, [0xab; 32], "the message signs the new block");
+    within(run.messages[0].at, run.origin, 0);
+    within(run.attestation_data_at, run.origin, 0);
+    assert_eq!(run.contributions.len(), 1);
+    assert_eq!(run.contributions[0].root, [0xab; 32], "H-5: one root in the slot");
+    within(run.contributions[0].at, run.origin, 6_000);
+    assert_eq!(run.fallbacks.0, 0);
+}
+
+/// Aggregators collect the messages at 6 s, so the parent vote has to be early.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_404_that_stays_after_the_head_event_signs_the_parent_after_a_short_retry() {
+    let _metrics = m2_metric_lock().await;
+    const EARLY: &[(u64, Slot)] = &[(0, 33)];
+    const LATE: &[(u64, Slot)] = &[(2_900, 33)];
+    for (events, event_ms) in [(EARLY, 0), (LATE, 2_900)] {
+        let run = run_with_head_events(events, Duration::from_secs(60)).await;
+        assert_eq!(run.messages.len(), 1);
+        assert_eq!(run.messages[0].root, [0x11; 32]);
+        let sent_ms = (run.messages[0].at - run.origin).as_millis() as u64;
+        assert!((event_ms..=event_ms + 300).contains(&sent_ms), "sent at {sent_ms} ms");
+        within(run.attestation_data_at, run.origin, event_ms);
+        assert_eq!(run.contributions.len(), 1);
+        assert_eq!(run.contributions[0].root, [0x11; 32]);
+        within(run.contributions[0].at, run.origin, 6_000);
+        assert_eq!(run.root_calls, 5, "each 404 is a health error of the beacon node");
+        assert_eq!(run.fallbacks.0, 1);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_404_without_a_head_event_for_the_slot_uses_the_parent_at_once() {
+    let _metrics = m2_metric_lock().await;
+    const NONE: &[(u64, Slot)] = &[];
+    const PREVIOUS: &[(u64, Slot)] = &[(0, 32)];
+    for events in [NONE, PREVIOUS] {
+        let run = run_with_head_events(events, Duration::from_secs(60)).await;
+        assert_eq!(run.messages.len(), 1);
+        assert_eq!(run.messages[0].root, [0x11; 32]);
+        within(run.messages[0].at, run.origin, 3_000);
+        assert_eq!(run.root_calls, 1);
+        assert_eq!(run.fallbacks.0, 0);
+        assert!(run.fallbacks.1 >= 1);
+    }
+}
+
+/// The head goes back to slot 32 while the retry waits.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_reorg_during_the_retry_sends_no_more_lookups() {
+    let _metrics = m2_metric_lock().await;
+    let run = run_with_head_events(&[(0, 33), (50, 32)], Duration::from_secs(60)).await;
+    assert_eq!(run.messages.len(), 1);
+    assert_eq!(run.messages[0].root, [0x11; 32]);
+    assert_eq!(run.root_calls, 3, "lookups at 0, 5 and 25 ms");
 }

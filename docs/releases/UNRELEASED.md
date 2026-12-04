@@ -480,3 +480,9 @@ On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs
 **Operators:** a devnet or a shadow fork must use `network = "custom"`. A custom network has no preset, and rvc accepts its forks as before.
 
 When a beacon node moves to a different chain, the log now names the genesis field that differs. Before, it could name the fork schedule and tell the operator to restart rvc.
+
+## Sync committee: messages sign the new block when the beacon node answers 404 after its head event
+
+Lighthouse can answer 404 for the root of a new block for a few milliseconds after it sends the head event of that block. rvc then signed the parent block, and the message did not count for the head. On a local test chain, less than half of the sync committee messages were included. Now rvc retries the lookup for up to 300 ms after the first 404. Skipped slots do not change (#1107).
+
+The new counter `rvc_slot_context_head_fallback_total` counts the slots that use the parent root. `reason="no_head_event"` is normal for a skipped slot. If `reason="head_event"` increases, the beacon node did not give the root in time.

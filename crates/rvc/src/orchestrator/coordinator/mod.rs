@@ -17,7 +17,8 @@ use crypto::PublicKey;
 use duty_tracker::DutyTracker;
 use eth_types::{ForkName, ForkSchedule, Root, Slot};
 use metrics::definitions::{
-    slot_phase_cache, slot_phase_late, slot_phase_offset, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS,
+    slot_context_head_fallback, slot_phase_cache, slot_phase_late, slot_phase_offset,
+    RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS,
     RVC_SLOT_PHASE_LATE_TOTAL, RVC_SLOT_PHASE_OFFSET_MS, RVC_SLOT_REPLAY_SKIPPED_TOTAL,
 };
 
@@ -1240,7 +1241,8 @@ where
     ///
     /// One capture runs per slot. A second caller waits until that capture
     /// finishes or `deadline`, whichever is earlier, and does not start
-    /// another fetch. The slot-context lock is not held across the beacon
+    /// another fetch. After a head event for the slot, the capture retries an
+    /// HTTP 404 for a short time. The slot-context lock is not held across the beacon
     /// fetch. The first root written wins. No root is stored when the
     /// deadline has already passed, the fetch times out, the slot is empty
     /// (HTTP 404), the beacon node returns any other error, or the body is
@@ -1268,9 +1270,17 @@ where
             }
             guard.slot
         };
-        let fetched = fetch_head_root(&*self.beacon, slot, deadline).await;
+        let fetched = fetch_head_root(&*self.beacon, slot, deadline, &self.head_gate).await;
         let mut guard = ctx.lock().await;
         if guard.head_root.is_none() {
+            if fetched.is_none() && guard.parent_root.is_some() {
+                let reason = if self.head_gate.has_head(slot) {
+                    slot_context_head_fallback::HEAD_EVENT
+                } else {
+                    slot_context_head_fallback::NO_HEAD_EVENT
+                };
+                RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]).inc();
+            }
             if let Some(root) = fetched.or(guard.parent_root) {
                 guard.set_head(root);
             }

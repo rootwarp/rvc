@@ -163,6 +163,9 @@
 //! signer no longer writes `rvc_attestations_total`. Dashboards that watch
 //! blocked attestation signs in `rvc_attestations_total{status="failed"}` must
 //! use the new family.
+//! #1107 adds `rvc_slot_context_head_fallback_total` (family delta +1): slots
+//! whose sync committee duties use the parent root. `reason="head_event"`
+//! counts slots that had a head event, so an operator can alert on it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -268,6 +271,7 @@ const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_slashing_prune_source_bound_raised_total", // operator-facing: prune raised an attestation source floor (RR-4.1)
     "rvc_slashing_reconcile_total",
     "rvc_slashing_reserve_tx_hold_duration_ms",
+    "rvc_slot_context_head_fallback_total", // operator-facing: reason head_event, no_head_event (#1107)
     "rvc_slot_context_parent_fallback_total", // operator-facing: reason walk_back_exhausted, unchecked_parse, unchecked_error, unconfirmed, capture_timeout (#774)
     "rvc_slot_phase_block_start_offset_ms", // deprecated: use rvc_slot_phase_offset_ms{phase="block"}; retained for dashboards (AQ-7 / #611)
     "rvc_slot_phase_late_total", // operator-facing: phases that fired after their absolute deadline (RR1-03 / #506)
@@ -379,7 +383,7 @@ fn expected_metric_names_is_sorted_and_unique() {
         sorted.as_slice(),
         "EXPECTED_METRIC_NAMES must be sorted and unique (edit-only list)"
     );
-    assert_eq!(EXPECTED_METRIC_NAMES.len(), 74, "#670 adds rvc_signer_attestation_signs_total");
+    assert_eq!(EXPECTED_METRIC_NAMES.len(), 75, "#1107 adds rvc_slot_context_head_fallback_total");
 }
 
 #[test]

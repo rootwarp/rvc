@@ -112,6 +112,11 @@ impl HeadEventGate {
         self.rx.borrow().clone()
     }
 
+    /// `true` when the latest head event is for `slot`.
+    pub(crate) fn has_head(&self, slot: Slot) -> bool {
+        event_matches(&self.rx.borrow(), slot)
+    }
+
     fn already_entered(&self, slot: Slot) -> bool {
         *self.entered.lock() == Some(slot)
     }

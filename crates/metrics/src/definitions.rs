@@ -189,6 +189,15 @@ lazy_static! {
         )
     };
 
+    /// Slots whose phase-2 head root is the t=0 parent (#1107).
+    pub static ref RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL: IntCounterVec = {
+        define_int_counter_vec(
+            "rvc_slot_context_head_fallback_total",
+            "Total number of slots whose sync committee duties use the parent root as the head root",
+            &["reason"],
+        )
+    };
+
     /// Slots skipped because the clock stepped back onto an already-processed slot.
     pub static ref RVC_SLOT_REPLAY_SKIPPED_TOTAL: IntCounter = {
         define_int_counter(
@@ -220,11 +229,15 @@ pub fn init_metrics() {
     lazy_static::initialize(&RVC_SSE_EVENTS_DROPPED_TOTAL);
     lazy_static::initialize(&RVC_TASK_EXITS_TOTAL);
     lazy_static::initialize(&RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL);
+    lazy_static::initialize(&RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL);
     lazy_static::initialize(&RVC_SLOT_REPLAY_SKIPPED_TOTAL);
     // DSR-2.4: the health-tier gauge keeps one placeholder child so a scrape
     // before the first beacon node still has a numeric sample. `rvc_bn_admitted`
     // does not: an `endpoint="unknown"` child would look like a real node.
     let _ = RVC_BN_HEALTH_TIER.with_label_values(&[bn_health_tier::UNCONFIGURED_ENDPOINT, "main"]);
+    for reason in slot_context_head_fallback::ALL {
+        let _ = RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]);
+    }
     for task in task_exit_tasks::ALL {
         for outcome in task_exit_outcome::ALL {
             let _ = RVC_TASK_EXITS_TOTAL.with_label_values(&[task, outcome]);
@@ -350,6 +363,15 @@ pub mod slot_context_parent_fallback {
     pub const UNCONFIRMED: &str = "unconfirmed";
     /// The whole t=0 capture passed the pre-proposal deadline.
     pub const CAPTURE_TIMEOUT: &str = "capture_timeout";
+}
+
+/// `reason` label values for `rvc_slot_context_head_fallback_total`.
+pub mod slot_context_head_fallback {
+    /// A head event for the slot arrived, but no beacon node gave its root in time.
+    pub const HEAD_EVENT: &str = "head_event";
+    /// No head event for the slot, for example a skipped slot.
+    pub const NO_HEAD_EVENT: &str = "no_head_event";
+    pub const ALL: &[&str] = &[HEAD_EVENT, NO_HEAD_EVENT];
 }
 
 /// `phase` label values for `rvc_sync_committee_skipped_total`.
