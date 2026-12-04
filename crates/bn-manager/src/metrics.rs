@@ -6,7 +6,6 @@ use metrics::{
     define_gauge_vec, define_histogram_vec, define_int_counter, define_int_counter_vec,
     define_int_gauge_vec, GaugeVec, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec,
 };
-use url::Url;
 
 /// `pool` label for the main beacon-node manager.
 pub const METRIC_POOL_MAIN: &str = "main";
@@ -14,26 +13,9 @@ pub const METRIC_POOL_MAIN: &str = "main";
 /// `pool` label for the proposer beacon-node manager.
 pub const METRIC_POOL_PROPOSER: &str = "proposer";
 
-/// `scheme://host:port` with userinfo and path stripped — dashboards key on host,
-/// not credentials or request path (issue 8.3 label hygiene).
-///
 /// Shared by `rvc_bn_capability_state`, `rvc_bn_health_tier`, and
 /// `RejectedByBeaconNode.bn` (issue #598).
-pub fn endpoint_label(endpoint: &str) -> String {
-    match Url::parse(endpoint) {
-        Ok(mut parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.set_path("");
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            parsed.to_string().trim_end_matches('/').to_string()
-        }
-        // Unparseable (or non-http) input must not become a label — userinfo
-        // can sit in a raw string that `Url::parse` rejects.
-        _ => "unknown".to_string(),
-    }
-}
+pub use beacon::endpoint_label;
 
 /// Counter for attestation outcomes.
 ///

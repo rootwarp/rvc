@@ -53,15 +53,15 @@ rvc_slashing_reserve_tx_hold_duration_ms_bucket{le="+Inf",kind="attestation"} 21
 rvc_slashing_reserve_tx_hold_duration_ms_sum{kind="attestation"} 170
 rvc_slashing_reserve_tx_hold_duration_ms_count{kind="attestation"} 21
 
-# TYPE rvc_slot_phase_block_start_offset_ms histogram
-rvc_slot_phase_block_start_offset_ms_bucket{le="5",cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_bucket{le="10",cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_bucket{le="25",cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_bucket{le="50",cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_bucket{le="100",cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_bucket{le="+Inf",cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_sum{cache="warm"} 0
-rvc_slot_phase_block_start_offset_ms_count{cache="warm"} 0
+# TYPE rvc_slot_phase_offset_ms histogram
+rvc_slot_phase_offset_ms_bucket{le="5",phase="block"} 0
+rvc_slot_phase_offset_ms_bucket{le="10",phase="block"} 0
+rvc_slot_phase_offset_ms_bucket{le="25",phase="block"} 0
+rvc_slot_phase_offset_ms_bucket{le="50",phase="block"} 0
+rvc_slot_phase_offset_ms_bucket{le="100",phase="block"} 0
+rvc_slot_phase_offset_ms_bucket{le="+Inf",phase="block"} 0
+rvc_slot_phase_offset_ms_sum{phase="block"} 0
+rvc_slot_phase_offset_ms_count{phase="block"} 0
 
 # TYPE rvc_duties_fetched_total counter
 rvc_duties_fetched_total 8

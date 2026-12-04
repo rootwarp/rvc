@@ -635,6 +635,23 @@ impl ServiceBuilder {
         config
     }
 
+    /// Warn about node labels that do not tell the beacon nodes apart.
+    ///
+    /// Some metrics have no `pool` label, so this covers both pools together.
+    fn warn_about_node_labels(&self) {
+        let mut nodes = self.config.effective_beacon_nodes();
+        nodes.extend(self.config.proposer_nodes.iter().cloned());
+        for node in nodes.iter().filter(|node| !beacon::has_valid_node_name(node)) {
+            warn!(
+                label = %beacon::endpoint_label(node),
+                "ignored the #name of a beacon node URL: use 1 to 32 letters, digits, '-' or '_'"
+            );
+        }
+        for label in bn_manager::shared_labels(&nodes) {
+            warn!(%label, "beacon nodes share one metric label: add #name to their URLs");
+        }
+    }
+
     pub fn build_bn_manager(&self) -> Result<Arc<BnManager>, ConfigError> {
         self.build_bn_manager_with_timeouts(bn_manager::OperationTimeouts::default())
     }
@@ -644,6 +661,7 @@ impl ServiceBuilder {
         &self,
         timeouts: bn_manager::OperationTimeouts,
     ) -> Result<Arc<BnManager>, ConfigError> {
+        self.warn_about_node_labels();
         let endpoints = self.config.effective_beacon_nodes();
         let config = self.pool_bn_manager_config(endpoints.clone());
         let broadcast_topics = config.broadcast_topics.clone();
@@ -1561,6 +1579,29 @@ mod tests {
         assert!(logs_contain("bn1:5052"));
         assert!(logs_contain("bn2:5052"));
         assert!(!logs_contain("BNSECRET"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn nodes_of_both_pools_with_one_label_get_a_warning() {
+        let build = |main: &str, proposer: &str| {
+            let config = Config {
+                beacon_nodes: vec![format!("http://proxy:5052{main}")],
+                proposer_nodes: vec![format!("http://proxy:5052{proposer}")],
+                ..create_minimal_config()
+            };
+            ServiceBuilder::new(config).build_bn_manager().expect("main BnManager");
+        };
+        build("/bn-a#geth", "/bn-b#reth");
+        build("/bn-a", "/bn-a/");
+        assert!(!logs_contain("share one metric label"));
+        build("/bn-a", "/bn-b");
+        assert!(logs_contain("share one metric label"));
+
+        assert!(!logs_contain("ignored the #name"));
+        build("/bn-a#geth", "/bn-b#token=s3cret");
+        assert!(logs_contain("ignored the #name"));
+        assert!(!logs_contain("s3cret"));
     }
 
     #[test]

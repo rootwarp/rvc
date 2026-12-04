@@ -21,7 +21,7 @@ rvc_orchestrator_slot_processing_duration_seconds  —                          
 rvc_proposer_bn_latency_ms                         endpoint=http://127.0.0.1:5052,pool=proposer  milliseconds  8        7.5          4       9.333333333  9.866666667
 rvc_signing_duration_seconds                       —                                             seconds       10       0.007        0.004   0.075        0.095
 rvc_slashing_reserve_tx_hold_duration_ms           kind=attestation                              milliseconds  11       8.181818182  2.5     16.75        23.35
-rvc_slot_phase_block_start_offset_ms               cache=warm                                    milliseconds  0        —            —       —            —
+rvc_slot_phase_offset_ms                           phase=block                                   milliseconds  0        —            —       —            —
 
 family                        labels                                        unit   last  min   max  samples
 rvc_bn_health_tier            endpoint=http://127.0.0.1:5052                count  3     1     4    3

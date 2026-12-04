@@ -253,7 +253,7 @@ pub struct BeaconClient {
 impl BeaconClient {
     /// Creates a new BeaconClient with the given configuration.
     pub fn new(config: BeaconClientConfig) -> Result<Self, BeaconError> {
-        let endpoint = config.endpoint.trim_end_matches('/');
+        let endpoint = crate::request_base(&config.endpoint);
         if endpoint.is_empty() {
             return Err(BeaconError::InvalidUrl("endpoint URL cannot be empty".to_string()));
         }
@@ -268,7 +268,11 @@ impl BeaconClient {
         let client = Self::http_client(&config, reqwest::redirect::Policy::default())?;
         let fenced_client = Self::http_client(&config, reqwest::redirect::Policy::none())?;
 
-        let config = BeaconClientConfig { endpoint: endpoint.to_string(), ..config };
+        let endpoint = match config.endpoint.split_once('#') {
+            Some((_, name)) => format!("{endpoint}#{name}"),
+            None => endpoint.to_string(),
+        };
+        let config = BeaconClientConfig { endpoint, ..config };
 
         Ok(Self {
             client,
@@ -349,7 +353,7 @@ impl BeaconClient {
     /// Dynamic segments should be percent-encoded via [`Self::build_path`] before
     /// being passed here.
     fn resolve_url(&self, path: &str) -> Result<String, BeaconError> {
-        let endpoint = self.config.endpoint.trim_end_matches('/');
+        let endpoint = crate::request_base(&self.config.endpoint);
         let origin = url::Url::parse(endpoint).map_err(|e| {
             BeaconError::InvalidUrl(format!("invalid endpoint '{}': {e}", self.config.endpoint))
         })?;
@@ -1552,7 +1556,7 @@ impl BeaconClient {
     }
 
     fn record_aggregate_v2_capability(&self, capable: bool) {
-        let endpoint = capability_endpoint_label(self.endpoint());
+        let endpoint = crate::endpoint_label(self.endpoint());
         RVC_BN_CAPABILITY_STATE
             .with_label_values(&[endpoint.as_str(), CAPABILITY_AGGREGATE_ATTESTATION_V2])
             .set(i64::from(capable));
@@ -2306,21 +2310,6 @@ static RVC_BN_CAPABILITY_STATE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 struct AggregateAttestationV2Response {
     version: String,
     data: serde_json::Value,
-}
-
-/// `scheme://host:port` without userinfo or path, matching the series label.
-fn capability_endpoint_label(endpoint: &str) -> String {
-    match url::Url::parse(endpoint) {
-        Ok(mut parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.set_path("");
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            parsed.to_string().trim_end_matches('/').to_string()
-        }
-        _ => "unknown".to_string(),
-    }
 }
 
 /// Accept a v2 body only when header, body `version`, and the request fork agree.

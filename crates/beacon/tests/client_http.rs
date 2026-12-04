@@ -1174,6 +1174,79 @@ async fn test_submit_attestation_multiple_attestations() {
     assert!(result.is_success());
 }
 
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The client and the configuration give one label for a URL.
+#[test]
+fn client_trims_the_url_and_not_the_node_name() {
+    for (url, expected) in [
+        ("http://proxy:5052/bn-a/#geth", "http://proxy:5052/bn-a#geth"),
+        ("http://proxy:5052/bn-a#geth/", "http://proxy:5052/bn-a#geth/"),
+        ("http://proxy:5052/bn-a//", "http://proxy:5052/bn-a"),
+    ] {
+        let client = BeaconClient::new(BeaconClientConfig::new(url)).unwrap();
+        assert_eq!(client.endpoint(), expected);
+        assert_eq!(beacon::endpoint_label(client.endpoint()), beacon::endpoint_label(url));
+    }
+}
+
+/// The name of a node in its URL is for the labels only.
+#[tokio::test]
+async fn node_name_in_the_url_is_not_a_part_of_the_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bn-a/eth/v1/node/syncing"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"data":{"head_slot":"1","sync_distance":"0","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let endpoint = format!("{}/bn-a#geth", server.uri());
+    let client = BeaconClient::new(BeaconClientConfig::new(endpoint)).unwrap();
+    client.get_node_syncing().await.unwrap();
+}
+
+/// The text of a beacon node goes through the log layer of the binaries.
+#[tokio::test]
+async fn error_text_of_a_beacon_node_cannot_forge_a_log_line() {
+    use tracing_subscriber::prelude::*;
+
+    const FORGED: &str = "2026-01-01T00:00:00.000000Z  INFO rvc: forged";
+    let server = MockServer::start().await;
+    let body = format!("bad\r\n{FORGED}\u{1b}[2K\n");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(body))
+        .mount(&server)
+        .await;
+    let client = BeaconClient::new(BeaconClientConfig::new(server.uri())).unwrap();
+
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let layer = telemetry::console_fmt_layer(telemetry::LogFormat::Pretty, move || writer.clone());
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    let err = client.submit_attestation(&VersionedAttestation::Electra(vec![])).await.unwrap_err();
+    tracing::warn!(error = %err, "Attestation submission failed");
+    drop(guard);
+
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(text.matches(FORGED).count() >= 2, "{text}");
+    assert!(text.lines().all(|line| !line.starts_with(FORGED)), "{text}");
+    assert!(!text.contains('\r') && !text.contains("\u{1b}[2K"), "{text:?}");
+}
+
 #[tokio::test]
 async fn test_submit_attestation_partial_failure() {
     let mock_server = MockServer::start().await;

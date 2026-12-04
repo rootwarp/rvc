@@ -4,6 +4,7 @@
 //! [`AttestationApi::submit_attestation`] for plain attestations. Aggregate
 //! proofs and sync messages still call the manager APIs directly.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -98,6 +99,23 @@ pub struct PropagationOutcome {
     pub reported_by: Option<String>,
 }
 
+impl PropagationOutcome {
+    /// The outcome of a batch of `total` attestations with `failures`.
+    ///
+    /// An index counts one time. If an index is not in the batch, the node
+    /// rejected an attestation that nobody can name, so none counts as accepted.
+    pub fn new(
+        total: usize,
+        failures: Vec<IndexedAttestationError>,
+        reported_by: Option<String>,
+    ) -> Self {
+        let rejected: HashSet<u32> = failures.iter().map(|failure| failure.index).collect();
+        let in_batch = |index: &u32| usize::try_from(*index).is_ok_and(|index| index < total);
+        let success_count = if rejected.iter().all(in_batch) { total - rejected.len() } else { 0 };
+        Self { total, success_count, failures, reported_by }
+    }
+}
+
 impl PropagationResult {
     pub fn is_success(&self) -> bool {
         self.failure_count == 0 && self.total > 0
@@ -159,7 +177,7 @@ impl<S: AttestationSubmitter> Propagator<S> {
         }
         Err(PropagatorError::PartialFailure {
             success_count: outcome.success_count,
-            failure_count: outcome.failures.len(),
+            failure_count: outcome.total - outcome.success_count,
         })
     }
 
@@ -222,8 +240,9 @@ impl<S: AttestationSubmitter> Propagator<S> {
                 })
             }
             SubmitAttestationResult::PartialFailure { failures } => {
-                let failure_count = failures.len();
-                let success_count = total.saturating_sub(failure_count);
+                let outcome = PropagationOutcome::new(total, failures, reported_by);
+                let success_count = outcome.success_count;
+                let failure_count = total - success_count;
 
                 if failure_count == 0 {
                     info!(
@@ -235,15 +254,10 @@ impl<S: AttestationSubmitter> Propagator<S> {
                     RVC_ATTESTATIONS_TOTAL
                         .with_label_values(&[attestation_status::SUCCESS])
                         .inc_by(total as u64);
-                    return Ok(PropagationOutcome {
-                        total,
-                        success_count: total,
-                        failures,
-                        reported_by,
-                    });
+                    return Ok(outcome);
                 }
 
-                for failure in &failures {
+                for failure in &outcome.failures {
                     debug!(
                         index = failure.index,
                         message = %failure.message,
@@ -275,7 +289,7 @@ impl<S: AttestationSubmitter> Propagator<S> {
                         "Attestation submission partial failure"
                     );
                 }
-                Ok(PropagationOutcome { total, success_count, failures, reported_by })
+                Ok(outcome)
             }
         }
     }
@@ -519,6 +533,35 @@ mod tests {
                 assert_eq!(failure_count, 1);
             }
             _ => panic!("Expected PartialFailure error"),
+        }
+    }
+
+    /// The counts agree with the slot accounting: after an index that is not in
+    /// the batch, no attestation counts as accepted.
+    #[tokio::test]
+    async fn submit_counts_agree_with_the_batch() {
+        let count = |status: &str| RVC_ATTESTATIONS_TOTAL.with_label_values(&[status]).get();
+        for (indices, accepted) in
+            [(vec![1], 2), (vec![1, 1], 2), (vec![7], 0), (vec![0, 7, 8, 9], 0)]
+        {
+            let before = [count(attestation_status::SUCCESS), count(attestation_status::FAILED)];
+            let failures = indices
+                .iter()
+                .map(|&index| IndexedAttestationError { index, message: "bad".to_string() })
+                .collect();
+            let submitter =
+                MockSubmitter::new(SubmitAttestationResult::PartialFailure { failures });
+            let batch = ["1", "2", "3"].map(|index| create_test_legacy_attestation("1000", index));
+            let outcome = Propagator::new(Arc::new(submitter))
+                .propagate_indexed(&VersionedAttestation::PreElectra(batch.into()))
+                .await
+                .unwrap();
+            assert_eq!(outcome.success_count, accepted as usize, "{indices:?}");
+            let added = [
+                count(attestation_status::SUCCESS) - before[0],
+                count(attestation_status::FAILED) - before[1],
+            ];
+            assert_eq!(added, [accepted, 3 - accepted], "{indices:?}");
         }
     }
 

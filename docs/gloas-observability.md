@@ -90,6 +90,15 @@ rvc_slot_phase_offset_ms_sum{phase="block"}
 rvc_slot_phase_offset_ms_count{phase="block"}
 ```
 
+The 95th percentile of the block phase offset, in milliseconds, for each instance:
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le, instance) (rate(rvc_slot_phase_offset_ms_bucket{phase="block"}[10m]))
+)
+```
+
 The old series keeps its `cache` label (`cold` / `warm`). The replacement has
 `phase` only. See [UNRELEASED.md](releases/UNRELEASED.md#deprecations-rvc_slot_phase_block_start_offset_ms-aq-7--611).
 
@@ -245,8 +254,10 @@ capability. If every remaining BN is `0` for `produce_block_v4` on a
 Gloas-scheduled network, v4 produce will fail closed — do not guess a fork or
 roll back with `--allow-unsupported-fork`. Reprobe, replace the BN, or take
 that node out of the pool. `endpoint` is `scheme://host:port` only (no
-credentials, no path). A persistent `1` with no `produce_block_v4` traffic is
-still the boot optimistic value.
+credentials, no path). If nodes share one host and port, add a name to each URL:
+`http://proxy:5052/bn-a#geth` has the label `http://proxy:5052#geth`. A name has
+1 to 32 letters, digits, `-` or `_`. A persistent `1` with no `produce_block_v4`
+traffic is still the boot optimistic value.
 
 ### 6. Any increase in signer rejections
 

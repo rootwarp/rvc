@@ -30,8 +30,12 @@
 use std::fmt;
 
 use opentelemetry::trace::{SpanId, TraceId};
+use tracing::field::{Field, Visit};
 use tracing::Event;
-use tracing_subscriber::fmt::format::{DefaultFields, Format, FormatEvent, FormatFields, Writer};
+use tracing_subscriber::field::{MakeVisitor, VisitFmt, VisitOutput};
+use tracing_subscriber::fmt::format::{
+    DefaultFields, DefaultVisitor, Format, FormatEvent, FormatFields, Writer,
+};
 use tracing_subscriber::fmt::{FmtContext, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
@@ -165,6 +169,103 @@ fn write_json_id_fields(writer: &mut Writer<'_>, ids: &TraceIds) -> fmt::Result 
     writer.write_char('"')
 }
 
+/// The fields of the text log layers, with each control character escaped.
+///
+/// A log value can contain text of a peer, for example an error body of a beacon
+/// node. A line break in that text must not start a new log line, and a terminal
+/// must not run its escape sequences. This applies to the message, to each field
+/// and to each span field, so a log call does not escape the text itself.
+#[derive(Debug, Default)]
+pub struct EscapedFields(DefaultFields);
+
+impl<'a> MakeVisitor<Writer<'a>> for EscapedFields {
+    type Visitor = EscapedVisitor<'a>;
+
+    fn make_visitor(&self, target: Writer<'a>) -> Self::Visitor {
+        EscapedVisitor(self.0.make_visitor(target))
+    }
+}
+
+/// The visitor of [`EscapedFields`].
+#[derive(Debug)]
+pub struct EscapedVisitor<'a>(DefaultVisitor<'a>);
+
+impl Visit for EscapedVisitor<'_> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.record_debug(field, &format_args!("{value}"));
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.record_debug(field, &format_args!("{}", OneLineError(value)));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.0.record_debug(field, &Escaped(value));
+    }
+}
+
+impl VisitOutput<fmt::Result> for EscapedVisitor<'_> {
+    fn finish(self) -> fmt::Result {
+        self.0.finish()
+    }
+}
+
+impl VisitFmt for EscapedVisitor<'_> {
+    fn writer(&mut self) -> &mut dyn fmt::Write {
+        self.0.writer()
+    }
+}
+
+/// An error and its causes: `outer: inner`.
+struct OneLineError<'a>(&'a (dyn std::error::Error + 'static));
+
+impl fmt::Display for OneLineError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+        std::iter::successors(self.0.source(), |cause| cause.source())
+            .try_for_each(|cause| write!(f, ": {cause}"))
+    }
+}
+
+struct Escaped<'a>(&'a dyn fmt::Debug);
+
+impl fmt::Debug for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let alternate = f.alternate();
+        let mut writer = EscapingWriter(f);
+        if alternate {
+            fmt::write(&mut writer, format_args!("{:#?}", self.0))
+        } else {
+            fmt::write(&mut writer, format_args!("{:?}", self.0))
+        }
+    }
+}
+
+struct EscapingWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+impl fmt::Write for EscapingWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for part in text.split_inclusive(breaks_a_line) {
+            let last = part.chars().next_back().filter(|c| breaks_a_line(*c));
+            self.0.write_str(&part[..part.len() - last.map_or(0, char::len_utf8)])?;
+            if let Some(c) = last {
+                write!(self.0, "{}", c.escape_default())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Control characters, the Unicode line breaks and the characters that change
+/// the direction of the text.
+fn breaks_a_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Selects how the **console** log stream is rendered (issue 5.5).
 ///
 /// `Pretty` is the default and reproduces today's exact human-readable output;
@@ -283,7 +384,7 @@ where
 /// writer-adapter wrap inside [`TraceIdFormat`].
 fn fmt_layer_pretty<S, W>(
     make_writer: W,
-) -> tracing_subscriber::fmt::Layer<S, DefaultFields, TraceIdFormat<Format>, W>
+) -> tracing_subscriber::fmt::Layer<S, EscapedFields, TraceIdFormat<Format>, W>
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
@@ -292,6 +393,7 @@ where
     let ansi = std::io::stdout().is_terminal();
     tracing_subscriber::fmt::layer()
         .with_ansi(ansi)
+        .fmt_fields(EscapedFields::default())
         .event_format(TraceIdFormat(Format::default().with_ansi(ansi)))
         .with_writer(make_writer)
 }
@@ -315,8 +417,52 @@ mod json_layer {
             .flatten_event(true)
             .with_current_span(true)
             .map_event_format(TraceIdFormat)
-            .with_writer(make_writer)
+            .with_writer(EscapedJson(make_writer))
     }
+
+    /// `serde_json` escapes only the characters below U+0020. This escapes the others
+    /// that [`breaks_a_line`] names, so a JSON reader still gets the same text.
+    struct EscapedJson<W>(W);
+
+    impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for EscapedJson<W> {
+        type Writer = EscapedJson<W::Writer>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            EscapedJson(self.0.make_writer())
+        }
+    }
+
+    impl<W: std::io::Write> std::io::Write for EscapedJson<W> {
+        /// The layer writes one full event at a time.
+        fn write(&mut self, event: &[u8]) -> std::io::Result<usize> {
+            let raw = |c: char| c != '\n' && breaks_a_line(c);
+            match std::str::from_utf8(event) {
+                Ok(text) if text.contains(raw) => {
+                    let escape = |c: char| {
+                        if raw(c) {
+                            format!("\\u{:04x}", u32::from(c))
+                        } else {
+                            c.to_string()
+                        }
+                    };
+                    self.0.write_all(text.chars().map(escape).collect::<String>().as_bytes())?;
+                }
+                _ => self.0.write_all(event)?,
+            }
+            Ok(event.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+}
+
+/// `text` with each control character escaped, as [`EscapedFields`] does it.
+///
+/// For text that does not go through the log, for example the last error of a process.
+pub fn one_line(text: impl fmt::Display) -> String {
+    format!("{:?}", Escaped(&format_args!("{text}")))
 }
 
 #[cfg(test)]
@@ -372,6 +518,101 @@ mod tests {
         fn contents(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
+    }
+
+    const HOSTILE: &str =
+        "bad\r\n2026-01-01T00:00:00Z  INFO forged: line\u{1b}[2K\u{85}\u{2028}\u{202e}";
+
+    /// One event with `HOSTILE` in its message, in a field and in a span field.
+    fn log_hostile_text() {
+        let span = tracing::info_span!("request", peer = %HOSTILE);
+        let _entered = span.enter();
+        tracing::warn!(error = %HOSTILE, "rejected: {HOSTILE}");
+    }
+
+    fn assert_one_clean_line(text: &str) {
+        let line = text.strip_suffix('\n').expect("a full line");
+        assert_eq!(line.matches("bad\\r\\n2026").count(), 3, "{line:?}");
+        assert_no_raw_characters(line);
+    }
+
+    /// The format adds its own colors in a terminal, so ESC alone is not a fault.
+    fn assert_no_raw_characters(line: &str) {
+        let raw = |c: char| c != '\u{1b}' && (c.is_control() || "\u{2028}\u{202e}".contains(c));
+        assert!(!line.contains(raw) && !line.contains("\u{1b}[2K"), "{line:?}");
+    }
+
+    /// `serde_json` escapes only the characters below U+0020.
+    #[test]
+    fn json_log_escapes_control_characters() {
+        let buf = SharedBuf::default();
+        let layer = console_fmt_layer(LogFormat::Json, buf.clone());
+        let hostile = format!("{HOSTILE}\u{7f}\u{9b}2K");
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(error = %hostile, "rejected");
+        });
+        let text = buf.contents();
+        assert_no_raw_characters(text.strip_suffix('\n').expect("a full line"));
+        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["error"], hostile, "a reader gets the same text");
+    }
+
+    /// The text log keeps the causes of an error and the alternate format.
+    #[test]
+    fn console_text_log_keeps_the_causes_of_an_error() {
+        #[derive(Debug)]
+        struct Outer(io::Error);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let buf = SharedBuf::default();
+        let layer = console_fmt_layer(LogFormat::Pretty, buf.clone());
+        let error = Outer(io::Error::other(HOSTILE));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(error = &error as &dyn std::error::Error, "rejected");
+        });
+        let text = buf.contents();
+        assert!(text.contains("outer") && text.contains("bad\\r\\n2026"), "{text:?}");
+        assert_no_raw_characters(text.trim_end_matches('\n'));
+        let alternate = format!("{:#?}", Escaped(&Some(1)));
+        assert_eq!(alternate, "Some(\\n    1,\\n)");
+    }
+
+    /// Text of a peer, for example of a beacon node, must not forge a log line.
+    #[test]
+    fn console_text_log_escapes_control_characters() {
+        let buf = SharedBuf::default();
+        let layer = console_fmt_layer(LogFormat::Pretty, buf.clone());
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            log_hostile_text();
+        });
+        assert_one_clean_line(&buf.contents());
+    }
+
+    #[test]
+    fn file_log_escapes_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::FileAppenderConfig {
+            directory: dir.path().to_string_lossy().to_string(),
+            filename: "node.log".to_string(),
+            max_size_mb: 1,
+            max_files: 1,
+            compress: false,
+            level: "info".to_string(),
+        };
+        let (layer, guard) = crate::create_file_layer(&config).unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            log_hostile_text();
+        });
+        drop(guard);
+        assert_one_clean_line(&std::fs::read_to_string(dir.path().join("node.log")).unwrap());
     }
 
     // ── LogFormat::parse_token ────────────────────────────────────────────────

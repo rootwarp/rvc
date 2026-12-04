@@ -13,16 +13,28 @@ mod cli;
 mod commands;
 mod logging;
 
+use std::process::ExitCode;
+
 use clap::Parser;
 
 /// Named bootstrap exit status, applied only after the Tokio runtime has dropped.
 ///
-/// `None` means the error is not a named code; `main` returns it through anyhow.
+/// `None` means the error is not a named code; `main` prints it and exits 1.
 fn named_process_exit_code(err: &anyhow::Error) -> Option<i32> {
     err.downcast_ref::<rvc::bootstrap::BootstrapError>()?.named_exit_code()
 }
 
-fn main() -> anyhow::Result<()> {
+/// Print a panic as one line, because its text can come from a beacon node.
+fn print_panic(panic: &std::panic::PanicHookInfo<'_>) {
+    eprintln!("{}", telemetry::one_line(panic));
+    let trace = std::backtrace::Backtrace::capture();
+    if trace.status() == std::backtrace::BacktraceStatus::Captured {
+        eprintln!("{trace}");
+    }
+}
+
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(print_panic));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -31,20 +43,37 @@ fn main() -> anyhow::Result<()> {
 
     // The runtime is shut down (blocking work bounded by `RUNTIME_SHUTDOWN_GRACE`) and dropped.
     // Named startup codes (NFR-3) map here — never mid-async (ARCH-2i).
-    if let Err(ref e) = result {
-        if let Some(code) = named_process_exit_code(e) {
-            std::process::exit(code);
-        }
+    let Err(e) = result else { return ExitCode::SUCCESS };
+    if let Some(code) = named_process_exit_code(&e) {
+        std::process::exit(code);
     }
-
-    result
+    eprintln!("Error: {}", telemetry::one_line(format_args!("{e:#}")));
+    ExitCode::FAILURE
 }
 
 #[cfg(test)]
 mod tests {
-    use super::named_process_exit_code;
+    use super::{named_process_exit_code, print_panic};
     use rvc::bootstrap::BootstrapError;
     use rvc::startup::EXIT_CRITICAL_TASK_FAILED;
+
+    /// The test starts itself again, because a panic hook writes to stderr.
+    #[test]
+    fn panic_text_is_one_line() {
+        const NAME: &str = "tests::panic_text_is_one_line";
+        if std::env::var_os("RVC_TEST_PANIC").is_some() {
+            std::panic::set_hook(Box::new(print_panic));
+            panic!("bad\r\nforged line\u{1b}[2K");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("RVC_TEST_PANIC", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("bad\\r\\nforged line\\u{1b}[2K"), "{stderr:?}");
+        assert!(!stderr.contains(['\r', '\u{1b}']), "{stderr:?}");
+    }
 
     /// RR1-06: a panicking registered task exits 16 after the runtime drops.
     #[test]

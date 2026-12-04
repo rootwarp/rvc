@@ -31,7 +31,7 @@ _K_ROWS=(
     "K7 rvc_signing_duration_seconds"
     "K8 rvc_slashing_protection_checks_total"
     "K9 rvc_slashing_reserve_tx_hold_duration_ms"
-    "K10 rvc_slot_phase_block_start_offset_ms"
+    "K10 rvc_slot_phase_offset_ms"
     "K11 rvc_duties_fetched_total"
     "K11 rvc_duty_reorg_detected_total"
     "K12 rvc_bn_health_tier"

@@ -519,7 +519,7 @@ async fn subscribe_events_admitted_inner<F>(
         let max_event_bytes = config.max_event_bytes;
         let topics = config.topics.join(",");
         let url =
-            format!("{}/eth/v1/events?topics={}", config.endpoint.trim_end_matches('/'), topics);
+            format!("{}/eth/v1/events?topics={}", beacon::request_base(&config.endpoint), topics);
 
         debug!(
             bn_url = %RedactedUrl(&config.endpoint),
@@ -2377,6 +2377,24 @@ mod tests {
         stop_subscriber(shutdown_tx, handle);
         revoked_server.abort();
         next_server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_request_does_not_contain_the_node_name() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bn-a#geth", listener.local_addr().unwrap());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(subscribe_events(vec![SseConfig::new(url)], |_| {}, shutdown_rx));
+        let mut buf = [0u8; 2048];
+        let request = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read(&mut buf).await.unwrap()
+        };
+        let length = tokio::time::timeout(Duration::from_secs(60), request).await.expect("request");
+        stop_subscriber(shutdown_tx, handle);
+        let text = String::from_utf8_lossy(&buf[..length]);
+        assert!(text.starts_with("GET /bn-a/eth/v1/events?"), "{text}");
     }
 
     /// Each connection waits for `first`, sends `count` frames, one each `every`,

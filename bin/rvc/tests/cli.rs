@@ -494,3 +494,39 @@ fn health_exits_nonzero_when_nothing_listens() {
     assert!(!out.status.success(), "health with no listener must fail: {}", combined(&out));
     assert!(combined(&out).contains("health probe"), "stderr: {}", combined(&out));
 }
+
+/// The last error of the process can hold text of a beacon node.
+#[test]
+fn final_error_escapes_the_text_of_a_beacon_node() {
+    use std::io::Read;
+    let dir = TempDir::new().unwrap();
+    let exit = dir.path().join("exit.json");
+    let signed = eth_types::SignedVoluntaryExit {
+        message: eth_types::VoluntaryExit { epoch: 1, validator_index: 2 },
+        signature: vec![0xaa; 96],
+    };
+    std::fs::write(&exit, serde_json::to_string(&signed).unwrap()).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let body = "bad\r\nforged line\u{1b}[2K";
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    let output = run_with_timeout(
+        Command::new(rvc_bin()).args(["submit-exit", "--beacon-url", &url, "--file"]).arg(&exit),
+        Duration::from_secs(60),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Error: ") && stderr.contains("bad\\r\\nforged line"), "{stderr:?}");
+    assert!(!stderr.contains(['\r', '\u{1b}']), "{stderr:?}");
+}

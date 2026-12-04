@@ -171,6 +171,27 @@ fn endpoint_identity(url: &Url) -> String {
     )
 }
 
+/// The metric labels that more than one node of `endpoints` has.
+///
+/// One node can be in the main pool and in the proposer pool. It counts one time.
+pub fn shared_labels(endpoints: &[String]) -> Vec<String> {
+    let mut nodes: HashMap<String, String> = HashMap::new();
+    let mut shared: Vec<String> = Vec::new();
+    for endpoint in endpoints {
+        let Ok(url) = Url::parse(endpoint) else { continue };
+        let node = endpoint_identity(&url);
+        let label = beacon::endpoint_label(endpoint);
+        match nodes.get(&label) {
+            Some(first) if *first != node && !shared.contains(&label) => shared.push(label),
+            Some(_) => {}
+            None => {
+                nodes.insert(label, node);
+            }
+        }
+    }
+    shared
+}
+
 fn no_eligible_bn(op_name: &str, role: BnRole) -> BeaconError {
     BeaconError::NoEligibleBn { operation: op_name.to_string(), role: role.to_string() }
 }
@@ -9668,6 +9689,22 @@ mod tests {
             !series.iter().any(|(ep, _)| ep.as_str() == raw),
             "raw userinfo URL must not be a label"
         );
+    }
+
+    /// The label comes from the URL of the node. Other nodes do not change it.
+    #[test]
+    fn nodes_behind_one_host_have_their_own_label() {
+        let host = "http://one-host.example:5052";
+        let pool = |endpoints: &[&str]| {
+            let endpoints = endpoints.iter().map(|path| format!("{host}{path}")).collect();
+            let manager = BnManager::new(BnManagerConfig::new(endpoints)).unwrap();
+            let label = |c: &BeaconClient| crate::metrics::endpoint_label(c.endpoint());
+            manager.clients.iter().map(label).collect::<Vec<_>>()
+        };
+        let named = ["/a-s3cret#geth", "/b-s3cret/#reth"];
+        assert_eq!(pool(&named), [format!("{host}#geth"), format!("{host}#reth")]);
+        assert_eq!(pool(&named[1..]), [format!("{host}#reth")]);
+        assert_eq!(pool(&["/a-s3cret", "/b-s3cret"]), [host, host]);
     }
 
     #[test]

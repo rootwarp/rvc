@@ -443,6 +443,20 @@ rvc now checks the `enabled` flag of a key again immediately before each aggrega
 
 rvc now checks the `enabled` flag of a key again immediately before each sync committee selection proof and each contribution-and-proof signature. A key that is disabled before one of these signatures does not get that signature, and rvc submits no contribution for it. rvc logs the warning `skipping sync contribution: validator was disabled before sign (D-3)` (#1069).
 
+## Logs: text of a beacon node cannot add a log line
+
+rvc wrote some text of a beacon node to the logs without an escape. A node could send a line break and add a false log line, or send terminal codes. Now the console log, the log file and the JSON log escape control characters and the characters that change the text direction, for example as `\n` and `\u{1b}`. A JSON reader still gets the original text. Values with more than one line now use one line in the text logs.
+
+The last error of the `rvc` process and the text of a panic have the same escape. The error and its causes are now on one line.
+
+## Metrics: a name for nodes behind one host
+
+Beacon nodes that use one host and port with different paths share one `endpoint` or `bn` label. To give each node its own label, add a name to its URL: `http://proxy:5052/bn-a#geth` has the label `http://proxy:5052#geth`. A name has 1 to 32 letters, digits, `-` or `_`. rvc ignores any other name and logs a warning. rvc does not send the name to the node. At start, rvc logs a warning if nodes of `beacon_nodes` and `proposer_nodes` share a label. A label never contains a path, a query or credentials, and labels without a name do not change.
+
+`rvc_attestations_total` now counts a partial failure in the same way as the slot result. If a node reports an index that is not in the batch, no attestation of that batch counts as `success`. An index that occurs two times counts one time.
+
+The DevNet report now reads `rvc_slot_phase_offset_ms{phase="block"}` for K10. The deprecated `rvc_slot_phase_block_start_offset_ms` stays.
+
 ## Committee subscriptions: a revocation during the wait for an aggregation selection proof
 
 A committee subscription can wait for the selection proof that an aggregation duty signs for the same key and slot. If a beacon node loses its admission during that wait, the client sends no subscription with the duty from before the revocation, and the step tries again with current duties. The changes of #1043 and #1044 already give this behavior, and new tests now cover it (#1040). rvc behavior does not change.

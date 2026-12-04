@@ -684,7 +684,7 @@ def test_quantile_zero_observations_yields_null_and_no_observations(dr):
     start = _parse_fixture(dr, "rvc_metrics__start")
     end = _parse_fixture(dr, "rvc_metrics__end")
     rows = dr.fold_histograms(start, end)
-    series = rows["rvc_slot_phase_block_start_offset_ms"]
+    series = rows["rvc_slot_phase_offset_ms"]
     assert len(series) == 1
     row = series[0]
     assert row["samples"] == 0
@@ -752,7 +752,7 @@ def test_bucket_deltas_join_is_label_order_independent(dr):
         "rvc_slashing_reserve_tx_hold_duration_ms", {"kind": "attestation"}
     )
     offset_key = dr.series_key(
-        "rvc_slot_phase_block_start_offset_ms", {"cache": "warm"}
+        "rvc_slot_phase_offset_ms", {"phase": "block"}
     )
     latency = deltas[latency_key]
     hold = deltas[hold_key]
@@ -776,8 +776,8 @@ def test_bucket_deltas_join_is_label_order_independent(dr):
     start_hold = start["rvc_slashing_reserve_tx_hold_duration_ms"].samples[0]
     end_hold = end["rvc_slashing_reserve_tx_hold_duration_ms"].samples[0]
     assert list(start_hold.labels.items()) != list(end_hold.labels.items())
-    start_off = start["rvc_slot_phase_block_start_offset_ms"].samples[0]
-    end_off = end["rvc_slot_phase_block_start_offset_ms"].samples[0]
+    start_off = start["rvc_slot_phase_offset_ms"].samples[0]
+    end_off = end["rvc_slot_phase_offset_ms"].samples[0]
     assert list(start_off.labels.items()) != list(end_off.labels.items())
 
 
@@ -1196,7 +1196,7 @@ def test_report_txt_prints_unit_column(dr, tmp_path):
     assert units["rvc_orchestrator_slot_processing_duration_seconds"] == "seconds"
     assert units["rvc_slashing_reserve_tx_hold_duration_ms"] == "milliseconds"
     assert units["rvc_proposer_bn_latency_ms"] == "milliseconds"
-    assert units["rvc_slot_phase_block_start_offset_ms"] == "milliseconds"
+    assert units["rvc_slot_phase_offset_ms"] == "milliseconds"
 
 
 def test_report_txt_is_append_safe(dr, tmp_path):

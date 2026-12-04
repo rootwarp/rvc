@@ -100,6 +100,20 @@ def test_compare_exits_4_on_latency_regression(dr, tmp_path, capsys):
     assert row["b"] == 0.05
 
 
+def test_compare_k10_reads_the_block_phase_only(dr, tmp_path, capsys):
+    a, b = _clone_pair(tmp_path)
+    client = _load(b / "client.json")
+    client["histograms"]["rvc_slot_phase_offset_ms"].append(
+        {"labels": {"phase": "attestation"}, "mean": 4000.0, "p95": 4100.0}
+    )
+    _dump(b / "client.json", client)
+    code, payload, _err = _run_json(dr, capsys, a, b)
+    assert code == 0
+    for name, value in (("K10.p95", 10.0), ("K10.mean", 6.0)):
+        row = _kpi(payload, name)
+        assert (row["a"], row["b"]) == (value, value)
+
+
 def test_compare_ignores_improvement_in_gated_direction(dr, tmp_path, capsys):
     a, b = _clone_pair(tmp_path)
     client = _load(b / "client.json")

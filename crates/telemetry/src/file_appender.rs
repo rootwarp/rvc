@@ -44,6 +44,7 @@ fn build_layer(writer: NonBlocking, level: &str) -> Box<dyn Layer<Registry> + Se
     let layer = fmt::layer()
         .with_writer(writer)
         .with_ansi(false)
+        .fmt_fields(crate::format::EscapedFields::default())
         .map_event_format(crate::format::TraceIdFormat)
         .with_filter(filter);
 

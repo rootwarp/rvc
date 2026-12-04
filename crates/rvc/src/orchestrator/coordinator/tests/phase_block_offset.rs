@@ -457,9 +457,8 @@ async fn block_phase_still_records_deprecated_and_labelled_offset_families() {
         Arc::new(parking_lot::RwLock::new(HashMap::new())),
     ));
 
-    let cold_before = histogram_count(slot_phase_cache::COLD);
-    let warm_before = histogram_count(slot_phase_cache::WARM);
-    let block_before = phase_offset_count(slot_phase_offset::BLOCK);
+    let deprecated_before = crate::test_metrics::block_start_cold();
+    let labelled_before = crate::test_metrics::phase_block();
 
     tokio::select! {
         biased;
@@ -471,17 +470,11 @@ async fn block_phase_still_records_deprecated_and_labelled_offset_families() {
         } => {}
     }
 
-    let deprecated_added = (histogram_count(slot_phase_cache::COLD) - cold_before)
-        + (histogram_count(slot_phase_cache::WARM) - warm_before);
-    let labelled_added = phase_offset_count(slot_phase_offset::BLOCK) - block_before;
-    assert!(
-        deprecated_added >= 1,
-        "deprecated rvc_slot_phase_block_start_offset_ms must still record, added {deprecated_added}"
-    );
-    assert!(
-        labelled_added >= 1,
-        "rvc_slot_phase_offset_ms{{phase=block}} must record, added {labelled_added}"
-    );
+    let added = |before: (u64, f64), after: (u64, f64)| (after.0 - before.0, after.1 - before.1);
+    let deprecated = added(deprecated_before, crate::test_metrics::block_start_cold());
+    let labelled = added(labelled_before, crate::test_metrics::phase_block());
+    assert_eq!(deprecated, (1, 600.0), "one slot, 600 ms after its start");
+    assert_eq!(labelled, deprecated, "both families record the same sample");
 }
 
 /// Every `rvc_slot_phase_offset_ms` phase label is recorded when that phase fires.

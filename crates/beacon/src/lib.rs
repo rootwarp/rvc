@@ -5,6 +5,7 @@
 mod admission;
 mod block_json;
 mod client;
+mod endpoint_label;
 mod error;
 pub mod prepare_check;
 mod shape;
@@ -20,6 +21,7 @@ pub use block_json::{
     signed_blinded_block_json, signed_block_json, EncodedSignedBlindedBlock, EncodedSignedBlock,
 };
 pub use client::{ensure_genesis_validators_root, hex_ids_equal, BeaconClient, BeaconClientConfig};
+pub use endpoint_label::{endpoint_label, has_valid_node_name, request_base};
 pub use error::{BeaconError, ProduceError};
 pub use http_caps::ResponseCaps;
 pub use prepare_check::{

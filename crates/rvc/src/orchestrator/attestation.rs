@@ -968,13 +968,7 @@ fn outcome_from_known(total: usize, known: KnownAttestationPublish) -> Propagati
         bn_manager::SubmitAttestationResult::Success => Vec::new(),
         bn_manager::SubmitAttestationResult::PartialFailure { failures } => failures,
     };
-    let failure_count = failures.len();
-    PropagationOutcome {
-        total,
-        success_count: total.saturating_sub(failure_count),
-        failures,
-        reported_by: Some(known.endpoint),
-    }
+    PropagationOutcome::new(total, failures, Some(known.endpoint))
 }
 
 /// Concatenate a homogeneous wave into one array body.
@@ -1794,37 +1788,6 @@ mod dispatch_pipeline {
         );
         assert!(logs_contain("unknown wave index"));
         assert!(logs_contain("999"));
-    }
-
-    /// Issue #598 / Security S1: BN-supplied CR/LF must not forge text-format log lines.
-    ///
-    /// The `Attestation failed` warns use Debug (`?`) for the error field. Debug
-    /// escapes control characters, so a newline in BN text cannot inject a new
-    /// log line in the text formatter.
-    #[test]
-    fn attestation_failed_warn_escapes_newlines_via_debug() {
-        let injected = "Failed to get attestation data: bad\nINFO forged line from bn";
-        let rendered = format!("{injected:?}");
-        assert!(
-            !rendered.contains('\n') && !rendered.contains('\r'),
-            "Debug must escape CR/LF for text logs: {rendered}"
-        );
-        assert!(rendered.contains("\\n"), "expected escaped newline in {rendered}");
-
-        let src =
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/orchestrator/attestation.rs"));
-        // Production only: stop before this test module's sibling `dispatch_pipeline`.
-        let production = src.split("mod dispatch_pipeline").next().expect("production source");
-        let debug_sites = production.matches("error = ?error").count();
-        let display_sites = production.matches("error = %error").count();
-        assert_eq!(
-            display_sites, 0,
-            "Attestation failed warns must not use Display (%error); BN CR/LF can forge text logs"
-        );
-        assert!(
-            debug_sites >= 2,
-            "Attestation failed warns must use Debug (?error); found {debug_sites}"
-        );
     }
 
     /// A publish started near `slot_end` is cut at `slot_end + 500 ms`.

@@ -141,9 +141,9 @@
         "unit": "milliseconds"
       }
     ],
-    "rvc_slot_phase_block_start_offset_ms": [
+    "rvc_slot_phase_offset_ms": [
       {
-        "labels": {"cache": "warm"},
+        "labels": {"phase": "block"},
         "mean": 6.0,
         "p95": 10.0,
         "unit": "milliseconds"
