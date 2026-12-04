@@ -324,6 +324,48 @@ mod tests {
         assert_eq!(produced.consensus_version, "deneb");
     }
 
+    /// A closed parent set has no parent roots, so only the flag stops the block.
+    #[tokio::test]
+    async fn test_closed_parent_set_rejects_the_block_of_the_pool() {
+        const SLOT: Slot = 3_000_000;
+        let node = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/eth/v3/validator/blocks/{SLOT}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Eth-Consensus-Version", "deneb")
+                    .insert_header("Eth-Execution-Payload-Blinded", "false")
+                    .insert_header("Eth-Execution-Payload-Value", "1")
+                    .set_body_string(include_str!(
+                        "../../eth-types/tests/fixtures/beacon_api/deneb_block_contents.json"
+                    )),
+            )
+            .mount(&node)
+            .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![node.uri()])).expect("BnManager");
+        let adapter = BeaconBlockAdapter::new(Arc::new(manager));
+        let open = ProduceDuty {
+            expected_proposer_index: 42,
+            expected_parent_root: None,
+            alternate_parent_root: None,
+            parent_closed: false,
+            expected_fee_recipient: None,
+            expected_consensus_version: eth_types::ForkName::Deneb,
+            shape: beacon::ShapeConstraint::Any,
+        };
+        adapter
+            .produce_block_v3_for_duty(SLOT, "0xrandao", None, None, open)
+            .await
+            .expect("an open set accepts the block");
+
+        let closed = ProduceDuty { parent_closed: true, ..open };
+        let err = adapter
+            .produce_block_v3_for_duty(SLOT, "0xrandao", None, None, closed)
+            .await
+            .expect_err("a closed set accepts no block");
+        assert!(err.to_string().contains("bn 0 parent"), "{err}");
+    }
+
     /// Empty proposer pool → main BnManager is used (request hits main endpoint).
     #[tokio::test]
     async fn test_empty_proposer_nodes_uses_main_bn_manager() {

@@ -2350,6 +2350,25 @@ async fn test_propose_block_forwards_reorg_parent_into_produce_duty() {
     assert_eq!(duty.expected_fee_recipient, Some([0u8; 20]));
 }
 
+/// A closed parent set reaches the beacon pool with no accepted parent.
+#[tokio::test]
+async fn test_propose_block_forwards_a_closed_parent_set_into_produce_duty() {
+    let slot = 100;
+    let header = [0x11u8; 32];
+    let mut block = test_block(slot);
+    block.parent_root = header;
+    let (service, signer, beacon, pubkey) =
+        ranked_service(vec![block], MockSigner::new(), |client| client);
+    let closed = ExpectedParents { root: header, parent: Some([0x22; 32]), closed: true };
+    let err = service.propose_block(slot, &pubkey, 42, Some(closed)).await.expect_err("closed");
+    assert!(matches!(err, BlockServiceError::ParentRootMismatch { closed: true, .. }), "{err:?}");
+    let duty = beacon.last_duty.lock().unwrap().expect("duty was recorded");
+    assert!(duty.parent_closed);
+    assert_eq!(duty.expected_parent_root, None);
+    assert_eq!(duty.alternate_parent_root, None);
+    assert!(signer.header_calls.lock().unwrap().is_empty());
+}
+
 /// SSZ blinded block whose parent is the re-org root is signed.
 #[tokio::test]
 async fn test_propose_block_ssz_blinded_accepts_reorg_parent() {
