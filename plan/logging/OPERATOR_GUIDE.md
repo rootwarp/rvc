@@ -87,47 +87,39 @@ These match the directive style already in
 
 ### 2.1 Changing the level at runtime — `SIGHUP` reload (no restart)
 
-`RUST_LOG` is read **once at startup**. To raise or lower verbosity on a running
-process **without restarting it** (so you don't lose in-memory state or drop
-duties), start the binary with the opt-in `--enable-log-reload` flag, then change
-`RUST_LOG` **in the process's own environment** and send it `SIGHUP`. On `SIGHUP`
-the binary **re-reads `RUST_LOG`** through the exact precedence in §1 and swaps
-the active log filter in place; newly enabled `debug!`/`trace!` callsites begin
-emitting immediately, and lowering the level quiets them again.
-
-The catch is that `SIGHUP` re-reads the *running process's* environment, which was
-captured at spawn — exporting a new `RUST_LOG` in your shell after launch does
-**not** change it. So drive it through whatever owns the process's environment.
-Under systemd (the common case for a deployed `rvc`/`rvc-signer`):
+`rvc` can change its log level without a restart. Start it with
+`--enable-log-reload` and `--config`, and with no `RUST_LOG` in its environment:
 
 ```ini
-# /etc/systemd/system/rvc.service  (rvc-signer is identical bar the ExecStart)
+# /etc/systemd/system/rvc.service
 [Service]
-Environment=RUST_LOG=info
-ExecStart=/usr/local/bin/rvc start --enable-log-reload
+ExecStart=/usr/local/bin/rvc start --config /etc/rvc/config.toml --enable-log-reload
 ExecReload=/bin/kill -HUP $MAINPID
 ```
 
-```bash
-# … incident: you need BN-selection decisions. Raise just that target to debug
-# by updating the unit's environment, reloading systemd, then HUPing the process.
-sudo systemctl set-environment RUST_LOG=info,rvc_bn_manager=debug   # or edit Environment=
-sudo systemctl kill -s HUP rvc.service          # SIGHUP → reload; rvc_bn_manager now at debug
-# (with the ExecReload above, `sudo systemctl reload rvc.service` does the same.)
-
-# … done: drop back to a quiet baseline and reload again.
-sudo systemctl set-environment RUST_LOG=info
-sudo systemctl kill -s HUP rvc.service
-```
-
-For a bare foreground/`&`-backgrounded process (dev/testing), launch it under an
-explicit `env` so the value lives in the *process's* environment, and re-launch
-to change it — a plain shell-var change after launch is not seen by `SIGHUP`:
+To change the level, edit `log_level` in the TOML file, and then send `SIGHUP`:
 
 ```bash
-# rvc-signer takes the same flag (console-only output, see §7).
-env RUST_LOG=warn rvc-signer serve --enable-log-reload ... &   # then `kill -HUP <pid>`
+# In /etc/rvc/config.toml: log_level = "info,rvc_bn_manager=debug"
+kill -HUP "$(pidof rvc)"       # or: sudo systemctl reload rvc.service
 ```
+
+On `SIGHUP`, `rvc` loads the config file again and installs the filter of the first
+source in this list:
+
+1. The `RUST_LOG` value from startup (`source=RUST_LOG`).
+2. The `--log-level` flag (`source=--log-level`).
+3. `log_level` in the config file, or `info` when the file has none (`source=config`).
+
+The line `Reloaded the log filter (SIGHUP)` shows the source. A filter that hides
+`info` also hides this line. If the config file does not load, or if `log_level` is
+invalid, `rvc` logs the warning `Log filter reload failed; the active filter stays`.
+The reload changes only this filter. It does not change `[logfile] level` or other
+config values.
+
+`rvc-signer` has the same flag, but it has no config file for the level. On `SIGHUP`,
+it reads `RUST_LOG` again from its own environment. You cannot change that
+environment from outside the process, so restart `rvc-signer` to change its level.
 
 Notes & constraints:
 
@@ -136,10 +128,6 @@ Notes & constraints:
   always present but is free on the default path — a disabled `debug!` still
   allocates nothing at `info` (the P0-6 zero-alloc gate still holds), so leaving
   the flag off costs nothing and turning it on adds no steady-state overhead.
-- **You must change the environment the process re-reads** (see the systemd vs.
-  bare-process examples above). `SIGHUP` re-reads `RUST_LOG` from the running
-  process's environment, captured at spawn; exporting a new value in your *shell*
-  after launch does not change it.
 - **The §1 compile-time floor still applies.** `trace` requires a debug build; on
   a release binary a reload to `=trace` raises the filter but emits nothing new
   (no `trace!` callsites compiled in). `=debug` works on the release binary you
@@ -489,7 +477,7 @@ No P2 item is dropped; each is recorded with its real state:
 | Item | Status | What it is / where it lives |
 |---|---|---|
 | Log-event sampling | **LANDED** | Per-site `crypto::logging::should_log_sampled` (1-in-N **behind** the level check, zero cost when off); the attestation-stage progress trace samples **1-in-16** (`ATTESTATION_STAGE_TRACE_SAMPLE_N`, `crates/signer/src/lib.rs`). Operator semantics in §8. |
-| Dynamic level reload | **LANDED** | Opt-in `--enable-log-reload`: `SIGHUP` re-reads `RUST_LOG` and swaps the active filter in place via `tracing_subscriber::reload::Layer`, no restart. Unix-only; no network surface. Operator workflow in §2.1. |
+| Dynamic level reload | **LANDED** | Opt-in `--enable-log-reload`: on `SIGHUP`, `rvc` loads the config file again (`rvc-signer` reads `RUST_LOG` again) and swaps the active filter in place via `tracing_subscriber::reload::Layer`, no restart. Unix-only; no network surface. Operator workflow in §2.1. |
 | JSON output profile | **LANDED** | Opt-in `--log-format json` (or `RVC_LOG_FORMAT=json`); **pretty stays the default** so output is unchanged unless you ask. Redaction is identical in both formats. Details in §6. |
 | Workspace-wide conformance lint (dylint) | **DEFERRED** | A `dylint` field-name lint over all 23 crates. Conscious "not worth it / here's what it would take" conclusion — see §9.3. |
 
@@ -688,7 +676,7 @@ outage.
 
 **`--tracing-sample-rate 1.0` / `OTEL_TRACES_SAMPLER_ARG=1.0` is the
 debugging profile.** Set it before the process starts and restart. `SIGHUP`
-reloads `RUST_LOG` only (§2.1); it does not change the sample rate.
+reloads the log filter only (§2.1); it does not change the sample rate.
 
 Sampling is head-based (`ParentBased` + `TraceIdRatioBased` in
 `crates/telemetry/src/init.rs`). The decision is made when the trace starts.

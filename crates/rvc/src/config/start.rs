@@ -75,21 +75,21 @@ pub struct LoggingArgs {
     #[arg(long)]
     pub log_level: Option<String>,
 
-    /// Console log output format: `pretty` (default, human-readable) or
-    /// `json` (one structured object per event, for log-aggregation backends
-    /// such as Loki / Elasticsearch / a SIEM). Also settable via the
-    /// `RVC_LOG_FORMAT` env var; an explicit flag wins. Applies to the console
-    /// stream only — the file appender keeps its own format (issue 5.5).
-    #[arg(long, default_value = "pretty")]
-    pub log_format: String,
+    /// Console log output format: `pretty` (human-readable) or `json` (one
+    /// structured object per event, for log-aggregation backends such as Loki /
+    /// Elasticsearch / a SIEM). When this flag is absent, the `RVC_LOG_FORMAT`
+    /// env var sets the format. Default when both are unset: pretty. Applies to
+    /// the console stream only — the file appender keeps its own format (issue 5.5).
+    #[arg(long)]
+    pub log_format: Option<String>,
 
-    /// Enable runtime log-level reload on SIGHUP (opt-in; issue 5.4).
+    /// Enable runtime log-level reload on SIGHUP (opt-in; requires `--config`).
     ///
-    /// When set, sending `SIGHUP` to the process re-reads `RUST_LOG` and
-    /// swaps the active log filter in place — raising or lowering verbosity
-    /// without a restart. Disabled by default so the steady-state log path is
-    /// unchanged; the always-on reload *layer* is free on the disabled hot
-    /// path either way. Unix only (a no-op on other platforms).
+    /// On each `SIGHUP`, the process reads the config file again and installs its
+    /// `log_level`, without a restart. A `RUST_LOG` value from startup wins over
+    /// `--log-level`, and `--log-level` wins over the file. If the file is
+    /// invalid, the process logs a warning and keeps the active filter. Unix only
+    /// (a no-op on other platforms).
     #[arg(long, default_value_t = false)]
     pub enable_log_reload: bool,
 

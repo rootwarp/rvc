@@ -1,6 +1,6 @@
 //! Logging init helpers for the `rvc` binary.
 
-use rvc::config::Config;
+use rvc::config::{Config, StartArgs};
 use tracing::{error, info, warn};
 
 /// Guards returned from init_logging that must be held for application lifetime.
@@ -8,8 +8,8 @@ pub struct LoggingGuards {
     _tracing_guard: Option<telemetry::TracingGuard>,
     _file_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
     /// Type-erased handle to the runtime-reloadable log filter (issue 5.4). The
-    /// opt-in `SIGHUP` trigger (gated behind `--enable-log-reload`) calls
-    /// `reload_from_env()` to re-read `RUST_LOG` without a restart.
+    /// opt-in `SIGHUP` trigger (gated behind `--enable-log-reload`) passes it to
+    /// [`reload_log_filter`].
     pub reload_handle: telemetry::LogReloadHandle,
 }
 
@@ -285,21 +285,80 @@ pub fn build_file_layer_config(config: &Config) -> Option<telemetry::FileAppende
     })
 }
 
+/// The source of the log filter that a reload installed. The highest source comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevelSource {
+    /// The `RUST_LOG` value that the process started with.
+    RustLog,
+    /// The `--log-level` flag.
+    Flag,
+    /// The `log_level` of the config file, or `info` when the file has none.
+    Config,
+}
+
+impl std::fmt::Display for LogLevelSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RustLog => "RUST_LOG",
+            Self::Flag => "--log-level",
+            Self::Config => "config",
+        })
+    }
+}
+
+/// Load the config again and install the log filter that the startup precedence picks.
+///
+/// `args` are the startup flags, with the `--config` path. `startup_rust_log` is
+/// the [`telemetry::rust_log_directives`] value from startup. It wins on every
+/// reload. `[logfile] level` does not change. On an error, this function logs a
+/// warning and keeps the active filter.
+pub fn reload_log_filter(
+    reload_handle: &telemetry::LogReloadHandle,
+    args: &StartArgs,
+    startup_rust_log: Option<&str>,
+) -> anyhow::Result<LogLevelSource> {
+    let install = || {
+        let config = Config::load(args.config.as_deref(), args.clone())?;
+        if let Some(rust_log) = startup_rust_log {
+            reload_handle.reload_directives(rust_log)?;
+            return Ok(LogLevelSource::RustLog);
+        }
+        check_level_names(&config.log_level)?;
+        reload_handle.reload_directives(&config.log_level)?;
+        Ok(match args.logging.log_level {
+            Some(_) => LogLevelSource::Flag,
+            None => LogLevelSource::Config,
+        })
+    };
+    install()
+        .inspect(|source| info!(%source, "Reloaded the log filter (SIGHUP)"))
+        .inspect_err(|e| warn!(error = %e, "Log filter reload failed; the active filter stays"))
+}
+
+/// Reject a name that is not a level, for example `debgu`.
+///
+/// `EnvFilter` reads such a name as a target, and then it can hide all other targets.
+fn check_level_names(log_level: &str) -> anyhow::Result<()> {
+    let is_level = |name: &str| name.parse::<tracing::level_filters::LevelFilter>().is_ok();
+    match log_level.split(',').map(str::trim).find(|d| !d.contains(['=', '[']) && !is_level(d)) {
+        Some(name) => anyhow::bail!("log_level has an unknown level: {name:?}"),
+        None => Ok(()),
+    }
+}
+
 /// Spawn the opt-in `SIGHUP` log-reload handler (issue 5.4 / P2-2 / ARCH-2g P1-1).
 ///
-/// No-op unless `enabled` (the `--enable-log-reload` opt-in). When enabled on a
-/// Unix host, each `SIGHUP` re-reads `RUST_LOG` through the same
-/// [`telemetry::env_filter_or`] precedence used at startup and swaps the active
-/// filter, raising/lowering verbosity without a restart. The task is registered
-/// on `executor` at Telemetry tier and exits when the process token is cancelled.
-/// On non-Unix targets there is no `SIGHUP`; the flag is accepted but inert
-/// (logged once).
+/// No-op unless `args` has `--enable-log-reload`. On a Unix host, each `SIGHUP`
+/// calls [`reload_log_filter`]. The task is registered on `executor` at Telemetry
+/// tier and exits when the process token is cancelled. On non-Unix targets there
+/// is no `SIGHUP`; the flag is accepted but inert (logged once).
 pub fn spawn_log_reload_handler(
-    enabled: bool,
     reload_handle: telemetry::LogReloadHandle,
+    args: StartArgs,
+    startup_rust_log: Option<String>,
     executor: &rvc::bootstrap::TaskExecutor,
 ) {
-    if !enabled {
+    if !args.logging.enable_log_reload {
         return;
     }
 
@@ -308,6 +367,9 @@ pub fn spawn_log_reload_handler(
         use rvc::bootstrap::ShutdownTier;
 
         let shutdown_token = executor.token();
+        let reload = std::sync::Arc::new(move || {
+            reload_log_filter(&reload_handle, &args, startup_rust_log.as_deref())
+        });
         // detached: SIGHUP log-reload handler; process-lifetime signal loop, no caller trace to inherit.
         executor.spawn("log_reload", ShutdownTier::Telemetry, async move {
             let mut sighup =
@@ -318,7 +380,7 @@ pub fn spawn_log_reload_handler(
                         return;
                     }
                 };
-            info!("Runtime log-level reload enabled (send SIGHUP to re-read RUST_LOG)");
+            info!("Runtime log-level reload enabled (send SIGHUP to read the config file again)");
             loop {
                 tokio::select! {
                     _ = shutdown_token.cancelled() => break,
@@ -327,11 +389,10 @@ pub fn spawn_log_reload_handler(
                             // Signal stream closed; stop listening.
                             break;
                         }
-                        match reload_handle.reload_from_env() {
-                            Ok(()) => info!("Reloaded log filter from RUST_LOG (SIGHUP)"),
-                            Err(e) => {
-                                warn!(error = %e, "log-filter reload failed (subscriber gone?)")
-                            }
+                        // The config file can be on a hung mount, so a runtime worker must not read it.
+                        let reload = std::sync::Arc::clone(&reload);
+                        if let Err(e) = tokio::task::spawn_blocking(move || reload()).await {
+                            warn!(error = %e, "Log filter reload task failed");
                         }
                     }
                 }
@@ -341,7 +402,7 @@ pub fn spawn_log_reload_handler(
 
     #[cfg(not(unix))]
     {
-        let _ = (reload_handle, executor);
+        let _ = (reload_handle, startup_rust_log, executor);
         warn!("--enable-log-reload set, but SIGHUP-based reload is only supported on Unix");
     }
 }
@@ -355,12 +416,11 @@ mod tests {
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     use clap::Parser;
-    use rvc::config::StartArgs;
     use tracing_subscriber::fmt::MakeWriter;
 
     use crate::cli::Cli;
 
-    /// Serialize all tests in this module that read or write OTEL env vars.
+    /// Serialize all tests in this module that read or write env vars.
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
@@ -927,39 +987,120 @@ mod tests {
         );
     }
 
+    /// Reloads the filter one time for each TOML text, on a subscriber that starts at `info`.
+    ///
+    /// Each item has the source that won and the log text of that step. The step
+    /// includes one `debug!` event after the reload.
+    fn reload_steps(
+        flags: &[&str],
+        startup_rust_log: Option<&str>,
+        files: &[&str],
+    ) -> Vec<(Option<LogLevelSource>, String)> {
+        use tracing_subscriber::prelude::*;
+        use tracing_subscriber::{reload, EnvFilter};
+
+        let cli = Cli::try_parse_from([&["rvc", "start"], flags].concat()).expect("valid flags");
+        let crate::cli::Commands::Start(mut args) = cli.command else {
+            panic!("expected Start command");
+        };
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        args.config = Some(config.path().to_path_buf());
+        let buf = SharedBuf::default();
+        let (filter, handle) = reload::Layer::new(EnvFilter::new("info"));
+        let handle = telemetry::LogReloadHandle::new("info", handle);
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(buf.clone()).with_ansi(false))
+            .with(filter);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let step = |toml: &&str| {
+                std::fs::write(config.path(), toml).expect("write config");
+                buf.0.lock().unwrap().clear();
+                let source = reload_log_filter(&handle, &args, startup_rust_log);
+                tracing::debug!("debug marker");
+                let captured = buf.0.lock().unwrap().clone();
+                (source.ok(), String::from_utf8(captured).expect("UTF-8 log text"))
+            };
+            files.iter().map(step).collect()
+        })
+    }
+
+    #[test]
+    fn reload_installs_the_new_log_level_of_the_config_file() {
+        let steps = reload_steps(&[], None, &[r#"log_level = "info""#, r#"log_level = "debug""#]);
+
+        assert!(!steps[0].1.contains("debug marker"), "info must hide debug: {}", steps[0].1);
+        assert!(steps[1].1.contains("debug marker"), "debug must reach the writer: {}", steps[1].1);
+        assert_eq!(steps[1].0, Some(LogLevelSource::Config));
+        assert!(
+            steps[1].1.contains("source=config"),
+            "The log must name the source: {}",
+            steps[1].1
+        );
+    }
+
+    #[test]
+    fn reload_keeps_a_startup_rust_log_over_the_config_file() {
+        let steps =
+            reload_steps(&["--log-level", "debug"], Some("info"), &[r#"log_level = "debug""#]);
+
+        let (source, log) = &steps[0];
+        assert_eq!(*source, Some(LogLevelSource::RustLog));
+        assert!(log.contains("source=RUST_LOG"), "The log must name the source: {log}");
+        assert!(!log.contains("debug marker"), "RUST_LOG=info must win: {log}");
+    }
+
+    #[test]
+    fn reload_keeps_the_log_level_flag_over_the_config_file() {
+        let steps = reload_steps(&["--log-level", "info"], None, &[r#"log_level = "debug""#]);
+
+        let (source, log) = &steps[0];
+        assert_eq!(*source, Some(LogLevelSource::Flag));
+        assert!(log.contains("source=--log-level"), "The log must name the source: {log}");
+        assert!(!log.contains("debug marker"), "--log-level info must win: {log}");
+    }
+
+    #[test]
+    fn reload_keeps_the_filter_and_warns_when_the_config_is_invalid() {
+        let invalid = [
+            r#"log_level = "rvc=notalevel""#,
+            r#"log_level = "debgu""#,
+            r#"log_level = """#,
+            r#"log_levle = "info""#,
+            "log_level = ",
+        ];
+        for toml in invalid {
+            let steps = reload_steps(&[], None, &[r#"log_level = "debug""#, toml]);
+
+            let (source, log) = &steps[1];
+            assert_eq!(*source, None, "{toml}");
+            assert!(log.contains("WARN"), "{toml} must log a warning: {log}");
+            assert!(log.contains("debug marker"), "{toml} must keep the debug filter: {log}");
+        }
+    }
+
     // ── Issue 5.5: opt-in JSON console log output profile ─────────────────────
 
-    /// `--log-format json` parses on `start` and resolves to `LogFormat::Json`;
-    /// the default (flag omitted) stays `Pretty` — the constraint that an unset
-    /// selector keeps today's behavior.
+    /// An explicit `--log-format` wins over `RVC_LOG_FORMAT`. Without the flag, the
+    /// env value applies, and the format is `Pretty` when the env is unset too.
     #[test]
-    fn test_log_format_flag_parses_and_defaults_to_pretty() {
-        let cli = Cli::try_parse_from(["rvc", "start", "--log-format", "json"])
-            .expect("--log-format json should parse");
-        match cli.command {
-            crate::cli::Commands::Start(args) => {
-                assert_eq!(
-                    telemetry::LogFormat::resolve(Some(&args.logging.log_format)),
-                    telemetry::LogFormat::Json
-                );
-            }
-            _ => panic!("expected Start command"),
-        }
+    fn test_log_format_flag_wins_then_env_then_pretty() {
+        let _guard = env_lock();
+        let resolve = |flags: &[&str]| {
+            let cli = Cli::try_parse_from([&["rvc", "start"], flags].concat()).expect("parse");
+            let crate::cli::Commands::Start(args) = cli.command else {
+                panic!("expected Start command");
+            };
+            telemetry::LogFormat::resolve(args.logging.log_format.as_deref())
+        };
 
-        let cli = Cli::try_parse_from(["rvc", "start"]).expect("default should parse");
-        match cli.command {
-            crate::cli::Commands::Start(args) => {
-                assert_eq!(
-                    args.logging.log_format, "pretty",
-                    "default --log-format must be pretty"
-                );
-                assert_eq!(
-                    telemetry::LogFormat::resolve(Some(&args.logging.log_format)),
-                    telemetry::LogFormat::Pretty
-                );
-            }
-            _ => panic!("expected Start command"),
-        }
+        std::env::set_var(telemetry::LOG_FORMAT_ENV, "json");
+        assert_eq!(resolve(&[]), telemetry::LogFormat::Json);
+        assert_eq!(resolve(&["--log-format", "pretty"]), telemetry::LogFormat::Pretty);
+
+        std::env::remove_var(telemetry::LOG_FORMAT_ENV);
+        assert_eq!(resolve(&[]), telemetry::LogFormat::Pretty);
+        assert_eq!(resolve(&["--log-format", "json"]), telemetry::LogFormat::Json);
     }
 
     /// The JSON arm of `init_logging`'s composition — `Identity`-padded

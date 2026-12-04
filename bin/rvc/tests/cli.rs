@@ -171,6 +171,23 @@ fn missing_config_exits_nonzero() {
     );
 }
 
+/// A reload reads the config file, so the reload flag requires a config file.
+#[test]
+fn enable_log_reload_without_config_exits_nonzero_and_names_both_flags() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = run_with_timeout(
+        Command::new(rvc_bin()).args(["start", "--enable-log-reload"]).current_dir(dir.path()),
+        Duration::from_secs(15),
+    );
+    assert!(!output.status.success(), "The start must fail: {}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--enable-log-reload") && stderr.contains("--config"),
+        "The message must name both flags: {stderr}"
+    );
+    assert!(output.stdout.is_empty(), "The check must run before the logging init.");
+}
+
 // ---------------------------------------------------------------------------
 // Startup fail-closed paths (no full ready-path; exits before duty loop)
 // ---------------------------------------------------------------------------
@@ -257,6 +274,38 @@ fn missing_slashing_db_refuses_start() {
     assert!(!slashing_path.exists(), "must not create a fresh slashing DB");
     assert!(!dir.path().join("missing-slashing.db-wal").exists(), "must not leave -wal sidecar");
     assert!(!dir.path().join("missing-slashing.db-shm").exists(), "must not leave -shm sidecar");
+}
+
+/// The `rvc starting` console line of a start with `RVC_LOG_FORMAT=json`.
+fn starting_line_with_json_env(extra_args: &[&str]) -> String {
+    let dir = TempDir::new().expect("temp dir");
+    let slashing_path = dir.path().join("missing-slashing.db");
+    let config = write_start_config(&dir, &slashing_path, "http://127.0.0.1:9", free_port(), "");
+    let output = run_with_timeout(
+        Command::new(rvc_bin())
+            .args(["start", "--config", config.path().to_str().unwrap()])
+            .args(extra_args)
+            .env("RVC_LOG_FORMAT", "json")
+            .env_remove("RUST_LOG"),
+        Duration::from_secs(20),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().find(|line| line.contains("rvc starting"));
+    line.unwrap_or_else(|| panic!("No start line: {}", combined(&output))).to_string()
+}
+
+#[test]
+fn log_format_env_applies_to_start_when_the_flag_is_absent() {
+    let line = starting_line_with_json_env(&[]);
+    let event: serde_json::Value = serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("RVC_LOG_FORMAT=json must give a JSON line ({e}): {line}"));
+    assert_eq!(event["message"], "rvc starting");
+}
+
+#[test]
+fn log_format_flag_wins_over_the_env() {
+    let line = starting_line_with_json_env(&["--log-format", "pretty"]);
+    assert!(!line.starts_with('{'), "--log-format pretty must win over the env: {line}");
 }
 
 /// RF5-15 / F20 e2e: explicit `--tracing-sample-rate 0.01` must win over

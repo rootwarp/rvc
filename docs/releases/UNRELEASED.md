@@ -709,3 +709,8 @@ An unknown key that contains a backtick is now named in full. Before, the name s
 `POST /eth/v1/remotekeys` and `DELETE /eth/v1/remotekeys` wait for the key lock on a blocking thread. Before, a remote import or delete that waited for a keystore import blocked a worker thread of the async runtime.
 
 The one-time warning about a missing `--remote-signer-allowed-hosts` list now comes at the first remote import that is accepted. A refused import does not use it.
+## Logging: `SIGHUP` reloads the log level from the config file, and `RVC_LOG_FORMAT` applies to `rvc start`
+
+- With `--enable-log-reload`, `SIGHUP` now makes `rvc` load the config file again and install its `log_level` (#667). Before this change, `SIGHUP` read `RUST_LOG` from the environment of the process, which does not change after the start. A `RUST_LOG` value from startup, and then `--log-level`, win over the file. If the file does not load or the level is invalid, `rvc` logs a warning and keeps the active filter. `[logfile] level` is not reloaded. To let the file set the level, remove `RUST_LOG` from the environment of the service. If you used `systemctl set-environment RUST_LOG=…`, run `systemctl unset-environment RUST_LOG`.
+- `rvc start --enable-log-reload` now requires `--config`. Without `--config`, rvc exits with an error. If you use the flag without a config file, add `--config` or remove the flag.
+- `RVC_LOG_FORMAT=json` now applies to `rvc start` when `--log-format` is absent. Before this change, rvc ignored the variable on `rvc start`. If your environment has this variable, the console format can change. An explicit `--log-format` wins.

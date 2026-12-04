@@ -110,7 +110,8 @@ interval. An empty list builds no proposer pool.
 | `--graffiti <STRING>` | none | Block graffiti (max 32 bytes) |
 | `--no-doppelganger-detection` | false | Disable doppelganger detection (enabled by default) |
 | `--log-level <LEVEL>` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
-| `--log-format <FMT>` | `pretty` | Console output format: `pretty` (human-readable) or `json` (structured, for log aggregation). Also settable via `RVC_LOG_FORMAT`. See OPERATOR_GUIDE §6. |
+| `--log-format <FMT>` | `pretty` | Console output format: `pretty` (human-readable) or `json` (structured, for log aggregation). When the flag is absent, `RVC_LOG_FORMAT` sets the format. See OPERATOR_GUIDE §6. |
+| `--enable-log-reload` | false | On `SIGHUP`, read `log_level` from the config file again and install it without a restart. Requires `--config`. A `RUST_LOG` value from startup and `--log-level` win over the file. See OPERATOR_GUIDE §2.1. |
 
 #### Keymanager API Options
 

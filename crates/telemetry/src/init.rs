@@ -125,21 +125,50 @@ fn build_provider(
 /// ```
 pub fn env_filter_or(default_level: &str) -> tracing_subscriber::EnvFilter {
     use tracing_subscriber::EnvFilter;
-    // Normalize: split on ',', trim each directive, drop empties. This honors
-    // human-written whitespace ("warn, rvc=trace") and collapses a set-but-empty
-    // value ("", ",", "   ") to the unset case rather than an all-`OFF` filter.
-    let normalized = std::env::var("RUST_LOG").ok().map(|v| {
-        v.split(',').map(str::trim).filter(|d| !d.is_empty()).collect::<Vec<_>>().join(",")
-    });
-    match normalized {
-        // At least one directive survived normalization: it wins, falling back
-        // only if the directives fail to parse (e.g. an invalid level).
-        Some(dirs) if !dirs.is_empty() => {
-            EnvFilter::try_new(&dirs).unwrap_or_else(|_| EnvFilter::new(default_level))
-        }
-        // Unset, non-UTF-8, or set-but-effectively-empty.
-        _ => EnvFilter::new(default_level),
+    rust_log_directives()
+        .and_then(|directives| parse_directives(&directives).ok())
+        .unwrap_or_else(|| EnvFilter::new(default_level))
+}
+
+/// The `RUST_LOG` directives that win over the configured level.
+///
+/// Returns `None` when [`env_filter_or`] uses its default level: `RUST_LOG` is
+/// unset, is not UTF-8, is empty, or has a directive that does not parse.
+///
+/// # Example
+/// ```
+/// let directives = rvc_telemetry::rust_log_directives();
+/// assert_ne!(directives.as_deref(), Some(""));
+/// ```
+pub fn rust_log_directives() -> Option<String> {
+    let directives = std::env::var("RUST_LOG").ok()?;
+    parse_directives(&directives).is_ok().then_some(directives)
+}
+
+/// Parse a directive list. Trim each directive and drop the empty ones.
+///
+/// A list with no directive is an error, because `EnvFilter` reads it as `off`.
+fn parse_directives(directives: &str) -> Result<tracing_subscriber::EnvFilter, ReloadError> {
+    let normalized: Vec<_> =
+        directives.split(',').map(str::trim).filter(|d| !d.is_empty()).collect();
+    if normalized.is_empty() {
+        return Err(ReloadError::Empty);
     }
+    Ok(tracing_subscriber::EnvFilter::try_new(normalized.join(","))?)
+}
+
+/// Why [`LogReloadHandle::reload_directives`] kept the active filter.
+#[derive(Debug, thiserror::Error)]
+pub enum ReloadError {
+    /// The list has no directive.
+    #[error("the log filter has no directive")]
+    Empty,
+    /// A directive does not parse.
+    #[error(transparent)]
+    Parse(#[from] tracing_subscriber::filter::ParseError),
+    /// The subscriber is gone.
+    #[error(transparent)]
+    Subscriber(#[from] tracing_subscriber::reload::Error),
 }
 
 /// Wrap the reconciled [`EnvFilter`](tracing_subscriber::EnvFilter) in a
@@ -190,11 +219,11 @@ pub fn reloadable_env_filter<S>(
 ///
 /// The underlying [`reload::Handle`](tracing_subscriber::reload::Handle) is
 /// generic over the (unspellable) layered subscriber type each binary composes,
-/// so the bins store this erased wrapper instead. [`reload_from_env`] re-reads
-/// `RUST_LOG` through the same [`env_filter_or`] precedence used at startup and
-/// swaps the active filter in place — exactly what an operator's runtime trigger
-/// (e.g. a `SIGHUP` handler) calls. Cloning is cheap (the inner handle holds a
-/// `Weak`), so the handle can be moved into a signal-handler task.
+/// so the bins store this erased wrapper instead. A `SIGHUP` handler calls it to
+/// swap the active filter in place: `rvc` calls
+/// [`reload_directives`](Self::reload_directives), and `rvc-signer` calls
+/// [`reload_from_env`](Self::reload_from_env). Cloning is cheap (the inner handle
+/// holds a `Weak`), so the handle can be moved into a signal-handler task.
 #[derive(Clone)]
 pub struct LogReloadHandle {
     default_level: std::sync::Arc<str>,
@@ -229,6 +258,13 @@ impl LogReloadHandle {
     /// subscriber has already been torn down (the layer was dropped).
     pub fn reload_from_env(&self) -> Result<(), tracing_subscriber::reload::Error> {
         (self.reload)(env_filter_or(&self.default_level))
+    }
+
+    /// Install the filter that `directives` describes.
+    ///
+    /// On an error, the active filter does not change.
+    pub fn reload_directives(&self, directives: &str) -> Result<(), ReloadError> {
+        Ok((self.reload)(parse_directives(directives)?)?)
     }
 }
 
@@ -437,72 +473,30 @@ mod tests {
         });
     }
 
-    /// The type-erased [`LogReloadHandle`] that the binaries store must drive the
-    /// same effect from a runtime trigger: with the layer seeded at `info`,
-    /// setting `RUST_LOG=info,reload_via_env=debug` and calling
-    /// `reload_from_env()` (what a `SIGHUP` handler does) makes that target's
-    /// `debug!` start emitting — re-reading `RUST_LOG` through `env_filter_or`.
     #[test]
-    fn erased_handle_reload_from_env_raises_target() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::fmt::MakeWriter;
-        use tracing_subscriber::prelude::*;
+    fn reload_directives_installs_a_valid_list_and_keeps_the_filter_on_an_error() {
+        use tracing_subscriber::{reload, EnvFilter, Registry};
 
-        #[derive(Clone, Default)]
-        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-        impl io::Write for SharedBuf {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+        let (_layer, handle) = reload::Layer::<_, Registry>::new(EnvFilter::new("info"));
+        let active = || handle.with_current(|f| f.to_string()).expect("The layer is live.");
+        let erased = LogReloadHandle::new("info", handle.clone());
+
+        erased.reload_directives(" warn, rvc=debug,").expect("The list is valid.");
+        assert_eq!(active(), EnvFilter::new("warn,rvc=debug").to_string());
+
+        for invalid in ["rvc=notalevel", "", " , "] {
+            assert!(erased.reload_directives(invalid).is_err(), "{invalid:?} must be an error");
+            assert_eq!(active(), EnvFilter::new("warn,rvc=debug").to_string(), "{invalid:?}");
         }
-        impl<'a> MakeWriter<'a> for SharedBuf {
-            type Writer = SharedBuf;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
+    }
+
+    #[test]
+    fn rust_log_directives_is_none_when_the_default_level_applies() {
+        for value in [None, Some(""), Some(" , "), Some("rvc=notalevel")] {
+            assert_eq!(with_rust_log(value, rust_log_directives), None, "RUST_LOG={value:?}");
         }
-
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let prev = std::env::var("RUST_LOG").ok();
-        unsafe { std::env::remove_var("RUST_LOG") };
-
-        let buf = SharedBuf::default();
-        let (reload_layer, handle) = reloadable_env_filter("info");
-        let erased = LogReloadHandle::new("info", handle);
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_writer(buf.clone()))
-            .with(reload_layer);
-
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: "reload_via_env", "pre debug via env");
-            assert!(
-                !String::from_utf8(buf.0.lock().unwrap().clone())
-                    .unwrap()
-                    .contains("pre debug via env"),
-                "debug suppressed at info default"
-            );
-
-            unsafe { std::env::set_var("RUST_LOG", "info,reload_via_env=debug") };
-            erased.reload_from_env().expect("reload while subscriber live");
-
-            tracing::debug!(target: "reload_via_env", "post debug via env");
-        });
-
-        let captured = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        match prev {
-            Some(p) => unsafe { std::env::set_var("RUST_LOG", p) },
-            None => unsafe { std::env::remove_var("RUST_LOG") },
-        }
-
-        assert!(
-            captured.contains("post debug via env"),
-            "reload_from_env must re-read RUST_LOG and enable the raised target; captured: {captured:?}"
-        );
+        let directives = with_rust_log(Some("warn,rvc=debug"), rust_log_directives);
+        assert_eq!(directives.as_deref(), Some("warn,rvc=debug"));
     }
 
     #[test]

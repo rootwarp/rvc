@@ -235,9 +235,16 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                 }
             }
 
+            if args.logging.enable_log_reload && args.config.is_none() {
+                anyhow::bail!(
+                    "--enable-log-reload requires --config: each SIGHUP reads the log level from \
+                     the config file"
+                );
+            }
+
             let config_path = args.config.clone();
-            let log_format = args.logging.log_format.clone();
-            let enable_log_reload = args.logging.enable_log_reload;
+            let log_format = telemetry::LogFormat::resolve(args.logging.log_format.as_deref());
+            let reload_args = args.clone();
             let strict_permissions = args.slashing.strict_permissions;
             let strict_slashing_semantics = args.slashing.strict_slashing_semantics;
 
@@ -250,7 +257,6 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
 
             let tracing_config = build_tracing_config(&cfg);
             let file_layer_config = build_file_layer_config(&cfg);
-            let log_format = telemetry::LogFormat::resolve(Some(&log_format));
             // Use post-merge cfg so a TOML log_level is not clobbered by a clap default.
             let logging_guards = init_logging(
                 &cfg.log_level,
@@ -286,8 +292,9 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             // ARCH-2h: keep shutdown_rx so panicking tasks trigger process drain.
             let (executor, shutdown_rx) = rvc::bootstrap::TaskExecutor::new(shutdown_token);
             spawn_log_reload_handler(
-                enable_log_reload,
                 logging_guards.reload_handle.clone(),
+                reload_args,
+                telemetry::rust_log_directives(),
                 &executor,
             );
 
