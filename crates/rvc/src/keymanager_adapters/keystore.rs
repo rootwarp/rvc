@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use doppelganger::MonotonicEpochClock;
@@ -98,6 +98,36 @@ pub struct KeystoreManagerAdapter {
     admissions: Arc<KeyAdmissionService>,
     /// Seconds of the doppelganger window. Zero admits the key enabled.
     doppelganger_window_secs: AtomicU64,
+    /// See [`Self::set_import_finisher`].
+    import_finisher: OnceLock<ImportFinisher>,
+}
+
+/// Arms the enable task of an imported key.
+pub(crate) type ImportFinisher = Arc<dyn Fn(Pubkey) + Send + Sync>;
+
+/// An import that finished on the blocking pool.
+///
+/// The keymanager handler takes the pubkey with [`Self::claim`] and arms the
+/// enable task. A client disconnect drops the handler, and then nobody claims
+/// this value. Its `Drop` runs the finisher, so the key gets the same window.
+struct FinishedImport {
+    pubkey: Pubkey,
+    finisher: Option<ImportFinisher>,
+}
+
+impl FinishedImport {
+    fn claim(mut self) -> Pubkey {
+        self.finisher = None;
+        self.pubkey
+    }
+}
+
+impl Drop for FinishedImport {
+    fn drop(&mut self) {
+        if let Some(finisher) = self.finisher.take() {
+            finisher(self.pubkey);
+        }
+    }
 }
 
 impl KeystoreManagerAdapter {
@@ -145,6 +175,7 @@ impl KeystoreManagerAdapter {
             denylist: None,
             admissions,
             doppelganger_window_secs: AtomicU64::new(0),
+            import_finisher: OnceLock::new(),
             quiesce: None,
             #[cfg(test)]
             before_admit: Arc::new(Mutex::new(None)),
@@ -212,6 +243,14 @@ impl KeystoreManagerAdapter {
     /// once the process window is known.
     pub fn set_doppelganger_window(&self, window: Duration) {
         self.doppelganger_window_secs.store(window.as_secs(), Ordering::Relaxed);
+    }
+
+    /// Runs for an import that finishes after its handler was dropped.
+    ///
+    /// Called one time, after the keymanager server owns the lifecycle. The
+    /// finisher runs after the import released `tracked_keys`.
+    pub(crate) fn set_import_finisher(&self, finisher: ImportFinisher) {
+        let _ = self.import_finisher.set(finisher);
     }
 
     #[cfg(test)]
@@ -1487,14 +1526,15 @@ impl KeystoreManager for KeystoreManagerAdapter {
         // drop when axum drops the handler on client disconnect, while decrypt
         // kept running. `spawn_blocking` is outside the G-4 ban.
         let span = tracing::Span::current();
+        let finisher = self.import_finisher.get().cloned();
         let joined = tokio::task::spawn_blocking(move || {
             let _entered = span.enter();
             let _admit = admit;
-            import_keystore_blocking(job)
+            import_keystore_blocking(job).map(|pubkey| FinishedImport { pubkey, finisher })
         })
         .await
         .map_err(|e| ImportKeystoreError::Io(format!("keystore import task failed: {e}")))?;
-        joined
+        joined.map(FinishedImport::claim)
     }
 
     fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {

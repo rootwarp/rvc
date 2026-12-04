@@ -206,6 +206,12 @@ rvc now sends sync-committee subscriptions to its beacon nodes, so that the beac
 
 **Doppelganger shutdown drain: back-off, one up-front error, repeated-signal warnings and a durability gauge.** When the detection latch is set and no detection record is durable yet, the drain does not exit and writes again. The wait between two failed rounds is now 1 s, then two times the wait before it, up to 30 s (1, 2, 4, 8, 16, 30, 30 … s). It was a fixed 1 s. Before the first wait, the drain logs one error with the keystore directory and the fallback marker path: "will not exit until a detection record is durable; SIGKILL now loses the latch; watch the logs, metrics are not served during shutdown". Each SIGINT or SIGTERM during a wait gives one warning, "shutdown already in progress; not exiting until a detection record is durable", and the drain continues. It does not exit on a repeated signal. The drain now sets `rvc_doppelganger_detection_latch` to 1 when it sees the latch. The new gauge `rvc_doppelganger_detection_durable` is 0 when the liveness loop starts and 1 after a write of the detection and its fsync returned `Ok`, in the loop or in the drain. The metrics server does not run during the drain, so a scrape cannot read these values or `rvc_doppelganger_marker_write_failures_total` then. Watch the logs during shutdown.
 
+## Keymanager: a key is enabled after its window when the import client disconnects
+
+If the HTTP client disconnects during a keystore import, the import can still finish. Before, rvc kept that key disabled until a restart after the doppelganger hold. Now rvc starts the same doppelganger window as for a normal import, and it enables the key when the hold ends. The signer also refuses the key until the forward window is complete. An import that still waits for its KDF slot stops when the client disconnects, as before.
+
+**Warning:** Do not import the key into a different validator client only because the request failed. Two clients that start their windows at the same time do not see each other. Both can then sign, and that can cause slashing. First, send the same import to rvc again. The status `duplicate` or `imported` means that rvc has the key. If you want to use the key in a different client, you must still delete it from rvc first. `GET /eth/v1/keystores` does not show a key while its import still runs.
+
 ## Corrections to the v0.9.0 notes
 
 The items below give the correct text for parts of the v0.9.0 release notes that do not agree with the code or that a W4.4 note replaces.

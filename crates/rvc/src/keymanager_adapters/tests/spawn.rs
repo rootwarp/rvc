@@ -493,3 +493,144 @@ fn adapters_admit_and_cancel_through_deps_admissions() {
         "[keystore admits, remote cancels] through deps.admissions"
     );
 }
+
+/// A keystore the cheap test KDF can decrypt, and its pubkey.
+fn test_keystore() -> (String, crypto::PublicKey) {
+    let sk = SecretKey::generate();
+    let keystore = Keystore::encrypt(
+        &sk,
+        b"testpass",
+        "m/12381/3600/0/0/0",
+        crypto::EncryptionKdf::scrypt_cheap_for_tests(),
+    )
+    .expect("encrypt");
+    (keystore.to_json().expect("json"), sk.public_key())
+}
+
+/// 628-3: the client disconnects while the import decrypts, so the handler
+/// never arms the enable task. The import arms it, and the key stays disabled
+/// and `Pending` until its window ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_import_arms_the_enable_task_and_stays_disabled() {
+    use doppelganger::ForwardWindowStatus;
+    use std::sync::mpsc;
+
+    let dir = TempDir::new().unwrap();
+    let config = spawn_test_config(&dir, true, "127.0.0.1:0");
+    let reader: Arc<dyn slashing::SlashingDbReader> =
+        Arc::new(SlashingDb::open_in_memory().unwrap());
+    let machine = Arc::new(ForwardWindowMachine::new(reader, 2, [0x11; 32]));
+    let deps = spawn_test_deps(dir.path(), Some(Arc::clone(&machine)));
+    let store = Arc::clone(&deps.validator_store);
+    let built = build_keymanager_api(&config, deps).expect("build").expect("enabled");
+    let life = built.server.doppelganger_lifecycle();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    built.keystore_adapter.set_during_blocking_hook(Arc::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.lock().recv_timeout(std::time::Duration::from_secs(10));
+    }));
+    let (json, public) = test_keystore();
+    let pk = public.to_bytes();
+    let adapter = Arc::clone(&built.keystore_adapter);
+    let handler = tokio::spawn(async move { adapter.import_keystore(&json, "testpass").await });
+    let entered = tokio::task::spawn_blocking(move || {
+        entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+    });
+    entered.await.unwrap().expect("the import reaches the blocking pool");
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled(), "the handler is dropped");
+    release_tx.send(()).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while life.current_cancel_token(&pk).is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(life.current_cancel_token(&pk).is_some(), "the import arms the enable task");
+    assert!(!store.is_signing_enabled(&pk), "the key stays disabled in its window");
+    assert!(store.get_config(&pk).unwrap().doppelganger_hold_until.is_some(), "the hold is open");
+    assert_eq!(machine.status(&public), ForwardWindowStatus::Pending, "the signer gate is closed");
+}
+
+/// #1090 for a disconnected import: the key is deleted after the import ended
+/// and before the dropped handler runs the finisher.
+///
+/// The test polls the import one time. The result then waits in the join handle,
+/// and the drop of the future runs the finisher on this thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_before_the_finisher_leaves_nothing_of_a_disconnected_import() {
+    use doppelganger::ForwardWindowStatus;
+    use std::task::{Context, Poll, Wake, Waker};
+    use tower::ServiceExt;
+
+    struct Finished(std::sync::mpsc::SyncSender<()>);
+    impl Wake for Finished {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let config = spawn_test_config(&dir, true, "127.0.0.1:0");
+    let reader: Arc<dyn slashing::SlashingDbReader> =
+        Arc::new(SlashingDb::open_in_memory().unwrap());
+    let machine = Arc::new(ForwardWindowMachine::new(reader, 2, [0x11; 32]));
+    let deps = spawn_test_deps(dir.path(), Some(Arc::clone(&machine)));
+    let store = Arc::clone(&deps.validator_store);
+    let built = build_keymanager_api(&config, deps).expect("build").expect("enabled");
+    let life = built.server.doppelganger_lifecycle();
+    let (json, public) = test_keystore();
+    let pk = public.to_bytes();
+
+    let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+    let waker = Waker::from(Arc::new(Finished(finished_tx)));
+    let mut import = built.keystore_adapter.import_keystore(&json, "testpass");
+    let polled = import.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(matches!(polled, Poll::Pending), "the import runs on the blocking pool");
+    finished_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the import ends");
+    assert!(built.keystore_adapter.has_key(&pk), "the import loaded the key");
+
+    let token = std::fs::read_to_string(&built.token_path).unwrap();
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/eth/v1/keystores")
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({ "pubkeys": [pubkey_hex(pk)] }).to_string(),
+        ))
+        .unwrap();
+    let response = built.server.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!built.keystore_adapter.has_key(&pk), "the DELETE removed the key");
+
+    drop(import);
+
+    assert!(life.current_cancel_token(&pk).is_none(), "no enable task for a deleted key");
+    assert!(store.get_config(&pk).is_none(), "no validator row for a deleted key");
+    assert_eq!(machine.status(&public), ForwardWindowStatus::Unmonitored);
+}
+
+/// The handler arms the enable task of an import it receives. The finisher
+/// must not arm a second one.
+#[tokio::test]
+async fn received_import_does_not_run_the_finisher() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let (adapter, _, _) =
+        test_keystore_adapter(dir.path().to_path_buf(), create_empty_composite_signer());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&runs);
+    adapter.set_import_finisher(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (json, public) = test_keystore();
+
+    let imported = adapter.import_keystore(&json, "testpass").await;
+
+    assert_eq!(imported.unwrap(), public.to_bytes());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
