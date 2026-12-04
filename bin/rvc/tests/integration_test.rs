@@ -724,6 +724,7 @@ async fn assert_health_json_healthy(health_url: &str) {
     );
     let loaded = body["validators_loaded"].as_u64().unwrap_or(0);
     assert!(loaded >= 1, "health.validators_loaded >= 1; body={body}");
+    assert!(body["current_slot"].is_u64(), "health.current_slot must be filled; body={body}");
 }
 
 fn assert_startup_sequence(logs: &str) {

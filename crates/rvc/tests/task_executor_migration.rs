@@ -16,6 +16,14 @@ use rvc::slashing_monitor::{spawn as spawn_slashing_monitor, SlashedAction};
 use tokio_util::sync::CancellationToken;
 use validator_store::ValidatorStore;
 
+struct NotReady;
+
+impl metrics::HealthSource for NotReady {
+    async fn health(&self) -> metrics::HealthStatus {
+        metrics::HealthStatus::default()
+    }
+}
+
 fn empty_pubkey_map() -> rvc::orchestrator::PubkeyMap {
     Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()))
 }
@@ -48,7 +56,7 @@ async fn test_every_background_task_is_registered_by_name() {
     spawn_background_tasks(
         &config,
         metrics_listener,
-        metrics::new_health_status(),
+        NotReady,
         &executor,
         empty_pubkey_map(),
         Arc::new(ValidatorStore::new([0u8; 20], 30_000_000)),

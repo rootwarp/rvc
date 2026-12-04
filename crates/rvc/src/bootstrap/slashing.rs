@@ -34,9 +34,7 @@ pub struct SlashingDbHandles {
 /// Open the slashing DB, run integrity / permission checks, acquire the
 /// keystore lock, and load the deletion denylist.
 ///
-/// Inputs are `&Config` plus the two CLI strictness booleans. Health-status
-/// updates remain the caller's responsibility (see module docs on
-/// [`super`]).
+/// Inputs are `&Config` plus the two CLI strictness booleans.
 ///
 /// Log lines and order match the former inline `run_validator` Steps 1–2d.
 pub fn open_slashing_db(

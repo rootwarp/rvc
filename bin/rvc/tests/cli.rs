@@ -440,6 +440,14 @@ fn tracing_otlp_path_append_and_compose_host_http_warn() {
 // `rvc health`: the image HEALTHCHECK probe
 // ---------------------------------------------------------------------------
 
+struct NotReady;
+
+impl metrics::HealthSource for NotReady {
+    async fn health(&self) -> metrics::HealthStatus {
+        metrics::HealthStatus::default()
+    }
+}
+
 /// Serves the production metrics router on an ephemeral loopback port.
 fn spawn_metrics_server() -> std::net::SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -451,7 +459,7 @@ fn spawn_metrics_server() -> std::net::SocketAddr {
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
             tx.send(listener.local_addr().expect("local_addr")).expect("send addr");
-            let _ = metrics::serve_metrics_on(listener, metrics::new_health_status()).await;
+            let _ = metrics::serve_metrics_on(listener, NotReady).await;
         });
     });
     rx.recv_timeout(Duration::from_secs(5)).expect("metrics server address")

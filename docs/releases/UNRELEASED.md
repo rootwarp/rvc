@@ -519,3 +519,13 @@ When a beacon node moves to a different chain, the log now names the genesis fie
 Lighthouse can answer 404 for the root of a new block for a few milliseconds after it sends the head event of that block. rvc then signed the parent block, and the message did not count for the head. On a local test chain, less than half of the sync committee messages were included. Now rvc retries the lookup for up to 300 ms after the first 404. Skipped slots do not change (#1107).
 
 The new counter `rvc_slot_context_head_fallback_total` counts the slots that use the parent root. `reason="no_head_event"` is normal for a skipped slot. If `reason="head_event"` increases, the beacon node did not give the root in time.
+
+## Health: `/health` and `/readyz` read the live state on each request
+
+This is part 2 of #670, and it completes #670.
+
+- rvc now computes the readiness on each `/health` and `/readyz` request. Before this change, rvc computed it one time, at start. rvc is ready when at least one beacon node is live, at least one key is loaded, and the slashing database is open. Thus `/readyz` becomes 200 when you add the first key, with no restart.
+- A beacon node is live when its health score is above the limit and the last sync check did not find it unreachable.
+- The sync check runs one time per epoch. When all beacon nodes stop, `/readyz` can take up to one epoch (about 6.4 minutes on mainnet) to fail. When a beacon node starts again, `/readyz` can take the same time to pass.
+- The `/health` JSON now gives `current_slot`. Before genesis, the JSON does not have this field. The other fields and `/livez` do not change.
+- In the `rvc-metrics` crate, `serve_metrics_on` now takes a `HealthSource`. `new_health_status` and `SharedHealthStatus` are gone.

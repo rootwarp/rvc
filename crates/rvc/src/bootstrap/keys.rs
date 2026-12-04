@@ -53,8 +53,7 @@ pub struct LoadedKeys {
 /// `local_pubkeys` (the secret-provider refresh known-set).
 ///
 /// `denylist` skips Keymanager-deleted pubkeys for keystore-dir, secret
-/// providers, and gRPC `ListPublicKeys` (SEC-1b). Health-status updates remain
-/// the caller's responsibility (see module docs on [`super`]).
+/// providers, and gRPC `ListPublicKeys` (SEC-1b).
 ///
 /// A gRPC connect failure is logged as `Failed to connect to gRPC remote
 /// signer` and is terminal for this startup: the connection is not retried.

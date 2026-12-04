@@ -413,6 +413,20 @@ Set restrictive permissions: `chmod 600 passwords.txt`
 | `/livez` | Kubernetes liveness (always process-up) |
 | `/readyz` | Kubernetes readiness |
 
+`/health` and `/readyz` read the live state on each request. rvc is ready when
+all of these items are true:
+
+- At least one beacon node is live.
+- At least one validator key is loaded.
+- The slashing database is open.
+
+A beacon node is live when its health score is above the limit and the last
+sync check did not find it unreachable. A beacon node that is not in sync also
+counts as live. The sync check runs one time per epoch. Thus, when all beacon
+nodes stop, `/readyz` can take up to one epoch (about 6.4 minutes on mainnet)
+to fail. When a beacon node starts again, `/readyz` can take the same time to
+pass.
+
 The gRPC healthz / DutyTracker listener is gone. Leftover `grpc_port` /
 `grpc_address` keys fail startup. Point probes at `/health`, `/livez`, and
 `/readyz` on this metrics port.

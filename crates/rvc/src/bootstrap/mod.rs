@@ -5,13 +5,14 @@
 //! the phases, spawns the duty orchestrator on [`executor::TaskExecutor`], and
 //! drains registered tasks on signal or panic (ARCH-2h).
 //!
-//! Phases never take `&mut BootstrapCtx`. Health-status updates for the production
-//! path live inside [`run`]; individual phase functions still return `Result` only
-//! so unit tests can exercise them without a metrics server.
+//! Phases never take `&mut BootstrapCtx`. A phase function returns `Result` and
+//! writes no health status, so unit tests can exercise it without a metrics
+//! server. The `health` module computes the readiness on each request.
 
 mod beacon;
 mod enablement;
 pub mod executor;
+mod health;
 mod keys;
 mod run;
 mod services;

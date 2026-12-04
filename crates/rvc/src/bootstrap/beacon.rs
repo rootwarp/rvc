@@ -47,8 +47,7 @@ pub struct BeaconHandles {
 /// beacon node (fail-closed chain-swap gate), check reachability, and log version.
 ///
 /// `slashing_db` is required for genesis-root persistence / comparison inside
-/// [`startup::validate_genesis_root`]. Health-status updates remain the caller's
-/// responsibility (see module docs on [`super`]).
+/// [`startup::validate_genesis_root`].
 ///
 /// Log lines and order match the former inline `run_validator` Steps 3–5.
 pub async fn connect_beacon(

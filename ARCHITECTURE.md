@@ -661,7 +661,7 @@ Slot timing abstraction:
 
 ### `crates/metrics` — Prometheus Metrics & Health
 
-Global Prometheus metrics registry. Runs an Axum HTTP server exposing `/metrics`, `/health`, `/livez`, and `/readyz` endpoints. Metrics cover slot processing, attestations, blocks, sync committees, aggregation, slashing protection, BN health, builder registrations, keymanager requests, and DB pruning.
+Global Prometheus metrics registry. Runs an Axum HTTP server exposing `/metrics`, `/health`, `/livez`, and `/readyz` endpoints. `/health` and `/readyz` ask a `HealthSource` on each request. Metrics cover slot processing, attestations, blocks, sync committees, aggregation, slashing protection, BN health, builder registrations, keymanager requests, and DB pruning.
 
 ### `crates/secret-provider` — Cloud Secret Management
 

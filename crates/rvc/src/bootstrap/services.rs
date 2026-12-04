@@ -136,8 +136,6 @@ async fn admit_proposer_pool(main: &BnManager, proposer: &BnManager) -> usize {
 /// - Proposer path uses dedicated `BnManager` when configured (E7), never a
 ///   hand-built single-endpoint client for block production.
 /// - Attesting toggle is one `Arc<AtomicBool>` for orchestrator and keymanager.
-///
-/// Health-status updates remain the caller's responsibility.
 pub async fn build_services(
     config: &Config,
     keys: &LoadedKeys,

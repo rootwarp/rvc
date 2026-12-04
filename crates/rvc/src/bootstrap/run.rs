@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bn_manager::{BeaconNodeClient, OperationTimeouts};
-use metrics::{new_health_status, SharedHealthStatus};
 use observability::logging::TruncatedPubkey;
 use secret_provider::SecretProvider;
 use timing::SlotClock;
@@ -19,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::executor::{ShutdownOutcome, ShutdownReason, ShutdownTier, TaskExecutor, TierBudget};
+use super::health::LiveHealth;
 use super::tasks::{
     bind_required_listeners, spawn_background_tasks, spawn_proposer_sync_monitor,
     spawn_sse_subscriber, spawn_sync_monitor,
@@ -140,31 +140,12 @@ async fn run_with_clock<C: SlotClock + 'static>(
         ensure_detection_record(&config.keystore_path, &config.slashing_db_path)?;
     }
 
-    let health_status = new_health_status();
-
     // Steps 1–2d: open slashing DB, integrity, permissions, keystore lock, denylist.
-    let slashing_handles = match open_slashing_db(
-        &config,
-        options.strict_permissions,
-        options.strict_slashing_semantics,
-    ) {
-        Ok(handles) => {
-            update_health_slashing_db(&health_status, true).await;
-            handles
-        }
-        Err(e) if e.is_keystore_locked() => {
-            // No drain is required: this is steps 1–2d, before any task is spawned.
-            // Synchronous main maps named BootstrapError codes (14 here) after
-            // the runtime is dropped (ARCH-2i / NFR-3).
-            return Err(e);
-        }
-        Err(e) => {
-            if matches!(e, BootstrapError::Config(_)) {
-                update_health_error(&health_status, format!("Slashing DB error: {}", e)).await;
-            }
-            return Err(e);
-        }
-    };
+    // No drain is required on an error: no task is spawned yet. Synchronous main
+    // maps named BootstrapError codes (14 for a held keystore lock) after the
+    // runtime is dropped (ARCH-2i / NFR-3).
+    let slashing_handles =
+        open_slashing_db(&config, options.strict_permissions, options.strict_slashing_semantics)?;
     let slashing_db = slashing_handles.db;
     let keystore_lock_guard = slashing_handles.keystore_lock;
     let deletion_denylist = slashing_handles.denylist;
@@ -182,19 +163,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
 
     // Steps 3–5: beacon client, BnManager, GVR, genesis gate, reachability.
     let beacon_handles =
-        match connect_beacon(&config, options.timeouts.clone(), slashing_db.as_ref()).await {
-            Ok(handles) => {
-                update_health_beacon_connected(&health_status, true).await;
-                handles
-            }
-            Err(e) => {
-                if matches!(e, BootstrapError::Config(_)) {
-                    update_health_error(&health_status, format!("Beacon client error: {}", e))
-                        .await;
-                }
-                return Err(e);
-            }
-        };
+        connect_beacon(&config, options.timeouts.clone(), slashing_db.as_ref()).await?;
 
     // RR1-08: bind metrics and, when enabled, keymanager before keystore
     // decryption. A port clash is ListenerBind (exit 15) and returns here,
@@ -202,18 +171,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let listeners = bind_required_listeners(&config).await?;
 
     // Keystore-dir + secret providers + CompositeSigner + optional gRPC remote.
-    let loaded_keys = match load_signing_keys(&config, &deletion_denylist).await {
-        Ok(keys) => {
-            update_health_validators(&health_status, keys.validator_count).await;
-            keys
-        }
-        Err(e) => {
-            if matches!(e, BootstrapError::Config(_)) {
-                update_health_error(&health_status, format!("Key load error: {}", e)).await;
-            }
-            return Err(e);
-        }
-    };
+    let loaded_keys = load_signing_keys(&config, &deletion_denylist).await?;
 
     // Step 6: SEC-2b/2c enablement. The liveness loop is built here and
     // spawned after the last fallible step (P1-7 registered on executor).
@@ -382,6 +340,12 @@ async fn run_with_clock<C: SlotClock + 'static>(
     spawn_sync_monitor(Some(Arc::clone(&bn_manager)), &executor, Some(sync_check));
     spawn_proposer_sync_monitor(proposer_bn_manager, &executor, Some(sync_check));
     let slot_duration_ms = slot_clock.slot_duration().as_millis() as u64;
+    let health = LiveHealth {
+        bn_manager: Arc::clone(&bn_manager),
+        pubkey_map: Arc::clone(&pubkey_map),
+        slashing_db: Arc::downgrade(&slashing_db),
+        slot_clock: Arc::clone(&slot_clock),
+    };
     let (mut orchestrator, orchestrator_handle) =
         crate::orchestrator::DutyOrchestrator::new(crate::orchestrator::OrchestratorDeps {
             clock: slot_clock,
@@ -416,13 +380,11 @@ async fn run_with_clock<C: SlotClock + 'static>(
         }
     }
 
-    finalize_health_status(&health_status).await;
-
     // P1-2/P1-3/P1-4: metrics + monitoring + proposer-config on executor.
     let background_started = spawn_background_tasks(
         &config,
         listeners.metrics,
-        health_status,
+        health,
         &executor,
         pubkey_map.clone(),
         validator_store.clone(),
@@ -1144,37 +1106,6 @@ impl<S: SignalStream> ShutdownSignal<S> {
             "SIGINT"
         }
     }
-}
-
-// Health status update helpers (formerly binary-local). Safe RMW during sequential startup.
-async fn update_health_beacon_connected(health_status: &SharedHealthStatus, connected: bool) {
-    let mut status = health_status.write().await;
-    status.beacon_connected = connected;
-    status.update_healthy();
-}
-
-async fn update_health_validators(health_status: &SharedHealthStatus, count: usize) {
-    let mut status = health_status.write().await;
-    status.validators_loaded = count;
-    status.update_healthy();
-}
-
-async fn update_health_slashing_db(health_status: &SharedHealthStatus, initialized: bool) {
-    let mut status = health_status.write().await;
-    status.slashing_db_initialized = initialized;
-    status.update_healthy();
-}
-
-async fn update_health_error(health_status: &SharedHealthStatus, error: String) {
-    let mut status = health_status.write().await;
-    status.error = Some(error);
-    status.healthy = false;
-}
-
-async fn finalize_health_status(health_status: &SharedHealthStatus) {
-    let mut status = health_status.write().await;
-    status.update_healthy();
-    info!(healthy = status.healthy, "Health status finalized");
 }
 
 /// Spawn secret-provider refresh when configured and providers are present.

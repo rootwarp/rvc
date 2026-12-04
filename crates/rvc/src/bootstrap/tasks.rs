@@ -11,7 +11,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use bn_manager::BnManager;
-use metrics::SharedHealthStatus;
+use metrics::HealthSource;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 use validator_store::ValidatorStore;
@@ -101,12 +101,13 @@ fn live_monitoring_counts(pubkey_map: &PubkeyMap, validator_store: &ValidatorSto
 /// Cooperative tasks take `executor.token()` and exit on cancel. The metrics
 /// server has no token (abort-drain on Telemetry tier via `TaskExecutor::shutdown`).
 ///
+/// The metrics server asks `health` on each `/health` and `/readyz` request.
 /// `pubkey_map` and `validator_store` are captured by the monitoring push so
 /// each interval reports live totals (not a boot-time constant).
 pub fn spawn_background_tasks(
     config: &Config,
     metrics_listener: tokio::net::TcpListener,
-    health_status: SharedHealthStatus,
+    health: impl HealthSource,
     executor: &TaskExecutor,
     pubkey_map: PubkeyMap,
     validator_store: Arc<ValidatorStore>,
@@ -122,7 +123,7 @@ pub fn spawn_background_tasks(
     // P1-2: Telemetry tier; no cooperative token (abort-drain).
     // detached: metrics server; serve loop is serve_metrics_on (no bind), out of P1-1 scope.
     executor.spawn("metrics_server", ShutdownTier::Telemetry, async move {
-        if let Err(e) = metrics::server::serve_metrics_on(metrics_listener, health_status).await {
+        if let Err(e) = metrics::serve_metrics_on(metrics_listener, health).await {
             error!(error = %e, "Metrics server exited with error");
         }
     });
@@ -427,6 +428,14 @@ mod tests {
         }
     }
 
+    struct AlwaysReady;
+
+    impl HealthSource for AlwaysReady {
+        async fn health(&self) -> metrics::HealthStatus {
+            metrics::HealthStatus { healthy: true, ..Default::default() }
+        }
+    }
+
     fn empty_pubkey_map() -> PubkeyMap {
         Arc::new(parking_lot::RwLock::new(HashMap::new()))
     }
@@ -609,14 +618,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_server_answers_health_and_readyz() {
-        let health = metrics::new_health_status();
-        {
-            let mut status = health.write().await;
-            status.beacon_connected = true;
-            status.validators_loaded = 1;
-            status.slashing_db_initialized = true;
-            status.update_healthy();
-        }
         let config = Config {
             metrics_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             metrics_port: 0,
@@ -628,7 +629,7 @@ mod tests {
         spawn_background_tasks(
             &config,
             listener,
-            health,
+            AlwaysReady,
             &executor,
             empty_pubkey_map(),
             empty_validator_store(),
@@ -676,14 +677,13 @@ mod tests {
             // monitoring / proposer_config left at nested defaults (disabled)
             ..Config::default()
         };
-        let health = metrics::new_health_status();
         let listener = prebound_metrics(&config).await;
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
 
         spawn_background_tasks(
             &config,
             listener,
-            health,
+            AlwaysReady,
             &executor,
             empty_pubkey_map(),
             empty_validator_store(),
@@ -702,13 +702,12 @@ mod tests {
             metrics_port: 0,
             ..Config::default()
         };
-        let health = metrics::new_health_status();
         let listener = prebound_metrics(&config).await;
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
         spawn_background_tasks(
             &config,
             listener,
-            health,
+            AlwaysReady,
             &executor,
             empty_pubkey_map(),
             empty_validator_store(),
@@ -745,13 +744,12 @@ mod tests {
             },
             ..Config::default()
         };
-        let health = metrics::new_health_status();
         let listener = prebound_metrics(&config).await;
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
         spawn_background_tasks(
             &config,
             listener,
-            health,
+            AlwaysReady,
             &executor,
             empty_pubkey_map(),
             empty_validator_store(),
@@ -778,7 +776,7 @@ mod tests {
         spawn_background_tasks(
             &config,
             listener,
-            metrics::new_health_status(),
+            AlwaysReady,
             &executor,
             empty_pubkey_map(),
             empty_validator_store(),

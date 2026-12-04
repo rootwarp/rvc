@@ -166,7 +166,7 @@ scripts/devnet/run.sh --profile fast --stages soak,report --keep --run-id manual
 
 ### Soak
 
-Holds N epochs behind per-slot health gates. Aborts **3** if RVC `/health` ≠ 200, BN `/eth/v1/node/health` ∉ {200, 206}, or K8 `result="blocked"` increases. A transient scrape error is a warning; the sample is skipped; the soak continues. Start/end scrapes are written even on a gate trip so report can still run.
+Holds N epochs behind per-slot health gates. Aborts **3** if RVC `/health` ≠ 200, BN `/eth/v1/node/health` ∉ {200, 206}, or K8 `result="blocked"` increases. RVC `/health` is 503 when no beacon node is live. After the beacon node recovers, this can continue for up to one epoch. A transient scrape error is a warning; the sample is skipped; the soak continues. Start/end scrapes are written even on a gate trip so report can still run.
 
 `--epochs` is required on the stage itself (`run.sh` supplies it from the profile). `--gate-interval` defaults to `GATE_INTERVAL_SLOTS=1`. `--gate-interval 0` still visits every slot but does not sleep. `--run-dir` is required (empty `RUN_DIR` is usage **2** naming `attach-rvc.sh`, not a `standalone` fallback).
 

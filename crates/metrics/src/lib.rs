@@ -7,7 +7,7 @@
 pub mod definitions;
 pub mod server;
 
-pub use server::{new_health_status, serve_metrics_on, HealthStatus, SharedHealthStatus};
+pub use server::{serve_metrics_on, HealthSource, HealthStatus};
 
 use std::any::Any;
 use std::collections::HashMap;

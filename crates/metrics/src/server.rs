@@ -2,8 +2,10 @@
 //!
 //! Provides:
 //! - `/metrics` endpoint that returns metrics in Prometheus text format
-//! - `/health` endpoint that returns service health status
+//! - `/health` and `/readyz` endpoints that ask a [`HealthSource`] on each request
+//! - `/livez` endpoint that always returns 200
 
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::{
@@ -16,7 +18,6 @@ use axum::{
 use prometheus::Encoder;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 use crate::REGISTRY;
 
@@ -40,22 +41,34 @@ impl HealthStatus {
     }
 }
 
-/// Shared state for health status.
-pub type SharedHealthStatus = Arc<RwLock<HealthStatus>>;
-
-/// Creates a new shared health status.
-pub fn new_health_status() -> SharedHealthStatus {
-    Arc::new(RwLock::new(HealthStatus::default()))
+/// Gives the live health to the `/health` and `/readyz` endpoints.
+///
+/// # Examples
+///
+/// ```
+/// use rvc_metrics::{HealthSource, HealthStatus};
+///
+/// struct AlwaysReady;
+///
+/// impl HealthSource for AlwaysReady {
+///     async fn health(&self) -> HealthStatus {
+///         HealthStatus { healthy: true, ..Default::default() }
+///     }
+/// }
+/// ```
+pub trait HealthSource: Send + Sync + 'static {
+    /// Returns the health at the time of the call. Each request calls this one time.
+    fn health(&self) -> impl Future<Output = HealthStatus> + Send;
 }
 
 /// Creates an axum Router with the `/metrics`, `/health`, `/livez` and `/readyz` endpoints.
-fn create_metrics_router_with_health(health_status: SharedHealthStatus) -> Router {
+fn create_metrics_router_with_health<H: HealthSource>(source: H) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
-        .route("/health", get(health_handler))
+        .route("/health", get(health_handler::<H>))
         .route("/livez", get(livez_handler))
-        .route("/readyz", get(readyz_handler))
-        .with_state(health_status)
+        .route("/readyz", get(readyz_handler::<H>))
+        .with_state(Arc::new(source))
 }
 
 /// Serves the metrics and health endpoints on a caller-supplied listener.
@@ -66,9 +79,9 @@ fn create_metrics_router_with_health(health_status: SharedHealthStatus) -> Route
 /// Returns an error if the server stops serving.
 pub async fn serve_metrics_on(
     listener: TcpListener,
-    health_status: SharedHealthStatus,
+    source: impl HealthSource,
 ) -> Result<(), std::io::Error> {
-    let router = create_metrics_router_with_health(health_status);
+    let router = create_metrics_router_with_health(source);
     let bound = listener.local_addr()?;
     tracing::info!("Metrics server with health endpoint listening on {}", bound);
     axum::serve(listener, router)
@@ -98,20 +111,19 @@ async fn metrics_handler() -> impl IntoResponse {
     }
 }
 
-async fn health_handler(State(health_status): State<SharedHealthStatus>) -> impl IntoResponse {
-    let status = health_status.read().await;
+async fn health_handler<H: HealthSource>(State(source): State<Arc<H>>) -> impl IntoResponse {
+    let status = source.health().await;
     let http_status = if status.healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
 
-    (http_status, Json(status.clone()))
+    (http_status, Json(status))
 }
 
 async fn livez_handler() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
-async fn readyz_handler(State(health_status): State<SharedHealthStatus>) -> impl IntoResponse {
-    let status = health_status.read().await;
-    if status.healthy {
+async fn readyz_handler<H: HealthSource>(State(source): State<Arc<H>>) -> impl IntoResponse {
+    if source.health().await.healthy {
         (StatusCode::OK, "ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "not ready")
@@ -123,11 +135,44 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use std::sync::Mutex;
     use tower::util::ServiceExt;
+
+    /// A source whose status a test can change between two requests.
+    #[derive(Clone, Default)]
+    struct StubHealth(Arc<Mutex<HealthStatus>>);
+
+    impl HealthSource for StubHealth {
+        async fn health(&self) -> HealthStatus {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A status that is ready when `validators_loaded` is more than zero.
+    fn status(validators_loaded: usize) -> HealthStatus {
+        let mut status = HealthStatus {
+            beacon_connected: true,
+            validators_loaded,
+            slashing_db_initialized: true,
+            current_slot: Some(42),
+            ..Default::default()
+        };
+        status.update_healthy();
+        status
+    }
+
+    /// Sends one `GET` to `router`, and returns the status and the body.
+    async fn get_text(router: &Router, uri: &str) -> (StatusCode, String) {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
 
     #[tokio::test]
     async fn test_metrics_endpoint_returns_prometheus_format() {
-        let router = create_metrics_router_with_health(new_health_status());
+        let router = create_metrics_router_with_health(StubHealth::default());
 
         let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
 
@@ -150,13 +195,8 @@ mod tests {
             crate::define_int_counter("test_server_counter", "A test counter for server tests");
         counter.inc();
 
-        let router = create_metrics_router_with_health(new_health_status());
-
-        let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body_str = String::from_utf8(body.to_vec()).unwrap();
+        let router = create_metrics_router_with_health(StubHealth::default());
+        let (_, body_str) = get_text(&router, "/metrics").await;
 
         assert!(
             body_str.contains("test_server_counter"),
@@ -216,107 +256,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_unhealthy() {
-        let health_status = new_health_status();
-        let router = create_metrics_router_with_health(health_status);
+    async fn readyz_asks_the_source_on_each_request() {
+        let source = StubHealth(Arc::new(Mutex::new(status(0))));
+        let router = create_metrics_router_with_health(source.clone());
+        assert_eq!(
+            get_text(&router, "/readyz").await,
+            (StatusCode::SERVICE_UNAVAILABLE, "not ready".to_string())
+        );
 
-        let request = Request::builder().uri("/health").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        *source.0.lock().unwrap() = status(5);
+        assert_eq!(get_text(&router, "/readyz").await, (StatusCode::OK, "ready".to_string()));
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_healthy() {
-        let health_status = new_health_status();
+    async fn health_gives_the_json_fields_of_the_source_on_each_request() {
+        let source = StubHealth(Arc::new(Mutex::new(status(0))));
+        let router = create_metrics_router_with_health(source.clone());
+        let not_ready = r#"{"healthy":false,"beacon_connected":true,"validators_loaded":0,"slashing_db_initialized":true,"current_slot":42}"#;
+        assert_eq!(
+            get_text(&router, "/health").await,
+            (StatusCode::SERVICE_UNAVAILABLE, not_ready.to_string())
+        );
 
-        {
-            let mut status = health_status.write().await;
-            status.beacon_connected = true;
-            status.validators_loaded = 5;
-            status.slashing_db_initialized = true;
-            status.update_healthy();
-        }
-
-        let router = create_metrics_router_with_health(health_status);
-        let request = Request::builder().uri("/health").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
+        *source.0.lock().unwrap() = status(5);
+        let ready = r#"{"healthy":true,"beacon_connected":true,"validators_loaded":5,"slashing_db_initialized":true,"current_slot":42}"#;
+        assert_eq!(get_text(&router, "/health").await, (StatusCode::OK, ready.to_string()));
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_returns_json() {
-        let health_status = new_health_status();
-        let router = create_metrics_router_with_health(health_status);
-
-        let request = Request::builder().uri("/health").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body_str = String::from_utf8(body.to_vec()).unwrap();
-
-        assert!(body_str.contains("\"healthy\""));
-        assert!(body_str.contains("\"beacon_connected\""));
-        assert!(body_str.contains("\"validators_loaded\""));
-    }
-
-    #[tokio::test]
-    async fn test_livez_endpoint() {
-        let health_status = new_health_status();
-        let router = create_metrics_router_with_health(health_status);
-
-        let request = Request::builder().uri("/livez").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn test_readyz_endpoint_not_ready() {
-        let health_status = new_health_status();
-        let router = create_metrics_router_with_health(health_status);
-
-        let request = Request::builder().uri("/readyz").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn test_readyz_endpoint_ready() {
-        let health_status = new_health_status();
-
-        {
-            let mut status = health_status.write().await;
-            status.beacon_connected = true;
-            status.validators_loaded = 5;
-            status.slashing_db_initialized = true;
-            status.update_healthy();
-        }
-
-        let router = create_metrics_router_with_health(health_status);
-        let request = Request::builder().uri("/readyz").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
+    async fn livez_is_ok_when_the_source_is_not_ready() {
+        let router = create_metrics_router_with_health(StubHealth::default());
+        assert_eq!(get_text(&router, "/livez").await, (StatusCode::OK, "ok".to_string()));
     }
 
     #[tokio::test]
     async fn test_metrics_with_health_router_has_metrics() {
-        let health_status = new_health_status();
-        let router = create_metrics_router_with_health(health_status);
-
-        let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
+        let router = create_metrics_router_with_health(StubHealth::default());
+        assert_eq!(get_text(&router, "/metrics").await.0, StatusCode::OK);
     }
 
     /// Caller binds port 0 and hands the listener to `serve_metrics_on`.
@@ -328,8 +304,7 @@ mod tests {
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let health_status = new_health_status();
-        let server = tokio::spawn(serve_metrics_on(listener, health_status));
+        let server = tokio::spawn(serve_metrics_on(listener, StubHealth::default()));
 
         let mut stream = None;
         for _ in 0..50 {
