@@ -79,7 +79,6 @@ axum = "0.7"
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { workspace = true, features = ["util"] }
-rustls-pemfile = "2"
 prometheus.workspace = true
 rvc-config.workspace = true
 telemetry = { workspace = true, features = ["grpc"] }

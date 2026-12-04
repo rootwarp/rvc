@@ -58,7 +58,10 @@ use std::sync::Arc;
 
 use tokio_rustls::rustls::{
     self,
-    pki_types::{CertificateDer, PrivateKeyDer},
+    pki_types::{
+        pem::{self, PemObject},
+        CertificateDer, PrivateKeyDer,
+    },
     server::{VerifierBuilderError, WebPkiClientVerifier},
     RootCertStore, ServerConfig,
 };
@@ -91,9 +94,10 @@ pub enum HttpTlsError {
     /// via the shared [`TlsFileError`] representation.
     #[error(transparent)]
     Read(#[from] TlsFileError),
-    /// A PEM file failed to decode. Names the path.
+    /// A PEM file failed to decode. Names the path and the fault. The fault is
+    /// fixed text: the file can be a private key, and this error is logged.
     #[error("malformed PEM in {0}: {1}")]
-    Pem(PathBuf, std::io::Error),
+    Pem(PathBuf, &'static str),
     /// A PEM file contained no certificates where some were required.
     #[error("no certificates found in {0}")]
     NoCertificates(PathBuf),
@@ -187,9 +191,9 @@ pub fn load_server_config(
 /// Read all PEM certificates from `path` (a server chain or a CA bundle).
 fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, HttpTlsError> {
     let pem = read_tls_file(path)?;
-    let certs = rustls_pemfile::certs(&mut pem.as_slice())
+    let certs = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| HttpTlsError::Pem(path.to_path_buf(), e))?;
+        .map_err(|e| pem_error(path, e))?;
     if certs.is_empty() {
         return Err(HttpTlsError::NoCertificates(path.to_path_buf()));
     }
@@ -197,13 +201,32 @@ fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, HttpTlsError>
 }
 
 /// Read the first PEM private key from `path`, accepting PKCS#8, PKCS#1 (RSA),
-/// and SEC1 (EC) encodings (rustls-pemfile dispatches by tag). An encrypted key
+/// and SEC1 (EC) encodings (the PEM label selects the variant). An encrypted key
 /// carries an unsupported tag and yields [`HttpTlsError::NoPrivateKey`].
 fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, HttpTlsError> {
     let pem = read_tls_file(path)?;
-    rustls_pemfile::private_key(&mut pem.as_slice())
-        .map_err(|e| HttpTlsError::Pem(path.to_path_buf(), e))?
-        .ok_or_else(|| HttpTlsError::NoPrivateKey(path.to_path_buf()))
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => HttpTlsError::NoPrivateKey(path.to_path_buf()),
+        e => pem_error(path, e),
+    })
+}
+
+/// The fault in fixed text. [`pem::Error`] can hold a full line of the file,
+/// and that line can be the private key, so no part of it is copied.
+fn pem_error(path: &Path, err: pem::Error) -> HttpTlsError {
+    let fault = match err {
+        pem::Error::MissingSectionEnd { end_marker } => match end_marker.as_slice() {
+            b"CERTIFICATE" => "the CERTIFICATE section has no END line",
+            b"PRIVATE KEY" => "the PRIVATE KEY section has no END line",
+            b"RSA PRIVATE KEY" => "the RSA PRIVATE KEY section has no END line",
+            b"EC PRIVATE KEY" => "the EC PRIVATE KEY section has no END line",
+            _ => "a section has no END line",
+        },
+        pem::Error::IllegalSectionStart { .. } => "a BEGIN line is malformed",
+        pem::Error::Base64Decode(_) => "a section is not valid base64",
+        _ => "the file cannot be decoded",
+    };
+    HttpTlsError::Pem(path.to_path_buf(), fault)
 }
 
 /// Install the `ring` rustls provider as the process-global default.

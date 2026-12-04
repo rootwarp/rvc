@@ -6,8 +6,8 @@
 //! the slashing DB directly. [`router`] is pure and socket-free (testable with
 //! `tower`'s in-memory `oneshot`); the TLS accept loop / `serve` is Phase 3.
 //!
-//! The `hyper-util` / `rustls-pemfile` direct deps are declared in `Cargo.toml`
-//! (R4) but unused until the Phase-3 listener.
+//! The `hyper-util` direct dep is declared in `Cargo.toml` (R4) but unused until
+//! the Phase-3 listener.
 
 use std::sync::Arc;
 

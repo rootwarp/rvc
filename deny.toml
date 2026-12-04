@@ -35,15 +35,12 @@ ignore = [
     # Review by 2027-01-26.
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained. Many upstream crates depend on it and have no upgrade path." },
 
-    # rustls-pemfile: unmaintained. Reachable in production on two paths:
-    # - tonic 0.12 (grpc-signer, signer-proto, signer-server, telemetry). The
-    #   move away from it is blocked until the workspace moves to tonic 0.13+.
-    #   Do not bump tonic only for this advisory.
-    # - Direct calls in crates/signer-server/src/http_api/tls_config/mod.rs. The
-    #   PemObject API of rustls-pki-types can replace them now. A follow-up
-    #   issue tracks that change.
+    # rustls-pemfile: unmaintained. Reachable in production only through tonic
+    # 0.12 (grpc-signer, signer-proto, signer-server, telemetry). The move away
+    # from it is blocked until the workspace moves to tonic 0.13+ (#818).
+    # Do not bump tonic only for this advisory.
     # Review by 2027-01-26.
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained. tonic 0.12 needs it until tonic 0.13+. The direct calls in signer-server are tracked in a follow-up issue." },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained. tonic 0.12 needs it until tonic 0.13+ (#818)." },
 
     # unsafe-libyaml: unmaintained. Transitive through serde_yaml 0.9 and
     # rvc-spec-vectors. rvc-spec-vectors is a dev-dependency and the gen-spec-kat
@@ -59,9 +56,10 @@ ignore = [
     # Cargo.lock: the vsss-rs `bigint` feature is off. bls12_381_plus does its
     # Scalar arithmetic with its own u64 limb code. It uses crypto-bigint types
     # only to convert and encode values. blst makes the DVT partial signatures
-    # and combines them.
+    # and combines them. split-key does Shamir on the master secret with
+    # bls12_381_plus limb code. Check again if bls12_381_plus changes.
     # Review by 2027-01-26.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing variability. The fix is >=0.7.6, and elliptic-curve 0.13 and vsss-rs 5.3 do not depend on it. bls12_381_plus uses it only to convert and encode, and blst signs." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing variability. The fix is >=0.7.6, and elliptic-curve 0.13 and vsss-rs 5.3 do not depend on it. bls12_381_plus uses it only to convert and encode, and blst signs. split-key does Shamir on the master secret with bls12_381_plus limb code. Check again if bls12_381_plus changes." },
 
     # heapless 0.8.0: unsound (RUSTSEC-2026-0574 to -0582, 2026-11-18). The fix
     # is >=0.9.4. Path in Cargo.lock: vsss-rs 5.3.0 -> elliptic-curve-tools

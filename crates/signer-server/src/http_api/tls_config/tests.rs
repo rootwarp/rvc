@@ -215,11 +215,10 @@ fn loads_pkcs8_cert_key_ca_and_builds_config() {
 
 #[test]
 fn read_key_handles_rsa_pkcs1_and_sec1_encodings() {
-    // rustls-pemfile routes by PEM tag; assert the loader surfaces each
+    // The PEM label selects the variant; assert the loader surfaces each
     // encoding as the right `PrivateKeyDer` variant. (Cryptographic validity
     // is enforced by webpki/with_single_cert, not the PEM loader.)
-    // The body need only be valid base64 — rustls-pemfile dispatches the
-    // variant from the PEM tag and does not parse the DER here.
+    // The body need only be valid base64: the loader does not parse the DER.
     let dir = TempDir::new().unwrap();
     let rsa = b"-----BEGIN RSA PRIVATE KEY-----\nQUJDRUZHSElK\n-----END RSA PRIVATE KEY-----\n";
     let sec1 = b"-----BEGIN EC PRIVATE KEY-----\nS0xNTk9QUVJT\n-----END EC PRIVATE KEY-----\n";
@@ -246,13 +245,208 @@ fn malformed_pem_has_no_certs() {
 #[test]
 fn encrypted_key_fails_closed() {
     // An encrypted PKCS#8 key carries the "ENCRYPTED PRIVATE KEY" tag, which
-    // rustls-pemfile does NOT treat as a usable private key → fail closed
+    // the PEM loader does NOT treat as a usable private key → fail closed
     // (no passphrase support for the HTTP listener in MVP).
     let dir = TempDir::new().unwrap();
     let enc =
         b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB...\n-----END ENCRYPTED PRIVATE KEY-----\n";
     let p = write_pem(&dir, "enc.key", enc);
     assert!(matches!(read_key(&p).unwrap_err(), HttpTlsError::NoPrivateKey(_)));
+}
+
+/// A PEM block. `body` is base64 text: "QUJD" is `ABC` and "REVG" is `DEF`.
+fn block(label: &str, body: &str) -> String {
+    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+}
+
+fn key_from(pem: &str) -> Result<PrivateKeyDer<'static>, HttpTlsError> {
+    let dir = TempDir::new().unwrap();
+    read_key(&write_pem(&dir, "server.key", pem.as_bytes()))
+}
+
+fn certs_from(pem: &str) -> Result<Vec<CertificateDer<'static>>, HttpTlsError> {
+    let dir = TempDir::new().unwrap();
+    read_certs(&write_pem(&dir, "server.pem", pem.as_bytes()))
+}
+
+#[test]
+fn read_key_accepts_each_pem_shape() {
+    let pkcs8 = || PrivateKeyDer::Pkcs8(b"ABC".to_vec().into());
+    let pkcs1 = || PrivateKeyDer::Pkcs1(b"ABC".to_vec().into());
+    let sec1 = || PrivateKeyDer::Sec1(b"ABC".to_vec().into());
+    let key = block("PRIVATE KEY", "QUJD");
+
+    let cases = [
+        ("PKCS#8", key.clone(), pkcs8()),
+        ("PKCS#1", block("RSA PRIVATE KEY", "QUJD"), pkcs1()),
+        ("SEC1", block("EC PRIVATE KEY", "QUJD"), sec1()),
+        ("body on two lines", block("PRIVATE KEY", "QU\nJD"), pkcs8()),
+        ("CRLF line ends", key.replace('\n', "\r\n"), pkcs8()),
+        ("no final newline", key.trim_end().to_string(), pkcs8()),
+        ("text around the block", format!("Bag Attributes\n{key}trailing text\n"), pkcs8()),
+        ("certificate first", block("CERTIFICATE", "REVG") + &key, pkcs8()),
+        (
+            "EC parameters first",
+            block("EC PARAMETERS", "REVG") + &block("EC PRIVATE KEY", "QUJD"),
+            sec1(),
+        ),
+        ("encrypted key first", block("ENCRYPTED PRIVATE KEY", "REVG") + &key, pkcs8()),
+        ("the first of two keys", key.clone() + &block("RSA PRIVATE KEY", "REVG"), pkcs8()),
+    ];
+    for (name, pem, want) in cases {
+        assert_eq!(key_from(&pem).expect(name), want, "{name}");
+    }
+}
+
+#[test]
+fn read_key_rejects_input_without_a_usable_key() {
+    let cases = [
+        ("empty file", String::new()),
+        ("text only", "not a pem file at all\n".to_string()),
+        ("certificate only", block("CERTIFICATE", "QUJD")),
+        ("encrypted PKCS#8", block("ENCRYPTED PRIVATE KEY", "QUJD")),
+        ("OpenSSH key", block("OPENSSH PRIVATE KEY", "QUJD")),
+        ("lower-case label", block("private key", "QUJD")),
+    ];
+    for (name, pem) in cases {
+        let err = key_from(&pem).expect_err(name);
+        assert!(matches!(err, HttpTlsError::NoPrivateKey(_)), "{name}: {err:?}");
+    }
+}
+
+#[test]
+fn read_key_rejects_malformed_pem() {
+    let key = block("PRIVATE KEY", "QUJD");
+    let cases = [
+        ("bad base64", block("PRIVATE KEY", "QU!D")),
+        ("no END line", key.replace("-----END PRIVATE KEY-----\n", "")),
+        ("END of another label", key.replace("END PRIVATE", "END EC PRIVATE")),
+        ("short BEGIN line", key.replace("KEY-----\nQUJD", "KEY---\nQUJD")),
+        ("bad certificate before the key", block("CERTIFICATE", "QU!D") + &key),
+    ];
+    for (name, pem) in cases {
+        let err = key_from(&pem).expect_err(name);
+        assert!(matches!(err, HttpTlsError::Pem(..)), "{name}: {err:?}");
+    }
+}
+
+#[test]
+fn read_certs_accepts_each_pem_shape() {
+    let (a, b) = (block("CERTIFICATE", "QUJD"), block("CERTIFICATE", "REVG"));
+    let key = block("PRIVATE KEY", "QUJD");
+    let (one, chain): (&[&[u8]], &[&[u8]]) = (&[b"ABC"], &[b"ABC", b"DEF"]);
+
+    let cases = [
+        ("one certificate", a.clone(), one),
+        ("a chain keeps its order", format!("{a}{b}"), chain),
+        ("text around the blocks", format!("subject=a\n{a}subject=b\n{b}end\n"), chain),
+        ("a key between certificates", format!("{a}{key}{b}"), chain),
+        ("CRLF line ends", format!("{a}{b}").replace('\n', "\r\n"), chain),
+        ("no final newline", a.trim_end().to_string(), one),
+    ];
+    for (name, pem, want) in cases {
+        let got = certs_from(&pem).expect(name);
+        assert_eq!(got.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), want, "{name}");
+    }
+}
+
+#[test]
+fn read_certs_rejects_input_without_certificates() {
+    let cases = [
+        ("empty file", String::new()),
+        ("key only", block("PRIVATE KEY", "QUJD")),
+        ("OpenSSL trusted certificate", block("TRUSTED CERTIFICATE", "QUJD")),
+    ];
+    for (name, pem) in cases {
+        let err = certs_from(&pem).expect_err(name);
+        assert!(matches!(err, HttpTlsError::NoCertificates(_)), "{name}: {err:?}");
+    }
+}
+
+#[test]
+fn read_certs_rejects_a_chain_with_one_malformed_block() {
+    let good = block("CERTIFICATE", "QUJD");
+    let cases = [
+        ("bad base64", block("CERTIFICATE", "QU!D")),
+        ("no END line", "-----BEGIN CERTIFICATE-----\nQUJD\n".to_string()),
+        ("short BEGIN line", good.replace("CERTIFICATE-----\nQUJD", "CERTIFICATE---\nQUJD")),
+        ("bad key", block("PRIVATE KEY", "QU!D")),
+    ];
+    for (name, bad) in cases {
+        let err = certs_from(&(good.clone() + &bad)).expect_err(name);
+        assert!(matches!(err, HttpTlsError::Pem(..)), "{name}: {err:?}");
+    }
+}
+
+#[test]
+fn malformed_pem_error_names_the_path_and_the_fault() {
+    let cases = [
+        ("-----BEGIN CERTIFICATE-----\nQUJD\n", "the CERTIFICATE section has no END line"),
+        ("-----BEGIN OTHER-----\nQUJD\n", "a section has no END line"),
+        ("-----BEGIN CERTIFICATE---\n", "a BEGIN line is malformed"),
+        (&block("CERTIFICATE", "QU!D"), "a section is not valid base64"),
+    ];
+    for (pem, fault) in cases {
+        let msg = certs_from(pem).unwrap_err().to_string();
+        assert!(msg.contains("server.pem") && msg.ends_with(fault), "{msg}");
+    }
+}
+
+/// Every text an error can put in a log: `Display` and `Debug` of each level
+/// of its source chain.
+fn error_texts(err: &HttpTlsError) -> String {
+    let mut texts = String::new();
+    let mut level: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = level {
+        texts += &format!("{e}\n{e:?}\n{e:#?}\n");
+        level = e.source();
+    }
+    texts
+}
+
+#[test]
+fn tls_errors_never_contain_key_material() {
+    install_crypto_provider();
+    let (cert, key, ca) = server_pems();
+    let key = String::from_utf8(key).unwrap();
+    let body: String = key.lines().filter(|line| !line.starts_with("-----")).collect();
+    let end = key.find("-----END").expect("an END line");
+    let shapes = [
+        ("as generated", key.clone()),
+        ("one line", key.replace('\n', "")),
+        ("no newline after BEGIN", key.replacen("KEY-----\n", "KEY-----", 1)),
+        ("no END line", key[..end].to_string()),
+        ("no END line, one line", key[..end].replace('\n', "")),
+        ("bad base64", key.replacen("KEY-----\n", "KEY-----\n!", 1)),
+        ("certificate label", key.replace("PRIVATE KEY", "CERTIFICATE")),
+    ];
+    let dir = TempDir::new().unwrap();
+    let (cert, ca) = (write_pem(&dir, "cert.pem", &cert), write_pem(&dir, "ca.pem", &ca));
+    let good_key = write_pem(&dir, "good.key", key.as_bytes());
+
+    let mut errors = 0;
+    for (shape, pem) in shapes {
+        let bad = write_pem(&dir, "bad.pem", pem.as_bytes());
+        for (role, paths) in [
+            ("key", [&cert, &bad, &ca]),
+            ("certificate", [&bad, &good_key, &ca]),
+            ("CA", [&cert, &good_key, &bad]),
+        ] {
+            let [cert, key, ca] = paths;
+            let Err(err) = load_server_config(cert, key, ca, HttpTlsMode::Mtls) else { continue };
+            errors += 1;
+            let texts = error_texts(&err);
+            for piece in body.as_bytes().windows(8) {
+                let text = std::str::from_utf8(piece).unwrap();
+                let bytes = format!("{piece:?}");
+                assert!(
+                    !texts.contains(text) && !texts.contains(bytes.trim_matches(['[', ']'])),
+                    "{shape} as the {role}: the error text contains key material"
+                );
+            }
+        }
+    }
+    assert_eq!(errors, 20, "only the generated key in the key role loads");
 }
 
 #[test]

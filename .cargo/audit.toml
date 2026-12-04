@@ -20,13 +20,10 @@ ignore = [
     # Review by 2027-01-26.
     "RUSTSEC-2024-0436",
 
-    # rustls-pemfile: unmaintained. Reachable in production on two paths:
-    # - tonic 0.12 (grpc-signer, signer-proto, signer-server, telemetry). The
-    #   move away from it is blocked until the workspace moves to tonic 0.13+.
-    #   Do not bump tonic only for this advisory.
-    # - Direct calls in crates/signer-server/src/http_api/tls_config/mod.rs. The
-    #   PemObject API of rustls-pki-types can replace them now. A follow-up
-    #   issue tracks that change.
+    # rustls-pemfile: unmaintained. Reachable in production only through tonic
+    # 0.12 (grpc-signer, signer-proto, signer-server, telemetry). The move away
+    # from it is blocked until the workspace moves to tonic 0.13+ (#818).
+    # Do not bump tonic only for this advisory.
     # Review by 2027-01-26.
     "RUSTSEC-2025-0134",
 
@@ -44,7 +41,8 @@ ignore = [
     # Cargo.lock: the vsss-rs `bigint` feature is off. bls12_381_plus does its
     # Scalar arithmetic with its own u64 limb code. It uses crypto-bigint types
     # only to convert and encode values. blst makes the DVT partial signatures
-    # and combines them.
+    # and combines them. split-key does Shamir on the master secret with
+    # bls12_381_plus limb code. Check again if bls12_381_plus changes.
     # Review by 2027-01-26.
     "RUSTSEC-2026-0387",
 

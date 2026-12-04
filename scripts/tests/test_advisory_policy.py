@@ -77,10 +77,12 @@ def _review_date(path: Path, advisory_id: str) -> date:
     return date.fromisoformat(review.group(1))
 
 
-def test_every_ignore_has_a_review_date_in_both_files():
-    for path in (AUDIT_TOML, DENY_TOML):
-        for advisory_id in _ignore_ids(path):
-            _review_date(path, advisory_id)
+def _review_dates(path: Path) -> dict[str, date]:
+    return {advisory_id: _review_date(path, advisory_id) for advisory_id in _ignore_ids(path)}
+
+
+def test_every_ignore_has_the_same_review_date_in_both_files():
+    assert _review_dates(AUDIT_TOML) == _review_dates(DENY_TOML)
 
 
 # Issue #1029 AC3: these ignores must stay in both files until their review date.
@@ -125,6 +127,15 @@ def _job_with_run(workflow: dict, command: str) -> tuple[list[dict], int]:
         if index is not None:
             return steps, index
     raise AssertionError(f"no CI step runs `{command}`")
+
+
+def test_ci_fails_when_cargo_deny_or_cargo_audit_fails():
+    workflow = yaml.safe_load(CI_YML.read_text())
+    for command in ("cargo audit", DENY_RUN):
+        steps, index = _job_with_run(workflow, command)
+        job = next(job for job in workflow["jobs"].values() if job.get("steps") is steps)
+        for part in (job, steps[index]):
+            assert "continue-on-error" not in part, f"`{command}` can fail without a red job"
 
 
 def test_ci_runs_cargo_deny_where_it_runs_cargo_audit():

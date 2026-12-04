@@ -8,7 +8,9 @@ use axum::routing::get;
 use axum::Extension;
 use axum::Router;
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::{
+    pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
+};
 use rustls::ClientConfig;
 use rustls::RootCertStore;
 use rvc_test_support::{TestPki, TestPkiParams};
@@ -246,7 +248,7 @@ async fn server_tls_only_no_cert_yields_default_cn() {
 
 /// A client config trusting `ca_pem` (to validate the server cert), no client cert.
 fn client_trusting(ca_pem: &[u8]) -> Arc<ClientConfig> {
-    let ca = rustls_pemfile::certs(&mut &ca_pem[..]).next().unwrap().unwrap();
+    let ca = CertificateDer::from_pem_slice(ca_pem).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca).unwrap();
     Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
