@@ -72,6 +72,10 @@ VALIDATOR_CONTAINER="${CONTAINER_PREFIX}-validator"
 RVC_CONTAINER="${CONTAINER_PREFIX}-rvc"
 DOCKER_NETWORK="${CONTAINER_PREFIX}-network"
 LAUNCH_MODE="${LAUNCH_MODE:-native}"
+# off: rvc holds its keys. basic or dvt: signer.sh holds them.
+SIGNER="${SIGNER:-off}"
+SIGNER_GRPC_PORT="${SIGNER_GRPC_PORT:-50061}"
+SIGNER_METRICS_PORT="${SIGNER_METRICS_PORT:-9111}"
 
 FORCE="${FORCE:-0}"
 INTERACTIVE="${INTERACTIVE:-0}"
@@ -84,7 +88,7 @@ export DOCKER CURL DEVNET_STAGE_DIR VALIDATOR_PERF DEVNET_REPORT DEVNET_GLOAS
 export DATA_DIR RUNS_DIR
 export JWT_DIR EL_DATA_DIR CL_DATA_DIR GENESIS_DIR KEYS_DIR RVC_DIR
 export CONTAINER_PREFIX GETH_CONTAINER BEACON_CONTAINER VALIDATOR_CONTAINER RVC_CONTAINER DOCKER_NETWORK
-export LAUNCH_MODE
+export LAUNCH_MODE SIGNER SIGNER_GRPC_PORT SIGNER_METRICS_PORT
 export FORCE INTERACTIVE DRY_RUN PROFILE RUN_DIR
 
 _mode_octal() {
@@ -275,6 +279,25 @@ require_chain_1337() {
     if [[ "${CHAIN_ID:-}" != "1337" ]]; then
         die_usage "CHAIN_ID must be 1337 (got ${CHAIN_ID:-unset})"
     fi
+}
+
+require_signer_mode() {
+    local name port
+    case "$SIGNER" in
+        off) return 0 ;;
+        basic | dvt) ;;
+        *) die_usage "unknown SIGNER: ${SIGNER} (expected off|basic|dvt)" ;;
+    esac
+    if [[ "$LAUNCH_MODE" != "native" ]]; then
+        die_usage "SIGNER=${SIGNER} needs a native rvc (no --docker)"
+    fi
+    for name in SIGNER_GRPC_PORT SIGNER_METRICS_PORT; do
+        port="${!name}"
+        # The three dvt nodes use the port and the next two.
+        if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65533)); then
+            die_usage "${name} must be a port number from 1 to 65533 (got ${port})"
+        fi
+    done
 }
 
 resolve_run_dir() {
@@ -756,7 +779,7 @@ _pid_args0() {
 _basename_is_rvc() {
     local s="${1:-}"
     s="${s##*/}"
-    [[ "$s" == "rvc" ]]
+    [[ "$s" == "rvc" || "$s" == "rvc-signer" ]]
 }
 
 _pid_is_rvc() {
@@ -766,7 +789,100 @@ _pid_is_rvc() {
     return 1
 }
 
-# TERM, poll <= 10s, KILL. Stale (dead or comm/args basename != rvc): skip, no signal.
+# True iff the process runs with this config.toml. The OS can give the PID of a
+# stopped rvc to the rvc of another run.
+_pid_runs_config() {
+    ARGS="$(ps -ww -p "$1" -o args= 2>/dev/null || true)" CONFIG="$2" python3 -c '
+import os, sys
+args, config = os.environ["ARGS"], os.environ["CONFIG"]
+real = os.path.realpath(config)
+found = f" {config} " in f" {args} " or any(os.path.realpath(a) == real for a in args.split())
+sys.exit(not found)'
+}
+
+# True iff pid is the process listening on the TCP port.
+_pid_owns_port() {
+    CHECK_PID="$1" CHECK_PORT="$2" python3 - <<'PY'
+import os, subprocess, sys
+
+pid = int(os.environ["CHECK_PID"])
+port = int(os.environ["CHECK_PORT"])
+pids = set()
+
+try:
+    out = subprocess.check_output(
+        ["lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"],
+        stderr=subprocess.DEVNULL,
+    )
+    for tok in out.decode("utf-8", "replace").split():
+        if tok.isdigit():
+            pids.add(int(tok))
+except (OSError, subprocess.CalledProcessError):
+    pass
+
+if pid not in pids:
+    hex_port = "%04X" % port
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = open(table, encoding="utf-8").read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) < 10 or cols[3] != "0A":
+                continue
+            local = cols[1]
+            if ":" not in local:
+                continue
+            if local.rsplit(":", 1)[-1].upper() == hex_port:
+                inodes.add(cols[9])
+    if inodes:
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                fd_dir = "/proc/%s/fd" % name
+                try:
+                    fds = os.listdir(fd_dir)
+                except OSError:
+                    continue
+                for fd in fds:
+                    try:
+                        tgt = os.readlink(os.path.join(fd_dir, fd))
+                    except OSError:
+                        continue
+                    if tgt.startswith("socket:[") and tgt[8:-1] in inodes:
+                        pids.add(int(name))
+        except OSError:
+            pass
+
+if pid in pids:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# Stop the signers of this data dir. One that stays alive still holds its keys.
+stop_signers() {
+    local pidfile
+    for pidfile in "${DATA_DIR}"/signer/node-*/signer.pid; do
+        [[ -e "$pidfile" || -L "$pidfile" ]] || continue
+        stop_rvc "$pidfile"
+        if [[ -e "$pidfile" || -L "$pidfile" ]]; then
+            die_infra "cannot stop the signer of ${pidfile}"
+        fi
+    done
+}
+
+# EXIT trap of signer.sh and attach-rvc.sh.
+_stop_signers_on_failure() {
+    if [[ $? -ne 0 ]]; then
+        (stop_signers) || true
+    fi
+}
+
+# TERM, poll <= 10s, KILL. Stale (dead, not rvc, or of another run): skip, no signal.
 stop_rvc() {
     local pidfile="${1:-}"
     local pid="" comm="" end
@@ -806,6 +922,12 @@ stop_rvc() {
     comm="$(_pid_comm "$pid")"
     if ! _pid_is_rvc "$pid"; then
         log_info "skip pid ${pid}: comm=${comm:-unknown} is not rvc"
+        rm -f -- "$pidfile" || true
+        return 0
+    fi
+    # The config.toml of a process is next to its pidfile.
+    if ! _pid_runs_config "$pid" "$(dirname -- "$pidfile")/config.toml"; then
+        log_info "skip pid ${pid}: it is the rvc of another run"
         rm -f -- "$pidfile" || true
         return 0
     fi
@@ -1768,6 +1890,15 @@ gloas_config_toml() {
     ' || die_infra "failed to read the Gloas values from the BN spec"
 }
 
+# [grpc_signer] of rvc, for the keys that signer.sh holds.
+signer_config_toml() {
+    local tls="${DATA_DIR}/signer/tls"
+    printf '\n[grpc_signer]\n'
+    printf 'url = "https://127.0.0.1:%s"\n' "$SIGNER_GRPC_PORT"
+    printf 'tls_cert = "%s"\ntls_key = "%s"\ntls_ca_cert = "%s"\n' \
+        "${tls}/rvc.pem" "${tls}/rvc.key" "${tls}/ca.pem"
+}
+
 render_rvc_config() {
     local genesis_json genesis_time genesis_validators_root
     local doppelganger_toml src_pw dest_pw config_out validators_out tmpl_dir
@@ -1825,6 +1956,10 @@ render_rvc_config() {
             ;;
     esac
 
+    if [[ "$SIGNER" != "off" ]]; then
+        keystore_path="${RVC_DIR}/no-keys"
+    fi
+
     _render_reset
     _render_set BEACON_URL "$beacon_url"
     _render_set KEYSTORE_PATH "$keystore_path"
@@ -1845,6 +1980,16 @@ render_rvc_config() {
         die_usage "refusing symlink rvc dir: ${RVC_DIR}"
     fi
     chmod 700 "$RVC_DIR" || die_infra "failed to chmod ${RVC_DIR}"
+    if [[ "$SIGNER" != "off" ]]; then
+        if [[ -L "$keystore_path" ]]; then
+            die_usage "refusing symlink: ${keystore_path}"
+        fi
+        mkdir -p -- "$keystore_path" || die_infra "cannot create ${keystore_path}"
+        # rvc keeps its own .rvc.* state files here.
+        if [[ -n "$(find "$keystore_path" -mindepth 1 ! -name '.rvc.*')" ]]; then
+            die_usage "${keystore_path} must hold no keys, because rvc-signer holds them"
+        fi
+    fi
 
     _copy_600 "$src_pw" "$dest_pw"
     _assert_password_keys_match_keystores "$dest_pw" "${KEYS_DIR}/rvc"
@@ -1852,6 +1997,9 @@ render_rvc_config() {
     render_template "${tmpl_dir}/config.toml" "$config_out"
     if [[ "$PROFILE" == "gloas" ]]; then
         bn_spec_json | gloas_config_toml >>"$config_out"
+    fi
+    if [[ "$SIGNER" != "off" ]]; then
+        signer_config_toml >>"$config_out"
     fi
     render_template "${tmpl_dir}/validators.toml" "$validators_out"
     chmod 600 "$config_out" "$validators_out" "$dest_pw"

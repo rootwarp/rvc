@@ -93,10 +93,11 @@ purge_data_dir() {
         log_info "skip data dir: ${data} absent"
         return 0
     fi
-    pidfile="${data}/rvc/rvc.pid"
-    if [[ -f "$pidfile" && ! -L "$pidfile" ]]; then
-        stop_rvc "$pidfile"
-    fi
+    for pidfile in "${data}/rvc/rvc.pid" "${data}"/signer/node-*/signer.pid; do
+        if [[ -f "$pidfile" && ! -L "$pidfile" ]]; then
+            stop_rvc "$pidfile"
+        fi
+    done
     log_info "purging data dir ${data}"
     rm -rf -- "$data" || true
 }

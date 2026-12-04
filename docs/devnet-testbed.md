@@ -316,6 +316,23 @@ Missing `target/release/rvc` → usage **2** naming `cargo build --release`, **b
 
 `attach-rvc.sh` copies the `[fork_schedule]` and `[timing]` values of RVC from the beacon node. `report.sh` writes `gloas.json` and the gate `gloas_fork` of `verdict.json`. The gate covers the attestations, sync committee messages and proposals on each side of the activation. It also covers the payload attestations, the slashable events and the restarts of RVC. A failed check gives exit code **4**.
 
+## Signer modes
+
+`SIGNER` moves the keys of RVC into local `rvc-signer` processes. RVC then has no local key, and it connects over gRPC with mTLS. The mode works with each profile, but not with `--docker`.
+
+| `SIGNER` | Processes |
+|----------|-----------|
+| `off` (default) | None. RVC holds its keys. |
+| `basic` | One `rvc-signer` that holds each key. |
+| `dvt` | Three `rvc-signer` nodes that hold the key shares, with threshold 2. They sign no duty until #1127 is fixed. |
+
+```bash
+cargo build --release -p rvc-signer-bin --features dvt
+SIGNER=basic scripts/devnet/run.sh --profile gloas < /dev/null
+```
+
+`attach-rvc.sh` starts `signer.sh`, which makes the certificates, the passwords and the shares under `data/signer/`. The log of each node is `data/signer/node-<i>/signer.log`. `SIGNER_GRPC_PORT` (50061) and `SIGNER_METRICS_PORT` (9111) are the ports of the first node. `rvc.json` records the mode. `down.sh` stops the processes and deletes `data/signer/`, also without `--data`.
+
 ## Safe profile
 
 `--profile safe` is the DN-18 path that proves the Phase 2 key split (DN-5) with doppelganger detection **on**. `resolve_profile` in `lib/common.sh` is the only producer of the four values; `03-chain.sh` / `attach-rvc.sh` / `soak.sh` / `report.sh` consume the variables, never `REPORT_FAIL_UNDER` and never the raw `--profile` flag.

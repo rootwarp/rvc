@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 DOWN = Path(__file__).resolve().parents[1] / "devnet" / "down.sh"
 COMMON = Path(__file__).resolve().parents[1] / "devnet" / "lib" / "common.sh"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "inventory__partial.json"
@@ -318,9 +320,9 @@ def wait_alive(pid: int, timeout: float = 2.0) -> None:
     raise AssertionError(f"pid {pid} never started")
 
 
-def spawn_sleep() -> subprocess.Popen[bytes]:
+def spawn_sleep(*argv: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
-        ["sleep", "300"],
+        [sys.executable, "-c", "import time; time.sleep(300)", *argv],
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -343,7 +345,7 @@ def spawn_standin(tmp_path: Path, db: Path, mark: Path) -> subprocess.Popen[byte
         encoding="utf-8",
     )
     return subprocess.Popen(
-        [sys.executable, str(script), str(db), str(mark)],
+        [sys.executable, str(script), str(db), str(mark), str(db.parent / "config.toml")],
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -612,7 +614,7 @@ def test_down_sh_matches_rvc_comm_basename(tmp_path: Path):
     plant_partial_inventory(run_dir, data_dir)
     bin_dir, ps_map = write_ps_stub(tmp_path)
     write_docker_stub(tmp_path, containers=["eth-devnet-geth"], networks=[])
-    child = spawn_sleep()
+    child = spawn_sleep("start", "-c", str(pidfile.parent / "config.toml"))
     try:
         wait_alive(child.pid)
         pidfile.write_text(f"{child.pid}\n", encoding="utf-8")
@@ -629,6 +631,35 @@ def test_down_sh_matches_rvc_comm_basename(tmp_path: Path):
         assert not pid_alive(child.pid)
         assert "stopping rvc pid" in proc.stderr
         assert not pidfile.exists()
+    finally:
+        kill_pid(child.pid)
+        child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("comm", ["rvc", "rvc-signer"])
+def test_down_sh_leaves_the_rvc_of_another_run(tmp_path: Path, comm: str):
+    data_dir = tmp_path / "data"
+    run_dir = tmp_path / "run"
+    _el, _db, pidfile, _vc_db = plant_data_tree(data_dir)
+    plant_partial_inventory(run_dir, data_dir)
+    bin_dir, ps_map = write_ps_stub(tmp_path)
+    write_docker_stub(tmp_path, containers=["eth-devnet-geth"], networks=[])
+    child = spawn_sleep("start", "-c", str(tmp_path / "other" / "rvc" / "config.toml"))
+    try:
+        wait_alive(child.pid)
+        pidfile.write_text(f"{child.pid}\n", encoding="utf-8")
+        map_ps_comm(ps_map, child.pid, comm)
+        proc, _ = run_down(
+            tmp_path,
+            ["--run-dir", str(run_dir)],
+            docker=tmp_path / "docker",
+            log=tmp_path / "docker.log",
+            bin_dir=bin_dir,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert_no_secret(proc)
+        assert pid_alive(child.pid)
+        assert "stopping rvc pid" not in proc.stderr
     finally:
         kill_pid(child.pid)
         child.wait(timeout=2)

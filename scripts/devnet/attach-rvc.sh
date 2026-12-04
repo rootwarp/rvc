@@ -522,67 +522,7 @@ _probe_bn() {
 
 # True iff pid is the process listening on RVC_METRICS_PORT (binds /health to us).
 _health_owned_by_pid() {
-    local pid="${1:-}"
-    _pid_alive "$pid" || return 1
-    CHECK_PID="$pid" CHECK_PORT="${RVC_METRICS_PORT}" python3 - <<'PY'
-import os, subprocess, sys
-
-pid = int(os.environ["CHECK_PID"])
-port = int(os.environ["CHECK_PORT"])
-pids = set()
-
-try:
-    out = subprocess.check_output(
-        ["lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"],
-        stderr=subprocess.DEVNULL,
-    )
-    for tok in out.decode("utf-8", "replace").split():
-        if tok.isdigit():
-            pids.add(int(tok))
-except (OSError, subprocess.CalledProcessError):
-    pass
-
-if pid not in pids:
-    hex_port = "%04X" % port
-    inodes = set()
-    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-        try:
-            lines = open(table, encoding="utf-8").read().splitlines()[1:]
-        except OSError:
-            continue
-        for line in lines:
-            cols = line.split()
-            if len(cols) < 10 or cols[3] != "0A":
-                continue
-            local = cols[1]
-            if ":" not in local:
-                continue
-            if local.rsplit(":", 1)[-1].upper() == hex_port:
-                inodes.add(cols[9])
-    if inodes:
-        try:
-            for name in os.listdir("/proc"):
-                if not name.isdigit():
-                    continue
-                fd_dir = "/proc/%s/fd" % name
-                try:
-                    fds = os.listdir(fd_dir)
-                except OSError:
-                    continue
-                for fd in fds:
-                    try:
-                        tgt = os.readlink(os.path.join(fd_dir, fd))
-                    except OSError:
-                        continue
-                    if tgt.startswith("socket:[") and tgt[8:-1] in inodes:
-                        pids.add(int(name))
-        except OSError:
-            pass
-
-if pid in pids:
-    raise SystemExit(0)
-raise SystemExit(1)
-PY
+    _pid_alive "${1:-}" && _pid_owns_port "$1" "$RVC_METRICS_PORT"
 }
 
 _native_rvc_attached() {
@@ -862,6 +802,8 @@ doc = {
     "pubkeys": pubkeys,
     "config_path": os.environ["RVC_JSON_CONFIG"],
 }
+if os.environ["SIGNER"] != "off":
+    doc["signer"] = os.environ["SIGNER"]
 if os.environ.get("RVC_JSON_LAUNCH") == "docker":
     doc["launch_mode"] = "docker"
     cid = os.environ.get("RVC_JSON_CONTAINER") or ""
@@ -932,6 +874,7 @@ main() {
     require_cmd jq
     require_cmd "$CURL"
     resolve_profile "${PROFILE:-fast}"
+    require_signer_mode
     if [[ "${LAUNCH_MODE}" == "docker" ]]; then
         require_cmd "$DOCKER"
     else
@@ -957,6 +900,13 @@ main() {
         return 0
     fi
 
+    # One key must never be in two places: rvc and rvc-signer do not run with the same keys.
+    stop_signers
+    if [[ "$SIGNER" != "off" ]]; then
+        _kill_rvc
+        trap _stop_signers_on_failure EXIT
+        "${SCRIPT_DIR}/signer.sh" --run-dir "$RUN_DIR" --data-dir "$DATA_DIR" --profile "$PROFILE"
+    fi
     render_rvc_config
     # ADR-009: inventory the pidfile path and slashing DB before spawn fills them.
     _inventory_attach_rows
@@ -979,6 +929,12 @@ main() {
             _fail_timeout
         fi
         disown "$RVC_PID" 2>/dev/null || true
+    fi
+    if [[ "$SIGNER" != "off" ]] && ! grep -qE \
+        "gRPC remote signer connected.* key_count=${RVC_KEYS}( |\$)" "${RVC_DIR}/rvc.log"; then
+        _kill_rvc
+        _copy_rvc_log
+        die_notready "rvc did not connect to the signer with its ${RVC_KEYS} keys; see $(resolve_run_dir)/logs/rvc.log"
     fi
     write_rvc_json
     _copy_run_tomls

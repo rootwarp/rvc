@@ -929,6 +929,10 @@ main() {
         die_usage "--profile is required (fast|safe|gloas)"
     fi
     resolve_profile "$PROFILE"
+    (
+        [[ "$DOCKER_ATTACH" != "1" ]] || export LAUNCH_MODE=docker
+        require_signer_mode
+    )
     _require_epochs_flag
     if [[ ${#_CLI_FAIL_UNDER[@]} -gt 0 ]]; then
         joined=""
