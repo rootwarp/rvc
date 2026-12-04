@@ -25,8 +25,8 @@ pub(crate) type SelectionProofKey = (Slot, [u8; 48]);
 /// Why [`SelectionProofCache::get_or_sign`] did not return a proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelectionProofError<E> {
-    /// The slot is below the eviction cutoff and no live owner had a proof for it. Nothing was
-    /// signed.
+    /// The slot is below the eviction cutoff and no live owner had a proof for it. This caller did
+    /// not start a new sign. The remote request of an earlier owner can have completed.
     Evicted { slot: Slot },
     /// This caller owned the key and its sign closure failed.
     Sign(E),
@@ -52,7 +52,13 @@ pub(crate) struct SelectionProofCache {
     waiter_registrations: AtomicUsize,
     #[cfg(test)]
     lookups: AtomicUsize,
+    #[cfg(test)]
+    before_sign: Mutex<Option<BeforeSign>>,
 }
+
+/// Runs one time, after the next owner is admitted and before it starts its sign.
+#[cfg(test)]
+type BeforeSign = Box<dyn FnOnce(&SelectionProofCache) + Send>;
 
 enum Claim<'a> {
     Ready(Signature),
@@ -95,6 +101,8 @@ impl SelectionProofCache {
                 }
             }
         };
+        #[cfg(test)]
+        self.run_before_sign();
         let proof = sign().await.map_err(SelectionProofError::Sign)?;
         guard.complete(&proof);
         Ok(proof)
@@ -207,6 +215,13 @@ impl SelectionProofCache {
         self.entries.lock().map.keys().map(|(slot, _)| *slot).collect()
     }
 
+    fn run_before_sign(&self) {
+        let hook = self.before_sign.lock().take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
     /// Number of `get_or_sign` calls.
     pub(crate) fn lookups(&self) -> usize {
         self.lookups.load(Ordering::SeqCst)
@@ -216,7 +231,8 @@ impl SelectionProofCache {
 /// Test harness for the cache protocol. W4-E8a2 and W4-E8a3 use it too.
 ///
 /// The harness only counts. It never orders the tasks that it observes. Every wait is a bounded
-/// `yield_now` loop, so a wrong design gives a failed assertion and not a hang.
+/// `yield_now` loop. Thus a wrong design whose tasks yield gives a failed assertion and not a hang.
+/// A task that spins or blocks its thread without a yield is outside this claim.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::collections::HashMap;
@@ -583,8 +599,11 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Wake};
 
+    use parking_lot::Mutex;
     use tokio::sync::watch;
 
     use super::test_support::{
@@ -605,7 +624,10 @@ mod tests {
     }
 
     async fn hold_owner(sign_fails: bool) -> HeldOwner {
-        let cache = Arc::new(SelectionProofCache::default());
+        hold_owner_in(Arc::default(), sign_fails).await
+    }
+
+    async fn hold_owner_in(cache: Arc<SelectionProofCache>, sign_fails: bool) -> HeldOwner {
         let gate = Gate::new();
         let probe = SignProbe::new(&gate);
         let owner = if sign_fails {
@@ -701,6 +723,59 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_owner_with_two_waiters_gives_one_new_sign() {
+        let held = hold_owner(false).await;
+        let waiters = [start_waiter(&held).await, start_waiter(&held).await];
+        let HeldOwner { cache, gate, probe, owner } = held;
+
+        assert!(abort_bounded(owner).await, "the aborted owner ends as cancelled");
+        let replaced = wait_until(|| probe.calls() == 2 && cache.waiter_registrations() == 3).await;
+        gate.open();
+        assert!(replaced, "one waiter must sign, and the other must wait for it");
+        assert_eq!(join_bounded(&waiters).await, 0, "both waiters finish");
+
+        for waiter in waiters {
+            assert_eq!(finished_output(waiter).await, Some(Ok(probe.proof())));
+        }
+        assert_eq!(probe.calls(), 2, "only one replacement sign starts");
+        assert_eq!(cache.in_flight_len(), 0);
+        assert_eq!(cache.len(), 1);
+    }
+
+    /// Records on each wake if the cache mutex is free.
+    struct LockProbe {
+        cache: Arc<SelectionProofCache>,
+        free: Mutex<Vec<bool>>,
+    }
+
+    impl Wake for LockProbe {
+        fn wake(self: Arc<Self>) {
+            let free = self.cache.entries.try_lock().is_some();
+            self.free.lock().push(free);
+        }
+    }
+
+    #[test]
+    fn the_cache_mutex_is_free_while_the_proof_is_published() {
+        let cache = Arc::new(SelectionProofCache::default());
+        let Claim::Owner(owner) = cache.claim(KEY) else {
+            panic!("the first claim is the owner");
+        };
+        let probe = Arc::new(LockProbe { cache: Arc::clone(&cache), free: Mutex::default() });
+        let waker = Arc::clone(&probe).into();
+        let mut context = Context::from_waker(&waker);
+        let mut waiter =
+            Box::pin(cache.get_or_sign(KEY, || std::future::ready(Err::<_, _>(ProbeError))));
+        assert!(waiter.as_mut().poll(&mut context).is_pending(), "the waiter waits for the owner");
+
+        let proof = signer::mock_sig(b"published");
+        owner.complete(&proof);
+
+        assert_eq!(*probe.free.lock(), [true], "the publish wakes the waiter without the mutex");
+        assert_eq!(waiter.as_mut().poll(&mut context), Poll::Ready(Ok(proof)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn failed_owner_leaves_no_poisoned_entry() {
         let lone = Arc::new(SelectionProofCache::default());
         let gate = Gate::new();
@@ -749,6 +824,26 @@ mod tests {
         assert_eq!(probe.calls(), 1);
         assert_eq!(cache.len(), 0, "an evicted owner does not insert its proof again");
         assert_eq!(cache.in_flight_len(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn owner_admitted_before_an_eviction_can_still_start_its_sign() {
+        let cache = Arc::new(SelectionProofCache::default());
+        let evict = |cache: &SelectionProofCache| cache.evict_before(KEY.0 + 1);
+        *cache.before_sign.lock() = Some(Box::new(evict));
+        let held = hold_owner_in(cache, false).await;
+        let waiter = start_waiter(&held).await;
+        let HeldOwner { cache, gate, probe, owner } = held;
+
+        gate.open();
+        let handles = [owner, waiter];
+        assert_eq!(join_bounded(&handles).await, 0, "every caller finishes");
+        let [owner, waiter] = handles;
+
+        assert_eq!(finished_output(owner).await, Some(Ok(probe.proof())));
+        assert_eq!(finished_output(waiter).await, Some(Ok(probe.proof())));
+        assert_eq!(probe.calls(), 1, "only the admitted owner signs");
+        assert_eq!(cache.len(), 0, "the proof of an evicted slot stays out of the cache");
     }
 
     #[tokio::test(flavor = "current_thread")]
