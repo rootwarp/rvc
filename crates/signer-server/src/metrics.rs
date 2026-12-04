@@ -343,8 +343,8 @@ pub fn record_sign(
 /// oversized request head gets `400`. The listener reads the request head
 /// before it answers. Each connection runs in its own task, at most 16 at a
 /// time. When 16 are open, a new connection evicts the oldest one that has no
-/// complete request head. A 2 s limit covers the head read and the response
-/// write together.
+/// complete request head, or else one with a stalled response. A 2 s limit
+/// covers the head read and the response write together.
 ///
 /// # Errors
 /// Returns an error if the bind fails.
@@ -372,53 +372,71 @@ const MAX_METRICS_CONNECTIONS: usize = 16;
 /// Time limit for one connection: the request head read and the response write.
 const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Time that a response write can take before a new connection can evict it.
+const WRITE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Limits of the metrics listener. Tests use smaller values.
 struct ConnectionLimits {
     max_connections: usize,
     connection_timeout: std::time::Duration,
+    write_grace: std::time::Duration,
 }
 
 impl Default for ConnectionLimits {
     fn default() -> Self {
-        Self { max_connections: MAX_METRICS_CONNECTIONS, connection_timeout: CONNECTION_TIMEOUT }
+        Self {
+            max_connections: MAX_METRICS_CONNECTIONS,
+            connection_timeout: CONNECTION_TIMEOUT,
+            write_grace: WRITE_GRACE,
+        }
     }
 }
 
 /// One open connection, in accept order.
 struct OpenConnection {
     abort: tokio::task::AbortHandle,
-    /// Set when the connection sent a complete request head.
-    head_complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the connection sent a complete request head and its response started.
+    write_started: WriteStarted,
 }
+
+type WriteStarted = std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>;
 
 /// The open connections of the metrics listener, oldest first.
 struct OpenConnections {
     max: usize,
+    write_grace: std::time::Duration,
     queue: std::collections::VecDeque<OpenConnection>,
 }
 
 impl OpenConnections {
-    fn new(max: usize) -> Self {
-        Self { max, queue: std::collections::VecDeque::with_capacity(max) }
+    fn new(max: usize, write_grace: std::time::Duration) -> Self {
+        Self { max, write_grace, queue: std::collections::VecDeque::with_capacity(max) }
+    }
+
+    fn is_full(&mut self) -> bool {
+        self.queue.retain(|conn| !conn.abort.is_finished());
+        self.queue.len() >= self.max
     }
 
     /// Makes room for one more connection.
     ///
     /// When the listener is full, aborts the oldest connection that has no
-    /// complete request head. Returns `false` when each open connection has a
-    /// complete head, because those connections are writing a response.
+    /// complete request head. If there is none, aborts the oldest connection
+    /// whose response write is older than the grace time. Returns `false` when
+    /// each response write is newer than that.
     fn make_room(&mut self) -> bool {
-        self.queue.retain(|conn| !conn.abort.is_finished());
-        if self.queue.len() < self.max {
+        if !self.is_full() {
             return true;
         }
-        let silent = self
-            .queue
-            .iter()
-            .position(|conn| !conn.head_complete.load(std::sync::atomic::Ordering::Acquire));
-        match silent.and_then(|at| self.queue.remove(at)) {
-            Some(oldest) => {
-                oldest.abort.abort();
+        let silent = self.queue.iter().position(|conn| conn.write_started.get().is_none());
+        let victim = silent.or_else(|| {
+            self.queue.iter().position(|conn| {
+                conn.write_started.get().is_some_and(|at| at.elapsed() >= self.write_grace)
+            })
+        });
+        match victim.and_then(|at| self.queue.remove(at)) {
+            Some(evicted) => {
+                evicted.abort.abort();
                 true
             }
             None => false,
@@ -433,17 +451,17 @@ impl OpenConnections {
 /// Accepts connections and serves each one in its own task.
 ///
 /// When the listener is full, a new connection evicts the oldest connection
-/// that has no complete request head. Thus silent clients cannot lock out a
-/// scrape or the health probe. If each open connection has a complete head,
-/// the new connection is closed at once. Aborting this task drops the
-/// `JoinSet`, which aborts each open connection.
+/// that has no complete request head, or else one with a stalled response
+/// write. Thus silent clients and clients that do not read cannot hold each
+/// slot. If each response write is new, the new connection is closed at once.
+/// Aborting this task drops the `JoinSet`, which aborts each open connection.
 async fn serve_metrics_loop(
     listener: tokio::net::TcpListener,
     metrics: std::sync::Arc<SignerMetrics>,
     limits: ConnectionLimits,
 ) {
     let mut connections = tokio::task::JoinSet::new();
-    let mut open = OpenConnections::new(limits.max_connections);
+    let mut open = OpenConnections::new(limits.max_connections, limits.write_grace);
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -455,18 +473,23 @@ async fn serve_metrics_loop(
         };
         while connections.try_join_next().is_some() {}
 
+        if open.is_full() {
+            // A request that already arrived must not look like a silent connection.
+            tokio::task::yield_now().await;
+        }
         if !open.make_room() {
             drop(stream);
             continue;
         }
-        let head_complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&head_complete);
+        let write_started = WriteStarted::default();
+        let started = std::sync::Arc::clone(&write_started);
         let metrics = std::sync::Arc::clone(&metrics);
         let timeout = limits.connection_timeout;
         let abort = connections.spawn(async move {
-            let _ = tokio::time::timeout(timeout, serve_connection(stream, &metrics, &flag)).await;
+            let _ =
+                tokio::time::timeout(timeout, serve_connection(stream, &metrics, &started)).await;
         });
-        open.push(OpenConnection { abort, head_complete });
+        open.push(OpenConnection { abort, write_started });
     }
 }
 
@@ -474,14 +497,14 @@ async fn serve_metrics_loop(
 async fn serve_connection(
     mut stream: tokio::net::TcpStream,
     metrics: &SignerMetrics,
-    head_complete: &std::sync::atomic::AtomicBool,
+    write_started: &std::sync::OnceLock<tokio::time::Instant>,
 ) {
     use tokio::io::AsyncWriteExt;
 
     let Ok(head) = read_request_head(&mut stream).await else {
         return;
     };
-    head_complete.store(true, std::sync::atomic::Ordering::Release);
+    let _ = write_started.set(tokio::time::Instant::now());
     let response = match route_request(&head) {
         route @ (MetricsRoute::Metrics | MetricsRoute::MetricsHead) => match metrics.encode() {
             Ok(body) => {
@@ -811,7 +834,8 @@ mod tests {
         let m = std::sync::Arc::new(SignerMetrics::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
-        let limits = ConnectionLimits { max_connections, connection_timeout };
+        let limits =
+            ConnectionLimits { max_connections, connection_timeout, ..ConnectionLimits::default() };
         (tokio::spawn(serve_metrics_loop(listener, m, limits)), addr)
     }
 
@@ -980,25 +1004,27 @@ mod tests {
     async fn test_serve_metrics_evicts_the_oldest_silent_connection_when_full() {
         use tokio::io::AsyncReadExt;
 
-        let (handle, addr) = spawn_test_listener().await;
+        // The connection timeout is far longer than each wait, so only an eviction
+        // can close a silent connection here.
+        let (handle, addr) =
+            spawn_test_listener_with(MAX_METRICS_CONNECTIONS, std::time::Duration::from_secs(120))
+                .await;
         let mut silent = Vec::new();
         for _ in 0..MAX_METRICS_CONNECTIONS {
             silent.push(tokio::net::TcpStream::connect(addr).await.expect("connect silent"));
         }
         let client = reqwest::Client::new();
-        let started = std::time::Instant::now();
-        let response =
-            client.get(format!("http://{addr}/metrics")).send().await.expect("GET when full");
+        let response = client
+            .get(format!("http://{addr}/metrics"))
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .expect("GET when full");
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(1500),
-            "scrape waited {:?}",
-            started.elapsed()
-        );
 
         let mut buf = Vec::new();
         let oldest = tokio::time::timeout(
-            std::time::Duration::from_millis(1500),
+            std::time::Duration::from_secs(30),
             silent[0].read_to_end(&mut buf),
         )
         .await
@@ -1007,41 +1033,118 @@ mod tests {
         handle.abort();
     }
 
-    /// Eviction takes the oldest connection that has no complete head. A
-    /// connection with a complete head is never evicted.
+    /// Clients that send a request and do not read the response do not lock out
+    /// the health probe. The body is larger than the socket buffers of each OS,
+    /// so each write blocks.
     #[tokio::test]
-    async fn test_open_connections_never_evict_a_connection_with_a_complete_head() {
-        use std::sync::atomic::AtomicBool;
+    async fn test_serve_metrics_evicts_a_stalled_write_when_full() {
+        use tokio::io::AsyncWriteExt;
 
+        let m = std::sync::Arc::new(SignerMetrics::new());
+        m.keys_loaded.with_label_values(&["x".repeat(16 << 20).as_str()]).set(1.0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let limits = ConnectionLimits {
+            max_connections: 2,
+            connection_timeout: std::time::Duration::from_secs(60),
+            write_grace: std::time::Duration::ZERO,
+        };
+        let handle = tokio::spawn(serve_metrics_loop(listener, m, limits));
+
+        let mut stalled = Vec::new();
+        for _ in 0..2 {
+            let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+            socket.set_recv_buffer_size(1024).expect("set SO_RCVBUF");
+            let mut client = socket.connect(addr).await.expect("connect stalled");
+            client.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").await.expect("send request");
+            client.peek(&mut [0u8; 1]).await.expect("the response write started");
+            stalled.push(client);
+        }
+        let response = reqwest::Client::new()
+            .head(format!("http://{addr}/metrics"))
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .expect("stalled writes must not lock out the probe");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        handle.abort();
+    }
+
+    /// The listener does not evict a client that sent its request before the
+    /// listener accepted a burst of newer silent connections.
+    #[tokio::test]
+    async fn test_serve_metrics_answers_a_request_that_arrived_before_a_connect_burst() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+
+        let (handle, addr) = spawn_test_listener_with(4, std::time::Duration::from_secs(60)).await;
+        // Blocking connects: this runtime has one thread, so the listener accepts nothing yet.
+        let mut probe = std::net::TcpStream::connect(addr).expect("connect probe");
+        probe.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").expect("send request");
+        let burst: Vec<_> =
+            (0..4).map(|_| std::net::TcpStream::connect(addr).expect("connect burst")).collect();
+
+        probe.set_nonblocking(true).expect("nonblocking");
+        let mut probe = tokio::net::TcpStream::from_std(probe).expect("tokio stream");
+        let mut reply = Vec::new();
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(30), probe.read_to_end(&mut reply))
+                .await
+                .expect("the listener must answer or close the probe");
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "probe evicted: {read:?}");
+        drop(burst);
+        handle.abort();
+    }
+
+    /// The end of the next task. The paused clock makes the limit immediate when no task ends.
+    async fn next_end(
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> Result<(tokio::task::Id, ()), tokio::task::JoinError> {
+        tokio::time::timeout(std::time::Duration::from_secs(60), tasks.join_next_with_id())
+            .await
+            .expect("the eviction must cancel a task")
+            .expect("the set has tasks")
+    }
+
+    /// Eviction takes the oldest silent connection first. It takes a response
+    /// write only when that write is older than the grace time.
+    #[tokio::test(start_paused = true)]
+    async fn test_open_connections_evict_silent_then_stalled_writes() {
+        let grace = std::time::Duration::from_millis(250);
         let mut tasks = tokio::task::JoinSet::new();
-        let mut open = OpenConnections::new(3);
+        let mut open = OpenConnections::new(3, grace);
         let mut ids = Vec::new();
-        for complete in [true, false, false] {
+        for writing in [true, false, true] {
             let abort = tasks.spawn(std::future::pending::<()>());
             ids.push(abort.id());
-            open.push(OpenConnection {
-                abort,
-                head_complete: std::sync::Arc::new(AtomicBool::new(complete)),
-            });
+            let write_started = WriteStarted::default();
+            if writing {
+                write_started.set(tokio::time::Instant::now()).expect("first set");
+            }
+            open.push(OpenConnection { abort, write_started });
         }
+        let mut evicted = Vec::new();
 
         assert!(open.make_room(), "a silent connection can make room");
-        let evicted = tasks.join_next_with_id().await.expect("one task ends");
-        let err = evicted.expect_err("the evicted task is cancelled");
-        assert!(err.is_cancelled());
-        assert_eq!(err.id(), ids[1], "the oldest silent connection is evicted");
-        assert_eq!(tasks.len(), 2);
+        evicted.push(next_end(&mut tasks).await);
+        let abort = tasks.spawn(std::future::pending::<()>());
+        let write_started = WriteStarted::default();
+        write_started.set(tokio::time::Instant::now()).expect("first set");
+        open.push(OpenConnection { abort, write_started });
 
-        let mut full = OpenConnections::new(2);
-        for _ in 0..2 {
-            let abort = tasks.spawn(std::future::pending::<()>());
-            full.push(OpenConnection {
-                abort,
-                head_complete: std::sync::Arc::new(AtomicBool::new(true)),
-            });
-        }
-        assert!(!full.make_room(), "connections with a complete head stay");
+        tokio::time::advance(grace - std::time::Duration::from_millis(1)).await;
+        assert!(!open.make_room(), "new response writes stay");
         assert!(tasks.try_join_next().is_none(), "no task was cancelled");
+
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert!(open.make_room(), "a stalled response write can make room");
+        evicted.push(next_end(&mut tasks).await);
+
+        let evicted: Vec<_> = evicted
+            .into_iter()
+            .map(|end| end.expect_err("an evicted task is cancelled").id())
+            .collect();
+        assert_eq!(evicted, [ids[1], ids[0]], "silent first, then the oldest write");
         tasks.abort_all();
     }
 

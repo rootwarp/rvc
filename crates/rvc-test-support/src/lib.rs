@@ -12,6 +12,7 @@
 //! - Self-signed leaf helpers for audit-CN / unit-test fixtures
 //! - On-disk PEM writers for process-boundary fixtures (`TlsConfig` paths)
 //! - [`real_tempdir`]: a temporary directory for a slashing database
+//! - [`image_healthcheck_path`]: the route that the image `HEALTHCHECK` probes
 //!
 //! All `rcgen` usage in the workspace should live here.
 
@@ -43,6 +44,24 @@ pub fn real_temp_root() -> PathBuf {
 /// directory that holds a slashing database.
 pub fn real_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(real_temp_root())
+}
+
+// ---------------------------------------------------------------------------
+// Image health check
+// ---------------------------------------------------------------------------
+
+/// The URL path that the `HEALTHCHECK` of `binary` probes in the repository `Dockerfile`.
+///
+/// # Panics
+/// Panics if the `Dockerfile` has no such `HEALTHCHECK`.
+pub fn image_healthcheck_path(binary: &str) -> String {
+    let dockerfile = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Dockerfile");
+    let text = std::fs::read_to_string(&dockerfile).expect("read the Dockerfile");
+    let command = format!("CMD [\"{binary}\", \"health\", \"--url\", \"http://");
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(&command)?.strip_suffix("\"]"))
+        .and_then(|url| url.find('/').map(|at| url[at..].to_string()))
+        .unwrap_or_else(|| panic!("the Dockerfile has no HEALTHCHECK for `{binary}`"))
 }
 
 // ---------------------------------------------------------------------------

@@ -465,10 +465,11 @@ fn run_health(url: &str) -> Output {
 }
 
 #[test]
-fn health_exits_zero_on_the_livez_route() {
+fn health_exits_zero_on_the_route_of_the_image_healthcheck() {
     let addr = spawn_metrics_server();
-    let out = run_health(&format!("http://{addr}/livez"));
-    assert!(out.status.success(), "health on /livez must pass: {}", combined(&out));
+    let path = rvc_test_support::image_healthcheck_path("rvc");
+    let out = run_health(&format!("http://{addr}{path}"));
+    assert!(out.status.success(), "health on {path} must pass: {}", combined(&out));
 }
 
 #[test]

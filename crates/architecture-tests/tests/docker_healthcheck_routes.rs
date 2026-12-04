@@ -1,4 +1,7 @@
-//! The image and compose health checks probe a route that the server serves.
+//! The image and compose health checks run the same probe of the same route.
+//!
+//! The `health` tests of each binary serve the real router and probe the route
+//! of the image `HEALTHCHECK`.
 //!
 //! The rvc `HEALTHCHECK` ran `curl -f http://localhost:8080/healthz`. rvc does
 //! not serve `/healthz`, so the probe got a 404 and the container was always
@@ -11,10 +14,6 @@ struct Probe {
     stage: &'static str,
     binary: &'static str,
     url: &'static str,
-    path: &'static str,
-    /// Source file that serves `path`, and the text that registers it there.
-    route_source: &'static str,
-    route_text: &'static str,
     /// Source file of the `health` subcommand default, and its definition.
     default_source: &'static str,
     default_text: &'static str,
@@ -30,9 +29,6 @@ const PROBES: [Probe; 2] = [
         stage: "rvc",
         binary: "rvc",
         url: "http://127.0.0.1:8080/livez",
-        path: "/livez",
-        route_source: "crates/metrics/src/server.rs",
-        route_text: ".route(\"/livez\", get(livez_handler))",
         default_source: "bin/rvc/src/commands/health.rs",
         default_text: "pub const DEFAULT_URL: &str = \"http://127.0.0.1:8080/livez\";",
     },
@@ -40,9 +36,6 @@ const PROBES: [Probe; 2] = [
         stage: "rvc-signer",
         binary: "rvc-signer",
         url: "http://127.0.0.1:9101/metrics",
-        path: "/metrics",
-        route_source: "crates/signer-server/src/metrics.rs",
-        route_text: "(\"GET\", \"/metrics\") => MetricsRoute::Metrics,",
         default_source: "bin/rvc-signer/src/main.rs",
         default_text: "const DEFAULT_HEALTH_URL: &str = \"http://127.0.0.1:9101/metrics\";",
     },
@@ -146,22 +139,14 @@ fn expected_argv(probe: &Probe) -> Vec<String> {
 }
 
 #[test]
-fn test_image_healthchecks_run_the_health_subcommand_on_a_served_route() {
+fn test_image_healthchecks_run_the_health_subcommand() {
     let stages = dockerfile_stages(&read("Dockerfile"));
     for probe in &PROBES {
-        assert!(probe.url.ends_with(probe.path), "{} url/path mismatch", probe.stage);
         assert_eq!(
             healthcheck_argv(stage(&stages, probe.stage), probe.stage),
             expected_argv(probe),
             "Dockerfile stage `{}` HEALTHCHECK",
             probe.stage
-        );
-        assert!(
-            read(probe.route_source).contains(probe.route_text),
-            "{} must serve {} (`{}`)",
-            probe.route_source,
-            probe.path,
-            probe.route_text
         );
         assert!(
             read(probe.default_source).contains(probe.default_text),

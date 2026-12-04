@@ -225,13 +225,14 @@ fn spawn_not_found() -> std::net::SocketAddr {
 }
 
 #[test]
-fn test_health_exits_zero_on_the_signer_metrics_route() {
+fn test_health_exits_zero_on_the_route_of_the_image_healthcheck() {
     let addr = spawn_signer_metrics();
+    let path = rvc_test_support::image_healthcheck_path("rvc-signer");
     for _ in 0..20 {
-        let out = run_bin(&["health", "--url", &format!("http://{addr}/metrics")]);
+        let out = run_bin(&["health", "--url", &format!("http://{addr}{path}")]);
         assert!(
             out.status.success(),
-            "health on /metrics must pass: {}",
+            "health on {path} must pass: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
