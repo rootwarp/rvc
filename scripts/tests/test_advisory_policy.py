@@ -7,6 +7,7 @@ import tomllib
 from datetime import date
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,7 +56,8 @@ def test_every_deny_ignore_has_a_reason():
     assert not missing, f"deny.toml ignores without a reason: {missing}"
 
 
-def _review_date(path: Path, advisory_id: str) -> date:
+def _comment_lines(path: Path, advisory_id: str) -> list[str]:
+    """The comment lines above the entry, the nearest line first."""
     lines = path.read_text().splitlines()
     entry_lines = [
         i
@@ -72,9 +74,20 @@ def _review_date(path: Path, advisory_id: str) -> date:
         if not line.strip().startswith("#"):
             break
         comment.append(line.strip())
+    return comment
+
+
+def _review_date(path: Path, advisory_id: str) -> date:
+    comment = _comment_lines(path, advisory_id)
     review = next((m for line in comment if (m := _REVIEW_RE.search(line))), None)
     assert review is not None, f"{path.name}: {advisory_id} has no 'Review by <date>' comment"
     return date.fromisoformat(review.group(1))
+
+
+def _rationale(path: Path, advisory_id: str) -> str:
+    """The comment block above the entry, as one line of text."""
+    lines = reversed(_comment_lines(path, advisory_id))
+    return " ".join(line.removeprefix("#").strip() for line in lines)
 
 
 def _review_dates(path: Path) -> dict[str, date]:
@@ -100,6 +113,39 @@ def test_issue_1029_ignores_are_in_both_files_with_the_review_date():
         for advisory_id in ISSUE_1029_IGNORES:
             review = _review_date(path, advisory_id)
             assert review == ISSUE_1029_REVIEW, f"{path.name}: {advisory_id} review date {review}"
+
+
+# The path and the reachability of each #1029 ignore. The first heapless entry has the text for all.
+ISSUE_1029_RATIONALE = {
+    "RUSTSEC-2026-0543": (
+        "serde_with 3.17 (google-cloud-* crates, ark-serialize) -> chrono 0.4.44",
+        "No crate enables the serde_with `chrono` feature, so chrono is not compiled",
+        "Lock-resident only.",
+    ),
+    "RUSTSEC-2026-0574": (
+        "vsss-rs 5.3.0 -> elliptic-curve-tools 0.2.0 -> heapless 0.8.0",
+        "`serde`, and `elliptic-curve-tools` directly",
+        'features = ["std"], so heapless is not compiled',
+        "Lock-resident only.",
+    ),
+    "RUSTSEC-2026-0580": ("heapless::pool < 0.8.0", "package-level scanner match"),
+}
+
+
+@pytest.mark.parametrize("path", [AUDIT_TOML, DENY_TOML], ids=lambda path: path.name)
+@pytest.mark.parametrize("advisory_id", ISSUE_1029_RATIONALE)
+def test_issue_1029_ignores_give_the_path_and_the_reachability(path, advisory_id):
+    rationale = _rationale(path, advisory_id)
+    for text in ISSUE_1029_RATIONALE[advisory_id]:
+        assert text in rationale, f"{path.name}: {advisory_id} does not say: {text}"
+
+
+def test_issue_1029_deny_reasons_say_that_the_crate_is_not_compiled():
+    reasons = {_entry_id(entry): entry["reason"] for entry in _ignores(DENY_TOML)}
+    for advisory_id in ISSUE_1029_IGNORES:
+        reason = reasons[advisory_id]
+        assert "Lock-resident only through" in reason, advisory_id
+        assert ", not compiled." in reason, advisory_id
 
 
 def test_deny_fails_on_every_unsound_unmaintained_or_yanked_crate():

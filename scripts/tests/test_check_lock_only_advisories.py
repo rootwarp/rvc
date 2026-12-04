@@ -17,6 +17,7 @@ from conftest import load_script
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECK_RUN = "python3 scripts/check_lock_only_advisories.py"
+CANARY_RUN = "python3 scripts/lock_only_advisories_canary.py"
 DENY_RUN = "cargo deny check advisories sources"
 
 CLEAN_GRAPH = """\
@@ -52,6 +53,8 @@ def test_clean_graph_passes_with_the_ci_cargo_tree_command(check, capsys):
         assert flag in args
     assert args[args.index("--target") + 1] == "all"
     assert set(args[args.index("-e") + 1].split(",")) == {"normal", "build", "dev"}
+    assert args[args.index("--prefix") + 1] == "none"
+    assert args[args.index("--format") + 1] == "{p}"
     assert kwargs["cwd"] == check.ROOT
     assert "not in the build graph" in capsys.readouterr().out
 
@@ -121,5 +124,23 @@ def test_check_job_runs_the_check_after_cargo_deny():
     runs = [step.get("run", "").strip() for step in steps]
     assert CHECK_RUN in runs, "the Check job does not run the lock-only advisory check"
     assert runs.index(CHECK_RUN) > runs.index(DENY_RUN)
-    step = steps[runs.index(CHECK_RUN)]
-    assert "if" not in step and "continue-on-error" not in step
+    assert CANARY_RUN in runs, "the Check job does not run the canary of the check"
+    for command in (CHECK_RUN, CANARY_RUN):
+        step = steps[runs.index(command)]
+        assert "if" not in step and "continue-on-error" not in step
+
+
+def test_the_canary_has_a_probe_for_each_lock_only_crate(check):
+    canary = load_script("lock_only_advisories_canary")
+    assert {probe.crate for probe in canary.PROBES} == {r.crate for r in check.LOCK_ONLY_IGNORES}
+
+
+@pytest.mark.parametrize(("offline_code", "online_runs"), [(0, 0), (101, 1)])
+def test_the_canary_uses_the_network_only_when_the_offline_update_fails(
+    tmp_path, offline_code, online_runs
+):
+    canary = load_script("lock_only_advisories_canary")
+    run = _fake_run("", returncode=offline_code)
+    canary.update_lock(tmp_path, run=run)
+    offline = ["--offline" in args for args, _ in run.calls]
+    assert offline == [True] + [False] * online_runs

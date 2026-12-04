@@ -214,6 +214,19 @@ def test_pushed_commits_get_a_git_mode_scan_without_a_usable_range(
     assert proc.returncode == 1, proc.stderr
 
 
+def test_history_mode_finds_a_secret_from_before_a_valid_base(
+    repo, fake_gitleaks, strict_gitleaks_config
+):
+    path = repo["path"]
+    _commit(path, "add", {"old.rs": _key_line()})
+    base = _commit(path, "remove", {"old.rs": "\n"})
+    _commit(path, "head")
+    in_range = _run(path, fake_gitleaks, str(strict_gitleaks_config), base)
+    assert in_range.returncode == 0, in_range.stderr
+    history = _run(path, fake_gitleaks, str(strict_gitleaks_config), "--history")
+    assert history.returncode == 1, history.stderr
+
+
 def test_a_git_error_with_no_finding_fails_the_scan(repo, fake_gitleaks, strict_gitleaks_config):
     path = repo["path"]
     _git(path, "branch", repo["base"])

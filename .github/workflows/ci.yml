@@ -118,6 +118,11 @@ jobs:
       - name: Check lock-only advisory crates stay out of the build graph
         run: python3 scripts/check_lock_only_advisories.py
 
+      # Enable each feature that compiles such a crate in a copy of the workspace.
+      # The check must fail for each one.
+      - name: Lock-only advisory check — canary
+        run: python3 scripts/lock_only_advisories_canary.py
+
       # Unused declared deps (ARCH-P2-6 / ARCH-5). cargo-udeps is not adopted:
       # it needs nightly; CI installs the stable toolchain (A-E3).
       - name: Install cargo-machete

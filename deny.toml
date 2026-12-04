@@ -63,10 +63,11 @@ ignore = [
 
     # heapless 0.8.0: unsound (RUSTSEC-2026-0574 to -0582, 2026-11-18). The fix
     # is >=0.9.4. Path in Cargo.lock: vsss-rs 5.3.0 -> elliptic-curve-tools
-    # 0.2.0 -> heapless 0.8.0. vsss-rs enables elliptic-curve-tools only with its
-    # `serde` feature. The workspace sets vsss-rs to default-features = false,
-    # features = ["std"], so heapless is not compiled (`cargo tree -i
-    # heapless@0.8.0 --workspace --all-features --target all` prints nothing).
+    # 0.2.0 -> heapless 0.8.0. Two vsss-rs features enable elliptic-curve-tools:
+    # `serde`, and `elliptic-curve-tools` directly. The workspace sets vsss-rs to
+    # default-features = false, features = ["std"], so heapless is not compiled
+    # (`cargo tree -i heapless@0.8.0 --workspace --all-features --target all`
+    # prints nothing).
     # Lock-resident only. vsss-rs 5.3 requires elliptic-curve-tools 0.2, and
     # elliptic-curve-tools 0.2 requires heapless 0.8, so `cargo update` cannot
     # remove it.
@@ -97,9 +98,9 @@ ignore = [
     # outside that range: package-level scanner match. Review by 2027-01-26.
     { id = "RUSTSEC-2026-0579", reason = "heapless 0.8.0 is unsound (Deque::try_from, functions >= 0.9.2 < 0.9.4; 0.8.0 outside, package-level match). Lock-resident only through vsss-rs -> elliptic-curve-tools 0.2, not compiled. The fix is >=0.9.4." },
     # heapless treiber stack race. Functions < 0.9.4 (arc_pool, box_pool,
-    # object_pool). 0.8.0 has pool::arc, boxed, object on the treiber stack.
-    # Review by 2027-01-26.
-    { id = "RUSTSEC-2026-0580", reason = "heapless 0.8.0 is unsound (treiber stack race in the arc, box and object pools). Lock-resident only through vsss-rs -> elliptic-curve-tools 0.2, not compiled. The fix is >=0.9.4." },
+    # object_pool): 0.8.0 exports these macros. heapless::pool < 0.8.0: 0.8.0 is
+    # outside that range, package-level scanner match. Review by 2027-01-26.
+    { id = "RUSTSEC-2026-0580", reason = "heapless 0.8.0 is unsound (treiber stack race in arc_pool, box_pool and object_pool; heapless::pool < 0.8.0, package-level match). Lock-resident only through vsss-rs -> elliptic-curve-tools 0.2, not compiled. The fix is >=0.9.4." },
     # heapless Deque::make_contiguous broken invariants. Functions < 0.9.4. 0.8.0
     # has no Deque::make_contiguous: package-level scanner match.
     # Review by 2027-01-26.
