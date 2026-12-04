@@ -1141,6 +1141,11 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
         return Err(ImportKeystoreError::DeleteInProgress);
     }
 
+    // A rollback can then deny the key, also if the directory becomes read-only.
+    if let Some(denylist) = &denylist {
+        denylist.create_file().map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
+    }
+
     // The secret is durable before the keystore is staged. A later failure
     // removes it via `discard_staged_keystore` / `rollback_failed_keystore`.
     persist_import_secret(&keystore_dir, &pubkey_bytes, password.as_str())?;

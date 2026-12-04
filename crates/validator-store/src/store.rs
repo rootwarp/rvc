@@ -583,8 +583,10 @@ impl ValidatorStore {
     /// `true` when the validators file keeps `pubkey` disabled after a restart.
     ///
     /// This reads the file: memory can be ahead of it after a failed write. A
-    /// doppelganger hold is not enough, because boot ends it.
+    /// doppelganger hold is not enough, because boot ends it. It takes `save_lock`,
+    /// because a write in place leaves the file invalid for a short time.
     pub fn is_disabled_on_disk(&self, pubkey: &[u8; 48]) -> bool {
+        let _save_guard = self.save_lock.lock();
         self.config_path
             .as_deref()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -1527,7 +1529,7 @@ fn commit_less_safe(
                     error = %restore,
                     "failed to restore the validators file before rename; removing it from the boot path"
                 );
-                if let Err(quarantine_err) = quarantine_validators_file(config_path) {
+                if let Err(quarantine_err) = quarantine_validators_file(config_path, previous) {
                     error!(
                         error = %quarantine_err,
                         "failed to move the unrestorable validators file off the boot path"
@@ -1888,7 +1890,8 @@ fn quarantine_held_validators_file(store: &ValidatorStore) {
     let Some(path) = store.config_path.clone() else {
         return;
     };
-    if let Err(err) = quarantine_validators_file(&path) {
+    let live = store.disk_toml(&store.state.read());
+    if let Err(err) = quarantine_validators_file(&path, &live) {
         error!(
             error = %err,
             "failed to move the validators file off the boot path after a failed hold write"
@@ -1908,24 +1911,52 @@ fn publish_doppelganger_hold(state: &mut StoreState, pubkey: &[u8; 48], until_un
     }
 }
 
-/// Move `config_path` off the boot path. If the rename fails, truncate the
-/// file so the next boot cannot parse the rejected document.
-fn quarantine_validators_file(config_path: &Path) -> Result<(), ValidatorStoreError> {
+/// Move `config_path` off the boot path. If the rename fails, for example in a
+/// read-only directory, write `safe` into the file instead.
+fn quarantine_validators_file(
+    config_path: &Path,
+    safe: &TomlConfig,
+) -> Result<(), ValidatorStoreError> {
     let name = config_path.file_name().and_then(|n| n.to_str()).unwrap_or("validators.toml");
     let rejected = config_path.with_file_name(format!("{name}.rejected"));
     if let Err(err) = std::fs::rename(config_path, &rejected) {
-        let file = std::fs::OpenOptions::new().write(true).truncate(true).open(config_path)?;
-        file.sync_all()?;
-        if let Some(parent) = config_path.parent() {
-            let _ = sync_parent_dir(parent);
-        }
-        return Err(ValidatorStoreError::Io(err));
+        let text = toml::to_string(safe).map_err(|e| ValidatorStoreError::Config(e.to_string()))?;
+        finish_in_place(begin_in_place(config_path, &text)?, &text)?;
+        warn!(error = %err, path = %config_path.display(), "wrote the validators file in place");
+        return Ok(());
     }
     log_moved_validators_file(&rejected);
     if let Some(parent) = config_path.parent() {
         sync_parent_dir(parent)?;
     }
     Ok(())
+}
+
+/// Write `text` without its first byte. Until [`finish_in_place`], the file is not
+/// valid TOML: after a power loss, boot stops and does not load a part of the rows.
+fn begin_in_place(path: &Path, text: &str) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(b"\0")?;
+    file.sync_all()?;
+    file.write_all(text.as_bytes().get(1..).unwrap_or_default())?;
+    file.set_len(text.len().max(1) as u64)?;
+    file.sync_all()?;
+    Ok(file)
+}
+
+fn finish_in_place(mut file: std::fs::File, text: &str) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    file.rewind()?;
+    file.write_all(text.as_bytes().get(..1).unwrap_or_default())?;
+    file.sync_all()
 }
 
 /// The moved document is off the boot path. Name every pubkey in full.
@@ -5519,6 +5550,133 @@ builder_boost_factor = 175
         assert!(store.get_config(&pk).unwrap().doppelganger_hold_until.is_some());
         let disk = ValidatorStore::load_from_config(&config_path).unwrap();
         assert!(!disk.is_signing_enabled(&pk));
+    }
+
+    /// The file cannot move in a read-only directory. The other rows must stay.
+    #[cfg(unix)]
+    #[test]
+    fn failed_disable_in_a_read_only_directory_keeps_the_other_validators() {
+        use std::os::unix::fs::PermissionsExt;
+        let (held, enabled, other) = (test_pubkey(15), test_pubkey(16), test_pubkey(17));
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("validators.toml");
+        let mut store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.config_path = Some(config_path.clone());
+        let mut row = ValidatorConfig::new(other);
+        row.fee_recipient = Some(test_fee_recipient(4));
+        store.add_validator(row).unwrap();
+        store.add_validator(ValidatorConfig::new(enabled)).unwrap();
+        store.save_config().unwrap();
+        store.begin_doppelganger_hold(&held, 1_700_000_500).unwrap();
+
+        let mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o555);
+        let disable = store.set_enabled_durable(&held, false);
+        let hold = store.begin_doppelganger_hold(&enabled, 1_700_000_600);
+        mode(0o755);
+        assert!(disable.is_err() && hold.is_err(), "{disable:?} {hold:?}");
+
+        let disk = ValidatorStore::load_from_config(&config_path).unwrap();
+        assert_eq!(disk.effective_fee_recipient(&other), test_fee_recipient(4));
+        assert!(disk.is_signing_enabled(&other));
+        assert!(disk.is_disabled_on_disk(&held), "boot must not enable the disabled key");
+        assert!(!disk.is_signing_enabled(&enabled));
+        let until = disk.get_config(&enabled).unwrap().doppelganger_hold_until;
+        assert_eq!(until, Some(1_700_000_600));
+    }
+
+    /// The restore of a failed remove cannot write a new file or move the old one.
+    #[test]
+    fn failed_restore_that_cannot_move_the_file_writes_the_previous_rows() {
+        let pk = test_pubkey(18);
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("validators.toml");
+        let mut store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.add_validator(ValidatorConfig::new(pk)).unwrap();
+        store.config_path = Some(config_path.clone());
+        store.save_config().unwrap();
+        std::fs::create_dir(config_path.with_file_name("validators.toml.rejected")).unwrap();
+
+        let _clear = ClearHooks;
+        super::TOML_WRITE_FAULT.with(|cell| {
+            cell.set(Some(super::FaultPlan { skip: 0, step: super::TomlWriteFault::SyncDir }))
+        });
+        super::NEXT_TOML_WRITE_FAULT.with(|cell| {
+            cell.set(Some(super::FaultPlan { skip: 0, step: super::TomlWriteFault::Rename }))
+        });
+        assert!(store.remove_validator_durable(&pk).is_err());
+        let disk = ValidatorStore::load_from_config(&config_path).unwrap();
+        assert!(disk.has_validator(&pk));
+    }
+
+    /// The read of a FIFO ends only when this test writes the rows.
+    #[cfg(unix)]
+    #[test]
+    fn disabled_on_disk_holds_save_lock_while_it_reads() {
+        let pk = test_pubkey(19);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let mut store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.config_path = Some(path.clone());
+        let store = std::sync::Arc::new(store);
+        let reader = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || store.is_disabled_on_disk(&pk)
+        });
+        // This open waits for the reader.
+        let (opened, writer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || opened.send(std::fs::OpenOptions::new().write(true).open(path)));
+        let mut writer = writer
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the read opens the file")
+            .unwrap();
+        assert!(store.save_lock.is_locked());
+        write!(writer, "[[validators]]\npubkey = \"0x{}\"\nenabled = false\n", hex::encode(pk))
+            .unwrap();
+        drop(writer);
+        assert!(reader.join().unwrap());
+    }
+
+    /// A directory with the `.rejected` name stops the rename.
+    #[test]
+    fn quarantine_in_place_keeps_the_file_when_it_cannot_write_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        std::fs::create_dir(path.with_file_name("validators.toml.rejected")).unwrap();
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.add_validator(ValidatorConfig::new(test_pubkey(20))).unwrap();
+        let mut safe = store.disk_toml(&store.state.read());
+
+        safe.validators[0].doppelganger_hold_until = Some(u64::MAX);
+        std::fs::write(&path, "old").unwrap();
+        assert!(super::quarantine_validators_file(&path, &safe).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+
+        #[cfg(unix)]
+        {
+            safe.validators[0].doppelganger_hold_until = None;
+            let target = dir.path().join("target");
+            std::fs::rename(&path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(super::quarantine_validators_file(&path, &safe).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        }
+    }
+
+    #[test]
+    fn half_written_validators_file_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let text = "[defaults]\ngas_limit = 30000000\n";
+        // The old text is longer than the new text.
+        std::fs::write(&path, format!("{text}builder_proposals = true\n")).unwrap();
+        let file = super::begin_in_place(&path, text).unwrap();
+        assert!(ValidatorStore::load_from_config(&path).is_err());
+        super::finish_in_place(file, text).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     /// Moving the validators file aside names the full pubkey and the rejected path.

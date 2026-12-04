@@ -13,6 +13,7 @@ workspace = true
 observability.workspace = true
 eth-types.workspace = true
 hex.workspace = true
+libc.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 tempfile.workspace = true

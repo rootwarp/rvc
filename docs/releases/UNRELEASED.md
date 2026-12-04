@@ -504,7 +504,13 @@ If a DELETE removed a key just after its import finished, rvc could start the do
 
 ## Keymanager: the leftover file of a failed import does not load at the next start
 
-If a keystore import failed and rvc could not remove the new keystore file, rvc put the key in the deletion denylist and disabled it. If rvc could save neither record, the next start loaded the key and enabled it. Now rvc empties the keystore file in that case, and the other keys start. If the import password of that file is also still on disk, the next start stops with an error that names the password file. Remove the two files, then start rvc again. If the disk accepts no write at all, rvc logs an error: remove the keystore file before a restart.
+If a keystore import failed and rvc could not remove the new keystore file, rvc put the key in the deletion denylist and disabled it. If rvc could save neither record, the next start loaded the key and enabled it.
+
+Now each import makes sure that the denylist file `.rvc.deleted_keys` exists before it writes the keystore. The rollback can then deny the key, also if the directories became read-only. The next start skips the key and its import password, and starts the other keys. If rvc can still save neither record, it empties the keystore file. If the import password of that file is also still on disk, the next start stops with an error that names the password file. Remove the two files, then start rvc again. If the disk accepts no write at all, rvc logs an error: remove the keystore file before a restart. If `.rvc.deleted_keys` is a symbolic link or not a regular file, imports fail.
+
+## Validators file: a failed write in a read-only directory keeps the settings
+
+If rvc could not save a disabled key that had a doppelganger hold, it moved `validators.toml` to `validators.toml.rejected`. If that also failed, for example in a read-only directory, rvc emptied the file. The settings of all validators were lost, and the next start stopped. Now rvc writes the current settings into the file in that case, with the key disabled. If a power loss stops this write, the file is not valid, and the next start stops. If the file is a symbolic link, rvc does not write it and logs an error.
 
 ## Boot: the forks of a named network must match the preset
 

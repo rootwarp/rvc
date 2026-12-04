@@ -198,7 +198,7 @@ impl DeletionDenylist {
         // Drop the set mutation intent only after durable write succeeds: if
         // append fails, roll back the in-memory insert so state stays consistent.
         // A key that was already present is appended again. Load ignores duplicates.
-        if let Err(e) = append_pubkey(&self.path, pubkey, &mut unsynced_dirs) {
+        if let Err(e) = append_line(&self.path, &format_pubkey_line(pubkey), &mut unsynced_dirs) {
             if added {
                 keys.remove(pubkey);
             }
@@ -210,6 +210,34 @@ impl DeletionDenylist {
             "Recorded key in deletion denylist"
         );
         Ok(())
+    }
+
+    /// Create the file if it does not exist.
+    ///
+    /// A later [`Self::insert`] then also works in a directory that became
+    /// read-only. An existing file does not change. A link, or a path that is
+    /// not a regular file, is an error.
+    pub fn create_file(&self) -> Result<(), DeletionDenylistError> {
+        let io = |source| DeletionDenylistError::Io { path: self.path.clone(), source };
+        let _keys = self.keys.lock();
+        let mut unsynced_dirs = self.unsynced_dirs.lock();
+        create_parent_dir(&self.path, &mut unsynced_dirs)?;
+        let file = match open_for_append(&self.path, true) {
+            Ok(file) => {
+                unsynced_dirs.insert(parent_dir(&self.path).to_path_buf());
+                file
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                open_regular_file(&self.path).map_err(io)?
+            }
+            Err(e) => return Err(io(e)),
+        };
+        if unsynced_dirs.is_empty() {
+            return Ok(());
+        }
+        // A failed fsync of the file also leaves its directory owed.
+        sync_handle(&file, &self.path).map_err(io)?;
+        sync_owed_dirs(&mut unsynced_dirs)
     }
 
     /// Clear a denylist entry (intentional re-import). Idempotent; persists.
@@ -297,23 +325,16 @@ fn set_owner_only_perms(path: &Path) -> Result<(), DeletionDenylistError> {
     Ok(())
 }
 
-fn append_pubkey(
+fn append_line(
     path: &Path,
-    pubkey: &[u8; 48],
+    line: &str,
     unsynced_dirs: &mut BTreeSet<PathBuf>,
 ) -> Result<(), DeletionDenylistError> {
     let io = |source| DeletionDenylistError::Io { path: path.to_path_buf(), source };
-    let parent = parent_dir(path);
-    if !parent.exists() {
-        // Owed before the create, so a partial `create_dir_all` stays owed.
-        unsynced_dirs.extend(dirs_create_dir_all_adds_to(parent));
-        fs::create_dir_all(parent)
-            .map_err(|source| DeletionDenylistError::Io { path: parent.to_path_buf(), source })?;
-    }
-
+    create_parent_dir(path, unsynced_dirs)?;
     let mut file = match open_for_append(path, true) {
         Ok(file) => {
-            unsynced_dirs.insert(parent.to_path_buf());
+            unsynced_dirs.insert(parent_dir(path).to_path_buf());
             file
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -321,16 +342,51 @@ fn append_pubkey(
         }
         Err(e) => return Err(io(e)),
     };
-    file.write_all(format_pubkey_line(pubkey).as_bytes()).map_err(io)?;
+    file.write_all(line.as_bytes()).map_err(io)?;
     sync_handle(&file, path).map_err(io)?;
-    for dir in unsynced_dirs.iter() {
-        sync_dir(dir).map_err(|source| DeletionDenylistError::Io { path: dir.clone(), source })?;
-    }
-    unsynced_dirs.clear();
+    sync_owed_dirs(unsynced_dirs)?;
 
     // Ensure mode even if the file already existed with looser perms.
     set_owner_only_perms(path)?;
     Ok(())
+}
+
+fn create_parent_dir(
+    path: &Path,
+    unsynced_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<(), DeletionDenylistError> {
+    let parent = parent_dir(path);
+    if parent.exists() {
+        return Ok(());
+    }
+    // Owed before the create, so a partial `create_dir_all` stays owed.
+    unsynced_dirs.extend(dirs_create_dir_all_adds_to(parent));
+    fs::create_dir_all(parent)
+        .map_err(|source| DeletionDenylistError::Io { path: parent.to_path_buf(), source })
+}
+
+fn sync_owed_dirs(unsynced_dirs: &mut BTreeSet<PathBuf>) -> Result<(), DeletionDenylistError> {
+    for dir in unsynced_dirs.iter() {
+        sync_dir(dir).map_err(|source| DeletionDenylistError::Io { path: dir.clone(), source })?;
+    }
+    unsynced_dirs.clear();
+    Ok(())
+}
+
+/// Follows no link, and does not wait for the writer of a FIFO.
+fn open_regular_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
 }
 
 fn open_for_append(path: &Path, create_new: bool) -> std::io::Result<File> {
@@ -517,6 +573,68 @@ mod tests {
             [file(&deleted_keys_path(&nested)), dir(root.path()), dir(&created), dir(&nested)],
             "every directory create_dir_all made, and the ancestor that held the first one"
         );
+    }
+
+    #[test]
+    fn create_file_makes_a_durable_empty_file() {
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let denylist = DeletionDenylist::load(root.path()).unwrap();
+        let guard = arm_sync_fail(root.path());
+        denylist.create_file().expect_err("a file that is not durable is not a success");
+        drop(guard);
+        take_syncs();
+        denylist.create_file().expect("retry");
+        assert_eq!(take_syncs(), [file(&path), dir(root.path())]);
+        denylist.create_file().unwrap();
+        assert_eq!(take_syncs(), [], "nothing is owed after the retry");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert!(DeletionDenylist::load(root.path()).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_file_does_not_change_an_existing_file_or_follow_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let [target, missing] = ["target", "missing"].map(|name| root.path().join(name));
+        let line = format_pubkey_line(&sample_pubkey(1));
+        for name in [&path, &target] {
+            fs::write(name, &line).unwrap();
+            fs::set_permissions(name, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let assert_unchanged = |name: &Path| {
+            assert_eq!(fs::read_to_string(name).unwrap(), line);
+            assert_eq!(fs::metadata(name).unwrap().permissions().mode() & 0o777, 0o644);
+        };
+        let denylist = DeletionDenylist::load(root.path()).unwrap();
+        denylist.create_file().unwrap();
+        assert_unchanged(&path);
+
+        for linked in [&target, &missing] {
+            fs::remove_file(&path).unwrap();
+            symlink(linked, &path).unwrap();
+            denylist.create_file().expect_err("a link is not the denylist file");
+        }
+        assert_unchanged(&target);
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_file_refuses_a_directory_and_a_fifo() {
+        for command in ["mkdir", "mkfifo"] {
+            let root = TempDir::new().unwrap();
+            let denylist = DeletionDenylist::load(root.path()).unwrap();
+            let path = deleted_keys_path(root.path());
+            assert!(std::process::Command::new(command).arg(&path).status().unwrap().success());
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(denylist.create_file().is_err()));
+            // Only an open that waits for a writer reaches this limit.
+            let refused = result.recv_timeout(std::time::Duration::from_secs(60));
+            assert_eq!(refused, Ok(true), "{command}");
+        }
     }
 
     #[test]

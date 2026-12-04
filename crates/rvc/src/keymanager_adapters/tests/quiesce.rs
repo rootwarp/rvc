@@ -609,11 +609,11 @@ async fn failed_reimport_leaves_the_key_quiesced() {
     assert!(h.registry.contains(&h.pk));
     assert!(h.denylist.contains(&h.pk));
 
-    // SEC-1b persistence: `remove` rewrites the denylist file. A directory at
-    // that path makes the rewrite fail after admission.
-    let path = h.denylist.path().to_path_buf();
-    std::fs::remove_file(&path).expect("denylist file");
-    std::fs::create_dir(&path).expect("denylist path is not a file");
+    // SEC-1b persistence: with a second entry, `remove` writes a temp file. A
+    // directory at that path makes the rewrite fail after admission.
+    h.denylist.insert(&[9; 48]).expect("second entry");
+    let tmp = h.denylist.path().with_file_name(".rvc.deleted_keys.tmp");
+    std::fs::create_dir(tmp).expect("temp path is not a file");
 
     let again = import_one(&h.state, &h.json, None).await;
     assert_eq!(again.data[0].status, ImportStatus::Error, "persistence failure: {again:?}");

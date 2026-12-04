@@ -1804,6 +1804,7 @@ fn delete_denylists_even_when_secret_removal_fails() {
             super::super::keystore::IMPORT_SECRET_REMOVE_FAILS.with(|flag| flag.set(true));
             _sync_guard = Some(fail_secrets_dir_sync_of_delete());
         } else if case == "denylist-io" || case == "both-io" {
+            std::fs::remove_file(&deny_path).unwrap();
             std::fs::create_dir(&deny_path).unwrap();
             if case == "both-io" {
                 super::super::keystore::IMPORT_SECRET_REMOVE_FAILS.with(|flag| flag.set(true));
@@ -3017,6 +3018,10 @@ impl FailedImport {
         self.keystore_dir.path().join(".rvc.keymanager-secrets")
     }
 
+    fn denylist(&self) -> std::path::PathBuf {
+        self.keystore_dir.path().join(".rvc.deleted_keys")
+    }
+
     /// The rollback of the import cannot change `locked`.
     async fn run(&self, locked: &[&std::path::Path]) {
         let dirs: Vec<_> = locked.iter().map(|dir| dir.to_path_buf()).collect();
@@ -3046,7 +3051,8 @@ async fn leftover_of_a_failed_import_does_not_load_when_no_exclusion_can_be_save
         } else {
             import.adapter.fail_after_admit();
         }
-        import.run(&[import.keystore_dir.path(), import.validators_dir.path()]).await;
+        let denylist = import.denylist();
+        import.run(&[import.keystore_dir.path(), import.validators_dir.path(), &denylist]).await;
         assert!(import.json().exists(), "the fault must leave the keystore file");
         assert_eq!(
             import.restart().await.expect("boot"),
@@ -3066,7 +3072,7 @@ async fn leftover_of_a_failed_import_with_a_saved_disabled_row_does_not_stop_the
         } else {
             import.adapter.fail_after_admit();
         }
-        import.run(&[import.keystore_dir.path(), &import.secrets()]).await;
+        import.run(&[import.keystore_dir.path(), &import.secrets(), &import.denylist()]).await;
         assert_eq!(
             import.restart().await.expect("boot"),
             [Some(false), Some(true)],
@@ -3075,17 +3081,20 @@ async fn leftover_of_a_failed_import_with_a_saved_disabled_row_does_not_stop_the
     }
 }
 
-/// A denylist entry is enough too.
+/// All the directories are read-only, and the import password stays. The rollback
+/// can still append to the denylist and write the validators file in place.
 #[tokio::test]
-async fn leftover_of_a_failed_import_stays_whole_with_a_saved_denylist_entry() {
-    let import = FailedImport::new();
-    // An append to this file works in a directory that is read-only.
-    std::fs::write(import.keystore_dir.path().join(".rvc.deleted_keys"), "").unwrap();
-    import.adapter.fail_after_admit();
-    let secrets = import.secrets();
-    import.run(&[import.keystore_dir.path(), import.validators_dir.path(), &secrets]).await;
-    assert!(std::fs::metadata(import.json()).unwrap().len() > 0);
-    assert_eq!(import.restart().await.expect("boot"), [None, Some(true)]);
+async fn failed_import_in_read_only_directories_does_not_stop_the_boot() {
+    for window in [0, 30] {
+        let import = FailedImport::new();
+        import.adapter.set_doppelganger_window(std::time::Duration::from_secs(window));
+        import.adapter.fail_after_admit();
+        let secrets = import.secrets();
+        import.run(&[import.keystore_dir.path(), import.validators_dir.path(), &secrets]).await;
+        assert!(secrets.join(pubkey_hex(import.pk())).exists(), "the password must stay");
+        assert!(std::fs::metadata(import.json()).unwrap().len() > 0);
+        assert_eq!(import.restart().await.expect("boot"), [None, Some(true)], "window={window}");
+    }
 }
 
 /// Boot does not go on with a password whose keystore is empty.
@@ -3093,8 +3102,9 @@ async fn leftover_of_a_failed_import_stays_whole_with_a_saved_denylist_entry() {
 async fn leftover_of_a_failed_import_with_its_password_and_no_exclusion_stops_the_boot() {
     let import = FailedImport::new();
     import.adapter.fail_after_admit();
-    let secrets = import.secrets();
-    import.run(&[import.keystore_dir.path(), import.validators_dir.path(), &secrets]).await;
+    let (secrets, denylist) = (import.secrets(), import.denylist());
+    let dirs = [import.keystore_dir.path(), import.validators_dir.path()];
+    import.run(&[dirs[0], dirs[1], &secrets, &denylist]).await;
     let error = import.restart().await.expect_err("the key must not load").to_string();
     assert!(error.contains("keystore is corrupt"), "{error}");
 }

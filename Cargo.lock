@@ -4694,6 +4694,7 @@ name = "rvc-validator-store"
 version = "0.9.0"
 dependencies = [
  "hex",
+ "libc",
  "parking_lot",
  "rvc-eth-types",
  "rvc-observability",
