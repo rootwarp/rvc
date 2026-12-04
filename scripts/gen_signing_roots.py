@@ -10,7 +10,8 @@ from argv. DOMAIN_* bytes are parsed from the pinned beacon-chain spec
 
 --out is the 4.0 PTC / proposer-preferences artifact. --gloas-out is the
 island L3 artifact (block, aggregate-and-proof, envelope, AttestationData
-index=1). This file must not name a destination.
+index=1). With --duty-roots, --out is the aggregate and sync-committee duty
+artifact instead. This file must not name a destination.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ if sys.version_info < (3, 12):
         f"error: python >= 3.12 required, got {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     )
 
-from ssz import BitVector, Boolean, ByteVector, Container, Root, Uint64, hash_tree_root
+from ssz import BitList, BitVector, Boolean, ByteVector, Container, Root, Uint64, hash_tree_root
 
 SPEC_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SPEC_REL_RE = re.compile(r"^specs/[A-Za-z0-9._/-]+\.md$")
@@ -630,9 +631,126 @@ def emit_contribution_yaml(
     return "\n".join(lines) + "\n"
 
 
+# Duty objects of the remote-signer HTTP sign suite (routes/tests/mod.rs
+# sample_aggregate_and_proof and sample_contribution_and_proof). The fork
+# version and the genesis validators root come from argv.
+DUTY_SLOT = 5
+DUTY_AGGREGATOR_INDEX = 1
+DUTY_SIGNATURE = bytes.fromhex("ab" * 96)
+DUTY_SELECTION_PROOF = bytes.fromhex("cd" * 96)
+DUTY_AGGREGATION_BITS = bytes.fromhex("01")
+DUTY_SOURCE_EPOCH = 1
+DUTY_TARGET_EPOCH = 2
+DUTY_SYNC_BLOCK_ROOT = bytes.fromhex("22" * 32)
+DUTY_CONTRIBUTION_BLOCK_ROOT = bytes.fromhex("11" * 32)
+DUTY_CONTRIBUTION_BITS = bytes.fromhex("00" * 16)
+ALTAIR_DOMAIN_NAMES = (
+    "DOMAIN_SYNC_COMMITTEE",
+    "DOMAIN_CONTRIBUTION_AND_PROOF",
+)
+
+
+class CommitteeBits(BitList):
+    """phase0 Bitlist[MAX_VALIDATORS_PER_COMMITTEE]."""
+
+    LIMIT = 2048
+
+
+class Attestation(Container):
+    aggregation_bits: CommitteeBits
+    data: AttestationData
+    signature: BLSSignature
+
+
+class AggregateAndProof(Container):
+    aggregator_index: Uint64
+    aggregate: Attestation
+    selection_proof: BLSSignature
+
+
+def duty_aggregate_and_proof() -> AggregateAndProof:
+    return AggregateAndProof(
+        aggregator_index=Uint64(DUTY_AGGREGATOR_INDEX),
+        aggregate=Attestation(
+            aggregation_bits=CommitteeBits.decode_bytes(DUTY_AGGREGATION_BITS),
+            data=AttestationData(
+                slot=Uint64(DUTY_SLOT),
+                index=Uint64(0),
+                beacon_block_root=Root(),
+                source=Checkpoint(epoch=Uint64(DUTY_SOURCE_EPOCH), root=Root()),
+                target=Checkpoint(epoch=Uint64(DUTY_TARGET_EPOCH), root=Root()),
+            ),
+            signature=BLSSignature(DUTY_SIGNATURE),
+        ),
+        selection_proof=BLSSignature(DUTY_SELECTION_PROOF),
+    )
+
+
+def duty_contribution_and_proof() -> ContributionAndProof:
+    return ContributionAndProof(
+        aggregator_index=Uint64(DUTY_AGGREGATOR_INDEX),
+        contribution=SyncCommitteeContribution(
+            slot=Uint64(DUTY_SLOT),
+            beacon_block_root=Root(DUTY_CONTRIBUTION_BLOCK_ROOT),
+            subcommittee_index=Uint64(0),
+            aggregation_bits=SubcommitteeBits.decode_bytes(DUTY_CONTRIBUTION_BITS),
+            signature=BLSSignature(DUTY_SIGNATURE),
+        ),
+        selection_proof=BLSSignature(DUTY_SELECTION_PROOF),
+    )
+
+
+def emit_duty_yaml(
+    spec_tag: str,
+    fork_version: Version,
+    genesis_validators_root: Root,
+    domains: dict[str, bytes],
+) -> str:
+    # A sync-committee message signs the block root, not the message container.
+    rows = (
+        ("AggregateAndProof", "DOMAIN_AGGREGATE_AND_PROOF", duty_aggregate_and_proof()),
+        ("SyncCommitteeMessage", "DOMAIN_SYNC_COMMITTEE", Root(DUTY_SYNC_BLOCK_ROOT)),
+        (
+            "ContributionAndProof",
+            "DOMAIN_CONTRIBUTION_AND_PROOF",
+            duty_contribution_and_proof(),
+        ),
+    )
+    lines = [
+        "# Aggregate and sync-committee duty signing roots from eth-ssz-specs==0.1.0.",
+        "# compute_domain / get_domain / compute_signing_root match pyspec phase0.",
+        "# DOMAIN_* parsed from phase0 + altair beacon-chain.md at spec_tag.",
+        "package: eth-ssz-specs==0.1.0",
+        f"spec_tag: {spec_tag}",
+        f"fork_version: '{hex_bytes(fork_version)}'",
+        f"genesis_validators_root: '{hex32(genesis_validators_root)}'",
+        "containers:",
+    ]
+    for name, domain_name, signed_object in rows:
+        domain = get_domain(
+            DomainType(domains[domain_name]),
+            fork_version,
+            genesis_validators_root,
+        )
+        lines.extend(
+            [
+                f"  - name: {name}",
+                f"    domain: {domain_name}",
+                f"    root: '{hex32(hash_tree_root(signed_object))}'",
+                f"    signing_root: '{hex32(compute_signing_root(signed_object, domain))}'",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate Gloas signing-root vectors.")
     parser.add_argument("--out", required=True, help="Destination YAML path")
+    parser.add_argument(
+        "--duty-roots",
+        action="store_true",
+        help="Write the aggregate and sync-committee duty artifact to --out, and nothing else.",
+    )
     parser.add_argument(
         "--contribution-out",
         help="Optional ContributionAndProof signing-root YAML. Absent: not written.",
@@ -674,6 +792,22 @@ def main() -> int:
     genesis_validators_root = Root(
         parse_hex_bytes("genesis-validators-root", args.genesis_validators_root, 32)
     )
+    if args.duty_roots:
+        if args.gloas_out or args.contribution_out or args.contribution_forks.strip():
+            raise SystemExit("error: --duty-roots takes no other artifact option")
+        markdown = "\n".join(
+            load_consensus_spec(args.spec_tag, f"specs/{fork}/beacon-chain.md")
+            for fork in ("phase0", "altair")
+        )
+        domains = parse_domain_types(
+            markdown, ("DOMAIN_AGGREGATE_AND_PROOF",) + ALTAIR_DOMAIN_NAMES
+        )
+        write_yaml(
+            Path(args.out),
+            emit_duty_yaml(args.spec_tag, fork_version, genesis_validators_root, domains),
+        )
+        return 0
+
     gloas_md = load_consensus_spec(args.spec_tag, "specs/gloas/beacon-chain.md")
     phase0_md = load_consensus_spec(args.spec_tag, "specs/phase0/beacon-chain.md")
     domains = parse_domain_types(phase0_md + "\n" + gloas_md, ALL_DOMAIN_NAMES)

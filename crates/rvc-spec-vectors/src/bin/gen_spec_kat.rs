@@ -7,7 +7,8 @@
 //! `root` fields (`mix_in_length`-wrapped). `--out` copies P4 Gloas container
 //! roots from `ssz_static` when present, else the 4.0 pyspec artifact, and
 //! copies L3 signing roots from `gen_signing_roots.py` (this binary never
-//! computes a domain). A sibling `gloas_signing_kat.rs` copies island L3
+//! computes a domain). It also copies the altair sync-committee container
+//! roots from `ssz_static`. A sibling `gloas_signing_kat.rs` copies island L3
 //! signing roots from the same recipe. `--gloas-out` emits the rvc-gloas
 //! per-preset island KATs from official `ssz_static` (or a documented residual).
 
@@ -90,6 +91,17 @@ const ZERO_ROOT_HEX: &str = "000000000000000000000000000000000000000000000000000
 const PROGRESSIVE_ID: &str = "progressive";
 const SIGNING_ROOTS_ID: &str = "signing-roots";
 const GLOAS_SIGNING_ROOTS_ID: &str = "gloas-signing-roots";
+const DUTY_SIGNING_ROOTS_ID: &str = "duty-signing-roots";
+
+/// Altair containers copied from the official mainnet `ssz_static` case.
+const ALTAIR_SSZ_STATIC: &[&str] = &["SyncCommitteeContribution", "ContributionAndProof"];
+
+/// Remote-signer duty signing roots copied from the pyspec recipe.
+const DUTY_SIGNING_KAT: &[(&str, &str)] = &[
+    ("AggregateAndProof", "KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT"),
+    ("SyncCommitteeMessage", "KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT"),
+    ("ContributionAndProof", "KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT"),
+];
 
 /// Island L3 signing roots copied from the 4.0 pyspec recipe (issue 5.13a).
 const GLOAS_SIGNING_KAT: &[(&str, &str)] = &[
@@ -138,12 +150,14 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     require_generated_id(&generated, PROGRESSIVE_ID)?;
     require_generated_id(&generated, SIGNING_ROOTS_ID)?;
     require_generated_id(&generated, GLOAS_SIGNING_ROOTS_ID)?;
+    require_generated_id(&generated, DUTY_SIGNING_ROOTS_ID)?;
 
     let mut inputs = Vec::new();
     let mut progressive_parsed = None;
     let mut signing_artifact = None;
     let mut gloas_signing_artifact = None;
     let mut gloas_signing_pin = None;
+    let mut duty_signing_artifact = None;
     for pin in &generated {
         let path = workspace.join(&pin.output);
         if !path.is_file() {
@@ -183,6 +197,9 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             gloas_signing_artifact = Some(parse_signing_roots_artifact(&text)?);
             gloas_signing_pin = Some(pin.clone());
         }
+        if pin.id == DUTY_SIGNING_ROOTS_ID {
+            duty_signing_artifact = Some(parse_signing_roots_artifact(&text)?);
+        }
         push_input(&mut inputs, &workspace, &path)?;
     }
     let parsed = progressive_parsed
@@ -191,6 +208,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         .ok_or_else(|| format!("vectors.lock [[generated]] missing id={SIGNING_ROOTS_ID}"))?;
     let gloas_signing = gloas_signing_artifact
         .ok_or_else(|| format!("vectors.lock [[generated]] missing id={GLOAS_SIGNING_ROOTS_ID}"))?;
+    let duty_signing = duty_signing_artifact
+        .ok_or_else(|| format!("vectors.lock [[generated]] missing id={DUTY_SIGNING_ROOTS_ID}"))?;
     let gloas_pin = gloas_signing_pin
         .ok_or_else(|| format!("vectors.lock [[generated]] missing id={GLOAS_SIGNING_ROOTS_ID}"))?;
 
@@ -202,6 +221,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     inputs.dedup_by(|a, b| a.rel == b.rel);
 
     let gloas = resolve_gloas_kat(&ssz_static_files, &signing)?;
+    let altair = resolve_altair_kat(&ssz_static_files)?;
+    let duty = resolve_duty_signing_kat(&duty_signing)?;
 
     let source = format!("ethereum/consensus-specs@{spec_tag} ethereum/ssz-specs@{ssz_tag}");
     let generator = format!("{GENERATOR_NAME} {GENERATOR_VERSION}");
@@ -213,6 +234,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         inputs: &inputs,
         parsed: &parsed,
         gloas: &gloas,
+        altair: &altair,
+        duty: &duty,
     })?;
 
     write_stable(&args.out, &body)?;
@@ -782,6 +805,47 @@ fn resolve_gloas_kat(
     Ok(GloasKat { containers, payload_attestation_signing_root, proposer_preferences_signing_root })
 }
 
+struct AltairCase {
+    container: &'static str,
+    root_hex: String,
+    ssz_hex: String,
+}
+
+fn resolve_altair_kat(ssz_static_files: &[PathBuf]) -> Result<Vec<AltairCase>, String> {
+    ALTAIR_SSZ_STATIC
+        .iter()
+        .map(|container| {
+            let case =
+                format!("mainnet/altair/{SSZ_STATIC}/{container}/{GLOAS_SUITE}/{GLOAS_CASE}");
+            let find = |file: &str| {
+                ssz_static_files
+                    .iter()
+                    .find(|path| path.ends_with(format!("{case}/{file}")))
+                    .ok_or_else(|| format!("missing official ssz_static file {case}/{file}"))
+            };
+            let root_hex = parse_ssz_static_root(&read_to_string(find("roots.yaml")?)?)?;
+            let path = find("serialized.ssz_snappy")?;
+            let snappy = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let ssz = decode_snappy(&snappy).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(AltairCase { container, root_hex, ssz_hex: hex::encode(ssz) })
+        })
+        .collect()
+}
+
+fn resolve_duty_signing_kat(
+    artifact: &SigningRootsArtifact,
+) -> Result<Vec<(&'static str, &'static str, String)>, String> {
+    DUTY_SIGNING_KAT
+        .iter()
+        .map(|(name, const_name)| {
+            let hex = artifact.signing_roots.get(*name).cloned().ok_or_else(|| {
+                format!("{DUTY_SIGNING_ROOTS_ID} artifact missing {name} signing_root")
+            })?;
+            Ok((*name, *const_name, hex))
+        })
+        .collect()
+}
+
 struct IslandSigningKat {
     rows: Vec<(&'static str, String)>,
     argv_flip_signing_root: String,
@@ -924,6 +988,8 @@ struct RenderInput<'a> {
     inputs: &'a [InputHash],
     parsed: &'a ProgressiveVectors,
     gloas: &'a GloasKat,
+    altair: &'a [AltairCase],
+    duty: &'a [(&'static str, &'static str, String)],
 }
 
 fn render(input: &RenderInput<'_>) -> Result<String, String> {
@@ -1050,6 +1116,39 @@ fn render(input: &RenderInput<'_>) -> Result<String, String> {
         &input.gloas.proposer_preferences_signing_root,
         "ProposerPreferences signing root copied from the 4.0 pyspec artifact.",
     )?;
+
+    for case in input.altair {
+        let name = camel_to_screaming(case.container);
+        let origin = format!(
+            "mainnet altair `ssz_static` `{}` {GLOAS_SUITE}/{GLOAS_CASE} ({})",
+            case.container, input.source
+        );
+        emit_hex_const(
+            &mut out,
+            &format!("SPEC_{name}_ROOT"),
+            &case.root_hex,
+            &format!("Official root of {origin}."),
+        )?;
+        emit_long_hex_const(
+            &mut out,
+            "",
+            &format!("SPEC_{name}_SSZ"),
+            &case.ssz_hex,
+            &format!("Decoded SSZ of {origin}."),
+        )?;
+    }
+
+    for (container, const_name, hex) in input.duty {
+        emit_hex_const(
+            &mut out,
+            const_name,
+            hex,
+            &format!(
+                "{container} signing root from `scripts/gen_signing_roots.py --duty-roots` ({}).",
+                input.source
+            ),
+        )?;
+    }
 
     Ok(format!("{}\n", out.trim_end()))
 }

@@ -128,7 +128,10 @@ pub struct SignedContributionAndProof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tree_hash::MerkleHasher;
+    use rvc_spec_vectors::spec_kat::{
+        SPEC_CONTRIBUTION_AND_PROOF_ROOT, SPEC_CONTRIBUTION_AND_PROOF_SSZ,
+        SPEC_SYNC_COMMITTEE_CONTRIBUTION_ROOT, SPEC_SYNC_COMMITTEE_CONTRIBUTION_SSZ,
+    };
 
     /// Pins `subcommittee_index` to the legacy expression that used to live in
     /// the orchestrator (F99 / RF3-20).
@@ -451,53 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sync_committee_contribution_tree_hash_leaf_count() {
-        use crate::tree_hash_utils::vec_u8_tree_hash_root;
-
-        let contrib = sample_contribution();
-        let actual_hash = contrib.tree_hash_root();
-
-        // Manually compute with 5 leaves to lock in the correct leaf count
-        let mut hasher = MerkleHasher::with_leaves(5);
-        hasher.write(contrib.slot.tree_hash_root().as_slice()).unwrap();
-        hasher.write(contrib.beacon_block_root.tree_hash_root().as_slice()).unwrap();
-        hasher.write(contrib.subcommittee_index.tree_hash_root().as_slice()).unwrap();
-        hasher.write(vec_u8_tree_hash_root(&contrib.aggregation_bits).as_slice()).unwrap();
-        hasher.write(vec_u8_tree_hash_root(&contrib.signature).as_slice()).unwrap();
-        let expected_hash = hasher.finish().unwrap();
-
-        assert_eq!(
-            actual_hash, expected_hash,
-            "tree_hash_root must match manual computation with 5 leaves"
-        );
-    }
-
-    #[test]
-    fn test_sync_committee_contribution_wrong_leaf_count_differs() {
-        use crate::tree_hash_utils::vec_u8_tree_hash_root;
-
-        let contrib = sample_contribution();
-        let correct_hash = contrib.tree_hash_root();
-
-        // Compute with wrong leaf count (4 instead of 5) — must produce a different hash.
-        // with_leaves(4) only accepts 4 writes, so the 5th write will error.
-        // This proves the leaf count matters: changing with_leaves(5) to with_leaves(4)
-        // would break the implementation.
-        let mut hasher = MerkleHasher::with_leaves(4);
-        hasher.write(contrib.slot.tree_hash_root().as_slice()).unwrap();
-        hasher.write(contrib.beacon_block_root.tree_hash_root().as_slice()).unwrap();
-        hasher.write(contrib.subcommittee_index.tree_hash_root().as_slice()).unwrap();
-        hasher.write(vec_u8_tree_hash_root(&contrib.aggregation_bits).as_slice()).unwrap();
-        // 5th write would fail with 4 leaves — the hash from 4 leaves differs from 5
-        let wrong_hash = hasher.finish().unwrap();
-
-        assert_ne!(
-            correct_hash, wrong_hash,
-            "with_leaves(4) must produce different hash than with_leaves(5)"
-        );
-    }
-
-    #[test]
     fn test_contribution_and_proof_tree_hash_deterministic() {
         let proof = sample_contribution_and_proof();
         let hash1 = proof.tree_hash_root();
@@ -517,40 +473,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_contribution_and_proof_tree_hash_leaf_count() {
-        use crate::tree_hash_utils::vec_u8_tree_hash_root;
-
-        let proof = sample_contribution_and_proof();
-        let actual_hash = proof.tree_hash_root();
-
-        // Manually compute with 3 leaves to lock in the correct leaf count
-        let mut hasher = MerkleHasher::with_leaves(3);
-        hasher.write(proof.aggregator_index.tree_hash_root().as_slice()).unwrap();
-        hasher.write(proof.contribution.tree_hash_root().as_slice()).unwrap();
-        hasher.write(vec_u8_tree_hash_root(&proof.selection_proof).as_slice()).unwrap();
-        let expected_hash = hasher.finish().unwrap();
-
-        assert_eq!(
-            actual_hash, expected_hash,
-            "tree_hash_root must match manual computation with 3 leaves"
-        );
+    fn contribution_from_ssz(ssz: &[u8]) -> SyncCommitteeContribution {
+        assert_eq!(ssz.len(), 160, "mainnet SyncCommitteeContribution SSZ length");
+        SyncCommitteeContribution {
+            slot: u64::from_le_bytes(ssz[..8].try_into().unwrap()),
+            beacon_block_root: ssz[8..40].try_into().unwrap(),
+            subcommittee_index: u64::from_le_bytes(ssz[40..48].try_into().unwrap()),
+            aggregation_bits: ssz[48..64].to_vec(),
+            signature: ssz[64..].to_vec(),
+        }
     }
 
     #[test]
-    fn test_contribution_and_proof_wrong_leaf_count_differs() {
-        let proof = sample_contribution_and_proof();
-        let correct_hash = proof.tree_hash_root();
+    fn test_sync_committee_contribution_matches_spec_tree_hash_root() {
+        let ssz = hex::decode(SPEC_SYNC_COMMITTEE_CONTRIBUTION_SSZ).unwrap();
+        let root = contribution_from_ssz(&ssz).tree_hash_root();
+        assert_eq!(hex::encode(root), SPEC_SYNC_COMMITTEE_CONTRIBUTION_ROOT);
+    }
 
-        // Compute with wrong leaf count (2 instead of 3) — must produce different hash
-        let mut hasher = MerkleHasher::with_leaves(2);
-        hasher.write(proof.aggregator_index.tree_hash_root().as_slice()).unwrap();
-        hasher.write(proof.contribution.tree_hash_root().as_slice()).unwrap();
-        let wrong_hash = hasher.finish().unwrap();
-
-        assert_ne!(
-            correct_hash, wrong_hash,
-            "with_leaves(2) must produce different hash than with_leaves(3)"
-        );
+    #[test]
+    fn test_contribution_and_proof_matches_spec_tree_hash_root() {
+        let ssz = hex::decode(SPEC_CONTRIBUTION_AND_PROOF_SSZ).unwrap();
+        let proof = ContributionAndProof {
+            aggregator_index: u64::from_le_bytes(ssz[..8].try_into().unwrap()),
+            contribution: contribution_from_ssz(&ssz[8..168]),
+            selection_proof: ssz[168..].to_vec(),
+        };
+        assert_eq!(hex::encode(proof.tree_hash_root()), SPEC_CONTRIBUTION_AND_PROOF_ROOT);
     }
 }

@@ -5,11 +5,13 @@
 //! # Provenance
 //!
 //! provenance-source: ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0
+//! provenance-generated: id=duty-signing-roots sha256=d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041
 //! provenance-generated: id=gloas-signing-roots sha256=4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
 //! provenance-generated: id=progressive sha256=af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-generated: id=signing-roots sha256=ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
 //! provenance-generator: gen-spec-kat 0.9.0
-//! provenance-date: 2026-11-22
+//! provenance-date: 2026-12-04
+//! provenance-input: crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/progressive/roots.yaml sha256:af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/signing-roots/signing_roots.yaml sha256:ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135

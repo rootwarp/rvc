@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use rvc_spec_vectors::spec_kat::{
-    KAT_GLOAS_PAYLOAD_ATTESTATION_SIGNING_ROOT, KAT_GLOAS_PROPOSER_PREFERENCES_SIGNING_ROOT,
+    KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT, KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT,
+    KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT, KAT_GLOAS_PAYLOAD_ATTESTATION_SIGNING_ROOT,
+    KAT_GLOAS_PROPOSER_PREFERENCES_SIGNING_ROOT, SPEC_CONTRIBUTION_AND_PROOF_ROOT,
     SPEC_GLOAS_PAYLOADATTESTATIONDATA_ROOT, SPEC_GLOAS_PAYLOADATTESTATIONMESSAGE_ROOT,
     SPEC_GLOAS_PROPOSERPREFERENCES_ROOT, SPEC_PROGRESSIVE_ACTIVE_FIELD_ROOTS,
     SPEC_PROGRESSIVE_ACTIVE_FIELD_WIDTHS, SPEC_PROGRESSIVE_CHUNKS_0, SPEC_PROGRESSIVE_CHUNK_COUNTS,
-    SPEC_PROGRESSIVE_CHUNK_ROOTS,
+    SPEC_PROGRESSIVE_CHUNK_ROOTS, SPEC_SYNC_COMMITTEE_CONTRIBUTION_ROOT,
 };
 
 const CHUNK_COUNTS: &[u32] = &[0, 1, 2, 4, 5, 6, 20, 21, 22, 84, 85, 86];
@@ -152,6 +154,10 @@ fn test_spec_kat_header_provenance_fields_are_nonempty() {
         generated_lines.iter().any(|line| line.contains("id=gloas-signing-roots")),
         "provenance-generated must name [[generated]] id=gloas-signing-roots: {generated_lines:?}"
     );
+    assert!(
+        generated_lines.iter().any(|line| line.contains("id=duty-signing-roots")),
+        "provenance-generated must name [[generated]] id=duty-signing-roots: {generated_lines:?}"
+    );
     for line in &generated_lines {
         let generated = line.strip_prefix("//! provenance-generated:").expect("prefix").trim();
         assert!(generated.contains("id="), "provenance-generated must name id: {generated}");
@@ -165,6 +171,7 @@ fn test_spec_kat_header_provenance_fields_are_nonempty() {
     let mut saw_progressive = false;
     let mut saw_signing = false;
     let mut saw_gloas_signing = false;
+    let mut saw_duty_signing = false;
     for line in &inputs {
         let rest = line.strip_prefix("//! provenance-input:").expect("prefix").trim();
         let (path, sha) = rest.split_once(" sha256:").unwrap_or_else(|| {
@@ -182,10 +189,14 @@ fn test_spec_kat_header_provenance_fields_are_nonempty() {
         if path.contains("vectors-generated/gloas-signing-roots/signing_roots.yaml") {
             saw_gloas_signing = true;
         }
+        if path.contains("vectors-generated/duty-signing-roots/signing_roots.yaml") {
+            saw_duty_signing = true;
+        }
     }
     assert!(saw_progressive, "header must hash the 3.4b progressive artifact");
     assert!(saw_signing, "header must hash the 4.0 signing-roots artifact");
     assert!(saw_gloas_signing, "header must hash the island gloas-signing-roots artifact");
+    assert!(saw_duty_signing, "header must hash the duty-signing-roots artifact");
 }
 
 #[test]
@@ -333,6 +344,44 @@ fn test_spec_kat_gloas_constants_match_pyspec_artifact() {
     ] {
         let _root: [u8; 32] = parse_root(hex);
     }
+}
+
+#[test]
+fn test_spec_kat_sync_committee_roots_match_official_ssz_static() {
+    for (container, hex) in [
+        ("SyncCommitteeContribution", SPEC_SYNC_COMMITTEE_CONTRIBUTION_ROOT),
+        ("ContributionAndProof", SPEC_CONTRIBUTION_AND_PROOF_ROOT),
+    ] {
+        let path = fixtures_root().join(format!(
+            "tests/mainnet/altair/ssz_static/{container}/ssz_random/case_0/roots.yaml"
+        ));
+        let body =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert_eq!(hex, yaml_root_hex(&body), "{container}");
+    }
+}
+
+#[test]
+fn test_spec_kat_duty_signing_roots_match_pyspec_artifact() {
+    let path = crate_dir().join("vectors-generated/duty-signing-roots/signing_roots.yaml");
+    let body = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let (_, signing) = parse_signing_roots_artifact(&body);
+    for (container, hex) in [
+        ("AggregateAndProof", KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT),
+        ("SyncCommitteeMessage", KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT),
+        ("ContributionAndProof", KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT),
+    ] {
+        assert_eq!(Some(hex), signing.get(container).map(String::as_str), "{container}");
+    }
+}
+
+#[test]
+fn test_gen_spec_kat_rejects_missing_sync_committee_case() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let result = run_gen(tmp.path(), &tmp.path().join("spec_kat.rs"));
+    let log = combined(&result);
+    assert!(!result.status.success(), "a missing official case must fail: {log}");
+    assert!(log.contains("SyncCommitteeContribution"), "error must name the container: {log}");
 }
 
 #[test]

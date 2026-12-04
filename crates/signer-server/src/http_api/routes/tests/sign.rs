@@ -1,7 +1,17 @@
 //! Happy-path KATs, domain checks, slashing 412 on re-sign, span/request-id.
 
 use super::*;
+use rvc_spec_vectors::spec_kat::{
+    KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT, KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT,
+    KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT,
+};
 use tracing_test::traced_test;
+
+/// The test key's signature over a known-answer signing root.
+fn sign_kat(signing_root_hex: &str) -> Vec<u8> {
+    let root: Root = hex::decode(signing_root_hex).unwrap().try_into().unwrap();
+    test_keypair().0.sign(&root).to_bytes().to_vec()
+}
 
 // ── Real-gate 412 slashing harness (Issue 2.8b, reused by 2.9) ───────────
 
@@ -70,13 +80,9 @@ async fn randao_reveal_is_non_slashable_resign_ok() {
 #[tokio::test]
 async fn aggregate_and_proof_kat() {
     let agg = sample_aggregate_and_proof();
-    let domain = compute_domain(DOMAIN_AGGREGATE_AND_PROOF, CURRENT_VERSION, expected_gvr());
-    let object_root = agg.try_tree_hash_root().unwrap().0;
-    let (sk, _) = test_keypair();
-    let expected = sk.sign(&compute_signing_root(&object_root, domain)).to_bytes();
     let body =
         p1_body("AGGREGATE_AND_PROOF", "aggregate_and_proof", serde_json::to_string(&agg).unwrap());
-    assert_eq!(sign_ok(body).await, expected.to_vec());
+    assert_eq!(sign_ok(body).await, sign_kat(KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT));
 }
 
 #[tokio::test]
@@ -87,30 +93,24 @@ async fn sync_committee_message_kat_signs_the_block_root() {
         validator_index: 0,
         signature: dummy_sig(),
     };
-    let domain = compute_domain(DOMAIN_SYNC_COMMITTEE, CURRENT_VERSION, expected_gvr());
     // The signed object is the block ROOT, not the message container.
-    let (sk, _) = test_keypair();
-    let expected = sk.sign(&compute_signing_root(&msg.beacon_block_root, domain)).to_bytes();
     let body = p1_body(
         "SYNC_COMMITTEE_MESSAGE",
         "sync_committee_message",
         serde_json::to_string(&msg).unwrap(),
     );
-    assert_eq!(sign_ok(body).await, expected.to_vec());
+    assert_eq!(sign_ok(body).await, sign_kat(KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT));
 }
 
 #[tokio::test]
 async fn sync_committee_contribution_and_proof_kat() {
     let cap = sample_contribution_and_proof();
-    let domain = compute_domain(DOMAIN_CONTRIBUTION_AND_PROOF, CURRENT_VERSION, expected_gvr());
-    let (sk, _) = test_keypair();
-    let expected = sk.sign(&compute_signing_root(&cap, domain)).to_bytes();
     let body = p1_body(
         "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF",
         "contribution_and_proof",
         serde_json::to_string(&cap).unwrap(),
     );
-    assert_eq!(sign_ok(body).await, expected.to_vec());
+    assert_eq!(sign_ok(body).await, sign_kat(KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT));
 }
 
 /// 4.1-review polish: lock the no-panic property at the ROUTE layer for the

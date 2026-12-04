@@ -41,3 +41,14 @@ script=scripts/gen_signing_roots.py
 argv=--out crates/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --gloas-out crates/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --fork-version 0x07000001 --genesis-validators-root 0x0000000000000000000000000000000000000000000000000000000000000000 --spec-tag v1.7.0-beta.2
 output=crates/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml
 sha256=4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
+
+# Aggregate and sync-committee duty signing roots for the remote-signer HTTP sign suite.
+# Fork version and GVR (argv, D28) are the ones that suite sends in fork_info.
+[[generated]]
+id=duty-signing-roots
+python=3.13.7
+pip=eth-ssz-specs==0.1.0 -r crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/requirements.txt
+script=scripts/gen_signing_roots.py
+argv=--out crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml --duty-roots --fork-version 0x04000000 --genesis-validators-root 0xaabbccddeeff00112233445566778899aabbccddeeff00112233445566778899 --spec-tag v1.7.0-beta.2
+output=crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml
+sha256=d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041

@@ -114,18 +114,21 @@ mod tests {
         assert_ne!(*seed_no_pass, *seed_with_pass);
     }
 
+    /// BIP-39 seed of "abandon" x 23 + "art" with passphrase "TREZOR".
+    ///
+    /// Source: `vectors.json` in trezor/python-mnemonic v0.21
+    /// (commit d4b106cdec196202d44628026fcb8fedc8ea50c1).
+    const EXTERNAL_TREZOR_SEED_HEX: &str = concat!(
+        "bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd30971",
+        "70af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8",
+    );
+
     #[test]
     fn test_mnemonic_to_seed_known_vector() {
-        // Known BIP-39 test vector: "abandon" x 23 + "art", empty passphrase
         let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
         let mnemonic = validate_mnemonic(phrase).unwrap();
-        let seed = mnemonic_to_seed(&mnemonic, "");
-
-        // Expected seed from BIP-39 reference (first 4 bytes as sanity check)
-        // The full seed can be verified with any BIP-39 tool
-        assert_eq!(seed.len(), 64);
-        // Ensure it's not all zeros
-        assert_ne!(*seed, [0u8; 64]);
+        let seed = mnemonic_to_seed(&mnemonic, "TREZOR");
+        assert_eq!(hex::encode(*seed), EXTERNAL_TREZOR_SEED_HEX);
     }
 
     #[test]

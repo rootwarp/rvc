@@ -8,7 +8,6 @@
 
 use crypto::{EncryptionKdf, Keystore};
 use eth_types::{DepositData, DepositMessage, DOMAIN_DEPOSIT};
-use sha2::Digest;
 use tree_hash::TreeHash;
 use zeroize::Zeroizing;
 
@@ -35,6 +34,18 @@ const EXECUTION_ADDRESS: [u8; 20] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
 ];
+
+/// Deposit roots for [`TEST_MNEMONIC`] (empty passphrase, index 0, mainnet, 32 ETH,
+/// [`EXECUTION_ADDRESS`]).
+///
+/// Source: `deposit_data-*.json` from ethereum/staking-deposit-cli v2.8.0
+/// (commit 948d3fc358fdae54ff47dd8045206276b0b6b914), command
+/// `existing-mnemonic --validator_start_index 0 --num_validators 1 --chain mainnet
+/// --eth1_withdrawal_address 0x0100000000000000000000000000000000000000`.
+const EXTERNAL_DEPOSIT_MESSAGE_ROOT_HEX: &str =
+    "82db89696e0b18c8442527692269b2c3955b9e555ae103c3d5983334118db636";
+const EXTERNAL_DEPOSIT_DATA_ROOT_HEX: &str =
+    "3b65cd865ac1bbe187ae40b0882c471f5bcfee316429dfdbcfa83cc11968c06c";
 
 fn derive_seed() -> Zeroizing<[u8; 64]> {
     let mnemonic = crypto::mnemonic::validate_mnemonic(TEST_MNEMONIC).unwrap();
@@ -77,98 +88,6 @@ fn test_withdrawal_key_differs_from_signing_key() {
         signing.to_bytes(),
         withdrawal.to_bytes(),
         "Signing and withdrawal keys must differ"
-    );
-}
-
-/// 0x01 withdrawal credentials format: 0x01 || 0x00*11 || address.
-#[test]
-fn test_eth1_withdrawal_credentials_format() {
-    let mut creds = [0u8; 32];
-    creds[0] = 0x01;
-    creds[12..32].copy_from_slice(&EXECUTION_ADDRESS);
-
-    assert_eq!(creds[0], 0x01);
-    assert_eq!(&creds[1..12], &[0u8; 11]);
-    assert_eq!(&creds[12..32], &EXECUTION_ADDRESS);
-}
-
-/// 0x00 withdrawal credentials format: 0x00 || SHA-256(pubkey)[1..32].
-#[test]
-fn test_bls_withdrawal_credentials_format() {
-    let seed = derive_seed();
-    let withdrawal_key =
-        crypto::eip2333::derive_key_from_path(seed.as_ref(), WITHDRAWAL_PATH).unwrap();
-    let pubkey = withdrawal_key.public_key();
-
-    let hash = sha2::Sha256::digest(pubkey.to_bytes());
-    // NOTE: we re-implement manually to cross-check the deposit module's impl
-    let mut expected_creds = [0u8; 32];
-    expected_creds[0] = 0x00;
-    expected_creds[1..32].copy_from_slice(&hash[1..32]);
-
-    // The actual computed BLS credentials should match
-    assert_eq!(expected_creds[0], 0x00);
-    assert_eq!(expected_creds.len(), 32);
-}
-
-/// Deposit message root is deterministic for a given (pubkey, credentials, amount).
-#[test]
-fn test_deposit_message_root_deterministic() {
-    let seed = derive_seed();
-    let signing_key = crypto::eip2333::derive_key_from_path(seed.as_ref(), SIGNING_PATH).unwrap();
-    let pubkey = signing_key.public_key().to_bytes();
-
-    let mut creds = [0u8; 32];
-    creds[0] = 0x01;
-    creds[12..32].copy_from_slice(&EXECUTION_ADDRESS);
-
-    let msg1 = DepositMessage { pubkey, withdrawal_credentials: creds, amount: DEPOSIT_AMOUNT };
-    let msg2 = DepositMessage { pubkey, withdrawal_credentials: creds, amount: DEPOSIT_AMOUNT };
-
-    assert_eq!(
-        msg1.tree_hash_root(),
-        msg2.tree_hash_root(),
-        "Deposit message root must be deterministic"
-    );
-}
-
-/// Deposit data root is deterministic for a given signing key and credentials.
-#[test]
-fn test_deposit_data_root_deterministic() {
-    let seed = derive_seed();
-    let signing_key = crypto::eip2333::derive_key_from_path(seed.as_ref(), SIGNING_PATH).unwrap();
-    let pubkey = signing_key.public_key().to_bytes();
-
-    let mut creds = [0u8; 32];
-    creds[0] = 0x01;
-    creds[12..32].copy_from_slice(&EXECUTION_ADDRESS);
-
-    let domain = crypto::compute_domain(DOMAIN_DEPOSIT, MAINNET_GENESIS_FORK_VERSION, [0u8; 32]);
-
-    let msg = DepositMessage { pubkey, withdrawal_credentials: creds, amount: DEPOSIT_AMOUNT };
-    let signing_root = crypto::compute_signing_root(&msg, domain);
-    let signature = signing_key.sign(&signing_root);
-
-    let data1 = DepositData {
-        pubkey,
-        withdrawal_credentials: creds,
-        amount: DEPOSIT_AMOUNT,
-        signature: signature.to_bytes(),
-    };
-
-    // Re-sign (same key, same root → same signature)
-    let signature2 = signing_key.sign(&signing_root);
-    let data2 = DepositData {
-        pubkey,
-        withdrawal_credentials: creds,
-        amount: DEPOSIT_AMOUNT,
-        signature: signature2.to_bytes(),
-    };
-
-    assert_eq!(
-        data1.tree_hash_root(),
-        data2.tree_hash_root(),
-        "Deposit data root must be deterministic"
     );
 }
 
@@ -399,7 +318,7 @@ fn test_reference_signing_pubkey() {
     );
 }
 
-/// Record and verify the reference deposit roots from the test mnemonic.
+/// The deposit roots for the test mnemonic equal the staking-deposit-cli output.
 #[test]
 fn test_reference_deposit_roots() {
     let seed = derive_seed();
@@ -411,35 +330,15 @@ fn test_reference_deposit_roots() {
     creds[12..32].copy_from_slice(&EXECUTION_ADDRESS);
 
     let msg = DepositMessage { pubkey, withdrawal_credentials: creds, amount: DEPOSIT_AMOUNT };
-    let msg_root = hex::encode(msg.tree_hash_root().0);
+    assert_eq!(hex::encode(msg.tree_hash_root().0), EXTERNAL_DEPOSIT_MESSAGE_ROOT_HEX);
 
     let domain = crypto::compute_domain(DOMAIN_DEPOSIT, MAINNET_GENESIS_FORK_VERSION, [0u8; 32]);
     let signing_root = crypto::compute_signing_root(&msg, domain);
-    let signature = signing_key.sign(&signing_root);
-
     let data = DepositData {
         pubkey,
         withdrawal_credentials: creds,
         amount: DEPOSIT_AMOUNT,
-        signature: signature.to_bytes(),
+        signature: signing_key.sign(&signing_root).to_bytes(),
     };
-    let data_root = hex::encode(data.tree_hash_root().0);
-
-    // Print for cross-referencing
-    eprintln!("Reference deposit_message_root: {}", msg_root);
-    eprintln!("Reference deposit_data_root: {}", data_root);
-
-    // Verify stability: re-sign and compare
-    let signature2 = signing_key.sign(&signing_root);
-    let data2 = DepositData {
-        pubkey,
-        withdrawal_credentials: creds,
-        amount: DEPOSIT_AMOUNT,
-        signature: signature2.to_bytes(),
-    };
-    assert_eq!(
-        hex::encode(data2.tree_hash_root().0),
-        data_root,
-        "Deposit data root must be stable across runs"
-    );
+    assert_eq!(hex::encode(data.tree_hash_root().0), EXTERNAL_DEPOSIT_DATA_ROOT_HEX);
 }

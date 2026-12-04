@@ -5,15 +5,21 @@
 //! # Provenance
 //!
 //! provenance-source: ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0
+//! provenance-generated: id=duty-signing-roots sha256=d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041
 //! provenance-generated: id=gloas-signing-roots sha256=4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
 //! provenance-generated: id=progressive sha256=af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-generated: id=signing-roots sha256=ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
 //! provenance-generator: gen-spec-kat 0.9.0
-//! provenance-date: 2026-11-22
+//! provenance-date: 2026-12-04
+//! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/ContributionAndProof/ssz_random/case_0/roots.yaml sha256:96d2e75a2e9bef7569c3c45246f62068695c6286cabaf701c57343e3918601d4
+//! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/ContributionAndProof/ssz_random/case_0/serialized.ssz_snappy sha256:791beefd95babde94f934d07a2bb65a63cf9941783ac83d6e1054a3c49f180de
+//! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/SyncCommitteeContribution/ssz_random/case_0/roots.yaml sha256:ad56165952629af0eae8f06f29a8e60b7e1183a3aa4b4cb1ce5a150834d5870b
+//! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/SyncCommitteeContribution/ssz_random/case_0/serialized.ssz_snappy sha256:d56f1acd77c4479ab57d6e6180f9f43c3743c4d11c4653eaf08f2fd52d62fac6
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_0/roots.yaml sha256:4fd39bfafadb40d3fca6a6b77e712d1535a0df2fee7ed2d58607cb518a655c22
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_0/serialized.ssz_snappy sha256:cac01c86ff78e57ad395c9e3bf0d0dfbb3dd41640a009b2a0cb8dc95509b3b51
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_1/roots.yaml sha256:64150d0e41e95c1a47bf3e67cc36ff1cfb48077e05d6e3ed3e18f814d85a0a72
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_1/serialized.ssz_snappy sha256:b9db39ec6d2d1add2c11d9ee7c24e98fd88ee3db80c81a0b2417416fabb2f608
+//! provenance-input: crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/progressive/roots.yaml sha256:af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/signing-roots/signing_roots.yaml sha256:ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
@@ -141,3 +147,45 @@ pub const KAT_GLOAS_PAYLOAD_ATTESTATION_SIGNING_ROOT: &str =
 /// ProposerPreferences signing root copied from the 4.0 pyspec artifact.
 pub const KAT_GLOAS_PROPOSER_PREFERENCES_SIGNING_ROOT: &str =
     "850f7bd0d76cf6c1bdef307d46936af098ff2f94cb5dd163db2757c02bffa185";
+
+/// Official root of mainnet altair `ssz_static` `SyncCommitteeContribution` ssz_random/case_0 (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const SPEC_SYNC_COMMITTEE_CONTRIBUTION_ROOT: &str =
+    "df5a4e325508a92ff72cc7ee27960f758bdb9cc46576214fa3bf35e9af29455b";
+
+/// Decoded SSZ of mainnet altair `ssz_static` `SyncCommitteeContribution` ssz_random/case_0 (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const SPEC_SYNC_COMMITTEE_CONTRIBUTION_SSZ: &str = concat!(
+    "0f330065d78a29e72399afcb504b40efa28479b4e078e6fc3c593a8e07233ab8",
+    "92089ff8d2486dbc04ce93a3410073452d0359c11296166b89ed67fc709ac6c0",
+    "b366edef98e54880bfda54df69c59258b9b491069e05c134f7617d178e2e4654",
+    "d1d171c0af1cb614a70ea625939747b333ab58af56ca46ea7f92b515aa2bff11",
+    "037fe5704c38b4daeabd603be08456160d7e50fa88807e50b67ecfec48bfdc99",
+);
+
+/// Official root of mainnet altair `ssz_static` `ContributionAndProof` ssz_random/case_0 (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const SPEC_CONTRIBUTION_AND_PROOF_ROOT: &str =
+    "c7335a01325689846b61af9ab628cfe907594ad8054ce499fdff0dfdc34ea4fb";
+
+/// Decoded SSZ of mainnet altair `ssz_static` `ContributionAndProof` ssz_random/case_0 (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const SPEC_CONTRIBUTION_AND_PROOF_SSZ: &str = concat!(
+    "15ca4038da7e24a69c11d455f54e410df42457ccb150fafb547828d568e4f116",
+    "05932e0ec516649a3d6a007910b0771d210a7de182400f091bdfe93a35c5a12e",
+    "268fcfd2ac654d45206a1f2d9b5ec5c48743b21e09a5cf7fc3f96bd96edee8e9",
+    "f33ef1fa7a6565a21ff9038025b98dbb6d80818e15e7a7c0977c59cda0570a02",
+    "0b30c333367588aae9dabaa45d25567a693865cd99469e03fdff5fa656329199",
+    "bdb7182a48ea0ee7cde0ba9e4425ea9cae73a041130ae60337ec4ab525e2dc08",
+    "4af3c1476eba89e24d501443932263abd4818f1a16ea31c967aab05d9954184f",
+    "13995fb436683dc834808680cfb1a5f446501af7fdda5498f0e618745e56acbd",
+    "bf8054dbc880f86e",
+);
+
+/// AggregateAndProof signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT: &str =
+    "2a393f13128f2efe55ad928bbaa646cadc454c7ee69b8b9460fe494273675fd5";
+
+/// SyncCommitteeMessage signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT: &str =
+    "49d84d5a5709bbb68f7ce975ba13363f33ddfb2c95ce0ec72d8bc6ef1476b154";
+
+/// ContributionAndProof signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT: &str =
+    "eeaab43a040cc725098c92d34b2108bb75c94bf75e73a53d481c7ad2b505b99c";

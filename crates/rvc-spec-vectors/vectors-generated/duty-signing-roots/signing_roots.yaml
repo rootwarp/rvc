@@ -1,0 +1,20 @@
+# Aggregate and sync-committee duty signing roots from eth-ssz-specs==0.1.0.
+# compute_domain / get_domain / compute_signing_root match pyspec phase0.
+# DOMAIN_* parsed from phase0 + altair beacon-chain.md at spec_tag.
+package: eth-ssz-specs==0.1.0
+spec_tag: v1.7.0-beta.2
+fork_version: '0x04000000'
+genesis_validators_root: '0xaabbccddeeff00112233445566778899aabbccddeeff00112233445566778899'
+containers:
+  - name: AggregateAndProof
+    domain: DOMAIN_AGGREGATE_AND_PROOF
+    root: '0xec7bda3d448c606772825de76c0afd3c251c6ccf333deb44ac2b2f8e797fc879'
+    signing_root: '0x2a393f13128f2efe55ad928bbaa646cadc454c7ee69b8b9460fe494273675fd5'
+  - name: SyncCommitteeMessage
+    domain: DOMAIN_SYNC_COMMITTEE
+    root: '0x2222222222222222222222222222222222222222222222222222222222222222'
+    signing_root: '0x49d84d5a5709bbb68f7ce975ba13363f33ddfb2c95ce0ec72d8bc6ef1476b154'
+  - name: ContributionAndProof
+    domain: DOMAIN_CONTRIBUTION_AND_PROOF
+    root: '0xed0f4c90a8f736c0e410527b7c3c30ef9817d3640f65d03d818f78d043c9a9fb'
+    signing_root: '0xeeaab43a040cc725098c92d34b2108bb75c94bf75e73a53d481c7ad2b505b99c'

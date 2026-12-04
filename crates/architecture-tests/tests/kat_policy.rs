@@ -92,10 +92,6 @@ const EXEMPTIONS: &[(&str, &str)] = &[
         "crates/signer-server/src/http_api/routes/tests/sign.rs",
         "electra_v2_frozen_fixture_parses_and_signs_to_eth_types_root",
     ),
-    (
-        "crates/signer-server/src/http_api/routes/tests/sign.rs",
-        "sync_committee_message_kat_signs_the_block_root",
-    ),
     ("crates/signer-server/tests/raw_root_rejected.rs", "test_no_v2_rpc_accepts_raw_signing_root"),
     (
         "crates/slashing/src/db/interchange.rs",
@@ -410,10 +406,10 @@ fn kat_policy_no_unanchored_root_tests() {
 
 /// Shrinking-only ratchet (ARCH-7l). Never raise this bound.
 #[test]
-fn exemptions_count_is_at_most_37() {
+fn exemptions_count_is_at_most_36() {
     assert!(
-        EXEMPTIONS.len() <= 37,
-        "EXEMPTIONS is shrinking-only; len={} exceeds ratchet 37",
+        EXEMPTIONS.len() <= 36,
+        "EXEMPTIONS is shrinking-only; len={} exceeds ratchet 36",
         EXEMPTIONS.len()
     );
 }

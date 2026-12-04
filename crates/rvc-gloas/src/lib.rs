@@ -152,16 +152,6 @@ pub use test_fixtures::{
 #[cfg(test)]
 mod spec_kat_tests {
     #[test]
-    fn test_spec_gloas_sync_aggregate_root() {
-        assert_ne!(
-            super::spec_kat::minimal::SPEC_GLOAS_SYNC_AGGREGATE_ROOT,
-            super::spec_kat::mainnet::SPEC_GLOAS_SYNC_AGGREGATE_ROOT,
-        );
-        assert_eq!(super::spec_kat::minimal::SPEC_GLOAS_SYNC_AGGREGATE_ROOT.len(), 64);
-        assert_eq!(super::spec_kat::mainnet::SPEC_GLOAS_SYNC_AGGREGATE_ROOT.len(), 64);
-    }
-
-    #[test]
     fn test_spec_kat_minimal_and_mainnet_constant_names_match() {
         assert_eq!(
             super::spec_kat::minimal::SPEC_GLOAS_ROOT_NAMES,
