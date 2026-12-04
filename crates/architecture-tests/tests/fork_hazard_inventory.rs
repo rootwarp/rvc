@@ -6,13 +6,15 @@
 //! per-class counts. The human table is `docs/gloas-fork-hazard-audit.md`;
 //! this file is the machine copy. The two must agree.
 //!
-//! Classes: (1) `>= ForkName::X` (2) `.index = 0` / `.index = "0"` (3) `match`
-//! on `ForkName` exhaustive vs catch-all (4) string-literal fork dispatch
-//! (5) `.entries()` call sites. A catch-all arm is `_ =>` or an irrefutable
-//! binding such as `other =>` or `x @ _ =>`, with no guard.
+//! Classes: (1) `<`, `<=`, `>` or `>=` with a fork variant as an operand
+//! (2) `.index = 0` / `.index = "0"` (3) `match` on `ForkName` exhaustive vs
+//! catch-all (4) string-literal fork dispatch (5) `.entries()` call sites. A
+//! catch-all arm is `_ =>` or an irrefutable binding such as `other =>` or
+//! `x @ _ =>`, with no guard.
 //!
 //! Identity is `(path, class, item, fingerprint)`. The fingerprint is the
-//! normalised source line. Issue and verdict are bound to that key, so two
+//! normalised source line, plus a digest of the arm patterns and guards for a
+//! `match` or `matches!` site. Issue and verdict are bound to that key, so two
 //! hits in one function cannot swap Issue cells by reordering rows.
 //!
 //! Self-exclusion (D7): this file's inventory literals contain the snippets
@@ -130,9 +132,9 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 30),
+    (Class::GeForkName, 47),
     (Class::IndexZero, 8),
-    (Class::MatchForkName, 9),
+    (Class::MatchForkName, 10),
     (Class::StringDispatch, 11),
     (Class::Entries, 9),
 ];
@@ -196,6 +198,15 @@ const INVENTORY: &[Inv] = &[
     ),
     inv(
         "crates/block-service/src/service/mod.rs",
+        "local_only_because_builder_flag_off",
+        Class::GeForkName,
+        false,
+        "fork < ForkName::Gloas",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/mod.rs",
         "record_produced_response",
         Class::GeForkName,
         false,
@@ -232,6 +243,15 @@ const INVENTORY: &[Inv] = &[
     ),
     inv(
         "crates/bn-manager/src/manager.rs",
+        "hard_reject_reason",
+        Class::GeForkName,
+        false,
+        "if checks.consensus_version < ForkName::Gloas",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/bn-manager/src/manager.rs",
         "is_builder_block",
         Class::GeForkName,
         false,
@@ -256,6 +276,15 @@ const INVENTORY: &[Inv] = &[
         "fork >= ForkName::Gloas",
         Verdict::InheritIntentionally,
         "6.10",
+    ),
+    inv(
+        "crates/builder/src/service.rs",
+        "tests::test_proposer_preferences_active_reads_only_fork_name",
+        Class::GeForkName,
+        false,
+        "if fork < ForkName::Gloas {",
+        Verdict::TestOnly,
+        "—",
     ),
     inv(
         "crates/crypto/src/signing_root.rs",
@@ -294,6 +323,78 @@ const INVENTORY: &[Inv] = &[
         "—",
     ),
     inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_gloas_identity",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Fulu < ForkName::Gloas);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Altair < ForkName::Bellatrix);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Bellatrix < ForkName::Capella);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Capella < ForkName::Deneb);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Deneb < ForkName::Electra);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Phase0 < ForkName::Altair);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering_fulu",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Electra < ForkName::Fulu);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "tests::test_fork_name_ordering_fulu",
+        Class::GeForkName,
+        false,
+        "assert!(ForkName::Fulu < ForkName::Gloas);",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
         "crates/grpc-signer/src/client.rs",
         "GrpcRemoteSigner::uses_gloas_rpc",
         Class::GeForkName,
@@ -312,6 +413,15 @@ const INVENTORY: &[Inv] = &[
         "—",
     ),
     inv(
+        "crates/rvc/src/config/builder.rs",
+        "tests::test_attestation_due_bps_gloas_toml_moves_benchmark_deadline_without_rebuild",
+        Class::GeForkName,
+        false,
+        "< ForkName::Gloas",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
         "crates/rvc/src/orchestrator/aggregation.rs",
         "AggregationService::fetch_sign_aggregate",
         Class::GeForkName,
@@ -326,6 +436,15 @@ const INVENTORY: &[Inv] = &[
         Class::GeForkName,
         false,
         "VersionedAggregateAttestation::Gloas(_) => fork >= ForkName::Gloas,",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/aggregation.rs",
+        "aggregate_fork_matches",
+        Class::GeForkName,
+        false,
+        "VersionedAggregateAttestation::PreElectra(_) => fork < ForkName::Electra,",
         Verdict::InheritIntentionally,
         "—",
     ),
@@ -357,6 +476,24 @@ const INVENTORY: &[Inv] = &[
         "—",
     ),
     inv(
+        "crates/rvc/src/orchestrator/duty_management.rs",
+        "tests::test_fetch_epoch_duties_skips_ptc_before_gloas",
+        Class::GeForkName,
+        false,
+        "ForkName::from_epoch(epoch, &service.config.fork_schedule) < ForkName::Gloas,",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/duty_management.rs",
+        "tests::test_fetch_epoch_duties_skips_ptc_when_gloas_unscheduled",
+        Class::GeForkName,
+        false,
+        "ForkName::from_epoch(epoch, &service.config.fork_schedule) < ForkName::Gloas,",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
         "crates/rvc/src/orchestrator/utils.rs",
         "uses_electra_attestation_wire",
         Class::GeForkName,
@@ -364,6 +501,24 @@ const INVENTORY: &[Inv] = &[
         "fork >= ForkName::Electra",
         Verdict::InheritIntentionally,
         "2.8",
+    ),
+    inv(
+        "crates/rvc/tests/l5_sentinel_epoch_byte_identity.rs",
+        "test_l5_sentinel_epoch_gloas_arm_unreachable",
+        Class::GeForkName,
+        false,
+        "fork < ForkName::Gloas,",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/rvc/tests/l5_sentinel_epoch_byte_identity.rs",
+        "test_l5_sentinel_epoch_v3_production_path",
+        Class::GeForkName,
+        false,
+        "assert!(fork < ForkName::Gloas);",
+        Verdict::TestOnly,
+        "—",
     ),
     inv(
         "crates/signer-server/src/dvt/peer_client.rs",
@@ -489,7 +644,7 @@ const INVENTORY: &[Inv] = &[
         "fork_version_hex",
         Class::MatchForkName,
         false,
-        "match fork {",
+        "match fork { #ed5c3cac",
         Verdict::TestOnly,
         "2.5b",
     ),
@@ -498,7 +653,7 @@ const INVENTORY: &[Inv] = &[
         "BeaconClient::get_aggregate_attestation",
         Class::MatchForkName,
         false,
-        "match fork {",
+        "match fork { #e32a2c0c",
         Verdict::InheritIntentionally,
         "RR-3.2",
     ),
@@ -507,7 +662,7 @@ const INVENTORY: &[Inv] = &[
         "decode_versioned_aggregate",
         Class::MatchForkName,
         false,
-        "match requested {",
+        "match requested { #82d11d66",
         Verdict::InheritIntentionally,
         "RR-3.2",
     ),
@@ -516,7 +671,7 @@ const INVENTORY: &[Inv] = &[
         "ssz_format",
         Class::MatchForkName,
         false,
-        "Ok(match fork {",
+        "Ok(match fork { #df59f57e",
         Verdict::InheritIntentionally,
         "—",
     ),
@@ -525,7 +680,7 @@ const INVENTORY: &[Inv] = &[
         "ssz_block_format",
         Class::MatchForkName,
         false,
-        "let format = match fork {",
+        "let format = match fork { #6b2a6529",
         Verdict::InheritIntentionally,
         "6.4",
     ),
@@ -534,7 +689,7 @@ const INVENTORY: &[Inv] = &[
         "expected_kzg_proof_count",
         Class::MatchForkName,
         false,
-        "match fork {",
+        "match fork { #c7c5c935",
         Verdict::InheritIntentionally,
         "RR-3.9",
     ),
@@ -543,7 +698,7 @@ const INVENTORY: &[Inv] = &[
         "ForkName::body_layout",
         Class::MatchForkName,
         false,
-        "match self {",
+        "match self { #338c5772",
         Verdict::InheritIntentionally,
         "2.7",
     ),
@@ -552,7 +707,7 @@ const INVENTORY: &[Inv] = &[
         "ForkName::id",
         Class::MatchForkName,
         false,
-        "match self {",
+        "match self { #c0b20f88",
         Verdict::InheritIntentionally,
         "2.5b",
     ),
@@ -561,9 +716,18 @@ const INVENTORY: &[Inv] = &[
         "epoch_for",
         Class::MatchForkName,
         true,
-        "match fork {",
+        "match fork { #a91321ea",
         Verdict::TestOnly,
         "—",
+    ),
+    inv(
+        "crates/signer-server/src/dvt/peer_client.rs",
+        "GrpcPeerRequester::uses_gloas_rpc",
+        Class::MatchForkName,
+        false,
+        "matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas) #8558b6a2",
+        Verdict::InheritIntentionally,
+        "4.20c",
     ),
     // Class 4
     inv(
@@ -571,7 +735,7 @@ const INVENTORY: &[Inv] = &[
         "build_ssz_bytes",
         Class::StringDispatch,
         false,
-        "!is_blinded && matches!(consensus_version, \"deneb\" | \"electra\" | \"fulu\");",
+        "!is_blinded && matches!(consensus_version, \"deneb\" | \"electra\" | \"fulu\"); #77f18ebc",
         Verdict::TestOnly,
         "—",
     ),
@@ -580,7 +744,7 @@ const INVENTORY: &[Inv] = &[
         "test_blinded_body_ssz_for_version",
         Class::StringDispatch,
         true,
-        "match consensus_version {",
+        "match consensus_version { #430650b8",
         Verdict::TestOnly,
         "—",
     ),
@@ -589,7 +753,7 @@ const INVENTORY: &[Inv] = &[
         "test_body_ssz_for_version",
         Class::StringDispatch,
         true,
-        "match consensus_version {",
+        "match consensus_version { #2ed9be9c",
         Verdict::TestOnly,
         "—",
     ),
@@ -598,7 +762,7 @@ const INVENTORY: &[Inv] = &[
         "test_propose_block_gloas_slot_deneb_version_mismatch_drops_duty",
         Class::StringDispatch,
         false,
-        "matches!(",
+        "matches!( #5ab22df6",
         Verdict::TestOnly,
         "—",
     ),
@@ -607,7 +771,7 @@ const INVENTORY: &[Inv] = &[
         "test_propose_block_ssz_gloas_slot_deneb_version_mismatch_drops_duty",
         Class::StringDispatch,
         false,
-        "matches!(",
+        "matches!( #5ab22df6",
         Verdict::TestOnly,
         "—",
     ),
@@ -616,7 +780,7 @@ const INVENTORY: &[Inv] = &[
         "test_fulu_slot_gloas_version_unblinded_json_drops_duty_before_hasher",
         Class::StringDispatch,
         false,
-        "matches!(",
+        "matches!( #e0cd8036",
         Verdict::TestOnly,
         "—",
     ),
@@ -625,7 +789,7 @@ const INVENTORY: &[Inv] = &[
         "test_fulu_slot_gloas_version_unblinded_ssz_drops_duty_before_hasher",
         Class::StringDispatch,
         false,
-        "matches!(",
+        "matches!( #e0cd8036",
         Verdict::TestOnly,
         "—",
     ),
@@ -634,7 +798,7 @@ const INVENTORY: &[Inv] = &[
         "test_v4_consensus_version_mismatch_drops_duty_before_signer",
         Class::StringDispatch,
         false,
-        "matches!(",
+        "matches!( #07ebb0b2",
         Verdict::TestOnly,
         "—",
     ),
@@ -643,7 +807,7 @@ const INVENTORY: &[Inv] = &[
         "ssz_produce_format",
         Class::StringDispatch,
         true,
-        "match consensus_version {",
+        "match consensus_version { #542d1d90",
         Verdict::MustBound,
         "—",
     ),
@@ -652,7 +816,7 @@ const INVENTORY: &[Inv] = &[
         "test_gloas_slot_dispatches_produce_block_v4",
         Class::StringDispatch,
         true,
-        "match &envelopes[0] {",
+        "match &envelopes[0] { #3f10add6",
         Verdict::TestOnly,
         "—",
     ),
@@ -661,7 +825,7 @@ const INVENTORY: &[Inv] = &[
         "tests::contribution_kat",
         Class::StringDispatch,
         true,
-        "match name {",
+        "match name { #7bda52f2",
         Verdict::TestOnly,
         "—",
     ),
@@ -1071,7 +1235,11 @@ struct ArmPaths {
 impl<'ast> Visit<'ast> for ArmPaths {
     fn visit_path(&mut self, p: &'ast syn::Path) {
         let segs: Vec<_> = p.segments.iter().collect();
-        self.fork |= segs.iter().rev().skip(1).any(|s| s.ident.unraw() == "ForkName");
+        self.fork |= segs.iter().rev().skip(1).any(|s| {
+            let mut args = TypeNamesFork::default();
+            args.visit_path_arguments(&s.arguments);
+            s.ident.unraw() == "ForkName" || args.found
+        });
         self.self_path |=
             segs.len() > 1 && segs[0].ident == "Self" && is_fork_variant(&segs[1].ident);
         visit::visit_path(self, p);
@@ -1093,9 +1261,9 @@ impl<'ast> Visit<'ast> for ArmPaths {
     }
 
     fn visit_qself(&mut self, q: &'ast syn::QSelf) {
-        if let Type::Path(tp) = strip_type(&q.ty) {
-            self.fork |= tp.path.segments.last().is_some_and(|s| s.ident.unraw() == "ForkName");
-        }
+        let mut names = TypeNamesFork::default();
+        names.visit_type(&q.ty);
+        self.fork |= names.found;
         visit::visit_qself(self, q);
     }
 
@@ -1254,6 +1422,58 @@ fn pat_const_names(p: &Pat) -> Option<usize> {
     }
 }
 
+/// Elements of each tuple case of a pattern, under `|`, `&`, `( … )` and `x @ …`.
+fn tuple_cases(p: &Pat) -> Vec<Vec<&Pat>> {
+    match p {
+        Pat::Or(o) => o.cases.iter().flat_map(tuple_cases).collect(),
+        Pat::Reference(r) => tuple_cases(&r.pat),
+        Pat::Paren(g) => tuple_cases(&g.pat),
+        Pat::Ident(i) => i.subpat.iter().flat_map(|(_, sub)| tuple_cases(sub)).collect(),
+        Pat::Tuple(t) => vec![t.elems.iter().collect()],
+        _ => Vec::new(),
+    }
+}
+
+/// The element of column `k` in a tuple of `width` elements. A `..` fills the gap.
+fn tuple_column<'a>(case: &[&'a Pat], k: usize, width: usize) -> Option<&'a Pat> {
+    let rest = case.iter().position(|p| matches!(p, Pat::Rest(_))).unwrap_or(case.len());
+    let from_end = width - k;
+    match case.len().checked_sub(from_end) {
+        _ if k < rest => case.get(k).copied(),
+        Some(at) if at > rest => Some(case[at]),
+        _ => case.get(rest).copied(),
+    }
+}
+
+/// `true` if an arm without a guard takes every fork in a tuple column where
+/// another arm names a fork. `(_, true)` and `(_, false)` together are a
+/// catch-all. A wrapper counts only if a case of the column names a fork in it,
+/// so `Err(_)` next to `Ok(ForkName::Fulu)` is not a catch-all.
+fn fork_column_catch_all(arms: &[Arm]) -> bool {
+    let cases: Vec<(bool, Vec<&Pat>)> = arms
+        .iter()
+        .flat_map(|a| tuple_cases(&a.pat).into_iter().map(|c| (a.guard.is_none(), c)))
+        .collect();
+    let width = cases.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+    (0..width).any(|k| {
+        let column: Vec<(bool, &Pat)> = cases
+            .iter()
+            .filter_map(|(open, c)| Some((*open, tuple_column(c, k, width)?)))
+            .collect();
+        let named: Vec<&Pat> = column
+            .iter()
+            .map(|(_, p)| *p)
+            .filter(|p| {
+                let mut paths = ArmPaths::default();
+                paths.visit_pat(p);
+                paths.fork || paths.self_path
+            })
+            .collect();
+        let wrappers: HashSet<String> = named.iter().flat_map(|p| wrapper_names(p)).collect();
+        !named.is_empty() && column.iter().any(|(open, p)| *open && pat_catch_all(p, &wrappers))
+    })
+}
+
 struct MatchFacts {
     fork: bool,
     self_path: bool,
@@ -1285,38 +1505,99 @@ fn match_facts(arms: &[Arm], fork_string: bool) -> MatchFacts {
         fork: paths.fork,
         self_path: paths.self_path,
         const_only: names.is_some_and(|n| n > 0),
-        catch_all,
+        catch_all: catch_all || fork_column_catch_all(arms),
         fork_string,
     }
 }
 
-/// Arms of `match <scrutinee> { … }` that starts `text`, and if the body has a fork string.
-fn parse_match_site(text: &str) -> syn::Result<(Vec<Arm>, bool)> {
+/// Text of the tokens from `c` to `end`, without whitespace and comments.
+fn token_text(mut c: Cursor<'_>, end: Cursor<'_>, out: &mut String) {
+    while c != end && !c.eof() {
+        if let Some((inner, delimiter, _, next)) = c.any_group() {
+            out.push_str(&format!("{delimiter:?}("));
+            token_text(inner, end, out);
+            out.push(')');
+            c = next;
+        } else if let Some((tree, next)) = c.token_tree() {
+            out.push_str(&tree.to_string());
+            out.push(' ');
+            c = next;
+        } else {
+            break;
+        }
+    }
+}
+
+/// FNV-1a digest of the arm patterns and guards, as ` #xxxxxxxx`.
+fn arms_digest(text: &str) -> String {
+    let hash =
+        text.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!(" #{hash:08x}")
+}
+
+/// Appends the attributes, pattern and guard of the next arm. Reads a fork of `input`.
+fn arm_head(input: ParseStream, out: &mut String) -> syn::Result<()> {
+    let ahead = input.fork();
+    let start = ahead.cursor();
+    ahead.call(Attribute::parse_outer)?;
+    Pat::parse_multi_with_leading_vert(&ahead)?;
+    if ahead.parse::<Option<Token![if]>>()?.is_some() {
+        ahead.parse::<Expr>()?;
+    }
+    token_text(start, ahead.cursor(), out);
+    out.push(';');
+    Ok(())
+}
+
+/// A fork string in an `==` or `!=` of a scrutinee.
+#[derive(Default)]
+struct ComparesForkString(bool);
+
+impl<'ast> Visit<'ast> for ComparesForkString {
+    fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
+        let literal = |e: &Expr| {
+            matches!(e, Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. })
+                if lit_is_fork_string(&s.token().to_string()))
+        };
+        self.0 |= matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_))
+            && (literal(&b.left) || literal(&b.right));
+        visit::visit_expr_binary(self, b);
+    }
+}
+
+/// Arms of `match <scrutinee> { … }` that starts `text`, if the body has a fork
+/// string or the scrutinee compares one, and the digest of the arm heads.
+fn parse_match_site(text: &str) -> syn::Result<(Vec<Arm>, bool, String)> {
     let parser = |input: ParseStream| {
         input.parse::<Token![match]>()?;
-        Expr::parse_without_eager_brace(input)?;
+        let mut compares = ComparesForkString::default();
+        compares.visit_expr(&Expr::parse_without_eager_brace(input)?);
         let content;
         braced!(content in input);
         let mut scan = TokenScan::default();
         scan_cursor(content.cursor(), &mut scan);
         content.call(Attribute::parse_inner)?;
         let mut arms = Vec::new();
+        let mut heads = String::new();
         while !content.is_empty() {
+            arm_head(&content, &mut heads)?;
             arms.push(content.parse::<Arm>()?);
         }
         skip_rest(input)?;
-        Ok((arms, scan.fork_string))
+        Ok((arms, scan.fork_string || compares.0, arms_digest(&heads)))
     };
     parser.parse_str(text)
 }
 
 /// Pattern and guard of a `matches!` body (`expr, pat (if guard)?`) as one arm.
-fn parse_matches_body(text: &str) -> syn::Result<(Arm, bool)> {
+fn parse_matches_body(text: &str) -> syn::Result<(Arm, bool, String)> {
     let parser = |input: ParseStream| {
         let mut scan = TokenScan::default();
         scan_cursor(input.cursor(), &mut scan);
         input.parse::<Expr>()?;
         input.parse::<Token![,]>()?;
+        let mut head = String::new();
+        arm_head(input, &mut head)?;
         let pat = Pat::parse_multi_with_leading_vert(input)?;
         let guard = match input.parse::<Option<Token![if]>>()? {
             Some(kw) => Some((kw, Box::new(input.parse::<Expr>()?))),
@@ -1332,9 +1613,59 @@ fn parse_matches_body(text: &str) -> syn::Result<(Arm, bool)> {
             body,
             comma: None,
         };
-        Ok((arm, scan.fork_string))
+        Ok((arm, scan.fork_string, arms_digest(&head)))
     };
     parser.parse_str(text)
+}
+
+/// `true` if a type names anything but plain values, so it can hold a fork.
+#[derive(Default)]
+struct CarrierType(bool);
+
+impl<'ast> Visit<'ast> for CarrierType {
+    fn visit_type_array(&mut self, a: &'ast syn::TypeArray) {
+        self.visit_type(&a.elem);
+    }
+
+    fn visit_type_path(&mut self, p: &'ast syn::TypePath) {
+        const PLAIN: &[&str] = &[
+            "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32",
+            "i64", "i128", "isize", "f32", "f64", "Option",
+        ];
+        self.0 |= !p.path.segments.last().is_some_and(|s| PLAIN.iter().any(|n| s.ident == n));
+        visit::visit_type_path(self, p);
+    }
+}
+
+/// A path to a variant of `ForkName`, or to one of `Self` in an impl of `ForkName`.
+struct FindVariant {
+    self_is_fork: bool,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for FindVariant {
+    fn visit_expr_path(&mut self, e: &'ast syn::ExprPath) {
+        let segs: Vec<_> = e.path.segments.iter().collect();
+        let fork = |i: &syn::Ident| i.unraw() == "ForkName" || (self.self_is_fork && i == "Self");
+        self.found |= segs.windows(2).any(|w| fork(&w[0].ident) && is_fork_variant(&w[1].ident));
+        if let Some(q) = &e.qself {
+            let mut names = TypeNamesFork { found: false, self_is_fork: self.self_is_fork };
+            names.visit_type(&q.ty);
+            self.found |= names.found && segs.iter().any(|s| is_fork_variant(&s.ident));
+        }
+        visit::visit_expr_path(self, e);
+    }
+
+    /// `ForkName::Gloas as u64` is a number.
+    fn visit_expr_cast(&mut self, _: &'ast syn::ExprCast) {}
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        let text: String = m.tokens.to_string().split_whitespace().collect();
+        let owner = if self.self_is_fork { vec!["ForkName", "Self"] } else { vec!["ForkName"] };
+        self.found |= fork_variants()
+            .iter()
+            .any(|v| owner.iter().any(|o| text.contains(&format!("{o}::{v}"))));
+    }
 }
 
 /// Alias, rename and variant-import findings of a parsed file.
@@ -1438,11 +1769,15 @@ impl<'ast> Visit<'ast> for AliasFinder {
     }
 
     fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
-        let defaults = t.generics.type_params().filter_map(|p| p.default.as_ref());
-        for ty in std::iter::once(&*t.ty).chain(defaults) {
-            self.names_fork("type", &t.ident, ty);
-        }
+        self.names_fork("type", &t.ident, &t.ty);
         visit::visit_item_type(self, t);
+    }
+
+    fn visit_type_param(&mut self, p: &'ast syn::TypeParam) {
+        if let Some(ty) = &p.default {
+            self.names_fork("default", &p.ident, ty);
+        }
+        visit::visit_type_param(self, p);
     }
 
     fn visit_impl_item_type(&mut self, t: &'ast syn::ImplItemType) {
@@ -1452,11 +1787,13 @@ impl<'ast> Visit<'ast> for AliasFinder {
 
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
         self.names_fork("const", &c.ident, &c.ty);
+        self.wraps_fork("const", &c.ident, &c.ty, &c.expr);
         visit::visit_item_const(self, c);
     }
 
     fn visit_item_static(&mut self, c: &'ast syn::ItemStatic) {
         self.names_fork("static", &c.ident, &c.ty);
+        self.wraps_fork("static", &c.ident, &c.ty, &c.expr);
         visit::visit_item_static(self, c);
     }
 
@@ -1472,11 +1809,15 @@ impl<'ast> Visit<'ast> for AliasFinder {
         let in_fork = self.impls.last() == Some(&true);
         let kw = if in_fork { "impl ForkName: const" } else { "const" };
         self.names_fork_or_self(kw, &c.ident, &c.ty, in_fork);
+        self.wraps_fork(kw, &c.ident, &c.ty, &c.expr);
         visit::visit_impl_item_const(self, c);
     }
 
     fn visit_trait_item_const(&mut self, c: &'ast syn::TraitItemConst) {
         self.names_fork_or_self("trait const", &c.ident, &c.ty, true);
+        if let Some((_, value)) = &c.default {
+            self.wraps_fork("trait const", &c.ident, &c.ty, value);
+        }
         visit::visit_trait_item_const(self, c);
     }
 }
@@ -1484,6 +1825,21 @@ impl<'ast> Visit<'ast> for AliasFinder {
 impl AliasFinder {
     fn names_fork(&mut self, kw: &str, ident: &syn::Ident, ty: &Type) {
         self.names_fork_or_self(kw, ident, ty, false);
+    }
+
+    /// A finding if `value` names a fork variant and `ty` can carry it. A plain
+    /// value such as `ForkName::Gloas.id()` in a `u8` const cannot.
+    fn wraps_fork(&mut self, kw: &str, ident: &syn::Ident, ty: &Type, value: &Expr) {
+        let self_is_fork = self.impls.last() == Some(&true);
+        let mut carrier = CarrierType::default();
+        carrier.visit_type(ty);
+        let mut names = TypeNamesFork { found: false, self_is_fork };
+        names.visit_type(ty);
+        let mut variant = FindVariant { self_is_fork, found: false };
+        variant.visit_expr(value);
+        if variant.found && carrier.0 && !names.found {
+            self.found.push(format!("{kw} {} = … ForkName", ident.unraw()));
+        }
     }
 
     /// A finding `<kw> <name>: <type>` if `ty` names `ForkName`, or `Self`
@@ -1498,26 +1854,34 @@ impl AliasFinder {
 }
 
 /// End of a type range that starts at `from`: the first top-level `;`, or
-/// with `item` also a top-level `=`, `,` or `{`, or a close that leaves the range.
+/// with `item` also a top-level `=` or `,`, or a close that leaves the range. A
+/// `<` or `>` in a group is a shift or balanced, so it is not counted.
 fn type_range_end(src: &str, toks: &[CodeTok], from: usize, item: bool) -> usize {
-    let mut depth = 0i32;
+    let (mut groups, mut angles) = (0usize, 0usize);
     for (j, t) in toks.iter().enumerate().skip(from) {
         let arrow = j > 0 && is_punct(src, &toks[j - 1], b'-');
-        if is_open(src, t) || is_punct(src, t, b'<') {
-            depth += 1;
-        } else if is_close(src, t) || (is_punct(src, t, b'>') && !arrow) {
-            depth -= 1;
-            if depth < 0 {
-                return j;
+        let angle = groups == 0 && !arrow;
+        if is_open(src, t) {
+            groups += 1;
+        } else if angle && is_punct(src, t, b'<') {
+            angles += 1;
+        } else if is_close(src, t) || (angle && is_punct(src, t, b'>')) {
+            let level = if is_close(src, t) { &mut groups } else { &mut angles };
+            match level.checked_sub(1) {
+                Some(n) => *level = n,
+                None => return j,
             }
-        } else if depth == 0
-            && (is_punct(src, t, b';') || (item && b"=,{".iter().any(|c| is_punct(src, t, *c))))
+        } else if groups + angles == 0
+            && (is_punct(src, t, b';') || (item && b"=,".iter().any(|c| is_punct(src, t, *c))))
         {
             return j;
         }
     }
     toks.len()
 }
+
+/// A rename of one of these names hides a wrapper sibling or a `matches!` site.
+const RENAME_HIDES: &[&str] = &["Ok", "Err", "Some", "None", "matches"];
 
 /// Token check of every `use`, `type`, `const` and `static` in the lexer view,
 /// macro bodies included.
@@ -1542,12 +1906,34 @@ fn token_aliases(src: &str, self_everywhere: bool) -> Vec<String> {
     let in_macro = |j: usize| macros.iter().any(|&(o, c)| o < j && j < c);
     let self_type = |j: usize| is_word(src, &toks[j], "Self") && (self_everywhere || in_macro(j));
     let metavar = |j: usize| is_punct(src, &toks[j], b'$') && in_macro(j);
+    let macro_call = |j: usize| {
+        toks[j].kind == CodeKind::Ident
+            && toks.get(j + 1).is_some_and(|n| is_punct(src, n, b'!'))
+            && toks.get(j + 2).is_some_and(|n| is_open(src, n))
+    };
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
+        // `$k NAME: Self = …` or `$k $n: Self = …`: the caller passes the `const` keyword.
+        let colon = i + 3 + usize::from(toks.get(i + 2).is_some_and(|n| is_punct(src, n, b'$')));
+        let ident = |j: usize| toks.get(j).is_some_and(|n| n.kind == CodeKind::Ident);
+        let named_item = ident(i + 1) && ident(colon - 1);
+        if metavar(i) && named_item && sep(colon) && !sep(colon + 1) {
+            let end = type_range_end(src, &toks, colon + 1, true);
+            let assigned = toks.get(end).is_some_and(|n| is_punct(src, n, b'='));
+            let hidden = (colon + 1..end).any(|j| self_type(j) || metavar(j));
+            if assigned && (named(colon + 1, end) || hidden) {
+                out.push(normalise_line(&src[line_start(src, t.start)..line_end(src, t.start)]));
+            }
+        }
         if is_word(src, t, "use") {
             let end = type_range_end(src, &toks, i + 1, false);
             let as_kw = |j: usize| toks.get(j).is_some_and(|n| is_word(src, n, "as"));
-            if (i..end).any(|j| fork(j) && (sep(j + 1) || as_kw(j + 1))) {
+            let renamed =
+                |j: usize| as_kw(j + 1) && RENAME_HIDES.iter().any(|n| is_name(src, &toks[j], n));
+            let built =
+                |j: usize| metavar(j) && !toks.get(j + 1).is_some_and(|n| is_word(src, n, "crate"));
+            if (i..end).any(|j| (fork(j) && (sep(j + 1) || as_kw(j + 1))) || renamed(j) || built(j))
+            {
                 out.push(normalise_line(&src[line_start(src, t.start)..line_end(src, t.start)]));
             }
             continue;
@@ -1556,7 +1942,17 @@ fn token_aliases(src: &str, self_everywhere: bool) -> Vec<String> {
         let Some(kw) = kw else {
             continue;
         };
-        let name = i + 1 + usize::from(toks.get(i + 1).is_some_and(|n| is_word(src, n, "mut")));
+        let qualifier = ["mut", "ref"];
+        let skip = toks.get(i + 1).is_some_and(|n| qualifier.iter().any(|q| is_word(src, n, q)));
+        let name = i + 1 + usize::from(skip);
+        if toks.get(name).is_some_and(|_| metavar(name)) {
+            let plain = toks.get(name + 1).is_some_and(|n| n.kind == CodeKind::Ident)
+                && (kw == "type" || (sep(name + 2) && !sep(name + 3)));
+            if !plain {
+                out.push(normalise_line(&src[line_start(src, t.start)..line_end(src, t.start)]));
+                continue;
+            }
+        }
         let name = name + usize::from(toks.get(name).is_some_and(|n| is_punct(src, n, b'$')));
         let Some(ident) = toks.get(name).filter(|n| n.kind == CodeKind::Ident) else {
             continue;
@@ -1564,12 +1960,13 @@ fn token_aliases(src: &str, self_everywhere: bool) -> Vec<String> {
         let text = &src[ident.start..ident.end];
         let text = text.strip_prefix("r#").unwrap_or(text);
         if kw == "type" {
-            if named(name + 1, type_range_end(src, &toks, name + 1, false)) {
+            let end = type_range_end(src, &toks, name + 1, false);
+            if named(name + 1, end) || (name + 1..end).any(|j| metavar(j) || macro_call(j)) {
                 out.push(format!("type {text}"));
             }
         } else if sep(name + 1) && !sep(name + 2) {
             let end = type_range_end(src, &toks, name + 2, true);
-            let hidden = (name + 2..end).any(|j| self_type(j) || metavar(j));
+            let hidden = (name + 2..end).any(|j| self_type(j) || metavar(j) || macro_call(j));
             if (named(name + 2, end) || hidden) && end > name + 2 {
                 let ty = normalise_line(&src[toks[name + 2].start..toks[end - 1].end]);
                 out.push(format!("{kw} {text}: {ty}"));
@@ -1821,8 +2218,74 @@ fn token_ge(src: &str, toks: &[(u32, u32, u8)], at: usize) -> bool {
     true
 }
 
+/// `ForkName::X` or `<ForkName>::X` in the operand that starts at token `i`,
+/// where `X` is a fork variant.
+fn fork_operand_after(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
+    let punct = |j: usize, c: u8| toks.get(j).is_some_and(|t| is_punct(src, t, c));
+    let mut qualified = false;
+    while b"&(*<:".iter().any(|c| punct(i, *c)) {
+        qualified |= punct(i, b'<');
+        i += 1;
+    }
+    while let Some(t) = toks.get(i).filter(|t| t.kind == CodeKind::Ident) {
+        let next = i + 1 + usize::from(qualified && punct(i + 1, b'>'));
+        if !punct(next, b':') || !punct(next + 1, b':') {
+            return false;
+        }
+        if is_name(src, t, "ForkName") {
+            return toks.get(next + 2).is_some_and(|v| is_variant_token(src, v));
+        }
+        i = next + 2;
+    }
+    false
+}
+
+/// `ForkName::X` or `<ForkName>::X` in the operand that ends before token `i`,
+/// where `X` is a fork variant.
+fn fork_operand_before(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
+    while i > 0 && is_punct(src, &toks[i - 1], b')') {
+        i -= 1;
+    }
+    let back = |n: usize| i.checked_sub(n).map(|j| &toks[j]);
+    let punct = |n: usize, c: u8| back(n).is_some_and(|t| is_punct(src, t, c));
+    let owner = if punct(4, b'>') { 5 } else { 4 };
+    back(1).is_some_and(|t| is_variant_token(src, t))
+        && punct(2, b':')
+        && punct(3, b':')
+        && back(owner).is_some_and(|t| is_name(src, t, "ForkName"))
+}
+
+fn is_variant_token(src: &str, t: &CodeTok) -> bool {
+    fork_variants().iter().any(|v| is_name(src, t, v))
+}
+
+/// Byte offset of each `<`, `<=`, `>` and `>=` that has a fork variant as an
+/// operand. A shift, `->` and `=>` are not orderings.
+fn fork_orderings(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+    let joined = |j: usize, c: u8| {
+        toks.get(j).is_some_and(|t| is_punct(src, t, c) && toks[j - 1].end == t.start)
+    };
+    (1..toks.len())
+        .filter(|&i| {
+            b"<>".iter().any(|&c| {
+                let after = |p: u8| joined(i, c) && is_punct(src, &toks[i - 1], p);
+                is_punct(src, &toks[i], c)
+                    && !joined(i + 1, c)
+                    && !after(c)
+                    && !(c == b'>' && (after(b'-') || after(b'=')))
+            })
+        })
+        .filter(|&i| {
+            let right = i + 1 + usize::from(joined(i + 1, b'='));
+            fork_operand_after(src, toks, right) || fork_operand_before(src, toks, i)
+        })
+        .map(|i| toks[i].start)
+        .collect()
+}
+
 fn scan_ge_fork_name(scan: &Scan<'_>, out: &mut Vec<Hit>) {
     let src = scan.src;
+    let mut seen = HashSet::new();
     let mut from = 0;
     while let Some(rel) = src[from..].find(">=") {
         let at = from + rel;
@@ -1833,6 +2296,12 @@ fn scan_ge_fork_name(scan: &Scan<'_>, out: &mut Vec<Hit>) {
             broken_ge(src, at)
         };
         if hit {
+            seen.insert(at);
+            push_hit(out, scan, at, Class::GeForkName, false);
+        }
+    }
+    for at in fork_orderings(src, &code_tokens(src, scan.non_code)) {
+        if seen.insert(at) {
             push_hit(out, scan, at, Class::GeForkName, false);
         }
     }
@@ -1888,28 +2357,42 @@ fn push_red_hit(out: &mut Vec<Hit>, scan: &Scan<'_>, at: usize, class: Class, wh
     }
 }
 
-/// Class 4 hit of the `matches!` site at token `i`, or `None` if syn does not parse it.
-fn syn_macro_hits(src: &str, toks: &[CodeTok], i: usize) -> Option<Vec<(Class, bool)>> {
-    let close = close_group(src, toks, i + 2)?;
-    let (arm, fork_string) = parse_matches_body(&src[toks[i + 2].end..toks[close].start]).ok()?;
-    let facts = match_facts(std::slice::from_ref(&arm), fork_string);
-    Some(if facts.fork_string {
-        vec![(Class::StringDispatch, facts.catch_all)]
-    } else {
-        Vec::new()
-    })
+/// What syn reads from one `match` or `matches!` site.
+struct SiteHits {
+    /// Class and catch-all flag.
+    hits: Vec<(Class, bool)>,
+    /// Digest of the arm patterns and guards.
+    digest: String,
+    /// `true` if a macro argument is in an arm pattern.
+    metavar: bool,
+}
+
+fn has_metavar_pattern(arms: &[Arm]) -> bool {
+    let mut found = MetavarPattern::default();
+    arms.iter().for_each(|a| found.visit_pat(&a.pat));
+    found.0
+}
+
+/// Class 3 and class 4 hits of the `matches!` site at token `i`, or `None` if
+/// syn does not parse it.
+fn syn_macro_hits(text: &str, names_fork: bool) -> Option<SiteHits> {
+    let (arm, fork_string, digest) = parse_matches_body(text).ok()?;
+    let arms = std::slice::from_ref(&arm);
+    let facts = match_facts(arms, fork_string);
+    let mut hits = Vec::new();
+    if facts.fork || (facts.self_path && names_fork) {
+        hits.push((Class::MatchForkName, facts.catch_all));
+    }
+    if facts.fork_string {
+        hits.push((Class::StringDispatch, facts.catch_all));
+    }
+    Some(SiteHits { hits, digest, metavar: has_metavar_pattern(arms) })
 }
 
 /// Class 3 and class 4 hits of the `match` site at token `i`, or `None` if
 /// syn does not parse the site.
-fn syn_match_hits(
-    src: &str,
-    toks: &[CodeTok],
-    i: usize,
-    names_fork: bool,
-) -> Option<Vec<(Class, bool)>> {
-    let (arms, fork_string) =
-        parse_match_site(&src[toks[i].start..group_end(src, toks, i + 1)]).ok()?;
+fn syn_match_hits(text: &str, names_fork: bool) -> Option<SiteHits> {
+    let (arms, fork_string, digest) = parse_match_site(text).ok()?;
     let facts = match_facts(&arms, fork_string);
     let self_scope = facts.self_path && names_fork;
     let mut hits = Vec::new();
@@ -1919,7 +2402,82 @@ fn syn_match_hits(
     if facts.fork_string {
         hits.push((Class::StringDispatch, facts.catch_all));
     }
-    Some(hits)
+    Some(SiteHits { hits, digest, metavar: has_metavar_pattern(&arms) })
+}
+
+/// Name prefix of an expanded `$` metavariable.
+const METAVAR: &str = "metavar_";
+
+/// Source of tokens `from..to` for syn. `$x` becomes the identifier `metavar_x`
+/// and `$( … ) sep op` becomes its content one time.
+fn expand_metavars(src: &str, toks: &[CodeTok], from: usize, to: usize) -> String {
+    let text = |i: usize| &src[toks[i].start..toks[i].end];
+    let mut out = String::new();
+    let mut i = from;
+    while i < to {
+        if i > from && toks[i - 1].end < toks[i].start {
+            out.push(' ');
+        }
+        let dollar = is_punct(src, &toks[i], b'$') && i + 1 < to;
+        if dollar && is_punct(src, &toks[i + 1], b'(') {
+            let close = close_group(src, toks, i + 1).filter(|c| *c < to).unwrap_or(to - 1);
+            out.push_str(&expand_metavars(src, toks, i + 2, close));
+            let op = |j: &usize| b"*+?".iter().any(|c| is_punct(src, &toks[*j], *c));
+            let end = (close + 1..to.min(close + 4)).find(op).unwrap_or(close);
+            i = end + 1;
+        } else if dollar && toks[i + 1].kind == CodeKind::Ident {
+            let name = text(i + 1);
+            out.push_str(&if name == "crate" {
+                name.to_string()
+            } else {
+                format!("{METAVAR}{name}")
+            });
+            i += 2;
+        } else {
+            out.push_str(text(i));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The tokens `from..to` as syn input: the source text, or its expansion if it
+/// has metavariables.
+fn site_text(src: &str, toks: &[CodeTok], from: usize, to: usize) -> String {
+    match toks.get(from..to) {
+        Some([first, .., last]) if !has_metavar(src, toks, from, to) => {
+            src[first.start..last.end].to_string()
+        }
+        _ => expand_metavars(src, toks, from, to),
+    }
+}
+
+fn has_metavar(src: &str, toks: &[CodeTok], from: usize, to: usize) -> bool {
+    toks[from..to].iter().any(|t| is_punct(src, t, b'$'))
+}
+
+/// Token range of the `match` or `matches!` site at token `i`, without the
+/// `matches!(` and `)` around it.
+fn site_range(src: &str, toks: &[CodeTok], i: usize, is_macro: bool) -> Option<(usize, usize)> {
+    if is_macro {
+        return Some((i + 3, close_group(src, toks, i + 2)?));
+    }
+    let end = group_end(src, toks, i + 1);
+    Some((i, toks.partition_point(|t| t.start < end)))
+}
+
+/// A metavariable in a pattern: the caller of the macro decides which forks it takes.
+#[derive(Default)]
+struct MetavarPattern(bool);
+
+impl<'ast> Visit<'ast> for MetavarPattern {
+    fn visit_ident(&mut self, i: &'ast syn::Ident) {
+        self.0 |= i.to_string().starts_with(METAVAR);
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.0 |= m.tokens.to_string().contains(METAVAR);
+    }
 }
 
 /// Each `match` and `matches!` site. syn decides the scrutinee, the arms, the
@@ -1944,31 +2502,50 @@ fn scan_match_sites(scan: &Scan<'_>, out: &mut Vec<Hit>) {
             if !is_macro && !is_word(src, t, "match") && !(is_name(src, t, "matches") && !parsed) {
                 continue;
             }
-            let site = match (parsed, is_macro) {
-                (false, _) => None,
-                (true, true) => syn_macro_hits(src, &toks, i),
-                (true, false) => syn_match_hits(src, &toks, i, names_fork),
+            let range = site_range(src, &toks, i, is_macro).filter(|_| parsed);
+            let site = range.and_then(|(from, to)| {
+                let text = site_text(src, &toks, from, to);
+                if is_macro {
+                    syn_macro_hits(&text, names_fork)
+                } else {
+                    syn_match_hits(&text, names_fork)
+                }
+            });
+            let digest = site.as_ref().map(|s| s.digest.clone()).unwrap_or_default();
+            // syn cannot read a site that a macro builds from its arguments.
+            let metavar = range.is_some_and(|(from, to)| has_metavar(src, &toks, from, to))
+                && site.as_ref().is_none_or(|s| s.metavar);
+            let why = match (parsed, metavar) {
+                (false, _) => "syn rejected the file",
+                (true, true) => "a macro argument decides the arms",
+                (true, false) => "syn rejected the match site",
             };
-            let why = if parsed { "syn rejected the match site" } else { "syn rejected the file" };
-            let hits = site
-                .map(|h| h.into_iter().map(|(c, w)| (c, w, false)).collect::<Vec<_>>())
-                .unwrap_or_else(|| {
+            let mut hits: Vec<(Class, bool, bool)> = match site {
+                Some(site) => site.hits.into_iter().map(|(c, w)| (c, w, false)).collect(),
+                None => {
                     let fork = crude_fork && is_word(src, t, "match");
                     [(fork, Class::MatchForkName), (crude_string, Class::StringDispatch)]
                         .into_iter()
                         .filter(|(on, _)| *on)
                         .map(|(_, c)| (c, true, true))
                         .collect()
-                });
+                }
+            };
+            if metavar {
+                hits.retain(|(class, _, _)| *class != Class::MatchForkName);
+                hits.push((Class::MatchForkName, true, true));
+            }
             for (class, wildcard, red) in hits {
                 if !seen.insert((t.start, class)) {
                     continue;
                 }
+                let before = out.len();
                 if red {
                     push_red_hit(out, scan, t.start, class, why);
                 } else {
                     push_hit(out, scan, t.start, class, wildcard);
                 }
+                out[before..].iter_mut().for_each(|hit| hit.fp.push_str(&digest));
             }
         }
     }
@@ -2670,6 +3247,12 @@ fn ge_gap_sees_vertical_tab_and_fails_closed_on_non_ascii() {
 }
 
 fn assert_rustc_lib_accepts(name: &str, src: &str) {
+    if let Err(stderr) = rustc_lib(name, src) {
+        panic!("{name}\n{src}\n{stderr}");
+    }
+}
+
+fn rustc_lib(name: &str, src: &str) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("rvc-gap-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let rs = dir.join("case.rs");
@@ -2682,7 +3265,11 @@ fn assert_rustc_lib_accepts(name: &str, src: &str) {
         .output()
         .expect("spawn rustc");
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(out.status.success(), "{name}\n{src}\n{}", String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
 }
 
 fn fork_prog(body: &str) -> String {
@@ -2884,6 +3471,11 @@ fn one_class_hit(name: &str, path: &str, src: &str, class: Class) -> Hit {
     found[0].clone()
 }
 
+/// The source-line part of a match fingerprint, without the arm digest.
+fn line_of(hit: &Hit) -> &str {
+    hit.fp.rsplit_once(" #").map_or(&hit.fp, |(line, _)| line)
+}
+
 fn fork_enum_prog(body: &str) -> String {
     format!(
         "#[derive(Clone, Copy, PartialEq, PartialOrd)]\npub enum ForkName {{ Fulu, Gloas }}\n{body}"
@@ -2918,7 +3510,7 @@ fn string_paren_in_a_trusted_match_is_a_clean_hit() {
     assert!(!lex_file(src).uncertain, "e01c must be a trusted file");
     let hit = one_class_hit("e01c", "crates/t/src/e01c.rs", src, Class::StringDispatch);
     assert!(hit.resolve_error.is_none(), "{:?}", hit.resolve_error);
-    assert_eq!(hit.fp, "match (s, \")\") {");
+    assert_eq!(line_of(&hit), "match (s, \")\") {");
     assert_eq!(hit.wildcard, Some(true));
 }
 
@@ -2955,7 +3547,7 @@ fn paren_in_a_char_in_the_scrutinee_is_a_hit() {
     );
     assert_rustc_lib_accepts("paren-char", &src);
     let hit = one_class_hit("paren-char", "crates/t/src/p.rs", &src, Class::MatchForkName);
-    assert_eq!(hit.fp, "match (fork, c == '(') {");
+    assert_eq!(line_of(&hit), "match (fork, c == '(') {");
     assert_eq!(hit.wildcard, Some(true));
 }
 
@@ -2989,7 +3581,7 @@ fn uncertain_file_keeps_a_match_that_only_the_raw_walk_sees() {
     assert!(!byte_in_code(&lexed.non_code, at), "the lexer mask hides the match");
     let hit = one_class_hit("raw-walk", "crates/t/src/o.rs", src, Class::MatchForkName);
     assert!(hit.resolve_error.is_some(), "{hit:?}");
-    assert_eq!(hit.fp, "match fork {");
+    assert_eq!(line_of(&hit), "match fork {");
 }
 
 fn fork_arm_wildcard(name: &str, arm: &str) -> Option<bool> {
@@ -3076,14 +3668,19 @@ fn binding_catch_all_on_an_inventoried_match_fails_reconcile() {
         "Phase0",
         "any!()",
     ];
+    let kzg = |arm: &str| {
+        let hits = scan_source(path, &kzg_mutant(&src, arm));
+        let hit = hits.iter().find(|h| h.item == "expected_kzg_proof_count");
+        let wildcard = hit.expect("expected_kzg_proof_count is a site").wildcard;
+        (wildcard, reconcile(&hits, &rows).unwrap_err())
+    };
     for arm in catch_all {
-        let err = reconcile(&scan_source(path, &kzg_mutant(&src, arm)), &rows).unwrap_err();
-        assert!(err.contains("wildcard mismatch"), "`{arm}`: {err}");
+        let (wildcard, err) = kzg(arm);
+        assert_eq!(wildcard, Some(true), "`{arm}`: {err}");
         assert!(err.contains("expected_kzg_proof_count"), "`{arm}`: {err}");
     }
-    let guarded = kzg_mutant(&src, "other if blobs > 0");
-    reconcile(&scan_source(path, &guarded), &rows)
-        .unwrap_or_else(|e| panic!("a guarded binding is not a catch-all:\n{e}"));
+    let (wildcard, err) = kzg("other if blobs > 0");
+    assert_eq!(wildcard, Some(false), "a guarded binding is not a catch-all:\n{err}");
 }
 
 #[test]
@@ -3100,7 +3697,7 @@ fn fork_name_arm_split_across_lines_is_class_three() {
         assert_rustc_lib_accepts(name, &src);
         let hit = one_class_hit(name, "crates/t/src/f.rs", &src, Class::MatchForkName);
         assert_eq!(hit.wildcard, Some(false), "{name}");
-        assert_eq!(hit.fp, "match fork {", "{name}");
+        assert_eq!(line_of(&hit), "match fork {", "{name}");
     }
 }
 
@@ -3112,7 +3709,7 @@ fn struct_pattern_brace_does_not_end_the_arm() {
     assert_rustc_lib_accepts("struct-pattern", &src);
     let hit = one_class_hit("struct-pattern", "crates/t/src/s.rs", &src, Class::MatchForkName);
     assert_eq!(hit.wildcard, Some(false));
-    assert_eq!(hit.fp, "match s {");
+    assert_eq!(line_of(&hit), "match s {");
 }
 
 #[test]
@@ -3145,7 +3742,7 @@ fn self_fork_rule_applies_to_impls_of_fork_name() {
         assert_rustc_lib_accepts(name, &src);
         let hit = one_class_hit(name, path, &src, Class::MatchForkName);
         assert_eq!(hit.wildcard, Some(true), "{name}");
-        assert_eq!(hit.fp, "match self {", "{name}");
+        assert_eq!(line_of(&hit), "match self {", "{name}");
     }
     let layout = "impl BodyForkLayout {\n    pub fn last(self) -> bool {\n        match self {\n            Self::Deneb | Self::Electra => false,\n            Self::Gloas => true,\n        }\n    }\n}\n";
     let src = format!(
@@ -3459,7 +4056,10 @@ fn match_site_that_syn_rejects_fails_closed() {
         "macro_rules! pick {\n    ($fork:expr) => {\n        match $fork {\n            ForkName::Gloas => 1,\n            _ => 0,\n        }\n    };\n}\npub fn f(fork: ForkName) -> u8 {\n    pick!(fork)\n}\n",
     );
     let hits = assert_hits("macro-rules-site", &src, Class::MatchForkName, 1);
-    assert_eq!(hits[0].resolve_error.as_deref(), Some("syn rejected the match site"));
+    assert_eq!((hits[0].wildcard, &hits[0].resolve_error), (Some(true), &None), "fixed arms");
+    let body = "macro_rules! pick {\n    ($e:expr, $arms:tt) => { match $e $arms };\n}\npub fn f(x: u8) -> u8 {\n    pick!(x, { 0 => 1, _ => 0 })\n}\n";
+    let hits = assert_hits("macro-arms-site", body, Class::MatchForkName, 1);
+    assert!(hits[0].resolve_error.is_some(), "syn cannot read the arms: {hits:?}");
 }
 
 #[test]
@@ -3636,4 +4236,311 @@ fn self_path_of_another_enum_is_not_class_three() {
         "{:?}",
         fork_variants()
     );
+}
+
+/// `(class 3 hits, class 4 hits)` of `body` after the `ForkName` enum.
+fn site_hits(name: &str, body: &str) -> (Vec<Hit>, Vec<Hit>) {
+    let src = fork_enum_prog(body);
+    assert_rustc_lib_accepts(name, &src);
+    let hits = scan_source("crates/t/src/x.rs", &src);
+    (class_hits(&hits, Class::MatchForkName), class_hits(&hits, Class::StringDispatch))
+}
+
+#[test]
+fn each_ordering_form_with_a_fork_path_is_class_one() {
+    let cases = [
+        ("order-crate-path", "fork >= crate::ForkName::Gloas", 1),
+        ("order-qself", "fork >= <ForkName>::Gloas", 1),
+        ("order-left", "ForkName::Gloas <= fork", 1),
+        ("order-left-qself", "<ForkName>::Gloas <= fork", 1),
+        ("order-gt", "fork > ForkName::Fulu", 1),
+        ("order-lt", "fork < ForkName::Gloas", 1),
+        ("order-raw", "fork >= r#ForkName::Gloas", 1),
+        ("order-ref", "&fork >= &ForkName::Gloas", 1),
+        ("order-macro", "{ assert!(fork < ForkName::Gloas); true }", 1),
+        ("order-equal", "fork == ForkName::Gloas", 0),
+        ("order-generics", "{ let v: Vec<ForkName> = Vec::<ForkName>::new(); v.len() > 1 }", 0),
+        ("order-value", "Some(<ForkName>::Gloas).is_some() && 1 < 2", 0),
+    ];
+    for (name, expr, n) in cases {
+        let src = fork_enum_prog(&format!("pub fn f(fork: ForkName) -> bool {{\n    {expr}\n}}\n"));
+        assert_hits(name, &src, Class::GeForkName, n);
+    }
+}
+
+#[test]
+fn a_fork_that_moves_to_another_arm_changes_the_fingerprint() {
+    let path = "crates/eth-types/src/block.rs";
+    let src = std::fs::read_to_string(workspace_root().join(path)).expect("read block.rs");
+    let rows: Vec<Inv> = INVENTORY.iter().copied().filter(|r| r.path == path).collect();
+    let at = src.find("fn expected_kzg_proof_count").expect("expected_kzg_proof_count");
+    let moved = src[at..].replacen("ForkName::Fulu =>", "ForkName::Fulu | ForkName::Gloas =>", 1);
+    let moved = format!("{}{moved}", &src[..at]);
+    assert_ne!(moved, src, "the Fulu arm is gone");
+    let err = reconcile(&scan_source(path, &moved), &rows).unwrap_err();
+    assert!(err.contains("expected_kzg_proof_count"), "{err}");
+
+    let digest = |arms: &str| {
+        let body =
+            format!("pub fn f(fork: ForkName) -> u8 {{\n    match fork {{\n{arms}\n    }}\n}}\n");
+        site_hits("digest", &body).0.remove(0).fp
+    };
+    let plain = digest("ForkName::Fulu => 1,\nForkName::Gloas => 2,");
+    assert_eq!(plain, digest("ForkName::Fulu  /* c */ => { 3 }\nForkName :: Gloas => 4"), "layout");
+    assert_ne!(plain, digest("ForkName::Gloas => 1,\nForkName::Fulu => 2,"), "swapped arms");
+    let guarded = |guard: &str| {
+        digest(&format!("ForkName::Fulu => 1,\nForkName::Gloas if {guard} => 2,\n_ => 3,"))
+    };
+    assert_ne!(guarded("fork == ForkName::Gloas"), guarded("fork != ForkName::Gloas"), "guard");
+}
+
+#[test]
+fn a_match_whose_patterns_come_from_the_macro_caller_fails_closed() {
+    let site = |arm: &str| {
+        format!("#[macro_export]\nmacro_rules! pick {{\n    ($e:expr, $p:pat) => {{\n        match $e {{\n            {arm} => 1,\n            _ => 0,\n        }}\n    }};\n}}\n")
+    };
+    let inner =
+        "#[macro_export]\nmacro_rules! is {\n    ($e:expr, $p:pat) => { matches!($e, $p) };\n}\n"
+            .to_string();
+    for (name, src, n) in [
+        ("macro-pattern", site("$p"), 1),
+        ("macro-pattern-some", site("Some($p)"), 1),
+        ("macro-matches", inner, 1),
+        ("macro-scrutinee-only", site("0").replace(", $p:pat", ""), 0),
+    ] {
+        assert!(!src.contains("ForkName"), "{name}");
+        for hit in assert_hits(name, &src, Class::MatchForkName, n) {
+            assert!(hit.resolve_error.is_some(), "{name}: {hit:?}");
+        }
+    }
+}
+
+#[test]
+fn matches_macro_and_string_scrutinee_are_sites() {
+    let (three, _) = site_hits(
+        "matches-fork",
+        "pub fn f(fork: ForkName) -> bool {\n    matches!(fork, ForkName::Gloas)\n}\n",
+    );
+    assert_eq!(three.len(), 1, "{three:?}");
+    let string = |op: &str| {
+        format!("pub fn f(s: &str) -> u8 {{\n    match s {op} \"gloas\" {{\n        true => 1,\n        false => 0,\n    }}\n}}\n")
+    };
+    for op in ["==", "!="] {
+        let (_, four) = site_hits("scrutinee-string", &string(op));
+        assert_eq!(four.len(), 1, "{op}: {four:?}");
+    }
+    let (_, four) = site_hits("scrutinee-argument", "pub fn f() -> u8 {\n    match \"gloas\".len() {\n        5 => 1,\n        _ => 0,\n    }\n}\n");
+    assert!(four.is_empty(), "a string argument is not a dispatch: {four:?}");
+}
+
+#[test]
+fn generic_alias_paths_are_class_three() {
+    for (name, path) in
+        [("alias-turbofish", "Id::<ForkName>::Gloas"), ("alias-qself", "<Id<ForkName>>::Gloas")]
+    {
+        let body = format!("pub type Id<T> = T;\npub fn f(x: ForkName) -> u8 {{\n    match x {{\n        {path} => 1,\n        _ => 0,\n    }}\n}}\n");
+        let (three, _) = site_hits(name, &body);
+        assert_eq!(three.len(), 1, "{name}: {three:?}");
+    }
+}
+
+#[test]
+fn a_catch_all_split_by_a_second_element_is_a_wildcard() {
+    let f = |ty: &str, arms: &str| {
+        format!("pub fn f(x: {ty}) -> u8 {{\n    match x {{\n{arms}\n    }}\n}}\n")
+    };
+    let pair = "(ForkName, bool)";
+    let result = "(ForkName, Result<u8, u8>)";
+    for (name, body, wildcard) in [
+        ("split-bool", f(pair, "(ForkName::Fulu, _) => 1,\n(_, true) => 2,\n(_, false) => 3,"), true),
+        ("split-result", f(result, "(ForkName::Fulu, _) => 1,\n(_, Ok(_)) => 2,\n(_, Err(_)) => 3,"), true),
+        ("split-named", f(pair, "(ForkName::Fulu, _) => 1,\n(ForkName::Gloas, true) => 2,\n(ForkName::Gloas, false) => 3,"), false),
+    ] {
+        let (three, _) = site_hits(name, &body);
+        assert_eq!(three.len(), 1, "{name}: {three:?}");
+        assert_eq!(three[0].wildcard, Some(wildcard), "{name}");
+    }
+}
+
+#[test]
+fn hidden_fork_types_fail_the_alias_gate() {
+    let cases = [
+        ("hide-matches", "#[allow(unused)]\nuse core::matches as m;\n"),
+        ("hide-ok", "#[allow(unused)]\nuse Result::Ok as Good;\n"),
+        ("hide-macro-type", "macro_rules! c {\n    ($t:ty) => { pub type F = $t; };\n}\nc!(ForkName);\n"),
+        ("hide-macro-use", "pub mod n {\n    macro_rules! c {\n        ($i:ident) => { pub use crate::$i as F; };\n    }\n    c!(ForkName);\n}\n"),
+        ("hide-type-macro", "macro_rules! fk {\n    () => { ForkName };\n}\npub const fn last() -> ForkName {\n    ForkName::Gloas\n}\npub const G: fk!() = last();\n"),
+        ("hide-default", "pub trait Tr {\n    type I;\n}\npub struct H<T = ForkName>(pub T);\n"),
+        ("hide-value", "pub struct W(pub ForkName);\npub const G: W = W(ForkName::Gloas);\n"),
+        ("hide-repeat", "macro_rules! m {\n    ($($n:tt)*) => { impl ForkName { pub const $($n)*: Self = Self::Gloas; } };\n}\nm!(LAST);\n"),
+        ("hide-colon", "macro_rules! m {\n    ($n:ident $c:tt) => { impl ForkName { pub const $n $c Self = Self::Gloas; } };\n}\nm!(LAST :);\n"),
+        ("hide-whole", "macro_rules! m {\n    ($($d:tt)*) => { impl ForkName { pub const $($d)* = Self::Gloas; } };\n}\nm!(LAST: Self);\n"),
+        ("hide-keyword", "macro_rules! m {\n    ($k:tt) => { impl ForkName { pub $k LAST: Self = Self::Gloas; } };\n}\nm!(const);\n"),
+    ];
+    for (name, body) in cases {
+        let src = fork_enum_prog(body);
+        assert_rustc_lib_accepts(name, &src);
+        assert!(!fork_name_aliases(&src).is_empty(), "{name}");
+    }
+    let lazy = "lazy_static! { pub static ref LAST: ForkName = ForkName::Gloas; }\n";
+    assert!(!fork_name_aliases(&fork_enum_prog(lazy)).is_empty(), "lazy_static");
+    let clean = [
+        ("clean-shl", "pub const N: [u8; 1 << 2] = [0; 4];\npub fn z(_: ForkName) {}\n"),
+        ("clean-shr", "pub static N: [u8; 8 >> 1] = [0; 4];\npub fn z(_: ForkName) {}\n"),
+        ("clean-crate-use", "pub mod n {\n    pub struct X;\n}\n#[macro_export]\nmacro_rules! u {\n    () => { use $crate::n::X; };\n}\n"),
+        ("clean-macro-const", "macro_rules! m {\n    ($n:ident) => { pub const $n: u8 = 1; };\n}\nm!(ONE);\n"),
+    ];
+    for (name, body) in clean {
+        let src = fork_enum_prog(body);
+        assert_rustc_lib_accepts(name, &src);
+        assert!(fork_name_aliases(&src).is_empty(), "{name}: {:?}", fork_name_aliases(&src));
+    }
+}
+
+#[test]
+fn a_tuple_column_is_a_catch_all_only_where_it_names_a_fork() {
+    let f = |ty: &str, arms: &str| {
+        format!("pub fn f(x: {ty}) -> u8 {{\n    match x {{\n{arms}\n    }}\n}}\n")
+    };
+    let pair = "(ForkName, bool)";
+    let result = "(Result<ForkName, u8>, bool)";
+    let mut bad = Vec::new();
+    for (name, body, wildcard) in [
+        ("column-err", f(result, "(Ok(ForkName::Fulu), _) => 1,\n(Ok(ForkName::Gloas), _) => 2,\n(Err(_), _) => 0,"), false),
+        ("column-err-split", f(result, "(Ok(ForkName::Fulu), _) => 1,\n(Ok(ForkName::Gloas), _) => 2,\n(Err(_), true) => 0,\n(Err(_), false) => 3,"), false),
+        ("column-ok-split", f(result, "(Ok(ForkName::Fulu), _) => 1,\n(Ok(_), true) => 2,\n(Ok(_), false) => 4,\n(Err(_), _) => 0,"), true),
+        ("column-or", f(pair, "(ForkName::Fulu, _) => 1,\n(ForkName::Gloas | _, true) => 2,\n(ForkName::Gloas | _, false) => 3,"), true),
+        ("column-binding", f(pair, "(ForkName::Fulu, _) => 1,\n_x @ (_, true) => 2,\n_y @ (_, false) => 3,"), true),
+        ("column-rest", f("(u8, ForkName, bool)", "(_, ForkName::Fulu, _) => 1,\n(.., true) => 2,\n(.., false) => 3,"), true),
+    ] {
+        let (three, _) = site_hits(name, &body);
+        if three.len() != 1 || three[0].wildcard != Some(wildcard) { bad.push(format!("{name}: {three:?}")); }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn a_const_value_is_a_finding_only_if_it_carries_a_fork() {
+    let count = "impl ForkName {\n    pub const COUNT: usize = 2;\n    pub const fn id(self) -> u8 {\n        self as u8\n    }\n}\n";
+    let mut bad = Vec::new();
+    for (name, body, found) in [
+        ("value-count", "pub const N: usize = ForkName::COUNT;\n", false),
+        ("value-array", "pub const ARR: [u8; ForkName::COUNT] = [0; ForkName::COUNT];\n", false),
+        ("value-assert", "const _: () = assert!(ForkName::COUNT == 2);\n", false),
+        ("value-assert-variant", "const _: () = assert!(ForkName::Gloas as u8 == 1);\n", false),
+        ("value-id", "pub const GLOAS_ID: u8 = ForkName::Gloas.id();\n", false),
+        ("value-cast", "pub type Epoch = u64;\npub const GLOAS: Epoch = ForkName::Gloas as u64;\n", false),
+        ("value-trait", "pub struct W(pub ForkName);\npub trait T {\n    const G: W = W(ForkName::Gloas);\n}\nimpl T for () {}\n", true),
+        ("value-self", "pub struct W(pub ForkName);\nimpl ForkName {\n    pub const G: W = W(Self::Gloas);\n}\n", true),
+        ("value-keyword-name", "macro_rules! m {\n    ($k:tt, $n:ident) => { impl ForkName { pub $k $n: Self = Self::Gloas; } };\n}\nm!(const, LAST);\n", true),
+        ("value-type-repeat", "macro_rules! m {\n    ($($t:tt)*) => { pub type $($t)* = ForkName; };\n}\nm!(F);\n", true),
+    ] {
+        let src = fork_enum_prog(&format!("{count}{body}"));
+        assert_rustc_lib_accepts(name, &src);
+        let got = fork_name_aliases(&src);
+        if got.is_empty() == found { bad.push(format!("{name}: {got:?}")); }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn syn_reads_the_arms_of_a_match_in_a_macro() {
+    let m = |args: &str, body: &str| {
+        format!("#[macro_export]\nmacro_rules! m {{\n    ({args}) => {{ {body} }};\n}}\n")
+    };
+    let mut bad = Vec::new();
+    for (name, args, body, call, n) in [
+        ("macro-tuple", "$a:expr, $b:expr", "matches!(($a, $b), (0, 1))", "m!(0, 1)", 0),
+        ("macro-call", "$y:expr", "matches!(Some::<(u8, u8)>((1, $y)), Some(_))", "m!(1)", 0),
+        ("macro-block-scrutinee", "$e:expr", "match { $e } { 0 => 1, _ => 0 } == 1", "m!(0)", 0),
+        (
+            "macro-body",
+            "$e:expr, $($s:stmt)*",
+            "match $e { 0 => { $($s;)* 1 } _ => 0 } == 1",
+            "m!(0, let _a = 1)",
+            0,
+        ),
+        (
+            "macro-if-scrutinee",
+            "$e:expr, $p:pat",
+            "match if true { 0 } else { $e } { $p => 1, _ => 0 } == 1",
+            "m!(0, 5)",
+            1,
+        ),
+        ("macro-string", "$e:expr", "match $e { \"a\" => 1, _ => 0 } == 1", "m!(\"b\")", 0),
+        ("macro-char", "$e:expr", "match $e { 'a' | '\\'' => 1, _ => 0 } == 1", "m!('b')", 0),
+        ("macro-matches-string", "$e:expr", "matches!($e, \"a\" | r#\"b\"#)", "m!(\"b\")", 0),
+        (
+            "macro-string-body",
+            "$e:expr",
+            "match $e { 0 => \"x, $p {\", _ => \"\" } == \"\"",
+            "m!(0)",
+            0,
+        ),
+        ("macro-comment", "$e:expr", "match $e { 0 /* $p */ => 1, _ => 0 } == 1", "m!(0)", 0),
+        (
+            "macro-lifetime",
+            "$e:expr",
+            "match $e { 0 => 'a: loop { break 'a 1 }, _ => 0 } == 1",
+            "m!(0)",
+            0,
+        ),
+        (
+            "macro-unsafe-arm",
+            "$e:expr, $p:pat",
+            "match $e { 0 => unsafe { 1 } $p => 2, _ => 0 } == 1",
+            "m!(0, 5)",
+            1,
+        ),
+        (
+            "macro-repeat",
+            "$e:expr, $($p:pat => $r:expr),*",
+            "match $e { $($p => $r,)* _ => 0 } == 1",
+            "m!(0, 5 => 1)",
+            1,
+        ),
+        ("macro-matches-pattern", "$e:expr, $p:pat", "matches!(($e, 1), ($p, _))", "m!(0, 5)", 1),
+    ] {
+        let src = format!("#![allow(unused)]\n{}pub fn f() -> bool {{ {call} }}\n", m(args, body));
+        assert_rustc_lib_accepts(name, &src);
+        let hits = class_hits(&scan_source("crates/t/src/x.rs", &src), Class::MatchForkName);
+        if hits.len() != n {
+            bad.push(format!("{name}: want {n}, got {}", hits.len()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let named =
+        "pub fn f(x: u8) -> u8 {\n    match x {\n        metavar_x => metavar_x,\n    }\n}\n";
+    assert_hits("metavar-name", named, Class::MatchForkName, 0);
+    let plus = "pub fn f(e: u8, x: u8) -> u8 {\n    match e { 0 => { 1 } + x, _ => 0 }\n}\n";
+    let err = rustc_lib("block-plus", plus).expect_err("a block arm body ends at its brace");
+    assert!(err.contains("expected pattern, found `+`"), "{err}");
+}
+
+#[test]
+fn shifts_and_fork_counts_are_not_orderings() {
+    let count = "impl ForkName {\n    pub const COUNT: usize = 2;\n}\n";
+    let mut bad = Vec::new();
+    for (name, expr) in [
+        ("shl", "1 << ForkName::COUNT"),
+        ("shl-left", "ForkName::COUNT << 1"),
+        ("shr", "x >> ForkName::COUNT"),
+        ("shl-variant", "1 << ForkName::Gloas as usize"),
+        ("shr-variant", "x >> ForkName::Gloas as usize"),
+        ("shl-assign", "{ let mut y = x; y <<= ForkName::Gloas as usize; y }"),
+        ("count-lt", "usize::from(x < ForkName::COUNT)"),
+    ] {
+        let src = fork_enum_prog(&format!(
+            "{count}pub fn f(x: usize) -> usize {{\n    let _ = x;\n    {expr}\n}}\n"
+        ));
+        assert_rustc_lib_accepts(name, &src);
+        let hits = class_hits(&scan_source("crates/t/src/x.rs", &src), Class::GeForkName);
+        if !hits.is_empty() {
+            bad.push(format!("{name}: {hits:?}"));
+        }
+    }
+    if std::panic::catch_unwind(|| scan_source("crates/t/src/x.rs", ">::X < y")).is_err() {
+        bad.push("broken stream panics".into());
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

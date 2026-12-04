@@ -11,7 +11,9 @@ inventory, with one of the four verdicts. There is no `unclassified`.
 
 Each site cell is three backtick spans: workspace path, qualified item
 (`enclosing_item`), and the normalised source line (trim, ASCII whitespace
-collapsed to one space). A span that itself contains a backtick uses a
+collapsed to one space). The line of a `match` or `matches!` site ends in a
+digest of the arm patterns and guards (`#1f2e3d4c`), so a fork that moves to
+another arm fails the gate. The gate error prints the new digest. A span that itself contains a backtick uses a
 longer fence. `docs_freshness.rs` treats a colon inside `` `…` `` as a path
 token, so the path span is only the path.
 
@@ -19,7 +21,7 @@ token, so the path span is only the path.
 
 | # | Pattern | Why it is a fork-addition hazard |
 |---|---------|----------------------------------|
-| 1 | `>= ForkName::X` | Open-ended ordering: a new last variant inherits the branch. |
+| 1 | `>= ForkName::X` | Open-ended ordering: a new last variant inherits the branch. Each `<`, `<=`, `>` and `>=` with a `ForkName` variant on one side counts. A shift does not. |
 | 2 | `.index = 0` / `.index = "0"` | EIP-7549 zeroing assignments driven by class-1 guards. |
 | 3 | `match` on `ForkName` | Exhaustive → compile error (desired). A catch-all arm → silent. |
 | 4 | String-literal fork dispatch | `consensus_version` / `Eth-Consensus-Version` strings, including `_ =>`. |
@@ -38,12 +40,12 @@ token, so the path span is only the path.
 
 | Class | Count |
 |-------|------:|
-| 1 `>= ForkName::X` | 30 |
+| 1 `>= ForkName::X` | 47 |
 | 2 `.index = 0` | 8 |
-| 3 `match ForkName` | 9 |
+| 3 `match ForkName` | 10 |
 | 4 string-literal dispatch | 11 |
 | 5 `.entries()` | 9 |
-| **Total** | **67** |
+| **Total** | **85** |
 
 Kind `exhaustive` / `_` applies to classes 3 and 4. Other classes use `—`.
 
@@ -61,7 +63,9 @@ same arm, or an or-pattern in its own fields uses the same wrapper. Thus
 catch-all. Every single identifier except `None` is a binding. This
 includes a bare variant name such as `Phase0 =>`, because source must not
 import the `ForkName` variants. A site that syn does not parse gives a
-failing hit (fail closed).
+failing hit (fail closed). In a macro body, syn reads the site with each `$x`
+as a name and each `$( … )` one time. An arm pattern that has a `$x` gives a
+failing hit, because the caller of the macro decides which forks it takes.
 
 Class 3 counts an arm pattern or guard with a `ForkName` path segment that
 another segment follows (`ForkName::X`, `crate::ForkName::X`,
@@ -78,7 +82,9 @@ names `ForkName`, in a trait, and in a macro body, a `Self` type of a const
 counts as `ForkName` (outside a macro body, an array length does not), so
 `const LAST: Self` and `trait Tr { const X: Self; }` fail the gate. In a
 macro body, a `const` or `static` whose type has a `$` metavariable also
-fails the gate. The gate test
+fails the gate. A const or static value that names a fork variant fails the
+gate if its type can hold a fork: a number, a `bool`, a string and a cast
+cannot. The gate test
 `source_has_no_fork_name_alias_or_variant_import` scans every Rust file,
 tests included, with syn and with a token check of `use`, `type`, `const`
 and `static` items, macro bodies included. The only exemptions are in
@@ -95,31 +101,6 @@ follow-up issue.
 - An equality or pattern test outside a `match`: `if fork == ForkName::Gloas`,
   `if let`, `let … else`, and `fork as u8`.
 - Files outside `crates/` and `bin/` that `include!` or `#[path]` loads.
-- Class 3 fingerprint is only the `match` line, not an arm-pattern digest.
-  Tracked in a follow-up issue.
-- A `macro_rules!` that builds a `match` from `$` tokens in a file that does
-  not name `ForkName`. Tracked in a follow-up issue.
-- Class 1 misses `>= crate::ForkName::Gloas`, `>= <ForkName>::Gloas`,
-  `ForkName::Gloas <= fork` and `> ForkName::Fulu`. Tracked in a follow-up issue.
-- `matches!(fork, ForkName::Gloas)` gives no class 3 hit, and a renamed
-  `matches!` (`use core::matches as m`) is not a site. Tracked in a follow-up
-  issue.
-- Class 4 reads only the `match` body, so `match s == "gloas" {…}` is not a
-  hit. Tracked in a follow-up issue.
-- The alias gate does not see a `ForkName` that a macro metavariable carries
-  into a `use` or `type` item, or a macro-built type. Tracked in #816.
-- The alias gate does not see `lazy_static! { static ref … }`. Tracked in #816.
-- The alias gate does not read generic defaults on struct, enum or trait
-  items. Tracked in #816.
-- The alias gate does not see a const value that wraps `ForkName`
-  (`W(ForkName::Gloas)`). Tracked in #816.
-- Class 3 does not see `ForkName` through a generic alias
-  (`pub type Id<T> = T;` with `Id::<ForkName>::Gloas` or
-  `<Id<ForkName>>::Gloas`). Tracked in #816.
-- A renamed wrapper (`use Result::Ok as Good`) does not count as a sibling
-  of `Ok`. Tracked in #816.
-- A catch-all that is split across arms by a second tuple element is not
-  seen. Tracked in #816.
 
 <!-- BEGIN INVENTORY -->
 | Site | Class | Kind | Verdict | Rationale | Issue |
@@ -130,25 +111,42 @@ follow-up issue.
 | `crates/beacon/src/prepare_check.rs` `compute_preparable` `if slot_fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | From Gloas, `check_preparable` uses the bid and envelope checks of V4 (#731). A later fork stays on them and fails closed if its body does not decode. | — |
 | `crates/block-service/src/service/mod.rs` `BlockService<S, B>::propose_block_impl` `let produce_result = if fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Produce dispatch: open-ended `>= Gloas` stays on V4 so a later fork does not fall back to V3. | — |
 | `crates/block-service/src/service/mod.rs` `BlockService<S, B>::propose_block_impl` `let signed = if fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Sign/publish dispatch: open-ended `>= Gloas` stays on `sign_and_publish_v4`. | — |
+| `crates/block-service/src/service/mod.rs` `local_only_because_builder_flag_off` `fork < ForkName::Gloas` | 1 | — | inherit-intentionally | The builder-flag rule is for pre-Gloas blocks. Gloas and later forks use the V4 `builders` list. | — |
 | `crates/block-service/src/service/mod.rs` `record_produced_response` `if slot_fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Response log omits the pre-Gloas blinded field once `>= Gloas`. Later forks keep that shape. | — |
 | `crates/block-service/src/service/mod.rs` `reject_blinded_at_gloas` `if slot_fork >= ForkName::Gloas || consensus_version == "gloas" {` | 1 | — | inherit-intentionally | `reject_blinded_at_gloas`: blinded production is pre-Gloas only. Open-ended `>= Gloas` or consensus version `gloas` drops the duty so a later fork keeps the no-blinded gate. | — |
 | `crates/block-service/src/service/mod.rs` `reject_gloas_version_pre_gloas` `if got >= ForkName::Gloas {` | 1 | — | inherit-intentionally | A pre-Gloas slot whose consensus version parses as `>= Gloas` returns `ConsensusVersionMismatch` and is not hashed as Electra or Deneb. | — |
 | `crates/block-service/src/service/mod.rs` `reject_gloas_version_pre_gloas` `if slot_fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Early return in `reject_gloas_version_pre_gloas`: a slot already `>= Gloas` is not a pre-Gloas version mismatch. | 6.4 |
+| `crates/bn-manager/src/manager.rs` `hard_reject_reason` `if checks.consensus_version < ForkName::Gloas` | 1 | — | inherit-intentionally | The blinded-flag check is for pre-Gloas blocks. From Gloas, `check_preparable` checks the shape from the bid. | — |
 | `crates/bn-manager/src/manager.rs` `is_builder_block` `block.is_blinded || (checks.consensus_version >= ForkName::Gloas && !block.payload_included)` | 1 | — | inherit-intentionally | From Gloas, a block without a payload envelope is a builder block, so the builder boost applies to it (#731). | — |
 | `crates/bn-manager/src/manager.rs` `log_produce_rejection` `let op = if checks.consensus_version >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Log label only: a rejected block names the V4 call from Gloas (#731). | — |
 | `crates/builder/src/service.rs` `proposer_preferences_active` `fork >= ForkName::Gloas` | 1 | — | inherit-intentionally | `proposer_preferences_active`: open-ended `>= Gloas`, so a later fork keeps the proposer and builder preferences. It does not stop `prepare_beacon_proposer` or `register_validator` (#1053). | 6.10 |
+| `crates/builder/src/service.rs` `tests::test_proposer_preferences_active_reads_only_fork_name` `if fork < ForkName::Gloas {` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/crypto/src/signing_root.rs` `capella_capped_fork_version` `let capped = if fork_name >= ForkName::Capella { ForkName::Capella } else { fork_name };` | 1 | — | inherit-intentionally | EIP-7044: voluntary-exit domain stays Capella-capped however many post-Capella forks exist. Open-ended `>=` is the spec. | — |
 | `crates/crypto/src/signing_root.rs` `tests::legacy_voluntary_exit_root` `let capped = if fork_name >= ForkName::Capella { ForkName::Capella } else { fork_name };` | 1 | — | inherit-intentionally | Test mirror of 301 (`legacy_voluntary_exit_root`). Same Capella-cap inherit. | — |
 | `crates/crypto/src/typed_signer.rs` `<LocalSigner as TypedSigner>::sign_aggregate_and_proof` `if ctx.fork_name >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Pre-Electra aggregate signing fails closed at `>= Gloas` so a later fork does not sign `AggregateAndProof`. | — |
 | `crates/crypto/src/typed_signer.rs` `<LocalSigner as TypedSigner>::sign_electra_aggregate_and_proof` `if ctx.fork_name >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Electra aggregate signing fails closed at `>= Gloas` so a later fork does not sign `ElectraAggregateAndProof`. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_gloas_identity` `assert!(ForkName::Fulu < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Altair < ForkName::Bellatrix);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Bellatrix < ForkName::Capella);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Capella < ForkName::Deneb);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Deneb < ForkName::Electra);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Phase0 < ForkName::Altair);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering_fulu` `assert!(ForkName::Electra < ForkName::Fulu);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering_fulu` `assert!(ForkName::Fulu < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/grpc-signer/src/client.rs` `GrpcRemoteSigner::uses_gloas_rpc` `ctx.fork_name >= ForkName::Gloas` | 1 | — | inherit-intentionally | `uses_gloas_rpc`: open-ended `>= Gloas` so later forks keep the Gloas-safe header/root RPCs rather than silently falling back to decoder-bound legacy RPCs. | 4.20c |
 | `crates/rvc/benches/deadline_rebenchmark.rs` `main` `assert!(fork >= ForkName::Gloas, "6.14 must resolve a Gloas-epoch slot; got {}", fork.as_ref());` | 1 | — | test-only | Bench asserts the slot resolved `>= Gloas`. Not a production guard. | — |
+| `crates/rvc/src/config/builder.rs` `tests::test_attestation_due_bps_gloas_toml_moves_benchmark_deadline_without_rebuild` `< ForkName::Gloas` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/rvc/src/orchestrator/aggregation.rs` `AggregationService::fetch_sign_aggregate` `if fork_name >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Aggregate wrap: open-ended `>= Gloas` uses the island root so a later fork does not fall back to tree_hash 0.9. | — |
 | `crates/rvc/src/orchestrator/aggregation.rs` `aggregate_fork_matches` `VersionedAggregateAttestation::Gloas(_) => fork >= ForkName::Gloas,` | 1 | — | inherit-intentionally | Aggregate body: open-ended `>= Gloas` accepts the Gloas variant so a later fork is not rejected as a fork mismatch. | — |
+| `crates/rvc/src/orchestrator/aggregation.rs` `aggregate_fork_matches` `VersionedAggregateAttestation::PreElectra(_) => fork < ForkName::Electra,` | 1 | — | inherit-intentionally | A pre-Electra aggregate is valid only before Electra. The bound is closed above. | — |
 | `crates/rvc/src/orchestrator/coordinator/mod.rs` `DutyOrchestrator<C, S, B>::run_payload_attestation_phase` `if fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | PTC phase (4.13): open-ended `>= Gloas` so later forks keep the payload-attestation duty rather than silently dropping it. Threaded once-per-slot `ForkName`; not gated on decode failure. | 4.13 |
 | `crates/rvc/src/orchestrator/duty_management.rs` `DutyManagementService::check_reorg_at_epoch_boundary` `if ForkName::from_epoch(epoch, &self.config.fork_schedule) >= ForkName::Gloas {` | 1 | — | inherit-intentionally | PTC reorg-check gate: same open-ended `>= Gloas` as the fetch path so uncached pre-Gloas epochs do not POST `duties/ptc`. | — |
 | `crates/rvc/src/orchestrator/duty_management.rs` `DutyManagementService::fetch_epoch_duties` `let ptc_active = ForkName::from_epoch(epoch, &self.config.fork_schedule) >= ForkName::Gloas;` | 1 | — | inherit-intentionally | PTC duty fetch gate: open-ended `>= Gloas` so later forks keep skipping pre-Gloas `duties/ptc` (BN 500 spam) and keep fetching PTC once Gloas is active. | — |
+| `crates/rvc/src/orchestrator/duty_management.rs` `tests::test_fetch_epoch_duties_skips_ptc_before_gloas` `ForkName::from_epoch(epoch, &service.config.fork_schedule) < ForkName::Gloas,` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/rvc/src/orchestrator/duty_management.rs` `tests::test_fetch_epoch_duties_skips_ptc_when_gloas_unscheduled` `ForkName::from_epoch(epoch, &service.config.fork_schedule) < ForkName::Gloas,` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/rvc/src/orchestrator/utils.rs` `uses_electra_attestation_wire` `fork >= ForkName::Electra` | 1 | — | inherit-intentionally | `uses_electra_attestation_wire`: open-ended `>= Electra` so Gloas (and later forks) keep the Electra+ wire. Index zeroing is the separate `zeroes_committee_index` (`Electra..Gloas`). | 2.8 |
+| `crates/rvc/tests/l5_sentinel_epoch_byte_identity.rs` `test_l5_sentinel_epoch_gloas_arm_unreachable` `fork < ForkName::Gloas,` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/rvc/tests/l5_sentinel_epoch_byte_identity.rs` `test_l5_sentinel_epoch_v3_production_path` `assert!(fork < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/signer-server/src/dvt/peer_client.rs` `GrpcPeerRequester::uses_gloas_rpc` `matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas)` | 1 | — | inherit-intentionally | DVT peer `uses_gloas_rpc`: same open-ended `>= Gloas` as the gRPC client so later forks keep Gloas-safe RPCs. | 4.20c |
 | `crates/signer/src/lib.rs` `<SignerService as ValidatorSigner>::sign_aggregate_and_proof` `if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Pre-Electra aggregate signing fails closed at `>= Gloas` rather than using the legacy decoder RPC. | — |
 | `crates/signer/src/lib.rs` `<SignerService as ValidatorSigner>::sign_block_header` `if sign_ctx.fork_name >= ForkName::Gloas || header_owned.body_ssz.is_empty() {` | 1 | — | inherit-intentionally | `sign_block_header` gRPC factory: open-ended `>= Gloas` always uses `SignBlockHeader` so a later fork never ships Gloas-shaped body SSZ into a legacy decoder RPC. | 4.20c |
@@ -162,26 +160,27 @@ follow-up issue.
 | `crates/rvc/src/orchestrator/utils.rs` `convert_and_normalize_attestation_data` `data.index = 0;` | 2 | — | must-bound | The assignment gated by `zeroes_committee_index`. Bound together with the half-open `Electra..Gloas` predicate (2.3 / 2.8). | 2.3 |
 | `crates/rvc/tests/gloas_data_index_round_trip.rs` `test_electra_and_fulu_still_zero_index_on_signing_and_submission` `expected.index = 0;` | 2 | — | test-only | Electra/Fulu round-trip expects the submitted index to be zeroed. | — |
 | `crates/rvc/tests/gloas_data_index_round_trip.rs` `test_gloas_data_index_0_and_1_round_trip` `zeroed.index = 0;` | 2 | — | test-only | Gloas round-trip builds a zeroed index to prove the signing path did not zero it. | — |
-| `bin/rvc/tests/common/mock_bn.rs` `fork_version_hex` `match fork {` | 3 | exhaustive | test-only | `match fork` → version hex. Compile error on a new variant. 2.5b/2.6 add Gloas `0x07000000`. | 2.5b |
-| `crates/beacon/src/client.rs` `BeaconClient::get_aggregate_attestation` `match fork {` | 3 | exhaustive | inherit-intentionally | Aggregate fetch v2 request table. Exhaustive `match fork` so a new variant is a compile error, not a silent v1 or v2 inherit. | RR-3.2 |
-| `crates/beacon/src/client.rs` `decode_versioned_aggregate` `match requested {` | 3 | exhaustive | inherit-intentionally | v2 200 is accepted only when the response header, body `version`, and the requested fork agree. Pre-Electra is not decoded on this path. | RR-3.2 |
-| `crates/beacon/src/prepare_check.rs` `ssz_format` `Ok(match fork {` | 3 | exhaustive | inherit-intentionally | SSZ shape is an exhaustive `match fork`: Deneb, Electra, and Fulu are block contents; Gloas and pre-Deneb are a beacon block. A new variant is a compile error. An unknown version string fails before the match. | — |
-| `crates/block-service/src/service/mod.rs` `ssz_block_format` `let format = match fork {` | 3 | exhaustive | inherit-intentionally | `ssz_block_format` named Gloas `BeaconBlock` arm; exhaustive `match fork` so a new variant is a compile error, not a silent `BlockContents`/`BeaconBlock` inherit. Unknown version strings fail closed before the match. | 6.4 |
-| `crates/eth-types/src/block.rs` `expected_kzg_proof_count` `match fork {` | 3 | exhaustive | inherit-intentionally | `expected_kzg_proof_count` is keyed on `ForkName`, not `BodyForkLayout` (Fulu must not inherit Electra's one-proof rule). Deneb/Electra are one proof per blob, Fulu is `CELLS_PER_EXT_BLOB` cell proofs, Gloas and pre-Deneb error. A new variant is a compile error. | RR-3.9 |
-| `crates/eth-types/src/fork.rs` `ForkName::body_layout` `match self {` | 3 | exhaustive | inherit-intentionally | `body_layout()` exhaustive match. 2.7 adds `Gloas => Some(BodyForkLayout::Gloas)`. | 2.7 |
-| `crates/eth-types/src/fork.rs` `ForkName::id` `match self {` | 3 | exhaustive | inherit-intentionally | `ForkName::id` exhaustive `match self` with no `_ =>`. Deliberate fork-addition tripwire (2.1). 2.5b adds the Gloas arm. | 2.5b |
-| `crates/rvc/tests/gloas_data_index_round_trip.rs` `epoch_for` `match fork {` | 3 | _ | test-only | Test maps Electra/Fulu/Gloas epochs. `other` panics; not a production dispatch. | — |
-| `crates/block-service/src/service/tests/mocks.rs` `build_ssz_bytes` `!is_blinded && matches!(consensus_version, "deneb" | "electra" | "fulu");` | 4 | exhaustive | test-only | `matches!` on deneb/electra/fulu for `BlockContents` bytes. Closed string set; `"gloas"` is false. | — |
-| `crates/block-service/src/service/tests/mocks.rs` `test_blinded_body_ssz_for_version` `match consensus_version {` | 4 | _ | test-only | Blinded-body twin of 1170. Wildcard `_ =>` Deneb body. | — |
-| `crates/block-service/src/service/tests/mocks.rs` `test_body_ssz_for_version` `match consensus_version {` | 4 | _ | test-only | Test body SSZ picker. Named Deneb, Electra/Fulu, and pre-Deneb/Gloas arms. `other` panics. | — |
-| `crates/block-service/src/service/tests/propose.rs` `test_propose_block_gloas_slot_deneb_version_mismatch_drops_duty` `matches!(` | 4 | exhaustive | test-only | Asserts `ConsensusVersionMismatch` for a Gloas slot advertised as deneb. | — |
-| `crates/block-service/src/service/tests/ssz.rs` `test_propose_block_ssz_gloas_slot_deneb_version_mismatch_drops_duty` `matches!(` | 4 | exhaustive | test-only | SSZ twin of the propose.rs version-mismatch assert. | — |
-| `crates/block-service/src/service/tests/v4.rs` `test_fulu_slot_gloas_version_unblinded_json_drops_duty_before_hasher` `matches!(` | 4 | exhaustive | test-only | Fulu slot with a gloas JSON version must fail closed. | — |
-| `crates/block-service/src/service/tests/v4.rs` `test_fulu_slot_gloas_version_unblinded_ssz_drops_duty_before_hasher` `matches!(` | 4 | exhaustive | test-only | Fulu slot with a gloas SSZ version must fail closed. | — |
-| `crates/block-service/src/service/tests/v4.rs` `test_v4_consensus_version_mismatch_drops_duty_before_signer` `matches!(` | 4 | exhaustive | test-only | Gloas slot with a fulu version must fail closed. | — |
-| `crates/bn-manager/src/manager.rs` `ssz_produce_format` `match consensus_version {` | 4 | _ | must-bound | V3 SSZ duty check picks `BlockContents` or `BeaconBlock` from the consensus version string. `_ => None` rejects an unknown version instead of inheriting either format. | — |
-| `crates/rvc/src/orchestrator/coordinator/tests/fork_transition.rs` `test_gloas_slot_dispatches_produce_block_v4` `match &envelopes[0] {` | 4 | _ | test-only | Envelope publish assert names consensus version `gloas`. Not a production dispatch. | — |
-| `crates/rvc/src/orchestrator/sync_committee.rs` `tests::contribution_kat` `match name {` | 4 | _ | test-only | Test maps fixture fork names onto ContributionAndProof signing-root KATs. Closed set; `other` panics. Not a production consensus-version dispatch. | — |
+| `bin/rvc/tests/common/mock_bn.rs` `fork_version_hex` `match fork { #ed5c3cac` | 3 | exhaustive | test-only | `match fork` → version hex. Compile error on a new variant. 2.5b/2.6 add Gloas `0x07000000`. | 2.5b |
+| `crates/beacon/src/client.rs` `BeaconClient::get_aggregate_attestation` `match fork { #e32a2c0c` | 3 | exhaustive | inherit-intentionally | Aggregate fetch v2 request table. Exhaustive `match fork` so a new variant is a compile error, not a silent v1 or v2 inherit. | RR-3.2 |
+| `crates/beacon/src/client.rs` `decode_versioned_aggregate` `match requested { #82d11d66` | 3 | exhaustive | inherit-intentionally | v2 200 is accepted only when the response header, body `version`, and the requested fork agree. Pre-Electra is not decoded on this path. | RR-3.2 |
+| `crates/beacon/src/prepare_check.rs` `ssz_format` `Ok(match fork { #df59f57e` | 3 | exhaustive | inherit-intentionally | SSZ shape is an exhaustive `match fork`: Deneb, Electra, and Fulu are block contents; Gloas and pre-Deneb are a beacon block. A new variant is a compile error. An unknown version string fails before the match. | — |
+| `crates/block-service/src/service/mod.rs` `ssz_block_format` `let format = match fork { #6b2a6529` | 3 | exhaustive | inherit-intentionally | `ssz_block_format` named Gloas `BeaconBlock` arm; exhaustive `match fork` so a new variant is a compile error, not a silent `BlockContents`/`BeaconBlock` inherit. Unknown version strings fail closed before the match. | 6.4 |
+| `crates/eth-types/src/block.rs` `expected_kzg_proof_count` `match fork { #c7c5c935` | 3 | exhaustive | inherit-intentionally | `expected_kzg_proof_count` is keyed on `ForkName`, not `BodyForkLayout` (Fulu must not inherit Electra's one-proof rule). Deneb/Electra are one proof per blob, Fulu is `CELLS_PER_EXT_BLOB` cell proofs, Gloas and pre-Deneb error. A new variant is a compile error. | RR-3.9 |
+| `crates/eth-types/src/fork.rs` `ForkName::body_layout` `match self { #338c5772` | 3 | exhaustive | inherit-intentionally | `body_layout()` exhaustive match. 2.7 adds `Gloas => Some(BodyForkLayout::Gloas)`. | 2.7 |
+| `crates/eth-types/src/fork.rs` `ForkName::id` `match self { #c0b20f88` | 3 | exhaustive | inherit-intentionally | `ForkName::id` exhaustive `match self` with no `_ =>`. Deliberate fork-addition tripwire (2.1). 2.5b adds the Gloas arm. | 2.5b |
+| `crates/rvc/tests/gloas_data_index_round_trip.rs` `epoch_for` `match fork { #a91321ea` | 3 | _ | test-only | Test maps Electra/Fulu/Gloas epochs. `other` panics; not a production dispatch. | — |
+| `crates/signer-server/src/dvt/peer_client.rs` `GrpcPeerRequester::uses_gloas_rpc` `matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas) #8558b6a2` | 3 | exhaustive | inherit-intentionally | Same guard as the class 1 row. A later fork stays on the Gloas RPC. | 4.20c |
+| `crates/block-service/src/service/tests/mocks.rs` `build_ssz_bytes` `!is_blinded && matches!(consensus_version, "deneb" | "electra" | "fulu"); #77f18ebc` | 4 | exhaustive | test-only | `matches!` on deneb/electra/fulu for `BlockContents` bytes. Closed string set; `"gloas"` is false. | — |
+| `crates/block-service/src/service/tests/mocks.rs` `test_blinded_body_ssz_for_version` `match consensus_version { #430650b8` | 4 | _ | test-only | Blinded-body twin of 1170. Wildcard `_ =>` Deneb body. | — |
+| `crates/block-service/src/service/tests/mocks.rs` `test_body_ssz_for_version` `match consensus_version { #2ed9be9c` | 4 | _ | test-only | Test body SSZ picker. Named Deneb, Electra/Fulu, and pre-Deneb/Gloas arms. `other` panics. | — |
+| `crates/block-service/src/service/tests/propose.rs` `test_propose_block_gloas_slot_deneb_version_mismatch_drops_duty` `matches!( #5ab22df6` | 4 | exhaustive | test-only | Asserts `ConsensusVersionMismatch` for a Gloas slot advertised as deneb. | — |
+| `crates/block-service/src/service/tests/ssz.rs` `test_propose_block_ssz_gloas_slot_deneb_version_mismatch_drops_duty` `matches!( #5ab22df6` | 4 | exhaustive | test-only | SSZ twin of the propose.rs version-mismatch assert. | — |
+| `crates/block-service/src/service/tests/v4.rs` `test_fulu_slot_gloas_version_unblinded_json_drops_duty_before_hasher` `matches!( #e0cd8036` | 4 | exhaustive | test-only | Fulu slot with a gloas JSON version must fail closed. | — |
+| `crates/block-service/src/service/tests/v4.rs` `test_fulu_slot_gloas_version_unblinded_ssz_drops_duty_before_hasher` `matches!( #e0cd8036` | 4 | exhaustive | test-only | Fulu slot with a gloas SSZ version must fail closed. | — |
+| `crates/block-service/src/service/tests/v4.rs` `test_v4_consensus_version_mismatch_drops_duty_before_signer` `matches!( #07ebb0b2` | 4 | exhaustive | test-only | Gloas slot with a fulu version must fail closed. | — |
+| `crates/bn-manager/src/manager.rs` `ssz_produce_format` `match consensus_version { #542d1d90` | 4 | _ | must-bound | V3 SSZ duty check picks `BlockContents` or `BeaconBlock` from the consensus version string. `_ => None` rejects an unknown version instead of inheriting either format. | — |
+| `crates/rvc/src/orchestrator/coordinator/tests/fork_transition.rs` `test_gloas_slot_dispatches_produce_block_v4` `match &envelopes[0] { #3f10add6` | 4 | _ | test-only | Envelope publish assert names consensus version `gloas`. Not a production dispatch. | — |
+| `crates/rvc/src/orchestrator/sync_committee.rs` `tests::contribution_kat` `match name { #7bda52f2` | 4 | _ | test-only | Test maps fixture fork names onto ContributionAndProof signing-root KATs. Closed set; `other` panics. Not a production consensus-version dispatch. | — |
 | `crates/beacon/src/types.rs` `compare_fork_schedule` `expected.entries().into_iter().zip(FORK_SCHEDULE_KEYS)` | 5 | — | inherit-intentionally | BN admission compares each fork key of `/eth/v1/config/spec` with the local schedule. The key table has `ForkName::COUNT` rows, so a new fork does not compile until it has its spec keys. | — |
 | `crates/crypto/src/typed_signer.rs` `SignContext::resolve` `.entries()` | 5 | — | must-bound | `SignContext::resolve` first-matches `fork_info.current_version` over `entries()`. Two `[0xFF;4]` rows (unscheduled Fulu+Gloas after 2.6) resolve Fulu, so `Gloas.fork_version()` does not round-trip. 2.6 pins the collision; 2.10 confines it to both-unscheduled. | 2.6 |
 | `crates/eth-types/src/fork.rs` `ForkName::activation_epoch` `.entries()` | 5 | — | inherit-intentionally | `activation_epoch` lookup through `entries()`. Same inherit. | 2.5b |
