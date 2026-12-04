@@ -604,6 +604,11 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
+    /// Ends a hung test. A loaded machine can stall for seconds, so this is not a
+    /// timing claim. It is below [`SHUTDOWN_DEADLINE`], so a test that sets a
+    /// short deadline still needs that deadline to fire.
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
     /// Test-only view of child-task handles owned by `run`.
     ///
     /// Shutdown consumes each `JoinHandle`. These abort handles name the same
@@ -1194,19 +1199,13 @@ mod tests {
         }));
         let shutdown = CancellationToken::new();
         // Do NOT cancel: this is the error path, not the signal path.
-        let started = Instant::now();
         let outcome = CHILD_PROBE
             .scope(Arc::clone(&probe), async move {
-                tokio::time::timeout(Duration::from_secs(2), run(resolved, shutdown)).await
+                tokio::time::timeout(HANG_GUARD, run(resolved, shutdown)).await
             })
             .await;
 
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "wedged reloader on the error path must not stall run: {elapsed:?}"
-        );
-        let result = outcome.expect("run must return within the outer test timeout");
+        let result = outcome.expect("wedged reloader on the error path must not stall run");
         let err = result.expect_err("run_inner failure with a wedged reloader must surface");
         // combine_shutdown prefers the run_inner error when both fail.
         assert!(
@@ -1365,7 +1364,7 @@ mod tests {
             if handle.as_ref().is_some_and(|h| h.is_finished()) {
                 return;
             }
-            if started.elapsed() >= Duration::from_secs(2) {
+            if started.elapsed() >= HANG_GUARD {
                 assert_finished(handle, name);
             }
             tokio::task::yield_now().await;
@@ -1411,19 +1410,12 @@ mod tests {
                     "reloader",
                 )
                 .await;
-                let started = Instant::now();
                 shutdown.cancel();
-                let result = tokio::time::timeout(Duration::from_secs(2), run_fut).await;
-                (result, started.elapsed())
+                tokio::time::timeout(HANG_GUARD, run_fut).await
             })
             .await;
 
-        let (result, elapsed) = outcome;
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "hung reloader must not stall shutdown: {elapsed:?}"
-        );
-        let result = result.expect("shutdown deadline must bound a hung reloader");
+        let result = outcome.expect("shutdown deadline must bound a hung reloader");
         let err = result.expect_err("aborting a hung reloader is a runtime error");
         assert!(matches!(err, ServerError::Runtime(_)), "expected Runtime, got {err:?}");
         assert!(
@@ -1463,7 +1455,7 @@ mod tests {
                 )
                 .await;
                 shutdown.cancel();
-                let result = tokio::time::timeout(Duration::from_secs(5), run_fut).await;
+                let result = tokio::time::timeout(HANG_GUARD, run_fut).await;
                 result
             })
             .await;

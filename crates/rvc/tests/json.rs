@@ -231,6 +231,7 @@ struct SignedHeader {
     proposer_index: u64,
     parent_root: [u8; 32],
     state_root: [u8; 32],
+    body_root: [u8; 32],
     signature: [u8; 96],
 }
 
@@ -252,6 +253,7 @@ impl RecordingSigner {
             proposer_index: signed.proposer_index,
             parent_root: signed.parent_root,
             state_root: signed.state_root,
+            body_root: signed.body_root,
             signature: signed.signature,
         }
     }
@@ -280,6 +282,7 @@ macro_rules! recording_signer_impl {
                     proposer_index: header.proposer_index,
                     parent_root: header.parent_root,
                     state_root: header.state_root,
+                    body_root: header.body_root,
                     signature: signature.to_bytes(),
                 });
                 Ok(signature)
@@ -319,12 +322,14 @@ fn decode_root(text: &str) -> [u8; 32] {
 }
 
 /// The blinded publish body carries the header that was signed, including
-/// `parent_root` and the signature, and that header hashes to the external
-/// Electra blinded block root.
+/// `parent_root` and the signature. The signed `body_root` is the external root
+/// of a body with operations, and that body is published unchanged.
 #[tokio::test]
 async fn blinded_electra_json_wire_carries_the_signed_header_and_signature() {
-    let body: Value =
-        serde_json::from_str(ELECTRA_BLINDED_BODY_JSON).expect("electra blinded body");
+    let body: Value = serde_json::from_str(include_str!(
+        "../../eth-types/tests/fixtures/beacon_api/electra_blinded_block_body_nonempty.json"
+    ))
+    .expect("electra blinded body");
     let slot = 3_000_000u64;
     let proposer = 42u64;
     let parent = [0x11u8; 32];
@@ -399,20 +404,9 @@ async fn blinded_electra_json_wire_carries_the_signed_header_and_signature() {
     .expect("signature hex");
     assert_eq!(wire_sig, signed.signature);
 
-    let body_ssz = eth_types::block_body_json::decode_blinded(
-        &message["body"],
-        eth_types::BodyForkLayout::Electra,
-    )
-    .expect("wire body");
-    let rebuilt = eth_types::BlindedBeaconBlock {
-        slot: signed.slot,
-        proposer_index: signed.proposer_index,
-        parent_root: signed.parent_root,
-        state_root: signed.state_root,
-        body: body_ssz,
-    };
-    let root = rebuilt
-        .try_tree_hash_root_for_layout(eth_types::BodyForkLayout::Electra)
-        .expect("block root");
-    assert_eq!(hex::encode(root.as_slice()), eth_types::EXTERNAL_BLINDED_ELECTRA_BLOCK_ROOT_HEX);
+    assert_eq!(
+        hex::encode(signed.body_root),
+        eth_types::EXTERNAL_BLINDED_ELECTRA_NONEMPTY_BODY_ROOT_HEX
+    );
+    assert_eq!(message["body"], body);
 }

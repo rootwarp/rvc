@@ -251,43 +251,34 @@ mod types {
         assert!(require_json_object(&serde_json::json!({}), "encode_blinded").is_ok());
     }
 
+    /// The body of `nonempty_body_root` in `scripts/gen_blinded_electra_roots.py`.
     #[test]
-    fn published_json_matches_signed_body_leaf_with_a_withdrawal() {
-        let mut body = crate::block_body::external_vector_blinded_electra_body();
-        body.execution_requests.withdrawals =
-            ssz_types::VariableList::from(vec![crate::block_body::WithdrawalRequest {
-                source_address: [0xab; 20],
-                validator_pubkey: [0xcd; 48],
-                amount: 32_000_000_000,
-            }]);
-        assert_eq!(body.execution_requests.withdrawals.len(), 1);
-        let ssz = body.as_ssz_bytes();
+    fn published_blinded_json_keeps_a_body_with_operations() {
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/beacon_api/electra_blinded_block_body_nonempty.json"
+        ))
+        .expect("fixture json");
+        let body = crate::block_body_json::decode_blinded(&json, BodyForkLayout::Electra)
+            .expect("decode body");
+        let root = crate::blinded_body_tree_hash_root_for_layout(&body, BodyForkLayout::Electra)
+            .expect("body root");
+        assert_eq!(
+            hex::encode(root),
+            crate::block_body::EXTERNAL_BLINDED_ELECTRA_NONEMPTY_BODY_ROOT_HEX
+        );
         let signed = SignedBlindedBeaconBlock {
             message: crate::BlindedBeaconBlock {
                 slot: 3_000_000,
                 proposer_index: 42,
                 parent_root: [0x11; 32],
                 state_root: [0x22; 32],
-                body: ssz,
+                body,
             },
             signature: vec![0xab; crate::SIGNATURE_BYTES_LEN],
         };
-        let json =
+        let published =
             SignedBlindedBeaconBlockJson::from_signed_blinded(&signed, BodyForkLayout::Electra)
                 .expect("encode");
-        let decoded =
-            crate::block_body_json::decode_blinded(&json.message.body, BodyForkLayout::Electra)
-                .expect("decode published body");
-        let published =
-            crate::blinded_body_tree_hash_root_for_layout(&decoded, BodyForkLayout::Electra)
-                .expect("published leaf");
-        let signed_leaf = crate::blinded_body_tree_hash_root_for_layout(
-            &signed.message.body,
-            BodyForkLayout::Electra,
-        )
-        .expect("signed leaf");
-        assert_eq!(published, signed_leaf);
-        let typed = crate::decode_blinded_beacon_block_body_electra(&decoded).expect("typed");
-        assert_eq!(typed.execution_requests.withdrawals.len(), 1);
+        assert_eq!(published.message.body, json);
     }
 }
