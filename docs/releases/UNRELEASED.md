@@ -488,6 +488,10 @@ The validator client does the same check before it signs a block with a local ke
 
 If a DELETE removed a key just after its import finished, rvc could start the doppelganger window of the deleted key. A deleted keystore then also got a validator row again. If the key signed on a second client, rvc could report a false doppelganger detection and stop with exit 12. Now rvc starts the window only if the key is still loaded. This applies to keystores and to remote keys.
 
+## Keymanager: the leftover file of a failed import does not load at the next start
+
+If a keystore import failed and rvc could not remove the new keystore file, rvc put the key in the deletion denylist and disabled it. If rvc could save neither record, the next start loaded the key and enabled it. Now rvc empties the keystore file in that case, and the other keys start. If the import password of that file is also still on disk, the next start stops with an error that names the password file. Remove the two files, then start rvc again. If the disk accepts no write at all, rvc logs an error: remove the keystore file before a restart.
+
 ## Boot: the forks of a named network must match the preset
 
 On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs and fork versions that the beacon nodes agree on with built-in values, from Phase0 to Fulu. If one value differs, startup fails. The error names the fork, the beacon node value and the preset value. The `genesis_fork_version` of `/eth/v1/beacon/genesis` must also match the preset. Before, all beacon nodes could agree on a wrong schedule, and rvc signed with it. Gloas is not in the presets, and `[fork_schedule]` stays its local source.

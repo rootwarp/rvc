@@ -580,6 +580,19 @@ impl ValidatorStore {
         self.state.read().validators.get(pubkey).map(|c| c.enabled).unwrap_or(false)
     }
 
+    /// `true` when the validators file keeps `pubkey` disabled after a restart.
+    ///
+    /// This reads the file: memory can be ahead of it after a failed write. A
+    /// doppelganger hold is not enough, because boot ends it.
+    pub fn is_disabled_on_disk(&self, pubkey: &[u8; 48]) -> bool {
+        self.config_path
+            .as_deref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| parse_config(&content).ok())
+            .and_then(|(_, rows)| rows.into_iter().rfind(|row| row.pubkey == *pubkey))
+            .is_some_and(|row| !row.enabled && row.doppelganger_hold_until.is_none())
+    }
+
     pub fn add_validator(&self, config: ValidatorConfig) -> Result<(), ValidatorStoreError> {
         validate_validator_ingress(&config)?;
         self.state.write().insert_validator(config);
@@ -2148,6 +2161,26 @@ mod tests {
             Err(err) => err,
             Ok(_) => panic!("expected an error"),
         }
+    }
+
+    #[test]
+    fn disabled_on_disk_needs_a_disabled_row_without_a_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let row = |byte: u8, rest: &str| {
+            format!("[[validators]]\npubkey = \"0x{}\"\n{rest}\n", hex::encode([byte; 48]))
+        };
+        let rows = [
+            row(1, "enabled = false"),
+            row(2, "enabled = true"),
+            row(3, "enabled = false\ndoppelganger_hold_until = 9"),
+        ];
+        std::fs::write(&path, rows.concat()).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        // Only the file counts.
+        store.set_enabled(&[2; 48], false);
+        let disabled = [1, 2, 3, 4].map(|byte| store.is_disabled_on_disk(&[byte; 48]));
+        assert_eq!(disabled, [true, false, false, false]);
     }
 
     #[test]

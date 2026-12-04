@@ -397,6 +397,11 @@ impl KeyAdmissionService {
         false
     }
 
+    /// `true` when the next boot does not enable a keystore file of `pubkey`.
+    pub(crate) fn boot_excludes(&self, pubkey: &[u8; 48]) -> bool {
+        self.denylist.contains(pubkey) || self.validator_store.is_disabled_on_disk(pubkey)
+    }
+
     /// Run a disable listener owed by [`Self::finish_keystore_rollback`].
     ///
     /// The caller must already have released `tracked_keys`.

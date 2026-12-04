@@ -95,7 +95,7 @@ pub struct KeystoreManagerAdapter {
     /// Durable deletion denylist; `None` disables persistence (tests).
     denylist: Option<Arc<DeletionDenylist>>,
     /// Single multi-store admission path (ADR-007 / ARCH-2c).
-    admissions: Arc<KeyAdmissionService>,
+    pub(super) admissions: Arc<KeyAdmissionService>,
     /// Seconds of the doppelganger window. Zero admits the key enabled.
     doppelganger_window_secs: AtomicU64,
 }
@@ -359,28 +359,25 @@ fn remove_leftover_removing_sidecars(keystore_dir: &Path, pubkey: &Pubkey) {
     }
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ImportKeystoreError> {
+/// Write a new file with mode `0600`.
+///
+/// A leftover or a link on that name is removed, never followed or reused. The
+/// returned handle is thus of a file that this call made.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<std::fs::File, ImportKeystoreError> {
+    use std::io::Write;
+    let io = |e: std::io::Error| ImportKeystoreError::Io(e.to_string());
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
-        file.write_all(bytes).map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
-        file.sync_all().map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(io)?;
+    file.write_all(bytes).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -904,7 +901,9 @@ fn discard_renamed_keystore(keystore_dir: &Path, pubkey: &Pubkey) -> bool {
 /// Unpublish the key, unlink its keystore, then drop an inserted validators row.
 ///
 /// The row stays until the boot-visible `*.json` is gone. A failed unlink
-/// leaves `enabled = false` with no hold, so boot does not enable the key.
+/// leaves `enabled = false` with no hold, so boot does not enable the key. If
+/// neither that row nor a denylist entry is on disk, `written` (the keystore
+/// file of this import) is emptied.
 ///
 /// Returns whether the disable listener still has to run. That listener takes
 /// `state_lock`, so the caller must drop `tracked_keys` before running it.
@@ -914,6 +913,7 @@ fn rollback_failed_keystore(
     pubkey: &Pubkey,
     denylist: Option<&Arc<DeletionDenylist>>,
     inserted_row: bool,
+    written: &std::fs::File,
     #[cfg(test)] before_discard: &TestHookSlot,
 ) -> bool {
     admissions.unpublish_failed_import(pubkey);
@@ -924,7 +924,30 @@ fn rollback_failed_keystore(
         #[cfg(test)]
         before_discard,
     );
-    admissions.finish_keystore_rollback(pubkey, inserted_row, files_gone)
+    let notify = admissions.finish_keystore_rollback(pubkey, inserted_row, files_gone);
+    if !files_gone {
+        empty_unless_excluded(admissions, pubkey, written);
+    }
+    notify
+}
+
+/// Empty a keystore file that could not be removed, when the next boot would
+/// enable its key.
+fn empty_unless_excluded(
+    admissions: &crate::key_admission::KeyAdmissionService,
+    pubkey: &Pubkey,
+    written: &std::fs::File,
+) {
+    if admissions.boot_excludes(pubkey) {
+        return;
+    }
+    if let Err(e) = written.set_len(0).and_then(|()| written.sync_all()) {
+        error!(
+            pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+            error = %e,
+            "failed to empty the keystore file of a failed import: remove it before a restart"
+        );
+    }
 }
 
 /// Unlink every keystore JSON under `keystore_dir` whose `pubkey` field
@@ -1130,16 +1153,19 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
     let staged_meta = staged_meta_path(&keystore_dir, &pubkey_bytes);
     let final_keystore = keystore_dir.join(format!("{}.json", pubkey_hex(pubkey_bytes)));
     let final_meta = import_meta_path(&keystore_dir, &pubkey_bytes);
-    if let Err(e) = write_private_file(&staged_keystore, keystore_json.as_bytes()) {
-        discard_staged_keystore(
-            &keystore_dir,
-            &pubkey_bytes,
-            denylist.as_ref(),
-            #[cfg(test)]
-            &before_discard,
-        );
-        return Err(e);
-    }
+    let written = match write_private_file(&staged_keystore, keystore_json.as_bytes()) {
+        Ok(file) => file,
+        Err(e) => {
+            discard_staged_keystore(
+                &keystore_dir,
+                &pubkey_bytes,
+                denylist.as_ref(),
+                #[cfg(test)]
+                &before_discard,
+            );
+            return Err(e);
+        }
+    };
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1170,14 +1196,15 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
     // held. DELETE takes `state_lock` and then this same `tracked_keys` lock.
     let notify_disable = std::cell::Cell::new(false);
     let publish_keystore = |preinserted: bool| {
-        let rollback = |preinserted: bool, err: ImportKeystoreError| {
-            if preinserted {
+        let rollback = |renamed: bool, err: ImportKeystoreError| {
+            if preinserted || renamed {
                 notify_disable.set(rollback_failed_keystore(
                     &admissions,
                     &keystore_dir,
                     &pubkey_bytes,
                     denylist.as_ref(),
-                    true,
+                    preinserted,
+                    &written,
                     #[cfg(test)]
                     &before_discard,
                 ));
@@ -1195,14 +1222,14 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
         if let Err(e) = std::fs::rename(&staged_keystore, &final_keystore)
             .map_err(|e| ImportKeystoreError::Io(e.to_string()))
         {
-            return rollback(preinserted, e);
+            return rollback(false, e);
         }
         // The `*.json` name is boot-visible. A failure from here keeps the
         // disabled row until that file is unlinked.
         #[cfg(test)]
         if fail_after_keystore_rename.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return rollback(
-                preinserted,
+                true,
                 ImportKeystoreError::Io("injected publish failure after keystore rename".into()),
             );
         }
@@ -1210,7 +1237,7 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
             .map_err(|e| ImportKeystoreError::Io(e.to_string()))
             .and_then(|_| sync_keystore_dir(&keystore_dir))
         {
-            return rollback(preinserted, e);
+            return rollback(true, e);
         }
         Ok(())
     };
@@ -1281,6 +1308,7 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
                 &pubkey_bytes,
                 denylist.as_ref(),
                 preinserted,
+                &written,
                 #[cfg(test)]
                 &before_discard,
             ));
@@ -1300,6 +1328,7 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
             let files_gone = discard_renamed_keystore(&keystore_dir, &pubkey_bytes);
             if !files_gone {
                 notify_disable.set(admissions.tombstone_late_duplicate(&pubkey_bytes, preinserted));
+                empty_unless_excluded(&admissions, &pubkey_bytes, &written);
             }
             fail_import!(ImportKeystoreError::Duplicate);
         }
@@ -1310,6 +1339,7 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
                 &pubkey_bytes,
                 denylist.as_ref(),
                 preinserted,
+                &written,
                 #[cfg(test)]
                 &before_discard,
             ));
@@ -1327,6 +1357,7 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
             &pubkey_bytes,
             denylist.as_ref(),
             inserted_row,
+            &written,
             #[cfg(test)]
             &before_discard,
         ));

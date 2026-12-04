@@ -2949,3 +2949,223 @@ fn keystore_import_inside_a_remote_delete_waits_then_imports() {
         );
     }
 }
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Starts again from the files on disk, with a password that opens each keystore.
+///
+/// For each of `keys`: `Some(enabled)` when it loads, `None` when it does not.
+async fn restart<const N: usize>(
+    keystore_dir: &std::path::Path,
+    validators: &std::path::Path,
+    keys: [Pubkey; N],
+) -> Result<[Option<bool>; N], crate::bootstrap::BootstrapError> {
+    let passwords = validators.with_file_name("passwords.txt");
+    std::fs::write(&passwords, "*=testpass\n").unwrap();
+    let config = crate::config::Config {
+        keystore_path: keystore_dir.to_path_buf(),
+        validators_config: Some(validators.to_path_buf()),
+        password_file: Some(passwords),
+        ..Default::default()
+    };
+    let denylist = reloaded_denylist(keystore_dir);
+    let loaded = crate::bootstrap::load_signing_keys(&config, &denylist).await?;
+    let builder = crate::config::ServiceBuilder::new(config);
+    let store = builder.build_validator_store(Some(validators)).expect("validators file");
+    builder.register_loaded_validators(&store, &loaded.pubkey_map);
+    let map = loaded.pubkey_map.read();
+    Ok(keys.map(|pk| map.contains_key(&pk).then(|| store.is_signing_enabled(&pk))))
+}
+
+/// A failed import beside the keystore of another key, which must always start.
+struct FailedImport {
+    keystore_dir: TempDir,
+    validators_dir: TempDir,
+    adapter: KeystoreManagerAdapter,
+    sk: SecretKey,
+    healthy: Pubkey,
+    _restore: Vec<RestoreDirPerms>,
+}
+
+impl FailedImport {
+    fn new() -> Self {
+        let keystore_dir = TempDir::new().unwrap();
+        let (adapter, _composite, validators_dir) = validators_backed_adapter(keystore_dir.path());
+        let healthy = SecretKey::generate();
+        let pk = healthy.public_key().to_bytes();
+        let json = keystore_dir.path().join(format!("{}.json", pubkey_hex(pk)));
+        std::fs::write(json, encrypt_json(&healthy, "testpass")).unwrap();
+        let secrets = keystore_dir.path().join(".rvc.keymanager-secrets");
+        let dirs = [secrets.as_path(), keystore_dir.path(), validators_dir.path()];
+        let restore = dirs.map(|dir| RestoreDirPerms(dir.to_path_buf())).into();
+        let sk = SecretKey::generate();
+        Self { keystore_dir, validators_dir, adapter, sk, healthy: pk, _restore: restore }
+    }
+
+    fn pk(&self) -> Pubkey {
+        self.sk.public_key().to_bytes()
+    }
+
+    fn json(&self) -> std::path::PathBuf {
+        self.keystore_dir.path().join(format!("{}.json", pubkey_hex(self.pk())))
+    }
+
+    fn secrets(&self) -> std::path::PathBuf {
+        self.keystore_dir.path().join(".rvc.keymanager-secrets")
+    }
+
+    /// The rollback of the import cannot change `locked`.
+    async fn run(&self, locked: &[&std::path::Path]) {
+        let dirs: Vec<_> = locked.iter().map(|dir| dir.to_path_buf()).collect();
+        let hook = dirs.clone();
+        self.adapter.set_before_discard_hook(Arc::new(move || {
+            hook.iter().for_each(|dir| set_mode(dir, 0o555));
+        }));
+        let json = encrypt_json(&self.sk, "testpass");
+        let result = self.adapter.import_keystore(&json, "testpass").await;
+        dirs.iter().for_each(|dir| set_mode(dir, 0o700));
+        assert!(result.is_err());
+    }
+
+    async fn restart(&self) -> Result<[Option<bool>; 2], crate::bootstrap::BootstrapError> {
+        let toml = self.validators_dir.path().join("validators.toml");
+        restart(self.keystore_dir.path(), &toml, [self.pk(), self.healthy]).await
+    }
+}
+
+/// The keystore file, the denylist entry and the disabled row all fail.
+#[tokio::test]
+async fn leftover_of_a_failed_import_does_not_load_when_no_exclusion_can_be_saved() {
+    for after_rename in [false, true] {
+        let import = FailedImport::new();
+        if after_rename {
+            import.adapter.fail_after_keystore_rename();
+        } else {
+            import.adapter.fail_after_admit();
+        }
+        import.run(&[import.keystore_dir.path(), import.validators_dir.path()]).await;
+        assert!(import.json().exists(), "the fault must leave the keystore file");
+        assert_eq!(
+            import.restart().await.expect("boot"),
+            [None, Some(true)],
+            "after_rename={after_rename}"
+        );
+    }
+}
+
+/// The disabled row is enough, so the file stays and boot starts all the keys.
+#[tokio::test]
+async fn leftover_of_a_failed_import_with_a_saved_disabled_row_does_not_stop_the_boot() {
+    for after_rename in [false, true] {
+        let import = FailedImport::new();
+        if after_rename {
+            import.adapter.fail_after_keystore_rename();
+        } else {
+            import.adapter.fail_after_admit();
+        }
+        import.run(&[import.keystore_dir.path(), &import.secrets()]).await;
+        assert_eq!(
+            import.restart().await.expect("boot"),
+            [Some(false), Some(true)],
+            "after_rename={after_rename}"
+        );
+    }
+}
+
+/// A denylist entry is enough too.
+#[tokio::test]
+async fn leftover_of_a_failed_import_stays_whole_with_a_saved_denylist_entry() {
+    let import = FailedImport::new();
+    // An append to this file works in a directory that is read-only.
+    std::fs::write(import.keystore_dir.path().join(".rvc.deleted_keys"), "").unwrap();
+    import.adapter.fail_after_admit();
+    let secrets = import.secrets();
+    import.run(&[import.keystore_dir.path(), import.validators_dir.path(), &secrets]).await;
+    assert!(std::fs::metadata(import.json()).unwrap().len() > 0);
+    assert_eq!(import.restart().await.expect("boot"), [None, Some(true)]);
+}
+
+/// Boot does not go on with a password whose keystore is empty.
+#[tokio::test]
+async fn leftover_of_a_failed_import_with_its_password_and_no_exclusion_stops_the_boot() {
+    let import = FailedImport::new();
+    import.adapter.fail_after_admit();
+    let secrets = import.secrets();
+    import.run(&[import.keystore_dir.path(), import.validators_dir.path(), &secrets]).await;
+    let error = import.restart().await.expect_err("the key must not load").to_string();
+    assert!(error.contains("keystore is corrupt"), "{error}");
+}
+
+/// The partial name can be a link to a keystore that the import did not write.
+#[tokio::test]
+async fn failed_import_does_not_write_through_a_link_on_its_partial_name() {
+    for symlink in [false, true] {
+        let import = FailedImport::new();
+        let other = import.validators_dir.path().join("other-keystore");
+        std::fs::write(&other, "of the operator").unwrap();
+        let partial = import.json().with_extension("json.partial");
+        if symlink {
+            std::os::unix::fs::symlink(&other, &partial).unwrap();
+        } else {
+            std::fs::hard_link(&other, &partial).unwrap();
+        }
+        import.adapter.fail_after_admit();
+        import.run(&[import.keystore_dir.path(), import.validators_dir.path()]).await;
+        let text = std::fs::read_to_string(&other).unwrap();
+        assert_eq!(text, "of the operator", "symlink={symlink}");
+    }
+}
+
+/// The import fails before it renames its file, so the file on that name is not its own.
+#[tokio::test]
+async fn failed_import_does_not_empty_a_keystore_that_it_did_not_write() {
+    let import = FailedImport::new();
+    import.adapter.set_doppelganger_window(std::time::Duration::from_secs(30));
+    std::fs::write(import.json(), "of the operator").unwrap();
+    set_mode(import.validators_dir.path(), 0o555);
+    import.run(&[import.keystore_dir.path()]).await;
+    assert_eq!(std::fs::read_to_string(import.json()).unwrap(), "of the operator");
+}
+
+/// Another admission of the key wins after the rename, and its row stays enabled.
+#[tokio::test]
+async fn failed_import_empties_its_keystore_after_a_late_duplicate() {
+    let import = FailedImport::new();
+    let admissions = Arc::clone(&import.adapter.admissions);
+    #[allow(clippy::disallowed_methods)] // Test-only: never log these bytes.
+    let secret = import.sk.to_bytes();
+    let dir = import.keystore_dir.path().to_path_buf();
+    import.adapter.set_before_admit_hook(Arc::new(move || {
+        let key = SecretKey::from_bytes(&secret).expect("secret");
+        admissions.admit(key, crate::key_admission::AdmissionSource::RawSecret).expect("admit");
+        set_mode(&dir, 0o555);
+    }));
+    let json = encrypt_json(&import.sk, "testpass");
+    let error = import.adapter.import_keystore(&json, "testpass").await.expect_err("duplicate");
+    assert!(matches!(error, ImportKeystoreError::Duplicate), "{error:?}");
+    assert_eq!(std::fs::metadata(import.json()).unwrap().len(), 0);
+}
+
+/// After a power loss, an unlink that is not synced can come back.
+#[tokio::test]
+async fn failed_import_empties_its_keystore_when_the_unlink_is_not_synced() {
+    let import = FailedImport::new();
+    let kept = import.validators_dir.path().join("after-power-loss");
+    let (json, link, validators) =
+        (import.json(), kept.clone(), import.validators_dir.path().to_path_buf());
+    import.adapter.set_before_discard_hook(Arc::new(move || {
+        std::fs::hard_link(&json, &link).unwrap();
+        set_mode(&validators, 0o555);
+        reset_dir_sync_calls();
+        // The first call is for the secrets directory.
+        super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAIL_ON_CALL.with(|call| call.set(2));
+    }));
+    import.adapter.fail_after_admit();
+    let json = encrypt_json(&import.sk, "testpass");
+    assert!(import.adapter.import_keystore(&json, "testpass").await.is_err());
+    assert!(!import.json().exists());
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 0);
+}
