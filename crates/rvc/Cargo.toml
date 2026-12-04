@@ -105,7 +105,7 @@ syn = { version = "=2.0.117", features = ["full", "visit"] }
 # unified on, which `--workspace --all-features` does. The HTTPS redirect
 # test installs this provider before `ServerConfig::builder()`.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 criterion.workspace = true
 # Feature-unify `test-utils` onto the crate-under-test so integration tests
 # can enable the feature. Production dependents do not get this line.

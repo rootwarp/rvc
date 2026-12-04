@@ -624,7 +624,6 @@ pub async fn fetch_proposer_config(
         token,
         insecure,
         production_limits().body_idle_timeout,
-        &production_meters(),
     )
     .await
 }
@@ -635,7 +634,6 @@ async fn fetch_proposer_config_with_client(
     token: Option<&str>,
     insecure: bool,
     body_idle: Duration,
-    meters: &RefreshMeters,
 ) -> Result<FetchedProposerConfig, String> {
     if !insecure && !url.starts_with("https://") {
         return Err(
@@ -649,17 +647,7 @@ async fn fetch_proposer_config_with_client(
         request = request.bearer_auth(t);
     }
 
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(err) => {
-            let msg = map_transport_error(err);
-            // Counted here so a direct fetch and the refresh loop share one increment.
-            if msg.contains("cross-origin redirect") || msg.contains("scheme is not allowed") {
-                meters.failure.inc();
-            }
-            return Err(msg);
-        }
-    };
+    let response = request.send().await.map_err(map_transport_error)?;
 
     if !response.status().is_success() {
         return Err(format!("proposer config URL returned HTTP {}", response.status()));
@@ -935,7 +923,6 @@ pub async fn start_proposer_config_refresh<A>(
     let fetch_token = settings.token.clone();
     let fetch_insecure = settings.insecure;
     let body_idle = production_limits().body_idle_timeout;
-    let fetch_meters = meters.clone();
     start_proposer_config_refresh_with(
         settings,
         shutdown,
@@ -944,7 +931,6 @@ pub async fn start_proposer_config_refresh<A>(
             let client = client.clone();
             let url = fetch_url.clone();
             let token = fetch_token.clone();
-            let fetch_meters = fetch_meters.clone();
             async move {
                 fetch_proposer_config_with_client(
                     &client,
@@ -952,7 +938,6 @@ pub async fn start_proposer_config_refresh<A>(
                     token.as_deref(),
                     fetch_insecure,
                     body_idle,
-                    &fetch_meters,
                 )
                 .await
             }
@@ -1072,9 +1057,7 @@ where
                     "Failed to refresh proposer config from URL, retaining existing config"
                 );
             }
-            if !fetch_error_already_counted(&e) {
-                meters.failure.inc();
-            }
+            meters.failure.inc();
             #[cfg(any(test, feature = "test-utils"))]
             note_proposer_refresh_settled();
         }
@@ -1120,10 +1103,6 @@ fn refresh_interval_is_usable(interval: Duration) -> bool {
     // fit is refused here instead of panicking inside the timer.
     let now = tokio::time::Instant::now();
     now.checked_add(interval).and_then(|tick| tick.checked_add(interval)).is_some()
-}
-
-fn fetch_error_already_counted(err: &str) -> bool {
-    err.contains("cross-origin redirect") || err.contains("scheme is not allowed")
 }
 
 /// Test double for a join that is aborted before `apply_fn` runs.
@@ -2520,7 +2499,6 @@ mod tests {
                 None,
                 true,
                 limits.body_idle_timeout,
-                &production_meters(),
             )
             .await
         });
@@ -2589,7 +2567,6 @@ mod tests {
                 None,
                 true,
                 limits.body_idle_timeout,
-                &production_meters(),
             )
             .await
         });
@@ -2651,7 +2628,6 @@ mod tests {
                 None,
                 true,
                 limits.body_idle_timeout,
-                &production_meters(),
             )
             .await
         });
@@ -2714,7 +2690,6 @@ mod tests {
                 None,
                 true,
                 limits.body_idle_timeout,
-                &production_meters(),
             )
             .await
         });
@@ -2793,7 +2768,6 @@ mod tests {
                 None,
                 true,
                 limits.body_idle_timeout,
-                &production_meters(),
             )
             .await
         });
@@ -2834,10 +2808,17 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let fetched = fetch_proposer_config(&format!("{}/v1", server.uri()), None, true)
+        let fetched = fetch_proposer_config(&format!("{}/v1", server.uri()), Some("secret"), true)
             .await
             .expect("one redirect");
         assert_eq!(fetched.updates.expect("proposer_config").len(), 1);
+        let requests = server.received_requests().await.expect("recorded");
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let auth = request.headers.get("authorization").map(|value| value.as_bytes());
+            assert_eq!(auth, Some(&b"Bearer secret"[..]), "{}", request.url);
+            assert!(request.headers.get("referer").is_none(), "{}", request.url);
+        }
 
         let looping = MockServer::start().await;
         Mock::given(method("GET"))
@@ -2849,6 +2830,91 @@ mod tests {
             .await;
         let err = fetch_proposer_config(&looping.uri(), None, true).await.expect_err("loop");
         assert!(err.to_lowercase().contains("redirect"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_follows_ten_redirects_and_refuses_the_eleventh() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        for (hops, followed) in [(10, true), (11, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(|request: &Request| {
+                    let left: usize = request.url.path()[1..].parse().expect("hops left");
+                    match left {
+                        0 => {
+                            ResponseTemplate::new(200).set_body_string(r#"{"proposer_config":{}}"#)
+                        }
+                        _ => ResponseTemplate::new(302)
+                            .insert_header("Location", format!("/{}", left - 1)),
+                    }
+                })
+                .expect(11)
+                .mount(&server)
+                .await;
+            let result =
+                fetch_proposer_config(&format!("{}/{hops}", server.uri()), None, true).await;
+            match result {
+                Ok(_) => assert!(followed, "{hops} redirects must be refused"),
+                Err(err) => {
+                    assert!(!followed, "{hops} redirects must be followed: {err}");
+                    assert!(err.contains("too many redirects"), "{err}");
+                }
+            }
+        }
+    }
+
+    /// A refused redirect fails in the HTTP client, and the loop counts each failed fetch.
+    #[tokio::test]
+    async fn refresh_counts_a_refused_redirect_once() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "http://127.0.0.1:1/config"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let meters = private_meters();
+        let shutdown = CancellationToken::new();
+        let settings = ProposerConfigUrlSettings {
+            url: server.uri(),
+            refresh_interval: Duration::from_secs(32),
+            token: None,
+            insecure: true,
+        };
+        let url = settings.url.clone();
+        let stop = shutdown.clone();
+        let client = proposer_config_client_builder(true, production_limits())
+            .no_proxy()
+            .build()
+            .expect("client");
+        start_proposer_config_refresh_with(
+            settings,
+            shutdown,
+            meters.clone(),
+            move || {
+                let (client, url, stop) = (client.clone(), url.clone(), stop.clone());
+                async move {
+                    let idle = production_limits().body_idle_timeout;
+                    let result =
+                        fetch_proposer_config_with_client(&client, &url, None, true, idle).await;
+                    let err = result.as_ref().expect_err("cross-origin redirect");
+                    assert!(err.contains("cross-origin redirect"), "{err}");
+                    stop.cancel();
+                    result
+                }
+            },
+            |_| panic!("a refused redirect must not apply"),
+        )
+        .await;
+        assert_eq!(meters.failure.get(), 1);
+        assert_eq!(meters.success.get(), 0);
     }
 
     #[tokio::test]
@@ -3368,10 +3434,12 @@ mod tests {
         assert_eq!(meters.success.get(), 0);
     }
 
-    #[tokio::test]
-    async fn fetch_refuses_https_to_http_on_the_same_explicit_port() {
+    /// Serve one response per connection over TLS on a Unix socket, in order, for the host `h`.
+    ///
+    /// Each host and port reaches this socket, so a URL can name port 443.
+    #[cfg(unix)]
+    fn https_server(responses: Vec<String>) -> tempfile::TempDir {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         install_test_rustls_provider();
@@ -3384,41 +3452,77 @@ mod tests {
             .expect("server config");
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let port = addr.port();
-        let location = format!("http://h:{port}/config");
-        let acceptor_task = acceptor.clone();
+        let dir = tempfile::tempdir().expect("socket dir");
+        let listener = tokio::net::UnixListener::bind(dir.path().join("s")).expect("bind");
         tokio::spawn(async move {
-            for _ in 0..2 {
-                let (tcp, _) = listener.accept().await.expect("accept");
-                let mut tls = acceptor_task.accept(tcp).await.expect("handshake");
-                let mut buf = [0u8; 2048];
-                let _ = tls.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = tls.write_all(resp.as_bytes()).await;
+            for response in responses {
+                let (socket, _) = listener.accept().await.expect("accept");
+                let mut tls = acceptor.accept(socket).await.expect("handshake");
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(tls.read_u8().await.expect("request"));
+                }
+                tls.write_all(response.as_bytes()).await.expect("response");
+                tls.shutdown().await.expect("close");
             }
         });
+        dir
+    }
+
+    #[cfg(unix)]
+    fn https_client(dir: &tempfile::TempDir, insecure: bool) -> reqwest::Client {
+        proposer_config_client_builder(insecure, production_limits())
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .unix_socket(dir.path().join("s"))
+            .build()
+            .expect("client")
+    }
+
+    #[cfg(unix)]
+    fn https_redirect(location: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    /// `https://h` and `https://h:443` are one origin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_follows_a_redirect_to_the_explicit_default_https_port() {
+        let body = r#"{"proposer_config":{}}"#;
+        let document = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let dir = https_server(vec![https_redirect("https://h:443/config"), document]);
+        let client = https_client(&dir, false);
+        let fetched = fetch_proposer_config_with_client(
+            &client,
+            "https://h/start",
+            None,
+            false,
+            production_limits().body_idle_timeout,
+        )
+        .await
+        .expect("same origin");
+        assert!(fetched.updates.expect("proposer_config").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_refuses_https_to_http_on_the_same_explicit_port() {
+        let redirect = https_redirect("http://h:8443/config");
+        let dir = https_server(vec![redirect.clone(), redirect]);
 
         for insecure in [false, true] {
-            let meters = private_meters();
-            let client = proposer_config_client_builder(insecure, production_limits())
-                .no_proxy()
-                .danger_accept_invalid_certs(true)
-                .resolve("h", addr)
-                .build()
-                .expect("client");
+            let client = https_client(&dir, insecure);
             let err = tokio::time::timeout(
                 Duration::from_secs(5),
                 fetch_proposer_config_with_client(
                     &client,
-                    &format!("https://h:{port}/config"),
+                    "https://h:8443/config",
                     Some("bearer-secret"),
                     insecure,
                     production_limits().body_idle_timeout,
-                    &meters,
                 ),
             )
             .await
@@ -3433,12 +3537,10 @@ mod tests {
             } else {
                 assert!(
                     err_l.contains("cross-origin") || err_l.contains("scheme is not allowed"),
-                    "https://h:{port} -> http://h:{port} must be refused, got {err}"
+                    "https://h:8443 -> http://h:8443 must be refused, got {err}"
                 );
             }
             assert!(!err.contains("bearer-secret"), "{err}");
-            assert_eq!(meters.failure.get(), 1, "cross-origin redirect must count one failure");
-            assert_eq!(meters.success.get(), 0);
         }
     }
 
@@ -3467,8 +3569,6 @@ mod tests {
             .expect(1)
             .mount(&src)
             .await;
-
-        let meters = private_meters();
         let client = proposer_config_client_builder(true, production_limits())
             .no_proxy()
             .build()
@@ -3479,14 +3579,11 @@ mod tests {
             Some("bearer-secret"),
             true,
             production_limits().body_idle_timeout,
-            &meters,
         )
         .await
         .expect_err("cross-origin redirect");
         assert!(err.to_lowercase().contains("cross-origin"), "{err}");
         assert!(!err.contains("bearer-secret"), "{err}");
-        assert_eq!(meters.failure.get(), 1);
-        assert_eq!(meters.success.get(), 0);
 
         let src_reqs = src.received_requests().await.expect("src recorded");
         let src_auth = src_reqs[0].headers.get("authorization").expect("token on the first hop");
@@ -3517,8 +3614,6 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-
-        let meters = private_meters();
         let client = proposer_config_client_builder(true, production_limits())
             .no_proxy()
             .resolve("remote.test", addr)
@@ -3530,14 +3625,11 @@ mod tests {
             Some("bearer-secret"),
             true,
             production_limits().body_idle_timeout,
-            &meters,
         )
         .await
         .expect_err("redirect to loopback");
         assert!(err.to_lowercase().contains("cross-origin"), "{err}");
         assert!(!err.contains("bearer-secret"), "{err}");
-        assert_eq!(meters.failure.get(), 1);
-        assert_eq!(meters.success.get(), 0);
     }
 
     /// Chunks arrive inside the idle budget. The total deadline still fires, and apply does not run.
@@ -3615,7 +3707,6 @@ mod tests {
                             None,
                             true,
                             limits.body_idle_timeout,
-                            &production_meters(),
                         )
                         .await;
                         if let Err(err) = &result {
@@ -3665,6 +3756,27 @@ mod tests {
             .expect_err("repeated fee_recipient");
         assert!(err.contains("duplicate field"), "{err}");
         assert!(err.contains("fee_recipient"), "{err}");
+    }
+
+    /// Serde ignores an unknown field, so only the duplicate scan can refuse this document.
+    #[tokio::test]
+    async fn fetch_rejects_a_repeated_unknown_field_with_a_bounded_error() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let pubkey = pubkey_hex_repeated("ab", "0x");
+        let field = "n".repeat(1024);
+        let body = format!(r#"{{"proposer_config":{{"{pubkey}":{{"{field}":1,"{field}":2}}}}}}"#);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let err = fetch_proposer_config(&server.uri(), None, true)
+            .await
+            .expect_err("repeated unknown field");
+        assert!(err.starts_with("duplicate field nnnnnnnnnnnnnnnn… at line 1 column"), "{err}");
+        assert!(err.len() < 100, "{err}");
     }
 
     #[tokio::test]
@@ -3802,7 +3914,6 @@ mod tests {
             .expect("client");
         let url = server.uri();
         let handle = tokio::spawn(async move {
-            let fetch_meters = meters_task.clone();
             start_proposer_config_refresh_with(
                 ProposerConfigUrlSettings {
                     url: url.clone(),
@@ -3815,7 +3926,6 @@ mod tests {
                 move || {
                     let client = client.clone();
                     let url = url.clone();
-                    let fetch_meters = fetch_meters.clone();
                     async move {
                         fetch_proposer_config_with_client(
                             &client,
@@ -3823,7 +3933,6 @@ mod tests {
                             None,
                             true,
                             production_limits().body_idle_timeout,
-                            &fetch_meters,
                         )
                         .await
                     }
