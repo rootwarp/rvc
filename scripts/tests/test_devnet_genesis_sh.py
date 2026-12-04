@@ -736,3 +736,51 @@ def test_live_generator_assert_config(tmp_path: Path):
         log_text = gen_log.read_text(encoding="utf-8", errors="replace")
         assert _MNEMONIC not in log_text
         assert (gen_log.stat().st_mode & 0o777) == 0o600
+
+
+def test_gloas_profile_schedules_the_fork_in_the_generated_config(tmp_path: Path):
+    config = _GOOD_CONFIG + (
+        "FULU_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 5\nGLOAS_FORK_VERSION: 0x80000000\n"
+    )
+    env = {"GLOAS_FORK_EPOCH": "5"}
+    proc, _ = run_genesis(tmp_path, ["--profile", "gloas"], env=env, config=config)
+    assert proc.returncode == 0, proc.stderr
+    values = parse_env(tmp_path / "data" / "genesis" / "values.env")
+    assert values["FULU_FORK_EPOCH"] == "0"
+    assert values["GLOAS_FORK_EPOCH"] == "5"
+    assert values["GLOAS_FORK_VERSION"] == "0x80000000"
+
+
+def test_gloas_profile_rejects_a_config_without_the_fork(tmp_path: Path):
+    config = _GOOD_CONFIG + "FULU_FORK_EPOCH: 0\n"
+    proc, _ = run_genesis(tmp_path, ["--profile", "gloas"], config=config)
+    assert proc.returncode == 1
+    assert "GLOAS_FORK_EPOCH" in proc.stderr
+
+
+def test_default_profile_values_have_no_gloas_fork(tmp_path: Path):
+    proc, _ = run_genesis(tmp_path, ["--profile", "fast"])
+    assert proc.returncode == 0, proc.stderr
+    assert "GLOAS" not in (tmp_path / "data" / "genesis" / "values.env").read_text()
+
+
+@pytest.mark.parametrize("profile", ["fast", "safe"])
+def test_default_profiles_refuse_the_genesis_of_a_gloas_run(tmp_path: Path, profile: str):
+    config = _GOOD_CONFIG + "FULU_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 3\n"
+    proc, _ = run_genesis(tmp_path, ["--profile", profile], config=config)
+    assert proc.returncode == 1
+    assert "--force" in proc.stderr
+
+
+@pytest.mark.parametrize("key", ["FULU_FORK_EPOCH", "GLOAS_FORK_VERSION"])
+def test_gloas_profile_rejects_another_fork_schedule(tmp_path: Path, key: str):
+    lines = {
+        "FULU_FORK_EPOCH": "0",
+        "GLOAS_FORK_EPOCH": "3",
+        "GLOAS_FORK_VERSION": "0x80000000",
+    }
+    lines[key] = "0x90000000" if key.endswith("VERSION") else "1"
+    config = _GOOD_CONFIG + "".join(f"{k}: {v}\n" for k, v in lines.items())
+    proc, _ = run_genesis(tmp_path, ["--profile", "gloas"], config=config)
+    assert proc.returncode == 1
+    assert key in proc.stderr

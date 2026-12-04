@@ -12,6 +12,8 @@ FAIL_UNDER_ARGS=()
 ANNOTATIONS=()
 PERF_MAPPED_EXIT=0
 CHAIN_THRESHOLDS="pass"
+# Empty unless rvc ran with a scheduled Gloas fork.
+GLOAS_FORK=""
 S5A_PRESENCE="pass"
 S5B_LIVENESS="pass"
 S7_BLOCKED="pass"
@@ -418,6 +420,79 @@ run_chain_report() {
     translate_perf_exit "$child_rc"
 }
 
+# Run validator_perf.py for each side of the Gloas activation, then write the
+# verdict of both. The epoch is the one that rvc ran with.
+run_gloas_report() {
+    local config="${RUN_DIR}/rvc/config.toml"
+    local duties_dir="${RUN_DIR}/proposer_duties" report="${RUN_DIR}/report.txt"
+    local run_profile gloas_epoch="" before_from child_rc write_rc phase from to out text
+    local -a cmd _pipe
+    # run.json, so that --profile fast cannot skip the gate of a gloas run.
+    run_profile="$(jq -r '.profile // empty' "${RUN_DIR}/run.json")"
+    if [[ "$run_profile" != "gloas" && "${PROFILE:-}" != "gloas" ]]; then
+        return 0
+    fi
+    if [[ -f "$config" && ! -L "$config" ]]; then
+        gloas_epoch="$(sed -n 's/^gloas_fork_epoch = \([0-9][0-9]*\)$/\1/p' "$config")"
+    fi
+    if [[ -z "$gloas_epoch" ]]; then
+        die_usage "no gloas_fork_epoch in a regular file at ${config} (produced by attach-rvc.sh)"
+    fi
+    # rvc attaches in epoch 0, so epoch 0 is not complete.
+    before_from="$_WINDOW_FROM"
+    if ((before_from < 1)); then
+        before_from=1
+    fi
+    if ((before_from >= gloas_epoch || _WINDOW_TO < gloas_epoch)); then
+        die_usage "epochs ${before_from}-${_WINDOW_TO} do not cover both sides of Gloas epoch ${gloas_epoch}"
+    fi
+    for phase in before after; do
+        if [[ "$phase" == "before" ]]; then
+            from="$before_from"
+            to=$((gloas_epoch - 1))
+        else
+            from="$gloas_epoch"
+            to="$_WINDOW_TO"
+        fi
+        cmd=(
+            "$VALIDATOR_PERF" --beacon-url "$(bn_url)"
+            --pubkeys-file "${RUN_DIR}/rvc-pubkeys.txt"
+            --from-epoch "$from" --to-epoch "$to" --allow-unfinalized --json
+        )
+        if [[ -d "$duties_dir" && ! -L "$duties_dir" ]]; then
+            cmd+=(--proposer-duties-dir "$duties_dir")
+        fi
+        out="${RUN_DIR}/chain-${phase}.json"
+        set +e
+        "${cmd[@]}" | _atomic_replace_stdin "$out"
+        _pipe=("${PIPESTATUS[@]}" 1)
+        set -e
+        child_rc="${_pipe[0]}"
+        write_rc="${_pipe[1]}"
+        if [[ "$write_rc" -eq 2 ]]; then
+            die_usage "refusing symlink chain-${phase}.json: ${out}"
+        fi
+        if [[ "$write_rc" -ne 0 ]]; then
+            die_infra "failed to write ${out}"
+        fi
+        # 3 is degraded: devnet_gloas.py fails each duty that has no data.
+        if [[ "$child_rc" -ne 0 && "$child_rc" -ne 3 ]]; then
+            die_infra "validator_perf.py failed for the epochs ${phase} Gloas (exit ${child_rc})"
+        fi
+    done
+    child_rc=0
+    text="$(python3 "$DEVNET_GLOAS" --run-dir "$RUN_DIR" --rvc-log "${RVC_DIR}/rvc.log")" || child_rc=$?
+    case "$child_rc" in
+        0) GLOAS_FORK="pass" ;;
+        4) GLOAS_FORK="fail" ;;
+        *) die_infra "devnet_gloas.py failed (exit ${child_rc})" ;;
+    esac
+    {
+        cat -- "$report"
+        printf '\n--- Gloas activation at epoch %s ---\n%s\n' "$gloas_epoch" "$text"
+    } | _atomic_replace_stdin "$report" || die_infra "failed to append the Gloas checks to ${report}"
+}
+
 run_client_report() {
     local rc=0
     validate_data_exists "metrics-start.txt" "${RUN_DIR}/metrics-start.txt" "soak.sh"
@@ -670,7 +745,7 @@ _report_exit_code() {
         printf '3\n'
         return 0
     fi
-    if [[ "$PERF_MAPPED_EXIT" -eq 4 ]]; then
+    if [[ "$PERF_MAPPED_EXIT" -eq 4 || "$GLOAS_FORK" == "fail" ]]; then
         printf '4\n'
         return 0
     fi
@@ -710,16 +785,17 @@ write_verdict() {
         --arg s5b "$S5B_LIVENESS" \
         --arg s7 "$S7_BLOCKED" \
         --arg chain "$CHAIN_THRESHOLDS" \
+        --arg gloas "$GLOAS_FORK" \
         --argjson annotations "$annotations" \
         '{
             annotations: $annotations,
             exit_code: $exit_code,
-            gates: {
+            gates: ({
                 chain_thresholds: $chain,
                 s5a_presence: $s5a,
                 s5b_liveness: $s5b,
                 s7_blocked: $s7
-            },
+            } + if $gloas == "" then {} else {gloas_fork: $gloas} end),
             generated_at: $generated_at,
             run_id: $run_id,
             schema_version: 1,
@@ -871,6 +947,9 @@ apply_report_exit() {
     if [[ "$PERF_MAPPED_EXIT" -eq 4 ]]; then
         die_kpi "validator_perf.py KPI threshold breach (exit 4)"
     fi
+    if [[ "$GLOAS_FORK" == "fail" ]]; then
+        die_kpi "a duty failed before or after the Gloas activation; see gloas.json"
+    fi
     if [[ "$PERF_MAPPED_EXIT" -eq 3 ]]; then
         die_health "validator_perf.py degraded (exit 3) under --strict"
     fi
@@ -921,6 +1000,7 @@ main() {
     assert_s5a_presence
     assert_s5b_liveness
     append_chain_half
+    run_gloas_report
     write_verdict
     apply_report_exit
 

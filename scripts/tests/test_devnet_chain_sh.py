@@ -1526,3 +1526,29 @@ def test_live_electra_head(tmp_path: Path):
         assert attested, log_blob[-4000:]
     finally:
         _live_cleanup(docker)
+
+
+@pytest.mark.parametrize(("version", "code"), [("0x70000000", 0), ("0x60000000", 1)])
+def test_gloas_profile_starts_on_fulu(tmp_path: Path, version: str, code: int):
+    proc = source_chain(
+        tmp_path,
+        'parse_common_flags --profile gloas --run-dir "$RUN_DIR"; '
+        "resolve_run_dir >/dev/null; assert_head_fork_electra",
+        env={"CURL_CURRENT_VERSION": version},
+    )
+    assert proc.returncode == code, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("profile", "version", "archive"),
+    [("gloas", "0x70000000", True), ("fast", "0x60000000", False)],
+)
+def test_only_the_gloas_profile_keeps_each_state(
+    tmp_path: Path, profile: str, version: str, archive: bool
+):
+    proc, log = run_chain(
+        tmp_path, ["--profile", profile], env={"CURL_CURRENT_VERSION": version}
+    )
+    assert proc.returncode == 0, proc.stderr
+    bn = [c for c in run_cmds(stub_cmds(log)) if "beacon_node" in c]
+    assert ("--archive" in bn[0].split()) is archive

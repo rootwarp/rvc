@@ -190,6 +190,7 @@ _fingerprint_payload() {
         --arg fulu_epoch "${FULU_FORK_EPOCH:-}" \
         --arg bpo1 "${BPO_1_EPOCH:-}" \
         --arg bpo2 "${BPO_2_EPOCH:-}" \
+        --arg gloas_epoch "${GLOAS_FORK_EPOCH:-}" \
         --arg img_geth "${IMG_GETH:-}" \
         --arg img_lighthouse "${IMG_LIGHTHOUSE:-}" \
         --arg img_genesis "${IMG_GENESIS:-}" \
@@ -233,7 +234,7 @@ _fingerprint_payload() {
                 name: $profile,
                 soak_start_offset_epochs: $soak_start_offset_epochs
             }
-        }'
+        } | if $profile == "gloas" then .chain.GLOAS_FORK_EPOCH = $gloas_epoch else . end'
 }
 
 _compute_fingerprint() {
@@ -925,7 +926,7 @@ main() {
     require_cmd python3
 
     if [[ -z "${PROFILE:-}" ]]; then
-        die_usage "--profile is required (fast|safe)"
+        die_usage "--profile is required (fast|safe|gloas)"
     fi
     resolve_profile "$PROFILE"
     _require_epochs_flag

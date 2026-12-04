@@ -84,6 +84,7 @@ A green run has `"verdict": "pass"` and `"exit_code": 0`. A `fast` window with n
 |---------|--------|--------------|----------------|
 | `fast` | 4 (`FAST_EPOCHS`) | off | unset |
 | `safe` | 8 (`SAFE_EPOCHS`) | **on** | `participation_rate=0.95,target_rate=0.95` |
+| `gloas` | 9 (see [Gloas profile](#gloas-profile)) | off | unset |
 
 A second `run.sh --profile fast < /dev/null` after a default (no `--keep`) run starts from a **fresh genesis**: `down.sh --data` already wiped the purge root. That is the S8 / DN-12 path.
 
@@ -246,7 +247,7 @@ Every operator verb sources `parse_common_flags`. Space and `=` forms are accept
 | `--dry-run` | off | Print the stage plan. **Not** a universal exit 0 — each verb still enforces its own preconditions (see below). |
 | `--run-dir PATH` | no default on attach / soak / report (required or fail-closed); `down.sh` / genesis / chain fall back to `runs/standalone`; `run.sh` sets `runs/<run-id>/` | Refuses a symlink or world-writable dir. |
 | `--data-dir PATH` | `scripts/devnet/data` | Override the purge root. Not `--data` (that is `down.sh` only). Refuses a symlink or world-writable dir. |
-| `--profile {fast\|safe}` | unset (`attach-rvc.sh` defaults `fast`) | **Required on `run.sh`**. Sets `EPOCHS`, `DOPPELGANGER`, and (safe only) `FAIL_UNDER`. |
+| `--profile {fast\|safe\|gloas}` | unset (`attach-rvc.sh` defaults `fast`) | **Required on `run.sh`**. Sets `EPOCHS`, `DOPPELGANGER`, and (safe only) `FAIL_UNDER`. |
 
 `--dry-run` still runs that verb's flag parse and preconditions, then prints a plan. `run.sh` / `up.sh` / `down.sh` skip the binary and live artifacts (`run.sh --dry-run` does not resolve `RVC_BIN`; `up.sh --dry-run` does not call `require_chain_1337`). `attach-rvc.sh --dry-run` still requires `--run-dir` and still validates keys. Native dry-run still resolves `RVC_BIN` (infra **1** if missing); `--docker --dry-run` requires `docker` instead and does not resolve the binary. `soak.sh --dry-run` still requires `--epochs` and `rvc.json`. `report.sh --dry-run` still requires `--run-dir`.
 
@@ -293,7 +294,7 @@ Does not call `require_chain_1337` (teardown must still run). Unsets `MNEMONIC`.
 
 | Flag | Default | Notes |
 |------|---------|--------|
-| `--profile {fast\|safe}` | (required) | See [Quick start](#quick-start). |
+| `--profile {fast\|safe\|gloas}` | (required) | See [Quick start](#quick-start). |
 | `--epochs N` | profile default | Positive integer. Overrides `FAST_EPOCHS` / `SAFE_EPOCHS`. |
 | `--stages LIST` | `up,attach,soak,report` (teardown via trap) | Comma-separated `up\|attach\|soak\|report\|down`. Requires `--run-id`. |
 | `--run-id ID` | minted `<UTC>-<git sha>` | `[A-Za-z0-9._-]+`, no leading `.`/`-`, no `..`. Directory is `scripts/devnet/runs/<id>/`. |
@@ -303,6 +304,17 @@ Does not call `require_chain_1337` (teardown must still run). Unsets `MNEMONIC`.
 | `--fail-under METRIC=VALUE` | profile / none | Repeatable; joined with commas and forwarded to `report.sh`. |
 
 Missing `target/release/rvc` → usage **2** naming `cargo build --release`, **before** a run dir is minted. First non-zero child code is kept; teardown never overwrites it. Non-zero stages dump `docker logs` into `runs/<id>/logs/<container>.log`.
+
+## Gloas profile
+
+`--profile gloas` starts the chain on Fulu and activates Gloas while RVC runs. `scripts/devnet/gloas.env` holds its image pins and fork values. The process env can set two of them:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `GLOAS_FORK_EPOCH` | 3 | The activation epoch, 2 or more. |
+| `GLOAS_POST_EPOCHS` | 4 | The epochs after the activation that the verdict covers. |
+
+`attach-rvc.sh` copies the `[fork_schedule]` and `[timing]` values of RVC from the beacon node. `report.sh` writes `gloas.json` and the gate `gloas_fork` of `verdict.json`. The gate covers the attestations, sync committee messages and proposals on each side of the activation. It also covers the payload attestations, the slashable events and the restarts of RVC. A failed check gives exit code **4**.
 
 ## Safe profile
 

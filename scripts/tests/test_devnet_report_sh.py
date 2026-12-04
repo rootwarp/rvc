@@ -1287,3 +1287,118 @@ def test_report_sh_profile_safe_applies_fail_under(tmp_path: Path):
     assert_no_secret(proc)
 
 
+
+
+def _plant_gloas_run(tmp_path: Path, *, sync_rate: float) -> tuple[Path, Path]:
+    run_dir = plant_run_dir(tmp_path, epochs=9)
+    run_json = run_dir / "run.json"
+    run_doc = {**json.loads(run_json.read_text(encoding="utf-8")), "profile": "gloas"}
+    run_json.write_text(json.dumps(run_doc), encoding="utf-8")
+    (run_dir / "rvc").mkdir()
+    (run_dir / "rvc" / "config.toml").write_text(
+        "[fork_schedule]\ngloas_fork_epoch = 3\n", encoding="utf-8"
+    )
+    with (run_dir / "metrics-end.txt").open("a", encoding="utf-8") as fh:
+        fh.write(
+            'rvc_ptc_attestations_total{status="success"} 9\n'
+            'rvc_ptc_duties_total{outcome="dropped"} 0\n'
+            "rvc_validators_slashed_total 0\n"
+        )
+    doc = json.loads(_fixture_json("ok").read_text(encoding="utf-8"))
+    log = tmp_path / "data" / "rvc" / "rvc.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("INFO rvc::cli: rvc starting version\n", encoding="utf-8")
+    doc["aggregate"]["proposals"] = {"scheduled": 4, "included": 4, "missed": 0}
+    for row in doc["validators"]:
+        row["sync"] = {"participation_rate": sync_rate}
+    body = tmp_path / "gloas-chain.json"
+    body.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    return run_dir, body
+
+
+@pytest.mark.parametrize(("sync_rate", "gate", "code"), [(1.0, "pass", 0), (0.5, "fail", 4)])
+def test_report_sh_judges_each_side_of_the_gloas_activation(
+    tmp_path: Path, sync_rate: float, gate: str, code: int
+):
+    run_dir, body = _plant_gloas_run(tmp_path, sync_rate=sync_rate)
+    proc, argv_log = run_report(
+        tmp_path,
+        ["--run-dir", str(run_dir)],
+        env={"VP_BODY": str(body), "DEVNET_HEAD_EPOCH": "9"},
+    )
+    assert proc.returncode == code, proc.stderr
+    verdict = _load_verdict(run_dir)
+    assert verdict["gates"]["gloas_fork"] == gate
+    assert verdict["exit_code"] == code
+    # The stub keeps the argv of its last call: the epochs after the activation.
+    pairs = argv_pairs(argv_list(argv_log))
+    assert (pairs["--from-epoch"], pairs["--to-epoch"]) == (["3"], ["7"])
+    assert "Gloas activation at epoch 3" in (run_dir / "report.txt").read_text()
+
+
+def test_report_sh_needs_epochs_on_both_sides_of_the_activation(tmp_path: Path):
+    run_dir, body = _plant_gloas_run(tmp_path, sync_rate=1.0)
+    proc, _ = run_report(
+        tmp_path,
+        ["--run-dir", str(run_dir)],
+        env={"VP_BODY": str(body), "DEVNET_HEAD_EPOCH": "4"},
+    )
+    assert proc.returncode == 2
+    assert "both sides of Gloas epoch 3" in proc.stderr
+
+
+def _break_rvc_config(run_dir: Path, how: str) -> None:
+    config = run_dir / "rvc" / "config.toml"
+    if how == "missing":
+        config.unlink()
+    elif how == "symlink":
+        config.rename(run_dir / "real.toml")
+        config.symlink_to(run_dir / "real.toml")
+    else:
+        config.write_text("[fork_schedule]\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["missing", "symlink", "no epoch"])
+@pytest.mark.parametrize("args", [[], ["--profile", "gloas"], ["--profile", "fast"]])
+def test_report_sh_gloas_run_without_its_rvc_config_does_not_pass(
+    tmp_path: Path, how: str, args: list[str]
+):
+    run_dir, body = _plant_gloas_run(tmp_path, sync_rate=1.0)
+    _break_rvc_config(run_dir, how)
+    proc, _ = run_report(
+        tmp_path,
+        ["--run-dir", str(run_dir), *args],
+        env={"VP_BODY": str(body), "DEVNET_HEAD_EPOCH": "9"},
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "config.toml" in proc.stderr
+    assert not (run_dir / "verdict.json").exists()
+
+
+@pytest.mark.parametrize("name", ["chain-before.json", "chain-after.json"])
+def test_report_sh_gloas_report_refuses_a_dest_symlink(tmp_path: Path, name: str):
+    run_dir, body = _plant_gloas_run(tmp_path, sync_rate=1.0)
+    victim = tmp_path / "victim"
+    victim.write_text("untouched", encoding="utf-8")
+    (run_dir / name).symlink_to(victim)
+    proc, _ = run_report(
+        tmp_path,
+        ["--run-dir", str(run_dir)],
+        env={"VP_BODY": str(body), "DEVNET_HEAD_EPOCH": "9"},
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "symlink" in proc.stderr
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+def test_report_sh_gloas_report_ignores_symlinked_proposer_duties(tmp_path: Path):
+    run_dir, body = _plant_gloas_run(tmp_path, sync_rate=1.0)
+    (tmp_path / "elsewhere").mkdir()
+    (run_dir / "proposer_duties").symlink_to(tmp_path / "elsewhere")
+    proc, argv_log = run_report(
+        tmp_path,
+        ["--run-dir", str(run_dir)],
+        env={"VP_BODY": str(body), "DEVNET_HEAD_EPOCH": "9"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--proposer-duties-dir" not in argv_pairs(argv_list(argv_log))

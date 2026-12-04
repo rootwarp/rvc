@@ -499,7 +499,11 @@ start_geth() {
 }
 
 start_beacon() {
-    local testnet_dir="${BEACON_TESTNET_DIR}"
+    local testnet_dir="${BEACON_TESTNET_DIR}" archive=""
+    # The report reads the states from before the activation after they finalize.
+    if [[ "$PROFILE" == "gloas" ]]; then
+        archive="--archive"
+    fi
 
     if is_container_running "$BEACON_CONTAINER"; then
         log_info "beacon already running"
@@ -550,7 +554,8 @@ start_beacon() {
         --enr-udp-port=9000 \
         --enr-tcp-port=9000 \
         --disable-packet-filter \
-        --subscribe-all-subnets >/dev/null; then
+        --subscribe-all-subnets \
+        ${archive:+"$archive"} >/dev/null; then
         _fail_chain "failed to start ${BEACON_CONTAINER}"
     fi
     log_success "beacon started"
@@ -1039,7 +1044,11 @@ wait_for_chain() {
 }
 
 assert_head_fork_electra() {
-    local spec_body fork_body seconds got want
+    local spec_body fork_body seconds got want fork=ELECTRA_FORK_VERSION name=Electra
+    if [[ "$PROFILE" == "gloas" ]]; then
+        fork=FULU_FORK_VERSION
+        name=Fulu
+    fi
     spec_body="$(_curl_body -- "$(_cl_base_url)/eth/v1/config/spec")"
     seconds="$(_jq_raw "$spec_body" '.data.SECONDS_PER_SLOT // empty')"
     if [[ "$seconds" != "12" ]]; then
@@ -1047,14 +1056,14 @@ assert_head_fork_electra() {
     fi
     fork_body="$(_curl_body -- "$(_cl_base_url)/eth/v1/beacon/states/head/fork")"
     got="$(_norm_fork "$(_jq_raw "$fork_body" '.data.current_version // empty')")"
-    want="$(_norm_fork "${ELECTRA_FORK_VERSION}")"
+    want="$(_norm_fork "${!fork}")"
     if [[ -z "$got" || "$got" == "0x" ]]; then
         _fail_chain "head current_version missing from /eth/v1/beacon/states/head/fork"
     fi
     if [[ "$got" != "$want" ]]; then
-        _fail_chain "head current_version ${got} != ELECTRA_FORK_VERSION ${want}"
+        _fail_chain "head current_version ${got} != ${fork} ${want}"
     fi
-    log_success "head fork is Electra (${got}), SECONDS_PER_SLOT=12"
+    log_success "head fork is ${name} (${got}), SECONDS_PER_SLOT=12"
 }
 
 _validate_inputs() {

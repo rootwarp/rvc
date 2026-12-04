@@ -237,6 +237,12 @@ WITHDRAWAL_TYPE=0x01
 WITHDRAWAL_ADDRESS=${DEV_ACCOUNT}
 EL_PREMINE_ADDRS='{"${DEV_ACCOUNT}": {"balance": "1000000000ETH"}}'
 EOF
+    if [[ "$PROFILE" == "gloas" ]]; then
+        cat >>"$dest" <<EOF
+GLOAS_FORK_VERSION=${GLOAS_FORK_VERSION}
+GLOAS_FORK_EPOCH=${GLOAS_FORK_EPOCH}
+EOF
+    fi
     chmod 600 "$dest"
 }
 
@@ -292,7 +298,7 @@ copy_metadata() {
 }
 
 assert_generated_config() {
-    local cfg="${GENESIS_DIR}/config.yaml"
+    local cfg="${GENESIS_DIR}/config.yaml" key
     if [[ ! -f "$cfg" ]]; then
         die_infra "config.yaml not found at ${cfg}"
     fi
@@ -304,6 +310,15 @@ assert_generated_config() {
     fi
     if ! _yaml_has "ELECTRA_FORK_EPOCH" "0" "$cfg"; then
         die_infra "generated config.yaml does not have ELECTRA_FORK_EPOCH: 0"
+    fi
+    if [[ "$PROFILE" == "gloas" ]]; then
+        for key in FULU_FORK_EPOCH GLOAS_FORK_EPOCH GLOAS_FORK_VERSION; do
+            if ! _yaml_has "$key" "${!key}" "$cfg"; then
+                die_infra "generated config.yaml does not have ${key}: ${!key}; re-run with --force"
+            fi
+        done
+    elif [[ "$FULU_FORK_EPOCH" != "0" ]] && _yaml_has "FULU_FORK_EPOCH" "0" "$cfg"; then
+        die_infra "config.yaml is from a --profile gloas run; re-run with --force"
     fi
 }
 

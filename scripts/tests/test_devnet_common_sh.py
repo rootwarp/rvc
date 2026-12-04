@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -1076,3 +1077,75 @@ def test_k8_blocked_total_invalid_scrape_fails(
     assert proc.returncode == 1, proc.stderr
     assert proc.stdout.strip() == ""
     assert_no_secret(proc)
+
+
+def test_gloas_profile_overrides_the_pins_and_the_forks():
+    proc = run_common(
+        "parse_common_flags --profile gloas; resolve_profile; "
+        'printf "%s\\n" "$FULU_FORK_EPOCH" "$GLOAS_FORK_EPOCH" "$EPOCHS" "$DOPPELGANGER" '
+        '"$IMG_GETH" "$IMG_LIGHTHOUSE" "$IMG_GENESIS"',
+        env={"GLOAS_FORK_EPOCH": "5", "GLOAS_POST_EPOCHS": "6"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    fulu, gloas, epochs, doppelganger, *images = proc.stdout.splitlines()
+    assert (fulu, gloas, epochs, doppelganger) == ("0", "5", "13", "off")
+    for image in images:
+        assert re.fullmatch(r"[a-z0-9./-]+:[^@]+@sha256:[0-9a-f]{64}", image), image
+
+
+@pytest.mark.parametrize("profile", ["fast", "safe"])
+def test_default_profiles_do_not_read_the_gloas_overrides(profile: str):
+    script = (
+        'printf "%s\\n" "$FULU_FORK_EPOCH" "$BPO_1_EPOCH" "$IMG_GETH" '
+        '"$IMG_LIGHTHOUSE" "$IMG_GENESIS" "${GLOAS_FORK_EPOCH:-unset}"'
+    )
+    plain = run_common(script)
+    proc = run_common(f"parse_common_flags --profile {profile}; resolve_profile; {script}")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == plain.stdout
+    assert proc.stdout.endswith("unset\n")
+
+
+@pytest.mark.parametrize("epoch", ["1", "0", "x", "2+2"])
+def test_gloas_profile_rejects_an_unusable_fork_epoch(epoch: str):
+    proc = run_common(
+        "parse_common_flags --profile gloas", env={"GLOAS_FORK_EPOCH": epoch}
+    )
+    assert proc.returncode == 2
+    assert "GLOAS_FORK_EPOCH" in proc.stderr
+
+
+_GLOAS_SPEC = {
+    "GLOAS_FORK_EPOCH": "3",
+    "GLOAS_FORK_VERSION": "0x80000000",
+    "ATTESTATION_DUE_BPS_GLOAS": "2500",
+    "AGGREGATE_DUE_BPS_GLOAS": "5000",
+    "SYNC_MESSAGE_DUE_BPS_GLOAS": "2501",
+    "CONTRIBUTION_DUE_BPS_GLOAS": "5001",
+    "PAYLOAD_DUE_BPS": "5002",
+    "PAYLOAD_ATTESTATION_DUE_BPS": "7500",
+}
+
+
+def test_gloas_config_toml_copies_the_bn_values():
+    proc = run_common("gloas_config_toml", stdin=json.dumps({"data": _GLOAS_SPEC}))
+    assert proc.returncode == 0, proc.stderr
+    assert tomllib.loads(proc.stdout) == {
+        "fork_schedule": {"gloas_fork_epoch": 3, "gloas_fork_version": "0x80000000"},
+        "timing": {
+            "attestation_due_bps_gloas": 2500,
+            "aggregate_due_bps_gloas": 5000,
+            "sync_message_due_bps_gloas": 2501,
+            "contribution_due_bps_gloas": 5001,
+            "payload_due_bps": 5002,
+            "payload_attestation_due_bps": 7500,
+        },
+    }
+
+
+@pytest.mark.parametrize("key", sorted(_GLOAS_SPEC))
+def test_gloas_config_toml_fails_on_a_missing_key(key: str):
+    spec = {k: v for k, v in _GLOAS_SPEC.items() if k != key}
+    proc = run_common("gloas_config_toml", stdin=json.dumps({"data": spec}))
+    assert proc.returncode == 1
+    assert key in proc.stderr

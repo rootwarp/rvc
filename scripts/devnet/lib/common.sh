@@ -54,6 +54,7 @@ CURL="${CURL:-curl}"
 DEVNET_STAGE_DIR="${DEVNET_STAGE_DIR:-$SCRIPT_DIR}"
 VALIDATOR_PERF="${VALIDATOR_PERF:-${SCRIPT_DIR}/../validator_perf.py}"
 DEVNET_REPORT="${DEVNET_REPORT:-${SCRIPT_DIR}/../devnet_report.py}"
+DEVNET_GLOAS="${DEVNET_GLOAS:-${SCRIPT_DIR}/../devnet_gloas.py}"
 
 DATA_DIR="${DATA_DIR:-${SCRIPT_DIR}/data}"
 RUNS_DIR="${RUNS_DIR:-${SCRIPT_DIR}/runs}"
@@ -79,7 +80,7 @@ PROFILE="${PROFILE:-}"
 RUN_DIR="${RUN_DIR:-}"
 
 export SCRIPT_DIR
-export DOCKER CURL DEVNET_STAGE_DIR VALIDATOR_PERF DEVNET_REPORT
+export DOCKER CURL DEVNET_STAGE_DIR VALIDATOR_PERF DEVNET_REPORT DEVNET_GLOAS
 export DATA_DIR RUNS_DIR
 export JWT_DIR EL_DATA_DIR CL_DATA_DIR GENESIS_DIR KEYS_DIR RVC_DIR
 export CONTAINER_PREFIX GETH_CONTAINER BEACON_CONTAINER VALIDATOR_CONTAINER RVC_CONTAINER DOCKER_NETWORK
@@ -239,6 +240,25 @@ parse_common_flags() {
     RVC_DIR="${DATA_DIR}/rvc"
     export FORCE INTERACTIVE DRY_RUN PROFILE RUN_DIR
     export DATA_DIR JWT_DIR EL_DATA_DIR CL_DATA_DIR GENESIS_DIR KEYS_DIR RVC_DIR
+    if [[ "$PROFILE" == "gloas" ]]; then
+        _load_gloas_env
+    fi
+}
+
+# Each stage sources devnet.env again, so each stage applies the overrides again.
+_load_gloas_env() {
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/gloas.env"
+    local name
+    for name in GLOAS_FORK_EPOCH GLOAS_POST_EPOCHS; do
+        if [[ ! "${!name}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            die_usage "${name} must be an integer from 1 to 9999 (got ${!name})"
+        fi
+    done
+    if [[ "$GLOAS_FORK_EPOCH" -lt 2 ]]; then
+        die_usage "GLOAS_FORK_EPOCH must be 2 or more: rvc attaches in epoch 0"
+    fi
+    export GLOAS_FORK_EPOCH GLOAS_POST_EPOCHS
 }
 
 require_cmd() {
@@ -293,8 +313,15 @@ resolve_profile() {
             SOAK_START_OFFSET_EPOCHS=3
             export FAIL_UNDER
             ;;
+        gloas)
+            # validator_perf.py reads up to the head epoch - 2.
+            EPOCHS=$((GLOAS_FORK_EPOCH + GLOAS_POST_EPOCHS + 2))
+            DOPPELGANGER="${FAST_DOPPELGANGER}"
+            SOAK_START_OFFSET_EPOCHS=0
+            unset FAIL_UNDER
+            ;;
         *)
-            die_usage "unknown profile: ${profile:-<empty>} (expected fast|safe)"
+            die_usage "unknown profile: ${profile:-<empty>} (expected fast|safe|gloas)"
             ;;
     esac
     PROFILE="$profile"
@@ -1718,6 +1745,29 @@ render_template() {
     chmod 600 "$out" || die_infra "failed to chmod ${out}"
 }
 
+# [fork_schedule] and [timing] of rvc, from the BN spec JSON on stdin.
+gloas_config_toml() {
+    jq -r '
+        .data as $d
+        | def num($k): ($d[$k] // "" | tostring) as $v
+            | if $v | test("^[0-9]+$") then $v else error("BN spec has no \($k)") end;
+        def hex4($k): ($d[$k] // "" | tostring) as $v
+            | if $v | test("^0x[0-9a-fA-F]{8}$") then $v else error("BN spec has no \($k)") end;
+        "",
+        "[fork_schedule]",
+        "gloas_fork_epoch = \(num("GLOAS_FORK_EPOCH"))",
+        "gloas_fork_version = \"\(hex4("GLOAS_FORK_VERSION"))\"",
+        "",
+        "[timing]",
+        "attestation_due_bps_gloas = \(num("ATTESTATION_DUE_BPS_GLOAS"))",
+        "aggregate_due_bps_gloas = \(num("AGGREGATE_DUE_BPS_GLOAS"))",
+        "sync_message_due_bps_gloas = \(num("SYNC_MESSAGE_DUE_BPS_GLOAS"))",
+        "contribution_due_bps_gloas = \(num("CONTRIBUTION_DUE_BPS_GLOAS"))",
+        "payload_due_bps = \(num("PAYLOAD_DUE_BPS"))",
+        "payload_attestation_due_bps = \(num("PAYLOAD_ATTESTATION_DUE_BPS"))"
+    ' || die_infra "failed to read the Gloas values from the BN spec"
+}
+
 render_rvc_config() {
     local genesis_json genesis_time genesis_validators_root
     local doppelganger_toml src_pw dest_pw config_out validators_out tmpl_dir
@@ -1800,6 +1850,9 @@ render_rvc_config() {
     _assert_password_keys_match_keystores "$dest_pw" "${KEYS_DIR}/rvc"
 
     render_template "${tmpl_dir}/config.toml" "$config_out"
+    if [[ "$PROFILE" == "gloas" ]]; then
+        bn_spec_json | gloas_config_toml >>"$config_out"
+    fi
     render_template "${tmpl_dir}/validators.toml" "$validators_out"
     chmod 600 "$config_out" "$validators_out" "$dest_pw"
     log_info "rendered ${config_out}"
