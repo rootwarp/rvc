@@ -60,11 +60,11 @@ impl OtlpCollector {
             while !shutdown_thr.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
+                        // On macOS, the socket inherits the mode of the listener.
+                        sock.set_nonblocking(false).expect("blocking socket");
                         sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
                         sock.set_write_timeout(Some(Duration::from_secs(2))).ok();
-                        for body in read_otlp_bodies(&mut sock) {
-                            bodies_thr.lock().expect("bodies").push(body);
-                        }
+                        serve_otlp_export(&mut sock, &bodies_thr);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(20));
@@ -90,34 +90,24 @@ impl Drop for OtlpCollector {
     }
 }
 
-fn read_otlp_bodies(sock: &mut TcpStream) -> Vec<Vec<u8>> {
+/// Stores the body of one request and then answers it. The signer can exit as
+/// soon as it has the answer, and the test reads the bodies after that exit.
+fn serve_otlp_export(sock: &mut TcpStream, bodies: &Mutex<Vec<Vec<u8>>>) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
-    let mut bodies = Vec::new();
-    loop {
-        match sock.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                break;
-            }
-            Err(_) => break,
-        }
-        while let Some((body, consumed)) = split_one_http_request(&buf) {
-            bodies.push(body);
-            buf.drain(..consumed);
+    while let Ok(n @ 1..) = sock.read(&mut tmp) {
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(body) = split_one_http_request(&buf) {
+            bodies.lock().expect("bodies").push(body);
             let _ = sock
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
         }
     }
-    bodies
 }
 
-/// Returns `(protobuf body, bytes consumed)` when one full HTTP/1.1 request is buffered.
-fn split_one_http_request(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
+/// Returns the protobuf body when one full HTTP/1.1 request is buffered.
+fn split_one_http_request(buf: &[u8]) -> Option<Vec<u8>> {
     let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let header = std::str::from_utf8(&buf[..header_end]).ok()?;
     let mut content_length = None;
@@ -133,7 +123,7 @@ fn split_one_http_request(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
     if buf.len() < body_end {
         return None;
     }
-    Some((buf[body_start..body_end].to_vec(), body_end))
+    Some(buf[body_start..body_end].to_vec())
 }
 
 fn decode_exports(bodies: &[Vec<u8>]) -> Vec<ExportedSpan> {
