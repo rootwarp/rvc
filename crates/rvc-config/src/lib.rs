@@ -2,8 +2,8 @@
 //!
 //! Section `*Args` / `*Config` types live here. The live operator `Config`
 //! (flat serialize shape + `ConfigWire` in `rvc`) implements
-//! `Config::load(file, cli)` — defaults stay on that `Config`.
-//! `*Args::resolved()` is not called from `Config::load`. No figment; env is
+//! `Config::load(file, cli)` — defaults stay on that `Config`, and
+//! `Config::apply_cli` is the only overlay of the `*Args`. No figment; env is
 //! not a config layer.
 
 mod error;

@@ -4,7 +4,7 @@
 //! ARCH-4g: logfile, proposer_config, builder_limits, secret_provider (+ keys
 //! clap group that flattens `SecretProviderArgs`).
 //! ARCH-4h: beacon, server, network, safety, slashing; `[keys]` finished.
-//! `*Args::resolved()` is not called from `Config::load`.
+//! `Config::apply_cli` in `rvc` is the only overlay of the `*Args` on `Config`.
 
 mod beacon;
 mod builder;
@@ -177,16 +177,6 @@ mod tests {
         flags.sort();
         flags.dedup();
         flags
-    }
-
-    #[test]
-    fn tracing_section_flat_alias_still_parses() {
-        let flat: TracingArgs =
-            toml::from_str(r#"tracing_endpoint = "http://x""#).expect("flat alias");
-        let nested: TracingArgs = toml::from_str(r#"endpoint = "http://x""#).expect("nested name");
-        assert_eq!(flat.endpoint.as_deref(), Some("http://x"));
-        assert_eq!(flat.endpoint, nested.endpoint);
-        assert_eq!(flat, nested);
     }
 
     #[test]

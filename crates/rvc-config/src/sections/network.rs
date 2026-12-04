@@ -11,45 +11,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::Network;
 
-/// Clap + serde declaration for the `[network]` knobs (ADR-008).
+/// Clap declaration for the `[network]` knobs (ADR-008).
 ///
-/// `--flag` strings stay the pre-move longs. No flat-legacy `#[serde(alias)]`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+/// `--flag` strings stay the pre-move longs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
 pub struct NetworkArgs {
     /// Network preset (mainnet, hoodi, holesky, sepolia, custom)
     #[arg(long = "network")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
 
     /// Genesis time override (Unix timestamp)
     #[arg(long = "genesis-time")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub genesis_time: Option<u64>,
 
     /// Genesis validators root override (hex string with 0x prefix)
     #[arg(long = "genesis-validators-root")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub genesis_validators_root: Option<String>,
 
     /// Graffiti string for blocks
     #[arg(long = "graffiti")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub graffiti: Option<String>,
-}
-
-impl NetworkArgs {
-    /// Fold this declaration into a [`NetworkConfig`].
-    ///
-    /// Defaults live on `rvc::config::Config`; load overlays Option fields.
-    pub fn resolved(&self) -> NetworkConfig {
-        NetworkConfig {
-            network: self.network,
-            genesis_time: self.genesis_time,
-            genesis_validators_root: self.genesis_validators_root.clone(),
-            graffiti: self.graffiti.clone(),
-        }
-    }
 }
 
 /// `[network]` table (section-relative names only; no flat aliases).

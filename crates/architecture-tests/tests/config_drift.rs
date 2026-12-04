@@ -35,10 +35,9 @@
 //! [`CLAP_DEFAULT_CLOBBERS`] is **empty** (Phase 1 / ARCH-6b) and must stay
 //! empty. The live property is structural: no `clap::Args` field in
 //! `rvc-config` has both a `default_value` / `default_value_t` and a
-//! non-`Option` type. Present-only `bool` + `default_value_t` + exact
-//! `#[serde(skip)]` polarity flags are excluded (`apply_cli` is present-only).
-//! `serde(skip_serializing_if)` is **not** a skip. A valued non-`Option` with
-//! `default_value` still fails.
+//! non-`Option` type. A present-only `bool` (`default_value_t = false` with the
+//! `SetTrue` action) is excluded, because `apply_cli` is present-only. A valued
+//! non-`Option` with `default_value` still fails.
 //!
 //! ## CLI-only args (VD-4.8)
 //!
@@ -52,11 +51,15 @@
 //! From/CliOverrides translation. `apply_cli` remains a manual field-access
 //! overlay and is gated by the presence scan, not by rustc.
 //!
-//! No external dependency (Phase-1 rule P6): hand-rolled scan, same style as
-//! `kat_policy.rs`.
+//! The clause scans are hand-rolled, in the style of `kat_policy.rs`. The scan for
+//! a second overlay and the present-only check parse the source with `syn`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
 
 const CLI_RS: &str = "bin/rvc/src/cli.rs";
 const START_RS: &str = "crates/rvc/src/config/start.rs";
@@ -184,17 +187,23 @@ fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
 }
 
-fn rvc_config_sections_source(root: &Path) -> String {
-    let dir = root.join(SECTIONS_DIR);
-    let mut src = String::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{SECTIONS_DIR} must exist: {e}"))
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect();
+fn rs_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            files.extend(rs_files(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
     files.sort();
-    for path in files {
+    files
+}
+
+fn rvc_config_sections_source(root: &Path) -> String {
+    let mut src = String::new();
+    for path in rs_files(&root.join(SECTIONS_DIR)) {
         src.push_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| {
             panic!("read {}: {e}", path.display());
         }));
@@ -546,44 +555,118 @@ fn defaulted_non_option_fields_with_attrs(src: &str) -> Vec<DefaultedField> {
     out
 }
 
-/// Exact `serde(skip)` / `serde(skip, …)` — not `serde(skip_serializing_if)`.
-fn has_exact_serde_skip(attrs: &str) -> bool {
-    let bytes = attrs.as_bytes();
-    let mut from = 0;
-    while from + 10 <= bytes.len() {
-        let Some(rel) = attrs[from..].find("serde(skip") else {
-            return false;
-        };
-        let at = from + rel;
-        let after_skip = at + "serde(skip".len();
-        if after_skip >= bytes.len() {
-            return false;
-        }
-        let next = bytes[after_skip];
-        // `serde(skip)` or `serde(skip,` or `serde(skip )` — reject `skip_serializing_if`.
-        if next == b')' || next == b',' || next.is_ascii_whitespace() {
-            return true;
-        }
-        from = at + 1;
+/// The `#[arg(..)]` items of a field, or `None` if an attribute does not parse.
+fn arg_items(attrs: &str) -> Option<Vec<syn::Meta>> {
+    let attrs = syn::Attribute::parse_outer.parse_str(attrs).ok()?;
+    let mut items = Vec::new();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("arg") || a.path().is_ident("clap")) {
+        let list = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+        items.extend(attr.parse_args_with(list).ok()?);
     }
-    false
+    Some(items)
 }
 
-/// Present-only polarity bool: `bool` + `default_value_t` + exact `#[serde(skip)]`.
+/// Present-only bool: a `bool` with `default_value_t = false` and the `SetTrue` action,
+/// which clap also uses when a `bool` names no action.
 /// These cannot clobber TOML (`apply_cli` only applies when the flag is true).
-fn is_present_only_skipped_bool(attrs: &str, ty: &str) -> bool {
-    ty.trim() == "bool" && attrs.contains("default_value") && has_exact_serde_skip(attrs)
+fn is_present_only_bool(attrs: &str, ty: &str) -> bool {
+    let Some(items) = arg_items(attrs) else {
+        return false;
+    };
+    let value = |item: &syn::Meta| item.require_name_value().ok().map(|nv| nv.value.clone());
+    let is_false = |item: &syn::Meta| {
+        matches!(
+            value(item),
+            Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(b), .. })) if !b.value
+        )
+    };
+    let is_set_true = |item: &syn::Meta| {
+        matches!(value(item), Some(syn::Expr::Path(p))
+            if p.path.segments.last().is_some_and(|s| s.ident == "SetTrue"))
+    };
+    let mut actions = items.iter().filter(|i| i.path().is_ident("action"));
+    ty.trim() == "bool"
+        && actions.all(is_set_true)
+        && items.iter().any(|i| i.path().is_ident("default_value_t") && is_false(i))
 }
 
-/// Section-facing clap fields: excludes only present-only skipped bools.
-/// A valued `default_value` + non-`Option` still flags, even with
-/// `serde(skip_serializing_if)` or `#[serde(skip)]`.
+/// Section-facing clap fields: excludes only present-only bools.
+/// A valued `default_value` + non-`Option` still flags.
 fn defaulted_non_option_section_fields(src: &str) -> Vec<(String, String)> {
     defaulted_non_option_fields_with_attrs(src)
         .into_iter()
-        .filter(|f| !is_present_only_skipped_bool(&f.attrs, &f.ty))
+        .filter(|f| !is_present_only_bool(&f.attrs, &f.ty))
         .map(|f| (f.struct_name, f.field))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// One overlay — no second fold and no serde on the clap `*Args`
+// ---------------------------------------------------------------------------
+
+/// Items that would give a clap `*Args` a second defaults or TOML path.
+#[derive(Default)]
+struct SecondOverlayScan {
+    args_structs: Vec<String>,
+    violations: Vec<String>,
+}
+
+impl SecondOverlayScan {
+    fn of(src: &str) -> Self {
+        let file = syn::parse_file(src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let mut scan = Self::default();
+        scan.visit_file(&file);
+        scan
+    }
+}
+
+/// `#[serde(..)]`, or a `derive` / `cfg_attr` that names serde or its traits.
+fn is_serde_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("serde") {
+        return true;
+    }
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    (list.path.is_ident("derive") || list.path.is_ident("cfg_attr"))
+        && list
+            .tokens
+            .to_string()
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "serde" | "Serialize" | "Deserialize"))
+}
+
+impl<'ast> Visit<'ast> for SecondOverlayScan {
+    fn visit_signature(&mut self, node: &'ast syn::Signature) {
+        if node.ident == "resolved" {
+            self.violations.push("fn resolved".to_string());
+        }
+        visit::visit_signature(self, node);
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        let name = node.ident.to_string();
+        if name.ends_with("Args") {
+            let field_attrs = node.fields.iter().flat_map(|f| &f.attrs);
+            if node.attrs.iter().chain(field_attrs).any(is_serde_attr) {
+                self.violations.push(format!("serde attribute on {name}"));
+            }
+            self.args_structs.push(name);
+        }
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if let (Some((_, path, _)), syn::Type::Path(ty)) = (&node.trait_, node.self_ty.as_ref()) {
+            let last = |p: &syn::Path| p.segments.last().map(|s| s.ident.to_string());
+            let target = last(&ty.path).unwrap_or_default();
+            let serde_trait = last(path).is_some_and(|t| t == "Serialize" || t == "Deserialize");
+            if serde_trait && target.ends_with("Args") {
+                self.violations.push(format!("serde impl for {target}"));
+            }
+        }
+        visit::visit_item_impl(self, node);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -928,45 +1011,53 @@ pub struct ServerArgs {
         "non-Option without default_value must not be flagged: {found:?}"
     );
 
-    // F2: `serde(skip_serializing_if)` is not `#[serde(skip)]`.
-    let skip_if = r#"
+    let valued = r#"
 pub struct ServerArgs {
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, default_value = "8080")]
     pub port: u16,
-}
-"#;
-    let found = defaulted_non_option_section_fields(skip_if);
-    assert!(
-        found.iter().any(|(_, f)| f == "port"),
-        "valued default_value + skip_serializing_if must still be flagged, got {found:?}"
-    );
 
-    let valued_skip = r#"
-pub struct ServerArgs {
-    #[serde(skip)]
-    #[arg(long, default_value = "8080")]
-    pub port: u16,
+    #[arg(long, default_value_t = true)]
+    pub on_by_default: bool,
+
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub takes_a_value: bool,
+
+    #[arg(long, default_value_t = false)]
+    pub count: u8,
+
+    #[arg(long, default_value_t = false_unless_foo())]
+    pub computed: bool,
+
+    #[arg(long, default_value_t = false, action = ArgAction::Set, help = "Not ArgAction::SetTrue")]
+    pub help_names_set_true: bool,
 }
 "#;
-    let found = defaulted_non_option_section_fields(valued_skip);
-    assert!(
-        found.iter().any(|(_, f)| f == "port"),
-        "valued default_value + exact serde(skip) must still be flagged, got {found:?}"
+    let found = defaulted_non_option_section_fields(valued);
+    let names: Vec<&str> = found.iter().map(|(_, f)| f.as_str()).collect();
+    assert_eq!(
+        names,
+        ["port", "on_by_default", "takes_a_value", "count", "computed", "help_names_set_true"],
+        "a valued non-Option default must be flagged"
     );
 
     let present_only = r#"
 pub struct SafetyArgs {
     #[arg(long = "allow-unsupported-fork", default_value_t = false)]
-    #[serde(skip)]
     pub allow_unsupported_fork: bool,
+
+    #[arg(
+        long = "explicit-action",
+        action = clap::ArgAction::SetTrue,
+        default_value_t = false
+    )]
+    pub explicit_action: bool,
+
+    #[arg(long = "no-default", action = clap::ArgAction::SetTrue)]
+    pub no_default: bool,
 }
 "#;
     let found = defaulted_non_option_section_fields(present_only);
-    assert!(
-        found.is_empty(),
-        "present-only bool + default_value_t + exact serde(skip) is excluded, got {found:?}"
-    );
+    assert!(found.is_empty(), "a present-only bool is excluded, got {found:?}");
     let raw = defaulted_non_option_fields(present_only);
     assert!(
         raw.iter().any(|(_, f)| f == "allow_unsupported_fork"),
@@ -1006,6 +1097,55 @@ fn every_clobber_entry_carries_a_reason() {
         }
         prev = Some(field);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live gate — one overlay
+// ---------------------------------------------------------------------------
+
+#[test]
+fn section_args_have_no_resolved_fold_and_no_serde() {
+    let mut args_structs = Vec::new();
+    let mut violations = Vec::new();
+    for path in rs_files(&workspace_root().join(SECTIONS_DIR)) {
+        let src = std::fs::read_to_string(&path).expect("section source");
+        let scan = SecondOverlayScan::of(&src);
+        args_structs.extend(scan.args_structs);
+        violations.extend(scan.violations.iter().map(|v| format!("{}: {v}", path.display())));
+    }
+    for name in ["BeaconArgs", "DutiesArgs", "GcpSecretArgs"] {
+        assert!(args_structs.iter().any(|s| s == name), "scan missed {name}: {args_structs:?}");
+    }
+    assert!(
+        violations.is_empty(),
+        "`Config::apply_cli` is the only overlay of the clap `*Args`:\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+#[test]
+fn second_overlay_scan_flags_each_form() {
+    let flagged = |src: &str| SecondOverlayScan::of(src).violations;
+
+    assert_eq!(flagged("impl AArgs { fn resolved(&self) {} }"), ["fn resolved"]);
+    assert_eq!(flagged("mod m { trait T { fn resolved(&self); } }"), ["fn resolved"]);
+    assert_eq!(
+        flagged("#[derive(Args, serde::Serialize)] struct AArgs {}"),
+        ["serde attribute on AArgs"]
+    );
+    assert_eq!(
+        flagged("#[cfg_attr(test, derive(Deserialize))] struct AArgs {}"),
+        ["serde attribute on AArgs"]
+    );
+    assert_eq!(
+        flagged("struct AArgs { #[serde(skip)] pub a: bool }"),
+        ["serde attribute on AArgs"]
+    );
+    assert_eq!(flagged("impl<'de> serde::Deserialize<'de> for AArgs {}"), ["serde impl for AArgs"]);
+
+    let allowed = "#[derive(Args, Debug)] struct AArgs { #[arg(long)] pub a: Option<u8> }
+        #[derive(Serialize, Deserialize)] #[serde(default)] struct AConfig { pub a: u8 }";
+    assert!(flagged(allowed).is_empty(), "{:?}", flagged(allowed));
 }
 
 // ---------------------------------------------------------------------------

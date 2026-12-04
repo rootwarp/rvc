@@ -20,13 +20,10 @@ fn default_proposer_config_refresh_interval() -> u64 {
 /// Largest `proposer_config_refresh_interval`, in seconds (24 hours).
 pub const MAX_PROPOSER_CONFIG_REFRESH_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
-/// Clap + serde declaration for the `[proposer_config]` knobs (ADR-008 / A-4.4).
+/// Clap declaration for the `[proposer_config]` knobs (ADR-008 / A-4.4).
 ///
 /// Field names are section-relative; `--flag` strings stay the pre-move longs.
-/// Flat legacy TOML keys are accepted via `#[serde(alias)]` on this `*Args`
-/// type only — not on [`ProposerConfigSource`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
 pub struct ProposerConfigArgs {
     /// Remote URL for proposer configuration (mutually exclusive with --proposer-config-file)
     #[arg(
@@ -34,7 +31,6 @@ pub struct ProposerConfigArgs {
         long = "proposer-config-url",
         conflicts_with = "proposer_config_file"
     )]
-    #[serde(alias = "proposer_config_url", skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 
     /// Local file path for proposer configuration (mutually exclusive with --proposer-config-url)
@@ -43,17 +39,14 @@ pub struct ProposerConfigArgs {
         long = "proposer-config-file",
         conflicts_with = "proposer_config_url"
     )]
-    #[serde(alias = "proposer_config_file", skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 
     /// Refresh interval in seconds for proposer config URL (default: 384, i.e., one epoch)
     #[arg(id = "proposer_config_refresh_interval", long = "proposer-config-refresh-interval")]
-    #[serde(alias = "proposer_config_refresh_interval", skip_serializing_if = "Option::is_none")]
     pub refresh_interval: Option<u64>,
 
     /// Bearer token for proposer config URL authentication
     #[arg(id = "proposer_config_url_token", long = "proposer-config-url-token")]
-    #[serde(alias = "proposer_config_url_token", skip_serializing_if = "Option::is_none")]
     pub url_token: Option<String>,
 
     /// Allow HTTP (non-HTTPS) proposer config URL
@@ -64,26 +57,7 @@ pub struct ProposerConfigArgs {
         default_missing_value = "true",
         action = clap::ArgAction::Set
     )]
-    #[serde(alias = "proposer_config_url_insecure", skip_serializing_if = "Option::is_none")]
     pub url_insecure: Option<bool>,
-}
-
-impl ProposerConfigArgs {
-    /// Fold this declaration into a [`ProposerConfigSource`].
-    ///
-    /// Defaults live on `ProposerConfigSource`; load overlays Option fields.
-    pub fn resolved(&self) -> ProposerConfigSource {
-        ProposerConfigSource {
-            url: self.url.clone(),
-            file: self.file.clone(),
-            refresh_interval: self
-                .refresh_interval
-                .unwrap_or_else(default_proposer_config_refresh_interval),
-            url_token: self.url_token.clone(),
-            url_insecure: self.url_insecure.unwrap_or(false),
-            refresh_interval_source: ConfigSource::Default,
-        }
-    }
 }
 
 /// Proposer-config URL / file source settings (resolved / `Config` field).

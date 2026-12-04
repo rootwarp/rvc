@@ -19,22 +19,18 @@ use super::secret_provider::SecretProviderArgs;
 ///
 /// `[secret_provider]` stays its own table. `[keys]` deserializes through
 /// [`KeysConfig`] (no `secret_provider` field).
-#[derive(Debug, Clone, PartialEq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default, clap::Args)]
 pub struct KeysArgs {
     /// Path to the keystore directory
     #[arg(long = "keystore-path")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub keystore_path: Option<PathBuf>,
 
     /// Path to the password file for keystore decryption
     #[arg(long = "password-file")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub password_file: Option<PathBuf>,
 
     /// Number of threads for parallel keystore decryption (default: auto-detect)
     #[arg(long = "key-decrypt-threads")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub key_decrypt_threads: Option<usize>,
 
     /// Disable keystore file locking (for DVT setups with shared key material)
@@ -44,7 +40,6 @@ pub struct KeysArgs {
         default_missing_value = "true",
         action = clap::ArgAction::Set
     )]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub disable_keystore_locking: Option<bool>,
 
     /// Path to a TOML file containing per-validator fee_recipient and gas_limit overrides.
@@ -55,29 +50,12 @@ pub struct KeysArgs {
     ///   fee_recipient = "0xYourAddress"
     ///   gas_limit = 30000000
     #[arg(long = "validators-config")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub validators_config: Option<PathBuf>,
 
     /// `[secret_provider]` knobs (A-4.5). Clap-flattened so `--gcp-project-id`
     /// stays a top-level flag. Not part of the `[keys]` TOML table.
     #[command(flatten)]
-    #[serde(skip)]
     pub secret_provider: SecretProviderArgs,
-}
-
-impl KeysArgs {
-    /// Fold the five `[keys]` knobs into a [`KeysConfig`].
-    ///
-    /// Defaults live on `rvc::config::Config`; load overlays Option fields.
-    pub fn resolved(&self) -> KeysConfig {
-        KeysConfig {
-            keystore_path: self.keystore_path.clone(),
-            password_file: self.password_file.clone(),
-            key_decrypt_threads: self.key_decrypt_threads,
-            disable_keystore_locking: self.disable_keystore_locking,
-            validators_config: self.validators_config.clone(),
-        }
-    }
 }
 
 /// `[keys]` table (section-relative names only; no flat aliases).

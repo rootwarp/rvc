@@ -48,12 +48,11 @@ impl FromStr for SlashedAction {
     }
 }
 
-/// Clap + serde declaration for the `[safety]` knobs (ADR-008).
+/// Clap declaration for the `[safety]` knobs (ADR-008).
 ///
 /// `--flag` strings stay the pre-move longs. `no_doppelganger_detection` is
 /// CLI-only polarity; the TOML key is [`SafetyConfig::doppelganger_detection`].
-#[derive(Debug, Clone, PartialEq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default, clap::Args)]
 pub struct SafetyArgs {
     /// Disable doppelganger / forward-window protection (enabled by default).
     ///
@@ -64,39 +63,21 @@ pub struct SafetyArgs {
     /// exposes the process to the Staked 2021 / SSV-Ankr class of mass-slashing
     /// incidents.
     #[arg(long = "no-doppelganger-detection")]
-    #[serde(skip)]
     pub no_doppelganger_detection: bool,
 
     /// Disable attestation duties at startup (emergency use only)
     #[arg(long = "disable-attesting")]
-    #[serde(skip)]
     pub disable_attesting: bool,
 
     /// Action when a slashed validator is detected: disable-only (default), shutdown, none
     #[arg(long = "slashed-validators-action")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub slashed_validators_action: Option<SlashedAction>,
 
     /// Allow startup when the beacon node's current fork version is not in
     /// the client's schedule (SEC-9 / M-15). For testnets / experimental
     /// forks only; default is fatal on unknown fork.
     #[arg(long = "allow-unsupported-fork", default_value_t = false)]
-    #[serde(skip)]
     pub allow_unsupported_fork: bool,
-}
-
-impl SafetyArgs {
-    /// Fold this declaration into a [`SafetyConfig`].
-    ///
-    /// Defaults live on `rvc::config::Config`; load overlays Option fields.
-    pub fn resolved(&self) -> SafetyConfig {
-        SafetyConfig {
-            allow_unsupported_fork: if self.allow_unsupported_fork { Some(true) } else { None },
-            doppelganger_detection: if self.no_doppelganger_detection { Some(false) } else { None },
-            disable_attesting: if self.disable_attesting { Some(true) } else { None },
-            slashed_validators_action: self.slashed_validators_action,
-        }
-    }
 }
 
 /// `[safety]` table (section-relative names only; no flat aliases).

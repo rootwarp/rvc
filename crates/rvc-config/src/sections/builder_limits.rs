@@ -20,22 +20,15 @@ fn default_circuit_breaker_epoch_limit() -> u32 {
     5
 }
 
-/// Clap + serde declaration for the `[builder_limits]` knobs (ADR-008 / A-4.4).
+/// Clap declaration for the `[builder_limits]` knobs (ADR-008 / A-4.4).
 ///
 /// Field names are section-relative; `--flag` strings stay the pre-move longs.
-/// Flat legacy TOML keys are accepted via `#[serde(alias)]` on this `*Args`
-/// type only — not on [`BuilderLimits`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
 pub struct BuilderLimitsArgs {
     /// Builder circuit breaker: consecutive missed slots before fallback to local block (default: 3, 0 to disable)
     #[arg(
         id = "builder_circuit_breaker_consecutive_limit",
         long = "builder-circuit-breaker-consecutive-limit"
-    )]
-    #[serde(
-        alias = "builder_circuit_breaker_consecutive_limit",
-        skip_serializing_if = "Option::is_none"
     )]
     pub circuit_breaker_consecutive_limit: Option<u32>,
 
@@ -44,27 +37,7 @@ pub struct BuilderLimitsArgs {
         id = "builder_circuit_breaker_epoch_limit",
         long = "builder-circuit-breaker-epoch-limit"
     )]
-    #[serde(
-        alias = "builder_circuit_breaker_epoch_limit",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub circuit_breaker_epoch_limit: Option<u32>,
-}
-
-impl BuilderLimitsArgs {
-    /// Fold this declaration into a [`BuilderLimits`].
-    ///
-    /// Defaults live on `BuilderLimits`; load overlays Option fields.
-    pub fn resolved(&self) -> BuilderLimits {
-        BuilderLimits {
-            circuit_breaker_consecutive_limit: self
-                .circuit_breaker_consecutive_limit
-                .unwrap_or_else(default_circuit_breaker_consecutive_limit),
-            circuit_breaker_epoch_limit: self
-                .circuit_breaker_epoch_limit
-                .unwrap_or_else(default_circuit_breaker_epoch_limit),
-        }
-    }
 }
 
 /// Builder circuit-breaker limits (resolved / `Config` field).

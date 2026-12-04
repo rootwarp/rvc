@@ -52,62 +52,36 @@ fn default_tracing_sample_rate() -> f64 {
     DEFAULT_TRACING_SAMPLE_RATE
 }
 
-/// Clap + serde declaration for the tracing knobs (ADR-008).
+/// Clap declaration for the tracing knobs (ADR-008).
 ///
 /// Field names are section-relative; `--flag` strings stay the pre-move longs.
-/// Flat legacy TOML keys are accepted via `#[serde(alias)]`.
-#[derive(Debug, Clone, PartialEq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default, clap::Args)]
 pub struct TracingArgs {
     /// OTLP exporter endpoint (e.g., http://localhost:4318). Enables tracing when set.
     #[arg(id = "tracing_endpoint", long = "tracing-endpoint")]
-    #[serde(alias = "tracing_endpoint", skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
 
     /// Exporter backend: "otlp" (default) or "gcp"
     #[arg(id = "tracing_exporter", long = "tracing-exporter")]
-    #[serde(alias = "tracing_exporter", skip_serializing_if = "Option::is_none")]
     pub exporter: Option<TracingExporter>,
 
     /// Head-based sampling ratio 0.0–1.0 (default: [`DEFAULT_TRACING_SAMPLE_RATE`] when unset;
     /// see `OTEL_TRACES_SAMPLER_ARG`)
     #[arg(id = "tracing_sample_rate", long = "tracing-sample-rate")]
-    #[serde(alias = "tracing_sample_rate", skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<f64>,
 
     /// Maximum number of spans queued for export (OTel SDK default: 2048)
     #[arg(id = "tracing_max_queue_size", long = "tracing-max-queue-size")]
-    #[serde(alias = "tracing_max_queue_size", skip_serializing_if = "Option::is_none")]
     pub max_queue_size: Option<usize>,
 
     /// Maximum number of spans per export batch (OTel SDK default: 512)
     #[arg(id = "tracing_max_export_batch_size", long = "tracing-max-export-batch-size")]
-    #[serde(alias = "tracing_max_export_batch_size", skip_serializing_if = "Option::is_none")]
     pub max_export_batch_size: Option<usize>,
 
     /// OpenTelemetry `service.name` (default: `"rvc"` when unset). Distinguishes
     /// VC vs signer in Jaeger/OTLP (ADR-007 / TRC-1c).
     #[arg(id = "tracing_service_name", long = "tracing-service-name")]
-    #[serde(alias = "tracing_service_name", skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
-}
-
-impl TracingArgs {
-    /// Fold this declaration into a [`TracingConfig`].
-    ///
-    /// Defaults live on `TracingConfig`; load overlays Option fields.
-    /// `sample_rate` stays `None` so [`TracingConfig::resolve_sample_rate`] can
-    /// apply `OTEL_TRACES_SAMPLER_ARG` (config-else-env).
-    pub fn resolved(&self) -> TracingConfig {
-        TracingConfig {
-            endpoint: self.endpoint.clone(),
-            exporter: self.exporter.unwrap_or_default(),
-            sample_rate: self.sample_rate,
-            max_queue_size: self.max_queue_size,
-            max_export_batch_size: self.max_export_batch_size,
-            service_name: self.service_name.clone(),
-        }
-    }
 }
 
 /// Distributed tracing / OpenTelemetry settings (resolved / `Config` field).

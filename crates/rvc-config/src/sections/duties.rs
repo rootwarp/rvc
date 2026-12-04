@@ -1,8 +1,7 @@
 //! Concurrent duty dispatch (`[duties]`).
 //!
 //! Clap fields are `Option` with **no** `default_value` (ADR-009 / clause iv).
-//! [`DutiesArgs::resolved`] folds an unset flag to
-//! [`DEFAULT_DUTY_DISPATCH_CONCURRENCY`] (32) or
+//! [`DutiesConfig`] defaults to [`DEFAULT_DUTY_DISPATCH_CONCURRENCY`] (32) and
 //! [`DEFAULT_DUTY_PUBLISH_CONCURRENCY`] (2). Those are the same numbers as
 //! `DispatchLimits::DEFAULT_CONCURRENCY` / `DEFAULT_PUBLISH_CONCURRENCY` in
 //! `rvc` — this crate cannot name that type (`rvc` depends on `rvc-config`).
@@ -34,23 +33,6 @@ pub struct DutiesArgs {
     /// In-flight publish waves (default when unset: 2).
     #[arg(id = "duty_publish_concurrency", long = "duty-publish-concurrency")]
     pub duty_publish_concurrency: Option<u32>,
-}
-
-impl DutiesArgs {
-    /// Fold unset flags onto the `[duties]` defaults.
-    ///
-    /// `Config::load` does not call this. It overlays present flags onto a
-    /// `DutiesConfig` that already carries the defaults.
-    pub fn resolved(&self) -> DutiesConfig {
-        DutiesConfig {
-            duty_dispatch_concurrency: self
-                .duty_dispatch_concurrency
-                .unwrap_or(DEFAULT_DUTY_DISPATCH_CONCURRENCY),
-            duty_publish_concurrency: self
-                .duty_publish_concurrency
-                .unwrap_or(DEFAULT_DUTY_PUBLISH_CONCURRENCY),
-        }
-    }
 }
 
 /// Resolved `[duties]` table.
@@ -95,19 +77,16 @@ mod tests {
     }
 
     #[test]
-    fn resolved_fold_uses_constants_not_clap_defaults() {
+    fn absent_flags_stay_none() {
         let absent = Probe::try_parse_from(std::iter::empty::<&str>()).expect("empty argv");
         assert!(absent.duties.duty_dispatch_concurrency.is_none());
         assert!(absent.duties.duty_publish_concurrency.is_none());
-        let folded = absent.duties.resolved();
-        assert_eq!(folded.duty_dispatch_concurrency, DEFAULT_DUTY_DISPATCH_CONCURRENCY);
-        assert_eq!(folded.duty_publish_concurrency, DEFAULT_DUTY_PUBLISH_CONCURRENCY);
         assert_eq!(DEFAULT_DUTY_DISPATCH_CONCURRENCY, 32);
         assert_eq!(DEFAULT_DUTY_PUBLISH_CONCURRENCY, 2);
     }
 
     #[test]
-    fn flags_parse_and_override_the_fold() {
+    fn flags_parse() {
         let parsed = Probe::try_parse_from([
             "--duty-dispatch-concurrency",
             "64",
@@ -117,9 +96,6 @@ mod tests {
         .expect("flags");
         assert_eq!(parsed.duties.duty_dispatch_concurrency, Some(64));
         assert_eq!(parsed.duties.duty_publish_concurrency, Some(4));
-        let folded = parsed.duties.resolved();
-        assert_eq!(folded.duty_dispatch_concurrency, 64);
-        assert_eq!(folded.duty_publish_concurrency, 4);
     }
 
     #[test]

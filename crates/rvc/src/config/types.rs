@@ -1517,8 +1517,8 @@ impl Config {
     ///
     /// `*Config` stays the live home for defaults (`Config::default` /
     /// `from_file`). Present CLI flags overlay last. File errors name
-    /// [`ConfigSource::File`]. `resolved()` is not called — empty CLI vecs
-    /// stay unset so they cannot invert ConfigWire's flat-wins lift.
+    /// [`ConfigSource::File`]. Empty CLI vecs stay unset so they cannot invert
+    /// ConfigWire's flat-wins lift.
     pub fn load(file: Option<&Path>, cli: StartArgs) -> Result<Self, ConfigError> {
         let mut config = match file {
             Some(path) => Self::from_file(path).map_err(|err| match err {
@@ -2652,9 +2652,8 @@ allow_fresh_db = true
         .expect("bounds parse");
         assert!(at_max.validate().is_ok());
 
-        let absent = DutiesArgs::default().resolved();
-        assert_eq!(absent.duty_dispatch_concurrency, defaults.duties.duty_dispatch_concurrency);
-        assert_eq!(absent.duty_publish_concurrency, defaults.duties.duty_publish_concurrency);
+        let absent = Config::load(None, StartArgs::default()).expect("no flags");
+        assert_eq!(absent.duties, defaults.duties);
     }
 
     #[test]

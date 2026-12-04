@@ -9,21 +9,17 @@ fn default_monitoring_interval() -> u64 {
     384
 }
 
-/// Clap + serde declaration for the monitoring knobs (ADR-008).
+/// Clap declaration for the monitoring knobs (ADR-008).
 ///
 /// Field names are section-relative; `--flag` strings stay the pre-move longs.
-/// Flat legacy TOML keys are accepted via `#[serde(alias)]`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
 pub struct MonitoringArgs {
     /// Remote monitoring endpoint URL (e.g., https://beaconcha.in/api/v1/client/metrics?apikey=...)
     #[arg(id = "monitoring_endpoint", long = "monitoring-endpoint")]
-    #[serde(alias = "monitoring_endpoint", skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
 
     /// Monitoring push interval in seconds (default: 384, i.e., one epoch)
     #[arg(id = "monitoring_interval", long = "monitoring-interval")]
-    #[serde(alias = "monitoring_interval", skip_serializing_if = "Option::is_none")]
     pub interval: Option<u64>,
 
     /// Allow HTTP (non-HTTPS) monitoring endpoint
@@ -34,21 +30,7 @@ pub struct MonitoringArgs {
         default_missing_value = "true",
         action = clap::ArgAction::Set
     )]
-    #[serde(alias = "monitoring_endpoint_insecure", skip_serializing_if = "Option::is_none")]
     pub endpoint_insecure: Option<bool>,
-}
-
-impl MonitoringArgs {
-    /// Fold this declaration into a [`MonitoringConfig`].
-    ///
-    /// Defaults live on `MonitoringConfig`; load overlays Option fields.
-    pub fn resolved(&self) -> MonitoringConfig {
-        MonitoringConfig {
-            endpoint: self.endpoint.clone(),
-            interval: self.interval.unwrap_or_else(default_monitoring_interval),
-            endpoint_insecure: self.endpoint_insecure.unwrap_or(false),
-        }
-    }
 }
 
 /// Monitoring push-endpoint settings (resolved / `Config` field).
