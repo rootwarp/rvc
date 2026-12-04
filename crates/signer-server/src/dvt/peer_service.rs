@@ -49,9 +49,9 @@ use crate::proto::signer_v2::{
 use slashing::SlashingDb;
 
 use crate::grpc_common::{
-    decode_attestation_data, decode_beacon_block, decode_beacon_block_header, decode_fork_info,
-    decode_payload_attestation_data, root_duty_plan, validate_pubkey, validate_root32,
-    validate_transport_fork_id,
+    block_body_layout, decode_attestation_data, decode_beacon_block, decode_beacon_block_header,
+    decode_fork_info, decode_payload_attestation_data, root_duty_plan, validate_pubkey,
+    validate_root32, validate_transport_fork_id,
 };
 use crate::sign_plan::{plan_sign, PlanInput};
 
@@ -255,9 +255,10 @@ impl PeerSignerService for PeerSignerServiceImpl {
         Span::current().record("slot", slot);
 
         // SEC-6c: typed body leaf — malformed Electra body SSZ must error, not panic.
-        let object_root = block.try_tree_hash_root().map_err(|e| {
-            Status::invalid_argument(format!("invalid block body for tree_hash_root: {e}"))
-        })?;
+        let object_root =
+            block.try_tree_hash_root_for_layout(block_body_layout(r.fork_id)?).map_err(|e| {
+                Status::invalid_argument(format!("invalid block body for tree_hash_root: {e}"))
+            })?;
         let plan =
             plan_sign(&PlanInput::Block { object_root: object_root.0, slot, fork_version, gvr });
         let signing_root = plan.signing_root;
@@ -845,7 +846,7 @@ mod tests {
             proposer_index: 1,
             parent_root: [0x11; 32],
             state_root: [0x22; 32],
-            body: eth_types::external_vector_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_deneb_body().as_ssz_bytes(),
         };
         encode_beacon_block_ssz(&block, 4)
     }
@@ -908,6 +909,38 @@ mod tests {
         let inner = resp.into_inner();
         assert_eq!(inner.partial_signature.len(), 96);
         assert_eq!(inner.share_index, 1);
+    }
+
+    #[tokio::test]
+    async fn partial_sign_block_decodes_the_body_with_the_layout_of_its_fork_id() {
+        use eth_types::encode_beacon_block_ssz;
+        let deneb = encode_beacon_block_ssz(&eth_types::external_vector_deneb_block(), 4);
+        let electra = encode_beacon_block_ssz(&eth_types::external_vector_electra_block(), 5);
+        for (fork_id, block_ssz, signs) in [
+            (4, &deneb, true),
+            (5, &electra, true),
+            (6, &electra, true),
+            (4, &electra, false),
+            (5, &deneb, false),
+            (3, &deneb, false),
+            (3, &electra, false),
+            (7, &electra, false),
+            (8, &electra, false),
+        ] {
+            let (pk, share) = make_share(1);
+            let al = make_allow_list(vec![("unknown", 1)]);
+            let result = make_service(vec![(pk, share)], al, Some(make_db()))
+                .partial_sign_beacon_block(Request::new(PartialSignBeaconBlockRequest {
+                    requester_index: 1,
+                    pubkey: pk.to_vec(),
+                    fork_info: Some(sample_fork_info()),
+                    block_ssz: block_ssz.clone(),
+                    fork_id,
+                }))
+                .await;
+            let want = if signs { None } else { Some(tonic::Code::InvalidArgument) };
+            assert_eq!(result.err().map(|e| e.code()), want, "fork_id {fork_id}");
+        }
     }
 
     #[tokio::test]

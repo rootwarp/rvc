@@ -1,7 +1,7 @@
 //! Top-level `--graffiti` applied by [`rvc::config::ServiceBuilder::build_validator_store`].
 
 use std::io::Write;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bn_manager::{BeaconNodeClient, MockBeaconNodeClient, ProduceBlockResponse};
 use crypto::SecretKey;
@@ -47,7 +47,7 @@ fn build_store_with(
 fn build_store(graffiti: Option<&str>, toml_body: &str) -> (TempDir, Arc<ValidatorStore>) {
     // The "Created validator store" callsite is cached for the process. A
     // sibling test that logs it with no subscriber disables it for everyone.
-    let _log = store_log_lock().lock().expect("store log");
+    let _log = store_log_lock().lock().unwrap_or_else(PoisonError::into_inner);
     tracing::callsite::rebuild_interest_cache();
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join("validators.toml");
@@ -248,7 +248,7 @@ fn capture_startup(body: impl FnOnce()) -> String {
         .with_ansi(false)
         .with_writer(move || LogBuf(Arc::clone(&writer)))
         .finish();
-    let _log = store_log_lock().lock().expect("store log");
+    let _log = store_log_lock().lock().unwrap_or_else(PoisonError::into_inner);
     tracing::subscriber::with_default(subscriber, || {
         tracing::callsite::rebuild_interest_cache();
         body();

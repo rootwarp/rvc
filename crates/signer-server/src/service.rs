@@ -51,10 +51,10 @@ use crate::audit;
 use crate::backend::signer_adapter::SigningBackendAsSigner;
 use crate::backend::{SigningBackend, SigningBackendError};
 use crate::grpc_common::{
-    decode_attestation, decode_attestation_data, decode_beacon_block, decode_beacon_block_header,
-    decode_blinded_beacon_block, decode_fork_info, decode_sync_committee_contribution,
-    root_duty_plan, validate_pubkey, validate_root32, validate_selection_proof,
-    validate_transport_fork_id,
+    block_body_layout, decode_attestation, decode_attestation_data, decode_beacon_block,
+    decode_beacon_block_header, decode_blinded_beacon_block, decode_fork_info,
+    decode_sync_committee_contribution, root_duty_plan, validate_pubkey, validate_root32,
+    validate_selection_proof, validate_transport_fork_id,
 };
 use crate::metrics::{grpc_sign_type, SignerMetrics};
 use crate::sign_plan::{
@@ -505,9 +505,11 @@ impl SignerServiceV2 for SignerServiceImpl {
             Span::current().record("slot", slot);
 
             // SEC-6c: typed body leaf — malformed Electra body SSZ must error, not panic.
-            let object_root = block.try_tree_hash_root().map_err(|e| {
-                Status::invalid_argument(format!("invalid block body for tree_hash_root: {e}"))
-            })?;
+            let object_root = block
+                .try_tree_hash_root_for_layout(block_body_layout(r.fork_id)?)
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid block body for tree_hash_root: {e}"))
+                })?;
             let plan = plan_sign(&PlanInput::Block {
                 object_root: object_root.0,
                 slot,
@@ -569,11 +571,13 @@ impl SignerServiceV2 for SignerServiceImpl {
             let slot = block.slot;
             Span::current().record("slot", slot);
 
-            let object_root = block.try_tree_hash_root().map_err(|e| {
-                Status::invalid_argument(format!(
-                    "invalid blinded block body for tree_hash_root: {e}"
-                ))
-            })?;
+            let object_root = block
+                .try_tree_hash_root_for_layout(block_body_layout(r.fork_id)?)
+                .map_err(|e| {
+                    Status::invalid_argument(format!(
+                        "invalid blinded block body for tree_hash_root: {e}"
+                    ))
+                })?;
             let plan = plan_sign(&PlanInput::Block {
                 object_root: object_root.0,
                 slot,
@@ -1448,7 +1452,7 @@ mod tests {
             proposer_index: 1,
             parent_root: [0x11; 32],
             state_root: [0x22; 32],
-            body: eth_types::external_vector_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_deneb_body().as_ssz_bytes(),
         };
         encode_beacon_block_ssz(&block, 4)
     }
@@ -1481,6 +1485,53 @@ mod tests {
         });
         let resp = svc.sign_beacon_block(req).await.unwrap();
         assert_eq!(resp.into_inner().signature.len(), 96);
+    }
+
+    /// `fork_id` 4 is Deneb, 5 Electra, 6 Fulu. A body in another fork's layout,
+    /// a fork with no layout, and an unknown fork are rejected.
+    #[tokio::test]
+    async fn sign_block_decodes_the_body_with_the_layout_of_its_fork_id() {
+        use eth_types::{encode_beacon_block_ssz, encode_blinded_beacon_block_ssz};
+        let deneb = (
+            encode_beacon_block_ssz(&eth_types::external_vector_deneb_block(), 4),
+            encode_blinded_beacon_block_ssz(&eth_types::external_vector_deneb_blinded_block(), 4),
+        );
+        let electra = (
+            encode_beacon_block_ssz(&eth_types::external_vector_electra_block(), 5),
+            encode_blinded_beacon_block_ssz(&eth_types::external_vector_electra_blinded_block(), 5),
+        );
+        for (fork_id, (block_ssz, blinded_ssz), signs) in [
+            (4, &deneb, true),
+            (5, &electra, true),
+            (6, &electra, true),
+            (4, &electra, false),
+            (5, &deneb, false),
+            (6, &deneb, false),
+            (3, &deneb, false),
+            (3, &electra, false),
+            (7, &electra, false),
+            (8, &electra, false),
+        ] {
+            let full = make_service_v2(MockBackend::with_test_key())
+                .sign_beacon_block(Request::new(SignBeaconBlockRequest {
+                    pubkey: test_pubkey_bytes().to_vec(),
+                    fork_info: Some(sample_fork_info()),
+                    block_ssz: block_ssz.clone(),
+                    fork_id,
+                }))
+                .await;
+            let blinded = make_service_v2(MockBackend::with_test_key())
+                .sign_blinded_beacon_block(Request::new(SignBlindedBeaconBlockRequest {
+                    pubkey: test_pubkey_bytes().to_vec(),
+                    fork_info: Some(sample_fork_info()),
+                    block_ssz: blinded_ssz.clone(),
+                    fork_id,
+                }))
+                .await;
+            let want = if signs { None } else { Some(tonic::Code::InvalidArgument) };
+            assert_eq!(full.err().map(|e| e.code()), want, "full block, fork_id {fork_id}");
+            assert_eq!(blinded.err().map(|e| e.code()), want, "blinded block, fork_id {fork_id}");
+        }
     }
 
     #[tokio::test]
@@ -1617,7 +1668,7 @@ mod tests {
             proposer_index: 1,
             parent_root: [0x33; 32],
             state_root: [0x44; 32],
-            body: eth_types::external_vector_blinded_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_blinded_deneb_body().as_ssz_bytes(),
         };
         let ssz = encode_blinded_beacon_block_ssz(&blinded, 4);
 
@@ -1974,7 +2025,7 @@ mod tests {
             proposer_index: 1,
             parent_root: [0x33; 32],
             state_root: [0x44; 32],
-            body: eth_types::external_vector_blinded_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_blinded_deneb_body().as_ssz_bytes(),
         };
         svc.sign_blinded_beacon_block(Request::new(SignBlindedBeaconBlockRequest {
             pubkey: pubkey.to_vec(),

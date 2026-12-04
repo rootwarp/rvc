@@ -358,6 +358,8 @@ impl ProduceBlockResponse {
     }
 
     fn decode_v4_json(&self) -> Result<ProduceBlockV4Body, BeaconError> {
+        eth_types::block_object(&self.data)
+            .map_err(|err| BeaconError::ParseError(err.to_string()))?;
         let is_contents = json_is_gloas_block_contents(&self.data);
         match (self.payload_included, is_contents) {
             (true, true) => {
@@ -2384,6 +2386,27 @@ mod tests {
                 assert!(msg.contains("BlockContents"), "{msg}");
             }
             other => panic!("expected ParseError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_v4_json_rejects_a_document_without_exactly_one_block_object() {
+        let mut hybrid_contents = sample_block_contents_json();
+        hybrid_contents["slot"] = serde_json::json!("7");
+        let mut hybrid_block = sample_beacon_block_json();
+        hybrid_block["block"] = sample_beacon_block_json();
+        let mut string_block = sample_block_contents_json();
+        string_block["block"] = serde_json::json!("0x");
+        for (data, payload_included, reason) in [
+            (hybrid_contents, true, eth_types::BlockObjectError::Hybrid),
+            (hybrid_block, false, eth_types::BlockObjectError::Hybrid),
+            (string_block, true, eth_types::BlockObjectError::NotAnObject),
+            (serde_json::json!([]), false, eth_types::BlockObjectError::NotAnObject),
+            (serde_json::Value::Null, true, eth_types::BlockObjectError::NotAnObject),
+        ] {
+            let shown = data.to_string();
+            let err = produce_json(data, payload_included).decode_v4_body().expect_err(&shown);
+            assert!(err.to_string().contains(&reason.to_string()), "{shown}: {err}");
         }
     }
 

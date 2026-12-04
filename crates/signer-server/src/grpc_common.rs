@@ -21,8 +21,8 @@ use eth_types::{
     decode_beacon_block_ssz as eth_decode_beacon_block_ssz,
     decode_blinded_beacon_block_ssz as eth_decode_blinded_beacon_block_ssz,
     decode_sync_committee_contribution_ssz as eth_decode_sync_committee_contribution_ssz,
-    Attestation, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock, Checkpoint,
-    ForkName, SszDecodeError, SyncCommitteeContribution,
+    Attestation, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock,
+    BodyForkLayout, Checkpoint, ForkName, SszDecodeError, SyncCommitteeContribution,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -89,6 +89,17 @@ pub fn validate_root32(bytes: &[u8], field_name: &str) -> Result<[u8; 32], Statu
 #[allow(clippy::result_large_err)]
 pub fn validate_transport_fork_id(fork_id: u32) -> Result<ForkName, Status> {
     ForkName::try_from(fork_id).map_err(|e| Status::invalid_argument(e.to_string()))
+}
+
+/// Body layout of the fork that a block signing request names.
+///
+/// An unknown fork, and a fork before Deneb, are rejected. Gloas has a layout
+/// with no decoder, so its body root is an error.
+#[allow(clippy::result_large_err)]
+pub fn block_body_layout(fork_id: u32) -> Result<BodyForkLayout, Status> {
+    validate_transport_fork_id(fork_id)?.body_layout().ok_or_else(|| {
+        Status::invalid_argument(format!("fork_id {fork_id} has no supported block body layout"))
+    })
 }
 
 /// Convert a `SszDecodeError` to a gRPC `Status::invalid_argument`.

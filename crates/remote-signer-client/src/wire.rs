@@ -9,13 +9,13 @@
 use std::time::Duration;
 
 use eth_types::{
-    blinded_body_tree_hash_root, body_tree_hash_root, AggregateAndProof, AttestationData,
-    BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock, BuilderRequestAuth, ContributionAndProof,
-    Epoch, Fork, ForkName, PayloadAttestationData, ProposerPreferences, Root, Slot,
-    SyncCommitteeMessage, ValidatorRegistrationV1, VoluntaryExit, DOMAIN_AGGREGATE_AND_PROOF,
-    DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER,
-    DOMAIN_BUILDER_REQUEST_AUTH, DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PROPOSER_PREFERENCES,
-    DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SYNC_COMMITTEE,
+    blinded_body_tree_hash_root_for_layout, body_tree_hash_root_for_layout, AggregateAndProof,
+    AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock, BodyForkLayout,
+    BuilderRequestAuth, ContributionAndProof, Epoch, Fork, ForkName, PayloadAttestationData,
+    ProposerPreferences, Root, Slot, SyncCommitteeMessage, ValidatorRegistrationV1, VoluntaryExit,
+    DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER,
+    DOMAIN_BEACON_PROPOSER, DOMAIN_BUILDER_REQUEST_AUTH, DOMAIN_CONTRIBUTION_AND_PROOF,
+    DOMAIN_PROPOSER_PREFERENCES, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SYNC_COMMITTEE,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, DOMAIN_VOLUNTARY_EXIT,
 };
 // Re-export wire types under the historical crypto names (stable public paths).
@@ -103,10 +103,21 @@ fn http_wire_fork_name(
     Ok(ctx.fork_name)
 }
 
-fn header_from_beacon_block(block: &BeaconBlock) -> Result<BeaconBlockHeader, SigningError> {
-    let body_root = body_tree_hash_root(&block.body).map_err(|e| {
-        SigningError::RemoteSignerError(format!("invalid beacon block body for BLOCK_V2: {e}"))
-    })?;
+/// Body layout of `fork`. A fork before Deneb has none and is not signed.
+fn body_layout(fork: ForkName) -> Result<BodyForkLayout, SigningError> {
+    fork.body_layout().ok_or_else(|| {
+        SigningError::LocalRejected(format!("BLOCK_V2 has no body layout for {}", fork.as_ref()))
+    })
+}
+
+fn header_from_beacon_block(
+    block: &BeaconBlock,
+    fork: ForkName,
+) -> Result<BeaconBlockHeader, SigningError> {
+    let body_root =
+        body_tree_hash_root_for_layout(&block.body, body_layout(fork)?).map_err(|e| {
+            SigningError::RemoteSignerError(format!("invalid beacon block body for BLOCK_V2: {e}"))
+        })?;
     Ok(BeaconBlockHeader {
         slot: block.slot,
         proposer_index: block.proposer_index,
@@ -118,10 +129,12 @@ fn header_from_beacon_block(block: &BeaconBlock) -> Result<BeaconBlockHeader, Si
 
 fn header_from_blinded_block(
     block: &BlindedBeaconBlock,
+    fork: ForkName,
 ) -> Result<BeaconBlockHeader, SigningError> {
-    let body_root = blinded_body_tree_hash_root(&block.body).map_err(|e| {
-        SigningError::RemoteSignerError(format!("invalid blinded block body for BLOCK_V2: {e}"))
-    })?;
+    let body_root = blinded_body_tree_hash_root_for_layout(&block.body, body_layout(fork)?)
+        .map_err(|e| {
+            SigningError::RemoteSignerError(format!("invalid blinded block body for BLOCK_V2: {e}"))
+        })?;
     Ok(BeaconBlockHeader {
         slot: block.slot,
         proposer_index: block.proposer_index,
@@ -137,7 +150,7 @@ pub fn build_block_v2_request(
     ctx: &SignContext,
 ) -> Result<(SignRequest, Root), SigningError> {
     let version = http_wire_fork_name(ctx, "BLOCK_V2")?;
-    let header = header_from_beacon_block(block)?;
+    let header = header_from_beacon_block(block, version)?;
     let signing_root = signing_root_with_fork_version(
         &header,
         DOMAIN_BEACON_PROPOSER,
@@ -160,7 +173,7 @@ pub fn build_blinded_block_v2_request(
     ctx: &SignContext,
 ) -> Result<(SignRequest, Root), SigningError> {
     let version = http_wire_fork_name(ctx, "BLOCK_V2")?;
-    let header = header_from_blinded_block(block)?;
+    let header = header_from_blinded_block(block, version)?;
     let signing_root = signing_root_with_fork_version(
         &header,
         DOMAIN_BEACON_PROPOSER,
@@ -543,7 +556,7 @@ mod tests {
                 proposer_index: 12_345,
                 parent_root: [0xaa; 32],
                 state_root: [0xbb; 32],
-                body: eth_types::external_vector_electra_block().body.clone(),
+                body: eth_types::external_vector_deneb_block().body,
             };
             let (req, root) = build_block_v2_request(&block, &ctx).expect("BLOCK_V2");
             v.push(("BLOCK_V2", req, root));
@@ -683,7 +696,7 @@ mod tests {
             proposer_index: 12_345,
             parent_root: [0xaa; 32],
             state_root: [0xbb; 32],
-            body: eth_types::external_vector_electra_block().body.clone(),
+            body: eth_types::external_vector_deneb_block().body,
         };
         let (req, signing_root) = build_block_v2_request(&block, &ctx).expect("build BLOCK_V2");
         let body = req.to_json_value().expect("serialize");
@@ -796,6 +809,37 @@ mod tests {
     fn unhashable_block_body() -> Vec<u8> {
         // Not valid Deneb/Electra SSZ: hashing first would be RemoteSignerError.
         vec![0xff; 8]
+    }
+
+    #[test]
+    fn block_v2_hashes_the_body_with_the_layout_of_the_context_fork() {
+        let sk = SecretKey::generate();
+        let deneb = (
+            eth_types::external_vector_deneb_block(),
+            eth_types::external_vector_deneb_blinded_block(),
+        );
+        let electra = (
+            eth_types::external_vector_electra_block(),
+            eth_types::external_vector_electra_blinded_block(),
+        );
+        for (fork_name, (block, blinded), builds) in [
+            (ForkName::Deneb, &deneb, true),
+            (ForkName::Electra, &electra, true),
+            (ForkName::Fulu, &electra, true),
+            (ForkName::Deneb, &electra, false),
+            (ForkName::Electra, &deneb, false),
+            (ForkName::Fulu, &deneb, false),
+            (ForkName::Capella, &deneb, false),
+            (ForkName::Capella, &electra, false),
+        ] {
+            let ctx = SignContext { fork_name, ..test_ctx(&sk) };
+            assert_eq!(build_block_v2_request(block, &ctx).is_ok(), builds, "{fork_name:?}");
+            assert_eq!(
+                build_blinded_block_v2_request(blinded, &ctx).is_ok(),
+                builds,
+                "blinded {fork_name:?}"
+            );
+        }
     }
 
     #[test]

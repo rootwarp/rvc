@@ -75,7 +75,7 @@ fn sample_block_ssz(slot: u64) -> Vec<u8> {
         proposer_index: 1,
         parent_root: [0x11; 32],
         state_root: [0x22; 32],
-        body: eth_types::external_vector_electra_body().as_ssz_bytes(),
+        body: eth_types::external_vector_deneb_body().as_ssz_bytes(),
     };
     encode_beacon_block_ssz(&block, 4)
 }

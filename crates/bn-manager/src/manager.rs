@@ -2952,6 +2952,12 @@ fn fallback_attempt_bound(
     }
 }
 
+/// The only hard check without a duty: a hybrid or non-object JSON document is
+/// unreadable, as it is for a duty.
+fn names_one_block(block: &ProduceBlockResponse) -> bool {
+    block.is_ssz || eth_types::block_object(&block.data).is_ok()
+}
+
 fn produce_best_select(
     checks: Option<BlockDutyChecks>,
     policy: FeeRecipientPolicy,
@@ -2961,7 +2967,7 @@ fn produce_best_select(
     let accept_checks = checks;
     let accept: Pred<ProduceBlockResponse> = Arc::new(move |block| match accept_checks.as_ref() {
         Some(checks) => block_passes_duty(block, checks, policy),
-        None => true,
+        None => names_one_block(block),
     });
     let hand_checks = checks;
     let in_hand: Pred<ProduceBlockResponse> = Arc::new(move |block| match hand_checks.as_ref() {
@@ -2996,7 +3002,7 @@ fn produce_best_select(
             Some(checks) => hard_reject_reason(block, checks, policy)
                 .map(hard_reject_label)
                 .unwrap_or("fallback_parent"),
-            None => "fallback_parent",
+            None => hard_reject_label(HardReject::Unreadable),
         });
     BestSelect {
         pick_best,
@@ -8830,7 +8836,10 @@ mod tests {
             shape: ShapeConstraint::Any,
         };
 
-        async fn ranked(body: &str, duty: ProduceDuty) -> Result<Vec<RankedBlock>, BeaconError> {
+        async fn ranked(
+            body: &str,
+            duty: Option<ProduceDuty>,
+        ) -> Result<Vec<RankedBlock>, BeaconError> {
             let bn = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/eth/v3/validator/blocks/1"))
@@ -8851,19 +8860,24 @@ mod tests {
                     ..OperationTimeouts::default()
                 });
             set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
-            manager.produce_block_v3_ranked_by(1, "0xrandao", None, None, Some(duty), None).await
+            manager.produce_block_v3_ranked_by(1, "0xrandao", None, None, duty, None).await
         }
 
-        let conforming = ranked(&contents, duty).await.expect("BlockContents is one shape");
-        assert_eq!(conforming.len(), 1, "a nested block with no top-level fields is readable");
+        for duty in [Some(duty), None] {
+            let conforming = ranked(&contents, duty).await.expect("BlockContents is one shape");
+            assert_eq!(conforming.len(), 1, "a nested block with no top-level fields is readable");
 
-        let err = ranked(&hybrid, duty).await.expect_err("hybrid must be a hard reject");
-        let msg = err.to_string();
-        assert!(
-            matches!(err, BeaconError::Produce(beacon::ProduceError::AllCandidatesRejected { .. })),
-            "hybrid must be dropped before ranking, got {err:?}"
-        );
-        assert!(msg.contains("unreadable"), "hybrid must name the reject reason, got {err:?}");
+            let err = ranked(&hybrid, duty).await.expect_err("hybrid must be a hard reject");
+            let msg = err.to_string();
+            assert!(
+                matches!(
+                    err,
+                    BeaconError::Produce(beacon::ProduceError::AllCandidatesRejected { .. })
+                ),
+                "hybrid must be dropped before ranking, got {err:?}"
+            );
+            assert!(msg.contains("unreadable"), "hybrid must name the reject reason, got {err:?}");
+        }
     }
 
     /// A missing fee recipient is preferred only before Bellatrix. From
