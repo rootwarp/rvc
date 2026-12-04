@@ -1,7 +1,7 @@
 # Gloas operator upgrade
 
-What to set before pointing rvc at a Gloas-scheduled network, and what is still
-unknown because the live-gated legs have not run.
+What to set before pointing rvc at a Gloas-scheduled network, how to roll back,
+and what is still unknown.
 
 Linked from [running-guide.md](running-guide.md) (Configuration File). Dispatch
 sites and the add-a-fork checklist live in [forks.md](forks.md). The class
@@ -166,42 +166,25 @@ file onto a live net.
 
 ## Rollback
 
-Issues 7.8, 7.9, and 7.10 were not run in this execution (live-gated; skipped).
-There is no rehearsal evidence for a rollback window. Do not treat the
-paragraphs below as a completed 7.10 report.
+The rehearsal on a local test chain is done (#329). Its report is
+`plan/glamsterdam-2026-09-05/devnet/rollback-rehearsal.md`. It has the steps of
+a rollback and the limits of the test.
 
-Intended report paths, not yet written (un-backticked so docs-freshness does
-not require files that do not exist):
+- **Before and after the activation, `v0.9.0` works.** It loses about two thirds
+  of the sync committee messages, because it has the defect #1107.
+- **`v0.7.0` is not a rollback target.** Before the activation it proposes no
+  block. After the activation it does not start, and its exit code is 1.
+- **`--allow-unsupported-fork` is not a rollback workaround.** With it, the
+  beacon node refuses the signatures of the old release.
+- **Keep the slashing database.** Start the old release with the same file, and
+  never run two instances with the same keys.
 
-- 7.8 local-keys soak: plan/glamsterdam-2026-09-05/devnet/run-local-keys.md (#327)
-- 7.9 remote-signer / DVT soak: plan/glamsterdam-2026-09-05/devnet/run-remote-signer.md (#328)
-- 7.10 rollback rehearsal: plan/glamsterdam-2026-09-05/devnet/rollback-rehearsal.md (#329)
+`v0.8.0` was not tested.
 
-Those three stay open blockers until a reachable Glamsterdam devnet exists and
-the reports land. Merge this note without them.
+These legs are still open:
 
-### Code-backed behaviour (not rehearsal)
-
-These are startup/signing rules in this tree, not observations from 7.10:
-
-- An unknown head fork version is fatal (exit 13,
-  `crates/rvc/src/startup.rs` `EXIT_UNSUPPORTED_FORK_VERSION` /
-  `check_fork_compatibility`). A pre-Gloas binary that does not list the
-  Gloas version in its known-versions array is designed to refuse a Gloas
-  head rather than sign with the wrong domain.
-- `--allow-unsupported-fork` is **not** a rollback workaround. It is a
-  testnet/experimental opt-out of SEC-9. Using it to keep an old binary
-  alive against a Gloas head would skip the fail-closed gate and can
-  produce invalid signatures. Two-source Gloas reconciliation is a separate
-  gate and has no opt-out.
-- This initiative does not change the slashing-DB schema or EIP-3076
-  interchange. That is why a same-file open on an older binary is *expected*
-  to work; 7.10 has not proven it.
-
-Until 7.10 writes the rehearsal report, no supported rollback window and no
-point of no return are claimed. The designed boundary is Gloas activation of
-the connected head: before that, a pre-Gloas binary still sees a known fork
-version; after that, it is designed to exit 13.
+- Local keys, 100 epochs after the activation (#327)
+- Remote signer and DVT (#328)
 
 ---
 
@@ -224,8 +207,8 @@ Consequences:
 - PTC (`PAYLOAD_ATTESTATION`) and proposer preferences may run over either
   transport on `rvc-signer`. That is not a Web3Signer capability claim.
 - A signer that lags the Gloas types is a fail-closed rejection (named type /
-  version), not a silent fallback. 7.9 was supposed to record that on a live
-  DVT cluster; it has not run (see Rollback).
+  version), not a silent fallback. The live DVT run that must show this is still
+  open (#328).
 
 If you need remote signing on a Gloas-scheduled network, run `rvc-signer` at
 the same commit as the validator client. There is no third-party version
