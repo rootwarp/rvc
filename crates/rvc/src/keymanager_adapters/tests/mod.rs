@@ -107,6 +107,7 @@ struct RemoteAndKeystore {
     remote: Arc<RemoteKeyManagerAdapter>,
     lifecycle: Arc<keymanager_api::DoppelgangerLifecycle>,
     pubkey_map: PubkeyMap,
+    store: Arc<ValidatorStore>,
     keystore_dir: TempDir,
     _validators_dir: TempDir,
 }
@@ -169,7 +170,7 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
     let lifecycle = Arc::new(keymanager_api::DoppelgangerLifecycle::new(
         std::time::Duration::from_secs(768),
         monitor,
-        Arc::new(ValidatorManagerAdapter::new(store)),
+        Arc::new(ValidatorManagerAdapter::new(Arc::clone(&store))),
     ));
 
     RemoteAndKeystore {
@@ -181,6 +182,7 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
         remote,
         lifecycle,
         pubkey_map,
+        store,
         keystore_dir,
         _validators_dir: validators_dir,
     }
@@ -196,6 +198,7 @@ pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 mod config;
+mod delete_import_race;
 mod delete_quiesce;
 mod denylist;
 mod exit;

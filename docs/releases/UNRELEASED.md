@@ -441,3 +441,7 @@ This replaces the statement in the v0.9.0 notes, section "Full blocks and one JS
 rvc-signer and the Web3Signer client decoded a block body as Electra, and then as Deneb if that failed. They now use only the layout of the fork: `fork_id` in a gRPC or DVT request, and the active fork for a `BLOCK_V2` request. A body in the layout of another fork, a fork before Deneb, and an unknown `fork_id` are rejected before the slashing check and the signature. rvc sends the correct `fork_id`. A different gRPC client that sends a `fork_id` that does not agree with the block body now gets `InvalidArgument` (#744).
 
 The validator client does the same check before it signs a block with a local key or a gRPC key. If the body does not have the layout of the active fork, rvc does not sign the block and does not write a slashing protection record (#1086).
+
+## Keymanager: a key that is deleted at the end of its import stays deleted
+
+If a DELETE removed a key just after its import finished, rvc could start the doppelganger window of the deleted key. A deleted keystore then also got a validator row again. If the key signed on a second client, rvc could report a false doppelganger detection and stop with exit 12. Now rvc starts the window only if the key is still loaded. This applies to keystores and to remote keys.

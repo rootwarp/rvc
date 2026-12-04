@@ -22,8 +22,9 @@
 //!   future resolves).
 //!
 //! The protected paths take the locks in that order:
-//! - **import** ([`Self::on_import`]): holds the lock across `add_validator`
-//!   (Local only) + `start_monitoring` + cancel-token insert (PRD §KM-2 (a)+(b)).
+//! - **import** ([`Self::on_import`]): holds the lock across the [`KeyLoaded`]
+//!   check + `add_validator` (Local only) + `start_monitoring` + cancel-token
+//!   insert (PRD §KM-2 (a)+(b)).
 //! - **arming**: `spawn_enable_task` is the only place that inserts a cancel
 //!   token and spawns the enable task. Import, the boot re-arm
 //!   ([`DoppelgangerLifecycle::rearm_persisted_hold`]) and an early wake call it
@@ -105,6 +106,11 @@ pub enum ImportKind {
     Remote,
 }
 
+/// `true` while the key manager of that [`ImportKind`] holds the pubkey.
+///
+/// Runs under `state_lock`, so it must not take that lock.
+pub type KeyLoaded = Arc<dyn Fn(&Pubkey, ImportKind) -> bool + Send + Sync>;
+
 thread_local! {
     /// This thread already holds [`DoppelgangerLifecycle::state_lock`].
     /// A disable hook invoked from under that lock must not lock it again.
@@ -131,6 +137,8 @@ pub struct DoppelgangerLifecycle {
     validator_manager: Arc<dyn ValidatorManager>,
     signing_quiesce: Arc<dyn SigningQuiesce>,
     quiesce_timeout: Duration,
+    /// `None`: [`Self::on_import`] registers every key.
+    key_loaded: Option<KeyLoaded>,
     /// Runs after the hold check and before the enable write. Must not take
     /// `state_lock`. Test builds only.
     #[cfg(test)]
@@ -155,6 +163,7 @@ impl DoppelgangerLifecycle {
             validator_manager,
             signing_quiesce: Arc::new(NoopSigningQuiesce),
             quiesce_timeout: DEFAULT_DELETE_QUIESCE_TIMEOUT,
+            key_loaded: None,
             #[cfg(test)]
             before_enable_write: Mutex::new(None),
         }
@@ -185,6 +194,13 @@ impl DoppelgangerLifecycle {
     ) -> Self {
         self.signing_quiesce = quiesce;
         self.quiesce_timeout = timeout;
+        self
+    }
+
+    /// Make [`Self::on_import`] skip a key that `key_loaded` does not report.
+    #[must_use]
+    pub fn with_key_loaded(mut self, key_loaded: KeyLoaded) -> Self {
+        self.key_loaded = Some(key_loaded);
         self
     }
 
@@ -264,12 +280,24 @@ impl DoppelgangerLifecycle {
     /// Acquires the KM-2 state lock.  Local imports call
     /// [`ValidatorManager::add_validator`]`(pubkey, false)`; remote imports skip
     /// that and only join the monitor + cancel-token path.
+    ///
+    /// A DELETE can remove the key after the import and before this call. The
+    /// call then does nothing. [`Self::on_delete`] removes a key under the same
+    /// lock, so the key cannot go away between the check and the registration.
     pub fn on_import(self: &Arc<Self>, pubkey: Pubkey, kind: ImportKind) -> Result<(), String> {
         #[cfg(test)]
         if FAIL_NEXT_IMPORT.with(|cell| cell.replace(false)) {
             return Err("injected import failure".into());
         }
         let _guard = self.lock_state();
+
+        if self.key_loaded.as_ref().is_some_and(|loaded| !loaded(&pubkey, kind)) {
+            info!(
+                pubkey = %TruncatedPubkey::new(&format!("0x{}", hex::encode(pubkey))),
+                "imported key was deleted before its doppelganger window started"
+            );
+            return Ok(());
+        }
 
         if kind == ImportKind::Local {
             let until = std::time::SystemTime::now()
@@ -716,6 +744,25 @@ mod tests {
             life.current_cancel_token(&pk).is_some(),
             "remote import must register a cancel token like local"
         );
+    }
+
+    /// A DELETE removes the key under `state_lock`, so a check outside that lock
+    /// can pass just before the key goes away.
+    #[tokio::test]
+    async fn import_checks_the_loaded_key_under_the_state_lock() {
+        let life = Arc::new(
+            DoppelgangerLifecycle::new(
+                Duration::from_secs(60),
+                Arc::new(PendingSetMonitor::new()),
+                Arc::new(SpyValidatorManager::new()),
+            )
+            .with_key_loaded(Arc::new(|_, _| STATE_LOCK_HELD.with(|held| held.get()))),
+        );
+        let pk = test_pubkey(1);
+
+        life.on_import(pk, ImportKind::Local).expect("import");
+
+        assert!(life.current_cancel_token(&pk).is_some(), "the check ran without state_lock");
     }
 
     #[tokio::test]

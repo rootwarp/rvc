@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::auth;
 use crate::handlers::{self, AppState};
-use crate::lifecycle::DoppelgangerLifecycle;
+use crate::lifecycle::{DoppelgangerLifecycle, ImportKind};
 use crate::traits::{
     DoppelgangerMonitor, KeystoreManager, RemoteKeyManager, SigningQuiesce, SlashingProtection,
     ValidatorConfigManager, ValidatorManager, VoluntaryExitManager,
@@ -82,11 +82,17 @@ pub struct KeymanagerServer {
 impl KeymanagerServer {
     pub fn new(deps: KeymanagerDeps, settings: KeymanagerSettings) -> Self {
         let validator_manager = deps.validator_manager;
+        let keystores = Arc::clone(&deps.keystore_manager);
+        let remote_keys = Arc::clone(&deps.remote_key_manager);
         let mut doppelganger = DoppelgangerLifecycle::new(
             settings.doppelganger_window,
             deps.doppelganger_monitor,
             Arc::clone(&validator_manager),
-        );
+        )
+        .with_key_loaded(Arc::new(move |pubkey, kind| match kind {
+            ImportKind::Local => keystores.has_key(pubkey),
+            ImportKind::Remote => remote_keys.has_remote_key(pubkey),
+        }));
         if let Some(quiesce) = deps.signing_quiesce {
             doppelganger = doppelganger
                 .with_signing_quiesce(quiesce, crate::lifecycle::DEFAULT_DELETE_QUIESCE_TIMEOUT);
