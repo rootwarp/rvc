@@ -5,6 +5,7 @@
 //! smaller than a consensus blob; the decoder copies it byte-for-byte.
 
 use beacon::ssz_deser::{
+    deserialize_beacon_block_from_ssz, deserialize_blinded_beacon_block_from_ssz,
     deserialize_block_contents_ssz, deserialize_gloas_block_contents,
     encode_signed_envelope_contents, serialize_signed_beacon_block_ssz,
     serialize_signed_block_contents_ssz, SszBlockFormat,
@@ -109,12 +110,12 @@ fn serialize_signed_block_contents_round_trips() {
 #[test]
 fn block_contents_split_rejects_offsets_outside_the_buffer() {
     let mut precedes = vec![0u8; 32];
-    precedes[0..4].copy_from_slice(&20u32.to_le_bytes());
-    precedes[4..8].copy_from_slice(&16u32.to_le_bytes());
+    precedes[0..4].copy_from_slice(&12u32.to_le_bytes());
+    precedes[4..8].copy_from_slice(&8u32.to_le_bytes());
     precedes[8..12].copy_from_slice(&24u32.to_le_bytes());
     let err = deserialize_block_contents_ssz(&precedes, SszBlockFormat::BlockContents).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("kzg_proofs offset 16 precedes block offset 20"), "{msg}");
+    assert!(msg.contains("kzg_proofs offset 8 precedes block offset 12"), "{msg}");
 
     let mut exceeds = vec![0u8; 12];
     exceeds[0..4].copy_from_slice(&12u32.to_le_bytes());
@@ -137,6 +138,68 @@ fn block_contents_split_rejects_offsets_outside_the_buffer() {
     let err = deserialize_block_contents_ssz(DENEB_BLOCK_CONTENTS, SszBlockFormat::BeaconBlock)
         .unwrap_err();
     assert!(err.to_string().contains("requires BlockContents format"), "{err}");
+}
+
+/// `bytes` with four zero bytes at `at`, and four added to each listed offset.
+fn with_gap(bytes: &[u8], at: usize, offsets: &[usize]) -> Vec<u8> {
+    const GAP: usize = 4;
+    let mut out = bytes.to_vec();
+    for &offset in offsets {
+        let moved = (le_u32(bytes, offset) + GAP) as u32;
+        out[offset..offset + 4].copy_from_slice(&moved.to_le_bytes());
+    }
+    out.splice(at..at, [0u8; GAP]);
+    out
+}
+
+/// SSZ has no gap between the fixed part and the first variable field. A strict
+/// beacon node rejects the signed block if rvc keeps the gap bytes.
+#[test]
+fn a_gap_after_a_fixed_part_is_rejected() {
+    let contents = SszBlockFormat::BlockContents;
+    for bytes in [DENEB_BLOCK_CONTENTS, ELECTRA_BLOCK_CONTENTS, FULU_BLOCK_CONTENTS] {
+        let block = &bytes[12..le_u32(bytes, 4)];
+        assert!(deserialize_beacon_block_from_ssz(bytes, contents).is_ok());
+        assert!(deserialize_beacon_block_from_ssz(block, SszBlockFormat::BeaconBlock).is_ok());
+
+        let before_block = with_gap(bytes, 12, &[0, 4, 8]);
+        let before_body = with_gap(bytes, 12 + 84, &[4, 8, 12 + 80]);
+        for (gapped, reason) in [
+            (before_block, "block offset 16, expected 12"),
+            (before_body, "body offset 88, expected 84"),
+        ] {
+            let split = deserialize_block_contents_ssz(&gapped, contents).expect_err(reason);
+            assert!(split.to_string().contains(reason), "{split}");
+            let block = deserialize_beacon_block_from_ssz(&gapped, contents).expect_err(reason);
+            assert!(block.to_string().contains(reason), "{block}");
+        }
+
+        let bare = with_gap(block, 84, &[80]);
+        let reason = "body offset 88, expected 84";
+        let err = deserialize_beacon_block_from_ssz(&bare, SszBlockFormat::BeaconBlock)
+            .expect_err(reason);
+        assert!(err.to_string().contains(reason), "{err}");
+        let err = deserialize_blinded_beacon_block_from_ssz(&bare, SszBlockFormat::BeaconBlock)
+            .expect_err(reason);
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[test]
+fn a_gap_after_the_gloas_fixed_parts_is_rejected() {
+    let block = beacon_block_ssz(77, 3, [0x11; 32], [0x22; 32], &[0xde, 0xad]);
+    let end = 16 + block.len() as u32;
+    let mut bytes: Vec<u8> = [16, end, end, end].iter().flat_map(|o| o.to_le_bytes()).collect();
+    bytes.extend_from_slice(&block);
+    assert!(deserialize_gloas_block_contents(&bytes).is_ok());
+
+    for (gapped, reason) in [
+        (with_gap(&bytes, 16, &[0, 4, 8, 12]), "block offset 20, expected 16"),
+        (with_gap(&bytes, 16 + 84, &[4, 8, 12, 16 + 80]), "body offset 88, expected 84"),
+    ] {
+        let err = deserialize_gloas_block_contents(&gapped).expect_err(reason);
+        assert!(err.to_string().contains(reason), "{err}");
+    }
 }
 
 #[test]

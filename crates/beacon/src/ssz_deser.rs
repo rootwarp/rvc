@@ -64,10 +64,9 @@ fn resolve_block_offset(bytes: &[u8], format: SszBlockFormat) -> Result<usize, B
             let offset =
                 u32::from_le_bytes(bytes[0..4].try_into().expect("slice length verified above"))
                     as usize;
-            if offset < BLOCK_CONTENTS_FIXED_LEN {
+            if offset != BLOCK_CONTENTS_FIXED_LEN {
                 return Err(BeaconError::ParseError(format!(
-                    "SSZ BlockContents block offset {} is inside the fixed portion (< {})",
-                    offset, BLOCK_CONTENTS_FIXED_LEN,
+                    "SSZ BlockContents block offset {offset}, expected {BLOCK_CONTENTS_FIXED_LEN} (end of the fixed portion)",
                 )));
             }
             Ok(offset)
@@ -233,22 +232,13 @@ fn deserialize_block_fields(
     let body_offset_rel =
         u32::from_le_bytes(b[80..84].try_into().expect("length verified")) as usize;
 
-    if body_offset_rel < BEACON_BLOCK_FIXED_LEN {
+    if body_offset_rel != BEACON_BLOCK_FIXED_LEN {
         return Err(BeaconError::ParseError(format!(
-            "SSZ BeaconBlock body offset {} is inside the fixed portion (< {})",
-            body_offset_rel, BEACON_BLOCK_FIXED_LEN,
+            "SSZ BeaconBlock body offset {body_offset_rel}, expected {BEACON_BLOCK_FIXED_LEN} (end of the fixed portion)",
         )));
     }
 
-    let body_start = block_offset + body_offset_rel;
-    if body_start > block_region_end {
-        return Err(BeaconError::ParseError(format!(
-            "SSZ BeaconBlock body offset {} points past end of block region ({})",
-            body_start, block_region_end,
-        )));
-    }
-
-    let body = bytes[body_start..block_region_end].to_vec();
+    let body = bytes[fixed_end..block_region_end].to_vec();
 
     Ok(BeaconBlock { slot, proposer_index, parent_root, state_root, body })
 }
@@ -313,9 +303,9 @@ pub fn deserialize_gloas_block_contents(
     let envelope_off = read_u32_le(bytes, 4)?;
     let kzg_off = read_u32_le(bytes, 8)?;
     let blobs_off = read_u32_le(bytes, 12)?;
-    if block_off < GLOAS_BLOCK_CONTENTS_FIXED_LEN {
+    if block_off != GLOAS_BLOCK_CONTENTS_FIXED_LEN {
         return Err(BeaconError::ParseError(format!(
-            "SSZ Gloas BlockContents block offset {block_off} is inside the fixed portion (< {GLOAS_BLOCK_CONTENTS_FIXED_LEN})"
+            "SSZ Gloas BlockContents block offset {block_off}, expected {GLOAS_BLOCK_CONTENTS_FIXED_LEN} (end of the fixed portion)"
         )));
     }
     if !(block_off <= envelope_off
