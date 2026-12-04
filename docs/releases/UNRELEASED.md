@@ -309,6 +309,12 @@ The items below give the correct text for parts of the v0.9.0 release notes that
 
    The same advice at the end of the paragraph that starts "A false positive is an outage for every validator this process runs." stays. That paragraph is about the running process, and the metrics server runs then.
 
+10. **#814: a missing `FULU_*` or `GLOAS_*` key.** Section: "Beacon-node admission compares the fork schedule". This v0.9.0 sentence is not exact:
+
+   > A missing `FULU_*` or `GLOAS_*` key means that the fork is not scheduled.
+
+   That is true only for `FULU_FORK_EPOCH` and `GLOAS_FORK_EPOCH`. If a node schedules the fork but has no `*_FORK_VERSION` key, startup fails. At a later re-check, the missing version alone does not revoke the node.
+
 ## W4.4 migration: changes and steps for operators
 
 These changes can stop a start, refuse a command, or change a log line or a metric that a script reads. Each item names the section above that describes it. The code of items 1 to 7 is already in v0.9.0. Their sections are under "Shipped in v0.9.0 without a release note".
@@ -445,3 +451,11 @@ The validator client does the same check before it signs a block with a local ke
 ## Keymanager: a key that is deleted at the end of its import stays deleted
 
 If a DELETE removed a key just after its import finished, rvc could start the doppelganger window of the deleted key. A deleted keystore then also got a validator row again. If the key signed on a second client, rvc could report a false doppelganger detection and stop with exit 12. Now rvc starts the window only if the key is still loaded. This applies to keystores and to remote keys.
+
+## Boot: the forks of a named network must match the preset
+
+On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs and fork versions that the beacon nodes agree on with built-in values, from Phase0 to Fulu. If one value differs, startup fails. The error names the fork, the beacon node value and the preset value. The `genesis_fork_version` of `/eth/v1/beacon/genesis` must also match the preset. Before, all beacon nodes could agree on a wrong schedule, and rvc signed with it. Gloas is not in the presets, and `[fork_schedule]` stays its local source.
+
+**Operators:** a devnet or a shadow fork must use `network = "custom"`. A custom network has no preset, and rvc accepts its forks as before.
+
+When a beacon node moves to a different chain, the log now names the genesis field that differs. Before, it could name the fork schedule and tell the operator to restart rvc.

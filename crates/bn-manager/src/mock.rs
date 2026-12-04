@@ -34,7 +34,7 @@ use crate::traits::{
 
 type Handler<A, R> = Arc<dyn Fn(A) -> Result<R, BeaconError> + Send + Sync>;
 
-/// Mainnet fork keys of `/eth/v1/config/spec` before Fulu, as JSON object
+/// Mainnet fork keys of `/eth/v1/config/spec` before Gloas, as JSON object
 /// members. Splice them into a spec body after the other keys.
 pub const MAINNET_FORK_SPEC_FIELDS: &str = concat!(
     r#""GENESIS_FORK_VERSION":"0x00000000","#,
@@ -42,8 +42,8 @@ pub const MAINNET_FORK_SPEC_FIELDS: &str = concat!(
     r#""BELLATRIX_FORK_EPOCH":"144896","BELLATRIX_FORK_VERSION":"0x02000000","#,
     r#""CAPELLA_FORK_EPOCH":"194048","CAPELLA_FORK_VERSION":"0x03000000","#,
     r#""DENEB_FORK_EPOCH":"269568","DENEB_FORK_VERSION":"0x04000000","#,
-    r#""ELECTRA_FORK_EPOCH":"364544","ELECTRA_FORK_VERSION":"0x05000000","#,
-    r#""FULU_FORK_EPOCH":"18446744073709551615","FULU_FORK_VERSION":"0x06000000","#,
+    r#""ELECTRA_FORK_EPOCH":"364032","ELECTRA_FORK_VERSION":"0x05000000","#,
+    r#""FULU_FORK_EPOCH":"411392","FULU_FORK_VERSION":"0x06000000","#,
     r#""GLOAS_FORK_EPOCH":"18446744073709551615","GLOAS_FORK_VERSION":"0x07000000""#,
 );
 

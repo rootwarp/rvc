@@ -3997,9 +3997,14 @@ fn check_fork_schedule(
     agreed: &ForkSchedule,
 ) -> Result<(), BeaconError> {
     if beacon::compare_fork_schedule(spec, agreed) == ForkScheduleAgreement::Mismatch {
-        return Err(BeaconError::ParseError("beacon nodes disagree on the fork schedule".into()));
+        return Err(disagreement(IdentityField::ForkSchedule));
     }
     Ok(())
+}
+
+fn disagreement(field: IdentityField) -> BeaconError {
+    let article = if field == IdentityField::ForkSchedule { "the " } else { "" };
+    BeaconError::ParseError(format!("beacon nodes disagree on {article}{field}"))
 }
 
 fn agree_hex(prev: Option<String>, next: &str, field: &str) -> Result<Option<String>, BeaconError> {
@@ -4238,7 +4243,7 @@ async fn admit_client(
         IdentityClass::Match => {}
         IdentityClass::Mismatch(field) => {
             revoke_at(admitted, generations, gates, revocation, commit, index);
-            return Err(BeaconError::ParseError(format!("beacon nodes disagree on {field}")));
+            return Err(disagreement(field));
         }
         IdentityClass::Transient => return Err(identity_evidence_error(spec, genesis)),
     }
@@ -11262,7 +11267,7 @@ mod tests {
         let second = MockServer::start().await;
         let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
         mount_identity(&first, &identity_spec("12000", "32"), &genesis).await;
-        mount_identity(&second, &identity_spec_with_fork("FULU_FORK_EPOCH", "411392"), &genesis)
+        mount_identity(&second, &identity_spec_with_fork("FULU_FORK_EPOCH", "411393"), &genesis)
             .await;
         let manager =
             BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager");
@@ -11338,7 +11343,7 @@ mod tests {
         use wiremock::MockServer;
         let slow = MockServer::start().await;
         let live = MockServer::start().await;
-        mount_spec_body(&slow, identity_spec_with_fork("FULU_FORK_EPOCH", "411392")).await;
+        mount_spec_body(&slow, identity_spec_with_fork("FULU_FORK_EPOCH", "411393")).await;
         mount_genesis_delayed(&slow, Duration::from_millis(300)).await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
         let manager = manager_with_timeout(vec![slow.uri(), live.uri()], Duration::from_millis(50));
@@ -11451,7 +11456,7 @@ mod tests {
         let (manager, result, revoked) =
             admit_skipped_with_spec(&identity_spec_with_fork("GLOAS_FORK_EPOCH", "500000")).await;
         let err = result.expect_err("fork epoch mismatch");
-        assert!(err.to_string().contains("disagree on fork schedule"), "{err}");
+        assert!(err.to_string().contains("disagree on the fork schedule"), "{err}");
         assert!(revoked, "a definite mismatch revokes");
         assert!(!manager.is_admitted(0));
     }
@@ -11464,20 +11469,22 @@ mod tests {
         ))
         .await;
         let err = result.expect_err("fork version mismatch");
-        assert!(err.to_string().contains("disagree on fork schedule"), "{err}");
+        assert!(err.to_string().contains("disagree on the fork schedule"), "{err}");
         assert!(revoked, "a definite mismatch revokes");
         assert!(!manager.is_admitted(0));
     }
 
     #[tokio::test]
-    async fn admit_skipped_beacon_without_fork_keys_is_an_error_without_revoke() {
-        let (manager, result, revoked) = admit_skipped_with_spec(
-            r#"{"data":{"SLOT_DURATION_MS":"12000","SLOTS_PER_EPOCH":"32"}}"#,
-        )
-        .await;
-        let err = result.expect_err("missing fork keys");
+    async fn admit_skipped_beacon_without_a_required_fork_key_is_an_error_without_revoke() {
+        let mut data = crate::mock::mainnet_fork_spec();
+        data.remove("ALTAIR_FORK_EPOCH");
+        data.insert("SLOT_DURATION_MS".to_string(), "12000".into());
+        data.insert("SLOTS_PER_EPOCH".to_string(), "32".into());
+        let spec = serde_json::json!({ "data": data }).to_string();
+        let (manager, result, revoked) = admit_skipped_with_spec(&spec).await;
+        let err = result.expect_err("missing fork key");
         assert!(err.to_string().contains("incomplete fork schedule"), "{err}");
-        assert!(!revoked, "missing keys are not a definite mismatch");
+        assert!(!revoked, "a missing key is not a definite mismatch");
         assert!(!manager.is_admitted(0));
     }
 
@@ -12392,7 +12399,7 @@ mod tests {
             ),
             (
                 "future fork epoch",
-                identity_spec_with_fork("FULU_FORK_EPOCH", "411392"),
+                identity_spec_with_fork("FULU_FORK_EPOCH", "411393"),
                 identity_genesis("1606824023", "0xabc", "0x00000000"),
                 false,
             ),

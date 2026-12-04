@@ -66,9 +66,13 @@ impl fmt::Display for IdentityField {
 /// [`IdentityClass::Match`]. Anything else with no parsed contradiction is
 /// [`IdentityClass::Transient`].
 ///
+/// The genesis fields come first. A node on another chain often also has another
+/// fork schedule, and the log must name the chain.
+///
 /// The fork keys of the spec are compared one key at a time with
-/// [`beacon::compare_fork_schedule`]. A missing `FULU_*` or `GLOAS_*` key
-/// reads as unscheduled.
+/// [`beacon::compare_fork_schedule`]. A missing `FULU_FORK_EPOCH` or
+/// `GLOAS_FORK_EPOCH` reads as unscheduled. A scheduled epoch with no version
+/// key is not evidence.
 pub fn classify_identity(
     spec: &Result<ConfigSpecResponse, BeaconError>,
     genesis: &Result<GenesisResponse, BeaconError>,
@@ -77,6 +81,24 @@ pub fn classify_identity(
     let spec = spec.as_ref().ok().map(|spec| &spec.data);
     let genesis = genesis.as_ref().ok().map(|genesis| &genesis.data);
     let fields = [
+        (
+            IdentityField::GenesisValidatorsRoot,
+            genesis.map(|data| {
+                hex_ids_equal(&expected.genesis_validators_root, &data.genesis_validators_root)
+            }),
+        ),
+        (
+            IdentityField::GenesisForkVersion,
+            genesis.map(|data| {
+                hex_ids_equal(&expected.genesis_fork_version, &data.genesis_fork_version)
+            }),
+        ),
+        (
+            IdentityField::GenesisTime,
+            genesis
+                .and_then(|data| data.genesis_time.parse::<u64>().ok())
+                .map(|time| time == expected.genesis_time),
+        ),
         (
             IdentityField::ForkSchedule,
             spec.and_then(|data| {
@@ -96,24 +118,6 @@ pub fn classify_identity(
             IdentityField::SlotsPerEpoch,
             spec.and_then(|data| beacon::parse_slots_per_epoch(data).ok())
                 .map(|slots| slots == expected.slots_per_epoch),
-        ),
-        (
-            IdentityField::GenesisTime,
-            genesis
-                .and_then(|data| data.genesis_time.parse::<u64>().ok())
-                .map(|time| time == expected.genesis_time),
-        ),
-        (
-            IdentityField::GenesisValidatorsRoot,
-            genesis.map(|data| {
-                hex_ids_equal(&expected.genesis_validators_root, &data.genesis_validators_root)
-            }),
-        ),
-        (
-            IdentityField::GenesisForkVersion,
-            genesis.map(|data| {
-                hex_ids_equal(&expected.genesis_fork_version, &data.genesis_fork_version)
-            }),
         ),
     ];
     if let Some((field, _)) = fields.iter().find(|(_, agrees)| *agrees == Some(false)) {
@@ -233,12 +237,42 @@ mod tests {
 
     #[test]
     fn different_future_fork_epoch_is_a_mismatch() {
-        let spec = Ok(spec_with("FULU_FORK_EPOCH", "411392"));
+        let spec = Ok(spec_with("FULU_FORK_EPOCH", "411393"));
         let genesis = Ok(genesis("0xabc"));
         assert_eq!(
             classify_identity(&spec, &genesis, &expected()),
             IdentityClass::Mismatch(IdentityField::ForkSchedule)
         );
+    }
+
+    /// A node on another chain needs a fix on the node. A restart of rvc, which
+    /// the fork-schedule message asks for, does not help.
+    #[test]
+    fn a_different_chain_is_named_before_its_fork_schedule() {
+        type Break = fn(&mut beacon::GenesisData);
+        let cases: [(Break, IdentityField); 3] = [
+            (
+                |data| data.genesis_validators_root = "0xdef".into(),
+                IdentityField::GenesisValidatorsRoot,
+            ),
+            (
+                |data| data.genesis_fork_version = "0x10000910".into(),
+                IdentityField::GenesisForkVersion,
+            ),
+            (|data| data.genesis_time = "1742213400".into(), IdentityField::GenesisTime),
+        ];
+        for (break_field, field) in cases {
+            let mut genesis = genesis("0xabc");
+            break_field(&mut genesis.data);
+            assert_eq!(
+                classify_identity(
+                    &Ok(spec_with("FULU_FORK_EPOCH", "50688")),
+                    &Ok(genesis),
+                    &expected()
+                ),
+                IdentityClass::Mismatch(field)
+            );
+        }
     }
 
     #[test]

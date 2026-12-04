@@ -243,7 +243,7 @@ impl MockBn {
                 "data": {
                     "previous_version": "0x04000000",
                     "current_version": head_fork_version,
-                    "epoch": "364544"
+                    "epoch": "364032"
                 }
             })))
             .mount(&self.server)
@@ -392,8 +392,8 @@ impl MockBn {
     }
 }
 
-/// Historical default spec. Key order matches the body this stub served before
-/// the override knobs existed, so an untouched builder stays value-identical.
+/// Default spec: the mainnet forks, because the binary under test runs on the
+/// mainnet preset and checks them at boot.
 fn default_spec_map() -> serde_json::Map<String, serde_json::Value> {
     serde_json::json!({
         "GENESIS_FORK_VERSION": "0x00000000",
@@ -405,9 +405,9 @@ fn default_spec_map() -> serde_json::Map<String, serde_json::Value> {
         "CAPELLA_FORK_VERSION": "0x03000000",
         "DENEB_FORK_EPOCH": "269568",
         "DENEB_FORK_VERSION": "0x04000000",
-        "ELECTRA_FORK_EPOCH": "364544",
+        "ELECTRA_FORK_EPOCH": "364032",
         "ELECTRA_FORK_VERSION": "0x05000000",
-        "FULU_FORK_EPOCH": "18446744073709551615",
+        "FULU_FORK_EPOCH": "411392",
         "FULU_FORK_VERSION": "0x06000000",
         "GLOAS_FORK_EPOCH": "18446744073709551615",
         "GLOAS_FORK_VERSION": "0x07000000",

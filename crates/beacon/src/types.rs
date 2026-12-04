@@ -709,8 +709,9 @@ pub type StateForkResponse = StateResponse<StateFork>;
 ///
 /// Extracts fork epoch and version fields. Version fields are hex-encoded
 /// (e.g. `"0x00000000"`) and epoch fields are decimal strings (e.g. `"74240"`).
-/// `FULU_*` and `GLOAS_*` are optional: a missing key uses the unscheduled
-/// sentinels `u64::MAX` / `[0xFF; 4]`. A scheduled optional fork (epoch not
+/// `FULU_*` and `GLOAS_*` are optional: a missing epoch key means unscheduled
+/// (`u64::MAX`), and an unscheduled fork with no version key gets `[0xFF; 4]`.
+/// A scheduled optional fork (epoch not
 /// `u64::MAX`) must have its version key, because the sentinel version would
 /// give wrong signing domains after that fork. A present but malformed value
 /// is a parse error naming that key.
@@ -772,7 +773,7 @@ fn parse_optional_fork_version(
 }
 
 /// Spec keys for each [`ForkSchedule::entries`] row: epoch key, version key,
-/// and whether a missing key means the fork is unscheduled.
+/// and whether a missing epoch key means the fork is unscheduled.
 const FORK_SCHEDULE_KEYS: [(Option<&str>, &str, bool); ForkName::COUNT] = [
     (None, "GENESIS_FORK_VERSION", false),
     (Some("ALTAIR_FORK_EPOCH"), "ALTAIR_FORK_VERSION", false),
@@ -800,8 +801,9 @@ pub enum ForkScheduleAgreement {
 /// against `expected`, one key at a time.
 ///
 /// A malformed key does not hide a disagreement on another key. A missing
-/// `FULU_*` or `GLOAS_*` key reads as unscheduled, as in
-/// [`parse_fork_schedule`], so it disagrees with a scheduled local fork.
+/// `FULU_FORK_EPOCH` or `GLOAS_FORK_EPOCH` reads as unscheduled, as in
+/// [`parse_fork_schedule`], so it disagrees with a scheduled local fork. A
+/// scheduled epoch with no version key is [`ForkScheduleAgreement::Incomplete`].
 /// When a fork is unscheduled (epoch `u64::MAX`) in `expected`, its version
 /// is compared only if the spec schedules that fork. No signing domain uses
 /// the version of a fork that never activates.

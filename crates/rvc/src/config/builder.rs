@@ -77,6 +77,12 @@ fn validator_store_config_error(err: ValidatorStoreError, raw: &str, path: &Path
     }
 }
 
+async fn agreed_identity(beacon: &BnManager) -> Result<bn_manager::ChainIdentity, ConfigError> {
+    Ok(beacon.agreed_chain_identity().await.ok_or_else(|| {
+        beacon::BeaconError::HttpError("beacon chain identity is not established".into())
+    })?)
+}
+
 fn log_fork_schedule(schedule: &ForkSchedule) {
     info!(
         genesis_version = %format_version(schedule.genesis_fork_version),
@@ -1053,7 +1059,8 @@ impl ServiceBuilder {
 
     /// Duration and confirmation from the configured beacon nodes.
     ///
-    /// Named networks must report [`Network::slot_duration_ms`]. Responding
+    /// Named networks must report [`Network::slot_duration_ms`], the forks of
+    /// [`Network::forks`] and the preset `genesis_fork_version`. Responding
     /// nodes must report the same duration, the same `SLOTS_PER_EPOCH` as
     /// [`Network::slots_per_epoch`], and the same genesis time as the
     /// configured genesis. A named network skips a BN that does not respond
@@ -1091,6 +1098,33 @@ impl ServiceBuilder {
                     "slot duration {slot_duration_ms} ms does not match {} preset {preset} ms",
                     self.config.network
                 )));
+            }
+        }
+        let network = self.config.network;
+        if let (Some(preset), Some(want)) = (network.forks(), network.genesis_fork_version()) {
+            let identity = agreed_identity(beacon).await?;
+            // Admission compares every node with this value, so a false one
+            // revokes the honest nodes.
+            let reported = &identity.genesis_fork_version;
+            let want = format!("0x{}", hex::encode(want));
+            if !beacon::hex_ids_equal(reported, &want) {
+                return Err(ConfigError::InvalidNetwork(format!(
+                    "beacon genesis_fork_version {reported:?} does not match {network} preset {want}",
+                )));
+            }
+            for (fork, want_epoch, want_version) in preset {
+                let epoch = fork.activation_epoch(&identity.fork_schedule);
+                let version = fork.fork_version(&identity.fork_schedule);
+                if (epoch, version) != (want_epoch, want_version) {
+                    return Err(ConfigError::InvalidNetwork(format!(
+                        "beacon {} fork (epoch {epoch}, version 0x{}) does not match {} preset \
+                         (epoch {want_epoch}, version 0x{})",
+                        fork.as_ref(),
+                        hex::encode(version),
+                        self.config.network,
+                        hex::encode(want_version),
+                    )));
+                }
             }
         }
         let configured_genesis = self.config.effective_genesis_time()?;
@@ -1196,13 +1230,7 @@ impl ServiceBuilder {
         &self,
         beacon: &BnManager,
     ) -> Result<Arc<ForkSchedule>, ConfigError> {
-        let schedule = beacon
-            .agreed_chain_identity()
-            .await
-            .map(|identity| identity.fork_schedule)
-            .ok_or_else(|| {
-                beacon::BeaconError::HttpError("beacon chain identity is not established".into())
-            })?;
+        let schedule = agreed_identity(beacon).await?.fork_schedule;
         log_fork_schedule(&schedule);
         Ok(Arc::new(schedule))
     }
@@ -2856,6 +2884,129 @@ mod tests {
         assert_eq!(*schedule, bn_manager::mainnet_fork_schedule());
         let requests = server.received_requests().await.expect("requests");
         assert!(requests.is_empty(), "the schedule is not read again: {requests:?}");
+    }
+
+    /// Result of the boot check against one node with the `preset` forks and
+    /// the `overrides` keys of its spec or genesis.
+    async fn resolve_with_forks(
+        network: crate::config::Network,
+        preset: &NetworkPreset,
+        overrides: &[(&str, &str)],
+    ) -> Result<(u64, bool), ConfigError> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut spec = serde_json::json!({ "SLOT_DURATION_MS": "12000", "SLOTS_PER_EPOCH": "32" });
+        for (fork, epoch, version) in preset.forks() {
+            let version = format!("0x{}", hex::encode(version));
+            if fork == ForkName::Phase0 {
+                spec["GENESIS_FORK_VERSION"] = version.into();
+                continue;
+            }
+            let key = fork.as_ref().to_ascii_uppercase();
+            spec[format!("{key}_FORK_EPOCH")] = epoch.to_string().into();
+            spec[format!("{key}_FORK_VERSION")] = version.into();
+        }
+        let root = preset.genesis_validators_root_hex();
+        let mut genesis = serde_json::json!({
+            "genesis_time": preset.genesis_time.to_string(),
+            "genesis_validators_root": root,
+            "genesis_fork_version": preset.genesis_fork_version_hex(),
+        });
+        for (key, value) in overrides {
+            let body = if genesis.get(key).is_some() { &mut genesis } else { &mut spec };
+            body[*key] = (*value).into();
+        }
+        let server = wiremock::MockServer::start().await;
+        for (route, data) in [("/eth/v1/config/spec", spec), ("/eth/v1/beacon/genesis", genesis)] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })),
+                )
+                .mount(&server)
+                .await;
+        }
+        let builder = ServiceBuilder::new(Config {
+            beacon_url: server.uri(),
+            network,
+            genesis_time: Some(preset.genesis_time),
+            genesis_validators_root: Some(root),
+            ..create_minimal_config()
+        });
+        let manager = builder.build_bn_manager().expect("main BnManager");
+        builder.resolve_slot_duration_ms(&manager).await
+    }
+
+    #[tokio::test]
+    async fn named_network_boots_on_its_preset_forks() {
+        use crate::config::Network;
+        for (network, preset) in [
+            (Network::Mainnet, NetworkPreset::MAINNET),
+            (Network::Hoodi, NetworkPreset::HOODI),
+            (Network::Holesky, NetworkPreset::HOLESKY),
+            (Network::Sepolia, NetworkPreset::SEPOLIA),
+        ] {
+            resolve_with_forks(network, &preset, &[]).await.expect("preset forks");
+        }
+    }
+
+    /// Admission ignores the case and the prefix of this value, so boot must too.
+    #[tokio::test]
+    async fn named_network_accepts_each_hex_form_of_the_genesis_fork_version() {
+        for version in ["0X10000910", "10000910"] {
+            resolve_with_forks(
+                crate::config::Network::Hoodi,
+                &NetworkPreset::HOODI,
+                &[("genesis_fork_version", version)],
+            )
+            .await
+            .expect(version);
+        }
+    }
+
+    #[tokio::test]
+    async fn named_network_refuses_a_fork_that_differs_from_the_preset() {
+        for (key, value, fork) in [
+            ("FULU_FORK_EPOCH", "411393", "fulu"),
+            ("FULU_FORK_EPOCH", "18446744073709551615", "fulu"),
+            ("ELECTRA_FORK_VERSION", "0x05000001", "electra"),
+            ("GENESIS_FORK_VERSION", "0x00000001", "phase0"),
+            ("genesis_fork_version", "0x00000001", "genesis_fork_version"),
+            ("genesis_fork_version", "not hex", "genesis_fork_version"),
+        ] {
+            let err = resolve_with_forks(
+                crate::config::Network::Mainnet,
+                &NetworkPreset::MAINNET,
+                &[(key, value)],
+            )
+            .await
+            .expect_err(key)
+            .to_string();
+            assert!(err.contains(fork) && err.contains("mainnet preset"), "{key}: {err}");
+        }
+    }
+
+    /// The preset has no Gloas pair. `[fork_schedule]` is its local source.
+    #[tokio::test]
+    async fn named_network_accepts_a_scheduled_gloas() {
+        resolve_with_forks(
+            crate::config::Network::Hoodi,
+            &NetworkPreset::HOODI,
+            &[("GLOAS_FORK_EPOCH", "143616"), ("GLOAS_FORK_VERSION", "0x80000910")],
+        )
+        .await
+        .expect("Gloas is not compared with the preset");
+    }
+
+    #[tokio::test]
+    async fn custom_network_boots_with_any_forks() {
+        resolve_with_forks(
+            crate::config::Network::Custom,
+            &NetworkPreset::MAINNET,
+            &[("ELECTRA_FORK_EPOCH", "0"), ("FULU_FORK_VERSION", "0x66000000")],
+        )
+        .await
+        .expect("a devnet has no preset");
     }
 
     #[tokio::test]

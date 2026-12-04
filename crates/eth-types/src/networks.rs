@@ -7,7 +7,7 @@
 //! Consumers (keygen, rvc config) adopt this table in RF3-04. `Custom` is not
 //! modelled here — it is an `Option`-returning concern on the rvc side.
 
-use crate::{Root, Version};
+use crate::{Epoch, ForkName, Root, Version};
 
 /// Consensus network identity constants used for signing-domain construction
 /// and genesis-parameter resolution.
@@ -16,7 +16,18 @@ pub struct NetworkPreset {
     pub name: &'static str,
     pub genesis_fork_version: Version,
     pub genesis_validators_root: Root,
+    pub altair_fork_epoch: Epoch,
+    pub altair_fork_version: Version,
+    pub bellatrix_fork_epoch: Epoch,
+    pub bellatrix_fork_version: Version,
+    pub capella_fork_epoch: Epoch,
     pub capella_fork_version: Version,
+    pub deneb_fork_epoch: Epoch,
+    pub deneb_fork_version: Version,
+    pub electra_fork_epoch: Epoch,
+    pub electra_fork_version: Version,
+    pub fulu_fork_epoch: Epoch,
+    pub fulu_fork_version: Version,
     pub genesis_time: u64,
 }
 
@@ -30,7 +41,18 @@ impl NetworkPreset {
             0xdd, 0x4e, 0x54, 0xbf, 0xe9, 0xf0, 0x6b, 0xf3, 0x3f, 0xf6, 0xcf, 0x5a, 0xd2, 0x7f,
             0x51, 0x1b, 0xfe, 0x95,
         ],
+        altair_fork_epoch: 74240,
+        altair_fork_version: [0x01, 0x00, 0x00, 0x00],
+        bellatrix_fork_epoch: 144896,
+        bellatrix_fork_version: [0x02, 0x00, 0x00, 0x00],
+        capella_fork_epoch: 194048,
         capella_fork_version: [0x03, 0x00, 0x00, 0x00],
+        deneb_fork_epoch: 269568,
+        deneb_fork_version: [0x04, 0x00, 0x00, 0x00],
+        electra_fork_epoch: 364032,
+        electra_fork_version: [0x05, 0x00, 0x00, 0x00],
+        fulu_fork_epoch: 411392,
+        fulu_fork_version: [0x06, 0x00, 0x00, 0x00],
         genesis_time: 1606824023,
     };
 
@@ -43,7 +65,18 @@ impl NetworkPreset {
             0x30, 0x75, 0x66, 0xdc, 0xec, 0xf9, 0x00, 0x86, 0x74, 0x01, 0xa9, 0x20, 0x23, 0xd7,
             0xba, 0x99, 0xcb, 0x5f,
         ],
+        altair_fork_epoch: 0,
+        altair_fork_version: [0x20, 0x00, 0x09, 0x10],
+        bellatrix_fork_epoch: 0,
+        bellatrix_fork_version: [0x30, 0x00, 0x09, 0x10],
+        capella_fork_epoch: 0,
         capella_fork_version: [0x40, 0x00, 0x09, 0x10],
+        deneb_fork_epoch: 0,
+        deneb_fork_version: [0x50, 0x00, 0x09, 0x10],
+        electra_fork_epoch: 2048,
+        electra_fork_version: [0x60, 0x00, 0x09, 0x10],
+        fulu_fork_epoch: 50688,
+        fulu_fork_version: [0x70, 0x00, 0x09, 0x10],
         genesis_time: 1742213400,
     };
 
@@ -56,7 +89,18 @@ impl NetworkPreset {
             0xc0, 0x35, 0x29, 0xdf, 0x82, 0x42, 0xae, 0x70, 0x5f, 0xba, 0x9d, 0xf3, 0x9b, 0x79,
             0xc5, 0x9f, 0xa8, 0xb1,
         ],
+        altair_fork_epoch: 0,
+        altair_fork_version: [0x02, 0x01, 0x70, 0x00],
+        bellatrix_fork_epoch: 0,
+        bellatrix_fork_version: [0x03, 0x01, 0x70, 0x00],
+        capella_fork_epoch: 256,
         capella_fork_version: [0x04, 0x01, 0x70, 0x00],
+        deneb_fork_epoch: 29696,
+        deneb_fork_version: [0x05, 0x01, 0x70, 0x00],
+        electra_fork_epoch: 115968,
+        electra_fork_version: [0x06, 0x01, 0x70, 0x00],
+        fulu_fork_epoch: 165120,
+        fulu_fork_version: [0x07, 0x01, 0x70, 0x00],
         genesis_time: 1695902400,
     };
 
@@ -69,9 +113,37 @@ impl NetworkPreset {
             0x05, 0x2a, 0xcf, 0x3f, 0x92, 0x09, 0xc0, 0x0e, 0x4e, 0xfb, 0xaa, 0xdd, 0xac, 0x09,
             0xed, 0x9b, 0x80, 0x78,
         ],
+        altair_fork_epoch: 50,
+        altair_fork_version: [0x90, 0x00, 0x00, 0x70],
+        bellatrix_fork_epoch: 100,
+        bellatrix_fork_version: [0x90, 0x00, 0x00, 0x71],
+        capella_fork_epoch: 56832,
         capella_fork_version: [0x90, 0x00, 0x00, 0x72],
+        deneb_fork_epoch: 132608,
+        deneb_fork_version: [0x90, 0x00, 0x00, 0x73],
+        electra_fork_epoch: 222464,
+        electra_fork_version: [0x90, 0x00, 0x00, 0x74],
+        fulu_fork_epoch: 272640,
+        fulu_fork_version: [0x90, 0x00, 0x00, 0x75],
         genesis_time: 1655733600,
     };
+
+    /// Activation epoch and version of each fork from Phase0 to Fulu.
+    ///
+    /// Gloas is not here: its local source is the `[fork_schedule]` table of the
+    /// operator. To look up a fork by chain, find the preset in [`ALL`] by
+    /// [`Self::genesis_validators_root`].
+    pub fn forks(&self) -> [(ForkName, Epoch, Version); 7] {
+        [
+            (ForkName::Phase0, 0, self.genesis_fork_version),
+            (ForkName::Altair, self.altair_fork_epoch, self.altair_fork_version),
+            (ForkName::Bellatrix, self.bellatrix_fork_epoch, self.bellatrix_fork_version),
+            (ForkName::Capella, self.capella_fork_epoch, self.capella_fork_version),
+            (ForkName::Deneb, self.deneb_fork_epoch, self.deneb_fork_version),
+            (ForkName::Electra, self.electra_fork_epoch, self.electra_fork_version),
+            (ForkName::Fulu, self.fulu_fork_epoch, self.fulu_fork_version),
+        ]
+    }
 
     /// Lowercase `0x`-prefixed hex of [`Self::genesis_validators_root`].
     ///
@@ -210,6 +282,106 @@ mod tests {
             genesis_time: 1655733600,
         },
     ];
+
+    /// Fork keys of the official network configs, copied as text.
+    ///
+    /// - mainnet: `configs/mainnet.yaml` of `ethereum/consensus-specs` at `a0d94fdc844c713f44e80e5ab53b57c497f24bed`
+    /// - hoodi: `metadata/config.yaml` of `eth-clients/hoodi` at `615af5e5c734f1515f1ee1b9f935220bb2601b50`
+    /// - holesky: `metadata/config.yaml` of `eth-clients/holesky` at `8aec65f11f0c986d6b76b2eb902420635eb9b815`
+    /// - sepolia: `metadata/config.yaml` of `eth-clients/sepolia` at `ddd2eb069df914017a3a40672dfb56e7e895e129`
+    const CONFIG_KATS: &[(&str, &str)] = &[
+        (
+            "mainnet",
+            "GENESIS_FORK_VERSION: 0x00000000
+             ALTAIR_FORK_VERSION: 0x01000000
+             ALTAIR_FORK_EPOCH: 74240
+             BELLATRIX_FORK_VERSION: 0x02000000
+             BELLATRIX_FORK_EPOCH: 144896
+             CAPELLA_FORK_VERSION: 0x03000000
+             CAPELLA_FORK_EPOCH: 194048
+             DENEB_FORK_VERSION: 0x04000000
+             DENEB_FORK_EPOCH: 269568
+             ELECTRA_FORK_VERSION: 0x05000000
+             ELECTRA_FORK_EPOCH: 364032
+             FULU_FORK_VERSION: 0x06000000
+             FULU_FORK_EPOCH: 411392",
+        ),
+        (
+            "hoodi",
+            "GENESIS_FORK_VERSION: 0x10000910
+             ALTAIR_FORK_VERSION: 0x20000910
+             ALTAIR_FORK_EPOCH: 0
+             BELLATRIX_FORK_VERSION: 0x30000910
+             BELLATRIX_FORK_EPOCH: 0
+             CAPELLA_FORK_VERSION: 0x40000910
+             CAPELLA_FORK_EPOCH: 0
+             DENEB_FORK_VERSION: 0x50000910
+             DENEB_FORK_EPOCH: 0
+             ELECTRA_FORK_VERSION: 0x60000910
+             ELECTRA_FORK_EPOCH: 2048
+             FULU_FORK_VERSION: 0x70000910
+             FULU_FORK_EPOCH: 50688",
+        ),
+        (
+            "holesky",
+            "GENESIS_FORK_VERSION: 0x01017000
+             ALTAIR_FORK_VERSION: 0x02017000
+             ALTAIR_FORK_EPOCH: 0
+             BELLATRIX_FORK_VERSION: 0x03017000
+             BELLATRIX_FORK_EPOCH: 0
+             CAPELLA_FORK_VERSION: 0x04017000
+             CAPELLA_FORK_EPOCH: 256
+             DENEB_FORK_VERSION: 0x05017000
+             DENEB_FORK_EPOCH: 29696
+             ELECTRA_FORK_VERSION: 0x06017000
+             ELECTRA_FORK_EPOCH: 115968
+             FULU_FORK_VERSION: 0x07017000
+             FULU_FORK_EPOCH: 165120",
+        ),
+        (
+            "sepolia",
+            "GENESIS_FORK_VERSION: 0x90000069
+             ALTAIR_FORK_VERSION: 0x90000070
+             ALTAIR_FORK_EPOCH: 50
+             BELLATRIX_FORK_VERSION: 0x90000071
+             BELLATRIX_FORK_EPOCH: 100
+             CAPELLA_FORK_VERSION: 0x90000072
+             CAPELLA_FORK_EPOCH: 56832
+             DENEB_FORK_VERSION: 0x90000073
+             DENEB_FORK_EPOCH: 132608
+             ELECTRA_FORK_VERSION: 0x90000074
+             ELECTRA_FORK_EPOCH: 222464
+             FULU_FORK_VERSION: 0x90000075
+             FULU_FORK_EPOCH: 272640",
+        ),
+    ];
+
+    #[test]
+    fn preset_forks_match_the_official_network_configs() {
+        assert_eq!(CONFIG_KATS.len(), ALL.len());
+        for (name, config) in CONFIG_KATS {
+            let value = |key: String| {
+                config
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(&format!("{key}: ")))
+                    .unwrap_or_else(|| panic!("{name}: no {key}"))
+            };
+            for (fork, epoch, version) in from_name(name).expect("preset").forks() {
+                let key = fork.as_ref().to_ascii_uppercase();
+                let (version_key, want_epoch) = if fork == ForkName::Phase0 {
+                    ("GENESIS_FORK_VERSION".to_string(), "0")
+                } else {
+                    (format!("{key}_FORK_VERSION"), value(format!("{key}_FORK_EPOCH")))
+                };
+                assert_eq!(epoch.to_string(), want_epoch, "{name} {fork:?} epoch");
+                assert_eq!(
+                    format!("0x{}", hex::encode(version)),
+                    value(version_key),
+                    "{name} {fork:?} version"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_preset_hex_accessor_matches_keygen_byte_literal() {

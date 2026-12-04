@@ -4,7 +4,7 @@
 //! [`eth_types::NetworkPreset`]. This enum is the rvc-side selector, including
 //! the `Custom` variant that deliberately has no preset.
 
-use eth_types::NetworkPreset;
+use eth_types::{Epoch, ForkName, NetworkPreset, Version};
 use serde::{Deserialize, Serialize};
 
 /// Consensus-network preset used by `[network]` / `--network`.
@@ -52,6 +52,11 @@ impl Network {
     /// `None` means the beacon value is used as-is.
     pub fn capella_fork_version(&self) -> Option<[u8; 4]> {
         self.preset().map(|p| p.capella_fork_version)
+    }
+
+    /// Epoch and version of each fork from Phase0 to Fulu. `Custom` has none.
+    pub fn forks(&self) -> Option<[(ForkName, Epoch, Version); 7]> {
+        self.preset().map(NetworkPreset::forks)
     }
 
     /// Genesis validators root hex for named networks.

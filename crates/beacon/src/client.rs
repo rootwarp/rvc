@@ -2629,6 +2629,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hex_ids_equal_ignores_case_and_prefix() {
+        for same in ["0X90ABCDEF", "0x90abcdef", "90AbCdEf"] {
+            assert!(hex_ids_equal("0x90abcdef", same), "{same}");
+        }
+        assert!(!hex_ids_equal("0x90abcdef", "0x90abcdee"));
+    }
+
+    #[test]
     fn duplicate_json_keys_are_rejected_before_serde_collapses_them() {
         let err = reject_duplicate_json_keys(br#"{"a":1,"a":2}"#).unwrap_err();
         assert!(err.to_string().contains("duplicate JSON key"), "{err}");

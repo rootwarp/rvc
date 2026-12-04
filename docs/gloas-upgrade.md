@@ -128,9 +128,10 @@ to agree. Use rvc's must-agree rule for the validator client, and see
 
 ## `network = "custom"` devnet fragment
 
-Preset networks (`mainnet`, `hoodi`, `holesky`, `sepolia`) do not schedule
-Gloas. A Glamsterdam / Gloas devnet is `network = "custom"` plus genesis
-overrides.
+The presets (`mainnet`, `hoodi`, `holesky`, `sepolia`) hold the forks up to
+Fulu. They do not hold Gloas. If a preset network schedules Gloas, set
+`[fork_schedule]` as above. A Glamsterdam / Gloas devnet is
+`network = "custom"` plus genesis overrides.
 
 `scripts/devnet_preflight.py` emits the genesis fragment after it has
 cross-checked the network-config file against every BN `/eth/v1/config/spec`
