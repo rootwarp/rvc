@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 #[cfg(any(test, feature = "test-utils"))]
 static SSE_DROP_TX: std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>> =
     std::sync::Mutex::new(Vec::new());
@@ -133,6 +135,18 @@ const ZERO_POLL_RETRY: Duration = Duration::from_millis(200);
 /// on which to notice the generation move. This poll is that notice.
 const SILENT_ADMISSION_POLL: Duration = Duration::from_millis(200);
 
+/// Limit for the connection and the response headers.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Slots without a newer slot from the beacon node after which a stream is stalled.
+///
+/// Some missed slots are not a stall. A quiet chain changes the node at most one
+/// time in this number of slots.
+const STALL_SLOTS: u32 = 32;
+
+/// Slot duration for [`STALL_SLOTS`] when the poll interval is zero.
+const DEFAULT_SLOT: Duration = Duration::from_secs(12);
+
 /// Bounded channel capacity for the callback dispatch queue (H-11).
 const SSE_CALLBACK_CHANNEL_CAPACITY: usize = 64;
 
@@ -186,6 +200,24 @@ pub enum SseConnectionState {
     Disconnected,
 }
 
+/// The progress of one connection. A repeated event is not progress.
+struct Progress {
+    last_slot: Option<u64>,
+    new_slots: u32,
+    since: Instant,
+}
+
+impl Progress {
+    fn note(&mut self, slot: &str) {
+        let Ok(slot) = slot.parse::<u64>() else { return };
+        if self.last_slot.is_none_or(|last| slot > last) {
+            self.last_slot = Some(slot);
+            self.new_slots = self.new_slots.saturating_add(1);
+            self.since = Instant::now();
+        }
+    }
+}
+
 /// `true` keeps the connection. `false` counts a failure and reconnects.
 ///
 /// A `data` payload past the cap is the second guard behind the framer.
@@ -196,7 +228,7 @@ fn forward_sse_message(
     tx: &tokio::sync::mpsc::Sender<AdmittedSseEvent>,
     stamp: (usize, u64),
     consecutive_failures: &mut u32,
-    events_since_reconnect: &mut u64,
+    progress: &mut Progress,
 ) -> bool {
     use observability::logging::RedactedUrl;
     use tokio::sync::mpsc::error::TrySendError;
@@ -215,20 +247,21 @@ fn forward_sse_message(
 
     match parse_sse_event(&msg.event, &msg.data) {
         Ok(sse_event) => {
-            *events_since_reconnect += 1;
-            if *events_since_reconnect == 1 && *consecutive_failures > 0 {
-                debug!(
-                    previous_failures = *consecutive_failures,
-                    "BN recovered, resetting failure counter"
-                );
-                *consecutive_failures = 0;
-            }
             let slot = match &sse_event {
                 SseEvent::Head(h) => h.slot.as_str(),
                 SseEvent::Block(b) => b.slot.as_str(),
                 SseEvent::ChainReorg(r) => r.slot.as_str(),
                 SseEvent::FinalizedCheckpoint(_) => "",
             };
+            progress.note(slot);
+            // One new slot for each connection is not a recovery.
+            if *consecutive_failures > 0 && progress.new_slots > 1 {
+                debug!(
+                    previous_failures = *consecutive_failures,
+                    "BN recovered, resetting failure counter"
+                );
+                *consecutive_failures = 0;
+            }
             trace!(event_type = %msg.event, slot = slot, "SSE event received");
             let (index, generation) = stamp;
             match tx.try_send(AdmittedSseEvent { index, generation, event: sse_event }) {
@@ -286,7 +319,8 @@ fn content_type_is_event_stream(value: &reqwest::header::HeaderValue) -> bool {
 ///   with a `warn!` log and the SSE loop continues without blocking.
 ///
 /// Other behaviours (unchanged):
-/// - Auto-reconnects on connection drop.
+/// - Auto-reconnects on connection drop, when the response headers do not come
+///   in [`RESPONSE_TIMEOUT`], and when no newer slot comes in [`STALL_SLOTS`].
 /// - Supports failover to secondary endpoints when multiple configs are provided.
 /// - Falls back to polling after `MAX_CONSECUTIVE_FAILURES` consecutive connection failures
 ///   on the current endpoint before switching to the next one. A zero poll interval
@@ -392,7 +426,6 @@ async fn subscribe_events_admitted_inner<F>(
 
     let mut current_idx = 0;
     let mut consecutive_failures: u32 = 0;
-    let mut events_since_reconnect: u64;
 
     let endpoint_admitted =
         |index: usize| admitted.get(index).is_some_and(|flag| flag.load(Ordering::Acquire));
@@ -494,7 +527,6 @@ async fn subscribe_events_admitted_inner<F>(
             "Connecting to SSE stream"
         );
 
-        events_since_reconnect = 0;
         let endpoint = config.endpoint.as_str();
         // Sample before the request. A revoke during `send` must not be
         // recorded as the generation this socket connected at.
@@ -506,7 +538,10 @@ async fn subscribe_events_admitted_inner<F>(
                 info!("SSE subscriber shutting down");
                 return;
             }
-            response = request => response,
+            response = tokio::time::timeout(RESPONSE_TIMEOUT, request) => match response {
+                Ok(response) => response.map_err(|err| err.to_string()),
+                Err(_) => Err("no response headers in time".to_string()),
+            },
         };
 
         let mut resp = match response {
@@ -570,11 +605,24 @@ async fn subscribe_events_admitted_inner<F>(
         );
 
         let mut framer = SseFramer::new(max_event_bytes);
+        let mut progress = Progress { last_slot: None, new_slots: 0, since: Instant::now() };
+        let slot = if config.poll_interval.is_zero() { DEFAULT_SLOT } else { config.poll_interval };
         loop {
             let chunk = tokio::select! {
                 _ = shutdown.changed() => {
                     info!("SSE subscriber shutting down");
                     return;
+                }
+                _ = tokio::time::sleep_until(progress.since + slot * STALL_SLOTS) => {
+                    warn!(
+                        bn_url = %RedactedUrl(endpoint),
+                        reason = "no new slot in time",
+                        "SSE disconnection"
+                    );
+                    // Go to the next node now. A single node only reconnects.
+                    consecutive_failures =
+                        if configs.len() > 1 { MAX_CONSECUTIVE_FAILURES - 1 } else { 0 };
+                    None
                 }
                 chunk = resp.chunk() => Some(chunk),
                 _ = tokio::time::sleep(SILENT_ADMISSION_POLL) => {
@@ -611,7 +659,7 @@ async fn subscribe_events_admitted_inner<F>(
                                 &tx,
                                 (current_idx, connected_generation),
                                 &mut consecutive_failures,
-                                &mut events_since_reconnect,
+                                &mut progress,
                             )
                         }) {
                             Ok(keep_going) => !keep_going,
@@ -642,7 +690,7 @@ async fn subscribe_events_admitted_inner<F>(
                                 &tx,
                                 (current_idx, connected_generation),
                                 &mut consecutive_failures,
-                                &mut events_since_reconnect,
+                                &mut progress,
                             )
                         }) {
                             warn!(
@@ -1975,8 +2023,12 @@ mod tests {
     /// Advance paused time until `pred` is true. Production reconnect and
     /// zero-poll backoff are `tokio::time::sleep`, so the test does not sleep
     /// on the wall clock.
-    async fn spin_until(mut pred: impl FnMut() -> bool) -> bool {
-        for _ in 0..50 {
+    async fn spin_until(pred: impl FnMut() -> bool) -> bool {
+        spin_for(Duration::from_secs(25), pred).await
+    }
+
+    async fn spin_for(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        for _ in 0..limit.as_millis() / 500 {
             for _ in 0..25 {
                 tokio::task::yield_now().await;
             }
@@ -2325,5 +2377,145 @@ mod tests {
         stop_subscriber(shutdown_tx, handle);
         revoked_server.abort();
         next_server.abort();
+    }
+
+    /// Each connection waits for `first`, sends `count` frames, one each `every`,
+    /// and then closes. `frame` gets the number of the frame from the server start.
+    async fn repeating_sse(
+        frame: fn(usize) -> String,
+        first: Duration,
+        every: Duration,
+        count: usize,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Instant>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stamps = Arc::clone(&accepts);
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                stamps.lock().unwrap().push(Instant::now());
+                let sent = Arc::clone(&sent);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    tokio::time::sleep(first).await;
+                    for _ in 0..count {
+                        let body = frame(sent.fetch_add(1, Ordering::SeqCst));
+                        let chunk = format!("{:x}\r\n{body}\r\n", body.len());
+                        if stream.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(every).await;
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), accepts)
+    }
+
+    fn comment(_: usize) -> String {
+        ": ping\n\n".to_string()
+    }
+
+    fn new_head(number: usize) -> String {
+        head_frame(&number.to_string())
+    }
+
+    fn same_head(_: usize) -> String {
+        head_frame("1")
+    }
+
+    const SLOT: Duration = Duration::from_secs(12);
+
+    /// `true` when the subscriber leaves `first` and gets the head of the next node.
+    async fn fails_over_from(first: String) -> bool {
+        let (next, _server) = status_then_head(0, "999").await;
+        let (seen_tx, seen) = tokio::sync::watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let configs = [first, next].map(|url| SseConfig::new(url).with_poll_interval(SLOT));
+        let handle = tokio::spawn(subscribe_events(
+            configs.into(),
+            move |event| {
+                if matches!(event, SseEvent::Head(head) if head.slot == "999") {
+                    seen_tx.send_replace(true);
+                }
+            },
+            shutdown_rx,
+        ));
+        let left = spin_for(Duration::from_secs(1200), || *seen.borrow()).await;
+        stop_subscriber(shutdown_tx, handle);
+        left
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_node_without_response_headers_fails_over() {
+        let (url, _accepted, _release, _server) = hold_before_headers().await;
+        assert!(fails_over_from(url).await);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_comment_only_node_fails_over() {
+        let (url, _) = repeating_sse(comment, Duration::ZERO, SLOT, usize::MAX).await;
+        assert!(fails_over_from(url).await);
+    }
+
+    /// One new head for each connection does not hide the stall or the close after it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_node_with_one_event_for_each_connection_fails_over() {
+        for after in [Duration::from_secs(100_000), Duration::from_millis(100)] {
+            let (url, _) = repeating_sse(new_head, Duration::from_secs(35), after, 1).await;
+            assert!(fails_over_from(url).await, "the connection stays open for {after:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_node_that_replays_a_head_fails_over() {
+        let (url, _) = repeating_sse(same_head, Duration::ZERO, SLOT, usize::MAX).await;
+        assert!(fails_over_from(url).await);
+    }
+
+    /// Five missed slots are not a stall. A proxy can also close a good stream at intervals.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_node_with_new_heads_is_kept() {
+        for every in [SLOT, SLOT * 6] {
+            let (url, accepts) = repeating_sse(new_head, Duration::ZERO, every, 8).await;
+            assert!(!fails_over_from(url).await, "one head each {every:?}");
+            let accepts = accepts.lock().unwrap();
+            assert!(accepts.len() > 1, "{accepts:?}");
+            for pair in accepts.windows(2) {
+                assert!(pair[1] - pair[0] >= every * 8, "cut early: {accepts:?}");
+            }
+        }
+    }
+
+    /// No node has a block. The subscriber changes the node at most one time in 32 slots.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_quiet_chain_does_not_flap() {
+        let slot = SLOT / 2;
+        for nodes in [1, 2] {
+            let mut configs = Vec::new();
+            let mut accepts = Vec::new();
+            for _ in 0..nodes {
+                let (url, stamps) = repeating_sse(comment, Duration::ZERO, SLOT, usize::MAX).await;
+                configs.push(SseConfig::new(url).with_poll_interval(slot));
+                accepts.push(stamps);
+            }
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let handle = tokio::spawn(subscribe_events(configs, |_| {}, shutdown_rx));
+            spin_for(Duration::from_secs(1200), || false).await;
+            stop_subscriber(shutdown_tx, handle);
+            let mut all: Vec<Instant> =
+                accepts.iter().flat_map(|stamps| stamps.lock().unwrap().clone()).collect();
+            all.sort();
+            assert!(all.len() > 3, "{nodes} nodes: {all:?}");
+            for pair in all.windows(2) {
+                let gap = pair[1] - pair[0];
+                assert!(gap >= slot * 32 && gap < slot * 33, "{nodes} nodes: {gap:?}");
+            }
+        }
     }
 }

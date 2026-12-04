@@ -46,6 +46,8 @@ pub(super) struct SseFramer {
     max_event_bytes: usize,
     /// Incomplete line, or a 1–2 byte BOM prefix before the stream has started.
     pending: Vec<u8>,
+    /// Length of the prefix of `pending` that is already known to be UTF-8.
+    utf8_checked: usize,
     /// `true` until the optional leading BOM has been decided.
     at_start: bool,
     /// A `\r` was the last byte seen and the following byte is not yet known.
@@ -61,6 +63,7 @@ impl SseFramer {
         Self {
             max_event_bytes,
             pending: Vec::new(),
+            utf8_checked: 0,
             at_start: true,
             held_cr: false,
             event: String::new(),
@@ -106,7 +109,7 @@ impl SseFramer {
             return Ok(true);
         }
         self.held_cr = false;
-        let line_bytes = std::mem::take(&mut self.pending);
+        let line_bytes = self.take_pending();
         let line = String::from_utf8(line_bytes).map_err(|_| FrameError::InvalidUtf8)?;
         self.apply_line(&line, &mut on_message)
     }
@@ -171,7 +174,7 @@ impl SseFramer {
             if input[0] == b'\n' {
                 *input = &input[1..];
             }
-            return Ok(Some(std::mem::take(&mut self.pending)));
+            return Ok(Some(self.take_pending()));
         }
 
         if let Some(rel) = find_eol(input) {
@@ -182,7 +185,7 @@ impl SseFramer {
                 self.check_pending_utf8()?;
                 return Err(self.oversize("line"));
             }
-            let mut line = std::mem::take(&mut self.pending);
+            let mut line = self.take_pending();
             line.extend_from_slice(&input[..rel]);
             let delim = input[rel];
             if delim == b'\n' {
@@ -195,9 +198,9 @@ impl SseFramer {
                 *input = &input[rel + 1 + extra..];
                 return Ok(Some(line));
             }
-            // Hold the line until the next byte decides `\r` vs `\r\n`, but
-            // still reject definite invalid UTF-8 now — the peer may go idle.
-            utf8_ok_or_incomplete(&line)?;
+            // Hold the line until the next byte decides `\r` vs `\r\n`. The
+            // line is complete, so a truncated character is invalid now.
+            std::str::from_utf8(&line).map_err(|_| FrameError::InvalidUtf8)?;
             self.pending = line;
             self.held_cr = true;
             *input = &[];
@@ -216,9 +219,21 @@ impl SseFramer {
         Ok(None)
     }
 
+    fn take_pending(&mut self) -> Vec<u8> {
+        self.utf8_checked = 0;
+        std::mem::take(&mut self.pending)
+    }
+
     /// Reject definite invalid UTF-8 in `pending`; allow a truncated character.
-    fn check_pending_utf8(&self) -> Result<(), FrameError> {
-        utf8_ok_or_incomplete(&self.pending)
+    ///
+    /// Only the new bytes are read, so a line in small chunks stays linear.
+    fn check_pending_utf8(&mut self) -> Result<(), FrameError> {
+        match std::str::from_utf8(&self.pending[self.utf8_checked..]) {
+            Ok(_) => self.utf8_checked = self.pending.len(),
+            Err(err) if err.error_len().is_none() => self.utf8_checked += err.valid_up_to(),
+            Err(_) => return Err(FrameError::InvalidUtf8),
+        }
+        Ok(())
     }
 
     fn apply_line(
@@ -292,16 +307,6 @@ impl SseFramer {
 
 fn find_eol(bytes: &[u8]) -> Option<usize> {
     bytes.iter().position(|b| *b == b'\n' || *b == b'\r')
-}
-
-/// `Ok` when `bytes` is valid UTF-8, or only incomplete at the very end.
-/// A definite invalid sequence is [`FrameError::InvalidUtf8`].
-fn utf8_ok_or_incomplete(bytes: &[u8]) -> Result<(), FrameError> {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error_len().is_none() => Ok(()),
-        Err(_) => Err(FrameError::InvalidUtf8),
-    }
 }
 
 /// HTML field syntax: one optional space after the colon is not part of the value.
@@ -421,10 +426,10 @@ mod tests {
         let mut seen = 0usize;
         let mut peak_owned = 0usize;
         framer
-            .push(&body, |msg| {
+            .push(&body, |SseMessage { event, data }| {
                 seen += 1;
                 // Only event + data are owned per message (no id clone).
-                peak_owned = peak_owned.max(msg.event.len() + msg.data.len());
+                peak_owned = peak_owned.max(event.len() + data.len());
                 true
             })
             .unwrap();
@@ -485,6 +490,25 @@ mod tests {
         let err = push_collect(&mut framer, b"data: hi\xff\r").unwrap_err();
         assert_eq!(err, FrameError::InvalidUtf8);
         assert!(!framer.held_cr);
+    }
+
+    #[test]
+    fn test_invalid_utf8_in_a_complete_line_is_rejected() {
+        for line in [b"data: \xff\n".as_slice(), b"data: \xc3\n", b"data: \xc3\r"] {
+            let err = push_collect(&mut SseFramer::new(1024), line).unwrap_err();
+            assert_eq!(err, FrameError::InvalidUtf8, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_checked_bytes_of_a_pending_line_are_not_read_again() {
+        let mut framer = SseFramer::new(1024);
+        push_collect(&mut framer, b"data: hi\xc3").unwrap();
+        // A second read of this byte would fail.
+        framer.pending[0] = 0xff;
+        push_collect(&mut framer, b"\xa9").unwrap();
+        push_collect(&mut framer, b"x").unwrap();
+        assert_eq!(framer.utf8_checked, framer.pending.len());
     }
 
     #[test]
