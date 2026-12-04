@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Hash a self-build Gloas body, block, and bound envelope with eth-ssz-specs.
+"""Hash a rewritten Gloas body, block, and bound envelope with eth-ssz-specs.
 
 The unmodified body and envelope are the official ssz_static minimal
 `ssz_random/case_0` bytes at consensus-specs v1.7.0-beta.2 (read from a
 checked-in spec module). This script refuses to emit a rewritten root unless
 `hash_tree_root` of those bytes equals the published root in the same module.
 
-The rewrite sets the bid (and the envelope) the way a self-build fixture does:
-`builder_index = 2**64-1`, the fixture slot, and the fixture beacon parent.
+The rewrite sets the bid (and the envelope) the way a fixture does: the
+builder index (`2**64-1` for a self-build, the index of the spec bid when the
+option is absent), the fixture slot, and the fixture beacon parent.
 The block root is `hash_tree_root` of the BeaconBlock whose body is that
 rewrite. The envelope's `beacon_block_root` is that block root.
+
+With --fork-version and --genesis-validators-root, it also prints the signing
+roots of the block and the envelope. `gen_signing_roots.py` supplies the pyspec
+domain functions and reads DOMAIN_* from the pinned spec.
 
 Pinned package: eth-ssz-specs==0.1.0. Stdlib and that package only.
 Does not name a destination path.
@@ -27,6 +32,15 @@ if sys.version_info < (3, 12):
         f"error: python >= 3.12 required, got {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     )
 
+from gen_signing_roots import (
+    DomainType,
+    Version,
+    compute_domain,
+    compute_signing_root,
+    load_consensus_spec,
+    parse_domain_types,
+    parse_hex_bytes,
+)
 from ssz import (
     BitVector,
     Boolean,
@@ -44,6 +58,8 @@ from ssz import (
     active_fields,
     hash_tree_root,
 )
+
+SPEC_TAG = "v1.7.0-beta.2"
 
 PRESETS = {
     "minimal": {"committees": 4, "sync": 32, "ptc": 16},
@@ -431,7 +447,7 @@ def require_root(got: bytes, expected_hex: str, label: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gloas self-build fixture roots from eth-ssz-specs.")
+    parser = argparse.ArgumentParser(description="Gloas fixture roots from eth-ssz-specs.")
     parser.add_argument("--spec-module", required=True, help="Rust module file holding SPEC_*_SSZ constants")
     parser.add_argument("--preset", choices=sorted(PRESETS), default="minimal")
     parser.add_argument("--module", default="minimal", help="pub mod name inside --spec-module")
@@ -439,7 +455,9 @@ def main() -> int:
     parser.add_argument("--proposer-index", type=int, required=True)
     parser.add_argument("--parent-root", required=True, help="32-byte hex, no 0x")
     parser.add_argument("--state-root", required=True, help="32-byte hex, no 0x")
-    parser.add_argument("--builder-index", type=int, required=True)
+    parser.add_argument("--builder-index", type=int, help="default: the index of the spec bid")
+    parser.add_argument("--fork-version", help="4-byte hex; also prints the signing roots")
+    parser.add_argument("--genesis-validators-root", help="32-byte hex; required with --fork-version")
     args = parser.parse_args()
 
     try:
@@ -455,8 +473,10 @@ def main() -> int:
         raise SystemExit("error: parent-root and state-root must be 32 bytes")
     if not 0 <= args.slot < 2**64 or not 0 <= args.proposer_index < 2**64:
         raise SystemExit("error: slot and proposer-index must fit in uint64")
-    if not 0 <= args.builder_index < 2**64:
+    if args.builder_index is not None and not 0 <= args.builder_index < 2**64:
         raise SystemExit("error: builder-index must fit in uint64")
+    if (args.fork_version is None) != (args.genesis_validators_root is None):
+        raise SystemExit("error: --fork-version and --genesis-validators-root go together")
 
     mod = module_text(args.spec_module, args.module)
     body_ssz = bytes.fromhex(rust_hex_const(mod, "SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ"))
@@ -471,7 +491,8 @@ def main() -> int:
     require_root(bytes(hash_tree_root(envelope)), envelope_root_hex, "unmodified ExecutionPayloadEnvelope")
 
     bid = body.signed_execution_payload_bid.message
-    bid.builder_index = Uint64(args.builder_index)
+    builder_index = int(bid.builder_index) if args.builder_index is None else args.builder_index
+    bid.builder_index = Uint64(builder_index)
     bid.slot = Uint64(args.slot)
     bid.parent_block_root = Root(parent)
     body.signed_execution_payload_bid.message = bid
@@ -486,24 +507,35 @@ def main() -> int:
     block_root = hash_tree_root(block)
     body_root = hash_tree_root(body)
 
-    envelope.builder_index = Uint64(args.builder_index)
+    envelope.builder_index = Uint64(builder_index)
     envelope.beacon_block_root = Root(bytes(block_root))
     envelope.parent_beacon_block_root = Root(parent)
     envelope_root = hash_tree_root(envelope)
 
     print(f"package: eth-ssz-specs=={pkg}")
-    print("spec_tag: v1.7.0-beta.2")
+    print(f"spec_tag: {SPEC_TAG}")
     print(f"preset: {args.preset}")
     print(f"slot: {args.slot}")
     print(f"proposer_index: {args.proposer_index}")
     print(f"parent_root: {parent.hex()}")
     print(f"state_root: {state.hex()}")
-    print(f"builder_index: {args.builder_index}")
+    print(f"builder_index: {builder_index}")
     print(f"published_body_root: {body_root_hex}")
     print(f"published_envelope_root: {envelope_root_hex}")
-    print(f"self_build_body_root: {bytes(body_root).hex()}")
-    print(f"self_build_block_root: {bytes(block_root).hex()}")
+    print(f"body_root: {bytes(body_root).hex()}")
+    print(f"block_root: {bytes(block_root).hex()}")
     print(f"bound_envelope_root: {bytes(envelope_root).hex()}")
+    if args.fork_version is not None:
+        fork_version = Version(parse_hex_bytes("fork-version", args.fork_version, 4))
+        gvr = Root(parse_hex_bytes("genesis-validators-root", args.genesis_validators_root, 32))
+        markdown = "\n".join(
+            load_consensus_spec(SPEC_TAG, f"specs/{fork}/beacon-chain.md")
+            for fork in ("phase0", "gloas")
+        )
+        signed = {"DOMAIN_BEACON_PROPOSER": block, "DOMAIN_BEACON_BUILDER": envelope}
+        for name, domain_type in parse_domain_types(markdown, tuple(signed)).items():
+            domain = compute_domain(DomainType(domain_type), fork_version, gvr)
+            print(f"signing_root {name}: {bytes(compute_signing_root(signed[name], domain)).hex()}")
     return 0
 
 

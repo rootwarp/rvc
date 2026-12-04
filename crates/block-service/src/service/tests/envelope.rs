@@ -2,7 +2,6 @@
 
 use super::*;
 use beacon::WireBody;
-use eth_types::BeaconBlock;
 use signer::SignerError;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -91,15 +90,7 @@ async fn test_self_build_ssz_signs_block_then_envelope() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
     let response = self_build_ssz_response(slot);
-    let envelope_ssz = bound_self_build_envelope(&BeaconBlock {
-        slot,
-        proposer_index: 42,
-        parent_root: [0x11; 32],
-        state_root: [0x22; 32],
-        body: self_build_body(slot, [0x11; 32]),
-    });
-    let expected_root =
-        rvc_gloas::gloas_execution_payload_envelope_root(&envelope_ssz).expect("bound envelope");
+    let envelope_ssz = bound_self_build_envelope(&self_build_block(slot));
 
     let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
     let signer = Arc::new(MockSigner::new().with_trace(trace.clone()));
@@ -110,8 +101,11 @@ async fn test_self_build_ssz_signs_block_then_envelope() {
     assert!(result.is_ok(), "self-build SSZ must succeed: {result:?}");
 
     assert_eq!(signer.header_calls.lock().unwrap().len(), 1);
+    let header = signer.header_calls.lock().unwrap()[0].header.clone();
+    assert_eq!(hex::encode(header.object_root()), rvc_gloas::KAT_GLOAS_SELF_BUILD_BLOCK_ROOT);
     assert_eq!(signer.envelope_calls.lock().unwrap().len(), 1);
-    assert_eq!(signer.envelope_calls.lock().unwrap()[0].object_root, expected_root);
+    let envelope_root = signer.envelope_calls.lock().unwrap()[0].object_root;
+    assert_eq!(hex::encode(envelope_root), rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_ROOT);
     assert_eq!(beacon.publish_ssz_calls.lock().unwrap().len(), 1);
     assert!(beacon.publish_calls.lock().unwrap().is_empty());
     let envelopes = beacon.envelope_publish_calls.lock().unwrap();

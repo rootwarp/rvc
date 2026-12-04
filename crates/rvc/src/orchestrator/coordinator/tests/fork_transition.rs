@@ -2350,23 +2350,6 @@ fn gloas_builder_win_response(slot: Slot, builder_url: &str) -> ProduceBlockResp
     }
 }
 
-fn island_block_signing_root(block: &eth_types::BeaconBlock, schedule: &ForkSchedule) -> Root {
-    use crypto::{signing_root_for, DutyRef, SigningCtx};
-
-    let island_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
-            slot: block.slot,
-            proposer_index: block.proposer_index,
-            parent_root: block.parent_root,
-            state_root: block.state_root,
-        },
-        &block.body,
-    )
-    .expect("Gloas island block root");
-    let ctx = SigningCtx { fork_schedule: schedule, genesis_validators_root: [0xaa; 32] };
-    signing_root_for(&DutyRef::BlockRoot { root: &island_root, slot: block.slot }, &ctx)
-}
-
 fn block_records_for_slot(db: &SlashingDb, pubkey_hex: &str, slot: Slot) -> Vec<Option<String>> {
     db.get_blocks(pubkey_hex)
         .expect("slashing block query")
@@ -2514,15 +2497,14 @@ async fn test_gloas_slot_dispatches_produce_block_v4() {
             let envelope_ssz = hex::decode(message.trim_start_matches("0x")).expect("envelope ssz");
             let envelope_root =
                 rvc_gloas::gloas_execution_payload_envelope_root(&envelope_ssz).unwrap();
+            assert_eq!(hex::encode(envelope_root), rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_ROOT);
             let schedule = create_test_fork_schedule();
             let ctx = SigningCtx {
                 fork_schedule: schedule.as_ref(),
                 genesis_validators_root: [0xaa; 32],
             };
-            let builder_signing = signing_root_for(
-                &DutyRef::ExecutionPayloadEnvelopeRoot { root: &envelope_root, slot: GLOAS_SLOT },
-                &ctx,
-            );
+            let builder_signing =
+                hex::decode(rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_SIGNING_ROOT).unwrap();
             sig.verify(&pubkey, &builder_signing)
                 .expect("envelope must verify under DOMAIN_BEACON_BUILDER");
             let proposer_signing = signing_root_for(
@@ -2542,17 +2524,17 @@ async fn test_gloas_slot_dispatches_produce_block_v4() {
         block.try_tree_hash_root().is_err(),
         "Gloas body must not merkleize through the Electra/Deneb tree_hash bridge"
     );
-    let expected_signing = island_block_signing_root(&block, create_test_fork_schedule().as_ref());
+    let expected_signing = rvc_gloas::KAT_GLOAS_SELF_BUILD_BLOCK_SIGNING_ROOT;
     let block_sig = Signature::from_bytes(&publish[0].2).expect("block signature");
     block_sig
-        .verify(&pubkey, &expected_signing)
-        .expect("block signature must verify over DutyRef::BlockRoot island output");
+        .verify(&pubkey, &hex::decode(expected_signing).unwrap())
+        .expect("block signature must verify over the external signing root");
 
     let slot_blocks = block_records_for_slot(&slashing_db, &pubkey_hex, GLOAS_SLOT);
     assert_eq!(slot_blocks.len(), 1, "slashing DB must hold exactly one block record for 2240");
     assert_eq!(
         slot_blocks[0].as_deref(),
-        Some(hex::encode(expected_signing).as_str()),
+        Some(expected_signing),
         "slashing row must store the DutyRef::BlockRoot signing root"
     );
 
@@ -2584,7 +2566,7 @@ async fn test_gloas_slot_dispatches_produce_block_v4() {
     assert_eq!(after_replay.len(), 1, "replay of slot 2240 must be refused");
     assert_eq!(
         after_replay[0].as_deref(),
-        Some(hex::encode(expected_signing).as_str()),
+        Some(expected_signing),
         "remaining slashing row must still be the original DutyRef::BlockRoot hex"
     );
 }

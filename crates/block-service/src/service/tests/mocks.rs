@@ -1197,13 +1197,7 @@ pub(crate) fn self_build_json_response(slot: Slot) -> ProduceBlockResponse {
 }
 
 pub(crate) fn self_build_ssz_response(slot: Slot) -> ProduceBlockResponse {
-    let block = BeaconBlock {
-        slot,
-        proposer_index: 42,
-        parent_root: [0x11; 32],
-        state_root: [0x22; 32],
-        body: self_build_body(slot, [0x11; 32]),
-    };
+    let block = self_build_block(slot);
     let block_ssz = build_gloas_beacon_block_ssz(
         block.slot,
         block.proposer_index,

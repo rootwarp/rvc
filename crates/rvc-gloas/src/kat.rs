@@ -44,10 +44,33 @@ pub const KAT_GLOAS_SELF_BUILD_BLOCK_ROOT: &str =
 pub const KAT_GLOAS_BOUND_ENVELOPE_ROOT: &str =
     "da12da62506671f97eda440bff3dbc95bbc828d7789f381411e4a3b78d7f7257";
 
+/// Signing root of the [`KAT_GLOAS_SELF_BUILD_BLOCK_ROOT`] block under
+/// `DOMAIN_BEACON_PROPOSER`, fork version `0x00000008`, genesis validators root
+/// `0xaa` × 32. Same generator and spec pin.
+pub const KAT_GLOAS_SELF_BUILD_BLOCK_SIGNING_ROOT: &str =
+    "568ab00cb02379902717af1ca9ced9a014bd57c653920d9c4593a6e24f975da6";
+
+/// Signing root of the [`KAT_GLOAS_BOUND_ENVELOPE_ROOT`] envelope under
+/// `DOMAIN_BEACON_BUILDER`, with the same fork version and genesis validators root.
+pub const KAT_GLOAS_BOUND_ENVELOPE_SIGNING_ROOT: &str =
+    "f7185680588144d4bf125c19dedd6c09988a547ff74290ae2b70bd4498688dd0";
+
+/// Body root of the spec body with its own (external) bid index, slot 2240 and
+/// parent `0x01` × 32. Same generator and spec pin as
+/// [`KAT_GLOAS_SELF_BUILD_BODY_ROOT`], without `--builder-index`.
+pub const KAT_GLOAS_EXTERNAL_BID_BODY_ROOT: &str =
+    "dbfce3db82d0f5c4e04ca2072ac280631acc055651a8c36e1b6f8de7dc0f53bb";
+
+/// BeaconBlock root of that external-bid body, with the header of
+/// [`KAT_GLOAS_SELF_BUILD_BLOCK_ROOT`].
+pub const KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT: &str =
+    "03c8a27b24313444f06c29db64beee7c6ab707ca4ec0a3207cfbceb5f5437da9";
+
 #[cfg(test)]
 mod self_build_kat {
     use super::{
-        KAT_GLOAS_BOUND_ENVELOPE_ROOT, KAT_GLOAS_SELF_BUILD_BLOCK_ROOT,
+        KAT_GLOAS_BOUND_ENVELOPE_ROOT, KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT,
+        KAT_GLOAS_EXTERNAL_BID_BODY_ROOT, KAT_GLOAS_SELF_BUILD_BLOCK_ROOT,
         KAT_GLOAS_SELF_BUILD_BODY_ROOT,
     };
 
@@ -75,6 +98,31 @@ mod self_build_kat {
             .expect("spec body accepts a self-build binding")
     }
 
+    fn block_root(body: &[u8]) -> eth_types::Root {
+        crate::gloas_block_root(
+            &crate::HeaderFields {
+                slot: SLOT,
+                proposer_index: PROPOSER,
+                parent_root: [0x01; 32],
+                state_root: [0x02; 32],
+            },
+            body,
+        )
+        .expect("block root")
+    }
+
+    #[test]
+    fn test_gloas_external_bid_body_and_block_root() {
+        let spec = decode_hex(crate::spec_kat::minimal::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ);
+        let builder_index = crate::gloas_bid_builder_index(&spec).expect("bid index");
+        assert_ne!(builder_index, crate::BUILDER_INDEX_SELF_BUILD);
+        let body = crate::body_with_bid_binding(&spec, builder_index, SLOT, [0x01; 32])
+            .expect("spec body accepts a binding");
+        let body_root = crate::gloas_body_root(&body).expect("body root");
+        assert_eq!(encode_root(body_root), KAT_GLOAS_EXTERNAL_BID_BODY_ROOT);
+        assert_eq!(encode_root(block_root(&body)), KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT);
+    }
+
     #[test]
     fn test_gloas_self_build_body_root() {
         let root = crate::gloas_body_root(&self_build_body()).expect("body root");
@@ -83,17 +131,7 @@ mod self_build_kat {
 
     #[test]
     fn test_gloas_self_build_block_root() {
-        let root = crate::gloas_block_root(
-            &crate::HeaderFields {
-                slot: SLOT,
-                proposer_index: PROPOSER,
-                parent_root: [0x01; 32],
-                state_root: [0x02; 32],
-            },
-            &self_build_body(),
-        )
-        .expect("block root");
-        assert_eq!(encode_root(root), KAT_GLOAS_SELF_BUILD_BLOCK_ROOT);
+        assert_eq!(encode_root(block_root(&self_build_body())), KAT_GLOAS_SELF_BUILD_BLOCK_ROOT);
     }
 
     #[test]

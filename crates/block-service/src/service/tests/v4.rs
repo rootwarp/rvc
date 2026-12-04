@@ -12,19 +12,14 @@ fn gloas_unblinded(slot: Slot) -> MockBeaconClient {
 }
 
 fn gloas_ssz_client(slot: Slot) -> MockBeaconClient {
-    let parent_root = [0x11; 32];
-    let spec = gloas_body_ssz();
-    let index = rvc_gloas::gloas_bid_builder_index(&spec).expect("spec body");
-    let body = rvc_gloas::body_with_bid_binding(&spec, index, slot, parent_root)
-        .expect("spec body accepts a bid binding");
-    let body_offset: u32 = 84;
-    let mut ssz_bytes = Vec::new();
-    ssz_bytes.extend_from_slice(&slot.to_le_bytes());
-    ssz_bytes.extend_from_slice(&42u64.to_le_bytes());
-    ssz_bytes.extend_from_slice(&parent_root);
-    ssz_bytes.extend_from_slice(&[0x22; 32]);
-    ssz_bytes.extend_from_slice(&body_offset.to_le_bytes());
-    ssz_bytes.extend_from_slice(&body);
+    let block = gloas_block(slot);
+    let ssz_bytes = build_gloas_beacon_block_ssz(
+        block.slot,
+        block.proposer_index,
+        block.parent_root,
+        block.state_root,
+        &block.body,
+    );
     MockBeaconClient::from_response(ProduceBlockResponse {
         data: serde_json::Value::Null,
         is_blinded: false,
@@ -343,30 +338,21 @@ async fn test_gloas_electra_body_fails_closed_without_signer() {
     assert!(signer.block_calls.lock().unwrap().is_empty());
 }
 
+/// The signed header and the returned root of [`gloas_block`] at the Gloas slot.
+fn assert_external_bid_kat(header: &signer::BeaconBlockHeaderFields, block_root: Root) {
+    assert_eq!(hex::encode(header.body_root), rvc_gloas::KAT_GLOAS_EXTERNAL_BID_BODY_ROOT);
+    assert_eq!(hex::encode(header.object_root()), rvc_gloas::KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT);
+    assert_eq!(hex::encode(block_root), rvc_gloas::KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT);
+}
+
 #[tokio::test]
 async fn test_gloas_header_uses_island_body_leaf() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
-    let spec_body = gloas_body_ssz();
     assert!(
-        body_tree_hash_root(&spec_body).is_err(),
+        body_tree_hash_root(&gloas_body_ssz()).is_err(),
         "fixture must not be Electra/Deneb-decodable"
     );
-    let spec_root = rvc_gloas::gloas_body_root(&spec_body).expect("valid Gloas body");
-    assert_eq!(hex::encode(spec_root), rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_ROOT);
-
-    let block = gloas_block(slot);
-    let expected = rvc_gloas::gloas_body_root(&block.body).expect("aligned Gloas body");
-    let island_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
-            slot: block.slot,
-            proposer_index: block.proposer_index,
-            parent_root: block.parent_root,
-            state_root: block.state_root,
-        },
-        &block.body,
-    )
-    .expect("valid Gloas body");
 
     let signer = Arc::new(MockSigner::new());
     let service = BlockService::new(
@@ -381,19 +367,13 @@ async fn test_gloas_header_uses_island_body_leaf() {
     assert!(result.is_ok(), "Gloas island body must sign: {result:?}");
     let headers = signer.header_calls.lock().unwrap();
     assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].header.body_root, expected);
-    assert_eq!(headers[0].header.object_root(), island_root);
-    assert_eq!(result.unwrap().block_root, island_root);
+    assert_external_bid_kat(&headers[0].header, result.unwrap().block_root);
 }
 
 #[tokio::test]
 async fn test_gloas_ssz_e2e_signs_with_island_body_leaf() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
-    let spec_body = gloas_body_ssz();
-    let spec_root = rvc_gloas::gloas_body_root(&spec_body).unwrap();
-    assert_eq!(hex::encode(spec_root), rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_ROOT);
-
     let beacon = Arc::new(gloas_ssz_client(slot));
     let signer = Arc::new(MockSigner::new());
     let service = BlockService::new(
@@ -404,26 +384,13 @@ async fn test_gloas_ssz_e2e_signs_with_island_body_leaf() {
         [0xaa; 32],
     );
 
-    let parent_root = [0x11; 32];
-    let index = rvc_gloas::gloas_bid_builder_index(&spec_body).expect("spec body");
-    let body = rvc_gloas::body_with_bid_binding(&spec_body, index, slot, parent_root)
-        .expect("spec body accepts a bid binding");
-    let expected = rvc_gloas::gloas_body_root(&body).expect("aligned Gloas body");
-    let island_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields { slot, proposer_index: 42, parent_root, state_root: [0x22; 32] },
-        &body,
-    )
-    .expect("valid Gloas body");
-
     let result = service.propose_block(slot, &pubkey, 42, None).await;
     assert!(result.is_ok(), "Gloas SSZ proposal must succeed: {result:?}");
     assert_eq!(beacon.publish_ssz_calls.lock().unwrap().len(), 1);
     assert!(beacon.publish_calls.lock().unwrap().is_empty());
     let headers = signer.header_calls.lock().unwrap();
     assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].header.body_root, expected);
-    assert_eq!(headers[0].header.object_root(), island_root);
-    assert_eq!(result.unwrap().block_root, island_root);
+    assert_external_bid_kat(&headers[0].header, result.unwrap().block_root);
 }
 
 #[tokio::test]
