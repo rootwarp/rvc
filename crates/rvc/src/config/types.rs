@@ -3632,6 +3632,7 @@ payload_attestation_due_bps = 4000
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS rejects a file name that is not UTF-8")]
     fn load_passwords_rejects_a_non_utf8_secret_filename() {
         use std::os::unix::ffi::OsStringExt;
 

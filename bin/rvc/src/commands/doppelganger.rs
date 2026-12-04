@@ -162,8 +162,10 @@ mod tests {
             ("a legacy marker", MARKER_FILENAME, Some(no_owner.as_slice())),
         ];
         for (case, name, bytes) in rows {
-            let keys = tempfile::tempdir().expect("The test must create the keystore directory.");
-            let slash = tempfile::tempdir().expect("The test must create the database directory.");
+            let keys = rvc_test_support::real_tempdir()
+                .expect("The test must create the keystore directory.");
+            let slash = rvc_test_support::real_tempdir()
+                .expect("The test must create the database directory.");
             write_marker_without_keys(keys.path());
             let entry = slash.path().join(name);
             if let Some(bytes) = bytes {
@@ -207,9 +209,10 @@ mod tests {
             inspect_fallback, write_fallback_marker, DetectionMarker, FallbackMarkerPath,
             MarkerInspect,
         };
-        let keys_a = tempfile::tempdir().expect("The test must create keystore A.");
-        let keys_b = tempfile::tempdir().expect("The test must create keystore B.");
-        let slash = tempfile::tempdir().expect("The test must create the database directory.");
+        let keys_a = rvc_test_support::real_tempdir().expect("The test must create keystore A.");
+        let keys_b = rvc_test_support::real_tempdir().expect("The test must create keystore B.");
+        let slash =
+            rvc_test_support::real_tempdir().expect("The test must create the database directory.");
         let db = slash.path().join("a.sqlite");
         let fallback = FallbackMarkerPath::for_config(keys_a.path(), &db)
             .expect("The test must find a fallback path beside the database.");

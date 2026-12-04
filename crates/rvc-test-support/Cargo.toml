@@ -18,6 +18,7 @@ workspace = true
 rcgen.workspace = true
 # default-features = false: rustls's default set enables `aws_lc_rs`. This crate
 # only installs the workspace `ring` provider (see `install_ring_crypto_provider`).
+tempfile.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["net", "rt", "macros", "time"] }
 tokio-stream.workspace = true

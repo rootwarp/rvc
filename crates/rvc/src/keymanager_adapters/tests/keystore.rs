@@ -2532,7 +2532,7 @@ fn delete_skips_the_keystore_dir_sync_when_the_directory_is_missing() {
 fn delete_with_an_absent_keystore_path_fsyncs_every_directory_the_denylist_creates() {
     use crate::deletion_denylist::{take_syncs, Synced};
 
-    let root = TempDir::new().unwrap();
+    let root = rvc_test_support::real_tempdir().unwrap();
     let absent = root.path().join("absent");
     let keystore_path = absent.join("keystore");
     let slashing_db_path = root.path().join("slashing.db");

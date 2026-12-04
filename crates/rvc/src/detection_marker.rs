@@ -3346,10 +3346,17 @@ mod tests {
         DetectionMarker { epoch: 1, unix_secs: 2, pubkeys: vec![pubkey()] }
     }
 
+    /// The refusal text for a database file that is a symlink. Linux opens the
+    /// symlink itself with `O_PATH`, and then refuses it. Other systems refuse
+    /// the open with `ELOOP`.
+    const SYMLINKED_DB_REFUSAL: &str =
+        if cfg!(target_os = "linux") { "one link" } else { "symbolic links" };
+
     /// Create the directories `names` in a new temporary directory. Return
     /// the temporary directory and the paths of the new directories.
     fn temp_dirs<const N: usize>(names: [&str; N]) -> (tempfile::TempDir, [PathBuf; N]) {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let paths = names.map(|name| root.path().join(name));
         for path in &paths {
             fs::create_dir(path).expect("The test must create a directory.");
@@ -3402,7 +3409,8 @@ mod tests {
     ///    `InvalidData` with the marker path.
     #[test]
     fn clear_fallback_marker_removes_only_an_owned_marker_of_this_keystore() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
         let other = root.path().join("other");
         let slash = root.path().join("slash");
@@ -3528,6 +3536,7 @@ mod tests {
     /// - A clear for B finds no marker, and the marker of A stays.
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS rejects a file name that is not UTF-8")]
     fn fallback_names_keep_the_native_bytes_of_the_db_file_name() {
         use std::os::unix::ffi::OsStrExt;
         let (_root, [keys_a, keys_b, slash]) = temp_dirs(["a", "b", "slash"]);
@@ -3619,6 +3628,7 @@ mod tests {
     /// - The marker stays.
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS rejects a file name that is not UTF-8")]
     fn fallback_owner_that_is_not_utf8_keeps_the_marker() {
         use std::os::unix::ffi::OsStrExt;
         let (root, [slash]) = temp_dirs(["slash"]);
@@ -4089,7 +4099,8 @@ mod tests {
     /// symlink and a hard link in `other` give the database two more names.
     /// For each of the three names, the test requires these results:
     ///
-    /// - The check refuses the name and gives the reason "one link".
+    /// - The check refuses the name and gives the reason "one link". Outside
+    ///   Linux, the reason for the symlink is [`SYMLINKED_DB_REFUSAL`].
     /// - The clear fails.
     /// - The marker keeps its bytes.
     #[cfg(unix)]
@@ -4107,15 +4118,20 @@ mod tests {
         fs::hard_link(&db, other.join("hard.sqlite"))
             .expect("The test must create a hard link of the database file.");
 
-        for name in [other.join("link.sqlite"), other.join("hard.sqlite"), db] {
+        let rows = [
+            (other.join("link.sqlite"), SYMLINKED_DB_REFUSAL),
+            (other.join("hard.sqlite"), "one link"),
+            (db, "one link"),
+        ];
+        for (name, reason) in rows {
             let checked = check_slashing_db_name(&keys, &name).map_err(|err| err.to_string());
             let alias = FallbackMarkerPath::for_config(&keys, &name)
                 .expect("The test must find a fallback path beside the database.");
             let cleared = clear_fallback_marker(&alias, &keys).map_err(|err| err.to_string());
 
             assert!(
-                matches!(&checked, Err(text) if text.contains("one link")),
-                "The check must refuse {} and give the reason \"one link\". The result is \
+                matches!(&checked, Err(text) if text.contains(reason)),
+                "The check must refuse {} and give the reason \"{reason}\". The result is \
                  {checked:?}.",
                 name.display()
             );
@@ -4926,7 +4942,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fallback_dir_fsync_failure_after_rename_is_not_durable() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let db_dir = root.path().join("db");
         fs::create_dir(&db_dir).expect("The test must create the database directory.");
         let fallback =
@@ -6324,8 +6341,10 @@ mod tests {
     /// A keystore directory and a slashing database directory, with a
     /// pre-allocated record and the owned fallback of the database.
     fn paths_with_a_fallback() -> (tempfile::TempDir, tempfile::TempDir, DetectionPaths) {
-        let keys = tempfile::tempdir().expect("The test must create a keystore directory.");
-        let db = tempfile::tempdir().expect("The test must create a database directory.");
+        let keys =
+            rvc_test_support::real_tempdir().expect("The test must create a keystore directory.");
+        let db =
+            rvc_test_support::real_tempdir().expect("The test must create a database directory.");
         preallocate_detection_record(keys.path()).expect("The test must pre-allocate the record.");
         let fallback = FallbackMarkerPath::for_config(keys.path(), &db.path().join("db.sqlite"))
             .expect("The database directory must give a fallback.");

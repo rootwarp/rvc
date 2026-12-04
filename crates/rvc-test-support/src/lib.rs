@@ -11,6 +11,7 @@
 //! - [`start_mtls_server`] — bind `127.0.0.1:0`, serve a tonic service over mTLS
 //! - Self-signed leaf helpers for audit-CN / unit-test fixtures
 //! - On-disk PEM writers for process-boundary fixtures (`TlsConfig` paths)
+//! - [`real_tempdir`]: a temporary directory for a slashing database
 //!
 //! All `rcgen` usage in the workspace should live here.
 
@@ -23,6 +24,26 @@ use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+
+// ---------------------------------------------------------------------------
+// Temporary directories
+// ---------------------------------------------------------------------------
+
+/// The system temporary directory, as a path with no symlink.
+///
+/// On macOS, the default `TMPDIR` is in `/var`, which is a symlink to `/private/var`.
+pub fn real_temp_root() -> PathBuf {
+    let root = std::env::temp_dir();
+    root.canonicalize().unwrap_or(root)
+}
+
+/// A new temporary directory whose path has no symlink.
+///
+/// rvc refuses a slashing database path that has a symlink. Use this function for each
+/// directory that holds a slashing database.
+pub fn real_tempdir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(real_temp_root())
+}
 
 // ---------------------------------------------------------------------------
 // TestPki

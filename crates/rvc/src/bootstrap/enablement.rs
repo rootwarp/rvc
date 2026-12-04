@@ -864,7 +864,8 @@ mod tests {
         let slashing_db =
             Arc::new(SlashingDb::open_in_memory().expect("The in-memory slashing DB must open."));
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keystore = root.path().join("keys");
         let db_dir = root.path().join("db");
         for dir in [&keystore, &db_dir] {

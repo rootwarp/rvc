@@ -2341,8 +2341,90 @@ mod tests {
         }
     }
 
-    fn isolated_client(limits: FetchLimits) -> reqwest::Client {
-        proposer_config_client_builder(true, limits).no_proxy().build().expect("client")
+    /// The real-time limit of [`hold_clock`]. It is less than the 5 minutes that nextest allows.
+    #[cfg(unix)]
+    const CLOCK_HOLD_LIMIT: Duration = Duration::from_secs(120);
+
+    /// Keeps the paused clock still. Only [`pass`] moves it while this value lives.
+    #[cfg(unix)]
+    #[must_use]
+    struct ClockHold {
+        expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _hold: std::sync::mpsc::Sender<()>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for ClockHold {
+        fn drop(&mut self) {
+            if self.expired.load(std::sync::atomic::Ordering::SeqCst) && !std::thread::panicking() {
+                panic!("The clock hold expired before the test ended.");
+            }
+        }
+    }
+
+    /// Hold the paused clock until the returned value drops.
+    ///
+    /// An idle tokio runtime moves a paused clock to the next timer, also when socket data is on
+    /// its way. It does not do that while a blocking task runs. After `limit` of real time, the
+    /// task ends so that the timeouts of a stuck test can fire. Such a test always fails.
+    #[cfg(unix)]
+    fn hold_clock_for(limit: Duration) -> ClockHold {
+        let (hold, released) = std::sync::mpsc::channel::<()>();
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expired_task = std::sync::Arc::clone(&expired);
+        tokio::task::spawn_blocking(move || {
+            if released.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("The clock hold expired after {limit:?} of real time. The test fails.");
+                expired_task.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        ClockHold { expired, _hold: hold }
+    }
+
+    #[cfg(unix)]
+    fn hold_clock() -> ClockHold {
+        hold_clock_for(CLOCK_HOLD_LIMIT)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "The clock hold expired before the test ended.")]
+    async fn an_expired_clock_hold_fails_the_test() {
+        let _clock = hold_clock_for(Duration::ZERO);
+        // The paused clock moves to this timer only after the hold ended.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    /// Moves the held clock by `time` in steps. Before each step, the tasks read all sent bytes.
+    #[cfg(unix)]
+    async fn pass(time: Duration) {
+        const STEP: Duration = Duration::from_millis(100);
+        let end = tokio::time::Instant::now() + time;
+        while tokio::time::Instant::now() < end {
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(STEP.min(end - tokio::time::Instant::now())).await;
+        }
+    }
+
+    /// A listener on a Unix socket, and a client that sends each request to it.
+    ///
+    /// A write to a Unix socket is readable for the peer when the write returns. Loopback TCP
+    /// does not give that on macOS.
+    #[cfg(unix)]
+    fn unix_server(
+        limits: FetchLimits,
+    ) -> (tempfile::TempDir, tokio::net::UnixListener, reqwest::Client) {
+        let dir = tempfile::tempdir().expect("socket dir");
+        let path = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let client = proposer_config_client_builder(true, limits)
+            .no_proxy()
+            .unix_socket(path)
+            .build()
+            .expect("client");
+        (dir, listener, client)
     }
 
     fn private_meters() -> RefreshMeters {
@@ -2457,13 +2539,14 @@ mod tests {
     /// Headers after the connect budget and after the body-idle budget, but
     /// inside the request deadline, must succeed. A client-level read timeout
     /// of 10s-from-send (or of the idle budget) would fail this.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn fetch_headers_after_connect_budget_and_before_request_deadline_succeed() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let limits = isolated_limits();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let _clock = hold_clock();
+        let (_dir, listener, client) = unix_server(limits);
         let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
         let got_request = std::sync::Arc::new(tokio::sync::Notify::new());
         let accepted_srv = std::sync::Arc::clone(&accepted);
@@ -2485,7 +2568,7 @@ mod tests {
                 }
             }
             got_request_srv.notify_one();
-            tokio::time::sleep(header_delay).await;
+            pass(header_delay).await;
             let pubkey = pubkey_hex_repeated("ab", "0x");
             let fee = fee_hex_repeated("cd");
             let json =
@@ -2498,12 +2581,11 @@ mod tests {
             sock.write_all(json.as_bytes()).await.expect("body");
         });
 
-        let client = isolated_client(limits);
         let start = tokio::time::Instant::now();
         let fetch = tokio::spawn(async move {
             fetch_proposer_config_with_client(
                 &client,
-                &format!("http://{addr}/config"),
+                "http://127.0.0.1/config",
                 None,
                 true,
                 limits.body_idle_timeout,
@@ -2530,13 +2612,14 @@ mod tests {
 
     /// A header wait past the request deadline fails with `timed out`, at the
     /// request deadline, after the server has accepted and read the request.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn fetch_headers_past_the_request_deadline_time_out() {
         use tokio::io::AsyncReadExt;
 
         let limits = isolated_limits();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let _clock = hold_clock();
+        let (_dir, listener, client) = unix_server(limits);
         let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
         let got_request = std::sync::Arc::new(tokio::sync::Notify::new());
         let accepted_srv = std::sync::Arc::clone(&accepted);
@@ -2557,15 +2640,14 @@ mod tests {
                 }
             }
             got_request_srv.notify_one();
-            tokio::time::sleep(limits.request_timeout + Duration::from_millis(500)).await;
+            pass(limits.request_timeout + Duration::from_millis(500)).await;
         });
 
-        let client = isolated_client(limits);
         let start = tokio::time::Instant::now();
         let fetch = tokio::spawn(async move {
             fetch_proposer_config_with_client(
                 &client,
-                &format!("http://{addr}/config"),
+                "http://127.0.0.1/config",
                 None,
                 true,
                 limits.body_idle_timeout,
@@ -2590,13 +2672,14 @@ mod tests {
 
     /// A stall between body chunks fails at the idle timeout, after headers
     /// and the first chunk, and before the request deadline.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn fetch_body_idle_timeout_bounds_a_stall_between_chunks() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let limits = isolated_limits();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let _clock = hold_clock();
+        let (_dir, listener, client) = unix_server(limits);
         let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
         let got_request = std::sync::Arc::new(tokio::sync::Notify::new());
         let accepted_srv = std::sync::Arc::clone(&accepted);
@@ -2620,15 +2703,14 @@ mod tests {
             sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
                 .await
                 .expect("first chunk");
-            tokio::time::sleep(limits.request_timeout + Duration::from_secs(1)).await;
+            pass(limits.request_timeout + Duration::from_secs(1)).await;
         });
 
-        let client = isolated_client(limits);
         let start = tokio::time::Instant::now();
         let fetch = tokio::spawn(async move {
             fetch_proposer_config_with_client(
                 &client,
-                &format!("http://{addr}/config"),
+                "http://127.0.0.1/config",
                 None,
                 true,
                 limits.body_idle_timeout,
@@ -2654,13 +2736,13 @@ mod tests {
 
     /// Gaps between chunks each stay under the idle timeout, and their sum does not.
     /// A single idle deadline from the first chunk would fail this fetch.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn fetch_body_idle_timeout_rearms_on_each_chunk() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Idle is 2s. Two 1.5s gaps sum past that idle budget and stay inside
-        // the request deadline. Paused time can also burn about one connect
-        // timeout before the body starts, so the request deadline is loose.
+        // the request deadline.
         let limits = FetchLimits {
             connect_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(30),
@@ -2669,8 +2751,8 @@ mod tests {
         let body = br#"{"proposer_config":{}}"#;
         let parts: [&[u8]; 3] = [&body[..8], &body[8..18], &body[18..]];
         let gap = Duration::from_millis(1500);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let _clock = hold_clock();
+        let (_dir, listener, client) = unix_server(limits);
         let got_request = std::sync::Arc::new(tokio::sync::Notify::new());
         let got_request_srv = std::sync::Arc::clone(&got_request);
         tokio::spawn(async move {
@@ -2693,7 +2775,7 @@ mod tests {
                 .expect("headers");
             for (i, part) in parts.iter().enumerate() {
                 if i > 0 {
-                    tokio::time::sleep(gap).await;
+                    pass(gap).await;
                 }
                 let chunk = format!("{:x}\r\n", part.len());
                 sock.write_all(chunk.as_bytes()).await.expect("chunk size");
@@ -2703,12 +2785,11 @@ mod tests {
             sock.write_all(b"0\r\n\r\n").await.expect("end");
         });
 
-        let client = isolated_client(limits);
         let start = tokio::time::Instant::now();
         let fetch = tokio::spawn(async move {
             fetch_proposer_config_with_client(
                 &client,
-                &format!("http://{addr}/config"),
+                "http://127.0.0.1/config",
                 None,
                 true,
                 limits.body_idle_timeout,
@@ -3460,6 +3541,7 @@ mod tests {
     }
 
     /// Chunks arrive inside the idle budget. The total deadline still fires, and apply does not run.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn fetch_slow_trickle_hits_the_total_deadline_and_applies_nothing() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3471,8 +3553,8 @@ mod tests {
             request_timeout: Duration::from_secs(8),
             body_idle_timeout: Duration::from_secs(2),
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let _clock = hold_clock();
+        let (_dir, listener, client) = unix_server(limits);
         let got_request = std::sync::Arc::new(tokio::sync::Notify::new());
         let got_request_srv = std::sync::Arc::clone(&got_request);
         tokio::spawn(async move {
@@ -3498,12 +3580,11 @@ mod tests {
                 if sock.write_all(b"1\r\nx\r\n").await.is_err() {
                     return;
                 }
-                tokio::time::sleep(gap).await;
+                pass(gap).await;
             }
         });
 
-        let client = isolated_client(limits);
-        let url = format!("http://{addr}/config");
+        let url = "http://127.0.0.1/config".to_string();
         let err_slot = std::sync::Arc::new(Mutex::new(String::new()));
         let failed = std::sync::Arc::new(tokio::sync::Notify::new());
         let applied = std::sync::Arc::new(AtomicBool::new(false));

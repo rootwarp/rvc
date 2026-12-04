@@ -234,7 +234,7 @@ mod tests {
     fn test_open_slashing_db_enforces_strict_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = TempDir::new().unwrap();
+        let dir = rvc_test_support::real_tempdir().unwrap();
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).unwrap();
         let db_path = dir.path().join("slashing.db");
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn test_open_slashing_db_acquires_keystore_lock_and_reports_contention() {
-        let dir = TempDir::new().unwrap();
+        let dir = rvc_test_support::real_tempdir().unwrap();
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).unwrap();
         let db_path = dir.path().join("slashing.db");
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn test_open_slashing_db_loads_existing_denylist() {
-        let dir = TempDir::new().unwrap();
+        let dir = rvc_test_support::real_tempdir().unwrap();
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).unwrap();
         let db_path = dir.path().join("slashing.db");
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn test_open_slashing_db_applies_strict_slashing_semantics() {
-        let dir = TempDir::new().unwrap();
+        let dir = rvc_test_support::real_tempdir().unwrap();
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).unwrap();
         let db_path = dir.path().join("slashing.db");
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn test_open_slashing_db_gloas_epoch_rejects_null_root_double_vote() {
-        let dir = TempDir::new().unwrap();
+        let dir = rvc_test_support::real_tempdir().unwrap();
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).unwrap();
         let db_path = dir.path().join("slashing.db");
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn test_bootstrap_ctx_from_slashing_handles() {
-        let dir = TempDir::new().unwrap();
+        let dir = rvc_test_support::real_tempdir().unwrap();
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).unwrap();
         let db_path = dir.path().join("slashing.db");

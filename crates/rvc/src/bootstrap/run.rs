@@ -1784,8 +1784,10 @@ mod tests {
     /// test writes the marker directly as JSON.
     #[tokio::test(flavor = "current_thread")]
     async fn boot_refuses_an_owned_fallback_marker() {
-        let keys = tempfile::tempdir().expect("The test must create the keystore directory.");
-        let slash = tempfile::tempdir().expect("The test must create the database directory.");
+        let keys =
+            rvc_test_support::real_tempdir().expect("The test must create the keystore directory.");
+        let slash =
+            rvc_test_support::real_tempdir().expect("The test must create the database directory.");
         let owned = slash.path().join(".rvc.doppelganger_detected.a.sqlite");
         let body = serde_json::json!({
             "version": 1,
@@ -1853,8 +1855,10 @@ mod tests {
     /// exit code 12 before it opens the database.
     #[tokio::test(flavor = "current_thread")]
     async fn boot_refuses_an_unreadable_owned_fallback_marker() {
-        let keys = tempfile::tempdir().expect("The test must create the keystore directory.");
-        let slash = tempfile::tempdir().expect("The test must create the database directory.");
+        let keys =
+            rvc_test_support::real_tempdir().expect("The test must create the keystore directory.");
+        let slash =
+            rvc_test_support::real_tempdir().expect("The test must create the database directory.");
         let owned = slash.path().join(".rvc.doppelganger_detected.a.sqlite");
         std::fs::create_dir(&owned).expect("The test must create a directory at the owned path.");
 
@@ -1917,7 +1921,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn boot_refuses_a_second_name_of_a_database_with_a_fallback_marker() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let [keys, slash, other] = ["keys", "slash", "other"].map(|name| root.path().join(name));
         for dir in [&keys, &slash, &other] {
             std::fs::create_dir(dir).expect("The test must create a directory.");
@@ -1943,6 +1948,8 @@ mod tests {
         std::os::unix::fs::symlink(&keys, root.path().join("keys-link"))
             .expect("The test must create a symlink to the keystore directory.");
         let detected = EXIT_DOPPELGANGER_DETECTED;
+        // Linux opens the symlink itself and refuses it. Other systems refuse the open (`ELOOP`).
+        let symlink_refusal = if cfg!(target_os = "linux") { "one link" } else { "symbolic links" };
         let rows = [
             (
                 "a symlink to the keystore directory",
@@ -1950,7 +1957,7 @@ mod tests {
                 1,
                 "no symlink",
             ),
-            ("a symlink to the database file", other.join("a.sqlite"), 1, "one link"),
+            ("a symlink to the database file", other.join("a.sqlite"), 1, symlink_refusal),
             ("a hard link of the database file", other.join("h.sqlite"), 1, "one link"),
             ("the first name of a file with two links", slash.join("h.sqlite"), 1, "one link"),
             ("a symlink in the directory path", root.path().join("link/a.sqlite"), 1, "no symlink"),
@@ -2194,7 +2201,7 @@ mod tests {
     fn shell_char_tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(SHELL_CHARACTERS)
-            .tempdir()
+            .tempdir_in(rvc_test_support::real_temp_root())
             .expect("The test must create a temporary directory.")
     }
 
@@ -2394,8 +2401,10 @@ mod tests {
     /// `0xzz` stops boot after the slashing database step and before a
     /// network call.
     fn fallback_probe_fixture(detection: bool) -> (tempfile::TempDir, tempfile::TempDir, Config) {
-        let keys = tempfile::tempdir().expect("The test must create the keystore directory.");
-        let slash = tempfile::tempdir().expect("The test must create the database directory.");
+        let keys =
+            rvc_test_support::real_tempdir().expect("The test must create the keystore directory.");
+        let slash =
+            rvc_test_support::real_tempdir().expect("The test must create the database directory.");
         let db = slash.path().join("slashing.sqlite");
         try_seed_slashing_db(&db);
         let config = Config {
@@ -2888,7 +2897,7 @@ mod tests {
     /// No tasks are spawned yet, so no drain is required.
     #[tokio::test]
     async fn test_keystore_lock_contention_returns_exit_code_not_process_exit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = rvc_test_support::real_tempdir().expect("tempdir");
         let keystore = dir.path().join("keys");
         std::fs::create_dir_all(&keystore).expect("keystore dir");
         let db_path = dir.path().join("slashing.db");
@@ -3555,7 +3564,8 @@ mod tests {
             ("off", false, vec![stale.clone()], RecordInspect::Absent),
         ];
         for (state, detection, kept, record) in rows {
-            let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
+            let dir = rvc_test_support::real_tempdir()
+                .expect("The test must create a temporary directory.");
             let keystore = dir.path().join("keys");
             std::fs::create_dir_all(&keystore).expect("The test must create the keystore.");
             let db_path = dir.path().join("slashing.db");

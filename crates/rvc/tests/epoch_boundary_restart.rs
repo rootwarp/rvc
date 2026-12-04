@@ -564,7 +564,8 @@ struct Boot {
 /// `run_with_slot_clock` task starts.
 async fn boot_at_slot(start_slot: u64, opts: BootOpts) -> Boot {
     let recorders = install_recorders();
-    let dir = TempDir::new().expect("The test must create the temporary directory.");
+    let dir =
+        rvc_test_support::real_tempdir().expect("The test must create the temporary directory.");
     let secret = SecretKey::from_bytes(&[0x2a; 32]).expect("The fixed secret key must be valid.");
     let pubkey = format!("0x{}", hex::encode(secret.public_key().to_bytes()));
     let (keystore_path, password_file) = write_keys(dir.path(), &secret);

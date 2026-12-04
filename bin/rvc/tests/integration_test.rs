@@ -797,9 +797,9 @@ impl SmokeHarness {
         gate: Option<Arc<Barrier>>,
         spawn: impl FnOnce(&Path, &TestPorts) -> Child,
     ) -> Self {
-        let keystore_dir = TempDir::new().expect("keystore dir");
+        let keystore_dir = rvc_test_support::real_tempdir().expect("keystore dir");
         let password_file = install_smoke_keystore(&keystore_dir);
-        let slashing_db_dir = TempDir::new().expect("slashing db dir");
+        let slashing_db_dir = rvc_test_support::real_tempdir().expect("slashing db dir");
         let slashing_db_path = slashing_db_dir.path().join("slashing.db");
         let validators_config = create_validators_config(&keystore_dir);
         let ports = TestPorts::allocate();
@@ -1099,9 +1099,9 @@ async fn test_startup_fails_closed_on_genesis_root_mismatch() {
         .start()
         .await;
 
-    let keystore_dir = TempDir::new().expect("keystore dir");
+    let keystore_dir = rvc_test_support::real_tempdir().expect("keystore dir");
     let password_file = install_smoke_keystore(&keystore_dir);
-    let slashing_db_dir = TempDir::new().expect("slashing db dir");
+    let slashing_db_dir = rvc_test_support::real_tempdir().expect("slashing db dir");
     let slashing_db_path = slashing_db_dir.path().join("slashing.db");
     let validators_config = create_validators_config(&keystore_dir);
     let ports = TestPorts::allocate();
@@ -1140,9 +1140,9 @@ async fn test_startup_fails_closed_on_genesis_root_mismatch() {
 async fn test_startup_fails_closed_on_unsupported_fork() {
     let mock_bn = MockBn::builder().with_head_fork_version("0xdeadbeef").start().await;
 
-    let keystore_dir = TempDir::new().expect("keystore dir");
+    let keystore_dir = rvc_test_support::real_tempdir().expect("keystore dir");
     let password_file = install_smoke_keystore(&keystore_dir);
-    let slashing_db_dir = TempDir::new().expect("slashing db dir");
+    let slashing_db_dir = rvc_test_support::real_tempdir().expect("slashing db dir");
     let slashing_db_path = slashing_db_dir.path().join("slashing.db");
     let validators_config = create_validators_config(&keystore_dir);
     let ports = TestPorts::allocate();

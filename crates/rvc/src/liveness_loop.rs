@@ -3953,7 +3953,7 @@ mod tests {
     /// record beside the slashing database is what the next boot refuses.
     #[tokio::test(start_paused = true)]
     async fn sigterm_during_marker_retry_exits_12_and_boot_is_refused() {
-        let fallback = tempfile::tempdir().expect("temp");
+        let fallback = rvc_test_support::real_tempdir().expect("temp");
         let missing = missing_marker_dir("sigterm");
         let (m, task, executor, shutdown_rx, token, clock) =
             latched_loop_with_failing_marker(&missing).await;
@@ -3987,7 +3987,7 @@ mod tests {
             ),
             "the fallback marker must be durable"
         );
-        let clean = tempfile::tempdir().expect("clean keystore");
+        let clean = rvc_test_support::real_tempdir().expect("clean keystore");
         let err = boot_refusing(clean.path(), Some(fallback.path().join("slashing.sqlite"))).await;
         assert_eq!(err.exit_code(), EXIT_DOPPELGANGER_DETECTED);
         task.abort();
@@ -3996,7 +3996,7 @@ mod tests {
     /// A failed keystore write, then token cancel, still exits 12 with a fallback.
     #[tokio::test(start_paused = true)]
     async fn token_cancel_during_marker_retry_exits_12() {
-        let fallback = tempfile::tempdir().expect("temp");
+        let fallback = rvc_test_support::real_tempdir().expect("temp");
         let missing = missing_marker_dir("cancel");
         let (m, task, executor, shutdown_rx, token, clock) =
             latched_loop_with_failing_marker(&missing).await;
@@ -4025,7 +4025,7 @@ mod tests {
     /// A panicking registered task while the latch is set must not exit 0 or 16.
     #[tokio::test]
     async fn panic_while_latched_exits_12_with_a_fallback_marker() {
-        let fallback = tempfile::tempdir().expect("temp");
+        let fallback = rvc_test_support::real_tempdir().expect("temp");
         let missing = missing_marker_dir("panic");
         let m = machine();
         let pk = new_pk();
@@ -4083,8 +4083,8 @@ mod tests {
     /// in place, the drain exits 12, and the next boot refuses that record.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn in_place_record_survives_marker_and_fallback_write_failure() {
-        let keys = tempfile::tempdir().expect("keys");
-        let fallback = tempfile::tempdir().expect("fallback");
+        let keys = rvc_test_support::real_tempdir().expect("keys");
+        let fallback = rvc_test_support::real_tempdir().expect("fallback");
         let _keys_faults = marker_writes_fail(keys.path());
         let _fallback_faults = marker_writes_fail(fallback.path());
         crate::detection_marker::preallocate_detection_record(keys.path()).expect("record");
@@ -4145,8 +4145,10 @@ mod tests {
     /// - Boot for instance A must return exit code 12.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn fallback_marker_of_one_instance_does_not_refuse_another_sharing_the_db_dir() {
-        let shared = tempfile::tempdir().expect("The test must create the database directory.");
-        let root_a = tempfile::tempdir().expect("The test must create the parent of keystore A.");
+        let shared =
+            rvc_test_support::real_tempdir().expect("The test must create the database directory.");
+        let root_a = rvc_test_support::real_tempdir()
+            .expect("The test must create the parent of keystore A.");
         let keys_a = root_a.path().join("keys");
         let db_a = shared.path().join("a.sqlite");
         let fallback = crate::detection_marker::FallbackMarkerPath::for_config(&keys_a, &db_a)
@@ -4179,7 +4181,8 @@ mod tests {
             "The drain of instance A must return the doppelganger detection error. The result \
              is {res:?}."
         );
-        let keys_b = tempfile::tempdir().expect("The test must create the keystore of instance B.");
+        let keys_b = rvc_test_support::real_tempdir()
+            .expect("The test must create the keystore of instance B.");
         let err = boot_refusing(keys_b.path(), Some(shared.path().join("b.sqlite"))).await;
         assert_ne!(
             err.exit_code(),
@@ -4206,8 +4209,10 @@ mod tests {
     ///   attempt, and the drain returns exit 12.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn drain_retries_while_three_writes_fail_and_exits_12_after_one_succeeds() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
-        let fallback = tempfile::tempdir().expect("The test must create the database directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
+        let fallback =
+            rvc_test_support::real_tempdir().expect("The test must create the database directory.");
         let guard = marker_writes_fail(fallback.path());
         let m = latched_machine();
         let machine = Arc::clone(&m);
@@ -4487,7 +4492,8 @@ mod tests {
     async fn drain_waits_while_both_writes_fail_then_exits_12_once_the_fallback_exists() {
         const FAILING_SECS: u64 = 3_600;
         let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let db_dir = root.path().join("db");
         let token = CancellationToken::new();
         let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
@@ -4847,7 +4853,8 @@ mod tests {
     #[tracing_test::traced_test]
     async fn drain_logs_each_failed_path_with_its_error() {
         let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
         std::fs::create_dir(&keys).expect("The test must create the keystore directory.");
         std::fs::create_dir(crate::detection_marker::marker_path(&keys))
@@ -5178,7 +5185,8 @@ mod tests {
     /// - The machine has the durable flag.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn running_loop_writes_the_fallback_when_the_keystore_dir_fails() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
         let db_dir = root.path().join("db");
         std::fs::create_dir(&db_dir).expect("The test must create the fallback directory.");
@@ -5640,7 +5648,8 @@ mod tests {
     ///   durable.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn with_detection_marker_dir_removes_the_fallback_of_a_previous_call() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
         std::fs::create_dir(&keys).expect("The test must create the keystore directory.");
         let db_dir = root.path().join("db");
@@ -6013,7 +6022,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn hung_keystore_path_still_reaches_the_fallback() {
         use crate::detection_marker::PersistPath;
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
         let hung = hung_keystore_fixture(root.path(), &new_pk(), Arc::clone(&gate));
         let log = ThreadLog::default();
@@ -6092,7 +6102,8 @@ mod tests {
     /// wait in the gate, and the watchdog must not fire.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn running_loop_reaches_the_fallback_while_the_keystore_hangs() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
         let hung = hung_keystore_fixture(root.path(), &new_pk(), Arc::clone(&gate));
         let persister = Arc::clone(&hung.persister);
@@ -6337,7 +6348,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn late_fallback_success_after_a_timeout_makes_the_drain_exit_12() {
         use crate::detection_marker::PersistPath;
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
         let hung = hung_keystore_fixture(root.path(), &new_pk(), Arc::clone(&gate));
         let fallback_gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
@@ -6561,7 +6573,8 @@ mod tests {
     ///   `clear-detection` makes it) fails while the marker write still waits.
     #[tokio::test(flavor = "current_thread")]
     async fn production_boot_keeps_the_lock_and_starts_no_second_write_on_exit_12() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let (keys, db_dir) = (root.path().join("keys"), root.path().join("db"));
         let server = wiremock::MockServer::start().await;
         let config = live_boot_config(root.path(), &server).await;
@@ -6876,7 +6889,8 @@ mod tests {
     #[test]
     fn hung_keystore_write_still_exits_12_in_a_child_process() {
         use std::io::Read;
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let name = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
         let mut child = ChildGuard(
             std::process::Command::new(std::env::current_exe().expect("The test binary path."))
@@ -6966,7 +6980,8 @@ mod tests {
              keystore must stay staged as `.partial`. The hold is {hold:?}, and the keystore \
              files are {staged:?}."
         );
-        let clean = tempfile::tempdir().expect("The test must create a clean keystore.");
+        let clean =
+            rvc_test_support::real_tempdir().expect("The test must create a clean keystore.");
         let restart = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -7091,7 +7106,8 @@ mod tests {
     ///   ends. The refreshed key and the imported key must not sign.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refresh_that_waits_for_a_parked_import_does_not_hold_exit_12() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let machine = machine();
         let (adapter, stores) = import_adapter(
             &root.path().join("import"),
@@ -7147,7 +7163,8 @@ mod tests {
     /// drain must return exit 12 in [`PARKED_IMPORT_DRAIN_LIMIT`].
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refresh_behind_a_parked_denylist_write_does_not_hold_exit_12() {
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let import_dir = root.path().join("import");
         let machine = machine();
         let (adapter, stores) = import_adapter(
@@ -7263,7 +7280,8 @@ mod tests {
     fn exit_12_keeps_the_keystore_lock_during_the_runtime_shutdown() {
         use std::io::{BufRead, Write};
         use std::sync::mpsc::RecvTimeoutError;
-        let root = tempfile::tempdir().expect("The test must create a temporary directory.");
+        let root =
+            rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
         let name = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
         let mut child = ChildGuard(

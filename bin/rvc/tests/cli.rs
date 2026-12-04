@@ -213,7 +213,7 @@ keymanager_enabled = false
 /// and must not leave a fresh DB (or SQLite sidecars) behind.
 #[test]
 fn missing_slashing_db_refuses_start() {
-    let dir = TempDir::new().expect("temp dir");
+    let dir = rvc_test_support::real_tempdir().expect("temp dir");
     let slashing_path = dir.path().join("missing-slashing.db");
     assert!(!slashing_path.exists());
 

@@ -1448,6 +1448,7 @@ fn executor_reads_non_ascii_and_quoted_tracked_paths() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS rejects a file name that is not UTF-8")]
 fn executor_names_a_non_utf8_tracked_path() {
     use std::os::unix::ffi::OsStringExt;
     let root = init_bn_repo(&[]);
@@ -2655,6 +2656,7 @@ fn census_reads_non_ascii_and_quoted_tracked_paths() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS rejects a file name that is not UTF-8")]
 fn census_names_a_non_utf8_tracked_path() {
     use std::os::unix::ffi::OsStringExt;
     let root = init_bn_repo(&[]);
