@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
@@ -146,8 +146,9 @@ fn is_v4_capability_gap(op_name: &str, err: &BeaconError) -> bool {
 /// The health outcome of an attempt error. A result after an admission move
 /// ([`BeaconError::RevokedInFlight`]) does not move the score (1044-B2). An
 /// endpoint that the node does not serve does not move the score (#1061).
+/// [`BeaconError::PtcDutiesBeforeFork`] does not move the score (#1114).
 pub(crate) fn error_outcome(op_name: &str, err: &BeaconError) -> TrackerOutcome {
-    if matches!(err, BeaconError::RevokedInFlight) {
+    if matches!(err, BeaconError::RevokedInFlight | BeaconError::PtcDutiesBeforeFork) {
         TrackerOutcome::Rejected
     } else if is_unrecognised_fork(err) {
         TrackerOutcome::UnrecognisedFork
@@ -181,10 +182,14 @@ fn is_api_not_found(err: &BeaconError) -> bool {
 /// Keep the first error that is not a 404. A stored 404 is replaced. A later
 /// 404 is not. On `produce_block_v4`, a 405 or 501 ranks like a 404: a later
 /// 500 or timeout replaces it, and it does not replace a 500.
+/// [`BeaconError::PtcDutiesBeforeFork`] replaces no error, and each error
+/// replaces it.
 fn note_attempt_error(op_name: &str, stored: &mut Option<BeaconError>, err: BeaconError) {
-    let soft = stored
-        .as_ref()
-        .is_none_or(|kept| is_api_not_found(kept) || is_v4_capability_gap(op_name, kept));
+    let refusal = |err: &BeaconError| matches!(err, BeaconError::PtcDutiesBeforeFork);
+    let soft = stored.as_ref().is_none_or(|kept| {
+        refusal(kept)
+            || !refusal(&err) && (is_api_not_found(kept) || is_v4_capability_gap(op_name, kept))
+    });
     if soft {
         *stored = Some(err);
     }
@@ -1135,6 +1140,23 @@ impl BnManager {
         })
     }
 
+    /// The answer of Lighthouse to a request for the PTC duties of the first
+    /// Gloas epoch. `None` for another epoch, and from the fork.
+    async fn ptc_refusal_before_fork(&self, epoch: u64) -> Option<String> {
+        let identity = self.chain_identity.read().await;
+        let chain = identity.as_ref()?;
+        let fork_ms = epoch
+            .saturating_mul(chain.slots_per_epoch)
+            .saturating_mul(chain.slot_duration_ms)
+            .saturating_add(chain.genesis_time.saturating_mul(1000));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let before_fork =
+            epoch == chain.fork_schedule.gloas_fork_epoch && now.as_millis() < u128::from(fork_ms);
+        before_fork.then(|| {
+            format!("PTC duties for the Gloas fork epoch {epoch} are not available until the fork")
+        })
+    }
+
     /// `true` when boot or a later re-check admitted this beacon node.
     fn is_admitted(&self, index: usize) -> bool {
         self.admitted.get(index).is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -1624,7 +1646,9 @@ impl BnManager {
                         &[(i, error_outcome(op_name, &e))],
                     )
                     .await;
-                    if let Some(&next_i) = indices.get(pos + 1) {
+                    if matches!(e, BeaconError::PtcDutiesBeforeFork) {
+                        debug!(op = op_name, bn_index = i, "BN has no PTC duties before the fork");
+                    } else if let Some(&next_i) = indices.get(pos + 1) {
                         let next_client = &self.clients[next_i];
                         warn!(
                             failed_bn = %RedactedUrl(client.endpoint()),
@@ -4665,12 +4689,26 @@ impl DutiesProvider for BnManager {
         let deadline = self
             .op_timeout(|t| t.duty_fetch)
             .map(|budget| checked_deadline(tokio::time::Instant::now(), budget));
+        let refusal = self.ptc_refusal_before_fork(epoch).await;
+        let refusal = refusal.as_deref();
         self.query_first(
             "post_ptc_duties",
             BnRole::Attestation,
             HealthTier::SmallLag,
             deadline,
-            |c| Box::pin(c.post_ptc_duties(epoch, validator_indices)),
+            |c| {
+                let answer = c.post_ptc_duties(epoch, validator_indices);
+                Box::pin(async move {
+                    match (answer.await, refusal) {
+                        (Err(BeaconError::ApiError { status: 400, message }), Some(refusal))
+                            if message.contains(refusal) =>
+                        {
+                            Err(BeaconError::PtcDutiesBeforeFork)
+                        }
+                        (answer, _) => answer,
+                    }
+                })
+            },
         )
         .await
     }
@@ -9795,6 +9833,116 @@ mod tests {
                     guard[0].error_rate()
                 );
                 assert!(guard[0].is_capable(op), "{op} {status}: the node must stay capable");
+            }
+        }
+    }
+
+    const PTC_REFUSAL: &str =
+        "BAD_REQUEST: PTC duties for the Gloas fork epoch 2 are not available until the fork";
+
+    async fn answering_node(status: u16, message: &str) -> wiremock::MockServer {
+        let body = match status {
+            200 => serde_json::json!({
+                "dependent_root": "0x01", "execution_optimistic": false, "data": []
+            }),
+            _ => serde_json::json!({ "code": status, "message": message, "stacktraces": [] }),
+        };
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A pool on a chain with the Gloas fork at epoch 2, which is 768 s after genesis.
+    async fn gloas_at_epoch_2(
+        nodes: &[&wiremock::MockServer],
+        since_genesis: Duration,
+    ) -> BnManager {
+        let uris = nodes.iter().map(|node| node.uri()).collect();
+        let manager = BnManager::new(BnManagerConfig::new(uris)).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut fork_schedule = crate::mock::mainnet_fork_schedule();
+        fork_schedule.gloas_fork_epoch = 2;
+        *manager.chain_identity.write().await = Some(ChainIdentity {
+            slot_duration_ms: 12_000,
+            slots_per_epoch: 32,
+            genesis_time: (now - since_genesis).as_secs(),
+            genesis_validators_root: String::new(),
+            genesis_fork_version: String::new(),
+            fork_schedule,
+        });
+        manager
+    }
+
+    const BEFORE_GLOAS: Duration = Duration::from_secs(400);
+    const AFTER_GLOAS: Duration = Duration::from_secs(1000);
+
+    /// #1114: Lighthouse refuses the PTC duties of the first Gloas epoch until
+    /// the fork. The node is not at fault, and each call asks again.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn ptc_duties_refused_before_the_fork_are_not_a_health_error() {
+        let refuses = answering_node(400, PTC_REFUSAL).await;
+        let answers = answering_node(200, "").await;
+        let pool = gloas_at_epoch_2(&[&refuses, &answers], BEFORE_GLOAS).await;
+        pool.post_ptc_duties(2, &["1".into()]).await.expect("the second node answers");
+        assert_eq!(error_rates(&pool).await, vec![0.0, 0.0]);
+
+        let alone = gloas_at_epoch_2(&[&refuses], BEFORE_GLOAS).await;
+        for _ in 0..3 {
+            alone.post_ptc_duties(2, &["1".into()]).await.expect_err("refused");
+        }
+        assert_eq!(error_rates(&alone).await, vec![0.0]);
+        assert_eq!(refuses.received_requests().await.unwrap().len(), 4, "each call asks again");
+        assert!(!logs_contain("BN failover triggered"));
+        assert!(!logs_contain("BN query failed, no more BNs to try"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn ptc_refusal_on_another_endpoint_is_a_health_error() {
+        let node = answering_node(400, PTC_REFUSAL).await;
+        let pool = gloas_at_epoch_2(&[&node], BEFORE_GLOAS).await;
+        pool.get_attester_duties(2, &["1".into()]).await.expect_err("refused");
+        assert_eq!(error_rates(&pool).await, vec![1.0]);
+        assert!(logs_contain("BN query failed, no more BNs to try"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn ptc_refusal_after_the_fork_is_a_health_error() {
+        let node = answering_node(400, PTC_REFUSAL).await;
+        let pool = gloas_at_epoch_2(&[&node], AFTER_GLOAS).await;
+        pool.post_ptc_duties(2, &["1".into()]).await.expect_err("refused");
+        assert_eq!(error_rates(&pool).await, vec![1.0]);
+        assert!(logs_contain("BN query failed, no more BNs to try"));
+    }
+
+    /// Only the first Gloas epoch, and only an answer that names it.
+    #[tokio::test]
+    async fn ptc_refusal_for_another_epoch_is_a_health_error() {
+        let node = answering_node(400, &PTC_REFUSAL.replace("epoch 2", "epoch 3")).await;
+        for epoch in [2, 3] {
+            let pool = gloas_at_epoch_2(&[&node], BEFORE_GLOAS).await;
+            pool.post_ptc_duties(epoch, &["1".into()]).await.expect_err("refused");
+            assert_eq!(error_rates(&pool).await, vec![1.0], "requested epoch {epoch}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ptc_refusal_does_not_hide_the_error_of_another_node() {
+        let refuses = answering_node(400, PTC_REFUSAL).await;
+        for status in [404, 500] {
+            let broken = answering_node(status, "broken").await;
+            for nodes in [[&refuses, &broken], [&broken, &refuses]] {
+                let pool = gloas_at_epoch_2(&nodes, BEFORE_GLOAS).await;
+                let err = pool.post_ptc_duties(2, &["1".into()]).await.expect_err("no duties");
+                assert!(
+                    matches!(err, BeaconError::ApiError { status: s, .. } if s == status),
+                    "{err}"
+                );
             }
         }
     }

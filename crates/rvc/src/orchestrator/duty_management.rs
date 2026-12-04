@@ -8,9 +8,11 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::metrics::RVC_DUTY_REORG_DETECTED_TOTAL;
-use beacon::{BeaconCommitteeSubscription, ProposerPreparation, SyncCommitteeSubscription};
+use beacon::{
+    BeaconCommitteeSubscription, BeaconError, ProposerPreparation, SyncCommitteeSubscription,
+};
 use bn_manager::BeaconNodeClient;
-use duty_tracker::DutyTracker;
+use duty_tracker::{DutyTracker, DutyTrackerError};
 use eth_types::{ForkName, Slot};
 use observability::logging::TruncatedPubkey;
 use signer::{is_aggregator, SignerError, SignerService, ValidatorSigner};
@@ -219,6 +221,9 @@ impl DutyManagementService {
             .await
             {
                 TimedOutcome::Ok(_) => {}
+                TimedOutcome::Err(DutyTrackerError::BeaconError(
+                    BeaconError::PtcDutiesBeforeFork,
+                )) => debug!(epoch, "No PTC duties before the fork"),
                 TimedOutcome::Err(e) => warn!(epoch, error = %e, "Failed to fetch PTC duties"),
                 TimedOutcome::Timeout => warn!(
                     epoch,
@@ -269,7 +274,7 @@ impl DutyManagementService {
         &self,
         epoch: u64,
         deadline: Duration,
-    ) -> TimedOutcome<Vec<beacon::ProposerDuty>, duty_tracker::DutyTrackerError> {
+    ) -> TimedOutcome<Vec<beacon::ProposerDuty>, DutyTrackerError> {
         utils::timed(
             "cold_proposer_duty_fetch",
             deadline,
@@ -463,6 +468,9 @@ impl DutyManagementService {
                         debug!(epoch, "PTC duties fetched (was uncached)");
                     }
                     TimedOutcome::Ok(false) => {}
+                    TimedOutcome::Err(DutyTrackerError::BeaconError(
+                        BeaconError::PtcDutiesBeforeFork,
+                    )) => debug!(epoch, "No PTC duties before the fork"),
                     TimedOutcome::Err(e) => {
                         warn!(epoch, error = %e, "Failed to check PTC dependent root");
                     }
@@ -1626,6 +1634,41 @@ mod tests {
             vec![gloas_epoch],
             "boundary prefetch must request only the first Gloas epoch, got {ptc_epochs:?}"
         );
+    }
+
+    /// #1114: a refused prefetch is silent, and it is tried again until the
+    /// beacon node answers. Another error is still logged.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_refused_ptc_prefetch_is_silent_and_is_tried_again() {
+        let gloas_epoch = 100u64;
+        let answer = Arc::new(parking_lot::Mutex::new(Err(BeaconError::PtcDutiesBeforeFork)));
+        let current = Arc::clone(&answer);
+        let mock = Arc::new(
+            bn_manager::MockBeaconNodeClient::new()
+                .with_get_attester_duties(|_e, _i| Ok(empty_dependent_root_response()))
+                .with_get_proposer_duties(|_e| Ok(empty_dependent_root_response()))
+                .with_post_ptc_duties(move |_e, _i| {
+                    std::mem::replace(&mut *current.lock(), Err(BeaconError::PtcDutiesBeforeFork))
+                }),
+        );
+        let service = build_service_with_mock(mock.clone(), make_config_with_gloas(gloas_epoch));
+        for _slot in 0..2 {
+            service.fetch_epoch_duties(gloas_epoch).await;
+        }
+        service.check_reorg_at_epoch_boundary(gloas_epoch - 1, &AtomicBool::default()).await;
+        assert_eq!(mock.post_ptc_duties_calls().len(), 3, "each call asks again");
+        assert!(!logs_contain("Failed to fetch PTC duties"));
+        assert!(!logs_contain("Failed to check PTC dependent root"));
+
+        let message = "PTC duties for the Gloas fork epoch 100 are not available until the fork";
+        *answer.lock() = Err(BeaconError::ApiError { status: 400, message: message.to_string() });
+        service.fetch_epoch_duties(gloas_epoch).await;
+        assert!(logs_contain("Failed to fetch PTC duties"));
+
+        *answer.lock() = Ok(empty_dependent_root_response());
+        service.fetch_epoch_duties(gloas_epoch).await;
+        assert!(service.duty_tracker.is_ptc_epoch_cached(gloas_epoch).await);
     }
 
     /// Reorg checks must not POST duties/ptc for pre-Gloas epochs either.

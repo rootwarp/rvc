@@ -44,6 +44,13 @@ pub enum BeaconError {
     #[error("beacon node response dropped: admission revoked in flight")]
     RevokedInFlight,
 
+    /// The PTC duties of the first Gloas epoch, requested before the fork.
+    ///
+    /// Only the beacon-node pool makes this error, after it checks the epoch
+    /// and the time. The same request succeeds from the first slot of the fork.
+    #[error("no PTC duties before the Gloas fork")]
+    PtcDutiesBeforeFork,
+
     /// This client does not implement the named operation.
     ///
     /// A raw [`crate::BeaconClient`] returns this when produce is asked to

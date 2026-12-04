@@ -400,6 +400,13 @@ After Gloas, rvc now checks the block of each beacon node before it selects one.
 - A block on the re-org parent is a second choice. rvc keeps it and asks the next beacon nodes, until half of the block production time is used.
 - If the client cannot read a 200 answer, rvc does not ask the next beacon node, as before.
 
+## Gloas: a refused request for the first PTC duties is not an error
+
+In the last epoch before Gloas, rvc asks for the PTC duties of the first Gloas epoch in each slot. Lighthouse refuses these requests until the fork. Before this change, rvc logged two warnings for each refusal and lowered the health score of the beacon node (#1114).
+
+- rvc does not log a warning for this refusal, and the health score does not change. Another error is still a warning and a health error, and so is this refusal after the fork.
+- rvc still asks in each slot, so a beacon node that answers before the fork gives the duties early. In the first Gloas slot, rvc gets the duties before it makes its payload attestations.
+
 ## Gloas: the payload envelope reaches a beacon node only after its block
 
 rvc sends a Gloas block to all beacon nodes and continues when the first node accepts it. For a self-build, rvc then sends the execution payload envelope. Before this change, a slow beacon node could receive the envelope before the block. That node refused the envelope, and rvc counted a health error for it (#1104).
