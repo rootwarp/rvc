@@ -342,9 +342,10 @@ pub fn record_sign(
 /// method on `/metrics` gets `405` with `Allow: GET, HEAD`, and a malformed or
 /// oversized request head gets `400`. The listener reads the request head
 /// before it answers. Each connection runs in its own task, at most 16 at a
-/// time. When 16 are open, a new connection evicts the oldest one that has no
-/// complete request head, or else one with a stalled response. A 2 s limit
-/// covers the head read and the response write together.
+/// time from loopback and 16 from other addresses, so remote clients cannot
+/// lock out the health probe. When the 16 are open, a new connection evicts the
+/// oldest one that has no complete request head, or else one with a stalled
+/// response. A 2 s limit covers the head read and the response write together.
 ///
 /// # Errors
 /// Returns an error if the bind fails.
@@ -366,7 +367,8 @@ pub async fn serve_metrics(
 /// Largest request head that the metrics listener reads.
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
 
-/// Most connections that the metrics listener serves at the same time.
+/// Most connections that the metrics listener serves at the same time from
+/// loopback, and from other addresses.
 const MAX_METRICS_CONNECTIONS: usize = 16;
 
 /// Time limit for one connection: the request head read and the response write.
@@ -450,42 +452,69 @@ impl OpenConnections {
 
 /// Accepts connections and serves each one in its own task.
 ///
-/// When the listener is full, a new connection evicts the oldest connection
-/// that has no complete request head, or else one with a stalled response
-/// write. Thus silent clients and clients that do not read cannot hold each
-/// slot. If each response write is new, the new connection is closed at once.
-/// Aborting this task drops the `JoinSet`, which aborts each open connection.
+/// Aborting this task drops the [`Connections`], which aborts each open connection.
 async fn serve_metrics_loop(
     listener: tokio::net::TcpListener,
     metrics: std::sync::Arc<SignerMetrics>,
     limits: ConnectionLimits,
 ) {
-    let mut connections = tokio::task::JoinSet::new();
-    let mut open = OpenConnections::new(limits.max_connections, limits.write_grace);
-
+    let mut connections = Connections::new(metrics, &limits);
     loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to accept metrics connection");
-                continue;
-            }
-        };
-        while connections.try_join_next().is_some() {}
+        match listener.accept().await {
+            Ok((stream, peer)) => connections.admit(stream, peer.ip()).await,
+            Err(e) => tracing::error!(error = %e, "Failed to accept metrics connection"),
+        }
+    }
+}
 
+/// The connection tasks of the metrics listener.
+struct Connections {
+    tasks: tokio::task::JoinSet<()>,
+    /// Loopback clients. The health probe is one of them, and no remote client
+    /// can take its slot.
+    local: OpenConnections,
+    remote: OpenConnections,
+    metrics: std::sync::Arc<SignerMetrics>,
+    timeout: std::time::Duration,
+}
+
+impl Connections {
+    fn new(metrics: std::sync::Arc<SignerMetrics>, limits: &ConnectionLimits) -> Self {
+        let open = || OpenConnections::new(limits.max_connections, limits.write_grace);
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            local: open(),
+            remote: open(),
+            metrics,
+            timeout: limits.connection_timeout,
+        }
+    }
+
+    /// Serves `stream` in its own task.
+    ///
+    /// Loopback clients and remote clients have separate slots. When the slots of
+    /// a group are full, a new connection evicts the oldest connection of that
+    /// group that has no complete request head, or else one with a stalled
+    /// response write. Thus silent clients and clients that do not read cannot
+    /// hold each slot. If each response write is new, the new connection is
+    /// closed at once.
+    async fn admit(&mut self, stream: tokio::net::TcpStream, peer: std::net::IpAddr) {
+        while self.tasks.try_join_next().is_some() {}
+
+        let open =
+            if peer.to_canonical().is_loopback() { &mut self.local } else { &mut self.remote };
         if open.is_full() {
             // A request that already arrived must not look like a silent connection.
             tokio::task::yield_now().await;
         }
         if !open.make_room() {
-            drop(stream);
-            continue;
+            return;
         }
         let write_started = WriteStarted::default();
         let started = std::sync::Arc::clone(&write_started);
-        let metrics = std::sync::Arc::clone(&metrics);
-        let timeout = limits.connection_timeout;
-        let abort = connections.spawn(async move {
+        let metrics = std::sync::Arc::clone(&self.metrics);
+        let timeout = self.timeout;
+        let abort = self.tasks.spawn(async move {
             let _ =
                 tokio::time::timeout(timeout, serve_connection(stream, &metrics, &started)).await;
         });
@@ -1094,6 +1123,75 @@ mod tests {
         assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "probe evicted: {read:?}");
         drop(burst);
         handle.abort();
+    }
+
+    /// A client connection that `connections` admitted as if it came from `peer`.
+    async fn admit_from(
+        connections: &mut Connections,
+        listener: &tokio::net::TcpListener,
+        peer: &str,
+    ) -> tokio::net::TcpStream {
+        let addr = listener.local_addr().expect("local_addr");
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+        connections.admit(stream, peer.parse().expect("peer address")).await;
+        client
+    }
+
+    async fn one_slot() -> (Connections, tokio::net::TcpListener) {
+        let limits = ConnectionLimits {
+            max_connections: 1,
+            connection_timeout: std::time::Duration::from_secs(60),
+            write_grace: std::time::Duration::from_secs(60),
+        };
+        let m = std::sync::Arc::new(SignerMetrics::new());
+        m.keys_loaded.with_label_values(&["x".repeat(16 << 20).as_str()]).set(1.0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        (Connections::new(m, &limits), listener)
+    }
+
+    async fn head_status(client: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut reply = Vec::new();
+        let _ = client.write_all(b"HEAD /metrics HTTP/1.1\r\n\r\n").await;
+        let read = client.read_to_end(&mut reply);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+            .await
+            .expect("the listener must answer or close the probe");
+        String::from_utf8_lossy(&reply).lines().next().unwrap_or("closed").to_string()
+    }
+
+    /// Remote clients that keep each slot busy with a new response write do not
+    /// refuse the health probe, which connects from loopback.
+    #[tokio::test]
+    async fn test_metrics_probe_is_served_while_remote_writes_hold_each_slot() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut connections, listener) = one_slot().await;
+        let mut remote = admit_from(&mut connections, &listener, "192.0.2.1").await;
+        remote.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").await.expect("send request");
+        remote.peek(&mut [0u8; 1]).await.expect("the response write started");
+
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let mut probe = admit_from(&mut connections, &listener, peer).await;
+            assert_eq!(head_status(&mut probe).await, "HTTP/1.1 200 OK", "{peer}");
+        }
+        let mut other = admit_from(&mut connections, &listener, "192.0.2.2").await;
+        assert_eq!(head_status(&mut other).await, "closed", "remote clients share their slots");
+    }
+
+    /// A burst of remote connections does not evict a probe that has not sent
+    /// its request yet.
+    #[tokio::test]
+    async fn test_metrics_probe_is_not_evicted_by_a_remote_connect_burst() {
+        let (mut connections, listener) = one_slot().await;
+        let mut probe = admit_from(&mut connections, &listener, "127.0.0.1").await;
+        let mut burst = Vec::new();
+        for _ in 0..4 {
+            burst.push(admit_from(&mut connections, &listener, "192.0.2.1").await);
+        }
+        assert_eq!(head_status(&mut probe).await, "HTTP/1.1 200 OK");
     }
 
     /// The end of the next task. The paused clock makes the limit immediate when no task ends.
