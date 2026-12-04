@@ -124,7 +124,7 @@ pub(crate) enum Phase2SignError<E> {
 /// does not wrap `sign` a second time. The permit is dropped when this future
 /// completes, including on cancel. `sign` is not polled until a permit is
 /// held, the deadline is still ahead, and the fence still holds.
-pub(crate) async fn sign_with_phase2_permit<T, E, Fut>(
+async fn sign_with_phase2_permit<T, E, Fut>(
     permits: &Phase2SignerPermits,
     deadline: tokio::time::Instant,
     fence: &beacon::DutyFence,

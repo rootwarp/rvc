@@ -21,8 +21,8 @@ use validator_store::ValidatorStore;
 
 use super::coordinator::{OrchestratorConfig, PubkeyMap};
 use super::dispatch::{
-    sign_enabled_with_phase2_permit, sign_with_phase2_permit, Phase2SignError, Phase2SignerPermits,
-    SlotEndDropCounter, SLOT_END_PUBLISH_OVERHANG,
+    sign_enabled_with_phase2_permit, Phase2SignError, Phase2SignerPermits, SlotEndDropCounter,
+    SLOT_END_PUBLISH_OVERHANG,
 };
 use super::selection_proofs::{SelectionProofCache, SelectionProofError};
 use super::utils::{self, TimedOutcome};
@@ -51,7 +51,7 @@ enum ProducedAggregate {
 }
 
 /// Why [`AggregationService::selection_proof`] or
-/// [`AggregationService::sign_aggregate_under_permit`] gave no signature.
+/// [`AggregationService::sign_under_permit`] gave no signature.
 #[derive(Debug)]
 enum ProofSkip {
     /// The sign deadline passed, or the slot is below the eviction cutoff.
@@ -554,25 +554,18 @@ impl AggregationService {
         let mut signed_here = false;
         let lookup = self.selection_proofs.get_or_sign((slot, pk_bytes), || {
             signed_here = true;
-            let sign = async move {
-                if !self.validator_store.is_signing_enabled(&pk_bytes) {
-                    return Err(ProofSkip::Disabled);
-                }
-                super::slot_context::under_admission(
-                    fence,
-                    self.signer
-                        .sign_selection_proof(
-                            slot,
-                            pubkey,
-                            &self.config.fork_schedule,
-                            &self.config.genesis_validators_root,
-                        )
-                        .instrument(agg_span.clone()),
-                )
-                .await
-                .map_err(ProofSkip::Failed)
-            };
-            async move { Ok(sign_with_phase2_permit(permits, sign_deadline, fence, sign).await?) }
+            let sign = super::slot_context::under_admission(
+                fence,
+                self.signer
+                    .sign_selection_proof(
+                        slot,
+                        pubkey,
+                        &self.config.fork_schedule,
+                        &self.config.genesis_validators_root,
+                    )
+                    .instrument(agg_span.clone()),
+            );
+            self.sign_under_permit(pubkey, fence, permits, sign_deadline, sign)
         });
         let proof = match tokio::time::timeout_at(sign_deadline, lookup).await {
             Err(_elapsed) => return Err(ProofSkip::Cancelled),
@@ -595,13 +588,12 @@ impl AggregationService {
         Ok(proof)
     }
 
-    /// One aggregate-and-proof sign under a phase-2 permit.
+    /// One selection-proof or aggregate-and-proof sign under a phase-2 permit.
     ///
     /// After the permit wait, this function checks D-3 again, immediately before it polls
-    /// `sign`. The owner sign in [`Self::selection_proof`] has the same check. A key that is
-    /// disabled during the aggregate fetch or the permit wait gets [`ProofSkip::Disabled`] and
-    /// no signer call.
-    async fn sign_aggregate_under_permit(
+    /// `sign`. A key that is disabled during the aggregate fetch or the permit wait gets
+    /// [`ProofSkip::Disabled`] and no signer call.
+    async fn sign_under_permit(
         &self,
         pubkey: &PublicKey,
         fence: &beacon::DutyFence,
@@ -860,7 +852,7 @@ impl AggregationService {
             return None;
         }
         let signature = match self
-            .sign_aggregate_under_permit(
+            .sign_under_permit(
                 pubkey,
                 fence,
                 permits,
@@ -940,7 +932,7 @@ impl AggregationService {
             return None;
         }
         let signature = match self
-            .sign_aggregate_under_permit(
+            .sign_under_permit(
                 pubkey,
                 fence,
                 permits,
@@ -1029,7 +1021,7 @@ impl AggregationService {
         };
         let sign_slot = message.aggregate.data.slot;
         let signature = match self
-            .sign_aggregate_under_permit(
+            .sign_under_permit(
                 pubkey,
                 fence,
                 permits,
