@@ -1462,6 +1462,67 @@ async fn test_in_process_signer_server_attestation_via_facade() {
         .expect("legacy attestation RPC through in-process signer-server");
 }
 
+/// The real client and server agree on `fork_id` and `current_version` at the
+/// first and the last slot of each fork that can sign a block.
+#[tokio::test]
+async fn signer_server_signs_the_blocks_of_each_network_and_of_a_devnet() {
+    let versions = |n: &eth_types::NetworkPreset| n.forks().map(|fork| fork.2);
+    let mut devnet_versions = versions(&eth_types::NetworkPreset::HOODI);
+    devnet_versions.reverse();
+    let mut networks: Vec<_> = eth_types::NETWORK_PRESETS
+        .iter()
+        .map(|n| (n.name, n.genesis_validators_root, versions(n)))
+        .collect();
+    networks.push(("devnet", GVR, devnet_versions));
+
+    for (name, gvr, versions) in networks {
+        let schedule = ForkSchedule {
+            genesis_fork_version: versions[0],
+            altair_fork_version: versions[1],
+            bellatrix_fork_version: versions[2],
+            capella_fork_version: versions[3],
+            deneb_fork_version: versions[4],
+            electra_fork_version: versions[5],
+            fulu_fork_version: versions[6],
+            ..gloas_schedule()
+        };
+        let sk = SecretKey::generate();
+        let pk = sk.public_key();
+        let mut km = KeyManager::new();
+        km.insert(sk);
+        let impl_svc = signer_server::service::SignerServiceImpl::new_v2(
+            Arc::new(MemBackend { km }),
+            "test".to_string(),
+            open_db(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(signer_server::SignerServiceServerV2::new(impl_svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let svc = grpc_vc(connect_grpc(addr).await);
+
+        let deneb = eth_types::external_vector_deneb_body().as_ssz_bytes();
+        let electra = eth_types::external_vector_electra_body().as_ssz_bytes();
+        for (first_epoch, body, layout) in [
+            (40, &deneb, eth_types::BodyForkLayout::Deneb),
+            (50, &electra, eth_types::BodyForkLayout::Electra),
+            (60, &electra, eth_types::BodyForkLayout::Electra),
+            (70, &electra, eth_types::BodyForkLayout::Electra),
+        ] {
+            for slot in [first_epoch * SLOTS_PER_EPOCH, (first_epoch + 10) * SLOTS_PER_EPOCH - 1] {
+                let body_root = eth_types::body_tree_hash_root_for_layout(body, layout).unwrap().0;
+                let hdr =
+                    BeaconBlockHeaderFields { body_root, body_ssz: body.clone(), ..header(slot) };
+                let result = svc.sign_block_header(&hdr, &pk, &schedule, &gvr).await;
+                assert!(result.is_ok(), "{name}, slot {slot}: {result:?}");
+            }
+        }
+    }
+}
+
 fn gloas_schedule() -> ForkSchedule {
     ForkSchedule {
         genesis_fork_version: [0, 0, 0, 0],

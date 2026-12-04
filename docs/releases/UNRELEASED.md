@@ -442,6 +442,10 @@ From Deneb to Fulu, `POST /eth/v2/beacon/blocks` takes `signed_block`, `kzg_proo
 
 This replaces the statement in the v0.9.0 notes, section "Full blocks and one JSON block shape", that rvc publishes a bare block as `{message, signature}`.
 
+## Remote signing: `fork_id` must agree with `current_version`
+
+rvc-signer now rejects a gRPC or DVT block sign request if `current_version` is the version of a different fork than `fork_id`. The client gets `InvalidArgument`, and there is no slashing protection record. The check applies to mainnet, Hoodi, Holesky and Sepolia, which rvc-signer identifies from `genesis_validators_root`. rvc-signer does not know the fork versions of other networks, such as a devnet, or the Gloas version. It accepts each of these. rvc sends values that agree (#1093).
+
 ## Remote signing: the fork of the request selects the block body layout
 
 rvc-signer and the Web3Signer client decoded a block body as Electra, and then as Deneb if that failed. They now use only the layout of the fork: `fork_id` in a gRPC or DVT request, and the active fork for a `BLOCK_V2` request. A body in the layout of another fork, a fork before Deneb, and an unknown `fork_id` are rejected before the slashing check and the signature. rvc sends the correct `fork_id`. A different gRPC client that sends a `fork_id` that does not agree with the block body now gets `InvalidArgument` (#744).

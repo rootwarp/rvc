@@ -50,8 +50,8 @@ use slashing::SlashingDb;
 
 use crate::grpc_common::{
     block_body_layout, decode_attestation_data, decode_beacon_block, decode_beacon_block_header,
-    decode_fork_info, decode_payload_attestation_data, root_duty_plan, validate_pubkey,
-    validate_root32, validate_transport_fork_id,
+    decode_block_fork_info, decode_fork_info, decode_payload_attestation_data, root_duty_plan,
+    validate_pubkey, validate_root32, validate_transport_fork_id,
 };
 use crate::sign_plan::{plan_sign, PlanInput};
 
@@ -247,7 +247,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             TruncatedPubkey::new(pubkey_hex_str.as_str()),
         );
 
-        let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+        let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
 
         // 3. Decode block and compute signing root via shared plan engine.
         let block = decode_beacon_block(&r.block_ssz, r.fork_id)?;
@@ -625,7 +625,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
         );
 
         validate_transport_fork_id(r.fork_id)?;
-        let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+        let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
         let header = decode_beacon_block_header(r.header)?;
         let slot = header.slot;
         Span::current().record("slot", slot);
@@ -940,6 +940,75 @@ mod tests {
                 .await;
             let want = if signs { None } else { Some(tonic::Code::InvalidArgument) };
             assert_eq!(result.err().map(|e| e.code()), want, "fork_id {fork_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_block_sign_rejects_a_fork_id_of_another_fork_than_current_version() {
+        use eth_types::encode_beacon_block_ssz;
+        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
+        let devnet = [0xab; 32];
+        for (gvr, version, fork_id, signs) in [
+            (mainnet, [4, 0, 0, 0], 4, true),
+            (mainnet, [5, 0, 0, 0], 5, true),
+            (mainnet, [6, 0, 0, 0], 6, true),
+            (mainnet, [4, 0, 0, 0], 5, false),
+            (mainnet, [3, 0, 0, 0], 4, false),
+            (mainnet, [5, 0, 0, 0], 6, false),
+            (mainnet, [6, 0, 0, 0], 5, false),
+            // Not a mainnet version: a shadow fork keeps the root.
+            (mainnet, [0x10, 0, 0, 0x38], 5, true),
+            (devnet, [4, 0, 0, 0], 5, true),
+            (devnet, [0x60, 0, 0, 0x38], 4, true),
+        ] {
+            let block = if fork_id == 4 {
+                eth_types::external_vector_deneb_block()
+            } else {
+                eth_types::external_vector_electra_block()
+            };
+            let fork_info = Some(crate::proto::signer_v2::ForkInfo {
+                previous_version: version.to_vec(),
+                current_version: version.to_vec(),
+                epoch: 0,
+                genesis_validators_root: gvr.to_vec(),
+            });
+            let (pk, share) = make_share(1);
+            let al = make_allow_list(vec![("unknown", 1)]);
+            let full_db = make_db();
+            let svc = make_service(vec![(pk, share.clone())], al, Some(Arc::clone(&full_db)));
+            let full = svc
+                .partial_sign_beacon_block(Request::new(PartialSignBeaconBlockRequest {
+                    requester_index: 1,
+                    pubkey: pk.to_vec(),
+                    fork_info: fork_info.clone(),
+                    block_ssz: encode_beacon_block_ssz(&block, fork_id),
+                    fork_id,
+                }))
+                .await;
+            let al = make_allow_list(vec![("unknown", 1)]);
+            let header_db = make_db();
+            let header = make_service(vec![(pk, share)], al, Some(Arc::clone(&header_db)))
+                .partial_sign_block_header(Request::new(PartialSignBlockHeaderRequest {
+                    requester_index: 1,
+                    pubkey: pk.to_vec(),
+                    fork_info,
+                    header: Some(crate::proto::signer_v2::BeaconBlockHeader {
+                        slot: 1,
+                        proposer_index: 1,
+                        parent_root: vec![0x11; 32],
+                        state_root: vec![0x22; 32],
+                        body_root: vec![0x33; 32],
+                    }),
+                    fork_id,
+                }))
+                .await;
+            let want = if signs { None } else { Some(tonic::Code::InvalidArgument) };
+            for (rpc, result, db) in [("full", full, full_db), ("header", header, header_db)] {
+                let case = format!("{rpc}, version {version:02x?}, fork_id {fork_id}");
+                assert_eq!(result.err().map(|e| e.code()), want, "{case}");
+                let rows = db.get_blocks(&pubkey_hex(&pk)).unwrap().len();
+                assert_eq!(rows, usize::from(signs), "slashing rows: {case}");
+            }
         }
     }
 

@@ -23,6 +23,7 @@ use eth_types::{
     decode_sync_committee_contribution_ssz as eth_decode_sync_committee_contribution_ssz,
     Attestation, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock,
     BodyForkLayout, Checkpoint, ForkName, SszDecodeError, SyncCommitteeContribution,
+    NETWORK_PRESETS,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -122,6 +123,31 @@ pub fn decode_fork_info(fork_info: Option<ProtoForkInfo>) -> Result<([u8; 4], [u
     let current_version = validate_fork_version(&fork_info.current_version, "current_version")?;
     let gvr = validate_gvr(&fork_info.genesis_validators_root)?;
     Ok((current_version, gvr))
+}
+
+/// [`decode_fork_info`] for a block sign. `fork_id` must not contradict `current_version`.
+///
+/// Only a version from Phase0 to Fulu of a known network can contradict it.
+/// The signer does not know the versions of a devnet or of Gloas, so it accepts
+/// each of them.
+#[allow(clippy::result_large_err)]
+pub fn decode_block_fork_info(
+    fork_info: Option<ProtoForkInfo>,
+    fork_id: u32,
+) -> Result<([u8; 4], [u8; 32]), Status> {
+    let (current_version, gvr) = decode_fork_info(fork_info)?;
+    let fork = NETWORK_PRESETS
+        .iter()
+        .find(|network| network.genesis_validators_root == gvr)
+        .and_then(|network| network.forks().into_iter().find(|fork| fork.2 == current_version));
+    match fork {
+        Some((fork, _, _)) if fork.id() != fork_id => Err(Status::invalid_argument(format!(
+            "fork_id {fork_id} does not agree with current_version 0x{} ({})",
+            hex::encode(current_version),
+            fork.as_ref()
+        ))),
+        _ => Ok((current_version, gvr)),
+    }
 }
 
 /// Decode proto `AttestationData` into the eth-types struct.

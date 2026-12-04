@@ -52,9 +52,9 @@ use crate::backend::signer_adapter::SigningBackendAsSigner;
 use crate::backend::{SigningBackend, SigningBackendError};
 use crate::grpc_common::{
     block_body_layout, decode_attestation, decode_attestation_data, decode_beacon_block,
-    decode_beacon_block_header, decode_blinded_beacon_block, decode_fork_info,
-    decode_sync_committee_contribution, root_duty_plan, validate_pubkey, validate_root32,
-    validate_selection_proof, validate_transport_fork_id,
+    decode_beacon_block_header, decode_blinded_beacon_block, decode_block_fork_info,
+    decode_fork_info, decode_sync_committee_contribution, root_duty_plan, validate_pubkey,
+    validate_root32, validate_selection_proof, validate_transport_fork_id,
 };
 use crate::metrics::{grpc_sign_type, SignerMetrics};
 use crate::sign_plan::{
@@ -499,7 +499,7 @@ impl SignerServiceV2 for SignerServiceImpl {
                 TruncatedPubkey::new(pubkey_hex_str.as_str()),
             );
 
-            let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+            let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
             let block = decode_beacon_block(&r.block_ssz, r.fork_id)?;
             let slot = block.slot;
             Span::current().record("slot", slot);
@@ -566,7 +566,7 @@ impl SignerServiceV2 for SignerServiceImpl {
                 TruncatedPubkey::new(pubkey_hex_str.as_str()),
             );
 
-            let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+            let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
             let block = decode_blinded_beacon_block(&r.block_ssz, r.fork_id)?;
             let slot = block.slot;
             Span::current().record("slot", slot);
@@ -1160,7 +1160,7 @@ impl SignerServiceV2 for SignerServiceImpl {
             );
 
             validate_transport_fork_id(r.fork_id)?;
-            let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+            let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
             let header = decode_beacon_block_header(r.header)?;
             let slot = header.slot;
             Span::current().record("slot", slot);
@@ -1531,6 +1531,98 @@ mod tests {
             let want = if signs { None } else { Some(tonic::Code::InvalidArgument) };
             assert_eq!(full.err().map(|e| e.code()), want, "full block, fork_id {fork_id}");
             assert_eq!(blinded.err().map(|e| e.code()), want, "blinded block, fork_id {fork_id}");
+        }
+    }
+
+    /// A network that the preset table names has one fork for each of its
+    /// versions. The server cannot know the versions of other networks.
+    #[tokio::test]
+    async fn block_sign_rejects_a_fork_id_of_another_fork_than_current_version() {
+        use eth_types::{encode_beacon_block_ssz, encode_blinded_beacon_block_ssz};
+        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
+        let devnet = [0xab; 32];
+        for (gvr, version, fork_id, signs) in [
+            (mainnet, [4, 0, 0, 0], 4, true),
+            (mainnet, [5, 0, 0, 0], 5, true),
+            (mainnet, [6, 0, 0, 0], 6, true),
+            (mainnet, [4, 0, 0, 0], 5, false),
+            (mainnet, [3, 0, 0, 0], 4, false),
+            (mainnet, [5, 0, 0, 0], 6, false),
+            (mainnet, [6, 0, 0, 0], 5, false),
+            // Not a mainnet version: a shadow fork keeps the root.
+            (mainnet, [0x10, 0, 0, 0x38], 5, true),
+            (devnet, [4, 0, 0, 0], 5, true),
+            (devnet, [0x60, 0, 0, 0x38], 4, true),
+        ] {
+            let (block, blinded) = if fork_id == 4 {
+                (
+                    eth_types::external_vector_deneb_block(),
+                    eth_types::external_vector_deneb_blinded_block(),
+                )
+            } else {
+                (
+                    eth_types::external_vector_electra_block(),
+                    eth_types::external_vector_electra_blinded_block(),
+                )
+            };
+            let fork_info = Some(crate::proto::signer_v2::ForkInfo {
+                previous_version: version.to_vec(),
+                current_version: version.to_vec(),
+                epoch: 0,
+                genesis_validators_root: gvr.to_vec(),
+            });
+            let pubkey = test_pubkey_bytes().to_vec();
+            let service = || {
+                let db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
+                let backend = Arc::new(MockBackend::with_test_key());
+                let svc = SignerServiceImpl::new_v2(backend, "basic".to_string(), Arc::clone(&db));
+                (svc, db)
+            };
+            let (full_svc, full_db) = service();
+            let full = full_svc
+                .sign_beacon_block(Request::new(SignBeaconBlockRequest {
+                    pubkey: pubkey.clone(),
+                    fork_info: fork_info.clone(),
+                    block_ssz: encode_beacon_block_ssz(&block, fork_id),
+                    fork_id,
+                }))
+                .await;
+            let (blinded_svc, blinded_db) = service();
+            let blinded = blinded_svc
+                .sign_blinded_beacon_block(Request::new(SignBlindedBeaconBlockRequest {
+                    pubkey: pubkey.clone(),
+                    fork_info: fork_info.clone(),
+                    block_ssz: encode_blinded_beacon_block_ssz(&blinded, fork_id),
+                    fork_id,
+                }))
+                .await;
+            let (header_svc, header_db) = service();
+            let header = header_svc
+                .sign_block_header(Request::new(SignBlockHeaderRequest {
+                    pubkey: pubkey.clone(),
+                    fork_info,
+                    header: Some(crate::proto::signer_v2::BeaconBlockHeader {
+                        slot: 1,
+                        proposer_index: 1,
+                        parent_root: vec![0x11; 32],
+                        state_root: vec![0x22; 32],
+                        body_root: vec![0x33; 32],
+                    }),
+                    fork_id,
+                }))
+                .await;
+            let pubkey_hex = format!("0x{}", hex::encode(&pubkey));
+            let want = if signs { None } else { Some(tonic::Code::InvalidArgument) };
+            for (rpc, result, db) in [
+                ("full", full, full_db),
+                ("blinded", blinded, blinded_db),
+                ("header", header, header_db),
+            ] {
+                let case = format!("{rpc}, version {version:02x?}, fork_id {fork_id}");
+                assert_eq!(result.err().map(|e| e.code()), want, "{case}");
+                let rows = db.get_blocks(&pubkey_hex).unwrap().len();
+                assert_eq!(rows, usize::from(signs), "slashing rows: {case}");
+            }
         }
     }
 
