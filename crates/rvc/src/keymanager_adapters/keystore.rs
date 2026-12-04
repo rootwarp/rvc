@@ -270,25 +270,26 @@ impl KeystoreManagerAdapter {
         *self.after_secret_before_keystore.lock() = Some(hook);
     }
 
-    /// Keystore unlink, then the import secret, then M-12 sidecars, then the
-    /// keystore-directory fsync, then the denylist.
+    /// Keystore unlink, then the keystore-directory fsync, then the import
+    /// secret, then M-12 sidecars, then the denylist.
     ///
-    /// An unlink error returns before the denylist. A secret-removal or
-    /// directory-fsync error still writes the denylist and is returned
-    /// afterwards. Sidecars run only when the secret step succeeds. The fsync
-    /// runs on every call, so a retry makes an earlier unlink durable. The
+    /// The secret and the sidecars are removed only after the fsync succeeds, so
+    /// a crash cannot bring back the keystore without them.
+    ///
+    /// An unlink error returns before the denylist. A directory-fsync or
+    /// secret-removal error skips the next removals, still writes the denylist,
+    /// and is returned afterwards. The fsync runs on every call, so a retry
+    /// makes an earlier unlink durable and completes the removals. The
     /// caller removes the signing-registry entry only after this returns `Ok`.
     /// `Ok(true)` means a keystore file was unlinked.
     fn remove_key_files(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
         let keystore_removed = remove_matching_keystore_files(&self.keystore_dir, pubkey)?;
-        let mut removal = remove_import_secret(&self.keystore_dir, pubkey);
+        let removal = sync_keystore_dir_after_delete(&self.keystore_dir)
+            .and_then(|()| remove_import_secret(&self.keystore_dir, pubkey));
         if removal.is_ok() {
             let _ = std::fs::remove_file(import_meta_path(&self.keystore_dir, pubkey));
             let _ = std::fs::remove_file(staged_meta_path(&self.keystore_dir, pubkey));
             remove_leftover_removing_sidecars(&self.keystore_dir, pubkey);
-        }
-        if let Err(sync_err) = sync_keystore_dir_after_delete(&self.keystore_dir) {
-            removal = Err(attach_import_sync(removal.err(), sync_err));
         }
         insert_denylist_after_secret(self.denylist.as_ref(), pubkey, removal)?;
         Ok(keystore_removed)
@@ -704,8 +705,8 @@ fn persist_import_secret(
 /// Remove the persisted import password.
 ///
 /// `NotFound` for the file or the secrets directory is success. A directory
-/// open or fsync error is returned so the caller can retry while the key is
-/// still registered.
+/// open or fsync error is returned, so the key stays registered. A retry finds
+/// no secret file and does not repeat that fsync.
 fn remove_import_secret(keystore_dir: &Path, pubkey: &Pubkey) -> Result<(), ImportKeystoreError> {
     let path = import_secret_path(keystore_dir, pubkey);
     let secrets_dir = import_secrets_dir(keystore_dir);
@@ -748,8 +749,7 @@ fn remove_import_secret(keystore_dir: &Path, pubkey: &Pubkey) -> Result<(), Impo
     }
 }
 
-/// Write the denylist after the secret-removal attempt and the keystore-dir
-/// fsync.
+/// Write the denylist after the keystore-dir fsync and the secret removal.
 ///
 /// A failure of either still denylists the key. Registry updates stay with
 /// the caller and run only when this returns `Ok`.
@@ -1522,15 +1522,16 @@ impl KeystoreManager for KeystoreManagerAdapter {
         // Order, shared with the not-loaded branch via `remove_key_files`:
         //   1. Unlink keystore files. Failure leaves memory and the denylist
         //      unchanged.
-        //   2. Remove the import secret, including the secrets-dir fsync.
-        //   3. M-12 sidecars when step 2 succeeds.
-        //   4. Fsync the keystore directory, on every DELETE, so the unlink
+        //   2. Fsync the keystore directory, on every DELETE, so the unlink
         //      in step 1 (or in an earlier attempt) is durable.
-        //   5. Durable denylist.insert, including when step 2 or 4 fails. The
+        //   3. Remove the import secret when step 2 succeeds, including the
+        //      secrets-dir fsync.
+        //   4. M-12 sidecars when step 3 succeeds.
+        //   5. Durable denylist.insert, including when step 2 or 3 fails. The
         //      first insert also fsyncs the denylist's directory.
         //   6. Remove from the signing registry only when this returns Ok.
         //
-        // A failed secret removal or keystore-dir fsync still denylists the
+        // A failed keystore-dir fsync or secret removal still denylists the
         // key so a restart does not load it. The registry stays so DELETE can
         // be retried.
         //

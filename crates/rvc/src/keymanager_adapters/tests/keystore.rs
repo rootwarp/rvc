@@ -1735,18 +1735,11 @@ fn delete_fsyncs_the_secret_dir_when_a_staged_partial_cannot_be_removed() {
     let partial =
         secret.parent().unwrap().join(format!(".{}.1.2.keymanager-secret.partial", pubkey_hex(pk)));
     std::fs::create_dir(&partial).unwrap();
-    struct ClearSyncFail;
-    impl Drop for ClearSyncFail {
-        fn drop(&mut self) {
-            super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(false));
-        }
-    }
-    let _guard = ClearSyncFail;
-    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(true));
+    let _guard = fail_secrets_dir_sync_of_delete();
     let err = adapter.delete_keystore(&pk).expect_err("partial removal and fsync must be reported");
     let msg = err.to_string();
     assert!(msg.contains("staged import secret"), "{msg}");
-    assert!(msg.contains("sync import secret directory"), "{msg}");
+    assert!(msg.contains(&secrets_dir_sync_error(keystore_dir.path())), "{msg}");
     assert!(!msg.contains(password), "{msg}");
     assert!(adapter.has_key(&pk), "the key stays registered so DELETE can be retried");
     assert!(!secret.exists(), "the final secret is unlinked before the directory fsync");
@@ -1786,10 +1779,10 @@ fn delete_denylists_even_when_secret_removal_fails() {
         impl Drop for ClearHooks {
             fn drop(&mut self) {
                 super::super::keystore::IMPORT_SECRET_REMOVE_FAILS.with(|flag| flag.set(false));
-                super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(false));
             }
         }
         let _guard = ClearHooks;
+        let mut _sync_guard = None;
         let deny_path = keystore_dir.path().join(".rvc.deleted_keys");
         if case == "loaded-partial" {
             let partial = secret
@@ -1798,7 +1791,7 @@ fn delete_denylists_even_when_secret_removal_fails() {
                 .join(format!(".{}.1.2.keymanager-secret.partial", pubkey_hex(pk)));
             std::fs::create_dir(&partial).unwrap();
         } else if case == "loaded-sync" {
-            super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(true));
+            _sync_guard = Some(fail_secrets_dir_sync_of_delete());
         } else if case == "loaded-unlink-sync" {
             std::fs::write(
                 secret
@@ -1809,7 +1802,7 @@ fn delete_denylists_even_when_secret_removal_fails() {
             )
             .unwrap();
             super::super::keystore::IMPORT_SECRET_REMOVE_FAILS.with(|flag| flag.set(true));
-            super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(true));
+            _sync_guard = Some(fail_secrets_dir_sync_of_delete());
         } else if case == "denylist-io" || case == "both-io" {
             std::fs::create_dir(&deny_path).unwrap();
             if case == "both-io" {
@@ -1833,9 +1826,11 @@ fn delete_denylists_even_when_secret_removal_fails() {
         let denylist = crate::deletion_denylist::DeletionDenylist::load(keystore_dir.path())
             .unwrap_or_else(|e| panic!("{case}: denylist reload: {e}"));
         assert!(denylist.contains(&pk), "{case}: denylist missing");
+        if case.ends_with("-sync") {
+            assert!(msg.contains(&secrets_dir_sync_error(keystore_dir.path())), "{case}: {msg}");
+        }
         if case == "loaded-unlink-sync" {
             assert!(msg.contains("permission denied"), "{case}: {msg}");
-            assert!(msg.contains("sync import secret directory"), "{case}: {msg}");
             assert!(secret.exists(), "{case}");
             let partial = secret
                 .parent()
@@ -1949,17 +1944,10 @@ fn delete_reports_a_secret_directory_sync_failure_and_keeps_the_key() {
     let sk = SecretKey::generate();
     let pk = sk.public_key().to_bytes();
     block_on(adapter.import_keystore(&encrypt_json(&sk, password), password)).expect("import");
-    struct ClearSyncFail;
-    impl Drop for ClearSyncFail {
-        fn drop(&mut self) {
-            super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(false));
-        }
-    }
-    let _guard = ClearSyncFail;
-    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(true));
+    let _guard = fail_secrets_dir_sync_of_delete();
     let err = adapter.delete_keystore(&pk).expect_err("directory sync must be reported");
     let msg = err.to_string();
-    assert!(msg.contains("sync import secret directory"), "{msg}");
+    assert!(msg.contains(&secrets_dir_sync_error(keystore_dir.path())), "{msg}");
     assert!(!msg.contains(password), "{msg}");
     assert!(adapter.has_key(&pk), "the key stays registered so DELETE can be retried");
 }
@@ -2421,11 +2409,23 @@ impl Drop for ClearSyncFailOnCall {
     }
 }
 
+/// DELETE syncs the keystore directory first and the secrets directory second.
+fn fail_secrets_dir_sync_of_delete() -> ClearSyncFailOnCall {
+    reset_dir_sync_calls();
+    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAIL_ON_CALL.with(|slot| slot.set(2));
+    ClearSyncFailOnCall
+}
+
+fn secrets_dir_sync_error(keystore_dir: &std::path::Path) -> String {
+    let secrets_dir = keystore_dir.join(crate::config::Config::IMPORT_SECRETS_DIR);
+    format!("sync import secret directory {} failed", secrets_dir.display())
+}
+
 #[test]
 fn delete_fsyncs_the_keystore_directory() {
     let password = "import-only-testpass";
-    // Secrets-dir sync when a secret is removed, then the keystore-dir sync on
-    // every DELETE, including one that has nothing left to unlink.
+    // The keystore-dir sync on every DELETE, including one that has nothing left
+    // to unlink, then the secrets-dir sync when a secret is removed.
     for (case, expected) in
         [("imported", 2), ("keystore-only", 1), ("not-loaded", 2), ("nothing-left", 1)]
     {
@@ -2455,8 +2455,10 @@ fn delete_fsyncs_the_keystore_directory() {
     }
 }
 
+/// A failed fsync can let a power loss bring back the keystore. Its secret, its
+/// sidecars and its denylist entry must then be there too.
 #[test]
-fn delete_reports_a_keystore_dir_sync_failure_and_keeps_the_key() {
+fn delete_stops_before_the_next_unlinks_when_the_keystore_dir_sync_fails() {
     let password = "import-only-testpass";
     let keystore_dir = TempDir::new().unwrap();
     let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
@@ -2464,51 +2466,41 @@ fn delete_reports_a_keystore_dir_sync_failure_and_keeps_the_key() {
     let pk = sk.public_key().to_bytes();
     block_on(adapter.import_keystore(&encrypt_json(&sk, password), password)).expect("import");
     let json_path = keystore_dir.path().join(format!("{}.json", pubkey_hex(pk)));
+    let secret = secret_file(keystore_dir.path(), &pk);
+    let sidecars = [
+        import_meta_path(keystore_dir.path(), &pk),
+        keystore_dir.path().join(format!("{}.import_meta.json.partial", pubkey_hex(pk))),
+        keystore_dir.path().join(format!("{}.import_meta.json.removing.0", pubkey_hex(pk))),
+    ];
+    for sidecar in &sidecars {
+        std::fs::write(sidecar, b"{}").unwrap();
+    }
     let _guard = ClearSyncFailOnCall;
     reset_dir_sync_calls();
-    // Call 1 is the secrets directory, call 2 the keystore directory.
-    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAIL_ON_CALL.with(|slot| slot.set(2));
+    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAIL_ON_CALL.with(|slot| slot.set(1));
     let err = adapter.delete_keystore(&pk).expect_err("the keystore directory sync is reported");
     let msg = err.to_string();
     assert!(msg.contains("sync keystore directory"), "{msg}");
     let synced = format!("sync import secret directory {} failed", keystore_dir.path().display());
     assert!(msg.contains(&synced), "{msg}");
     assert!(!msg.contains(password), "{msg}");
-    assert!(
-        reloaded_denylist(keystore_dir.path()).contains(&pk),
-        "a failed keystore-dir sync still writes the denylist"
-    );
-    assert!(adapter.has_key(&pk), "the key stays registered so DELETE can be retried");
+    assert_eq!(dir_sync_calls(), 1, "no step after the failed fsync syncs a directory");
     assert!(!json_path.exists());
-    assert!(!secret_file(keystore_dir.path(), &pk).exists());
+    assert!(secret.exists(), "the secret stays until the keystore unlink is durable");
+    for sidecar in &sidecars {
+        assert!(sidecar.exists(), "{} stays", sidecar.display());
+    }
+    assert!(reloaded_denylist(keystore_dir.path()).contains(&pk), "the key is denied on restart");
+    assert!(adapter.has_key(&pk), "the key stays registered so DELETE can be retried");
 
     assert!(adapter.delete_keystore(&pk).expect("retry"));
-    assert_eq!(dir_sync_calls(), 3, "the retry fsyncs the keystore directory again");
-    assert!(!adapter.has_key(&pk));
-}
-
-#[test]
-fn delete_reports_both_a_secret_removal_and_a_keystore_dir_sync_failure() {
-    let password = "import-only-testpass";
-    let keystore_dir = TempDir::new().unwrap();
-    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
-    let sk = SecretKey::generate();
-    let pk = sk.public_key().to_bytes();
-    block_on(adapter.import_keystore(&encrypt_json(&sk, password), password)).expect("import");
-    let _remove = arm_remove_fail();
-    let _sync = ClearSyncFailOnCall;
-    reset_dir_sync_calls();
-    // The secret is not removed, so the only directory sync is the keystore's.
-    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAIL_ON_CALL.with(|slot| slot.set(1));
-    let err = adapter.delete_keystore(&pk).expect_err("both failures are reported");
-    let msg = err.to_string();
-    assert!(msg.contains("remove import password secret"), "{msg}");
-    assert!(msg.contains("sync keystore directory"), "{msg}");
-    assert!(!msg.contains(password), "{msg}");
-    assert_eq!(dir_sync_calls(), 1);
+    assert_eq!(dir_sync_calls(), 3, "the retry fsyncs the keystore and the secrets directory");
+    assert!(!secret.exists(), "the retry removes the secret");
+    for sidecar in &sidecars {
+        assert!(!sidecar.exists(), "the retry removes {}", sidecar.display());
+    }
     assert!(reloaded_denylist(keystore_dir.path()).contains(&pk));
-    assert!(adapter.has_key(&pk));
-    assert!(secret_file(keystore_dir.path(), &pk).exists());
+    assert!(!adapter.has_key(&pk));
 }
 
 #[test]

@@ -2271,6 +2271,26 @@ mod tests {
         changed("secrets-dir-appeared", dir.path(), &bare);
         drop(guard);
 
+        // The keystore of the secret stays, but its validity changes.
+        let password = "changed-validity-password";
+        for becomes_valid in [true, false] {
+            let source = TempDir::new().unwrap();
+            let pk = write_encrypted_keystore(source.path(), password);
+            let bare = hex::encode(pk);
+            let valid = std::fs::read(source.path().join(format!("keystore-{bare}.json"))).unwrap();
+            let truncated = br#"{"pubkey":"#.to_vec();
+            let (before, after) =
+                if becomes_valid { (truncated, valid) } else { (valid, truncated) };
+            let dir = TempDir::new().unwrap();
+            let canonical = dir.path().join(format!("0x{bare}.json"));
+            std::fs::write(&canonical, before).unwrap();
+            // A wrong password, so the loader does not load the valid keystore.
+            write_import_secret(dir.path(), &pk, "wrong-secret-password");
+            let guard = arm_after_load(move |_| std::fs::write(&canonical, after).unwrap());
+            changed(&format!("becomes_valid={becomes_valid}"), dir.path(), &bare);
+            drop(guard);
+        }
+
         // A keystore with no import secret moves. The orphan secret only warns.
         let dir = TempDir::new().unwrap();
         let kept_pw = "unrelated-keystore-password";

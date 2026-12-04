@@ -24,6 +24,11 @@
 //! - **insert** on `DELETE` before registry removal (additive; retry-safe).
 //! - **remove** only after successful intentional re-import via the Keymanager API.
 //! - Loaders consult [`DeletionDenylist::contains`] and skip matching keys.
+//!
+//! # Platform
+//!
+//! Unix only. Directory fsyncs fail on other platforms, so each insert that
+//! owes one returns an error.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -42,9 +47,11 @@ thread_local! {
     /// Every handle [`sync_handle`] fsyncs on this thread, in call order.
     static DENYLIST_SYNCS: std::cell::RefCell<Vec<Synced>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// The next fsync of this directory in [`sync_dir`] fails.
-    static DENYLIST_DIR_SYNC_FAILS: std::cell::RefCell<Option<PathBuf>> =
+    /// The next fsync of this path in [`sync_handle`] fails.
+    static DENYLIST_SYNC_FAILS: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
+    /// The next [`set_owner_only_perms`] call fails.
+    static DENYLIST_CHMOD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One fsync seen by tests: the path the handle was opened from, keyed by
@@ -87,9 +94,10 @@ pub enum DeletionDenylistError {
 pub struct DeletionDenylist {
     path: PathBuf,
     keys: Mutex<HashSet<[u8; 48]>>,
-    /// Directories a create still owes an fsync: the parent of a file this
-    /// instance created, each directory `create_dir_all` made for it, and the
-    /// deepest ancestor that already existed. Emptied only after all of them
+    /// Directories that still owe an fsync: the parent of a file this instance
+    /// created, replaced, or could not fsync on load, each directory
+    /// `create_dir_all` made for it, and the deepest ancestor that already
+    /// existed. Emptied only after all of them
     /// are fsynced, so a failed insert leaves them to the next one. Locked
     /// only while `keys` is held.
     unsynced_dirs: Mutex<BTreeSet<PathBuf>>,
@@ -99,9 +107,25 @@ impl DeletionDenylist {
     /// Load (or create empty) denylist at `<data_dir>/.rvc.deleted_keys`.
     ///
     /// Missing file is treated as an empty denylist (first boot / no deletes yet).
+    ///
+    /// An existing file and its parent directory are fsynced, because a process
+    /// that stopped during an insert can leave an entry that is not durable.
+    /// If that fsync fails, the load continues and the next insert retries it.
     pub fn load(data_dir: &Path) -> Result<Self, DeletionDenylistError> {
         let path = deleted_keys_path(data_dir);
-        let keys = if path.exists() { load_keys_from_file(&path)? } else { HashSet::new() };
+        let mut unsynced_dirs = BTreeSet::new();
+        let keys = if path.exists() {
+            let keys = load_keys_from_file(&path)?;
+            let parent = parent_dir(&path);
+            let synced = File::open(&path).and_then(|file| sync_handle(&file, &path));
+            if let Err(e) = synced.and_then(|()| sync_dir(parent)) {
+                warn!(path = %path.display(), error = %e, "Failed to fsync the deletion denylist");
+                unsynced_dirs.insert(parent.to_path_buf());
+            }
+            keys
+        } else {
+            HashSet::new()
+        };
         let count = keys.len();
         if count > 0 {
             info!(
@@ -110,7 +134,7 @@ impl DeletionDenylist {
                 "Loaded deletion denylist"
             );
         }
-        Ok(Self { path, keys: Mutex::new(keys), unsynced_dirs: Mutex::default() })
+        Ok(Self { path, keys: Mutex::new(keys), unsynced_dirs: Mutex::new(unsynced_dirs) })
     }
 
     /// Construct an in-memory denylist bound to `path` without reading disk.
@@ -161,17 +185,23 @@ impl DeletionDenylist {
     /// directory is fsynced too. When it also has to create that directory,
     /// every directory it creates and the deepest ancestor that already
     /// existed are fsynced as well. A directory fsync that fails stays owed:
-    /// the next insert retries it, even though the file then exists.
+    /// the next insert retries it, even though the file then exists. A
+    /// [`Self::remove`] also leaves the parent owed to the next insert.
     pub fn insert(&self, pubkey: &[u8; 48]) -> Result<(), DeletionDenylistError> {
         let mut keys = self.keys.lock();
-        if !keys.insert(*pubkey) {
-            // Already present — file already has the line.
+        let mut unsynced_dirs = self.unsynced_dirs.lock();
+        let added = keys.insert(*pubkey);
+        if !added && unsynced_dirs.is_empty() {
+            // Already present — file already has the line, and it is durable.
             return Ok(());
         }
         // Drop the set mutation intent only after durable write succeeds: if
         // append fails, roll back the in-memory insert so state stays consistent.
-        if let Err(e) = append_pubkey(&self.path, pubkey, &mut self.unsynced_dirs.lock()) {
-            keys.remove(pubkey);
+        // A key that was already present is appended again. Load ignores duplicates.
+        if let Err(e) = append_pubkey(&self.path, pubkey, &mut unsynced_dirs) {
+            if added {
+                keys.remove(pubkey);
+            }
             return Err(e);
         }
         info!(
@@ -193,6 +223,7 @@ impl DeletionDenylist {
             keys.insert(*pubkey);
             return Err(e);
         }
+        self.unsynced_dirs.lock().insert(parent_dir(&self.path).to_path_buf());
         info!(
             pubkey = %format!("0x{}", hex::encode(pubkey)),
             path = %self.path.display(),
@@ -251,6 +282,11 @@ fn format_pubkey_line(pubkey: &[u8; 48]) -> String {
 }
 
 fn set_owner_only_perms(path: &Path) -> Result<(), DeletionDenylistError> {
+    #[cfg(test)]
+    if DENYLIST_CHMOD_FAILS.take() {
+        let source = std::io::Error::other("injected chmod failure");
+        return Err(DeletionDenylistError::Io { path: path.to_path_buf(), source });
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -331,17 +367,17 @@ fn dirs_create_dir_all_adds_to(dir: &Path) -> Vec<PathBuf> {
 
 /// Make the entries in `dir` durable.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if DENYLIST_DIR_SYNC_FAILS
-        .with(|failing| failing.borrow_mut().take_if(|failing| failing.as_path() == dir).is_some())
-    {
-        return Err(std::io::Error::other("injected directory fsync failure"));
-    }
     sync_handle(&File::open(dir)?, dir)
 }
 
 /// `sync_all` on `handle`, opened from `path`.
 fn sync_handle(handle: &File, path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if DENYLIST_SYNC_FAILS
+        .with(|failing| failing.borrow_mut().take_if(|failing| failing.as_path() == path).is_some())
+    {
+        return Err(std::io::Error::other("injected fsync failure"));
+    }
     handle.sync_all()?;
     #[cfg(test)]
     {
@@ -404,10 +440,11 @@ fn rewrite_file(path: &Path, keys: &HashSet<[u8; 48]>) -> Result<(), DeletionDen
             .map_err(|source| DeletionDenylistError::Io { path: tmp_path.clone(), source })?;
     }
 
+    // The rename is the last step. An error after it would report a failed
+    // remove for a key that the file no longer has.
+    set_owner_only_perms(&tmp_path)?;
     fs::rename(&tmp_path, path)
-        .map_err(|source| DeletionDenylistError::Io { path: path.to_path_buf(), source })?;
-    set_owner_only_perms(path)?;
-    Ok(())
+        .map_err(|source| DeletionDenylistError::Io { path: path.to_path_buf(), source })
 }
 
 #[cfg(test)]
@@ -430,16 +467,16 @@ mod tests {
         Synced::Dir(path.to_path_buf())
     }
 
-    struct ClearDirSyncFail;
-    impl Drop for ClearDirSyncFail {
+    struct ClearSyncFail;
+    impl Drop for ClearSyncFail {
         fn drop(&mut self) {
-            DENYLIST_DIR_SYNC_FAILS.with(|failing| failing.take());
+            DENYLIST_SYNC_FAILS.with(|failing| failing.take());
         }
     }
 
-    fn arm_dir_sync_fail(failing: &Path) -> ClearDirSyncFail {
-        DENYLIST_DIR_SYNC_FAILS.with(|slot| slot.replace(Some(failing.to_path_buf())));
-        ClearDirSyncFail
+    fn arm_sync_fail(failing: &Path) -> ClearSyncFail {
+        DENYLIST_SYNC_FAILS.with(|slot| slot.replace(Some(failing.to_path_buf())));
+        ClearSyncFail
     }
 
     #[test]
@@ -488,7 +525,7 @@ mod tests {
         let path = deleted_keys_path(root.path());
         let denylist = DeletionDenylist::load(root.path()).unwrap();
         let pk = sample_pubkey(4);
-        let guard = arm_dir_sync_fail(root.path());
+        let guard = arm_sync_fail(root.path());
         let err = denylist.insert(&pk).expect_err("a failed parent fsync is reported");
         drop(guard);
         assert!(
@@ -515,7 +552,7 @@ mod tests {
         let path = deleted_keys_path(&nested);
         let denylist = DeletionDenylist::load(&nested).unwrap();
         let pk = sample_pubkey(5);
-        let guard = arm_dir_sync_fail(root.path());
+        let guard = arm_sync_fail(root.path());
         let err = denylist.insert(&pk).expect_err("a failed ancestor fsync is reported");
         drop(guard);
         assert!(
@@ -535,6 +572,96 @@ mod tests {
         denylist.insert(&sample_pubkey(6)).unwrap();
         assert_eq!(take_syncs(), [file(&path)], "nothing is owed after the retry");
         assert!(DeletionDenylist::load(&nested).unwrap().contains(&pk));
+    }
+
+    #[test]
+    fn a_failed_file_fsync_after_the_create_leaves_the_parent_owed() {
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let denylist = DeletionDenylist::load(root.path()).unwrap();
+        let pk = sample_pubkey(7);
+        let guard = arm_sync_fail(&path);
+        denylist.insert(&pk).expect_err("a failed file fsync is reported");
+        drop(guard);
+        assert!(path.exists(), "the failed insert created the file");
+        assert!(!denylist.contains(&pk), "the in-memory insert is rolled back");
+        take_syncs();
+        denylist.insert(&pk).expect("retry");
+        assert_eq!(take_syncs(), [file(&path), dir(root.path())]);
+    }
+
+    #[test]
+    fn insert_after_a_remove_fsyncs_the_parent_directory() {
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let [removed, kept, added] = [1, 2, 3].map(sample_pubkey);
+        for next in [added, kept] {
+            let denylist = DeletionDenylist::load(root.path()).unwrap();
+            denylist.insert(&removed).unwrap();
+            denylist.insert(&kept).unwrap();
+            denylist.remove(&removed).unwrap();
+            take_syncs();
+            denylist.insert(&next).unwrap();
+            assert_eq!(take_syncs(), [file(&path), dir(root.path())], "the rename is durable");
+            denylist.insert(&next).unwrap();
+            assert_eq!(take_syncs(), [], "nothing is owed after that insert");
+        }
+    }
+
+    /// A process can stop after it wrote an entry and before the fsync. The
+    /// next process sees the entry, but a power loss can still remove it.
+    #[test]
+    fn load_makes_the_entries_of_a_stopped_process_durable() {
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let pk = sample_pubkey(8);
+        fs::write(&path, format_pubkey_line(&pk)).unwrap();
+        take_syncs();
+        let denylist = DeletionDenylist::load(root.path()).unwrap();
+        assert_eq!(take_syncs(), [file(&path), dir(root.path())]);
+        denylist.insert(&pk).unwrap();
+        assert_eq!(take_syncs(), [], "the loaded entry is already durable");
+    }
+
+    #[test]
+    fn a_failed_fsync_on_load_stays_owed_to_the_next_insert() {
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let pk = sample_pubkey(9);
+        fs::write(&path, format_pubkey_line(&pk)).unwrap();
+        for failing in [path.as_path(), root.path()] {
+            let guard = arm_sync_fail(failing);
+            let denylist = DeletionDenylist::load(root.path()).expect("boot continues");
+            assert!(denylist.contains(&pk));
+            drop(guard);
+
+            let guard = arm_sync_fail(failing);
+            denylist.insert(&pk).expect_err("an entry that is not durable is not a success");
+            assert!(denylist.contains(&pk), "a loaded key stays denied");
+            drop(guard);
+            take_syncs();
+            denylist.insert(&pk).expect("retry");
+            assert_eq!(take_syncs(), [file(&path), dir(root.path())]);
+        }
+        assert_eq!(DeletionDenylist::load(root.path()).unwrap().len(), 1);
+    }
+
+    /// A failed remove keeps the key denied in memory. The file must agree, or
+    /// the next insert returns early and a restart loads the deleted key.
+    #[test]
+    fn a_failed_remove_keeps_the_key_in_the_file() {
+        let root = TempDir::new().unwrap();
+        let denylist = DeletionDenylist::load(root.path()).unwrap();
+        let [pk, other] = [1, 2].map(sample_pubkey);
+        denylist.insert(&pk).unwrap();
+        denylist.insert(&other).unwrap();
+        DENYLIST_CHMOD_FAILS.set(true);
+        let removed = denylist.remove(&pk);
+        assert!(!DENYLIST_CHMOD_FAILS.take(), "the remove sets the file mode");
+        removed.expect_err("a failed chmod is reported");
+        denylist.insert(&pk).expect("the key is deleted again");
+        let reloaded = DeletionDenylist::load(root.path()).unwrap();
+        assert!(reloaded.contains(&pk), "a restart must not load the deleted key");
     }
 
     #[test]
