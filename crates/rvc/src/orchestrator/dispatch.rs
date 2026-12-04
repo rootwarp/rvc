@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use beacon::VersionedAttestation;
+use crypto::PublicKey;
 use eth_types::Slot;
 use thiserror::Error;
+use validator_store::ValidatorStore;
 
 /// How far past `slot_end` (the start of slot S+1) a duty publish may run.
 ///
@@ -148,6 +150,31 @@ where
         Ok(value) => Ok(value),
         Err(error) => Err(Phase2SignError::Failed(error)),
     }
+}
+
+/// [`sign_with_phase2_permit`] with a D-3 check under the permit.
+///
+/// The check runs after the permit wait, immediately before the first poll of `sign`. A key that
+/// was disabled before that instant gets `disabled` as the error, and no signer call.
+pub(crate) async fn sign_enabled_with_phase2_permit<T, E, Fut>(
+    validator_store: &ValidatorStore,
+    pubkey: &PublicKey,
+    disabled: E,
+    permits: &Phase2SignerPermits,
+    deadline: tokio::time::Instant,
+    fence: &beacon::DutyFence,
+    sign: Fut,
+) -> Result<T, Phase2SignError<E>>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let sign = async move {
+        if !validator_store.is_signing_enabled(&pubkey.to_bytes()) {
+            return Err(disabled);
+        }
+        sign.await
+    };
+    sign_with_phase2_permit(permits, deadline, fence, sign).await
 }
 
 /// `rvc-config` cannot depend on this crate. The numeric defaults are defined

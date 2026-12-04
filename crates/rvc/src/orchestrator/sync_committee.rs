@@ -23,7 +23,7 @@ use validator_store::ValidatorStore;
 
 use super::coordinator::{OrchestratorConfig, PubkeyMap};
 use super::dispatch::{
-    sign_with_phase2_permit, Phase2SignError, Phase2SignerPermits, SlotEndDropCounter,
+    sign_enabled_with_phase2_permit, Phase2SignError, Phase2SignerPermits, SlotEndDropCounter,
     SLOT_END_PUBLISH_OVERHANG,
 };
 use super::slot_context::SlotContext;
@@ -393,7 +393,8 @@ impl SyncCommitteeService {
     /// A subcommittee index outside `0..4` returns before any signature.
     /// The selection proof and the contribution-and-proof signature both stop
     /// at [`contribution_deadline`]. Each sign acquires one phase-2 permit
-    /// inside that deadline and inside the admission scope. The contribution
+    /// inside that deadline and inside the admission scope. D-3 is checked
+    /// again under each permit, immediately before the sign. The contribution
     /// body is checked before `sign_contribution_and_proof`. A deadline that
     /// has already passed does not call the signer or the beacon node.
     #[allow(clippy::too_many_arguments)]
@@ -423,6 +424,8 @@ impl SyncCommitteeService {
         let fence = self.beacon.duty_fence().unwrap_or_else(|_| beacon::DutyFence::closed());
 
         let selection_proof = match sign_contribution_phase2(
+            &self.validator_store,
+            &pubkey,
             permits,
             slot_end,
             self.config.timeouts.sync_contribution,
@@ -454,6 +457,10 @@ impl SyncCommitteeService {
                     slot,
                     "skipping sync contribution: beacon node admission revoked before sign"
                 );
+                return None;
+            }
+            Err(ContributionSignStop::Disabled) => {
+                warn_contribution_disabled(slot, duty.validator_index);
                 return None;
             }
             Err(ContributionSignStop::Failed(e)) => {
@@ -543,6 +550,8 @@ impl SyncCommitteeService {
             return None;
         }
         let sig = match sign_contribution_phase2(
+            &self.validator_store,
+            &pubkey,
             permits,
             slot_end,
             self.config.timeouts.sync_contribution,
@@ -573,6 +582,10 @@ impl SyncCommitteeService {
                     slot,
                     "skipping sync contribution: beacon node admission revoked before sign"
                 );
+                return None;
+            }
+            Err(ContributionSignStop::Disabled) => {
+                warn_contribution_disabled(slot, duty.validator_index);
                 return None;
             }
             Err(ContributionSignStop::Failed(e)) => {
@@ -685,8 +698,12 @@ enum SignStop<E> {
 }
 
 enum ContributionSignStop<E> {
-    Stopped { bounded_by_overhang: bool },
+    Stopped {
+        bounded_by_overhang: bool,
+    },
     Revoked,
+    /// D-3: the key is not enabled for signing.
+    Disabled,
     Failed(E),
 }
 
@@ -696,8 +713,11 @@ enum ContributionSignStop<E> {
 /// for a phase-2 permit counts against the sync contribution timeout. That
 /// timeout still drops a slow signer. A cancelled wait is the same stop as a
 /// deadline that has already passed. The signer future is polled only after a
-/// permit is held and the fence still holds. The caller installs admission.
+/// permit is held, the fence still holds, and D-3 still permits the key. The
+/// caller installs admission.
 async fn sign_contribution_phase2<E, Fut>(
+    validator_store: &ValidatorStore,
+    pubkey: &PublicKey,
     permits: &Phase2SignerPermits,
     slot_end: tokio::time::Instant,
     timeout: Duration,
@@ -711,7 +731,15 @@ where
     match sign_before_deadline(
         slot_end,
         timeout,
-        sign_with_phase2_permit(permits, deadline, fence, sign),
+        sign_enabled_with_phase2_permit(
+            validator_store,
+            pubkey,
+            ContributionSignStop::Disabled,
+            permits,
+            deadline,
+            fence,
+            async move { sign.await.map_err(ContributionSignStop::Failed) },
+        ),
     )
     .await
     {
@@ -723,9 +751,7 @@ where
             Err(ContributionSignStop::Stopped { bounded_by_overhang })
         }
         Err(SignStop::Failed(Phase2SignError::Revoked)) => Err(ContributionSignStop::Revoked),
-        Err(SignStop::Failed(Phase2SignError::Failed(error))) => {
-            Err(ContributionSignStop::Failed(error))
-        }
+        Err(SignStop::Failed(Phase2SignError::Failed(stop))) => Err(stop),
     }
 }
 
@@ -781,6 +807,13 @@ fn warn_contribution_stopped(slot: Slot, bounded_by_overhang: bool, submit_timeo
     } else {
         warn!(slot, "sync contribution timed out after {}s", submit_timeout.as_secs());
     }
+}
+
+fn warn_contribution_disabled(slot: Slot, validator_index: u64) {
+    warn!(
+        slot,
+        validator_index, "skipping sync contribution: validator was disabled before sign (D-3)"
+    );
 }
 
 fn warn_sync_publish_stopped(slot: Slot, bounded_by_overhang: bool, submit_timeout: Duration) {
@@ -3022,6 +3055,158 @@ mod tests {
             1,
             "a holding fence signs the contribution only inside the admission scope"
         );
+    }
+
+    /// The contribution sign that waits for the only phase-2 permit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HeldSign {
+        SelectionProof,
+        ContributionAndProof,
+    }
+
+    /// Signer calls and submissions of one pass.
+    #[derive(Debug, PartialEq, Eq)]
+    struct HeldSignPass {
+        selection_calls: usize,
+        contribution_calls: usize,
+        submits: usize,
+    }
+
+    /// One contribution pass in which `held` waits for the only phase-2 permit. With `disable`,
+    /// D-3 closes during that wait. The signer gate stays open.
+    async fn run_with_held_sign(held: HeldSign, disable: bool) -> HeldSignPass {
+        const GET_HOLD: Duration = Duration::from_millis(100);
+        let slot = 0;
+        let head = [0xAA; 32];
+        let config = create_test_config();
+        let (sk, pk) = find_aggregator_for(slot, &[0], &config.fork_schedule, [0u8; 32]);
+        let pk_bytes = pk.to_bytes();
+        let selection_calls = Arc::new(AtomicUsize::new(0));
+        let contribution_calls = Arc::new(AtomicUsize::new(0));
+        let submits = Arc::new(AtomicUsize::new(0));
+        let beacon = Arc::new(
+            MockBeaconNodeClient::new()
+                .with_method_delay(MockMethod::GetSyncCommitteeContribution, GET_HOLD)
+                .with_post_sync_committee_duties(move |_epoch, _| {
+                    Ok(ExecutionOptimisticResponse {
+                        execution_optimistic: false,
+                        data: vec![SyncCommitteeDuty {
+                            pubkey: pk_bytes,
+                            validator_index: 1,
+                            validator_sync_committee_indices: vec![0],
+                        }],
+                    })
+                })
+                .with_get_sync_committee_contribution(move |requested, subcommittee, _| {
+                    Ok(DataResponse { data: contribution_body(requested, head, subcommittee) })
+                })
+                .with_submit_contribution_and_proofs({
+                    let submits = Arc::clone(&submits);
+                    move |batch| {
+                        submits.fetch_add(batch.len(), Ordering::SeqCst);
+                        Ok(())
+                    }
+                }),
+        );
+        let mut key_manager = KeyManager::new();
+        key_manager.insert(sk);
+        let inner = Arc::new(
+            SignerService::new(
+                Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
+                Arc::new(SlashingDb::open_in_memory().unwrap()),
+            )
+            .with_enablement(always_enabled()),
+        );
+        let signer = Arc::new(SlowSigner {
+            inner,
+            delay_selection: false,
+            delay_contribution: false,
+            delay: Duration::ZERO,
+            selection_calls: Arc::clone(&selection_calls),
+            contribution_calls: Arc::clone(&contribution_calls),
+            selection_finished: Arc::new(AtomicUsize::new(0)),
+            contribution_finished: Arc::new(AtomicUsize::new(0)),
+        });
+        let service = service_with_signer(
+            Arc::clone(&beacon) as Arc<dyn BeaconNodeClient>,
+            pk,
+            signer,
+            config,
+        )
+        .await;
+        let permits = Phase2SignerPermits::new(1);
+        let ctx = head_ctx(slot, head);
+        let slot_end = ample_slot_end();
+        let pass = service.produce_sync_contributions(slot, 0, &ctx, slot_end, &permits);
+        tokio::pin!(pass);
+
+        // The selection proof takes a permit first. To hold the second sign, take the permit
+        // while the contribution GET is pending.
+        if held == HeldSign::ContributionAndProof {
+            tokio::select! {
+                biased;
+                _ = &mut pass => panic!("the pass finished while the contribution GET is held"),
+                _ = tokio::time::sleep(GET_HOLD / 2) => {}
+            }
+            assert_eq!(arrivals(&beacon, MockMethod::GetSyncCommitteeContribution), 1);
+        }
+        let permit = permits.acquire_until(slot_end).await.expect("the test holds the only permit");
+        tokio::select! {
+            biased;
+            _ = &mut pass => panic!("the pass finished while the only permit is held"),
+            _ = tokio::time::sleep(GET_HOLD) => {}
+        }
+        if disable {
+            service.validator_store.set_enabled(&pk_bytes, false);
+        }
+        drop(permit);
+        pass.await;
+
+        HeldSignPass {
+            selection_calls: selection_calls.load(Ordering::SeqCst),
+            contribution_calls: contribution_calls.load(Ordering::SeqCst),
+            submits: submits.load(Ordering::SeqCst),
+        }
+    }
+
+    const DISABLED_WARNING: &str =
+        "skipping sync contribution: validator was disabled before sign (D-3)";
+
+    /// D-3 closes after `filter_sync_duties`, while the selection proof waits for its permit.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn d3_closed_during_the_permit_wait_stops_the_sync_selection_proof() {
+        assert_eq!(
+            run_with_held_sign(HeldSign::SelectionProof, true).await,
+            HeldSignPass { selection_calls: 0, contribution_calls: 0, submits: 0 },
+            "a key disabled before the selection proof must get no signer call"
+        );
+        assert!(logs_contain(DISABLED_WARNING), "the skip logs the D-3 warning");
+    }
+
+    /// D-3 closes after `filter_sync_duties`, while the contribution and proof waits for its
+    /// permit.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn d3_closed_during_the_permit_wait_stops_the_contribution_and_proof() {
+        assert_eq!(
+            run_with_held_sign(HeldSign::ContributionAndProof, true).await,
+            HeldSignPass { selection_calls: 1, contribution_calls: 0, submits: 0 },
+            "a key disabled before the contribution and proof must get no second signer call"
+        );
+        assert!(logs_contain(DISABLED_WARNING), "the skip logs the D-3 warning");
+    }
+
+    /// Guard: with D-3 open, the same permit waits give both signatures and one submission.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn enabled_key_signs_the_contribution_after_each_permit_wait() {
+        for held in [HeldSign::SelectionProof, HeldSign::ContributionAndProof] {
+            assert_eq!(
+                run_with_held_sign(held, false).await,
+                HeldSignPass { selection_calls: 1, contribution_calls: 1, submits: 1 },
+                "{held:?}: an enabled key signs once and submits once"
+            );
+        }
     }
 
     /// Selection or contribution sign whose sleep ends on slot end + 500 ms.

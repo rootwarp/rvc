@@ -21,8 +21,8 @@ use validator_store::ValidatorStore;
 
 use super::coordinator::{OrchestratorConfig, PubkeyMap};
 use super::dispatch::{
-    sign_with_phase2_permit, Phase2SignError, Phase2SignerPermits, SlotEndDropCounter,
-    SLOT_END_PUBLISH_OVERHANG,
+    sign_enabled_with_phase2_permit, sign_with_phase2_permit, Phase2SignError, Phase2SignerPermits,
+    SlotEndDropCounter, SLOT_END_PUBLISH_OVERHANG,
 };
 use super::selection_proofs::{SelectionProofCache, SelectionProofError};
 use super::utils::{self, TimedOutcome};
@@ -609,14 +609,16 @@ impl AggregationService {
         sign_deadline: tokio::time::Instant,
         sign: impl std::future::Future<Output = Result<Signature, SignerError>>,
     ) -> Result<Signature, ProofSkip> {
-        let pk_bytes = pubkey.to_bytes();
-        let sign = async move {
-            if !self.validator_store.is_signing_enabled(&pk_bytes) {
-                return Err(ProofSkip::Disabled);
-            }
-            sign.await.map_err(ProofSkip::Failed)
-        };
-        Ok(sign_with_phase2_permit(permits, sign_deadline, fence, sign).await?)
+        Ok(sign_enabled_with_phase2_permit(
+            &self.validator_store,
+            pubkey,
+            ProofSkip::Disabled,
+            permits,
+            sign_deadline,
+            fence,
+            async move { sign.await.map_err(ProofSkip::Failed) },
+        )
+        .await?)
     }
 
     /// Fetch attestation data + aggregate, then sign_and_wrap for the fork.

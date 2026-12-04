@@ -401,6 +401,10 @@ A 404, 405, or 501 answer to an optional beacon node endpoint no longer adds an 
 
 rvc now checks the `enabled` flag of a key again immediately before each aggregate-and-proof signature, on each fork. A key that is disabled during the aggregate fetch gets no aggregate signature and no submission. rvc logs the warning `skipping aggregate: validator was disabled before sign (D-3)` and adds 1 to `rvc_aggregations_total{status="failed"}`. If `DELETE /eth/v1/keystores` cannot write a disable to the validators file, it returns the same HTTP 500 as before, and the signer now also refuses each key that DELETE disabled (#1036).
 
+## Sync committee: a disabled key signs no contribution
+
+rvc now checks the `enabled` flag of a key again immediately before each sync committee selection proof and each contribution-and-proof signature. A key that is disabled before one of these signatures does not get that signature, and rvc submits no contribution for it. rvc logs the warning `skipping sync contribution: validator was disabled before sign (D-3)` (#1069).
+
 ## Committee subscriptions: a revocation during the wait for an aggregation selection proof
 
 A committee subscription can wait for the selection proof that an aggregation duty signs for the same key and slot. If a beacon node loses its admission during that wait, the client sends no subscription with the duty from before the revocation, and the step tries again with current duties. The changes of #1043 and #1044 already give this behavior, and new tests now cover it (#1040). rvc behavior does not change.
