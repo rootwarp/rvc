@@ -36,6 +36,7 @@ use crate::sync_status::BnSyncStatus;
 use crate::admission::{
     classify_identity, AdmissionStamp, ChainIdentity, IdentityClass, IdentityField,
 };
+use crate::block_sends::BlockSends;
 use crate::broadcast::BroadcastResult;
 use crate::fan_out::{self, acquire_inflight_permit, BnAttempt};
 use crate::header_quorum::{wrong_requested_slot, CheckedHeader, HeaderTally};
@@ -493,6 +494,8 @@ pub struct BnManager {
     health_trackers: SharedHealthTrackers,
     /// Per-endpoint broadcast permits. See [`fan_out::MAX_INFLIGHT_PER_BN`].
     inflight: fan_out::InflightGate,
+    /// Holds the envelope for a node until the block send to that node ends.
+    block_sends: BlockSends,
     /// [`SUBSCRIPTION_ATTEMPTS_IN_FLIGHT`] permits for the subscription node
     /// attempts of all calls and all nodes (1044-B1).
     subscription_attempts: Arc<tokio::sync::Semaphore>,
@@ -840,6 +843,7 @@ impl BnManager {
             sync_statuses,
             health_trackers,
             inflight,
+            block_sends: BlockSends::default(),
             subscription_attempts,
             operation_timeouts: None,
             broadcast_topics,
@@ -4807,18 +4811,19 @@ impl BlockProducer for BnManager {
         // Deneb+ JSON is the object body that was hashed. Hex serde of
         // `BeaconBlock` is what the beacon node rejects after the signature.
         let wire = beacon::signed_block_json(signed_block, consensus_version)?;
+        let send = owned_attempt!(
+            (wire, consensus_version.to_owned(), builder_url.map(str::to_owned)),
+            |client, payload| client
+                .publish_block_json(&payload.0, &payload.1, payload.2.as_deref())
+                .await
+        );
         self.submit(
             "publish_block",
             self.broadcast_topics.blocks,
             BnRole::Submission,
             HealthTier::LargeLag,
             self.op_timeout(|t| t.block_publication),
-            owned_attempt!(
-                (wire, consensus_version.to_owned(), builder_url.map(str::to_owned)),
-                |client, payload| client
-                    .publish_block_json(&payload.0, &payload.1, payload.2.as_deref())
-                    .await
-            ),
+            |client| self.block_sends.track(client.endpoint(), send(client)),
         )
         .await
     }
@@ -4875,30 +4880,23 @@ impl BlockProducer for BnManager {
     ) -> Result<(), BeaconError> {
         if self.broadcast_topics.blocks {
             let budget = self.op_timeout(|t| t.block_publication);
+            let send = owned_attempt!(
+                (
+                    ssz_bytes.to_vec(),
+                    consensus_version.to_owned(),
+                    is_blinded,
+                    builder_url.map(str::to_owned),
+                ),
+                |client, payload| client
+                    .publish_block_ssz(&payload.0, &payload.1, payload.2, payload.3.as_deref())
+                    .await
+            );
             self.with_op_timeout(
                 "publish_block_ssz",
                 fan_out::broadcast_backstop(budget),
-                self.broadcast(
-                    "publish_block_ssz",
-                    BnRole::Submission,
-                    budget,
-                    owned_attempt!(
-                        (
-                            ssz_bytes.to_vec(),
-                            consensus_version.to_owned(),
-                            is_blinded,
-                            builder_url.map(str::to_owned),
-                        ),
-                        |client, payload| client
-                            .publish_block_ssz(
-                                &payload.0,
-                                &payload.1,
-                                payload.2,
-                                payload.3.as_deref()
-                            )
-                            .await
-                    ),
-                ),
+                self.broadcast("publish_block_ssz", BnRole::Submission, budget, |client| {
+                    self.block_sends.track(client.endpoint(), send(client))
+                }),
             )
             .await
         } else {
@@ -4911,24 +4909,19 @@ impl BlockProducer for BnManager {
                 HealthTier::LargeLag,
                 deadline,
                 |c| {
-                    Box::pin(c.publish_block_ssz(
-                        ssz_bytes,
-                        consensus_version,
-                        is_blinded,
-                        builder_url,
-                    ))
+                    let send =
+                        c.publish_block_ssz(ssz_bytes, consensus_version, is_blinded, builder_url);
+                    self.block_sends.track(c.endpoint(), Box::pin(send))
                 },
             )
             .await
         }
     }
 
-    /// The envelope goes to every role-matching beacon node as soon as the
-    /// first block acceptance returns. A slower node may not have imported
-    /// the block yet. It can answer "unknown block", and that answer counts
-    /// as a health error until the node imports the block. Sending the
-    /// envelope only to the nodes that accepted the block stays parked until
-    /// Gloas is scheduled (FU-D6).
+    /// The envelope for a beacon node waits until the block send to that node
+    /// ends. The wait is part of the `block_publication` budget. A node that
+    /// has the block gets the envelope immediately. Without this order, a slow
+    /// node answers "unknown block", and that answer counts as a health error.
     async fn publish_execution_payload_envelope(
         &self,
         signed_envelope: &WireBody,
@@ -4937,30 +4930,31 @@ impl BlockProducer for BnManager {
         consensus_version: &str,
         broadcast_validation: Option<&str>,
     ) -> Result<(), BeaconError> {
+        let send = owned_attempt!(
+            (
+                signed_envelope.clone(),
+                blobs.clone(),
+                kzg_proofs.clone(),
+                consensus_version.to_owned(),
+                broadcast_validation.map(str::to_owned),
+            ),
+            |client, payload| client
+                .publish_execution_payload_envelope(
+                    &payload.0,
+                    &payload.1,
+                    &payload.2,
+                    &payload.3,
+                    payload.4.as_deref(),
+                )
+                .await
+        );
         self.submit(
             "publish_execution_payload_envelope",
             self.broadcast_topics.blocks,
             BnRole::Submission,
             HealthTier::LargeLag,
             self.op_timeout(|t| t.block_publication),
-            owned_attempt!(
-                (
-                    signed_envelope.clone(),
-                    blobs.clone(),
-                    kzg_proofs.clone(),
-                    consensus_version.to_owned(),
-                    broadcast_validation.map(str::to_owned),
-                ),
-                |client, payload| client
-                    .publish_execution_payload_envelope(
-                        &payload.0,
-                        &payload.1,
-                        &payload.2,
-                        &payload.3,
-                        payload.4.as_deref(),
-                    )
-                    .await
-            ),
+            |client| self.block_sends.after_block(client.endpoint(), send(client)),
         )
         .await
     }
@@ -10879,6 +10873,143 @@ mod tests {
             "elapsed {elapsed:?} exceeded block_publication budget+ε ({:?})",
             budget + epsilon
         );
+    }
+
+    type SendLog = Arc<Mutex<Vec<(String, &'static str, u64)>>>;
+
+    /// A block publish and then an envelope publish, with one entry for each
+    /// send that ends: node, operation and milliseconds. `block` gives the
+    /// delay and the result of the block send, or `None` for a send that hangs.
+    /// The envelope is refused by a node that has no block.
+    async fn publish_block_then_envelope(
+        nodes: &[(&'static str, Option<(u64, bool)>)],
+    ) -> (Vec<(String, &'static str, u64)>, u64) {
+        let manager =
+            manager_with_endpoints(&nodes.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        let budget = Some(Duration::from_secs(2));
+        let started = tokio::time::Instant::now();
+        let log = SendLog::default();
+        let node = |client: &BeaconClient| {
+            let found = nodes.iter().find(|(name, _)| client.endpoint().contains(name));
+            *found.expect("endpoint of the test")
+        };
+        let block = |client: &BeaconClient| -> BoxFut<'static, ()> {
+            let ((name, answer), log) = (node(client), Arc::clone(&log));
+            let send = Box::pin(async move {
+                let Some((delay, accepted)) = answer else { std::future::pending().await };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let at = started.elapsed().as_millis() as u64;
+                log.lock().unwrap().push((name.to_owned(), "block", at));
+                if accepted {
+                    return Ok(());
+                }
+                Err(BeaconError::ApiError { status: 500, message: "no block".to_owned() })
+            });
+            manager.block_sends.track(client.endpoint(), send)
+        };
+        let envelope = |client: &BeaconClient| -> BoxFut<'static, ()> {
+            let ((name, _), log) = (node(client), Arc::clone(&log));
+            let send = Box::pin(async move {
+                let at = started.elapsed().as_millis() as u64;
+                let mut log = log.lock().unwrap();
+                let known = log.iter().any(|(node, op, _)| node == name && *op == "block");
+                log.push((name.to_owned(), "envelope", at));
+                if known {
+                    return Ok(());
+                }
+                Err(BeaconError::ApiError { status: 400, message: "unknown block".to_owned() })
+            });
+            manager.block_sends.after_block(client.endpoint(), send)
+        };
+        let (role, tier) = (BnRole::Submission, HealthTier::LargeLag);
+        manager.submit("publish_block_ssz", true, role, tier, budget, block).await.expect("block");
+        manager
+            .submit("publish_execution_payload_envelope", true, role, tier, budget, envelope)
+            .await
+            .expect("envelope");
+        let returned = started.elapsed().as_millis() as u64;
+        fan_out::wait_for_broadcast_drains(Duration::from_secs(10)).await;
+        let log = log.lock().unwrap().clone();
+        (log, returned)
+    }
+
+    fn sent(node: &str, op: &'static str, at: u64) -> (String, &'static str, u64) {
+        (node.to_owned(), op, at)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn envelope_reaches_a_slow_bn_only_after_its_block_publish_finishes() {
+        let (log, returned) =
+            publish_block_then_envelope(&[("fast", Some((10, true))), ("slow", Some((500, true)))])
+                .await;
+        assert_eq!(
+            log,
+            [
+                sent("fast", "block", 10),
+                sent("fast", "envelope", 10),
+                sent("slow", "block", 500),
+                sent("slow", "envelope", 500),
+            ]
+        );
+        assert_eq!(returned, 10, "the slow node must not delay the proposal");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn envelope_reaches_the_only_bn_with_the_block_in_time() {
+        let (log, returned) = publish_block_then_envelope(&[
+            ("refuses", Some((10, false))),
+            ("hangs", None),
+            ("accepts", Some((300, true))),
+        ])
+        .await;
+        assert!(log.contains(&sent("accepts", "envelope", 300)), "{log:?}");
+        assert_eq!(returned, 300);
+        assert!(log.contains(&sent("refuses", "envelope", 300)), "sent after the error: {log:?}");
+        assert!(log.contains(&sent("hangs", "envelope", 2000)), "sent after the timeout: {log:?}");
+    }
+
+    /// The trait methods use the gate: each block publish opens it, and the
+    /// envelope of a node with an open block send is not sent.
+    #[tokio::test]
+    async fn envelope_publish_waits_for_the_block_send_of_the_trait_methods() {
+        let bn = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&bn)
+            .await;
+        let manager_with = |broadcast: bool| {
+            let mut config = BnManagerConfig::new(vec![bn.uri()]);
+            config.broadcast_topics.blocks = broadcast;
+            BnManager::new(config).expect("BnManager").with_operation_timeouts(OperationTimeouts {
+                block_publication: Duration::from_millis(300),
+                ..OperationTimeouts::default()
+            })
+        };
+        let block = SignedBeaconBlock {
+            message: eth_types::external_vector_deneb_block(),
+            signature: vec![0xaa; 96],
+        };
+        for broadcast in [true, false] {
+            let manager = manager_with(broadcast);
+            let tracked = || manager.block_sends.forget(manager.clients[0].endpoint());
+            manager.publish_block(&block, "deneb", None).await.expect("JSON block");
+            assert!(tracked(), "publish_block must track its send, broadcast {broadcast}");
+            manager.publish_block_ssz(&[1], "gloas", false, None).await.expect("SSZ block");
+            assert!(tracked(), "publish_block_ssz must track its send, broadcast {broadcast}");
+        }
+
+        let manager = manager_with(true);
+        let endpoint = manager.clients[0].endpoint().to_owned();
+        let open = manager.block_sends.track::<()>(&endpoint, Box::pin(std::future::pending()));
+        let before = bn.received_requests().await.expect("requests").len();
+        let wire = WireBody::Ssz(vec![1]);
+        let err = manager
+            .publish_execution_payload_envelope(&wire, &wire, &wire, "gloas", None)
+            .await
+            .expect_err("the block send never ends");
+        assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
+        assert_eq!(bn.received_requests().await.expect("requests").len(), before);
+        drop(open);
     }
 
     fn sample_signed_blinded_block() -> SignedBlindedBeaconBlock {

@@ -1,6 +1,7 @@
 //! Beacon node manager with multi-BN support, failover, and health tracking.
 
 mod admission;
+mod block_sends;
 mod broadcast;
 mod error;
 mod fan_out;

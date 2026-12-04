@@ -400,6 +400,14 @@ After Gloas, rvc now checks the block of each beacon node before it selects one.
 - A block on the re-org parent is a second choice. rvc keeps it and asks the next beacon nodes, until half of the block production time is used.
 - If the client cannot read a 200 answer, rvc does not ask the next beacon node, as before.
 
+## Gloas: the payload envelope reaches a beacon node only after its block
+
+rvc sends a Gloas block to all beacon nodes and continues when the first node accepts it. For a self-build, rvc then sends the execution payload envelope. Before this change, a slow beacon node could receive the envelope before the block. That node refused the envelope, and rvc counted a health error for it (#1104).
+
+- rvc now sends the envelope to a beacon node when the block send to that node ends. A node that accepted the block gets the envelope immediately.
+- The wait is part of the `block_publication` timeout. A slow node does not delay the other nodes.
+- If the block send to a node fails, rvc still sends the envelope to that node, because the node can get the block from its peers.
+
 ## Validators file: a per-key zero `fee_recipient` fails startup and reload
 
 Startup now refuses a `[[validators]]` row with `fee_recipient = "0x0000000000000000000000000000000000000000"`. The error is `validator 0x<pubkey> in <path>: fee_recipient is the zero address (0x0000000000000000000000000000000000000000), which sends the EL fees and MEV rewards of this validator to the burn address.`, followed by the fix steps. A reload of the validators file refuses the same row and keeps the old values. If your file has such a row, set a real address or remove the `fee_recipient` line from that row (#1060).
