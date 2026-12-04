@@ -1716,6 +1716,10 @@ impl BnManager {
                 // Silence is not a health error: a remote node can be slower
                 // than this limit on every slot.
                 for stamp in stamps.iter().filter(|stamp| !answered.contains(&stamp.index)) {
+                    if !self.stamp_holds(*stamp) {
+                        tally.add(stamp.index, Err(BeaconError::RevokedInFlight));
+                        continue;
+                    }
                     warn!(
                         op = OP,
                         endpoint = %RedactedUrl(self.clients[stamp.index].endpoint()),
@@ -13371,8 +13375,8 @@ mod tests {
         let answers = Arc::new(|port: char| {
             (port != '7').then(|| Err(BeaconError::ApiError { status: 404, message: "x".into() }))
         });
-        let result = header_quorum_of(&manager, "99", answers).await.unwrap();
-        assert_eq!(result, crate::CheckedHeader::Unconfirmed, "two 404s and a silent node");
+        let err = header_quorum_of(&manager, "99", answers).await.expect_err("a silent node");
+        assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
 
         let urls: Vec<String> = ["9", "8", "6"].map(|p| format!("http://127.0.0.1:{p}")).to_vec();
         let manager = BnManager::new(BnManagerConfig::new(urls)).unwrap();
@@ -13384,8 +13388,8 @@ mod tests {
                 Err(BeaconError::ApiError { status: 404, message: "x".into() })
             })
         });
-        let result = header_quorum_of(&manager, "99", answers).await.unwrap();
-        assert_eq!(result, crate::CheckedHeader::Unconfirmed, "the late block is not skipped");
+        let err = header_quorum_of(&manager, "99", answers).await.expect_err("a late block");
+        assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
 
         let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let err = header_quorum_of(&manager, "99", Arc::new(|_| None)).await.unwrap_err();
@@ -13424,8 +13428,8 @@ mod tests {
             let answers = Arc::new(move |port: char| {
                 Some(if port == '7' { Err(failure()) } else { not_found_reply() })
             });
-            let result = header_quorum_of(&manager, "99", answers).await.unwrap();
-            assert_eq!(result, crate::CheckedHeader::Unconfirmed, "{}", failure());
+            let err = header_quorum_of(&manager, "99", answers).await.expect_err("not skipped");
+            assert_eq!(err.to_string(), failure().to_string());
         }
     }
 
@@ -13538,6 +13542,22 @@ mod tests {
         });
         let result = header_quorum_of(&manager, "99", answers).await.unwrap();
         assert_eq!(result, crate::CheckedHeader::Unconfirmed);
+    }
+
+    /// Nodes `:9` and `:8` return 404. Node `:7` never answers, and it is revoked.
+    #[tokio::test(start_paused = true)]
+    async fn header_quorum_ignores_a_silent_node_that_is_revoked() {
+        let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap());
+        let revoker = Arc::clone(&manager);
+        let answers = Arc::new(move |port: char| {
+            if port == '7' {
+                revoker.revoke_admission(2);
+                return None;
+            }
+            Some(not_found_reply())
+        });
+        let result = header_quorum_of(&manager, "99", answers).await.unwrap();
+        assert_eq!(result, crate::CheckedHeader::NotFound);
     }
 
     /// Node `:9` returns 404 and is revoked during that request. Node `:8` returns 404.

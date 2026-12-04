@@ -23,7 +23,7 @@ pub enum CheckedHeader {
     /// The header cannot be a parent. Its slot is not the requested slot, or
     /// it is at or after the proposal slot.
     Rejected(BlockHeaderSummary),
-    /// The beacon nodes answered, but no two answers agreed.
+    /// The beacon nodes answered, but not enough answers agreed.
     Unconfirmed,
 }
 
@@ -172,18 +172,19 @@ impl<'a> HeaderTally<'a> {
     }
 
     /// Result after the last answer. The caller adds a timeout error for each
-    /// node that is silent at the time limit, so that node is unknown.
+    /// admitted node that is silent at the time limit, so that node is unknown.
     ///
-    /// [`Self::not_found_quorum`] and no header vote is [`CheckedHeader::NotFound`].
-    /// Another set of votes is [`CheckedHeader::Unconfirmed`]. With no vote,
-    /// the error of the lowest node index is returned. A revoke is returned
-    /// only when no other error exists.
+    /// A header vote is [`CheckedHeader::Unconfirmed`]. Without one,
+    /// [`Self::not_found_quorum`] is [`CheckedHeader::NotFound`], and an unknown
+    /// answer returns the error of the lowest node index. A revoke is returned
+    /// only when no other error exists. Too few 404s and no unknown answer is
+    /// [`CheckedHeader::Unconfirmed`].
     pub(crate) fn finish(self) -> Result<CheckedHeader, BeaconError> {
         let headers = self.votes.iter().any(|(vote, _)| matches!(vote, Vote::Header(_)));
         if !headers && self.not_found_quorum() {
             return Ok(CheckedHeader::NotFound);
         }
-        if !self.votes.is_empty() {
+        if headers || !(self.unknown || self.votes.is_empty()) {
             return Ok(CheckedHeader::Unconfirmed);
         }
         Err(self.error.map_or(BeaconError::RevokedInFlight, |(_, err)| err))
@@ -329,9 +330,28 @@ mod tests {
             CheckedHeader::NotFound
         );
         assert_eq!(
-            tally_of("99", 2, vec![Err(not_found()), Err(server_error())]).unwrap(),
-            CheckedHeader::Unconfirmed
+            tally_of("99", 2, vec![Err(not_found()), Err(BeaconError::RevokedInFlight)]).unwrap(),
+            CheckedHeader::Unconfirmed,
+            "one 404 and a revoked node"
         );
+    }
+
+    /// A 404 does not hide the error of another node when no node sent a header.
+    #[test]
+    fn a_404_and_an_unknown_answer_return_the_error() {
+        let optimistic = || BeaconError::ParseError("execution_optimistic header".into());
+        for not_founds in [1, 2] {
+            for (failure, expected) in
+                [(server_error(), "500"), (silent(), "timed out"), (optimistic(), "optimistic")]
+            {
+                let mut answers = vec![Err(failure)];
+                answers.extend((0..not_founds).map(|_| Err(not_found())));
+                let err = tally_of("99", answers.len(), answers).expect_err(expected);
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+        let votes = vec![Err(not_found()), Err(server_error()), Ok(header(99, 1))];
+        assert_eq!(tally_of("99", 3, votes).unwrap(), CheckedHeader::Unconfirmed);
     }
 
     /// Two lagging nodes return 404 before a third node returns the block.
@@ -345,22 +365,6 @@ mod tests {
             CheckedHeader::Unconfirmed
         );
         assert_eq!(
-            tally_of("99", 3, vec![Err(not_found()), Err(not_found()), Err(silent())]).unwrap(),
-            CheckedHeader::Unconfirmed,
-            "a silent third node can still have the block"
-        );
-        assert_eq!(
-            tally_of("99", 3, vec![Err(not_found()), Err(not_found()), Err(server_error())])
-                .unwrap(),
-            CheckedHeader::Unconfirmed,
-            "a node that errors can still have the block"
-        );
-        let optimistic = BeaconError::ParseError("execution_optimistic header".into());
-        assert_eq!(
-            tally_of("99", 3, vec![Err(not_found()), Err(not_found()), Err(optimistic)]).unwrap(),
-            CheckedHeader::Unconfirmed
-        );
-        assert_eq!(
             tally_of(
                 "99",
                 3,
@@ -368,7 +372,7 @@ mod tests {
             )
             .unwrap(),
             CheckedHeader::NotFound,
-            "a revoked node is not asked"
+            "a revoked node does not block NotFound"
         );
     }
 

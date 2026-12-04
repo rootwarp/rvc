@@ -339,13 +339,14 @@ pub mod bn_health_tier {
 /// then a reason for the `head` fallback (for example `unconfirmed`).
 pub mod slot_context_parent_fallback {
     pub const WALK_BACK_EXHAUSTED: &str = "walk_back_exhausted";
-    /// No beacon node gave a header or a 404, and the error of the lowest
-    /// node index is a parse error (for example an optimistic header).
+    /// No beacon node gave a header, one or more gave an error, and the error
+    /// of the lowest node index is a parse error (for example an optimistic header).
     pub const UNCHECKED_PARSE: &str = "unchecked_parse";
-    /// No beacon node gave a header or a 404, and that error is not a parse
-    /// error (for example a timeout). Also a confirmed 404 for `head`.
+    /// The same, but that error is not a parse error (for example a timeout).
+    /// Also a confirmed 404 for `head`.
     pub const UNCHECKED_ERROR: &str = "unchecked_error";
-    /// One or more beacon nodes gave a header or a 404, but not enough agreed.
+    /// One or more beacon nodes gave a header, but not enough agreed. Also too
+    /// few 404s when no node gave an error.
     pub const UNCONFIRMED: &str = "unconfirmed";
     /// The whole t=0 capture passed the pre-proposal deadline.
     pub const CAPTURE_TIMEOUT: &str = "capture_timeout";
