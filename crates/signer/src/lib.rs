@@ -6604,9 +6604,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_all_signer_metrics_still_recorded_after_core_delegation() {
         use crate::metrics::{
-            attestation_status, slashing_result, tx_hold_kind, RVC_ATTESTATIONS_TOTAL,
-            RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS, RVC_SIGNING_DURATION_SECONDS,
-            RVC_SLASHING_PROTECTION_CHECKS_TOTAL,
+            attestation_sign_status, slashing_result, tx_hold_kind,
+            RVC_SIGNER_ATTESTATION_SIGNS_TOTAL, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS,
+            RVC_SIGNING_DURATION_SECONDS, RVC_SLASHING_PROTECTION_CHECKS_TOTAL,
         };
 
         let secret_key = SecretKey::generate();
@@ -6620,10 +6620,9 @@ mod tests {
         let blocked_before = RVC_SLASHING_PROTECTION_CHECKS_TOTAL
             .with_label_values(&[slashing_result::BLOCKED])
             .get();
-        let att_ok_before =
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::SUCCESS]).get();
-        let att_fail_before =
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).get();
+        let att_signs = |status| RVC_SIGNER_ATTESTATION_SIGNS_TOTAL.with_label_values(&[status]);
+        let att_ok_before = att_signs(attestation_sign_status::SUCCESS).get();
+        let att_blocked_before = att_signs(attestation_sign_status::BLOCKED).get();
         let tx_hold_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
             .with_label_values(&[tx_hold_kind::ATTESTATION])
             .get_sample_count();
@@ -6638,7 +6637,7 @@ mod tests {
             .await
             .expect("first attestation must succeed");
 
-        // Double-vote conflict to exercise blocked + failed paths.
+        // Double-vote conflict to exercise the blocked path.
         let conflict = create_test_attestation_data(29, 31);
         let blocked = service.sign_attestation(&conflict, &pubkey, &schedule, &gvr).await;
         assert!(matches!(blocked, Err(SignerError::SlashingBlocked(_))));
@@ -6657,14 +6656,12 @@ mod tests {
             "blocked check metric must increment on slashing rejection"
         );
         assert!(
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::SUCCESS]).get()
-                > att_ok_before,
-            "attestation success counter must increment"
+            att_signs(attestation_sign_status::SUCCESS).get() > att_ok_before,
+            "attestation sign success counter must increment"
         );
         assert!(
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).get()
-                > att_fail_before,
-            "attestation failed counter must increment on blocked"
+            att_signs(attestation_sign_status::BLOCKED).get() > att_blocked_before,
+            "attestation sign blocked counter must increment on slashing rejection"
         );
         assert!(
             RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS

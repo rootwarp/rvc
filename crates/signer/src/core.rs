@@ -47,10 +47,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::metrics::{
-    attestation_status, record_signing_error, sign_type_from_op_name, slashing_result,
-    tx_hold_kind, version_label, RVC_ATTESTATIONS_TOTAL, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS,
-    RVC_SIGNING_DURATION_SECONDS, RVC_SLASHING_PROTECTION_CHECKS_TOTAL,
-    RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS,
+    attestation_sign_status, record_signing_error, sign_type_from_op_name, slashing_result,
+    tx_hold_kind, version_label, RVC_SIGNER_ATTESTATION_SIGNS_TOTAL,
+    RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS, RVC_SIGNING_DURATION_SECONDS,
+    RVC_SLASHING_PROTECTION_CHECKS_TOTAL, RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS,
 };
 use crypto::{PublicKey, Signature, Signer, SigningError};
 use doppelganger::SigningEnablement;
@@ -430,7 +430,7 @@ impl SignHooks for NoopSignHooks {
 /// | `rvc_slashing_protection_checks_total` | `result=safe\|blocked` |
 /// | `rvc_signer_slashing_tx_hold_duration_ms` | `kind=block\|attestation` |
 /// | `rvc_signing_duration_seconds` | (none) |
-/// | `rvc_attestations_total` | `status=success\|failed` (attestation only) |
+/// | `rvc_signer_attestation_signs_total` | `status=success\|blocked` (attestation only) |
 pub struct StandardSlashableHooks {
     tx_kind: &'static str,
     is_attestation: bool,
@@ -458,7 +458,9 @@ impl SignHooks for StandardSlashableHooks {
     fn on_stage_blocked(&self) {
         RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::BLOCKED]).inc();
         if self.is_attestation {
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).inc();
+            RVC_SIGNER_ATTESTATION_SIGNS_TOTAL
+                .with_label_values(&[attestation_sign_status::BLOCKED])
+                .inc();
         }
     }
 
@@ -471,7 +473,9 @@ impl SignHooks for StandardSlashableHooks {
             .with_label_values(&[] as &[&str])
             .observe(duration.as_secs_f64());
         if self.is_attestation {
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::SUCCESS]).inc();
+            RVC_SIGNER_ATTESTATION_SIGNS_TOTAL
+                .with_label_values(&[attestation_sign_status::SUCCESS])
+                .inc();
         }
     }
 }

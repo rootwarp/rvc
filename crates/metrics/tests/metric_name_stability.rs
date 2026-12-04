@@ -157,6 +157,12 @@
 //! returned `Ok` in this process. The loop and the shutdown drain set it. The
 //! metrics server does not run during the drain, so a scrape cannot read the
 //! value of the drain; the drain logs are the signal then. It has no labels.
+//! #670 adds `rvc_signer_attestation_signs_total` (family delta +1): one
+//! increment for each signed attestation (`status="success"`), and for each
+//! attestation sign that slashing protection blocked (`status="blocked"`). The
+//! signer no longer writes `rvc_attestations_total`. Dashboards that watch
+//! blocked attestation signs in `rvc_attestations_total{status="failed"}` must
+//! use the new family.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -246,6 +252,7 @@ const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_ptc_attestations_total", // operator-facing: PTC pool-post status (issue 7.6 / 8.2)
     "rvc_ptc_duties_fetched_total",
     "rvc_ptc_duties_total", // operator-facing: PTC duty outcomes (issue 7.6 / 8.2)
+    "rvc_signer_attestation_signs_total", // operator-facing: signed and slashing-blocked attestation signs; not beacon node outcomes (#670)
     "rvc_signer_capability",
     "rvc_signer_rejections_total", // operator-facing: fail-closed type/version (issue 8.4)
     "rvc_signer_slashing_tx_hold_duration_ms",
@@ -372,7 +379,7 @@ fn expected_metric_names_is_sorted_and_unique() {
         sorted.as_slice(),
         "EXPECTED_METRIC_NAMES must be sorted and unique (edit-only list)"
     );
-    assert_eq!(EXPECTED_METRIC_NAMES.len(), 73, "#896 adds rvc_doppelganger_detection_durable");
+    assert_eq!(EXPECTED_METRIC_NAMES.len(), 74, "#670 adds rvc_signer_attestation_signs_total");
 }
 
 #[test]

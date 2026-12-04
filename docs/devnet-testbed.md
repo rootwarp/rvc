@@ -425,6 +425,8 @@ K families (S5a presence is **family**-level; S5b non-zero required only where n
 | K12 | `rvc_bn_health_tier` / `rvc_proposer_bn_latency_ms` | `rvc_bn_health_tier` yes |
 | K13 | `rvc_tasks_running` / `rvc_task_exits_total` / `rvc_sse_events_dropped_total` | exits no |
 
+K4 reads `{status="success"}`, which counts the attestations that a beacon node accepted. In v0.9.0 and earlier releases, the signer added a second count for each attestation. Thus K4 of those runs is about 2 times higher.
+
 ### `verdict.json` (writer: `report.sh`)
 
 ```json

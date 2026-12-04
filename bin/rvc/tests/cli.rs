@@ -451,9 +451,7 @@ fn spawn_metrics_server() -> std::net::SocketAddr {
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
             tx.send(listener.local_addr().expect("local_addr")).expect("send addr");
-            let _ =
-                metrics::server::serve_metrics_on(listener, metrics::server::new_health_status())
-                    .await;
+            let _ = metrics::serve_metrics_on(listener, metrics::new_health_status()).await;
         });
     });
     rx.recv_timeout(Duration::from_secs(5)).expect("metrics server address")

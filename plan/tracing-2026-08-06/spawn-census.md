@@ -18,7 +18,7 @@ Production sites are `(file, enclosing item, task, call)`. Shape B loops are `(l
 | `crates/rvc/src/bootstrap/run.rs` | `run_with_clock` | `epoch.boundary.runner` | spawn | B | Iteration loop in `EpochBoundaryTask::run`. Each pass is a root `epoch.boundary` span that follows from the loop span. |
 | `crates/rvc/src/bootstrap/run.rs` | `run_with_clock` | `duty_orchestrator` | spawn | detached | Already a per-slot root inside the task (`DutyOrchestrator::run`, span `slot.process`); not shape B. The call is `executor.spawn_result`; this column is the pin kind `spawn`. |
 | `crates/rvc/src/bootstrap/run.rs` | `spawn_secret_provider_refresh` | `secret_provider_refresh` | spawn | detached | `RefreshService::run` in `crates/secret-provider`; loop body is out of scope. |
-| `crates/rvc/src/bootstrap/tasks.rs` | `spawn_background_tasks` | `metrics_server` | spawn | detached | Metrics server; serve loop is `serve_metrics_with_health` in `crates/metrics`, out of P1-1 scope. |
+| `crates/rvc/src/bootstrap/tasks.rs` | `spawn_background_tasks` | `metrics_server` | spawn | detached | Metrics server; serve loop is `serve_metrics_on` in `crates/metrics`, out of P1-1 scope. |
 | `crates/rvc/src/bootstrap/tasks.rs` | `spawn_background_tasks` | `monitoring_push` | spawn | B | Iteration loop in `start_monitoring_push`. TRC-6b owns the per-iteration root. |
 | `crates/rvc/src/bootstrap/tasks.rs` | `spawn_background_tasks` | `proposer_config_refresh` | spawn | B | Iteration loop in `start_proposer_config_refresh_with`. TRC-6b owns the per-iteration root. |
 | `crates/rvc/src/bootstrap/tasks.rs` | `spawn_sse_subscriber` | `bn.sse` | register | detached | BN SSE subscriber; process-lifetime Infra handle, loop lives in bn-manager, out of P1-1 scope. |

@@ -412,3 +412,16 @@ When a secret-provider refresh waits for a keystore import, the shutdown drain n
 ## Doppelganger exit: a test for the keystore lock during the runtime shutdown
 
 On exit 12, rvc keeps the keystore lock until the process ends. A new test shows that a second process cannot take the lock during the runtime shutdown, while a marker write still waits (#1042). rvc behavior does not change.
+
+## Metrics: a counter for attestation signs, and `rvc_attestations_total` counts beacon node outcomes
+
+This is part 1 of #670.
+
+- The new counter `rvc_signer_attestation_signs_total` counts attestation signs. `status="success"` counts each signed attestation. `status="blocked"` counts each sign that slashing protection refused, or that failed on a slashing database error.
+- The signer no longer writes `rvc_attestations_total`. In that family, `success` and `failed` now count beacon node outcomes only, and `skipped` counts missed slots. If an alert uses `rvc_attestations_total{status="failed"}` to find blocked signs, change it to `rvc_signer_attestation_signs_total{status="blocked"}`.
+- `rvc_attestations_total{status="success"}` drops about 50% against older devnet runs. The signer no longer adds a second count for the same attestation. The K4 row of `scripts/devnet_report.py` reads this value, so K4 also drops about 50%. The number of attestations does not change.
+- rvc now panics when two parts of the code register the same metric name with a different help text or different labels. The message shows both descriptions. Before this change, the second registration used the first description, with no error.
+- The `rvc-metrics` crate has a smaller public API. Use the `define_*` functions and `serve_metrics_on`. These items are gone from the API:
+  - The `register_counter`, `register_gauge` and `register_histogram` functions and macros, and the `register_*_with` functions.
+  - `create_metrics_router`, `create_metrics_router_with_health`, `serve_metrics` and `serve_metrics_with_health`.
+  - The `Counter` re-export.

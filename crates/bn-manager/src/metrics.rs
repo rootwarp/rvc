@@ -35,19 +35,20 @@ pub fn endpoint_label(endpoint: &str) -> String {
     }
 }
 
-/// Counter for attestation submit outcomes in the beacon-node propagator.
+/// Counter for attestation outcomes.
 ///
 /// Labels: `status` (`success`, `failed`, `skipped`).
 ///
-/// **Scope of `{status="failed"}`:** increments from this crate cover beacon-node
-/// submit responses only (per-index entries in a partial-failure list, or a
-/// complete submit failure). Orchestrator-side terminal failures that never
-/// reach a submit response — sign errors, attestation-data fetch errors,
-/// submit timeouts, and propagate transport errors — appear in slot accounting
-/// (`AttestationOutcome::Failed`, slot summary logs) but do **not** increment
-/// this series here. The signer crate may also increment the same Prometheus
-/// name for slashing-blocked attestation signs; that path is separate from
-/// submit accounting (issue #598 / Security S4).
+/// `success` and `failed` count beacon node outcomes only: one for each
+/// attestation that a beacon node accepted or rejected in a submit response.
+/// This crate is the only writer of the two. A failure before a submit response
+/// does **not** increment this series. Examples are a sign error, an
+/// attestation-data fetch error, a submit timeout and a transport error. Slot
+/// accounting shows those failures (`AttestationOutcome::Failed`, slot summary
+/// logs). The signer counts its signs in `rvc_signer_attestation_signs_total`.
+///
+/// `skipped` counts missed slots. `DutyOrchestrator::run_attestation_phase`
+/// writes it.
 pub static RVC_ATTESTATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     define_int_counter_vec(
         "rvc_attestations_total",

@@ -318,6 +318,34 @@ mod tests {
         super::init();
     }
 
+    /// Each crate that writes to the global registry registers its families in
+    /// this process. A conflict panics in `register_metric`. `beacon` has no
+    /// `init`: it registers its family when a node refuses the v2 aggregate call.
+    /// `signer-server` is not here, because it has its own registry.
+    #[tokio::test]
+    async fn every_crate_registers_its_metrics_in_one_process() {
+        super::init();
+        secret_provider::metrics::init_secret_provider_metrics();
+
+        let node = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(405))
+            .mount(&node)
+            .await;
+        let client = beacon::BeaconClient::new(beacon::BeaconClientConfig::new(node.uri()))
+            .expect("beacon client");
+        let root = format!("0x{}", "ab".repeat(32));
+        let _ = client
+            .get_aggregate_attestation(100, &root, Some(0), eth_types::ForkName::Electra)
+            .await;
+
+        let families = metrics::REGISTRY.gather();
+        assert!(
+            families.iter().any(|family| family.name() == "rvc_bn_capability_state"),
+            "The beacon client must write rvc_bn_capability_state."
+        );
+    }
+
     /// DSR-2.4 / #383: S5A rare-event families must expose numeric samples at init
     /// (zeros OK) — HELP/TYPE-only is insufficient for scrape presence.
     #[test]

@@ -4,7 +4,6 @@
 //! - `/metrics` endpoint that returns metrics in Prometheus text format
 //! - `/health` endpoint that returns service health status
 
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::{
@@ -49,13 +48,8 @@ pub fn new_health_status() -> SharedHealthStatus {
     Arc::new(RwLock::new(HealthStatus::default()))
 }
 
-/// Creates an axum Router with the `/metrics` endpoint (without health).
-pub fn create_metrics_router() -> Router {
-    Router::new().route("/metrics", get(metrics_handler))
-}
-
-/// Creates an axum Router with both `/metrics` and `/health` endpoints.
-pub fn create_metrics_router_with_health(health_status: SharedHealthStatus) -> Router {
+/// Creates an axum Router with the `/metrics`, `/health`, `/livez` and `/readyz` endpoints.
+fn create_metrics_router_with_health(health_status: SharedHealthStatus) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
@@ -64,51 +58,9 @@ pub fn create_metrics_router_with_health(health_status: SharedHealthStatus) -> R
         .with_state(health_status)
 }
 
-/// Starts the metrics HTTP server on the specified address and port.
-///
-/// # Arguments
-/// * `addr` - The IP address to bind to
-/// * `port` - The port number to listen on
-///
-/// # Errors
-/// Returns an error if the server fails to bind or serve.
-pub async fn serve_metrics(addr: IpAddr, port: u16) -> Result<(), std::io::Error> {
-    let router = create_metrics_router();
-    let socket_addr = SocketAddr::from((addr, port));
-    let listener = TcpListener::bind(socket_addr)
-        .await
-        .inspect_err(|e| tracing::error!(error = %e, "metrics server failed to bind"))?;
-    tracing::info!("Metrics server listening on {}", socket_addr);
-    axum::serve(listener, router)
-        .await
-        .inspect_err(|e| tracing::error!(error = %e, "metrics server stopped serving"))
-}
-
-/// Starts the metrics HTTP server with health endpoint on the specified address and port.
-///
-/// # Arguments
-/// * `addr` - The IP address to bind to
-/// * `port` - The port number to listen on
-/// * `health_status` - Shared health status for the health endpoint
-///
-/// # Errors
-/// Returns an error if the server fails to bind or serve.
-pub async fn serve_metrics_with_health(
-    addr: IpAddr,
-    port: u16,
-    health_status: SharedHealthStatus,
-) -> Result<(), std::io::Error> {
-    let socket_addr = SocketAddr::from((addr, port));
-    let listener = TcpListener::bind(socket_addr)
-        .await
-        .inspect_err(|e| tracing::error!(error = %e, "metrics server failed to bind"))?;
-    serve_metrics_on(listener, health_status).await
-}
-
 /// Serves the metrics and health endpoints on a caller-supplied listener.
 ///
-/// Does not bind. [`serve_metrics_with_health`] binds and then calls this
-/// function. A serve failure is returned as [`std::io::Error`].
+/// Does not bind. A serve failure is returned as [`std::io::Error`].
 ///
 /// # Errors
 /// Returns an error if the server stops serving.
@@ -173,34 +125,9 @@ mod tests {
     use axum::http::Request;
     use tower::util::ServiceExt;
 
-    #[tracing_test::traced_test]
-    #[tokio::test]
-    async fn serve_metrics_logs_error_on_bind_failure() {
-        use std::net::Ipv4Addr;
-        // Occupy an ephemeral port, then ask serve_metrics to bind the same one.
-        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = occupied.local_addr().unwrap().port();
-
-        let result = serve_metrics(IpAddr::V4(Ipv4Addr::LOCALHOST), port).await;
-
-        assert!(result.is_err(), "bind should fail on an already-occupied port");
-        assert!(logs_contain("metrics server failed to bind"));
-    }
-
-    #[tokio::test]
-    async fn test_metrics_endpoint_returns_200() {
-        let router = create_metrics_router();
-
-        let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
     #[tokio::test]
     async fn test_metrics_endpoint_returns_prometheus_format() {
-        let router = create_metrics_router();
+        let router = create_metrics_router_with_health(new_health_status());
 
         let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
 
@@ -219,13 +146,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_registered_metrics_appear_in_output() {
-        use crate::register_counter;
-
-        let counter = register_counter("test_server_counter", "A test counter for server tests")
-            .expect("Failed to register counter");
+        let counter =
+            crate::define_int_counter("test_server_counter", "A test counter for server tests");
         counter.inc();
 
-        let router = create_metrics_router();
+        let router = create_metrics_router_with_health(new_health_status());
 
         let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
 
@@ -392,38 +317,6 @@ mod tests {
         let response = router.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn test_serve_metrics_accepts_ip_addr() {
-        use std::net::{IpAddr, Ipv4Addr};
-
-        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let handle = tokio::spawn(serve_metrics(addr, 0));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_serve_metrics_with_health_accepts_ip_addr() {
-        use std::net::{IpAddr, Ipv4Addr};
-
-        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let health_status = new_health_status();
-        let handle = tokio::spawn(serve_metrics_with_health(addr, 0, health_status));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_serve_metrics_with_health_binds_to_specified_addr() {
-        use std::net::{IpAddr, Ipv4Addr};
-
-        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let health_status = new_health_status();
-        let handle = tokio::spawn(serve_metrics_with_health(addr, 0, health_status));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        handle.abort();
     }
 
     /// Caller binds port 0 and hands the listener to `serve_metrics_on`.

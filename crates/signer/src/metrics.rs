@@ -6,7 +6,13 @@ use crypto::SigningError;
 use eth_types::ForkName;
 use metrics::{define_histogram_vec, define_int_counter_vec, HistogramVec, IntCounterVec};
 
-pub use metrics::definitions::{attestation_status, slashing_result, tx_hold_kind};
+pub use metrics::definitions::{slashing_result, tx_hold_kind};
+
+/// `status` label values for [`RVC_SIGNER_ATTESTATION_SIGNS_TOTAL`].
+pub mod attestation_sign_status {
+    pub const SUCCESS: &str = "success";
+    pub const BLOCKED: &str = "blocked";
+}
 
 /// Bounded `reason` (and fallback `version` / `sign_type`) labels for
 /// [`RVC_SIGNER_REJECTIONS_TOTAL`]. Never a raw request string.
@@ -54,11 +60,17 @@ pub mod rejection_sign_type {
     ];
 }
 
-/// Shared attestation counter; `register_metric` de-duplicates the family.
-pub static RVC_ATTESTATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+/// Attestation signs by result.
+///
+/// Labels: `status` ([`attestation_sign_status`]). `success` counts a signed
+/// attestation. `blocked` counts a sign that slashing protection refused, or
+/// that failed on a slashing database error. A timeout or a signer error adds
+/// nothing. The beacon node outcomes are in `rvc_attestations_total`, which
+/// the signer does not write.
+pub static RVC_SIGNER_ATTESTATION_SIGNS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     define_int_counter_vec(
-        "rvc_attestations_total",
-        "Total number of attestation operations",
+        "rvc_signer_attestation_signs_total",
+        "Attestation signs by result (success, or blocked by slashing protection)",
         &["status"],
     )
 });
@@ -123,7 +135,7 @@ pub static RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS: LazyLock<HistogramVec> = La
 });
 
 pub fn init() {
-    LazyLock::force(&RVC_ATTESTATIONS_TOTAL);
+    LazyLock::force(&RVC_SIGNER_ATTESTATION_SIGNS_TOTAL);
     LazyLock::force(&RVC_SIGNING_DURATION_SECONDS);
     LazyLock::force(&RVC_SLASHING_PROTECTION_CHECKS_TOTAL);
     LazyLock::force(&RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS);
