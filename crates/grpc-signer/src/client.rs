@@ -583,13 +583,13 @@ impl TypedSigner for GrpcRemoteSigner {
             block_ssz,
             fork_id,
         };
-        let fork_version = ctx.fork_info.current_version;
-        let gvr = ctx.fork_info.genesis_validators_root;
+        self.ensure_pubkey(ctx)?;
+        let signing_root = ctx.block_signing_root(block)?;
         self.sign_rpc(
             ctx,
             "block",
             "sign_block",
-            || signing_root_with_fork_version(block, DOMAIN_BEACON_PROPOSER, fork_version, gvr),
+            || signing_root,
             req,
             move |mut client, request| async move { client.sign_beacon_block(request).await },
         )
@@ -634,13 +634,13 @@ impl TypedSigner for GrpcRemoteSigner {
             block_ssz,
             fork_id,
         };
-        let fork_version = ctx.fork_info.current_version;
-        let gvr = ctx.fork_info.genesis_validators_root;
+        self.ensure_pubkey(ctx)?;
+        let signing_root = ctx.blinded_block_signing_root(block)?;
         self.sign_rpc(
             ctx,
             "blinded_block",
             "sign_blinded_beacon_block",
-            || signing_root_with_fork_version(block, DOMAIN_BEACON_PROPOSER, fork_version, gvr),
+            || signing_root,
             req,
             move |mut client, request| async move { client.sign_blinded_beacon_block(request).await },
         )
@@ -1506,6 +1506,50 @@ mod tests {
         }
     }
 
+    /// The transport is dead, so only a request that the client sends is a
+    /// `RemoteSignerError`.
+    #[tokio::test]
+    async fn sign_block_is_not_sent_when_the_body_has_the_layout_of_another_fork() {
+        let pk = dummy_pubkey();
+        let signer = GrpcRemoteSigner::with_pubkeys_for_test(vec![pk.to_bytes()]);
+        let fork_info = ForkInfo {
+            previous_version: [0x04, 0, 0, 0],
+            current_version: [0x04, 0, 0, 0],
+            genesis_validators_root: [0xaa; 32],
+        };
+        let deneb = (
+            eth_types::external_vector_deneb_block(),
+            eth_types::external_vector_deneb_blinded_block(),
+        );
+        let electra = (
+            eth_types::external_vector_electra_block(),
+            eth_types::external_vector_electra_blinded_block(),
+        );
+        for (fork_name, (block, blinded), sent) in [
+            (ForkName::Deneb, &deneb, true),
+            (ForkName::Electra, &electra, true),
+            (ForkName::Fulu, &electra, true),
+            (ForkName::Deneb, &electra, false),
+            (ForkName::Electra, &deneb, false),
+            (ForkName::Fulu, &deneb, false),
+            (ForkName::Capella, &deneb, false),
+            (ForkName::Capella, &electra, false),
+            (ForkName::Gloas, &electra, false),
+        ] {
+            let ctx = SignContext::new(pk.clone(), fork_info.clone(), fork_name);
+            for result in [
+                TypedSigner::sign_block(&signer, block, &ctx).await,
+                TypedSigner::sign_blinded_block(&signer, blinded, &ctx).await,
+            ] {
+                match result {
+                    Err(SigningError::RemoteSignerError(_)) => assert!(sent, "{fork_name:?}"),
+                    Err(SigningError::LocalRejected(_)) => assert!(!sent, "{fork_name:?}"),
+                    other => panic!("{fork_name:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
     /// Behavioral proxy for shared `sign_rpc` error mapping: a dead transport
     /// must yield the same `RemoteSignerError` shape from every TypedSigner method.
     #[tokio::test]
@@ -1530,14 +1574,14 @@ mod tests {
             proposer_index: 0,
             parent_root: [0u8; 32],
             state_root: [0u8; 32],
-            body: eth_types::external_vector_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_deneb_body().as_ssz_bytes(),
         };
         let blinded = BlindedBeaconBlock {
             slot: 1,
             proposer_index: 0,
             parent_root: [0u8; 32],
             state_root: [0u8; 32],
-            body: eth_types::external_vector_blinded_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_blinded_deneb_body().as_ssz_bytes(),
         };
         let data = AttestationData {
             slot: 1,

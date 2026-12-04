@@ -1305,8 +1305,16 @@ async fn test_aggregate_and_header_request_bytes_match_direct_typed_signer() {
     let pk = sk.public_key();
     let (addr, capture, _handle) = start_capturing_server(sk.to_bytes()).await;
     let grpc = connect_grpc(addr).await;
-    let ctx = phase0_ctx(pk.clone());
-    let schedule = phase0_schedule();
+    let schedule = ForkSchedule { electra_fork_epoch: 0, ..phase0_schedule() };
+    let ctx = SignContext::new(
+        pk.clone(),
+        ForkInfo {
+            previous_version: schedule.genesis_fork_version,
+            current_version: schedule.electra_fork_version,
+            genesis_validators_root: GVR,
+        },
+        ForkName::Electra,
+    );
 
     TypedSigner::sign_aggregate_and_proof(&grpc, &aggregate(), &ctx).await.unwrap();
     let direct_agg = capture.lock().unwrap().get("sign_aggregate_and_proof").cloned().unwrap();

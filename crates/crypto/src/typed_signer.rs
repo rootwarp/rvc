@@ -19,7 +19,9 @@ use eth_types::{
 use crate::bls::{PublicKey, Signature};
 use crate::signer_trait::{LocalSigner, Signer, SigningError};
 use crate::signing_root::signing_root_with_fork_version;
-use eth_types::{ForkName, ForkSchedule, SyncAggregatorSelectionData};
+use eth_types::{
+    BodyForkLayout, ForkName, ForkSchedule, SyncAggregatorSelectionData, TreeHashError,
+};
 
 // ============================================================
 // SignContext
@@ -75,6 +77,51 @@ impl SignContext {
                 )))
             }
         }
+    }
+
+    /// Signing root of `block`. The body must have the layout of [`Self::fork_name`].
+    ///
+    /// # Errors
+    ///
+    /// [`SigningError::LocalRejected`] for a body in another layout, and for a
+    /// fork before Deneb or from Gloas.
+    pub fn block_signing_root(&self, block: &BeaconBlock) -> Result<Root, SigningError> {
+        self.proposer_signing_root(block.try_tree_hash_root_for_layout(self.body_layout()?))
+    }
+
+    /// [`Self::block_signing_root`] for a blinded block.
+    pub fn blinded_block_signing_root(
+        &self,
+        block: &BlindedBeaconBlock,
+    ) -> Result<Root, SigningError> {
+        self.proposer_signing_root(block.try_tree_hash_root_for_layout(self.body_layout()?))
+    }
+
+    fn body_layout(&self) -> Result<BodyForkLayout, SigningError> {
+        self.fork_name.body_layout().ok_or_else(|| {
+            SigningError::LocalRejected(format!(
+                "no block body layout for fork {}",
+                self.fork_name.as_ref()
+            ))
+        })
+    }
+
+    fn proposer_signing_root(
+        &self,
+        block_root: Result<tree_hash::Hash256, TreeHashError>,
+    ) -> Result<Root, SigningError> {
+        let block_root = block_root.map_err(|e| {
+            SigningError::LocalRejected(format!(
+                "block body does not have the {} layout: {e}",
+                self.fork_name.as_ref()
+            ))
+        })?;
+        Ok(signing_root_with_fork_version(
+            &block_root.0,
+            DOMAIN_BEACON_PROPOSER,
+            self.fork_info.current_version,
+            self.fork_info.genesis_validators_root,
+        ))
     }
 }
 
@@ -279,12 +326,7 @@ impl TypedSigner for LocalSigner {
         block: &BeaconBlock,
         ctx: &SignContext,
     ) -> Result<Signature, SigningError> {
-        let signing_root = signing_root_with_fork_version(
-            block,
-            DOMAIN_BEACON_PROPOSER,
-            ctx.fork_info.current_version,
-            ctx.fork_info.genesis_validators_root,
-        );
+        let signing_root = ctx.block_signing_root(block)?;
         let pk = ctx.pubkey.to_bytes();
         Signer::sign(self, &signing_root, &pk).await
     }
@@ -309,12 +351,7 @@ impl TypedSigner for LocalSigner {
         block: &BlindedBeaconBlock,
         ctx: &SignContext,
     ) -> Result<Signature, SigningError> {
-        let signing_root = signing_root_with_fork_version(
-            block,
-            DOMAIN_BEACON_PROPOSER,
-            ctx.fork_info.current_version,
-            ctx.fork_info.genesis_validators_root,
-        );
+        let signing_root = ctx.blinded_block_signing_root(block)?;
         let pk = ctx.pubkey.to_bytes();
         Signer::sign(self, &signing_root, &pk).await
     }
@@ -590,7 +627,7 @@ mod tests {
             proposer_index: 1,
             parent_root: [0x11; 32],
             state_root: [0x22; 32],
-            body: eth_types::external_vector_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_deneb_body().as_ssz_bytes(),
         };
         let signer = make_local_signer(sk);
 
@@ -603,6 +640,58 @@ mod tests {
         );
         let signing_root = compute_signing_root(&block, domain);
         assert!(sig.verify(&pk, &signing_root).is_ok());
+    }
+
+    #[tokio::test]
+    async fn local_sign_block_hashes_the_body_with_the_layout_of_the_context_fork() {
+        let sk = SecretKey::generate();
+        let base = test_ctx(&sk);
+        let signer = make_local_signer(sk);
+        let deneb = (
+            eth_types::external_vector_deneb_block(),
+            eth_types::EXTERNAL_DENEB_BLOCK_ROOT_HEX,
+            eth_types::external_vector_deneb_blinded_block(),
+            eth_types::EXTERNAL_DENEB_BLOCK_ROOT_HEX,
+        );
+        let electra = (
+            eth_types::external_vector_electra_block(),
+            eth_types::EXTERNAL_ELECTRA_BLOCK_ROOT_HEX,
+            eth_types::external_vector_electra_blinded_block(),
+            eth_types::EXTERNAL_BLINDED_ELECTRA_BLOCK_ROOT_HEX,
+        );
+        for (fork_name, (block, root, blinded, blinded_root), signs) in [
+            (ForkName::Deneb, &deneb, true),
+            (ForkName::Electra, &electra, true),
+            (ForkName::Fulu, &electra, true),
+            (ForkName::Deneb, &electra, false),
+            (ForkName::Electra, &deneb, false),
+            (ForkName::Fulu, &deneb, false),
+            (ForkName::Capella, &deneb, false),
+            (ForkName::Capella, &electra, false),
+            (ForkName::Gloas, &electra, false),
+        ] {
+            let ctx = SignContext { fork_name, ..base.clone() };
+            let domain = compute_domain(
+                DOMAIN_BEACON_PROPOSER,
+                ctx.fork_info.current_version,
+                ctx.fork_info.genesis_validators_root,
+            );
+            for (result, root_hex) in [
+                (TypedSigner::sign_block(&signer, block, &ctx).await, root),
+                (TypedSigner::sign_blinded_block(&signer, blinded, &ctx).await, blinded_root),
+            ] {
+                match result {
+                    Ok(sig) => {
+                        assert!(signs, "{fork_name:?}");
+                        let root: Root = hex::decode(root_hex).unwrap().try_into().unwrap();
+                        let signing_root = compute_signing_root(&root, domain);
+                        assert!(sig.verify(&ctx.pubkey, &signing_root).is_ok(), "{fork_name:?}");
+                    }
+                    Err(SigningError::LocalRejected(_)) => assert!(!signs, "{fork_name:?}"),
+                    Err(other) => panic!("{fork_name:?}: {other:?}"),
+                }
+            }
+        }
     }
 
     // ---- TypedSigner::sign_block_header ----
@@ -644,7 +733,7 @@ mod tests {
             proposer_index: 2,
             parent_root: [0x33; 32],
             state_root: [0x44; 32],
-            body: eth_types::external_vector_blinded_electra_body().as_ssz_bytes(),
+            body: eth_types::external_vector_blinded_deneb_body().as_ssz_bytes(),
         };
         let signer = make_local_signer(sk);
 

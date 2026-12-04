@@ -379,7 +379,7 @@ async fn test_typed_block_round_trip() {
         body: eth_types::external_vector_electra_body().as_ssz_bytes(),
     };
 
-    let ctx = test_ctx(pk.clone());
+    let ctx = SignContext { fork_name: eth_types::ForkName::Electra, ..test_ctx(pk.clone()) };
     let sig = TypedSigner::sign_block(&signer, &block, &ctx).await.unwrap();
 
     let domain = compute_domain(
@@ -407,7 +407,7 @@ async fn test_typed_blinded_block_round_trip() {
         body: eth_types::external_vector_blinded_electra_body().as_ssz_bytes(),
     };
 
-    let ctx = test_ctx(pk.clone());
+    let ctx = SignContext { fork_name: eth_types::ForkName::Electra, ..test_ctx(pk.clone()) };
     let sig = TypedSigner::sign_blinded_block(&signer, &block, &ctx).await.unwrap();
 
     let domain = compute_domain(

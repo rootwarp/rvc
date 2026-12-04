@@ -252,9 +252,9 @@ use crypto::{
     DutyRef, PublicKey, SignContext, Signature, Signer, SigningCtx, SigningError, TypedSigner,
 };
 use eth_types::{
-    AggregateAndProof, AttestationData, BeaconBlock, BlindedBeaconBlock, BuilderRequestAuth,
-    ContributionAndProof, ElectraAggregateAndProof, Epoch, ForkInfo, ForkName, ForkSchedule,
-    PayloadAttestationData, ProposerPreferences, Root, Slot, ValidatorRegistrationV1,
+    AggregateAndProof, AttestationData, BeaconBlock, BlindedBeaconBlock, BodyForkLayout,
+    BuilderRequestAuth, ContributionAndProof, ElectraAggregateAndProof, Epoch, ForkInfo, ForkName,
+    ForkSchedule, PayloadAttestationData, ProposerPreferences, Root, Slot, ValidatorRegistrationV1,
     VoluntaryExit, SLOTS_PER_EPOCH,
 };
 use observability::logging::fields::Duty;
@@ -846,6 +846,32 @@ fn sign_context_for_exit(
         ForkInfo { previous_version, current_version, genesis_validators_root },
         fork_name,
     )
+}
+
+/// The body must have the layout of the slot's fork.
+///
+/// An empty body is a header-only caller. A Gloas body has no decoder here, and
+/// no signer gets it.
+fn check_body_layout(
+    header: &BeaconBlockHeaderFields,
+    fork_name: ForkName,
+) -> Result<(), SignerError> {
+    let layout = fork_name.body_layout();
+    if header.body_ssz.is_empty() || layout == Some(BodyForkLayout::Gloas) {
+        return Ok(());
+    }
+    let fork = fork_name.as_ref();
+    let layout = layout.ok_or_else(|| {
+        SignerError::SigningFailed(format!("no block body layout for fork {fork}"))
+    })?;
+    let body_root = if header.is_blinded {
+        eth_types::blinded_body_tree_hash_root_for_layout(&header.body_ssz, layout)
+    } else {
+        eth_types::body_tree_hash_root_for_layout(&header.body_ssz, layout)
+    };
+    body_root.map(drop).map_err(|e| {
+        SignerError::SigningFailed(format!("block body does not have the {fork} layout: {e}"))
+    })
 }
 
 impl SignerService {
@@ -1561,6 +1587,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
+        // `reserve_then_sign` commits the slashing row before a signer sees the body.
+        check_body_layout(header, fork_name)?;
         let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
             // Gloas: always SignBlockHeader so Gloas body SSZ never enters a
             // legacy decoder RPC. Pre-Gloas: legacy SSZ RPCs when body bytes
@@ -3624,6 +3652,54 @@ mod tests {
             .await
             .expect("root sign");
         assert_eq!(sig_header.to_bytes(), sig_block.to_bytes());
+    }
+
+    /// The second block conflicts with the first, so `SlashingBlocked` would show
+    /// that slashing protection saw the body of the wrong fork.
+    #[tokio::test]
+    async fn sign_block_header_refuses_a_body_of_another_fork_before_slashing_protection() {
+        let secret_key = SecretKey::generate();
+        let pubkey = secret_key.public_key();
+        let signer = create_test_composite_signer_with_key(secret_key);
+        let db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
+        let service = SignerService::new(signer, Arc::clone(&db)).with_enablement(always_enabled());
+        let schedule = create_test_fork_schedule();
+        let gvr = [0xaa; 32];
+
+        let deneb = eth_types::external_vector_deneb_body().as_ssz_bytes();
+        let electra = eth_types::external_vector_electra_body().as_ssz_bytes();
+        let blinded_deneb = eth_types::external_vector_blinded_deneb_body().as_ssz_bytes();
+        let blinded_electra = eth_types::external_vector_blinded_electra_body().as_ssz_bytes();
+        let deneb_slot = 40 * SLOTS_PER_EPOCH;
+        let electra_slot = 50 * SLOTS_PER_EPOCH;
+        for (slot, is_blinded, body, other_body) in [
+            (deneb_slot, false, &deneb, &electra),
+            (deneb_slot + 1, true, &blinded_deneb, &blinded_electra),
+            (electra_slot, false, &electra, &deneb),
+            (electra_slot + 1, true, &blinded_electra, &blinded_deneb),
+        ] {
+            let header = |body: &Vec<u8>, body_root| BeaconBlockHeaderFields {
+                slot,
+                proposer_index: 7,
+                parent_root: [0x11; 32],
+                state_root: [0x22; 32],
+                body_root,
+                body_ssz: body.clone(),
+                is_blinded,
+            };
+            let good = header(body, [0x33; 32]);
+            let signed = service.sign_block_header(&good, &pubkey, &schedule, &gvr).await;
+            assert!(signed.is_ok(), "slot {slot}: {signed:?}");
+
+            let wrong = header(other_body, [0x44; 32]);
+            let err = service
+                .sign_block_header(&wrong, &pubkey, &schedule, &gvr)
+                .await
+                .expect_err("body of another fork");
+            assert!(matches!(err, SignerError::SigningFailed(_)), "slot {slot}: {err:?}");
+        }
+        let rows = db.get_blocks(&hex::encode(pubkey.to_bytes())).expect("blocks");
+        assert_eq!(rows.len(), 4, "only the four valid blocks: {rows:?}");
     }
 
     #[tokio::test]
