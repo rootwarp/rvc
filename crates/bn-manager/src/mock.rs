@@ -1199,6 +1199,7 @@ impl BlockProducer for MockBeaconNodeClient {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        _duty: Option<ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BeaconError> {
         self.push_recorded_deadline(RecordedProduce::V4, deadline);

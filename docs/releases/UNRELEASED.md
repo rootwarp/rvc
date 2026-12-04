@@ -391,6 +391,15 @@ After Gloas, rvc needs a beacon node that serves `POST /eth/v4/validator/blocks/
 
 After Gloas, rvc again sends `prepare_beacon_proposer` in each epoch. When builder registration is on, it also sends `register_validator` in each epoch. rvc sends these calls in addition to the proposer preferences. The Beacon API deprecates both calls from Gloas, and beacon-node support for them is optional after Gloas. A Lighthouse beacon node still uses this data for the fee recipient of a local payload. Before this fix, the beacon node used a junk fee recipient for rvc proposals after Gloas, and the execution fees of those blocks went to that address (#1053).
 
+## Gloas: a stale block from one beacon node does not end the proposal
+
+After Gloas, rvc now checks the block of each beacon node before it selects one. The checks cover the slot, the proposer, the expected parent, the bid, and the execution payload envelope of a self-build. If a block fails a check, rvc asks the next beacon node. Before this change, rvc took the first block, and a beacon node with an old head made the proposal fail (#731).
+
+- rvc asks one beacon node at a time, as before. A builder gets at most one request from each beacon node.
+- If no synced beacon node gives a usable block, rvc asks the nodes that are a few slots behind, as before Gloas.
+- A block on the re-org parent is a second choice. rvc keeps it and asks the next beacon nodes, until half of the block production time is used.
+- If the client cannot read a 200 answer, rvc does not ask the next beacon node, as before.
+
 ## Validators file: a per-key zero `fee_recipient` fails startup and reload
 
 Startup now refuses a `[[validators]]` row with `fee_recipient = "0x0000000000000000000000000000000000000000"`. The error is `validator 0x<pubkey> in <path>: fee_recipient is the zero address (0x0000000000000000000000000000000000000000), which sends the EL fees and MEV rewards of this validator to the burn address.`, followed by the fix steps. A reload of the validators file refuses the same row and keeps the old values. If your file has such a row, set a real address or remove the `fee_recipient` line from that row (#1060).

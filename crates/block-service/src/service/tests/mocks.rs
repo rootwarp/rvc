@@ -854,8 +854,10 @@ impl BeaconBlockClient for MockBeaconClient {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        duty: Option<crate::ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
+        *self.last_duty.lock().unwrap() = duty;
         self.recorded_deadline.lock().unwrap().push((RecordedProduce::V4, deadline));
         self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await
     }

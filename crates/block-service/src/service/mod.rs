@@ -7,8 +7,8 @@ use std::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
 use beacon::{
-    block_value, display_value_parse, GloasBlockContents, ProduceBlockV4Body, RankedBlock,
-    ShapeConstraint, WireBody,
+    block_value, display_value_parse, GloasEnvelope, GloasPrepared, PrepareReject, PreparedKind,
+    RankedBlock, ShapeConstraint, WireBody,
 };
 use crypto::PublicKey;
 use eth_types::{ForkName, ForkSchedule, Root, Slot, SLOTS_PER_EPOCH, SLOT_DURATION_MS};
@@ -479,8 +479,8 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         };
 
         // Captured once, before produce. The penalty compares against this
-        // duty fee, not a later read of the validator store. The Gloas arm
-        // does not build a V3 duty, so it does not use this value.
+        // duty fee, not a later read of the validator store. The Gloas duty
+        // has no fee check, so it does not use this value.
         let duty_fee =
             validator.map(|_| self.validator_store.effective_fee_recipient(&pubkey_bytes));
 
@@ -488,12 +488,15 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         // on response headers: Gloas is V4, pre-Gloas stays V3 verbatim.
         let produce_result = if fork >= ForkName::Gloas {
             let builder_config = self.v4_builder_config(&pubkey_bytes, slot, boost).await;
+            // The payload is not in a Gloas block, so the duty has no fee check.
+            let duty = validator.map(|checks| duty_from_validator(checks, None, fork, shape));
             self.beacon
                 .produce_block_v4_by(
                     slot,
                     &randao_hex,
                     graffiti_hex.as_deref(),
                     &builder_config,
+                    duty,
                     deadline,
                 )
                 .instrument(tracing::info_span!("beacon.produce_block_v4"))
@@ -501,7 +504,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 .map(Produced::V4)
         } else {
             let duty = validator.zip(duty_fee).map(|(checks, fee_recipient)| {
-                duty_from_validator(checks, fee_recipient, fork, shape)
+                duty_from_validator(checks, Some(fee_recipient), fork, shape)
             });
             self.beacon
                 .produce_block_v3_ranked_by(
@@ -675,86 +678,11 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             slot,
             &self.fork_schedule,
         )?;
-        let body = response.decode_v4_body()?;
-        let body_ssz = match &body {
-            ProduceBlockV4Body::BeaconBlock { block, .. } => block.body.clone(),
-            ProduceBlockV4Body::BlockContents(contents) => contents.block.body.clone(),
-        };
-        let bid = rvc_gloas::gloas_bid_binding(&body_ssz)?;
-        let shape = if bid.builder_index == rvc_gloas::BUILDER_INDEX_SELF_BUILD {
-            CandidateShape::SelfBuild
-        } else {
-            CandidateShape::BuilderWin
-        };
-        enforce_mode_shape(mode, shape).map_err(|err| {
-            warn!(slot, error = %err, "BN block response rejected");
-            err
-        })?;
-        let (block, block_ssz, envelope) = match body {
-            ProduceBlockV4Body::BeaconBlock { block, block_ssz } => (block, block_ssz, None),
-            ProduceBlockV4Body::BlockContents(GloasBlockContents {
-                block,
-                block_ssz,
-                execution_payload_envelope,
-                kzg_proofs,
-                blobs,
-            }) => (block, block_ssz, Some((execution_payload_envelope, blobs, kzg_proofs))),
-        };
-        if envelope.is_some() && response.builder_url.is_some() {
-            return Err(BlockServiceError::Parse(
-                "BlockContents must not include Eth-Builder-Url".to_string(),
-            ));
-        }
-        let self_build = bid.builder_index == rvc_gloas::BUILDER_INDEX_SELF_BUILD;
-        if envelope.is_some() != self_build {
-            return Err(BlockServiceError::Parse(if self_build {
-                "self-build bid requires an execution payload envelope".to_string()
-            } else {
-                "execution payload envelope requires a self-build bid".to_string()
-            }));
-        }
+        let prepared = self.prepare_v4(response, slot, fork, mode)?;
+        let GloasPrepared { block, block_ssz, envelope } = prepared;
         check_response_block(validator, slot, block.slot, block.proposer_index, block.parent_root)?;
         let (header, block_root) = gloas_header_and_root(&block)?;
-        if bid.slot != block.slot {
-            return Err(BlockServiceError::Parse(format!(
-                "bid slot {} does not match block slot {}",
-                bid.slot, block.slot
-            )));
-        }
-        if bid.parent_block_root != block.parent_root {
-            return Err(BlockServiceError::Parse(format!(
-                "bid parent_block_root 0x{} does not match block parent root 0x{}",
-                hex::encode(bid.parent_block_root),
-                hex::encode(block.parent_root)
-            )));
-        }
-        let envelope_root = if let Some((ref envelope_body, _, _)) = envelope {
-            let envelope_ssz = envelope_ssz_for_island(envelope_body)?;
-            let binding = rvc_gloas::gloas_envelope_binding(&envelope_ssz)?;
-            if binding.builder_index != bid.builder_index {
-                return Err(BlockServiceError::Parse(format!(
-                    "self-build envelope builder_index {} does not match bid builder_index {}",
-                    binding.builder_index, bid.builder_index
-                )));
-            }
-            if binding.beacon_block_root != block_root {
-                return Err(BlockServiceError::Parse(format!(
-                    "self-build envelope beacon_block_root 0x{} does not match block root 0x{}",
-                    hex::encode(binding.beacon_block_root),
-                    hex::encode(block_root)
-                )));
-            }
-            if binding.parent_beacon_block_root != block.parent_root {
-                return Err(BlockServiceError::Parse(format!(
-                    "self-build envelope parent_beacon_block_root 0x{} does not match block parent root 0x{}",
-                    hex::encode(binding.parent_beacon_block_root),
-                    hex::encode(block.parent_root)
-                )));
-            }
-            Some(rvc_gloas::gloas_execution_payload_envelope_root(&envelope_ssz)?)
-        } else {
-            None
-        };
+        let self_build = envelope.is_some();
         self.discard_revoked_fences(&[fence, capture_fence])?;
         let sig = Self::under_admission(
             fence,
@@ -793,16 +721,11 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     .await?;
             }
             payload_deadline.mark("publish_block");
-            if let (Some((envelope_body, blobs, proofs)), Some(object_root)) =
-                (envelope, envelope_root)
-            {
+            if let Some(envelope) = envelope {
                 if let Err(e) = self
                     .sign_and_publish_envelope(
                         response,
-                        &envelope_body,
-                        &blobs,
-                        &proofs,
-                        object_root,
+                        &envelope,
                         slot,
                         pubkey,
                         fork,
@@ -824,15 +747,43 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             .map_err(|err| builder_publish_failure(err, builder_path))
     }
 
+    /// The bid and envelope checks that `BnManager` also ran to select this block.
+    fn prepare_v4(
+        &self,
+        response: &ProduceBlockResponse,
+        slot: Slot,
+        fork: ForkName,
+        mode: BlockSelectionMode,
+    ) -> Result<GloasPrepared, BlockServiceError> {
+        let checked = beacon::check_preparable(response, fork, constraint_for_mode(mode));
+        let prepared = match checked {
+            Err(PrepareReject::Shape) => {
+                // Builder-only rejects a self-build. Execution-only rejects a builder win.
+                let shape = match mode {
+                    BlockSelectionMode::BuilderOnly => CandidateShape::SelfBuild,
+                    _ => CandidateShape::BuilderWin,
+                };
+                enforce_mode_shape(mode, shape)
+                    .and(Err(BlockServiceError::Parse("shape constraint".to_string())))
+            }
+            other => map_prepare_reject(other, slot, mode, response),
+        }
+        .map_err(|err| {
+            warn!(slot, error = %err, "BN block response rejected");
+            err
+        })?;
+        match prepared.kind {
+            PreparedKind::Gloas(gloas) => Ok(gloas),
+            _ => Err(BlockServiceError::Parse("Gloas slot prepared a pre-Gloas block".to_string())),
+        }
+    }
+
     /// Self-build envelope: never before the block publish; same produce body.
     #[allow(clippy::too_many_arguments)]
     async fn sign_and_publish_envelope(
         &self,
         response: &ProduceBlockResponse,
-        envelope_body: &WireBody,
-        blobs: &WireBody,
-        kzg_proofs: &WireBody,
-        object_root: Root,
+        envelope: &GloasEnvelope,
         slot: Slot,
         pubkey: &PublicKey,
         fork: ForkName,
@@ -852,7 +803,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         let sig = Self::under_admission(
             fence,
             self.signer.sign_execution_payload_envelope_root(
-                &object_root,
+                &envelope.root,
                 slot,
                 pubkey,
                 &self.fork_schedule,
@@ -863,10 +814,16 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         .await
         .map_err(|e| BlockServiceError::Signer(e.to_string()))?;
         payload_deadline.mark("sign_envelope");
-        let signed = signed_envelope_wire(envelope_body, &sig.to_bytes())?;
+        let signed = signed_envelope_wire(&envelope.body, &sig.to_bytes())?;
         let publish = self
             .beacon
-            .publish_execution_payload_envelope(&signed, blobs, kzg_proofs, fork.as_ref(), None)
+            .publish_execution_payload_envelope(
+                &signed,
+                &envelope.blobs,
+                &envelope.kzg_proofs,
+                fork.as_ref(),
+                None,
+            )
             .instrument(tracing::info_span!("beacon.publish_execution_payload_envelope"))
             .await;
         payload_deadline.mark("publish_envelope");
@@ -1394,7 +1351,7 @@ struct SignedProposal {
 
 fn duty_from_validator(
     checks: &BlockResponseValidator,
-    fee_recipient: [u8; 20],
+    fee_recipient: Option<[u8; 20]>,
     fork: ForkName,
     shape: ShapeConstraint,
 ) -> ProduceDuty {
@@ -1409,7 +1366,7 @@ fn duty_from_validator(
             .filter(|parents| !parents.closed)
             .and_then(|parents| parents.parent),
         parent_closed: checks.expected_parents.is_some_and(|parents| parents.closed),
-        expected_fee_recipient: Some(fee_recipient),
+        expected_fee_recipient: fee_recipient,
         expected_consensus_version: fork,
         shape,
     }
@@ -1601,6 +1558,7 @@ fn map_prepare_reject(
             BlockServiceError::UnknownSszConsensusVersion(version)
         }
         beacon::PrepareReject::Parse(message) => BlockServiceError::Parse(message),
+        beacon::PrepareReject::Gloas(err) => BlockServiceError::Gloas(err),
     })
 }
 
@@ -1661,6 +1619,9 @@ fn header_from_prepared(
             let header = header_from_blinded(&block, layout)?;
             require_block_root_matches_header(&header, block_root)?;
             Ok((header, block_root, PreparedPayload::SszWhole(ssz)))
+        }
+        PreparedKind::Gloas(_) => {
+            Err(BlockServiceError::Parse("pre-Gloas slot prepared a Gloas block".to_string()))
         }
     }
 }
@@ -1753,24 +1714,6 @@ fn signed_block_contents_json(
     let signed = eth_types::SignedBeaconBlock { message: block, signature };
     eth_types::SignedBlockContentsJson::from_signed_block(&signed, kzg_proofs, blobs, layout)
         .map_err(|err| BlockServiceError::Parse(err.to_string()))
-}
-
-/// Island envelope root needs SSZ. JSON is accepted only as hex-encoded SSZ.
-fn envelope_ssz_for_island(body: &WireBody) -> Result<Vec<u8>, BlockServiceError> {
-    match body {
-        WireBody::Ssz(bytes) => Ok(bytes.clone()),
-        WireBody::Json(serde_json::Value::String(s)) => {
-            let hex_str = s.strip_prefix("0x").unwrap_or(s);
-            hex::decode(hex_str).map_err(|e| {
-                BlockServiceError::Parse(format!(
-                    "JSON execution payload envelope is not island SSZ: {e}"
-                ))
-            })
-        }
-        WireBody::Json(_) => Err(BlockServiceError::Parse(
-            "JSON execution payload envelope is not island SSZ".to_string(),
-        )),
-    }
 }
 
 fn signed_envelope_wire(

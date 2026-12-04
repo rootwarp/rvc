@@ -22,7 +22,10 @@ pub use block_json::{
 pub use client::{ensure_genesis_validators_root, hex_ids_equal, BeaconClient, BeaconClientConfig};
 pub use error::{BeaconError, ProduceError};
 pub use http_caps::ResponseCaps;
-pub use prepare_check::{check_preparable, CandidateMemo, PrepareReject, Prepared, PreparedKind};
+pub use prepare_check::{
+    check_preparable, CandidateMemo, GloasEnvelope, GloasPrepared, PrepareReject, Prepared,
+    PreparedKind,
+};
 pub use retry::RetryPolicy;
 pub use shape::{ShapeConstraint, GLOAS_SELF_BUILD_BUILDER_INDEX};
 pub use types::{

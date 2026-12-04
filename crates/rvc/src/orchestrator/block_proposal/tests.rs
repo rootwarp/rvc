@@ -392,6 +392,7 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
             randao_reveal: &str,
             graffiti: Option<&str>,
             builder_config: &block_service::BuilderConfig,
+            _duty: Option<block_service::ProduceDuty>,
             _deadline: Option<tokio::time::Instant>,
         ) -> Result<block_service::ProduceBlockResponse, block_service::BlockServiceError> {
             self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await
@@ -685,6 +686,7 @@ async fn test_successful_proposal_increments_success_outcome() {
             randao_reveal: &str,
             graffiti: Option<&str>,
             builder_config: &block_service::BuilderConfig,
+            _duty: Option<block_service::ProduceDuty>,
             _deadline: Option<tokio::time::Instant>,
         ) -> Result<block_service::ProduceBlockResponse, block_service::BlockServiceError> {
             self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await
@@ -1071,6 +1073,7 @@ impl block_service::BeaconBlockClient for ScriptedBeacon {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &block_service::BuilderConfig,
+        _duty: Option<block_service::ProduceDuty>,
         _deadline: Option<tokio::time::Instant>,
     ) -> Result<block_service::ProduceBlockResponse, block_service::BlockServiceError> {
         self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await

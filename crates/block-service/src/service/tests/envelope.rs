@@ -404,10 +404,13 @@ async fn gloas_envelope_signs_under_its_scope_and_is_refused_without_one() {
         [0xaa; 32],
     );
     let response = self_build_json_response(slot);
-    let envelope = WireBody::Json(serde_json::json!("0x01"));
-    let blobs = WireBody::Json(serde_json::json!([]));
-    let proofs = WireBody::Json(serde_json::json!([]));
     let root = [0x11; 32];
+    let envelope = beacon::GloasEnvelope {
+        body: WireBody::Json(serde_json::json!("0x01")),
+        blobs: WireBody::Json(serde_json::json!([])),
+        kzg_proofs: WireBody::Json(serde_json::json!([])),
+        root,
+    };
     let fork = eth_types::ForkName::Gloas;
     let generation = Arc::new(AtomicU64::new(0));
     let fence = beacon::DutyFence::at(0, Arc::clone(&generation));
@@ -416,9 +419,6 @@ async fn gloas_envelope_signs_under_its_scope_and_is_refused_without_one() {
     let published = signer::require_beacon_admission_scope(service.sign_and_publish_envelope(
         &response,
         &envelope,
-        &blobs,
-        &proofs,
-        root,
         slot,
         &pubkey,
         fork,
@@ -446,9 +446,6 @@ async fn gloas_envelope_signs_under_its_scope_and_is_refused_without_one() {
     let blocked = signer::require_beacon_admission_scope(service.sign_and_publish_envelope(
         &response,
         &envelope,
-        &blobs,
-        &proofs,
-        root,
         slot + 1,
         &pubkey,
         fork,

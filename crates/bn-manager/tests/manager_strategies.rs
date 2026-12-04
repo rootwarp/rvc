@@ -1706,6 +1706,311 @@ fn hex_repeat(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
 }
 
+fn gloas_duty(parent: u8, reorg_parent: Option<u8>) -> ProduceDuty {
+    ProduceDuty {
+        expected_proposer_index: 42,
+        expected_parent_root: Some([parent; 32]),
+        alternate_parent_root: reorg_parent.map(|byte| [byte; 32]),
+        parent_closed: false,
+        expected_fee_recipient: None,
+        expected_consensus_version: ForkName::Gloas,
+        shape: ShapeConstraint::Any,
+    }
+}
+
+/// A Gloas block with an external bid. The body is the consensus-spec vector.
+fn v4_builder_block(slot: u64, parent_byte: u8, payload_value: &str) -> ResponseTemplate {
+    let spec = hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ)
+        .expect("spec body hex");
+    let body = rvc_gloas::body_with_bid_binding(&spec, 1, slot, [parent_byte; 32])
+        .expect("spec body accepts a bid binding");
+    ResponseTemplate::new(200)
+        .set_body_json(json!({
+            "version": "gloas",
+            "data": {
+                "slot": slot.to_string(),
+                "proposer_index": "42",
+                "parent_root": format!("0x{}", hex_repeat(parent_byte)),
+                "state_root": format!("0x{}", hex_repeat(0x02)),
+                "body": format!("0x{}", hex::encode(body))
+            }
+        }))
+        .insert_header("Eth-Consensus-Version", "gloas")
+        .insert_header("Eth-Execution-Payload-Value", payload_value)
+        .insert_header(HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED, "false")
+}
+
+async fn mount_v4(server: &MockServer, slot: u64, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path(v4_blocks_path(slot)))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn v4_hits(server: &MockServer, slot: u64) -> usize {
+    let requests = server.received_requests().await.expect("received_requests");
+    requests.iter().filter(|req| req.url.path() == v4_blocks_path(slot)).count()
+}
+
+/// #731: a beacon node with an old head does not end the proposal.
+#[tokio::test]
+async fn produce_block_v4_stale_parent_fails_over_to_the_next_bn() {
+    let (stale, good) = (MockServer::start().await, MockServer::start().await);
+    let slot = 21u64;
+    mount_v4(&stale, slot, v4_builder_block(slot, 0x99, "9000")).await;
+    mount_v4(&good, slot, v4_builder_block(slot, 0xab, "10")).await;
+
+    let manager = make_multi_manager(&[&stale.uri(), &good.uri()]);
+    let block = manager
+        .produce_block_v4_by(
+            slot,
+            "0xrandao",
+            None,
+            &BuilderConfig::default(),
+            Some(gloas_duty(0xab, None)),
+            None,
+        )
+        .await
+        .expect("the second beacon node has the expected parent");
+
+    assert_eq!(block.execution_payload_value.as_deref(), Some("10"));
+    assert_eq!((v4_hits(&stale, slot).await, v4_hits(&good, slot).await), (1, 1));
+}
+
+/// A Gloas self-build as the SSZ `BlockContents` that a beacon node sends.
+fn v4_self_build_ssz(slot: u64, parent_byte: u8, payload_value: &str) -> ResponseTemplate {
+    let spec = |text: &str| hex::decode(text).expect("spec hex");
+    let parent_root = [parent_byte; 32];
+    let state_root = [0x02; 32];
+    let body = rvc_gloas::body_with_bid_binding(
+        &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ),
+        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        slot,
+        parent_root,
+    )
+    .expect("spec body accepts a bid binding");
+    let header = rvc_gloas::HeaderFields { slot, proposer_index: 42, parent_root, state_root };
+    let envelope = rvc_gloas::envelope_with_binding(
+        &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ),
+        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        rvc_gloas::gloas_block_root(&header, &body).expect("block root"),
+        parent_root,
+    )
+    .expect("spec envelope accepts a binding");
+
+    let mut block = Vec::new();
+    block.extend_from_slice(&slot.to_le_bytes());
+    block.extend_from_slice(&42u64.to_le_bytes());
+    block.extend_from_slice(&parent_root);
+    block.extend_from_slice(&state_root);
+    block.extend_from_slice(&84u32.to_le_bytes());
+    block.extend_from_slice(&body);
+
+    // Four offsets, then the block, the envelope, no KZG proofs and no blobs.
+    let mut contents = Vec::new();
+    let end = 16 + block.len() + envelope.len();
+    for offset in [16, 16 + block.len(), end, end] {
+        contents.extend_from_slice(&(offset as u32).to_le_bytes());
+    }
+    contents.extend_from_slice(&block);
+    contents.extend_from_slice(&envelope);
+    ResponseTemplate::new(200)
+        .set_body_raw(contents, "application/octet-stream")
+        .insert_header("Eth-Consensus-Version", "gloas")
+        .insert_header("Eth-Execution-Payload-Value", payload_value)
+        .insert_header(HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED, "true")
+}
+
+#[tokio::test]
+async fn produce_block_v4_applies_the_duty_to_an_ssz_self_build() {
+    let slot = 22u64;
+    let local_only = ProduceDuty { shape: ShapeConstraint::LocalOnly, ..gloas_duty(0xab, None) };
+    let rejected = [
+        ("stale parent", v4_self_build_ssz(slot, 0x99, "9000")),
+        ("builder bid", v4_builder_block(slot, 0xab, "9000")),
+    ];
+    for (case, response) in rejected {
+        let (bad, good) = (MockServer::start().await, MockServer::start().await);
+        mount_v4(&bad, slot, response).await;
+        mount_v4(&good, slot, v4_self_build_ssz(slot, 0xab, "10")).await;
+        let manager = make_multi_manager(&[&bad.uri(), &good.uri()]);
+        let config = BuilderConfig::default();
+        let block = manager
+            .produce_block_v4_by(slot, "0xrandao", None, &config, Some(local_only), None)
+            .await
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert_eq!(block.execution_payload_value.as_deref(), Some("10"), "{case}");
+        assert_eq!(v4_hits(&bad, slot).await, 1, "{case}");
+    }
+}
+
+/// The payload is not in a Gloas block, so a fee recipient is not a reject.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn produce_block_v4_accepts_a_block_when_the_duty_has_a_fee_recipient() {
+    let slot = 25u64;
+    let duty = ProduceDuty { expected_fee_recipient: Some([0x11; 20]), ..gloas_duty(0xab, None) };
+    for block in [v4_self_build_ssz(slot, 0xab, "10"), v4_builder_block(slot, 0xab, "10")] {
+        let (stale, good) = (MockServer::start().await, MockServer::start().await);
+        mount_v4(&stale, slot, v4_self_build_ssz(slot, 0x99, "9000")).await;
+        mount_v4(&good, slot, block).await;
+        let config = BuilderConfig::default();
+        let block = make_multi_manager(&[&stale.uri(), &good.uri()])
+            .produce_block_v4_by(slot, "0xrandao", None, &config, Some(duty), None)
+            .await
+            .expect("a valid Gloas block");
+        assert_eq!(block.execution_payload_value.as_deref(), Some("10"));
+    }
+    assert!(logs_contain("reason=\"parent\"") || logs_contain("reason=parent"));
+    assert!(!logs_contain("fee_got=invalid"), "a Gloas block has no fee recipient to read");
+}
+
+/// Two blocks on the re-org parent rank with the builder boost, as in V3.
+#[tokio::test]
+async fn produce_block_v4_ranks_held_blocks_with_the_builder_boost() {
+    let slot = 26u64;
+    let duty = gloas_duty(0xab, Some(0x77));
+    for (boost, local, builder, expected) in [
+        (u64::MAX, "9000", "10", "10"),
+        (0, "10", "9000", "10"),
+        (200, "150", "100", "100"),
+        (50, "150", "200", "150"),
+        (100, "150", "200", "200"),
+    ] {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        mount_v4(&first, slot, v4_self_build_ssz(slot, 0x77, local)).await;
+        mount_v4(&second, slot, v4_builder_block(slot, 0x77, builder)).await;
+        let config = BuilderConfig { builder_boost_factor: boost, ..BuilderConfig::default() };
+        let block = make_multi_manager(&[&first.uri(), &second.uri()])
+            .produce_block_v4_by(slot, "0xrandao", None, &config, Some(duty), None)
+            .await
+            .expect("a re-org parent block");
+        assert_eq!(block.execution_payload_value.as_deref(), Some(expected), "boost {boost}");
+    }
+}
+
+/// Node 0 is in the first round. Node 1 is only a fallback node.
+async fn set_synced_and_lagging(manager: &BnManager) {
+    for (index, status, sync_distance) in
+        [(0, BnSyncStatus::Synced, 0), (1, BnSyncStatus::Syncing, 9)]
+    {
+        manager.sync_statuses().write().await[index] = BnSyncDetail {
+            status,
+            sync_distance: Some(sync_distance),
+            head_slot: Some(1000),
+            is_optimistic: false,
+            el_offline: false,
+        };
+    }
+}
+
+/// The node that the sync poll marks as synced has an old head. The other node
+/// was one slot behind at that poll, and it has the parent now.
+#[tokio::test]
+async fn produce_block_v4_falls_back_to_a_small_lag_node() {
+    let slot = 27u64;
+    let (synced, lagging) = (MockServer::start().await, MockServer::start().await);
+    mount_v4(&synced, slot, v4_builder_block(slot, 0x99, "9000")).await;
+    mount_v4(&lagging, slot, v4_builder_block(slot, 0xab, "10")).await;
+    let manager = make_multi_manager(&[&synced.uri(), &lagging.uri()]);
+    set_synced_and_lagging(&manager).await;
+    let duty = Some(gloas_duty(0xab, None));
+    let block = manager
+        .produce_block_v4_by(slot, "0xrandao", None, &BuilderConfig::default(), duty, None)
+        .await
+        .expect("the lagging node has the parent");
+    assert_eq!(block.execution_payload_value.as_deref(), Some("10"));
+    assert_eq!(v4_hits(&synced, slot).await, 1);
+}
+
+/// The outer timeout leaves time for the fallback node after the budget.
+///
+/// The clock moves only with `advance`, so the HTTP calls use no time.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn produce_block_v4_returns_a_fallback_block_after_a_hung_first_round() {
+    // A blocking task stops the auto-advance. After 60 s of real time the clock
+    // runs again, and a test that hangs fails at an `expect`.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let frozen = tokio::task::spawn_blocking(move || {
+        let _ = held.recv_timeout(Duration::from_secs(60));
+    });
+    let slot = 28u64;
+    let budget = Duration::from_secs(1);
+    let (hung, lagging) = (MockServer::start().await, MockServer::start().await);
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let on_request = Arc::clone(&asked);
+    Mock::given(method("POST"))
+        .and(path(v4_blocks_path(slot)))
+        .respond_with(move |_: &wiremock::Request| {
+            on_request.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(600))
+        })
+        .mount(&hung)
+        .await;
+    mount_v4(&lagging, slot, v4_builder_block(slot, 0xab, "10")).await;
+    let manager = manager_with_block_budget(&[&hung.uri(), &lagging.uri()], budget);
+    set_synced_and_lagging(&manager).await;
+
+    let config = BuilderConfig::default();
+    let duty = Some(gloas_duty(0xab, None));
+    let started = tokio::time::Instant::now();
+    let (block, ()) = tokio::join!(
+        manager.produce_block_v4_by(slot, "0xrandao", None, &config, duty, None),
+        async {
+            tokio::time::timeout(Duration::from_secs(30), asked.notified())
+                .await
+                .expect("the first-round node must get the request");
+            tokio::time::advance(budget + Duration::from_millis(1)).await;
+        }
+    );
+    let elapsed = started.elapsed();
+    let block = block.expect("the fallback node has a valid block");
+    assert_eq!(block.execution_payload_value.as_deref(), Some("10"));
+    assert!(elapsed > budget, "the block must come from the fallback window: {elapsed:?}");
+    drop(release);
+    frozen.await.expect("the blocking task ends");
+}
+
+/// The Gloas shape is the bid. A builder block is not blinded.
+#[tokio::test]
+async fn produce_block_v4_builder_only_takes_a_builder_bid() {
+    let slot = 24u64;
+    let duty = ProduceDuty { shape: ShapeConstraint::BlindedOnly, ..gloas_duty(0xab, None) };
+    let (local, builder) = (MockServer::start().await, MockServer::start().await);
+    mount_v4(&local, slot, v4_self_build_ssz(slot, 0xab, "9000")).await;
+    mount_v4(&builder, slot, v4_builder_block(slot, 0xab, "10")).await;
+    let block = make_multi_manager(&[&local.uri(), &builder.uri()])
+        .produce_block_v4_by(slot, "0xrandao", None, &BuilderConfig::default(), Some(duty), None)
+        .await
+        .expect("builder bid");
+    assert_eq!(block.execution_payload_value.as_deref(), Some("10"));
+}
+
+#[tokio::test]
+async fn produce_block_v4_prefers_the_primary_parent_to_the_reorg_parent() {
+    let slot = 23u64;
+    let duty = gloas_duty(0xab, Some(0x77));
+    let (reorg, primary) = (MockServer::start().await, MockServer::start().await);
+    mount_v4(&reorg, slot, v4_builder_block(slot, 0x77, "9000")).await;
+    mount_v4(&primary, slot, v4_builder_block(slot, 0xab, "10")).await;
+    let config = BuilderConfig::default();
+
+    let both = make_multi_manager(&[&reorg.uri(), &primary.uri()]);
+    let block = both
+        .produce_block_v4_by(slot, "0xrandao", None, &config, Some(duty), None)
+        .await
+        .expect("block");
+    assert_eq!(block.execution_payload_value.as_deref(), Some("10"), "primary parent");
+
+    let alone = make_multi_manager(&[&reorg.uri()]);
+    let block = alone
+        .produce_block_v4_by(slot, "0xrandao", None, &config, Some(duty), None)
+        .await
+        .expect("the re-org parent is acceptable");
+    assert_eq!(block.execution_payload_value.as_deref(), Some("9000"), "re-org parent");
+}
+
 struct InflightProbe {
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,

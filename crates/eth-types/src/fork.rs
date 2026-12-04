@@ -199,9 +199,10 @@ impl ForkName {
         }
     }
 
-    /// Full blocks from Bellatrix onward carry an execution payload.
+    /// A full block carries an execution payload from Bellatrix to Fulu. A Gloas
+    /// block carries a bid, and the payload is in the envelope (EIP-7732).
     pub fn carries_execution_payload(self) -> bool {
-        self >= Self::Bellatrix
+        (Self::Bellatrix..Self::Gloas).contains(&self)
     }
 
     /// Fixed-section length of a Bellatrix or Capella beacon block body.
@@ -622,7 +623,7 @@ mod tests {
         assert!(!ForkName::Altair.carries_execution_payload());
         assert!(ForkName::Bellatrix.carries_execution_payload());
         assert!(ForkName::Capella.carries_execution_payload());
-        assert!(ForkName::Gloas.carries_execution_payload());
+        assert!(!ForkName::Gloas.carries_execution_payload());
         assert_eq!(ForkName::Bellatrix.pre_deneb_body_fixed_len(), Some(384));
         assert_eq!(ForkName::Capella.pre_deneb_body_fixed_len(), Some(388));
         assert_eq!(ForkName::Altair.pre_deneb_body_fixed_len(), None);

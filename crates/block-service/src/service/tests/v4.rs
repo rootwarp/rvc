@@ -583,6 +583,30 @@ fn test_gloas_v4_helpers_do_not_read_is_blinded_or_electra_htr() {
     }
 }
 
+/// #731: `BnManager` gets the duty, so it can drop a stale V4 block.
+#[tokio::test]
+async fn produce_v4_carries_the_parents_of_the_duty() {
+    let pubkey = test_pubkey();
+    let slot = test_gloas_slot();
+    let beacon = Arc::new(gloas_unblinded(slot));
+    let service = BlockService::new(
+        Arc::new(MockSigner::new()),
+        beacon.clone(),
+        Arc::new(test_validator_store(&pubkey)),
+        Arc::new(test_fork_schedule_with_near_gloas()),
+        [0xaa; 32],
+    );
+    let parents = ExpectedParents { root: [0x01; 32], parent: Some([0x77; 32]), closed: false };
+    service.propose_block(slot, &pubkey, 42, Some(parents)).await.expect("block");
+
+    let duty = beacon.last_duty.lock().unwrap().expect("duty was sent");
+    assert_eq!(duty.expected_proposer_index, 42);
+    assert_eq!(duty.expected_parent_root, Some([0x01; 32]));
+    assert_eq!(duty.alternate_parent_root, Some([0x77; 32]));
+    assert_eq!(duty.expected_consensus_version, eth_types::ForkName::Gloas);
+    assert_eq!(duty.expected_fee_recipient, None, "a Gloas block has no payload to check");
+}
+
 /// A Gloas parent mismatch is dropped before the header signer.
 #[tokio::test]
 async fn test_gloas_parent_mismatch_drops_duty_before_signer() {

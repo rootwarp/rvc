@@ -100,8 +100,8 @@ const OPTIONAL_ENDPOINT_OPS: &[&str] = &[
     "submit_builder_preferences",
 ];
 
-/// D29: V4 production may fail over only on connect / timeout / 5xx — never after
-/// a 2xx (ParseError) or a 4xx that the BN understood.
+/// D29: a V4 production error may fail over only on connect / timeout / 5xx — never
+/// after a 2xx (ParseError) or a 4xx that the BN understood.
 ///
 /// 404/405/501 mean the BN does not serve the endpoint (capability gap), not
 /// that it understood a bad request; those are retryable so a peer with `/eth/v4`
@@ -417,7 +417,9 @@ const DEFAULT_SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(384);
 ///   future before the timer. A zero budget is no budget. With no budget
 ///   and no deadline, the round waits for every BN.
 /// - **Failover**: sequential, one in-flight; retry connect / timeout / 5xx only —
-///   `produce_block_v4` (D29). Never after a 2xx, never in parallel. 404/405/501
+///   `produce_block_v4` (D29). Never in parallel, and never after a 2xx that the
+///   client cannot read. A block that fails the duty checks is dropped, and the
+///   next node is tried (#731). 404/405/501
 ///   are a capability gap (missing `/eth/v4`) and do fail over; a later success
 ///   re-probes. A gap adds no health error (#1061). All-incapable is
 ///   `NoEligibleBn`, never V3.
@@ -677,7 +679,7 @@ fn checked_deadline(start: tokio::time::Instant, budget: Duration) -> tokio::tim
     start.checked_add(budget).unwrap_or(start)
 }
 
-/// Outer wait for one `produce_block_v3` call.
+/// Outer wait for one block production call.
 ///
 /// This is the budget plus [`fan_out::BACKSTOP_MARGIN`], and also the time
 /// left until `hard_end` when that is sooner. A `hard_end` in the past is
@@ -713,6 +715,13 @@ fn fallback_backstop(
         (None, Some(end)) => Some(end),
         (None, None) => None,
     }
+}
+
+/// Time for the fallback nodes of one sequential search, from its start.
+///
+/// It ends before the outer backstop, so the last attempt is always recorded.
+fn fallback_budget(budget: Duration) -> Duration {
+    budget.saturating_add(fan_out::BACKSTOP_MARGIN - HELD_RETURN_MARGIN)
 }
 
 /// Counts the live subscription node attempts and keeps the peak (self-check S4).
@@ -1406,10 +1415,13 @@ impl BnManager {
     /// unknown parent asks a not-yet-polled healthy node that tier relaxation
     /// skipped, and otherwise asks nobody: large-lag, optimistic, and
     /// execution-offline nodes are not asked.
-    async fn first_round_floor(&self, checks: Option<&BlockDutyChecks>) -> Option<Vec<usize>> {
+    async fn first_round_floor(
+        &self,
+        op_name: &str,
+        checks: Option<&BlockDutyChecks>,
+    ) -> Option<Vec<usize>> {
         let checks = checks?;
-        let relaxed =
-            self.synced_indices(BnRole::Proposal, HealthTier::Synced, "produce_block_v3").await;
+        let relaxed = self.synced_indices(BnRole::Proposal, HealthTier::Synced, op_name).await;
         let sync_guard = self.sync_statuses.read().await;
         let health_guard = self.health_trackers.read().await;
         let floor: Vec<usize> = relaxed
@@ -1424,7 +1436,7 @@ impl BnManager {
         }
         if known_parent(checks) {
             debug!(
-                op = "produce_block_v3",
+                op = op_name,
                 "no beacon node above the sync floor; relaxing because the parent is known"
             );
             return Some(relaxed);
@@ -1445,7 +1457,7 @@ impl BnManager {
         if unmeasured.is_empty() {
             return Some(Vec::new());
         }
-        Some(order_selected(unmeasured, "produce_block_v3", &health_guard))
+        Some(order_selected(unmeasured, op_name, &health_guard))
     }
 
     /// Query using the `First` strategy: try synced BNs in order, fail over on error.
@@ -1958,8 +1970,16 @@ impl BnManager {
 
     /// Sequential production failover (D29): one in-flight request, health-score
     /// order. Retry connect error / timeout / 5xx / missing-endpoint 404/405 —
-    /// never after a 2xx (including a 2xx whose body later fails to parse) and
-    /// never in parallel.
+    /// never after a 2xx that the client cannot read, and never in parallel.
+    ///
+    /// A 2xx that fails `select.accept` is dropped, and the next node is tried
+    /// (#731). Nothing is signed yet. An accepted value that is not in hand (the
+    /// re-org parent) is held while the search goes on, until half of `budget`.
+    /// The best held value is returned when no value is in hand.
+    ///
+    /// `first_round` replaces the selection by `min_tier`. When no value of that
+    /// round is in hand and `select.allow_fallback` is set, the search goes on
+    /// with [`Self::fallback_indices`], as for `produce_block_v3`.
     ///
     /// `budget` is the slot-budget remaining for the whole round. Each attempt
     /// uses [`attempt_timeout`] so a hung primary cannot consume it alone, and
@@ -1976,12 +1996,15 @@ impl BnManager {
     /// error with [`BeaconError::OperationTimeout`], because the round has
     /// stopped. All-incapable v4 (every failure is 404, 405, or 501, or an
     /// unrecognised fork) is still [`BeaconError::NoEligibleBn`].
+    #[allow(clippy::too_many_arguments)]
     async fn query_failover<'s, T, F>(
         &'s self,
         op_name: &str,
         role: BnRole,
         min_tier: HealthTier,
         budget: Option<Duration>,
+        select: &BestSelect<T>,
+        first_round: Option<Vec<usize>>,
         op: F,
     ) -> Result<T, BeaconError>
     where
@@ -1993,17 +2016,20 @@ impl BnManager {
             strategy = "failover",
             tried = tracing::field::Empty,
         );
-        self.query_failover_inner(op_name, role, min_tier, budget, &op)
+        self.query_failover_inner(op_name, role, min_tier, budget, select, first_round, &op)
             .instrument(strategy_span)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn query_failover_inner<'s, T, F>(
         &'s self,
         op_name: &str,
         role: BnRole,
         min_tier: HealthTier,
         budget: Option<Duration>,
+        select: &BestSelect<T>,
+        first_round: Option<Vec<usize>>,
         op: &F,
     ) -> Result<T, BeaconError>
     where
@@ -2011,18 +2037,41 @@ impl BnManager {
         F: Fn(&'s BeaconClient) -> BoxFut<'s, T>,
     {
         self.ensure_duty_admission()?;
-        let indices = self.synced_indices(role, min_tier, op_name).await;
+        let mut indices = match first_round {
+            Some(indices) => indices,
+            None => self.synced_indices(role, min_tier, op_name).await,
+        };
         if indices.is_empty() {
             return Err(no_eligible_bn(op_name, role));
         }
 
-        let deadline = budget.map(|d| (checked_deadline(tokio::time::Instant::now(), d), d));
+        let first_round = indices.len();
+        let mut fallback_left = select.allow_fallback;
+        let mut next = 0;
+        let started = tokio::time::Instant::now();
+        let mut deadline = budget.map(|d| (checked_deadline(started, d), d));
+        let mut held: Vec<(AdmissionStamp, T)> = Vec::new();
+        let mut rejections = Vec::new();
         let mut last_err = None;
         let mut tried: usize = 0;
         let mut failure_count: usize = 0;
         let mut incapable_count: usize = 0;
 
-        for (pos, i) in indices.iter().copied().enumerate() {
+        loop {
+            if next == indices.len() && std::mem::take(&mut fallback_left) {
+                let fallback = self.fallback_indices(op_name, role, &indices).await;
+                if !fallback.is_empty() {
+                    crate::metrics::RVC_BN_PRODUCE_FALLBACK_TOTAL.inc();
+                }
+                indices.extend(fallback);
+                if held.is_empty() {
+                    deadline = budget.map(|d| (checked_deadline(started, fallback_budget(d)), d));
+                }
+            }
+            let Some(&i) = indices.get(next) else { break };
+            let pos = next;
+            next += 1;
+            let accept = if pos < first_round { &select.accept } else { &select.fallback_accept };
             let remaining_bns = indices.len() - pos;
             // Per-attempt expiry stays `BeaconError::Timeout` (failover-retryable).
             // `OperationTimeout` here is only the already-exhausted deadline, which
@@ -2063,6 +2112,16 @@ impl BnManager {
             };
 
             match self.unless_revoked(stamp, result) {
+                Ok(value) if !accept(&value) => {
+                    (select.on_reject)(i, client.endpoint(), &value);
+                    rejections.push((i, (select.reject_label)(&value)));
+                    record_outcomes(
+                        &self.health_trackers,
+                        op_name,
+                        &[(i, TrackerOutcome::Rejected)],
+                    )
+                    .await;
+                }
                 Ok(value) => {
                     let elapsed = start.elapsed();
                     // Earlier failures were recorded before this attempt.
@@ -2079,8 +2138,13 @@ impl BnManager {
                         latency_ms = elapsed.as_millis() as u64,
                         "query succeeded"
                     );
-                    tracing::Span::current().record("tried", tried);
-                    return Ok(value);
+                    if (select.in_hand)(&value) {
+                        tracing::Span::current().record("tried", tried);
+                        return Ok(value);
+                    }
+                    held.push((stamp, value));
+                    deadline =
+                        budget.map(|d| (checked_deadline(started, fan_out::soft_deadline(d)), d));
                 }
                 Err(e) => {
                     if matches!(e, BeaconError::RevokedInFlight) {
@@ -2127,6 +2191,19 @@ impl BnManager {
         }
 
         tracing::Span::current().record("tried", tried);
+        if held.iter().any(|(stamp, _)| !self.stamp_holds(*stamp)) {
+            note_attempt_error(op_name, &mut last_err, BeaconError::RevokedInFlight);
+            held.retain(|(stamp, _)| self.stamp_holds(*stamp));
+        }
+        let held = held.into_iter().map(|(stamp, value)| (stamp.index, value)).collect();
+        if let Some((_, best)) = sort_by_pick(held, select.pick_best.as_ref()).into_iter().next() {
+            return Ok(best);
+        }
+        if !rejections.is_empty()
+            && last_err.as_ref().is_none_or(|e| is_v4_capability_gap(op_name, e))
+        {
+            return Err(all_candidates_rejected(op_name, &rejections));
+        }
         let all_incapable = failure_count > 0 && incapable_count == failure_count;
         if all_incapable
             && last_err
@@ -2360,6 +2437,35 @@ impl BnManager {
         );
     }
 
+    /// Untried BNs of `role` above [`FALLBACK_TIER_FLOOR`].
+    async fn fallback_indices(&self, op_name: &str, role: BnRole, tried: &[usize]) -> Vec<usize> {
+        let candidates = {
+            let sync_guard = self.sync_statuses.read().await;
+            let health_guard = self.health_trackers.read().await;
+            self.role_matching_indices(role)
+                .into_iter()
+                .filter(|index| !tried.contains(index))
+                .filter(|&index| {
+                    above_fallback_floor(
+                        &sync_guard[index],
+                        &health_guard[index],
+                        &self.tier_thresholds,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
+            debug!(op = op_name, "no untried proposal-role BN above the health floor for fallback");
+        } else {
+            warn!(
+                op = op_name,
+                candidates = candidates.len(),
+                "synced proposal BNs failed; trying proposal-role BNs above the health floor"
+            );
+        }
+        candidates
+    }
+
     /// Tries untried proposal-role BNs above [`FALLBACK_TIER_FLOOR`].
     ///
     /// `window.deadline` bounds each attempt by the time still left. `None`
@@ -2385,32 +2491,10 @@ impl BnManager {
         T: Send,
         F: Fn(&BeaconClient) -> BoxFut<'static, T>,
     {
-        let candidates = {
-            let sync_guard = self.sync_statuses.read().await;
-            let health_guard = self.health_trackers.read().await;
-            self.role_matching_indices(role)
-                .into_iter()
-                .filter(|index| !tried_indices.contains(index))
-                .filter(|&index| {
-                    above_fallback_floor(
-                        &sync_guard[index],
-                        &health_guard[index],
-                        &self.tier_thresholds,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-
+        let candidates = self.fallback_indices(op_name, role, tried_indices).await;
         if candidates.is_empty() {
-            debug!(op = op_name, "no untried proposal-role BN above the health floor for fallback");
             return FallbackRound::empty();
         }
-
-        warn!(
-            op = op_name,
-            candidates = candidates.len(),
-            "synced proposal BNs failed; trying proposal-role BNs above the health floor"
-        );
 
         let mut held: Vec<(usize, T)> = Vec::new();
         let mut holding = window.already_held;
@@ -2556,7 +2640,7 @@ impl BnManager {
         let budget = self.production_budget(deadline);
         let randao_reveal = randao_reveal.to_owned();
         let graffiti = graffiti.map(str::to_owned);
-        let preset = self.first_round_floor(checks.as_ref()).await;
+        let preset = self.first_round_floor("produce_block_v3", checks.as_ref()).await;
         let select = produce_best_select(checks, self.fee_recipient_policy);
         let strategy_span = tracing::info_span!(
             "bn.strategy.best",
@@ -3034,7 +3118,7 @@ struct BlockDutyChecks {
     fee_recipient: Option<[u8; 20]>,
     consensus_version: ForkName,
     shape: ShapeConstraint,
-    /// `None` compares raw wei. `Some` scales a blinded block and leaves a local
+    /// `None` compares raw wei. `Some` scales a builder block and leaves a local
     /// block raw. The produce argument overwrites the `None` from [`checks_from_duty`].
     builder_boost_factor: Option<u64>,
 }
@@ -3161,8 +3245,11 @@ fn hard_reject_reason(
         return Some(HardReject::Fork);
     }
     // The blinded flag is a header. A wrong shape is rejected before the body
-    // is read, so an unreadable body cannot hide it.
-    if !checks.shape.allows_blinded_flag(block.is_blinded) {
+    // is read, so an unreadable body cannot hide it. The Gloas shape is the bid,
+    // and `check_preparable` reads it.
+    if checks.consensus_version < ForkName::Gloas
+        && !checks.shape.allows_blinded_flag(block.is_blinded)
+    {
         return Some(HardReject::Shape);
     }
     let Some(fields) = duty_fields(block) else {
@@ -3188,12 +3275,11 @@ fn hard_reject_reason(
     if fee_is_hard_reject(block, checks, &fields, policy) {
         return Some(HardReject::Fee);
     }
-    if beacon::prepare_check::check_preparable(block, checks.consensus_version, checks.shape)
-        .is_err()
-    {
-        return Some(HardReject::Prepare);
+    match beacon::check_preparable(block, checks.consensus_version, checks.shape) {
+        Ok(_) => None,
+        Err(beacon::PrepareReject::Shape) => Some(HardReject::Shape),
+        Err(_) => Some(HardReject::Prepare),
     }
-    None
 }
 
 /// Unreadable, missing, or policy-rejected fee.
@@ -3281,9 +3367,9 @@ fn parent_rank(block: &ProduceBlockResponse, checks: &BlockDutyChecks) -> u8 {
 /// The primary parent outranks the re-org parent. Within that class, a
 /// fee-preferred block outranks a penalized one regardless of value. Within
 /// the same fee class, the boosted value decides. A local block uses its raw
-/// wei. A blinded block uses `value * boost / 100` when a boost is present.
-/// Boost `u64::MAX` ranks any blinded block above any local block. Boost 0
-/// ranks any local block above any blinded block. No boost compares raw wei.
+/// wei. A builder block uses `value * boost / 100` when a boost is present.
+/// Boost `u64::MAX` ranks any builder block above any local block. Boost 0
+/// ranks any local block above any builder block. No boost compares raw wei.
 /// A missing or unparsable header contributes 0, and the scaled value saturates.
 fn candidate_ranks_above(
     left: &ProduceBlockResponse,
@@ -3302,8 +3388,12 @@ fn candidate_ranks_above(
             (true, true) | (false, false) => {}
         }
     }
-    let boost = checks.and_then(|checks| checks.builder_boost_factor);
-    boosted_ranks_above(boosted_rank(left, boost), boosted_rank(right, boost))
+    boosted_ranks_above(boosted_rank(left, checks), boosted_rank(right, checks))
+}
+
+/// A blinded block, or a Gloas block that has no payload envelope.
+fn is_builder_block(block: &ProduceBlockResponse, checks: &BlockDutyChecks) -> bool {
+    block.is_blinded || (checks.consensus_version >= ForkName::Gloas && !block.payload_included)
 }
 
 /// Where a block sits once the builder boost has been applied.
@@ -3318,9 +3408,12 @@ enum BoostedRank {
     BuilderFirst(u128),
 }
 
-fn boosted_rank(block: &ProduceBlockResponse, boost: Option<u64>) -> BoostedRank {
+fn boosted_rank(block: &ProduceBlockResponse, checks: Option<&BlockDutyChecks>) -> BoostedRank {
     let raw = block_value(block);
-    let Some(boost) = boost.filter(|_| block.is_blinded) else {
+    let boost = checks
+        .filter(|checks| is_builder_block(block, checks))
+        .and_then(|checks| checks.builder_boost_factor);
+    let Some(boost) = boost else {
         return BoostedRank::Scaled(raw);
     };
     if boost == u64::MAX {
@@ -3389,8 +3482,13 @@ fn log_produce_rejection(
     let hard = hard_reject_reason(block, checks, policy);
     let reason = hard.map(hard_reject_label).unwrap_or("fallback_parent");
     crate::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL.with_label_values(&[reason]).inc();
+    let op = if checks.consensus_version >= ForkName::Gloas {
+        "produce_block_v4"
+    } else {
+        "produce_block_v3"
+    };
     warn!(
-        op = "produce_block_v3",
+        op,
         bn_index = index,
         endpoint = %RedactedUrl(endpoint),
         reason,
@@ -3478,9 +3576,13 @@ fn duty_fields(block: &ProduceBlockResponse) -> Option<DutyFields> {
 fn decode_duty_fields(block: &ProduceBlockResponse) -> Option<DutyFields> {
     if block.is_ssz {
         let bytes = block.ssz_bytes.as_deref()?;
-        let format = ssz_produce_format(block.is_blinded, &block.consensus_version)?;
-        let (parsed, _) =
-            beacon::ssz_deser::deserialize_beacon_block_from_ssz(bytes, format).ok()?;
+        // Only a V4 response includes the payload, next to the block.
+        let parsed = if block.payload_included {
+            beacon::ssz_deser::deserialize_gloas_block_contents(bytes).ok()?.block
+        } else {
+            let format = ssz_produce_format(block.is_blinded, &block.consensus_version)?;
+            beacon::ssz_deser::deserialize_beacon_block_from_ssz(bytes, format).ok()?.0
+        };
         let fee = if block.is_blinded {
             FeeOnBlock::Unknown
         } else {
@@ -3501,8 +3603,9 @@ fn decode_duty_fields(block: &ProduceBlockResponse) -> Option<DutyFields> {
 /// Bellatrix and Capella read the payload fee at the spec offset.
 /// [`ForkName::body_layout`] stays the KZG layout and is `None` for those
 /// forks. Deneb uses the Deneb body layout. Electra and Fulu share the
-/// Electra layout. Anything else, including a body that does not decode, is
-/// [`FeeOnBlock::Invalid`] so the duty check fails closed.
+/// Electra layout. A Gloas body has no payload, so its fee is
+/// [`FeeOnBlock::Unknown`]. Anything else, including a body that does not
+/// decode, is [`FeeOnBlock::Invalid`] so the duty check fails closed.
 fn ssz_execution_fee(consensus_version: &str, body: &[u8]) -> FeeOnBlock {
     let Ok(fork) = consensus_version.parse::<ForkName>() else {
         return FeeOnBlock::Invalid;
@@ -3521,7 +3624,8 @@ fn ssz_execution_fee(consensus_version: &str, body: &[u8]) -> FeeOnBlock {
                 .ok()
                 .map(|decoded| decoded.execution_payload.fee_recipient)
         }
-        Some(eth_types::BodyForkLayout::Gloas) | None => None,
+        Some(eth_types::BodyForkLayout::Gloas) => return FeeOnBlock::Unknown,
+        None => None,
     };
     address.map_or(FeeOnBlock::Invalid, FeeOnBlock::Present)
 }
@@ -4657,7 +4761,7 @@ impl BlockProducer for BnManager {
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
     ) -> Result<ProduceBlockResponse, BeaconError> {
-        self.produce_block_v4_by(slot, randao_reveal, graffiti, builder_config, None).await
+        self.produce_block_v4_by(slot, randao_reveal, graffiti, builder_config, None, None).await
     }
 
     async fn produce_block_v4_by(
@@ -4666,17 +4770,26 @@ impl BlockProducer for BnManager {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        duty: Option<ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BeaconError> {
         let budget = self.production_budget(deadline);
+        let checks = duty.map(|duty| BlockDutyChecks {
+            builder_boost_factor: Some(builder_config.builder_boost_factor),
+            ..checks_from_duty(slot, duty)
+        });
+        let first_round = self.first_round_floor("produce_block_v4", checks.as_ref()).await;
+        let select = produce_best_select(checks, self.fee_recipient_policy);
         self.with_op_timeout(
             "produce_block_v4",
-            budget,
+            outer_produce_timeout(budget, deadline),
             self.query_failover(
                 "produce_block_v4",
                 BnRole::Proposal,
                 HealthTier::Synced,
                 budget,
+                &select,
+                first_round,
                 |c| Box::pin(c.produce_block_v4(slot, randao_reveal, graffiti, builder_config)),
             ),
         )
@@ -5629,8 +5742,12 @@ impl BlockProducer for BeaconClient {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        duty: Option<ProduceDuty>,
         _deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BeaconError> {
+        if duty.is_some() {
+            return Err(BeaconClient::unsupported_duty_aware_production());
+        }
         self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await
     }
 
@@ -6957,6 +7074,8 @@ mod tests {
                 BnRole::Proposal,
                 HealthTier::Synced,
                 Some(budget),
+                &first_ok_select(),
+                None,
                 &|_client| {
                     Box::pin(async {
                         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -7913,6 +8032,168 @@ mod tests {
         );
     }
 
+    fn first_ok_select<T>() -> BestSelect<T> {
+        BestSelect {
+            pick_best: Arc::new(|_, _| false),
+            accept: Arc::new(|_| true),
+            in_hand: Arc::new(|_| true),
+            fallback_accept: Arc::new(|_| true),
+            on_reject: Arc::new(|_, _, _| {}),
+            reject_label: Arc::new(|_| "rejected"),
+            on_chosen: Arc::new(|_, _| {}),
+            allow_fallback: false,
+        }
+    }
+
+    /// `0` is rejected, an odd value is held, and an even value is in hand.
+    fn parity_select() -> BestSelect<u32> {
+        BestSelect {
+            pick_best: Arc::new(|left, right| left > right),
+            accept: Arc::new(|value| *value != 0),
+            in_hand: Arc::new(|value| value % 2 == 0),
+            fallback_accept: Arc::new(|_| true),
+            on_reject: Arc::new(|_, _, _| {}),
+            reject_label: Arc::new(|_| "parent"),
+            on_chosen: Arc::new(|_, _| {}),
+            allow_fallback: false,
+        }
+    }
+
+    /// Sends one answer per beacon node, in order. A `None` answer never arrives.
+    async fn failover(
+        manager: &BnManager,
+        answers: Vec<Option<Result<u32, u16>>>,
+    ) -> Result<u32, BeaconError> {
+        failover_with(manager, &parity_select(), answers).await
+    }
+
+    async fn failover_with(
+        manager: &BnManager,
+        select: &BestSelect<u32>,
+        answers: Vec<Option<Result<u32, u16>>>,
+    ) -> Result<u32, BeaconError> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        manager
+            .query_failover(
+                "produce_block_v4",
+                BnRole::Proposal,
+                HealthTier::Synced,
+                Some(Duration::from_secs(4)),
+                select,
+                None,
+                |_| {
+                    let answer = answers[next.fetch_add(1, Ordering::SeqCst)];
+                    Box::pin(async move {
+                        match answer {
+                            Some(Ok(value)) => Ok(value),
+                            Some(Err(status)) => {
+                                Err(BeaconError::ApiError { status, message: "no".to_string() })
+                            }
+                            None => std::future::pending().await,
+                        }
+                    })
+                },
+            )
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failover_ranks_a_held_value_below_a_value_in_hand() {
+        let manager = manager_with_endpoints(&["a", "b", "c"]);
+        let got = failover(&manager, vec![Some(Ok(9)), Some(Ok(2)), Some(Ok(4))]).await;
+        assert_eq!(got.expect("in hand"), 2, "the search stops at the first value in hand");
+        let got = failover(&manager, vec![Some(Ok(3)), Some(Ok(7)), Some(Ok(5))]).await;
+        assert_eq!(got.expect("held"), 7, "the best held value wins when none is in hand");
+    }
+
+    /// A slow beacon node cannot use the time that the held block needs.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failover_returns_a_held_value_at_the_soft_deadline() {
+        let manager = manager_with_endpoints(&["a", "b"]);
+        let start = tokio::time::Instant::now();
+        let got = failover(&manager, vec![Some(Ok(1)), None]).await;
+        assert_eq!(got.expect("held"), 1);
+        assert_eq!(start.elapsed(), Duration::from_secs(2), "half of the 4 s budget");
+    }
+
+    /// The second node is not in the first round.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failover_asks_a_fallback_node_unless_the_error_is_final() {
+        let select = BestSelect {
+            allow_fallback: true,
+            fallback_accept: Arc::new(|value| value % 2 == 0),
+            ..parity_select()
+        };
+        for (first, expected) in [
+            (Some(Ok(0)), Some(2)),
+            (Some(Err(500)), Some(2)),
+            (None, Some(2)),
+            (Some(Err(400)), None),
+        ] {
+            let manager = manager_with_endpoints(&["synced", "lagging"]);
+            set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
+            set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
+            let got = failover_with(&manager, &select, vec![first, Some(Ok(2))]).await;
+            assert_eq!(got.as_ref().ok().copied(), expected, "{first:?}: {got:?}");
+        }
+        let manager = manager_with_endpoints(&["synced", "lagging"]);
+        set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
+        set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
+        let got = failover_with(&manager, &select, vec![Some(Ok(0)), Some(Ok(3))]).await;
+        assert!(got.is_err(), "a fallback node can offer only the primary parent: {got:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failover_returns_a_held_value_after_a_later_error() {
+        let manager = manager_with_endpoints(&["a", "b"]);
+        for status in [400, 500] {
+            let got = failover(&manager, vec![Some(Ok(1)), Some(Err(status))]).await;
+            assert_eq!(got.expect("held"), 1, "status {status}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failover_drops_a_held_value_when_its_node_loses_admission() {
+        let manager = manager_with_endpoints(&["a", "b"]);
+        let got = manager
+            .query_failover(
+                "produce_block_v4",
+                BnRole::Proposal,
+                HealthTier::Synced,
+                Some(Duration::from_secs(4)),
+                &parity_select(),
+                None,
+                |client| {
+                    let first = client.endpoint().contains("//a");
+                    if !first {
+                        manager.revoke_admission(0);
+                    }
+                    Box::pin(async move {
+                        if first {
+                            return Ok(1);
+                        }
+                        Err(BeaconError::ApiError { status: 404, message: "no".to_string() })
+                    })
+                },
+            )
+            .await;
+        assert!(matches!(got, Err(BeaconError::RevokedInFlight)), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failover_names_the_rejections_when_no_value_is_accepted() {
+        for second in [Ok(0), Err(404)] {
+            let manager = manager_with_endpoints(&["a", "b"]);
+            let got = failover(&manager, vec![Some(Ok(0)), Some(second)]).await;
+            let message = got.expect_err("rejected").to_string();
+            assert!(message.contains("bn 0 parent"), "{second:?}: {message}");
+        }
+        let manager = manager_with_endpoints(&["a", "b"]);
+        let got = failover(&manager, vec![Some(Ok(0)), Some(Err(500))]).await;
+        assert!(matches!(got, Err(BeaconError::ApiError { status: 500, .. })), "{got:?}");
+        assert_eq!(manager.health_trackers().read().await[0].error_rate(), 0.0);
+    }
+
     #[test]
     fn sort_by_pick_decodes_each_candidate_once() {
         let parent = [0xabu8; 32];
@@ -8073,7 +8354,8 @@ mod tests {
     #[tokio::test]
     async fn first_round_keeps_a_healthy_node_whose_sync_has_not_been_polled() {
         let manager = manager_with_endpoints(&["only"]);
-        let floor = manager.first_round_floor(Some(&duty_without_parent())).await;
+        let floor =
+            manager.first_round_floor("produce_block_v3", Some(&duty_without_parent())).await;
         assert_eq!(floor, Some(vec![0]));
     }
 
@@ -8083,7 +8365,8 @@ mod tests {
     async fn first_round_asks_an_unpolled_node_when_every_measured_peer_is_below_the_floor() {
         let manager = manager_with_endpoints(&["large", "fresh"]);
         set_sync(&manager, 0, BnSyncStatus::Syncing, 17).await;
-        let floor = manager.first_round_floor(Some(&duty_without_parent())).await;
+        let floor =
+            manager.first_round_floor("produce_block_v3", Some(&duty_without_parent())).await;
         assert_eq!(floor, Some(vec![1]));
     }
 
@@ -8092,7 +8375,8 @@ mod tests {
     async fn first_round_skips_a_measured_large_lag_node_when_the_parent_is_unknown() {
         let manager = manager_with_endpoints(&["large"]);
         set_sync(&manager, 0, BnSyncStatus::Syncing, 17).await;
-        let floor = manager.first_round_floor(Some(&duty_without_parent())).await;
+        let floor =
+            manager.first_round_floor("produce_block_v3", Some(&duty_without_parent())).await;
         assert_eq!(floor, Some(Vec::new()));
     }
 
@@ -8885,8 +9169,8 @@ mod tests {
         }
     }
 
-    /// A missing fee recipient is preferred only before Bellatrix. From
-    /// Bellatrix on a full block with no fee is a hard reject.
+    /// A missing fee recipient is a hard reject from Bellatrix to Fulu. The
+    /// other forks have no payload in the block.
     #[test]
     fn missing_fee_recipient_is_rejected_from_bellatrix() {
         let parent = [0xabu8; 32];
@@ -8910,7 +9194,7 @@ mod tests {
             (ForkName::Deneb, "deneb", false),
             (ForkName::Electra, "electra", false),
             (ForkName::Fulu, "fulu", false),
-            (ForkName::Gloas, "gloas", false),
+            (ForkName::Gloas, "gloas", true),
         ] {
             let checks = BlockDutyChecks { consensus_version: fork, ..base };
             let mut block = without_fee(duty_response("1", 1, 7, parent, None));
@@ -10228,6 +10512,8 @@ mod tests {
                     BnRole::Proposal,
                     HealthTier::Synced,
                     Some(hang),
+                    &first_ok_select(),
+                    None,
                     move |c| {
                         let ep = c.endpoint().to_string();
                         let secondary = secondary.clone();
@@ -10714,7 +11000,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + cap;
         let started = std::time::Instant::now();
         let err = manager
-            .produce_block_v4_by(1, "0x01", None, &BuilderConfig::default(), Some(deadline))
+            .produce_block_v4_by(1, "0x01", None, &BuilderConfig::default(), None, Some(deadline))
             .await
             .expect_err("produce v4");
         assert_cut_short("produce_block_v4", started, err);
@@ -12547,6 +12833,8 @@ mod tests {
                     BnRole::All,
                     HealthTier::SmallLag,
                     None,
+                    &first_ok_select(),
+                    None,
                     &genesis_op(timeouts),
                 )
                 .await
@@ -12658,6 +12946,8 @@ mod tests {
                 BnRole::All,
                 HealthTier::SmallLag,
                 Some(Duration::ZERO),
+                &first_ok_select(),
+                None,
                 &|c| Box::pin(c.get_genesis()),
             )
             .await
@@ -13162,7 +13452,15 @@ mod tests {
         let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap());
         let op = revoked_404_op::<u64>(Arc::clone(&manager));
         let err = manager
-            .query_failover_inner("get_block_header", BnRole::All, HealthTier::Unsynced, None, &op)
+            .query_failover_inner(
+                "get_block_header",
+                BnRole::All,
+                HealthTier::Unsynced,
+                None,
+                &first_ok_select(),
+                None,
+                &op,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, BeaconError::RevokedInFlight), "{err:?}");

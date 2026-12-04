@@ -276,16 +276,18 @@ pub trait BlockProducer: Send + Sync {
         builder_config: &BuilderConfig,
     ) -> Result<ProduceBlockResponse, BeaconError>;
 
-    /// [`Self::produce_block_v4`] capped at `deadline` when it is set.
+    /// [`Self::produce_block_v4`] with the duty checks, capped at `deadline`.
     ///
-    /// No default body. [`crate::BnManager`] applies `deadline` only to this
-    /// produce call. A raw client has one node and calls [`Self::produce_block_v4`].
+    /// No default body. [`crate::BnManager`] drops a block that fails `duty` and
+    /// asks the next node. It applies `deadline` only to this produce call. A raw
+    /// client has one node: it refuses a duty and ignores `deadline`.
     async fn produce_block_v4_by(
         &self,
         slot: u64,
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        duty: Option<ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BeaconError>;
 
@@ -1248,7 +1250,19 @@ mod tests {
         assert_eq!(blocks[0].response.execution_payload_value.as_deref(), Some("1000"));
     }
 
-    /// V4 has no duty argument. The raw client still calls the node.
+    #[tokio::test]
+    async fn produce_block_v4_by_refuses_a_duty() {
+        let server = wiremock::MockServer::start().await;
+        let config = beacon::BuilderConfig::default();
+        let err = raw_client(&server.uri())
+            .produce_block_v4_by(1, "0xrandao", None, &config, Some(sample_duty()), None)
+            .await
+            .expect_err("a raw client cannot apply the duty");
+        assert_duty_unsupported(err);
+        assert_no_http(&server, &server.received_requests().await.expect("requests"));
+    }
+
+    /// Without a duty, the raw client calls the node.
     #[tokio::test]
     async fn produce_block_v4_by_calls_the_node() {
         let server = wiremock::MockServer::start().await;
@@ -1262,6 +1276,7 @@ mod tests {
                 "0xrandao",
                 None,
                 &beacon::BuilderConfig::default(),
+                None,
                 Some(deadline),
             )
             .await

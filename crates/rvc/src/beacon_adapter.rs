@@ -178,10 +178,18 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        duty: Option<ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
         self.route()
-            .produce_block_v4_by(slot, randao_reveal, graffiti, builder_config, deadline)
+            .produce_block_v4_by(
+                slot,
+                randao_reveal,
+                graffiti,
+                builder_config,
+                duty.map(bn_duty),
+                deadline,
+            )
             .await
             .map_err(Into::into)
     }
@@ -381,9 +389,9 @@ mod tests {
         let config = BuilderConfig::default();
         let first = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
         let second = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
-        let _ = adapter.produce_block_v4_by(1, "0x", None, &config, Some(first)).await;
-        let _ = adapter.produce_block_v4_by(2, "0x", None, &config, Some(second)).await;
-        let _ = adapter.produce_block_v4_by(3, "0x", None, &config, None).await;
+        let _ = adapter.produce_block_v4_by(1, "0x", None, &config, None, Some(first)).await;
+        let _ = adapter.produce_block_v4_by(2, "0x", None, &config, None, Some(second)).await;
+        let _ = adapter.produce_block_v4_by(3, "0x", None, &config, None, None).await;
         let recorded = proposer.recorded_deadline();
         assert!(
             recorded.iter().all(|(kind, _)| *kind == bn_manager::RecordedProduce::V4),

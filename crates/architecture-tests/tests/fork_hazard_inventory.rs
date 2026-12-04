@@ -130,9 +130,9 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 28),
+    (Class::GeForkName, 30),
     (Class::IndexZero, 8),
-    (Class::MatchForkName, 10),
+    (Class::MatchForkName, 9),
     (Class::StringDispatch, 11),
     (Class::Entries, 9),
 ];
@@ -172,7 +172,7 @@ const INVENTORY: &[Inv] = &[
         "compute_preparable",
         Class::GeForkName,
         false,
-        "Ok(_) if slot_fork >= ForkName::Gloas => {",
+        "if slot_fork >= ForkName::Gloas {",
         Verdict::InheritIntentionally,
         "—",
     ),
@@ -229,6 +229,24 @@ const INVENTORY: &[Inv] = &[
         "if slot_fork >= ForkName::Gloas {",
         Verdict::InheritIntentionally,
         "6.4",
+    ),
+    inv(
+        "crates/bn-manager/src/manager.rs",
+        "is_builder_block",
+        Class::GeForkName,
+        false,
+        "block.is_blinded || (checks.consensus_version >= ForkName::Gloas && !block.payload_included)",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/bn-manager/src/manager.rs",
+        "log_produce_rejection",
+        Class::GeForkName,
+        false,
+        "let op = if checks.consensus_version >= ForkName::Gloas {",
+        Verdict::InheritIntentionally,
+        "—",
     ),
     inv(
         "crates/builder/src/service.rs",
@@ -492,15 +510,6 @@ const INVENTORY: &[Inv] = &[
         "match requested {",
         Verdict::InheritIntentionally,
         "RR-3.2",
-    ),
-    inv(
-        "crates/beacon/src/prepare_check.rs",
-        "compute_preparable",
-        Class::MatchForkName,
-        true,
-        "match ForkName::from_str(&response.consensus_version) {",
-        Verdict::InheritIntentionally,
-        "—",
     ),
     inv(
         "crates/beacon/src/prepare_check.rs",

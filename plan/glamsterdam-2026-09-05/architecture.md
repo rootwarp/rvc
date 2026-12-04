@@ -157,7 +157,7 @@ submission path, or the signature covers data the network never sees.
 | **`rvc-spec-vectors`** (new, dev) | Vector fetch/parse, `spec_kat.rs` codegen, `ssz_static` runner | KAT-first policy unmet |
 | `crypto` | Four domains (`PTC_ATTESTER`, `PROPOSER_PREFERENCES`, `BUILDER_REQUEST_AUTH`; `BEACON_BUILDER` gains its single self-build arm) + uniqueness rows; `DutyRef::{PtcAttestation, ProposerPreferences, BuilderRequestAuth, AggregateAndProofRoot, ExecutionPayloadEnvelopeRoot}`; PTC epoch rule; exit-cap re-verification | Wrong domain ⇒ slashing |
 | `beacon` | ptc duties, `payload_attestation_data` (204 ⇒ no duty), `pool/payload_attestations` (POST), `proposer_preferences`, `builder_preferences` (`BuilderPreferencesEntry[]` with signed request auth, D21), proposer-duties v2 **at Gloas only** and node-version v2 with v1 fallback (D25), `POST /eth/v4/validator/blocks/{slot}` + required `BuilderConfig` returning `BeaconBlock` **or** `BlockContents`, `POST /eth/v1/beacon/execution_payload_envelopes` with `Eth-Blob-Data-Included: true` (D20), `Eth-Builder-Url` echo; `Eth-Consensus-Version` required on requests and **fail-closed** on responses (`client.rs:433`, `:554` fail open today) | Misparsed fork ⇒ wrong container signed |
-| `bn-manager` | Per-endpoint health on unrecognised fork or missing `/eth/v4`; block production is a **sequential failover** class (retry on connect/timeout/5xx, never after a 2xx) and **sign + publish** is the single-flight, slashing-DB-gated boundary (ADR-008 as amended, D29) | Silent degrade; missed proposal on a single slow BN |
+| `bn-manager` | Per-endpoint health on unrecognised fork or missing `/eth/v4`; block production is a **sequential failover** class (retry on connect/timeout/5xx, or when a block fails the duty checks (#731)) and **sign + publish** is the single-flight, slashing-DB-gated boundary (ADR-008 as amended, D29) | Silent degrade; missed proposal on a single slow BN |
 | `duty-tracker` | `PtcDuty {pubkey, validator_index, slot}` on the existing duty contract, reorg-checked by re-fetching the duties endpoint and comparing `dependent_root` (no `head_v2` SSE event exists — the check mirrors the proposer path); no PTC aggregation duty | Missed PTC duty |
 | `rvc::orchestrator` | Gate EIP-7549 index zeroing to `Electra..Gloas` (both sites); PTC + preferences duty flows; aggregate root via `rvc-gloas` | Payload status destroyed ⇒ on-chain slashable |
 | `signer-server`, `remote-signer-client`, `web3signer-wire` | `PlanInput`/`NonSlashableOp` arms for PTC, preferences, request auth and the self-build envelope; `{version,data}` wrapper; fail closed on type **and** version; 400 stays transient. **Gloas block and aggregate over the HTTP wire are deferred (D19)** and rejected with a typed error | Key poisoning or wrong-domain signature |
@@ -369,7 +369,8 @@ BN produced them. A single slow BN must not become a missed proposal. *Consequen
 gains a **sequential** `query_failover` for `produce_block_v4` (health-ordered, one in-flight, retry on
 connect error / timeout / 5xx, never after a 2xx or a signer call; no parallel fan-out, so builders
 see at most one authenticated bid request per BN tried), an explicit single-flight class for sign +
-publish, and per-endpoint capability health.
+publish, and per-endpoint capability health. **Amended (#731):** a 2xx block that fails the duty checks
+is dropped unsigned, and production goes to the next BN. A 2xx that the client cannot read stays final.
 
 **ADR-010 · The self-build execution payload envelope is VC-signed · Accepted (D20).** *Rationale:*
 `verify_execution_payload_envelope_signature` expects the **proposer's** key when

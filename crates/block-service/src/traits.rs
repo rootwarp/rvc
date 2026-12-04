@@ -108,7 +108,8 @@ pub trait BeaconBlockClient: Send + Sync {
         builder_config: &BuilderConfig,
     ) -> Result<ProduceBlockResponse, BlockServiceError>;
 
-    /// [`Self::produce_block_v4`] capped at `deadline` for this call only.
+    /// [`Self::produce_block_v4`] with the duty checks, capped at `deadline` for
+    /// this call only.
     ///
     /// No default body.
     async fn produce_block_v4_by(
@@ -117,6 +118,7 @@ pub trait BeaconBlockClient: Send + Sync {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
+        duty: Option<ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BlockServiceError>;
 
@@ -341,6 +343,7 @@ impl BeaconBlockClient for BareClient {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &crate::BuilderConfig,
+        _duty: Option<crate::ProduceDuty>,
         _deadline: Option<tokio::time::Instant>,
     ) -> Result<crate::ProduceBlockResponse, crate::BlockServiceError> {
         self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await

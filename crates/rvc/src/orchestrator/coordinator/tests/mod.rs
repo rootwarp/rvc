@@ -381,6 +381,7 @@ impl BeaconBlockClient for MockBlockBeacon {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &block_service::BuilderConfig,
+        _duty: Option<block_service::ProduceDuty>,
         _deadline: Option<tokio::time::Instant>,
     ) -> Result<block_service::ProduceBlockResponse, block_service::BlockServiceError> {
         self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await
@@ -525,6 +526,7 @@ impl BeaconBlockClient for BadProposerBlockBeacon {
         randao_reveal: &str,
         graffiti: Option<&str>,
         builder_config: &block_service::BuilderConfig,
+        _duty: Option<block_service::ProduceDuty>,
         _deadline: Option<tokio::time::Instant>,
     ) -> Result<block_service::ProduceBlockResponse, block_service::BlockServiceError> {
         self.produce_block_v4(slot, randao_reveal, graffiti, builder_config).await

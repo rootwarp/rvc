@@ -1,4 +1,4 @@
-//! Shared pre-sign check for one pre-Gloas produce candidate.
+//! Shared pre-sign check for one produce candidate.
 //!
 //! bn-manager ranks with this. block-service builds the header from the same
 //! [`Prepared`] value. A failure does not close the soft window and is not signed.
@@ -14,7 +14,7 @@ use eth_types::{
 
 use crate::shape::ShapeConstraint;
 use crate::ssz_deser::{self, SszBlockFormat};
-use crate::types::ProduceBlockResponse;
+use crate::types::{GloasBlockContents, ProduceBlockResponse, ProduceBlockV4Body, WireBody};
 use crate::BeaconError;
 
 /// One KZG proof on the SSZ wire.
@@ -76,6 +76,27 @@ pub enum PreparedKind {
     JsonBlinded(BlindedBeaconBlock),
     SszFull { block: BeaconBlock, block_ssz: Vec<u8>, kzg_proofs: Vec<u8>, blobs: Vec<u8> },
     SszBlinded { block: BlindedBeaconBlock, ssz: Vec<u8> },
+    Gloas(GloasPrepared),
+}
+
+/// A Gloas block whose bid, and envelope for a self-build, belong to it.
+#[derive(Debug, Clone)]
+pub struct GloasPrepared {
+    pub block: BeaconBlock,
+    /// `None` when the beacon node answered in JSON.
+    pub block_ssz: Option<Vec<u8>>,
+    /// `Some` only for a self-build bid.
+    pub envelope: Option<GloasEnvelope>,
+}
+
+/// The execution payload envelope that the proposer signs after the block.
+#[derive(Debug, Clone)]
+pub struct GloasEnvelope {
+    pub body: WireBody,
+    pub blobs: WireBody,
+    pub kzg_proofs: WireBody,
+    /// Hash tree root of the unsigned envelope.
+    pub root: [u8; 32],
 }
 
 /// Why a candidate is not signed.
@@ -87,7 +108,7 @@ pub enum PrepareReject {
     /// `Eth-Consensus-Version` is not the slot fork. `got` is the header text.
     #[error("consensus version {got} != {expected}")]
     ConsensusVersion { expected: String, got: String },
-    /// [`ShapeConstraint`] rejects the blinded flag.
+    /// [`ShapeConstraint`] rejects the blinded flag, or the Gloas bid.
     #[error("shape")]
     Shape,
     /// SSZ format has no named arm for this version.
@@ -96,6 +117,9 @@ pub enum PrepareReject {
     /// Decode, layout, root, or KZG cardinality.
     #[error("{0}")]
     Parse(String),
+    /// A Gloas body or envelope that does not decode.
+    #[error(transparent)]
+    Gloas(#[from] rvc_gloas::GloasError),
 }
 
 /// Decode `response` under `slot_fork` and `shape`.
@@ -106,8 +130,8 @@ pub enum PrepareReject {
 /// # Errors
 ///
 /// Blinded at Gloas, a version that is not `slot_fork`, a shape the constraint
-/// rejects, or a body that cannot be rooted. A Gloas `slot_fork` is
-/// [`PrepareReject::Parse`]: this is the pre-Gloas path.
+/// rejects, or a body that cannot be rooted. From Gloas, also a bid or an
+/// envelope that does not belong to the block.
 pub fn check_preparable(
     response: &ProduceBlockResponse,
     slot_fork: ForkName,
@@ -144,13 +168,7 @@ fn compute_preparable(
         return Err(PrepareReject::BlindedAtGloas);
     }
     match ForkName::from_str(&response.consensus_version) {
-        Ok(got) if got == slot_fork && slot_fork < ForkName::Gloas => {}
-        Ok(_) if slot_fork >= ForkName::Gloas => {
-            return Err(PrepareReject::Parse(format!(
-                "full block body is unsupported for consensus version {}",
-                slot_fork.as_ref()
-            )));
-        }
+        Ok(got) if got == slot_fork => {}
         Ok(got) => {
             return Err(PrepareReject::ConsensusVersion {
                 expected: slot_fork.as_ref().to_string(),
@@ -164,6 +182,9 @@ fn compute_preparable(
             });
         }
     }
+    if slot_fork >= ForkName::Gloas {
+        return prepare_gloas(response, shape);
+    }
     if !shape.allows_blinded_flag(response.is_blinded) {
         return Err(PrepareReject::Shape);
     }
@@ -173,6 +194,128 @@ fn compute_preparable(
         prepare_blinded_json(response)
     } else {
         prepare_full_json(response)
+    }
+}
+
+/// The shape is the bid `builder_index`: a Gloas block has no blinded form.
+fn prepare_gloas(
+    response: &ProduceBlockResponse,
+    shape: ShapeConstraint,
+) -> Result<Prepared, PrepareReject> {
+    let (block, block_ssz, envelope) = match response.decode_v4_body().map_err(parse_err)? {
+        ProduceBlockV4Body::BeaconBlock { block, block_ssz } => (block, block_ssz, None),
+        ProduceBlockV4Body::BlockContents(GloasBlockContents {
+            block,
+            block_ssz,
+            execution_payload_envelope,
+            kzg_proofs,
+            blobs,
+        }) => (block, block_ssz, Some((execution_payload_envelope, blobs, kzg_proofs))),
+    };
+    let bid = rvc_gloas::gloas_bid_binding(&block.body)?;
+    if !shape.allows_builder_index(bid.builder_index) {
+        return Err(PrepareReject::Shape);
+    }
+    if envelope.is_some() && response.builder_url.is_some() {
+        return Err(PrepareReject::Parse(
+            "BlockContents must not include Eth-Builder-Url".to_string(),
+        ));
+    }
+    let self_build = bid.builder_index == rvc_gloas::BUILDER_INDEX_SELF_BUILD;
+    if envelope.is_some() != self_build {
+        return Err(PrepareReject::Parse(if self_build {
+            "self-build bid requires an execution payload envelope".to_string()
+        } else {
+            "execution payload envelope requires a self-build bid".to_string()
+        }));
+    }
+    if bid.slot != block.slot {
+        return Err(PrepareReject::Parse(format!(
+            "bid slot {} does not match block slot {}",
+            bid.slot, block.slot
+        )));
+    }
+    require_root(
+        "bid parent_block_root",
+        bid.parent_block_root,
+        "block parent",
+        block.parent_root,
+    )?;
+    let header = rvc_gloas::HeaderFields {
+        slot: block.slot,
+        proposer_index: block.proposer_index,
+        parent_root: block.parent_root,
+        state_root: block.state_root,
+    };
+    let block_root = rvc_gloas::gloas_block_root(&header, &block.body)?;
+    let envelope = envelope
+        .map(|(body, blobs, kzg_proofs)| {
+            let root = bound_envelope_root(&body, bid.builder_index, block_root, &block)?;
+            Ok::<_, PrepareReject>(GloasEnvelope { body, blobs, kzg_proofs, root })
+        })
+        .transpose()?;
+    Ok(Prepared {
+        block_root,
+        kind: PreparedKind::Gloas(GloasPrepared { block, block_ssz, envelope }),
+    })
+}
+
+/// Root of an envelope that belongs to `block`.
+fn bound_envelope_root(
+    body: &WireBody,
+    builder_index: u64,
+    block_root: [u8; 32],
+    block: &BeaconBlock,
+) -> Result<[u8; 32], PrepareReject> {
+    let ssz = envelope_ssz(body)?;
+    let binding = rvc_gloas::gloas_envelope_binding(&ssz)?;
+    if binding.builder_index != builder_index {
+        return Err(PrepareReject::Parse(format!(
+            "self-build envelope builder_index {} does not match bid builder_index {builder_index}",
+            binding.builder_index
+        )));
+    }
+    require_root(
+        "self-build envelope beacon_block_root",
+        binding.beacon_block_root,
+        "block",
+        block_root,
+    )?;
+    require_root(
+        "self-build envelope parent_beacon_block_root",
+        binding.parent_beacon_block_root,
+        "block parent",
+        block.parent_root,
+    )?;
+    Ok(rvc_gloas::gloas_execution_payload_envelope_root(&ssz)?)
+}
+
+fn require_root(
+    field: &str,
+    got: [u8; 32],
+    expected_name: &str,
+    expected: [u8; 32],
+) -> Result<(), PrepareReject> {
+    if got == expected {
+        return Ok(());
+    }
+    Err(PrepareReject::Parse(format!(
+        "{field} 0x{} does not match {expected_name} root 0x{}",
+        hex::encode(got),
+        hex::encode(expected)
+    )))
+}
+
+/// The envelope root needs SSZ. JSON is accepted only as hex-encoded SSZ.
+fn envelope_ssz(body: &WireBody) -> Result<Vec<u8>, PrepareReject> {
+    let not_ssz = "JSON execution payload envelope is not island SSZ";
+    match body {
+        WireBody::Ssz(bytes) => Ok(bytes.clone()),
+        WireBody::Json(serde_json::Value::String(text)) => {
+            hex::decode(text.strip_prefix("0x").unwrap_or(text))
+                .map_err(|err| PrepareReject::Parse(format!("{not_ssz}: {err}")))
+        }
+        WireBody::Json(_) => Err(PrepareReject::Parse(not_ssz.to_string())),
     }
 }
 
@@ -521,5 +664,125 @@ mod tests {
         assert!(check_ssz(blinded_ssz, "deneb", true, ForkName::Deneb).is_ok());
         let gloas = check(serde_json::Value::Null, "gloas", true, ForkName::Gloas);
         assert!(matches!(gloas, Err(PrepareReject::BlindedAtGloas)));
+    }
+
+    const PARENT: [u8; 32] = [0x11; 32];
+
+    /// A Gloas V4 response from the consensus-spec body and envelope vectors.
+    struct Gloas {
+        builder_index: u64,
+        bid_slot: u64,
+        bid_parent: [u8; 32],
+        envelope: Option<(u64, [u8; 32])>,
+        envelope_root: Option<[u8; 32]>,
+        builder_url: Option<String>,
+    }
+
+    impl Gloas {
+        fn self_build() -> Self {
+            Self {
+                builder_index: u64::MAX,
+                bid_slot: 7,
+                bid_parent: PARENT,
+                envelope: Some((u64::MAX, PARENT)),
+                envelope_root: None,
+                builder_url: None,
+            }
+        }
+
+        fn builder_win() -> Self {
+            Self { builder_index: 1, envelope: None, ..Self::self_build() }
+        }
+
+        fn response(self) -> ProduceBlockResponse {
+            let spec = |text: &str| hex::decode(text).expect("spec hex");
+            let body = rvc_gloas::body_with_bid_binding(
+                &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ),
+                self.builder_index,
+                self.bid_slot,
+                self.bid_parent,
+            )
+            .expect("spec body");
+            let block = serde_json::json!({
+                "slot": "7",
+                "proposer_index": "42",
+                "parent_root": hex32("11"),
+                "state_root": hex32("22"),
+                "body": format!("0x{}", hex::encode(&body)),
+            });
+            let header = rvc_gloas::HeaderFields {
+                slot: 7,
+                proposer_index: 42,
+                parent_root: PARENT,
+                state_root: [0x22; 32],
+            };
+            let root = rvc_gloas::gloas_block_root(&header, &body).expect("block root");
+            let data = match self.envelope {
+                None => block,
+                Some((index, parent)) => {
+                    let envelope = rvc_gloas::envelope_with_binding(
+                        &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ),
+                        index,
+                        self.envelope_root.unwrap_or(root),
+                        parent,
+                    )
+                    .expect("spec envelope");
+                    serde_json::json!({
+                        "block": block,
+                        "execution_payload_envelope": format!("0x{}", hex::encode(envelope)),
+                        "kzg_proofs": ["0xaa"],
+                        "blobs": ["0xbb"],
+                    })
+                }
+            };
+            let mut out = response(data, "gloas", false, None);
+            out.payload_included = self.envelope.is_some();
+            out.builder_url = self.builder_url;
+            out
+        }
+
+        fn check(self, shape: ShapeConstraint) -> Result<Prepared, PrepareReject> {
+            check_preparable(&self.response(), ForkName::Gloas, shape)
+        }
+    }
+
+    #[test]
+    fn gloas_prepares_a_self_build_and_a_builder_win() {
+        use ShapeConstraint::{Any, BlindedOnly, LocalOnly};
+        for shape in [Any, LocalOnly] {
+            let prepared = Gloas::self_build().check(shape).expect("self-build");
+            let PreparedKind::Gloas(gloas) = prepared.kind else { panic!("gloas kind") };
+            assert_eq!((gloas.block.slot, gloas.block.parent_root), (7, PARENT));
+            assert!(gloas.envelope.is_some(), "{shape:?}");
+        }
+        for shape in [Any, BlindedOnly] {
+            let prepared = Gloas::builder_win().check(shape).expect("builder win");
+            let PreparedKind::Gloas(gloas) = prepared.kind else { panic!("gloas kind") };
+            assert!(gloas.envelope.is_none(), "{shape:?}");
+        }
+        assert_eq!(Gloas::self_build().check(BlindedOnly).unwrap_err(), PrepareReject::Shape);
+        assert_eq!(Gloas::builder_win().check(LocalOnly).unwrap_err(), PrepareReject::Shape);
+    }
+
+    #[test]
+    fn gloas_rejects_a_bid_or_an_envelope_of_another_block() {
+        let self_build = Gloas::self_build;
+        let rows = [
+            (Gloas { bid_slot: 8, ..self_build() }, "bid slot 8 does not match"),
+            (Gloas { bid_parent: [9; 32], ..self_build() }, "bid parent_block_root"),
+            (Gloas { envelope: None, ..self_build() }, "requires an execution payload envelope"),
+            (Gloas { builder_index: 1, ..self_build() }, "requires a self-build bid"),
+            (Gloas { envelope: Some((1, PARENT)), ..self_build() }, "envelope builder_index 1"),
+            (
+                Gloas { envelope: Some((u64::MAX, [9; 32])), ..self_build() },
+                "envelope parent_beacon_block_root",
+            ),
+            (Gloas { envelope_root: Some([9; 32]), ..self_build() }, "envelope beacon_block_root"),
+            (Gloas { builder_url: Some("https://b".into()), ..self_build() }, "Eth-Builder-Url"),
+        ];
+        for (gloas, reason) in rows {
+            let err = gloas.check(ShapeConstraint::Any).expect_err(reason);
+            assert!(err.to_string().contains(reason), "{reason}: {err}");
+        }
     }
 }
