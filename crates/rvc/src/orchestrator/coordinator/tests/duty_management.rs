@@ -1845,7 +1845,7 @@ type SignedBlocks = Arc<std::sync::Mutex<Vec<eth_types::SignedBeaconBlock>>>;
 
 /// Answers `produce_block_v3` with a Deneb block for validator 7 whose
 /// execution payload pays `default_fee`, and records each signed block
-/// `publish_block` receives. It stands for a beacon node behind the default
+/// `publish_block_contents` receives. It stands for a beacon node behind the default
 /// `FeeRecipientPolicy::Sign`, which hands a readable mismatch to the signer.
 struct DefaultFeeBlockBeacon {
     default_fee: [u8; 20],
@@ -1870,8 +1870,7 @@ impl BeaconBlockClient for DefaultFeeBlockBeacon {
         block.proposer_index = 7;
         block.body = body.as_ssz_bytes();
         Ok(ProduceBlockResponse {
-            data: serde_json::to_value(&block)
-                .map_err(|e| block_service::BlockServiceError::Parse(e.to_string()))?,
+            data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
             is_blinded: false,
             consensus_version: "deneb".to_string(),
             execution_payload_value: Some("1".to_string()),
@@ -1896,11 +1895,35 @@ impl BeaconBlockClient for DefaultFeeBlockBeacon {
 
     async fn publish_block(
         &self,
-        signed_block: &eth_types::SignedBeaconBlock,
+        _signed_block: &eth_types::SignedBeaconBlock,
         _consensus_version: &str,
         _builder_url: Option<&str>,
     ) -> Result<(), block_service::BlockServiceError> {
-        self.published.lock().expect("published blocks").push(signed_block.clone());
+        Err(block_service::BlockServiceError::Beacon("bare publish not expected".into()))
+    }
+
+    async fn publish_block_contents(
+        &self,
+        contents: &eth_types::SignedBlockContentsJson,
+        _consensus_version: &str,
+        _builder_url: Option<&str>,
+    ) -> Result<(), block_service::BlockServiceError> {
+        let signed = &contents.signed_block;
+        let body = eth_types::block_body_json::decode(
+            &signed.message.body,
+            eth_types::BodyForkLayout::Deneb,
+        )
+        .map_err(|err| block_service::BlockServiceError::Parse(err.to_string()))?;
+        self.published.lock().expect("published blocks").push(eth_types::SignedBeaconBlock {
+            message: eth_types::BeaconBlock {
+                slot: signed.message.slot,
+                proposer_index: signed.message.proposer_index,
+                parent_root: signed.message.parent_root,
+                state_root: signed.message.state_root,
+                body,
+            },
+            signature: signed.signature.clone(),
+        });
         Ok(())
     }
 

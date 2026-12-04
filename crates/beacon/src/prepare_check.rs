@@ -178,8 +178,19 @@ fn compute_preparable(
 
 fn prepare_full_json(response: &ProduceBlockResponse) -> Result<Prepared, PrepareReject> {
     let contents = response.parse_full_block().map_err(parse_err)?;
-    if let BlockContents::BlockAndBlobs { ref kzg_proofs, ref blobs, .. } = contents {
-        check_kzg_lens(&response.consensus_version, kzg_proofs.len(), blobs.len())?;
+    match &contents {
+        BlockContents::BlockAndBlobs { kzg_proofs, blobs, .. } => {
+            check_kzg_lens(&response.consensus_version, kzg_proofs.len(), blobs.len())?;
+        }
+        // A fork with a full-body layout publishes `SignedBlockContents`. A bare
+        // block has no proofs or blobs for it. Other forks fail in `full_root`.
+        BlockContents::Block(_) if body_fork_layout(&response.consensus_version).is_some() => {
+            return Err(PrepareReject::Parse(format!(
+                "bare JSON block for consensus version {}: expected block, kzg_proofs and blobs",
+                response.consensus_version
+            )));
+        }
+        BlockContents::Block(_) => {}
     }
     let block = contents.block().clone();
     let root = full_root(&block, &response.consensus_version)?;
@@ -433,13 +444,24 @@ mod tests {
         let extra = check(deneb_contents(2, 1), "deneb", false, ForkName::Deneb).unwrap_err();
         assert!(extra.to_string().contains("kzg proof cardinality"), "{extra}");
 
-        let electra = serde_json::json!(format!(
+        let electra_hex = serde_json::json!(format!(
             "0x{}",
             hex::encode(eth_types::external_vector_electra_body().as_ssz_bytes())
         ));
-        let short = check(contents(electra.clone(), 1, 1), "fulu", false, ForkName::Fulu);
+        let short = check(contents(electra_hex.clone(), 1, 1), "fulu", false, ForkName::Fulu);
         assert!(short.unwrap_err().to_string().contains("expected 128"));
-        assert!(check(contents(electra, 128, 1), "fulu", false, ForkName::Fulu).is_ok());
+        assert!(check(contents(electra_hex.clone(), 128, 1), "fulu", false, ForkName::Fulu).is_ok());
+
+        let deneb = deneb_contents(0, 0)["block"].clone();
+        let fulu = contents(electra_hex.clone(), 0, 0)["block"].clone();
+        for (block, version, fork) in [
+            (deneb, "deneb", ForkName::Deneb),
+            (fulu.clone(), "electra", ForkName::Electra),
+            (fulu, "fulu", ForkName::Fulu),
+        ] {
+            let bare = check(block, version, false, fork).unwrap_err();
+            assert!(bare.to_string().contains("bare JSON block"), "{version}: {bare}");
+        }
 
         let mut hybrid = deneb_contents(0, 0);
         let slot = hybrid["block"]["slot"].clone();

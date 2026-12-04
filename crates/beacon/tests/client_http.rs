@@ -3425,34 +3425,41 @@ async fn test_publish_execution_payload_envelope_400_and_503_typed() {
     );
 }
 
+/// The posted body is the Beacon-API object of the block that was signed.
 #[tokio::test]
-async fn test_publish_block() {
-    let mock_server = MockServer::start().await;
+async fn publish_block_posts_the_object_body_that_was_signed() {
+    for (version, layout, message) in [
+        ("deneb", BodyForkLayout::Deneb, eth_types::external_vector_deneb_block()),
+        ("electra", BodyForkLayout::Electra, eth_types::external_vector_electra_block()),
+        ("fulu", BodyForkLayout::Electra, eth_types::external_vector_electra_block()),
+    ] {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/eth/v2/beacon/blocks"))
+            .and(wiremock::matchers::header("Eth-Consensus-Version", version))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+        let signed = eth_types::SignedBeaconBlock { message, signature: vec![0xaa; 96] };
 
-    let signed_block = serde_json::json!({
-        "message": {
-            "slot": "100",
-            "proposer_index": "42",
-            "parent_root": "0x0101010101010101010101010101010101010101010101010101010101010101",
-            "state_root": "0x0202020202020202020202020202020202020202020202020202020202020202",
-            "body": "0xdead"
-        },
-        "signature": "0xaabbcc"
-    });
+        client.publish_block(&signed, version, None).await.unwrap();
 
-    Mock::given(method("POST"))
-        .and(path("/eth/v2/beacon/blocks"))
-        .and(body_json(&signed_block))
-        .and(wiremock::matchers::header("Eth-Consensus-Version", "deneb"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+        let requests = mock_server.received_requests().await.unwrap();
+        let posted: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let body = &posted["message"]["body"];
+        assert!(body.is_object(), "{version}: {body}");
+        let decoded = eth_types::block_body_json::decode(body, layout).expect(version);
+        assert_eq!(decoded, signed.message.body, "{version}");
+    }
+}
 
-    let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
-
-    client.publish_block(&signed_block, "deneb", None).await.unwrap();
+fn signed_deneb_block() -> eth_types::SignedBeaconBlock {
+    eth_types::SignedBeaconBlock {
+        message: eth_types::external_vector_deneb_block(),
+        signature: vec![0xaa; 96],
+    }
 }
 
 fn publish_builder_url_header(request: &wiremock::Request) -> Option<&str> {
@@ -3516,7 +3523,7 @@ async fn test_publish_block_echoes_builder_url_from_produce_response() {
     let mock_server = MockServer::start().await;
     let slot = 200u64;
     let builder = "https://builder.example.com/v1?cluster=a";
-    let signed_block = serde_json::json!({"message": {}});
+    let signed_block = signed_deneb_block();
 
     Mock::given(method("POST"))
         .and(path(v4_blocks_path(slot)))
@@ -3550,7 +3557,7 @@ async fn test_publish_block_echoes_builder_url_from_produce_response() {
 async fn test_publish_block_omits_builder_url_header_when_produce_omitted_it() {
     let mock_server = MockServer::start().await;
     let slot = 201u64;
-    let signed_block = serde_json::json!({"message": {}});
+    let signed_block = signed_deneb_block();
 
     Mock::given(method("POST"))
         .and(path(v4_blocks_path(slot)))
@@ -3597,7 +3604,7 @@ async fn test_publish_block_api_error() {
     let config = BeaconClientConfig::new(mock_server.uri());
     let client = BeaconClient::new(config).unwrap();
 
-    let signed_block = serde_json::json!({"message": {}});
+    let signed_block = signed_deneb_block();
     let result = client.publish_block(&signed_block, "deneb", None).await;
 
     match result {
@@ -3636,7 +3643,7 @@ async fn test_publish_blinded_block() {
     let config = BeaconClientConfig::new(mock_server.uri());
     let client = BeaconClient::new(config).unwrap();
 
-    client.publish_blinded_block(&signed_json, "deneb").await.unwrap();
+    client.publish_blinded_block(&signed, "deneb").await.unwrap();
 }
 
 #[tokio::test]
@@ -3653,7 +3660,10 @@ async fn test_publish_blinded_block_api_error() {
     let config = BeaconClientConfig::new(mock_server.uri());
     let client = BeaconClient::new(config).unwrap();
 
-    let signed_block = serde_json::json!({"message": {}});
+    let signed_block = SignedBlindedBeaconBlock {
+        message: eth_types::external_vector_deneb_blinded_block(),
+        signature: vec![0xbb; 96],
+    };
     let result = client.publish_blinded_block(&signed_block, "deneb").await;
 
     match result {
@@ -3806,7 +3816,7 @@ async fn test_publish_block_server_error_with_retry() {
         .with_initial_backoff(Duration::from_millis(1));
     let client = BeaconClient::new(config).unwrap();
 
-    let signed_block = serde_json::json!({"message": {}});
+    let signed_block = signed_deneb_block();
     client.publish_block(&signed_block, "deneb", None).await.unwrap();
 }
 

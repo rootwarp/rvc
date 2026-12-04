@@ -275,8 +275,7 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
             block.proposer_index = self.proposer_index;
             block.parent_root = self.parent;
             Ok(ProduceBlockResponse {
-                data: serde_json::to_value(&block)
-                    .map_err(|e| BlockServiceError::Parse(e.to_string()))?,
+                data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
                 is_blinded: false,
                 consensus_version: "deneb".to_string(),
                 execution_payload_value: Some("0".to_string()),
@@ -302,6 +301,16 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
         async fn publish_block(
             &self,
             _signed_block: &SignedBeaconBlock,
+            _consensus_version: &str,
+            _builder_url: Option<&str>,
+        ) -> Result<(), BlockServiceError> {
+            self.publish_called.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn publish_block_contents(
+            &self,
+            _contents: &eth_types::SignedBlockContentsJson,
             _consensus_version: &str,
             _builder_url: Option<&str>,
         ) -> Result<(), BlockServiceError> {
@@ -559,8 +568,7 @@ async fn test_successful_proposal_increments_success_outcome() {
             block.slot = slot;
             block.proposer_index = self.validator_index;
             Ok(ProduceBlockResponse {
-                data: serde_json::to_value(&block)
-                    .map_err(|e| BlockServiceError::Parse(e.to_string()))?,
+                data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
                 is_blinded: false,
                 consensus_version: "deneb".to_string(),
                 execution_payload_value: Some("0".to_string()),
@@ -586,6 +594,16 @@ async fn test_successful_proposal_increments_success_outcome() {
         async fn publish_block(
             &self,
             _signed_block: &SignedBeaconBlock,
+            _consensus_version: &str,
+            _builder_url: Option<&str>,
+        ) -> Result<(), BlockServiceError> {
+            self.published.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn publish_block_contents(
+            &self,
+            _contents: &eth_types::SignedBlockContentsJson,
             _consensus_version: &str,
             _builder_url: Option<&str>,
         ) -> Result<(), BlockServiceError> {
@@ -906,7 +924,7 @@ impl ScriptedBeacon {
             let mut block = eth_types::external_vector_deneb_block();
             block.slot = slot;
             block.proposer_index = self.index;
-            serde_json::to_value(&block)
+            Ok(serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }))
         }
         .map_err(|err| block_service::BlockServiceError::Parse(err.to_string()))?;
         Ok(block_service::ProduceBlockResponse {

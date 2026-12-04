@@ -363,7 +363,7 @@ fn deneb_block_response(
     block.proposer_index = validator_index;
     block.parent_root = [DENEB_PARENT_BYTE; 32];
     Ok(BlockProdResp {
-        data: serde_json::to_value(&block).map_err(|e| BlockServiceError::Parse(e.to_string()))?,
+        data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
         is_blinded: false,
         consensus_version: "deneb".to_string(),
         execution_payload_value: Some("0".to_string()),

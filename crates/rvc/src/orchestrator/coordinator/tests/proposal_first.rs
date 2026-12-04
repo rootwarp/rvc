@@ -58,8 +58,7 @@ impl BeaconBlockClient for RecordingBlockBeacon {
         block.slot = slot;
         block.proposer_index = self.validator_index;
         Ok(ProduceBlockResponse {
-            data: serde_json::to_value(&block)
-                .map_err(|e| BlockServiceError::Parse(e.to_string()))?,
+            data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
             is_blinded: false,
             consensus_version: "deneb".to_string(),
             execution_payload_value: Some("0".to_string()),
@@ -85,6 +84,16 @@ impl BeaconBlockClient for RecordingBlockBeacon {
     async fn publish_block(
         &self,
         _signed_block: &SignedBeaconBlock,
+        _consensus_version: &str,
+        _builder_url: Option<&str>,
+    ) -> Result<(), BlockServiceError> {
+        self.published.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn publish_block_contents(
+        &self,
+        _contents: &eth_types::SignedBlockContentsJson,
         _consensus_version: &str,
         _builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {

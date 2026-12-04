@@ -161,7 +161,7 @@ impl BeaconBlockClient for RecordingBeacon {
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
         self.v3.lock().expect("v3 mutex").push(slot);
         Ok(ProduceBlockResponse {
-            data: serde_json::to_value(&self.block).expect("block json"),
+            data: serde_json::json!({ "block": self.block, "kzg_proofs": [], "blobs": [] }),
             is_blinded: false,
             consensus_version: "fulu".to_string(),
             execution_payload_value: Some("12345".to_string()),
@@ -188,6 +188,15 @@ impl BeaconBlockClient for RecordingBeacon {
     async fn publish_block(
         &self,
         _signed_block: &SignedBeaconBlock,
+        _consensus_version: &str,
+        _builder_url: Option<&str>,
+    ) -> Result<(), BlockServiceError> {
+        Ok(())
+    }
+
+    async fn publish_block_contents(
+        &self,
+        _contents: &eth_types::SignedBlockContentsJson,
         _consensus_version: &str,
         _builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {

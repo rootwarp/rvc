@@ -527,8 +527,7 @@ impl BeaconBlockClient for TrackingBlockBeacon {
         block.proposer_index = self.validator_index;
         block.parent_root = [0x11; 32];
         Ok(BlockProdResp {
-            data: serde_json::to_value(&block)
-                .map_err(|e| BlockServiceError::Parse(e.to_string()))?,
+            data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
             is_blinded: false,
             consensus_version: "deneb".to_string(),
             execution_payload_value: Some("0".to_string()),
@@ -558,6 +557,19 @@ impl BeaconBlockClient for TrackingBlockBeacon {
         _builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {
         self.published_slots.lock().expect("published_slots lock").push(signed_block.message.slot);
+        Ok(())
+    }
+
+    async fn publish_block_contents(
+        &self,
+        contents: &eth_types::SignedBlockContentsJson,
+        _consensus_version: &str,
+        _builder_url: Option<&str>,
+    ) -> Result<(), BlockServiceError> {
+        self.published_slots
+            .lock()
+            .expect("published_slots lock")
+            .push(contents.signed_block.message.slot);
         Ok(())
     }
 

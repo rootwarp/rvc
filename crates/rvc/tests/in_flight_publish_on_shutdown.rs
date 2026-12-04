@@ -92,8 +92,7 @@ impl BeaconBlockClient for BarrierBlockBeacon {
         block.slot = slot;
         block.proposer_index = self.validator_index;
         Ok(BlockProdResp {
-            data: serde_json::to_value(&block)
-                .map_err(|e| BlockServiceError::Parse(e.to_string()))?,
+            data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
             is_blinded: false,
             consensus_version: "deneb".to_string(),
             execution_payload_value: Some("0".to_string()),
@@ -123,6 +122,25 @@ impl BeaconBlockClient for BarrierBlockBeacon {
         _builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {
         let _ = signed_block;
+        self.entered.store(true, Ordering::SeqCst);
+        if self.hold.load(Ordering::SeqCst) {
+            // Hold ~1 s of wall time or until released — models a slow BN publish.
+            tokio::select! {
+                _ = self.release.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+        self.published.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn publish_block_contents(
+        &self,
+        contents: &eth_types::SignedBlockContentsJson,
+        _consensus_version: &str,
+        _builder_url: Option<&str>,
+    ) -> Result<(), BlockServiceError> {
+        let _ = contents;
         self.entered.store(true, Ordering::SeqCst);
         if self.hold.load(Ordering::SeqCst) {
             // Hold ~1 s of wall time or until released — models a slow BN publish.

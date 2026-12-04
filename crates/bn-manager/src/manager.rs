@@ -2823,29 +2823,6 @@ impl BnManager {
     }
 }
 
-/// Deneb, Electra, and Fulu publish `{message, signature}` with an object body.
-///
-/// Gloas and pre-Deneb keep [`SignedBeaconBlock`] serde. Gloas has no JSON
-/// body encoder. A Deneb+ body that does not encode is an error, not hex.
-fn json_signed_block(
-    signed_block: &SignedBeaconBlock,
-    consensus_version: &str,
-) -> Result<serde_json::Value, BeaconError> {
-    match eth_types::body_fork_layout(consensus_version) {
-        Some(layout @ (eth_types::BodyForkLayout::Deneb | eth_types::BodyForkLayout::Electra)) => {
-            let wire = eth_types::signed_block_contents_json::SignedBeaconBlockJson::from_signed(
-                signed_block,
-                layout,
-            )
-            .map_err(|err| BeaconError::ParseError(format!("invalid JSON block body: {err}")))?;
-            serde_json::to_value(&wire)
-                .map_err(|err| BeaconError::ParseError(format!("invalid JSON block body: {err}")))
-        }
-        Some(eth_types::BodyForkLayout::Gloas) | None => serde_json::to_value(signed_block)
-            .map_err(|err| BeaconError::ParseError(format!("invalid JSON block body: {err}"))),
-    }
-}
-
 /// Clone the beacon client and an `Arc` payload into a `'static` attempt.
 ///
 /// The drain outlives the call, so the attempt cannot borrow the request.
@@ -4705,7 +4682,7 @@ impl BlockProducer for BnManager {
     ) -> Result<(), BeaconError> {
         // Deneb+ JSON is the object body that was hashed. Hex serde of
         // `BeaconBlock` is what the beacon node rejects after the signature.
-        let wire = json_signed_block(signed_block, consensus_version)?;
+        let wire = beacon::signed_block_json(signed_block, consensus_version)?;
         self.submit(
             "publish_block",
             self.broadcast_topics.blocks,
@@ -4715,7 +4692,7 @@ impl BlockProducer for BnManager {
             owned_attempt!(
                 (wire, consensus_version.to_owned(), builder_url.map(str::to_owned)),
                 |client, payload| client
-                    .publish_block(&payload.0, &payload.1, payload.2.as_deref())
+                    .publish_block_json(&payload.0, &payload.1, payload.2.as_deref())
                     .await
             ),
         )
@@ -4751,18 +4728,7 @@ impl BlockProducer for BnManager {
     ) -> Result<(), BeaconError> {
         // One JSON object for every fan-out attempt. A bad fork or body returns
         // before submit, so no beacon node is called and nothing is signed here.
-        let layout = eth_types::body_fork_layout(consensus_version).ok_or_else(|| {
-            BeaconError::ParseError(format!(
-                "JSON blinded block is unsupported for consensus version {consensus_version}"
-            ))
-        })?;
-        let wire = eth_types::SignedBlindedBeaconBlockJson::from_signed_blinded(
-            signed_blinded_block,
-            layout,
-        )
-        .map_err(|err| {
-            BeaconError::ParseError(format!("invalid JSON blinded block body: {err}"))
-        })?;
+        let wire = beacon::signed_blinded_block_json(signed_blinded_block, consensus_version)?;
         self.submit(
             "publish_blinded_block",
             self.broadcast_topics.blocks,
@@ -4770,7 +4736,7 @@ impl BlockProducer for BnManager {
             HealthTier::LargeLag,
             self.op_timeout(|t| t.block_publication),
             owned_attempt!((wire, consensus_version.to_owned()), |client, payload| client
-                .publish_blinded_block(&payload.0, &payload.1)
+                .publish_blinded_block_json(&payload.0, &payload.1)
                 .await),
         )
         .await
@@ -7029,13 +6995,14 @@ mod tests {
             body["execution_payload"]["fee_recipient"] =
                 serde_json::Value::String(parent_hex_n(&fee));
         }
-        let data = serde_json::json!({
+        let block = serde_json::json!({
             "slot": slot.to_string(),
             "proposer_index": proposer.to_string(),
             "parent_root": parent_hex(&parent),
             "state_root": parent_hex(&[0u8; 32]),
             "body": body,
         });
+        let data = serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] });
         produce_from_data(execution, data, false)
     }
 
@@ -7080,7 +7047,7 @@ mod tests {
 
     /// Drop `fee_recipient` so the fee rule sees [`FeeOnBlock::Unknown`].
     fn without_fee(mut block: ProduceBlockResponse) -> ProduceBlockResponse {
-        block.data["body"]["execution_payload"]
+        block.data["block"]["body"]["execution_payload"]
             .as_object_mut()
             .expect("execution payload")
             .remove("fee_recipient");
@@ -8819,7 +8786,7 @@ mod tests {
         );
 
         let mut payload = duty_response("1", 1, 7, parent, Some(expected));
-        payload.data["body"]["execution_payload_header"] =
+        payload.data["block"]["body"]["execution_payload_header"] =
             serde_json::json!({ "fee_recipient": parent_hex_n(&[0x22; 20]) });
         assert!(
             !passes_sign(&payload, &checks),

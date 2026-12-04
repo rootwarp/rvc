@@ -16,10 +16,14 @@ use observability::logging::RedactedUrl;
 use tree_hash::TreeHash;
 
 use eth_types::{
-    ForkName, ForkSchedule, PayloadAttestationMessage, SignedBlockContentsJson,
-    SignedProposerPreferences, SignedValidatorRegistration, SignedVoluntaryExit,
+    ForkName, ForkSchedule, PayloadAttestationMessage, SignedBeaconBlock, SignedBlindedBeaconBlock,
+    SignedBlockContentsJson, SignedProposerPreferences, SignedValidatorRegistration,
+    SignedVoluntaryExit,
 };
 
+use crate::block_json::{
+    signed_blinded_block_json, signed_block_json, EncodedSignedBlindedBlock, EncodedSignedBlock,
+};
 use crate::http_caps::{read_body_capped, read_body_capped_lossy, ResponseCaps};
 use crate::retry::RetryPolicy;
 use crate::ssz_deser;
@@ -972,9 +976,26 @@ impl BeaconClient {
     ///
     /// `builder_url` is the produce-time `Eth-Builder-Url` echo; the header is
     /// sent only when `Some`.
-    pub async fn publish_block<B: Serialize>(
+    ///
+    /// # Errors
+    ///
+    /// [`BeaconError::ParseError`] if [`crate::signed_block_json`] cannot encode the body.
+    pub async fn publish_block(
         &self,
-        signed_block: &B,
+        signed_block: &SignedBeaconBlock,
+        consensus_version: &str,
+        builder_url: Option<&str>,
+    ) -> Result<(), BeaconError> {
+        let wire = signed_block_json(signed_block, consensus_version)?;
+        self.publish_block_json(&wire, consensus_version, builder_url).await
+    }
+
+    /// [`Self::publish_block`] for a block that [`crate::signed_block_json`] encoded.
+    ///
+    /// A fan-out encodes one time, before the first request.
+    pub async fn publish_block_json(
+        &self,
+        wire: &EncodedSignedBlock,
         consensus_version: &str,
         builder_url: Option<&str>,
     ) -> Result<(), BeaconError> {
@@ -982,20 +1003,36 @@ impl BeaconClient {
         if let Some(url) = builder_url {
             headers.push((HEADER_ETH_BUILDER_URL, url));
         }
-        self.post_empty_with_headers("/eth/v2/beacon/blocks", signed_block, &headers)
+        self.post_empty_with_headers("/eth/v2/beacon/blocks", wire, &headers)
             .instrument(tracing::info_span!("beacon.publish_block"))
             .await
     }
 
     /// Publishes a signed blinded beacon block to the network.
-    pub async fn publish_blinded_block<B: Serialize>(
+    ///
+    /// # Errors
+    ///
+    /// [`BeaconError::ParseError`] if [`crate::signed_blinded_block_json`] cannot
+    /// encode the body.
+    pub async fn publish_blinded_block(
         &self,
-        signed_blinded_block: &B,
+        signed_blinded_block: &SignedBlindedBeaconBlock,
+        consensus_version: &str,
+    ) -> Result<(), BeaconError> {
+        let wire = signed_blinded_block_json(signed_blinded_block, consensus_version)?;
+        self.publish_blinded_block_json(&wire, consensus_version).await
+    }
+
+    /// [`Self::publish_blinded_block`] for a block that
+    /// [`crate::signed_blinded_block_json`] encoded.
+    pub async fn publish_blinded_block_json(
+        &self,
+        wire: &EncodedSignedBlindedBlock,
         consensus_version: &str,
     ) -> Result<(), BeaconError> {
         self.post_empty_with_headers(
             "/eth/v1/beacon/blinded_blocks",
-            signed_blinded_block,
+            wire,
             &[("Eth-Consensus-Version", consensus_version)],
         )
         .instrument(tracing::info_span!("beacon.publish_blinded_block"))

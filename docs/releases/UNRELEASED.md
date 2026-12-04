@@ -429,3 +429,9 @@ This is part 1 of #670.
   - The `register_counter`, `register_gauge` and `register_histogram` functions and macros, and the `register_*_with` functions.
   - `create_metrics_router`, `create_metrics_router_with_health`, `serve_metrics` and `serve_metrics_with_health`.
   - The `Counter` re-export.
+
+## Block proposals: a bare Deneb, Electra, or Fulu JSON block is not signed
+
+From Deneb to Fulu, `POST /eth/v2/beacon/blocks` takes `signed_block`, `kzg_proofs` and `blobs`. If a beacon node returns a JSON block without `kzg_proofs` and `blobs`, rvc now rejects that block before it signs, and uses the next candidate. Such a block also does not end the wait for other beacon nodes. Before this change, rvc signed the block and published it as `{message, signature}`. A strict beacon node rejects that form, and the slot was lost (#742).
+
+This replaces the statement in the v0.9.0 notes, section "Full blocks and one JSON block shape", that rvc publishes a bare block as `{message, signature}`.

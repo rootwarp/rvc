@@ -487,7 +487,7 @@ async fn test_propose_block_routes_blinded_to_blinded_endpoint() {
     assert!(result.is_ok());
 
     assert_eq!(beacon_arc.publish_blinded_calls.lock().unwrap().len(), 1);
-    assert!(beacon_arc.publish_calls.lock().unwrap().is_empty());
+    assert!(beacon_arc.publish_full_calls.lock().unwrap().is_empty());
     beacon_arc.assert_last_produce_slot(slot);
     beacon_arc.assert_last_published_blinded_block(slot, 42);
 }
@@ -513,7 +513,7 @@ async fn test_propose_block_routes_unblinded_to_unblinded_endpoint() {
     let result = service.propose_block(slot, &pubkey, 42, None).await;
     assert!(result.is_ok());
 
-    assert_eq!(beacon_arc.publish_calls.lock().unwrap().len(), 1);
+    assert_eq!(beacon_arc.publish_full_calls.lock().unwrap().len(), 1);
     assert!(beacon_arc.publish_blinded_calls.lock().unwrap().is_empty());
     beacon_arc.assert_last_produce_slot(slot);
     beacon_arc.assert_last_published_block(slot, 42);
@@ -543,7 +543,7 @@ async fn test_blinded_block_signing_failure_prevents_publish() {
 
     // Verify no publish calls were made
     assert!(beacon_arc.publish_blinded_calls.lock().unwrap().is_empty());
-    assert!(beacon_arc.publish_calls.lock().unwrap().is_empty());
+    assert!(beacon_arc.publish_full_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1061,7 +1061,7 @@ async fn test_propose_block_proposer_index_mismatch_drops_duty() {
         "signer must not be called when proposer_index validation fails"
     );
     // No publish call either
-    assert!(beacon_arc.publish_calls.lock().unwrap().is_empty());
+    assert!(beacon_arc.publish_full_calls.lock().unwrap().is_empty());
 }
 
 /// BN returns block with wrong parent_root — signer must NOT be called.
@@ -1104,7 +1104,7 @@ async fn test_propose_block_parent_root_mismatch_drops_duty() {
         signer_arc.block_calls.lock().unwrap().is_empty(),
         "signer must not be called when parent_root validation fails"
     );
-    assert!(beacon_arc.publish_calls.lock().unwrap().is_empty());
+    assert!(beacon_arc.publish_full_calls.lock().unwrap().is_empty());
 }
 
 /// ARCH-3e / H-4: `propose_block` with `expected_parent_root = Some(root of N-1)`
@@ -1153,7 +1153,7 @@ async fn test_propose_block_rejects_a_wrong_ancestor_parent() {
         signer_arc.block_calls.lock().unwrap().is_empty(),
         "signer must not be called when parent_root is a wrong ancestor"
     );
-    assert!(beacon_arc.publish_calls.lock().unwrap().is_empty());
+    assert!(beacon_arc.publish_full_calls.lock().unwrap().is_empty());
 }
 
 /// ARCH-3e / H-4: a block whose parent is the previous-slot root is accepted.
@@ -1223,7 +1223,7 @@ async fn propose_with_parent(
     );
     let result = service.propose_block(slot, &pubkey, 42, expected).await;
     let signer_calls = signer.block_calls.lock().unwrap().len();
-    let publish_calls = beacon.publish_calls.lock().unwrap().len();
+    let publish_calls = beacon.publish_full_calls.lock().unwrap().len();
     ParentProposal { result, signer_calls, publish_calls }
 }
 
@@ -1612,7 +1612,7 @@ fn assert_no_block_sign(harness: &ContentsHarness) {
         harness.signer.header_calls.lock().unwrap().is_empty(),
         "header signer must not be called"
     );
-    assert!(harness.beacon.publish_calls.lock().unwrap().is_empty(), "must not publish");
+    assert!(harness.beacon.publish_full_calls.lock().unwrap().is_empty(), "must not publish");
 }
 
 /// Real Fulu arrays are `128 * blobs` cell proofs. A layout-keyed check would
@@ -1907,7 +1907,7 @@ async fn test_ranked_publish_failure_does_not_sign_the_next_candidate() {
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].header.parent_root, expected);
     assert_eq!(headers[0].header.state_root, [0x61; 32]);
-    assert_eq!(beacon.publish_calls.lock().unwrap().len(), 1);
+    assert_eq!(beacon.publish_full_calls.lock().unwrap().len(), 1);
 }
 
 fn block_with_fee(slot: Slot, parent: Root, state: Root, fee: [u8; 20]) -> BeaconBlock {
@@ -2305,7 +2305,7 @@ fn penalty_compares_against_the_duty_fee_recipient() {
             .await;
         assert!(result.is_ok(), "the mismatch is still signed: {result:?}");
         assert_eq!(signer.header_calls.lock().unwrap().len(), 1);
-        assert_eq!(beacon.publish_calls.lock().unwrap().len(), 1);
+        assert_eq!(beacon.publish_full_calls.lock().unwrap().len(), 1);
         assert!(logs_contain("signing block with fee-recipient mismatch"));
         assert!(logs_contain("fee_expected=0x0000000000000000000000000000000000000000"));
         assert!(logs_contain("fee_got=0x2222222222222222222222222222222222222222"));
@@ -2400,7 +2400,7 @@ async fn test_propose_block_ssz_blinded_accepts_reorg_parent() {
 
 fn ranked_response(block: BeaconBlock, value: &str) -> ProduceBlockResponse {
     ProduceBlockResponse {
-        data: serde_json::to_value(&block).expect("block json"),
+        data: json_block_contents(&block),
         is_blinded: false,
         consensus_version: "deneb".to_string(),
         execution_payload_value: Some(value.to_string()),

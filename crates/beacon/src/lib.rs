@@ -3,6 +3,7 @@
 //! Provides async HTTP client with retry logic for beacon node communication.
 
 mod admission;
+mod block_json;
 mod client;
 mod error;
 pub mod prepare_check;
@@ -15,6 +16,9 @@ pub mod ssz_deser;
 mod types;
 mod v4_wire;
 
+pub use block_json::{
+    signed_blinded_block_json, signed_block_json, EncodedSignedBlindedBlock, EncodedSignedBlock,
+};
 pub use client::{ensure_genesis_validators_root, hex_ids_equal, BeaconClient, BeaconClientConfig};
 pub use error::{BeaconError, ProduceError};
 pub use http_caps::ResponseCaps;

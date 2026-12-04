@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use bn_manager::{BeaconNodeClient, MockBeaconNodeClient, ProduceBlockResponse};
 use crypto::SecretKey;
-use eth_types::{decode_beacon_block_body_electra, BeaconBlock, ForkSchedule, SignedBeaconBlock};
+use eth_types::{
+    decode_beacon_block_body_electra, BeaconBlock, ForkSchedule, SignedBlockContentsJson,
+};
 use keymanager_api::traits::ValidatorConfigManager;
 use rvc::beacon_adapter::BeaconBlockAdapter;
 use rvc::config::{BlockSelectionMode, Config, ServiceBuilder};
@@ -70,7 +72,7 @@ fn graffiti_from_query(raw: Option<String>) -> [u8; 32] {
 
 /// BN stamps the produce-query graffiti into the body so the published block
 /// only matches when startup actually passed `--graffiti` down.
-fn echoing_beacon() -> (MockBeaconNodeClient, Arc<Mutex<Vec<SignedBeaconBlock>>>) {
+fn echoing_beacon() -> (MockBeaconNodeClient, Arc<Mutex<Vec<SignedBlockContentsJson>>>) {
     let published = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&published);
     let client = MockBeaconNodeClient::new()
@@ -85,7 +87,7 @@ fn echoing_beacon() -> (MockBeaconNodeClient, Arc<Mutex<Vec<SignedBeaconBlock>>>
                 body: body.as_ssz_bytes(),
             };
             Ok(ProduceBlockResponse {
-                data: serde_json::to_value(&block).expect("block json"),
+                data: serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] }),
                 is_blinded: false,
                 consensus_version: "fulu".to_string(),
                 execution_payload_value: Some("1".to_string()),
@@ -97,8 +99,8 @@ fn echoing_beacon() -> (MockBeaconNodeClient, Arc<Mutex<Vec<SignedBeaconBlock>>>
                 candidate_memo: beacon::CandidateMemo::arc(),
             })
         })
-        .with_publish_block(move |block, _version, _url| {
-            captured.lock().expect("published blocks").push(block);
+        .with_publish_block_contents(move |contents, _version, _url| {
+            captured.lock().expect("published blocks").push(contents);
             Ok(())
         });
     (client, published)
@@ -163,7 +165,10 @@ async fn top_level_graffiti_reaches_a_produced_block() {
 
     let blocks = published.lock().expect("published blocks");
     assert_eq!(blocks.len(), 1, "publish path must receive the produced block");
-    let body = decode_beacon_block_body_electra(&blocks[0].message.body).expect("electra body");
+    let posted = &blocks[0].signed_block.message.body;
+    let ssz = eth_types::block_body_json::decode(posted, eth_types::BodyForkLayout::Electra)
+        .expect("posted body decodes");
+    let body = decode_beacon_block_body_electra(&ssz).expect("electra body");
     assert_eq!(body.graffiti, parse_graffiti("block-graf"));
 }
 

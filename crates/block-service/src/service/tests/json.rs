@@ -205,7 +205,6 @@ async fn no_bare_signed_beacon_block_is_published_for_a_block_and_blobs_response
         let harness = harness(contents_response(text), &pubkey);
         harness.service.propose_block(slot, &pubkey, proposer, None).await.unwrap();
         assert!(harness.beacon.publish_calls.lock().unwrap().is_empty());
-        assert!(harness.beacon.publish_full_calls.lock().unwrap().is_empty());
         assert_eq!(harness.beacon.publish_contents_calls.lock().unwrap().len(), 1);
     }
 }
@@ -213,25 +212,7 @@ async fn no_bare_signed_beacon_block_is_published_for_a_block_and_blobs_response
 #[tokio::test]
 async fn signing_root_is_unchanged_for_the_same_block() {
     let body: serde_json::Value = serde_json::from_str(ELECTRA_BODY_JSON).expect("electra body");
-    let data = serde_json::json!({
-        "slot": "3000000",
-        "proposer_index": "42",
-        "parent_root": format!("0x{}", "11".repeat(32)),
-        "state_root": format!("0x{}", "22".repeat(32)),
-        "body": body,
-    });
-    let response = ProduceBlockResponse {
-        data,
-        is_blinded: false,
-        consensus_version: "electra".to_string(),
-        execution_payload_value: Some("1".to_string()),
-        is_ssz: false,
-        ssz_bytes: None,
-        payload_included: false,
-        builder_url: None,
-        consensus_block_value: None,
-        candidate_memo: beacon::CandidateMemo::arc(),
-    };
+    let response = full_produce(full_contents(kat_blinded_block(body)), "electra");
     let pubkey = test_pubkey();
     let harness = harness(response, &pubkey);
     let result = harness.service.propose_block(3_000_000, &pubkey, 42, None).await.unwrap();
@@ -559,6 +540,10 @@ async fn hex_ssz_blinded_body_keeps_the_electra_block_root() {
     assert!(harness.beacon.produce_response.as_ref().expect("response").data["body"].is_string());
 }
 
+fn full_contents(block: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] })
+}
+
 fn full_produce(data: serde_json::Value, version: &str) -> ProduceBlockResponse {
     ProduceBlockResponse {
         data,
@@ -638,7 +623,7 @@ async fn deneb_object_body_under_electra_header_signs_nothing() {
     )
     .expect("deneb object body");
     assert!(body.is_object());
-    let response = full_produce(kat_blinded_block(body), "electra");
+    let response = full_produce(full_contents(kat_blinded_block(body)), "electra");
     let pubkey = test_pubkey();
     let harness = harness(response, &pubkey);
     let err =
@@ -666,7 +651,7 @@ async fn fork_boundary_slot_uses_the_slot_fork_for_an_object_body() {
     .expect("deneb object body");
     let mut deneb_doc = kat_blinded_block(deneb);
     deneb_doc["slot"] = serde_json::Value::String(slot.to_string());
-    let rejected = harness_on(full_produce(deneb_doc, "electra"), &pubkey, &fork);
+    let rejected = harness_on(full_produce(full_contents(deneb_doc), "electra"), &pubkey, &fork);
     let err = rejected.service.propose_block(slot, &pubkey, 42, None).await.expect_err("boundary");
     match err {
         BlockServiceError::Parse(msg) => {
@@ -683,7 +668,7 @@ async fn fork_boundary_slot_uses_the_slot_fork_for_an_object_body() {
     .expect("electra object body");
     let mut electra_doc = kat_blinded_block(electra);
     electra_doc["slot"] = serde_json::Value::String(slot.to_string());
-    let accepted = harness_on(full_produce(electra_doc, "electra"), &pubkey, &fork);
+    let accepted = harness_on(full_produce(full_contents(electra_doc), "electra"), &pubkey, &fork);
     let result = accepted.service.propose_block(slot, &pubkey, 42, None).await;
     assert!(result.is_ok(), "matching object body at the Electra boundary must sign: {result:?}");
     assert_eq!(accepted.signer.block_calls.lock().unwrap().len(), 1);
@@ -699,7 +684,7 @@ async fn deneb_hex_full_body_under_electra_or_fulu_signs_nothing() {
     for (body_fork, header) in cases {
         let ssz = test_body_ssz_for_version(body_fork);
         let body = serde_json::Value::String(format!("0x{}", hex::encode(ssz)));
-        let response = full_produce(kat_blinded_block(body), header);
+        let response = full_produce(full_contents(kat_blinded_block(body)), header);
         let pubkey = test_pubkey();
         let harness = harness(response, &pubkey);
         let err =
@@ -979,4 +964,46 @@ async fn prepared_discard_refuses_the_header_when_admission_moves() {
         signer.header_calls.lock().unwrap().is_empty(),
         "sign_and_publish_prepared must drop the candidate before the header"
     );
+}
+
+/// `POST /eth/v2/beacon/blocks` takes `SignedBlockContents` from Deneb on. A bare
+/// block has no proofs or blobs to publish, so it is skipped before the signer.
+#[tokio::test]
+async fn bare_json_block_is_never_signed_and_the_next_candidate_is_used() {
+    let slot = 100;
+    for version in ["deneb", "electra", "fulu"] {
+        let block = |state_root: [u8; 32]| {
+            let body = hex::encode(test_body_ssz_for_version(version));
+            serde_json::json!({
+                "slot": slot.to_string(),
+                "proposer_index": "42",
+                "parent_root": format!("0x{}", "11".repeat(32)),
+                "state_root": format!("0x{}", hex::encode(state_root)),
+                "body": format!("0x{body}"),
+            })
+        };
+        let bare = full_produce(block([0x33; 32]), version);
+        let contents = full_contents(block([0x44; 32]));
+        let pubkey = test_pubkey();
+        let signer = Arc::new(MockSigner::new());
+        let beacon = Arc::new(
+            MockBeaconClient::unblinded(test_block(1))
+                .with_ranked_responses(vec![bare, full_produce(contents, version)]),
+        );
+        let service = BlockService::new(
+            signer.clone(),
+            beacon.clone(),
+            Arc::new(test_validator_store(&pubkey)),
+            Arc::new(test_fork_schedule_for(version)),
+            [0xaa; 32],
+        );
+        let result = service.propose_block(slot, &pubkey, 42, None).await;
+        assert!(result.is_ok(), "{version}: the next candidate must be proposed: {result:?}");
+
+        let headers = signer.header_calls.lock().unwrap();
+        assert_eq!(headers.len(), 1, "{version}: one signature");
+        assert_eq!(headers[0].header.state_root, [0x44; 32], "{version}: bare block was signed");
+        assert!(beacon.publish_calls.lock().unwrap().is_empty(), "{version}: bare publish");
+        assert_eq!(beacon.publish_contents_calls.lock().unwrap().len(), 1, "{version}");
+    }
 }

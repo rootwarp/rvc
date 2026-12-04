@@ -426,6 +426,7 @@ pub(crate) struct MockBeaconClient {
     pub(crate) produce_full_calls: Mutex<Vec<CapturedProduceCall>>,
     pub(crate) produce_v3_calls: Mutex<Vec<CapturedProduceCall>>,
     pub(crate) produce_v4_calls: Mutex<Vec<CapturedProduceV4Call>>,
+    /// Every full-block JSON publish: a bare Gloas block, or Deneb+ contents.
     pub(crate) publish_full_calls: Mutex<Vec<CapturedPublishCall>>,
     pub(crate) publish_blinded_full_calls: Mutex<Vec<CapturedPublishCall>>,
     pub(crate) envelope_publish_calls: Mutex<Vec<CapturedEnvelopePublish>>,
@@ -486,7 +487,7 @@ impl MockBeaconClient {
     }
 
     pub(crate) fn unblinded(block: BeaconBlock) -> Self {
-        let data = serde_json::to_value(&block).unwrap();
+        let data = json_block_contents(&block);
         Self::new_with_response(Some(ProduceBlockResponse {
             data,
             is_blinded: false,
@@ -555,7 +556,7 @@ impl MockBeaconClient {
         let responses: Vec<ProduceBlockResponse> = blocks
             .into_iter()
             .map(|block| ProduceBlockResponse {
-                data: serde_json::to_value(&block).unwrap(),
+                data: json_block_contents(&block),
                 is_blinded: false,
                 consensus_version: "deneb".to_string(),
                 execution_payload_value: Some("12345".to_string()),
@@ -583,7 +584,7 @@ impl MockBeaconClient {
         let responses = blocks
             .into_iter()
             .map(|block| ProduceBlockResponse {
-                data: serde_json::to_value(&block).unwrap(),
+                data: json_block_contents(&block),
                 is_blinded: false,
                 consensus_version: "deneb".to_string(),
                 execution_payload_value: Some("12345".to_string()),
@@ -630,11 +631,13 @@ impl MockBeaconClient {
     }
 
     pub(crate) fn with_consensus_version(mut self, version: &str) -> Self {
-        if let Some(ref mut response) = self.produce_response {
+        let responses = self.produce_response.iter_mut();
+        for response in responses.chain(self.produce_queue.get_mut().unwrap()) {
             response.consensus_version = version.to_string();
-        }
-        for response in self.produce_queue.get_mut().unwrap().iter_mut() {
-            response.consensus_version = version.to_string();
+            // produceBlockV4 returns the block without proofs and blobs.
+            if version == "gloas" && response.data.get("block").is_some() {
+                response.data = response.data["block"].take();
+            }
         }
         self
     }
@@ -915,6 +918,14 @@ impl BeaconBlockClient for MockBeaconClient {
         builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {
         self.trace("publish_block_contents");
+        let message = &contents.signed_block.message;
+        self.publish_full_calls.lock().unwrap().push(CapturedPublishCall {
+            consensus_version: consensus_version.to_string(),
+            slot: message.slot,
+            proposer_index: message.proposer_index,
+            signature_bytes: contents.signed_block.signature.clone(),
+            builder_url: builder_url.map(str::to_string),
+        });
         self.publish_contents_calls.lock().unwrap().push(CapturedContentsPublish {
             contents: contents.clone(),
             consensus_version: consensus_version.to_string(),
@@ -1260,6 +1271,11 @@ pub(crate) fn test_blinded_body_ssz_for_version(consensus_version: &str) -> Vec<
             body.as_ssz_bytes()
         }
     }
+}
+
+/// Deneb+ `BlockContents` with no blobs, as `produceBlockV3` returns it.
+pub(crate) fn json_block_contents(block: &BeaconBlock) -> serde_json::Value {
+    serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] })
 }
 
 pub(crate) fn test_block(slot: Slot) -> BeaconBlock {

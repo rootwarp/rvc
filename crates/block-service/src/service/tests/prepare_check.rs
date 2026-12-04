@@ -102,6 +102,7 @@ fn prepare_v3_rejects_the_same_rows_as_check_preparable() {
     let local = BlockSelectionMode::ExecutionOnly;
     let rows = [
         ("deneb json", response(deneb_contents(0, 0), "deneb", false, None), ForkName::Deneb, mp, true),
+        ("bare deneb json", response(deneb_contents(0, 0)["block"].clone(), "deneb", false, None), ForkName::Deneb, mp, false),
         ("extra proof", response(deneb_contents(2, 1), "deneb", false, None), ForkName::Deneb, mp, false),
         ("fulu one proof", response(contents(electra_body.clone(), 1, 1), "fulu", false, None), ForkName::Fulu, mp, false),
         ("fulu 128 proofs", response(contents(electra_body, 128, 1), "fulu", false, None), ForkName::Fulu, mp, true),

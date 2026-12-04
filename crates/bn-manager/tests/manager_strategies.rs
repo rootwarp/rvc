@@ -1411,7 +1411,7 @@ async fn test_best_of_falls_back_to_unsynced_when_every_synced_bn_times_out() {
 
 fn duty_block_body(parent: &str, proposer: u64, fee: &str) -> String {
     let mut data = preparable_data("full", 1, proposer, parent, false);
-    data["body"]["execution_payload"]["fee_recipient"] =
+    data["block"]["body"]["execution_payload"]["fee_recipient"] =
         serde_json::Value::String(format!("0x{fee}"));
     produce_json(data)
 }
@@ -4776,11 +4776,12 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         assert!(manager.publish_block(&signed, "deneb", None).await.is_ok());
         let requests = bn.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert!(
-            body["message"]["body"].is_object(),
-            "bare Deneb publish body is an object: {body}"
-        );
-        assert!(body.get("signed_block").is_none(), "bare block is not block contents");
+        let posted = eth_types::block_body_json::decode(
+            &body["message"]["body"],
+            eth_types::BodyForkLayout::Deneb,
+        )
+        .expect("posted body decodes");
+        assert_eq!(posted, signed.message.body, "the posted body is the signed body");
         let hex_body = serde_json::to_value(&signed).unwrap();
         assert!(hex_body["message"]["body"].is_string(), "in-memory body stays hex");
     }
@@ -5693,7 +5694,7 @@ fn preparable_data(
             serde_json::to_value(eth_types::external_vector_deneb_body()).expect("deneb body");
         let mut block = serde_json::json!({ "body": body });
         patch_block(&mut block, slot, proposer, parent_hex);
-        return block;
+        return serde_json::json!({ "block": block, "kzg_proofs": [], "blobs": [] });
     }
     if kind == "full" {
         let mut doc: serde_json::Value =
@@ -5776,6 +5777,21 @@ async fn unpreparable_kzg_cardinality_does_not_close_the_soft_window() {
     assert_eq!(ranked.len(), 1, "the extra-proof block must not be held: {ranked:?}");
     assert_eq!(ranked[0].bn_index, 1);
     assert_eq!(ranked[0].response.execution_payload_value.as_deref(), Some("1000"));
+}
+
+/// A bare Deneb block cannot be published, so BN-A must not close the soft window.
+#[tokio::test(flavor = "current_thread")]
+async fn bare_json_block_does_not_close_the_soft_window() {
+    let parent = "ab".repeat(32);
+    let contents = preparable_data("full", 1, 7, &parent, false);
+    let ranked = late_preparable(
+        (produce_json(contents["block"].clone()), false, "deneb"),
+        (produce_json(contents), false, "deneb"),
+        any_duty(ForkName::Deneb, Some([0xab; 32]), None),
+    )
+    .await;
+    assert_eq!(ranked.len(), 1, "the bare block must not be held: {ranked:?}");
+    assert_eq!(ranked[0].bn_index, 1);
 }
 
 /// A Deneb blinded body advertised as Fulu fails layout and must not win the window.

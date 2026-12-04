@@ -1292,11 +1292,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         .with_label_values(&[prepared.consensus_version.as_str()])
                         .inc();
                 }
-                PreparedPayload::Json(eth_types::BlockContents::BlockAndBlobs {
-                    block,
-                    kzg_proofs,
-                    blobs,
-                }) => {
+                PreparedPayload::JsonContents { block, kzg_proofs, blobs } => {
                     let layout = eth_types::body_fork_layout(&prepared.consensus_version)
                         .ok_or_else(|| {
                             BlockServiceError::Parse(format!(
@@ -1322,20 +1318,6 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     crate::metrics::RVC_BLOB_SIDECARS_PUBLISHED_TOTAL
                         .with_label_values(&[prepared.consensus_version.as_str()])
                         .inc();
-                }
-                PreparedPayload::Json(eth_types::BlockContents::Block(block)) => {
-                    let signed = eth_types::SignedBeaconBlock {
-                        message: block,
-                        signature: signature.to_vec(),
-                    };
-                    self.beacon
-                        .publish_block(
-                            &signed,
-                            &prepared.consensus_version,
-                            prepared.builder_url.as_deref(),
-                        )
-                        .instrument(tracing::info_span!("beacon.publish_block"))
-                        .await?;
                 }
                 PreparedPayload::Blinded(block) => {
                     let signed = eth_types::SignedBlindedBeaconBlock {
@@ -1387,7 +1369,12 @@ enum PreparedPayload {
         kzg_proofs: Vec<u8>,
         blobs: Vec<u8>,
     },
-    Json(eth_types::BlockContents),
+    /// Deneb+ `BlockContents`. A bare JSON block has no variant, so it cannot be signed.
+    JsonContents {
+        block: eth_types::BeaconBlock,
+        kzg_proofs: Vec<Vec<u8>>,
+        blobs: Vec<Vec<u8>>,
+    },
     Blinded(eth_types::BlindedBeaconBlock),
 }
 
@@ -1625,26 +1612,25 @@ fn header_from_prepared(
     let block_root = prepared.block_root;
     match prepared.kind {
         beacon::prepare_check::PreparedKind::JsonFull(contents) => {
-            if let eth_types::BlockContents::BlockAndBlobs { ref blobs, .. } = contents {
-                let layout = full_body_layout(&response.consensus_version)?;
-                let kzg_commitments = contents
-                    .blob_kzg_commitments(layout)
-                    .map_err(|err| BlockServiceError::Parse(err.to_string()))?;
-                let blob_count = blobs.len();
-                if kzg_commitments.len() != blob_count {
-                    warn!(
-                        slot = slot,
-                        kzg_in_body = kzg_commitments.len(),
-                        blobs = blob_count,
-                        "blob KZG commitment count mismatch — body inconsistent with blobs"
-                    );
-                }
-            }
-            let block = contents.block().clone();
             let layout = full_body_layout(&response.consensus_version)?;
+            let kzg_commitments = contents
+                .blob_kzg_commitments(layout)
+                .map_err(|err| BlockServiceError::Parse(err.to_string()))?;
+            let eth_types::BlockContents::BlockAndBlobs { block, kzg_proofs, blobs } = contents
+            else {
+                return Err(BlockServiceError::Parse("bare JSON block is not signed".to_string()));
+            };
+            if kzg_commitments.len() != blobs.len() {
+                warn!(
+                    slot = slot,
+                    kzg_in_body = kzg_commitments.len(),
+                    blobs = blobs.len(),
+                    "blob KZG commitment count mismatch — body inconsistent with blobs"
+                );
+            }
             let header = header_from_full(&block, layout)?;
             require_block_root_matches_header(&header, block_root)?;
-            Ok((header, block_root, PreparedPayload::Json(contents)))
+            Ok((header, block_root, PreparedPayload::JsonContents { block, kzg_proofs, blobs }))
         }
         beacon::prepare_check::PreparedKind::JsonBlinded(block) => {
             let layout = blinded_body_layout(&response.consensus_version)?;
