@@ -491,7 +491,8 @@ pub struct SignerService {
     ///
     /// Per-slot uniqueness is VC-only: SignRoot/PartialSignRoot carry no slot.
     envelope_slots: parking_lot::Mutex<HashMap<([u8; 48], Slot), EnvelopeSlotState>>,
-    /// Test-only park between the under-lock enablement check and reserve.
+    /// Test-only park between the under-lock enablement and admission
+    /// re-checks and reserve.
     ///
     /// Compiled out unless this crate is built as a test or with `test-utils`.
     /// Release `rvc-bin` does not enable that feature.
@@ -906,8 +907,8 @@ impl SignerService {
 
     /// Install a test barrier on later slashable signs.
     ///
-    /// The sign waits after the under-lock enablement re-check and before
-    /// reserve, while holding the per-pubkey lock. `None` clears it. Absent
+    /// The sign waits after the under-lock enablement and admission re-checks
+    /// and before reserve, while holding the per-pubkey lock. `None` clears it. Absent
     /// from production builds.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_pre_reserve_barrier(&self, barrier: Option<Arc<dyn core::PreReserveBarrier>>) {
@@ -3482,6 +3483,13 @@ mod tests {
                 true,
                 false,
             ),
+            (
+                "beacon_admission_revoked",
+                SignerError::BeaconAdmissionRevoked,
+                SigningGateError::BeaconAdmissionRevoked,
+                false,
+                false,
+            ),
         ];
 
         for (name, service_err, gate_err, same_ok, other_ok) in cases {
@@ -3508,7 +3516,9 @@ mod tests {
 
             // Both sides expose the same concept via discriminant-level matches.
             match (service_err, gate_err) {
-                (SignerError::SlashingBlocked(_), SigningGateError::SlashingBlocked(_)) => {}
+                (SignerError::SlashingBlocked(_), SigningGateError::SlashingBlocked(_))
+                | (SignerError::BeaconAdmissionRevoked, SigningGateError::BeaconAdmissionRevoked) =>
+                    {}
                 (
                     SignerError::CommitFailed { signing_root: s, .. },
                     SigningGateError::CommitFailed { signing_root: g, .. },

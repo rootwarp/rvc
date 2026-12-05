@@ -1159,7 +1159,9 @@ pub trait PreReserveBarrier: Send + Sync {
 /// # Errors
 ///
 /// Propagates [`SigningGateError`] variants from enablement, reserve, sign,
-/// reconcile, and join failures. On success, records `hooks.on_success` with
+/// reconcile, and join failures. Returns
+/// [`SigningGateError::BeaconAdmissionRevoked`] when the admission check in
+/// step 2 or step 4 refuses. On success, records `hooks.on_success` with
 /// the full wall-clock duration of the operation.
 pub async fn sign_slashable(req: SignSlashableRequest<'_>) -> Result<Vec<u8>, SigningGateError> {
     sign_slashable_with_store_gate(req, None).await
@@ -1868,6 +1870,18 @@ mod tests {
         /// `None` installs no scope (the `test-utils` missing-scope rule).
         admission: Option<crate::BeaconAdmission>,
         hooks: Arc<dyn SignHooks>,
+        policy: TimeoutPolicySource,
+        barrier: Option<Arc<dyn PreReserveBarrier>>,
+    }
+
+    /// Counts the entries into the pre-reserve barrier.
+    #[derive(Default)]
+    struct CountingBarrier(AtomicU64);
+    #[async_trait]
+    impl PreReserveBarrier for CountingBarrier {
+        async fn wait(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Spawn [`sign_slashable`] while the caller holds the per-pubkey lock and
@@ -1879,7 +1893,18 @@ mod tests {
     async fn spawn_parked_on_lock(
         p: ParkedSign,
     ) -> tokio::task::JoinHandle<Result<Vec<u8>, SigningGateError>> {
-        let ParkedSign { locks, pubkey, enablement, signer, db, kind, admission, hooks } = p;
+        let ParkedSign {
+            locks,
+            pubkey,
+            enablement,
+            signer,
+            db,
+            kind,
+            admission,
+            hooks,
+            policy,
+            barrier,
+        } = p;
         let pubkey_bytes = pubkey.to_bytes();
         let probe = Arc::clone(&locks);
         let before = lock_handles(&probe, &pubkey_bytes);
@@ -1895,7 +1920,7 @@ mod tests {
                     signer,
                     signing_root: [0x44; 32],
                     sign_timeout: Duration::from_secs(4),
-                    policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+                    policy,
                     hooks,
                     op_name: "test_parked_sign",
                     slashing_db: db,
@@ -1904,7 +1929,7 @@ mod tests {
                     kind,
                     fork_name: None,
                     #[cfg(any(test, feature = "test-utils"))]
-                    pre_reserve_barrier: None,
+                    pre_reserve_barrier: barrier,
                 })
                 .await
             };
@@ -1944,6 +1969,8 @@ mod tests {
             kind: SlashableKind::Block { slot: 13 },
             admission: None,
             hooks: Arc::new(NoopSignHooks),
+            policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+            barrier: None,
         })
         .await;
 
@@ -1959,16 +1986,26 @@ mod tests {
     }
 
     /// W4-S4a (766-1, 766-2): a generation that moves while the sign waits for
-    /// the per-validator lock refuses under the lock, before any reserve.
+    /// the per-validator lock refuses under the lock, before the test barrier,
+    /// the policy resolve and any reserve. The refusal logs one WARN with a
+    /// truncated pubkey and calls no hook.
     #[tokio::test(flavor = "current_thread")]
     async fn test_core_admission_recheck_under_lock() {
-        // (case, generation count, index bumped during the lock wait)
-        let cases: [(&str, usize, Option<usize>); 3] = [
-            ("one generation, bumped", 1, Some(0)),
-            ("three generations, middle bumped", 3, Some(1)),
-            ("one generation, unchanged (control)", 1, None),
+        let attestation = SlashableKind::Attestation { source_epoch: 3, target_epoch: 4 };
+        // (case, kind, generation count, index bumped during the lock wait)
+        let cases: [(&str, SlashableKind, usize, Option<usize>); 5] = [
+            ("one generation, bumped", attestation, 1, Some(0)),
+            ("three generations, middle bumped", attestation, 3, Some(1)),
+            ("block, one generation, bumped", SlashableKind::Block { slot: 41 }, 1, Some(0)),
+            ("one generation, unchanged (control)", attestation, 1, None),
+            (
+                "block, one generation, unchanged (control)",
+                SlashableKind::Block { slot: 42 },
+                1,
+                None,
+            ),
         ];
-        for (case, count, bumped) in cases {
+        for (case, kind, count, bumped) in cases {
             let (pubkey, inner) = make_local(SecretKey::generate());
             let pubkey_bytes = pubkey.to_bytes();
             let pubkey_hex = hex::encode(pubkey_bytes);
@@ -1984,6 +2021,22 @@ mod tests {
                 |admission, g| admission.and_generation(g.load(Ordering::Acquire), Arc::clone(g)),
             );
             let hooks = Arc::new(CountingHooks::new());
+            let barrier = Arc::new(CountingBarrier::default());
+            let resolves = Arc::new(AtomicU64::new(0));
+            let resolves_c = Arc::clone(&resolves);
+            let resolve = move || {
+                resolves_c.fetch_add(1, Ordering::SeqCst);
+                TimeoutPolicy::DiscardStagedRow
+            };
+            let logs = LogBuf::default();
+            let writer = logs.clone();
+            let _log_guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish(),
+            );
 
             let held = locks.lock(&pubkey_bytes).await;
             let join = spawn_parked_on_lock(ParkedSign {
@@ -1992,9 +2045,11 @@ mod tests {
                 enablement: Arc::new(AlwaysEnabled),
                 signer,
                 db: Arc::clone(&db),
-                kind: SlashableKind::Attestation { source_epoch: 3, target_epoch: 4 },
+                kind,
                 admission: Some(admission),
                 hooks: Arc::clone(&hooks) as Arc<dyn SignHooks>,
+                policy: TimeoutPolicySource::ResolveUnderLock(Arc::new(resolve)),
+                barrier: Some(Arc::clone(&barrier) as Arc<dyn PreReserveBarrier>),
             })
             .await;
             if let Some(i) = bumped {
@@ -2004,14 +2059,21 @@ mod tests {
 
             let result =
                 tokio::time::timeout(JOIN_GUARD, join).await.expect("hang guard").expect("join");
-            let rows = db.get_attestations(&pubkey_hex).expect("rows");
+            let rows = slashing_rows(&db, &pubkey_hex, kind);
+            let text = String::from_utf8(logs.0.lock().clone()).expect("utf8 log");
+            let refusals: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    l.contains("sign_slashable: beacon node admission revoked (under lock)")
+                })
+                .collect();
             assert!(
                 locks.get(&pubkey_bytes).try_lock().is_ok(),
                 "{case}: the per-validator lock must be free once the sign returns"
             );
             if bumped.is_some() {
                 assert_eq!(calls.load(Ordering::SeqCst), 0, "{case}: BLS must not be reached");
-                assert!(rows.is_empty(), "{case}: no attestation row may be written: {rows:?}");
+                assert_eq!(rows, 0, "{case}: no slashing row may be written");
                 assert!(
                     matches!(result, Err(SigningGateError::BeaconAdmissionRevoked)),
                     "{case}: expected BeaconAdmissionRevoked, got {result:?}"
@@ -2021,10 +2083,36 @@ mod tests {
                     [0, 0, 0, 0],
                     "{case}: refused before reserve: hooks [safe, blocked, tx_hold, success]"
                 );
+                assert_eq!(
+                    barrier.0.load(Ordering::SeqCst),
+                    0,
+                    "{case}: the refusal must come before the pre-reserve barrier"
+                );
+                assert_eq!(
+                    resolves.load(Ordering::SeqCst),
+                    0,
+                    "{case}: the refusal must come before the policy resolve"
+                );
+                assert_eq!(refusals.len(), 1, "{case}: one refusal line: {text}");
+                let truncated = TruncatedPubkey::new(&pubkey_hex).to_string();
+                assert!(
+                    refusals[0].contains("WARN")
+                        && refusals[0].contains(&truncated)
+                        && refusals[0].contains("op=\"test_parked_sign\""),
+                    "{case}: expected a WARN with pubkey {truncated} and the op: {}",
+                    refusals[0]
+                );
+                assert!(
+                    !text.contains(&pubkey_hex),
+                    "{case}: the full pubkey must not be logged: {text}"
+                );
             } else {
                 result.unwrap_or_else(|e| panic!("{case}: an unchanged admission signs: {e:?}"));
                 assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}: one BLS call");
-                assert_eq!(rows.len(), 1, "{case}: one attestation row: {rows:?}");
+                assert_eq!(rows, 1, "{case}: one slashing row");
+                assert_eq!(barrier.0.load(Ordering::SeqCst), 1, "{case}: barrier entered once");
+                assert_eq!(resolves.load(Ordering::SeqCst), 2, "{case}: policy resolved twice");
+                assert!(refusals.is_empty(), "{case}: no refusal line: {text}");
             }
         }
     }
@@ -2052,6 +2140,8 @@ mod tests {
             kind: SlashableKind::Block { slot: 21 },
             admission: Some(crate::BeaconAdmission::new(0, Arc::clone(&generation))),
             hooks: Arc::new(NoopSignHooks),
+            policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+            barrier: None,
         })
         .await;
         enablement.enabled.store(false, Ordering::SeqCst);

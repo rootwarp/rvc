@@ -82,7 +82,11 @@ async fn test_gate_metrics_recorded_on_success_and_on_block() {
 }
 
 /// Gate re-checks enablement under the per-validator lock (Safe→Detected TOCTOU).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+///
+/// Current-thread runtime: the spawned sign fires `started`, then runs without
+/// yielding until the held lock parks it, so the flip comes after the outer
+/// check. The lock-handle count shows the park.
+#[tokio::test(flavor = "current_thread")]
 async fn test_gate_reenables_check_under_lock() {
     let sk = SecretKey::generate();
     let pubkey = sk.public_key();
@@ -103,14 +107,25 @@ async fn test_gate_reenables_check_under_lock() {
     // Hold the lock so sign_block waits after its outer enablement check.
     let held = locks.lock(&pubkey_bytes).await;
 
+    let lock_handles = || Arc::strong_count(&locks.get(&pubkey_bytes));
+    let before = lock_handles();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let fired = Arc::clone(&started);
     let pk = pubkey.clone();
-    let join = tokio::spawn(async move { gate.sign_block(&pk, 55, [0xab; 32], GVR, "test").await });
+    let join = tokio::spawn(async move {
+        fired.notify_one();
+        gate.sign_block(&pk, 55, [0xab; 32], GVR, "test").await
+    });
+    started.notified().await;
+    assert_eq!(lock_handles(), before + 1, "sign_block must be parked on the held lock");
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
     enablement.enabled.store(false, Ordering::SeqCst);
     drop(held);
 
-    let result = join.await.expect("join");
+    let result = tokio::time::timeout(Duration::from_secs(30), join)
+        .await
+        .expect("hang guard")
+        .expect("join");
     assert!(
         matches!(result, Err(SigningGateError::BlockedByDoppelganger)),
         "under-lock recheck must refuse after flip; got {result:?}"

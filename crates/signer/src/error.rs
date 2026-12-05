@@ -331,6 +331,10 @@ mod tests {
         }
 
         let admission = classify(&SigningGateError::BeaconAdmissionRevoked);
+        assert_eq!(
+            admission,
+            GateErrClass::Internal { log_detail: "beacon node admission revoked".into() }
+        );
         assert_eq!(admission.metrics_label(), "internal", "{admission:?}");
         assert_eq!(admission.client_message(), "internal signing error");
     }
