@@ -369,6 +369,10 @@ impl SlashingProtection for SlashingProtectionAdapter {
         &self,
         pubkeys: &[Pubkey],
     ) -> Result<ExportedInterchange, SlashingProtectionError> {
+        // No key reads no row, so the gate has nothing to protect.
+        if pubkeys.is_empty() {
+            return empty_export(&self.genesis_validators_root);
+        }
         let requested: Vec<String> = pubkeys.iter().map(pubkey_hex).collect();
         let count_keys = requested.clone();
         let db = Arc::clone(&self.slashing_db);
@@ -461,6 +465,23 @@ impl SlashingProtection for SlashingProtectionAdapter {
         }
         Ok(ExportedInterchange { json, with_history })
     }
+}
+
+/// The interchange of no key: the metadata of [`SlashingDb::export_pubkeys`]
+/// and no record.
+fn empty_export(gvr: &eth_types::Root) -> Result<ExportedInterchange, SlashingProtectionError> {
+    let interchange = slashing::InterchangeFormat {
+        metadata: slashing::InterchangeMetadata {
+            interchange_format_version: "5".to_string(),
+            genesis_validators_root: eth_types::canonical::gvr_hex::GvrHex::from_root(*gvr)
+                .as_normalised_hex()
+                .to_string(),
+        },
+        data: Vec::new(),
+    };
+    let json = serde_json::to_string(&interchange)
+        .map_err(|e| SlashingProtectionError::Backend(format!("serialization failed: {e}")))?;
+    Ok(ExportedInterchange { json, with_history: Vec::new() })
 }
 
 /// Return `interchange`, or an error that names each key whose record

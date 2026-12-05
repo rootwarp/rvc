@@ -50,8 +50,11 @@ thread_local! {
     /// The next fsync of this path in [`sync_handle`] fails.
     static DENYLIST_SYNC_FAILS: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
-    /// The next [`set_owner_only_perms`] call fails.
+    /// The next [`set_owner_only_perms_on`] call fails.
     static DENYLIST_CHMOD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs one time, before the mode of the denylist file is set.
+    static BEFORE_DENYLIST_CHMOD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// One fsync seen by tests: the path the handle was opened from, keyed by
@@ -188,6 +191,31 @@ impl DeletionDenylist {
     /// the next insert retries it, even though the file then exists. A
     /// [`Self::remove`] also leaves the parent owed to the next insert.
     pub fn insert(&self, pubkey: &[u8; 48]) -> Result<(), DeletionDenylistError> {
+        self.insert_with(pubkey, |line, unsynced_dirs| append_line(&self.path, line, unsynced_dirs))
+    }
+
+    /// [`Self::insert`] through `dir`, the open directory that holds the file.
+    ///
+    /// The file is opened from `dir` with `O_NOFOLLOW`, and its mode is set
+    /// on that handle. A symlink at the file name is an error, and a change
+    /// of the directory path after `dir` was opened does not move the write.
+    /// The caller must pass the directory of [`Self::path`].
+    #[cfg(unix)]
+    pub(crate) fn insert_in(
+        &self,
+        dir: &crate::dir_handle::DirHandle,
+        pubkey: &[u8; 48],
+    ) -> Result<(), DeletionDenylistError> {
+        self.insert_with(pubkey, |line, unsynced_dirs| {
+            append_line_in(dir, &self.path, line, unsynced_dirs)
+        })
+    }
+
+    fn insert_with(
+        &self,
+        pubkey: &[u8; 48],
+        append: impl FnOnce(&str, &mut BTreeSet<PathBuf>) -> Result<(), DeletionDenylistError>,
+    ) -> Result<(), DeletionDenylistError> {
         let mut keys = self.keys.lock();
         let mut unsynced_dirs = self.unsynced_dirs.lock();
         let added = keys.insert(*pubkey);
@@ -198,7 +226,7 @@ impl DeletionDenylist {
         // Drop the set mutation intent only after durable write succeeds: if
         // append fails, roll back the in-memory insert so state stays consistent.
         // A key that was already present is appended again. Load ignores duplicates.
-        if let Err(e) = append_line(&self.path, &format_pubkey_line(pubkey), &mut unsynced_dirs) {
+        if let Err(e) = append(&format_pubkey_line(pubkey), &mut unsynced_dirs) {
             if added {
                 keys.remove(pubkey);
             }
@@ -309,19 +337,63 @@ fn format_pubkey_line(pubkey: &[u8; 48]) -> String {
     format!("0x{}\n", hex::encode(pubkey))
 }
 
-fn set_owner_only_perms(path: &Path) -> Result<(), DeletionDenylistError> {
+/// Mode `0o600` on the open `file`, which was opened from `path`.
+#[cfg(unix)]
+fn set_owner_only_perms_on(file: &File, path: &Path) -> Result<(), DeletionDenylistError> {
+    use std::os::unix::fs::PermissionsExt;
     #[cfg(test)]
     if DENYLIST_CHMOD_FAILS.take() {
         let source = std::io::Error::other("injected chmod failure");
         return Err(DeletionDenylistError::Io { path: path.to_path_buf(), source });
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|source| DeletionDenylistError::Io { path: path.to_path_buf(), source })?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DENYLIST_CHMOD.with(|hook| hook.borrow_mut().take()) {
+        hook();
     }
-    let _ = path;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|source| DeletionDenylistError::Io { path: path.to_path_buf(), source })
+}
+
+/// [`append_line`] through `dir`, which holds the file `path`.
+#[cfg(unix)]
+fn append_line_in(
+    dir: &crate::dir_handle::DirHandle,
+    path: &Path,
+    line: &str,
+    unsynced_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<(), DeletionDenylistError> {
+    let io = |source| DeletionDenylistError::Io { path: path.to_path_buf(), source };
+    let name = path.file_name().unwrap_or(std::ffi::OsStr::new(DELETED_KEYS_FILENAME));
+    let parent = parent_dir(path).to_path_buf();
+    let append = libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mut file = match dir.open_at(name, append | libc::O_CREAT | libc::O_EXCL, 0o600) {
+        Ok(file) => {
+            unsynced_dirs.insert(parent.clone());
+            file
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            dir.open_at(name, append, 0).map_err(io)?
+        }
+        Err(e) => return Err(io(e)),
+    };
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(io(std::io::Error::other("not a regular file")));
+    }
+    file.write_all(line.as_bytes()).map_err(io)?;
+    sync_handle(&file, path).map_err(io)?;
+    if unsynced_dirs.remove(&parent) {
+        if let Err(source) = sync_handle(dir.file(), &parent) {
+            unsynced_dirs.insert(parent.clone());
+            return Err(DeletionDenylistError::Io { path: parent, source });
+        }
+    }
+    sync_owed_dirs(unsynced_dirs)?;
+    set_owner_only_perms_on(&file, path)
+}
+
+/// Mode `0o600` on the open `file`. No-op off Unix.
+#[cfg(not(unix))]
+fn set_owner_only_perms_on(_file: &File, _path: &Path) -> Result<(), DeletionDenylistError> {
     Ok(())
 }
 
@@ -342,13 +414,15 @@ fn append_line(
         }
         Err(e) => return Err(io(e)),
     };
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(io(std::io::Error::other("not a regular file")));
+    }
     file.write_all(line.as_bytes()).map_err(io)?;
     sync_handle(&file, path).map_err(io)?;
     sync_owed_dirs(unsynced_dirs)?;
 
     // Ensure mode even if the file already existed with looser perms.
-    set_owner_only_perms(path)?;
-    Ok(())
+    set_owner_only_perms_on(&file, path)
 }
 
 fn create_parent_dir(
@@ -389,13 +463,14 @@ fn open_regular_file(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Follows no link, and does not wait for the reader of a FIFO.
 fn open_for_append(path: &Path, create_new: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.append(true).create_new(create_new);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options.open(path)
 }
@@ -469,14 +544,27 @@ fn rewrite_file(path: &Path, keys: &HashSet<[u8; 48]>) -> Result<(), DeletionDen
             .create(true)
             .truncate(true)
             .mode(0o600)
+            // No `O_NONBLOCK`: the #1041 liveness tests park this write on a FIFO.
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp_path)
             .map_err(|source| DeletionDenylistError::Io { path: tmp_path.clone(), source })?;
+        if !file
+            .metadata()
+            .map_err(|source| DeletionDenylistError::Io { path: tmp_path.clone(), source })?
+            .is_file()
+        {
+            let source = std::io::Error::other("not a regular file");
+            return Err(DeletionDenylistError::Io { path: tmp_path, source });
+        }
         for pk in keys {
             file.write_all(format_pubkey_line(pk).as_bytes())
                 .map_err(|source| DeletionDenylistError::Io { path: tmp_path.clone(), source })?;
         }
         file.sync_all()
             .map_err(|source| DeletionDenylistError::Io { path: tmp_path.clone(), source })?;
+        // The rename is the last step. An error after it would report a
+        // failed remove for a key that the file no longer has.
+        set_owner_only_perms_on(&file, &tmp_path)?;
     }
 
     #[cfg(not(unix))]
@@ -496,9 +584,6 @@ fn rewrite_file(path: &Path, keys: &HashSet<[u8; 48]>) -> Result<(), DeletionDen
             .map_err(|source| DeletionDenylistError::Io { path: tmp_path.clone(), source })?;
     }
 
-    // The rename is the last step. An error after it would report a failed
-    // remove for a key that the file no longer has.
-    set_owner_only_perms(&tmp_path)?;
     fs::rename(&tmp_path, path)
         .map_err(|source| DeletionDenylistError::Io { path: path.to_path_buf(), source })
 }
@@ -590,6 +675,54 @@ mod tests {
         assert_eq!(take_syncs(), [], "nothing is owed after the retry");
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
         assert!(DeletionDenylist::load(root.path()).unwrap().is_empty());
+    }
+
+    /// The write by path (a DELETE with no keystore directory, an import
+    /// rollback, and a remove) does not write or chmod through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_by_path_does_not_follow_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = TempDir::new().unwrap();
+        let path = deleted_keys_path(root.path());
+        let tmp = root.path().join(format!("{DELETED_KEYS_FILENAME}.tmp"));
+        let target = root.path().join("validators.toml");
+        fs::write(&target, "[defaults]\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let assert_unchanged = |case: &str| {
+            assert_eq!(fs::read_to_string(&target).unwrap(), "[defaults]\n", "{case}");
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "{case}");
+        };
+
+        symlink(&target, &path).unwrap();
+        let denylist = DeletionDenylist::empty_at(path.clone());
+        denylist.insert(&sample_pubkey(1)).expect_err("insert through a link");
+        assert_unchanged("insert");
+
+        fs::remove_file(&path).unwrap();
+        let denylist = DeletionDenylist::empty_at(path.clone());
+        for n in [1, 2] {
+            denylist.insert(&sample_pubkey(n)).unwrap();
+        }
+        symlink(&target, &tmp).unwrap();
+        denylist.remove(&sample_pubkey(1)).expect_err("rewrite through a link");
+        assert_unchanged("remove");
+
+        // The file becomes a link after the open: the mode is set on the
+        // open file, not on the link target.
+        let (linked, aside) = (path.clone(), root.path().join("aside"));
+        let to = target.clone();
+        BEFORE_DENYLIST_CHMOD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&linked, &aside).unwrap();
+                symlink(&to, &linked).unwrap();
+            }));
+        });
+        denylist.insert(&sample_pubkey(3)).unwrap();
+        assert_unchanged("chmod");
+        let mode = fs::metadata(root.path().join("aside")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[cfg(unix)]

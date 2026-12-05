@@ -18,6 +18,8 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::deletion_denylist::DeletionDenylist;
+#[cfg(unix)]
+use crate::dir_handle::DirHandle;
 use crate::key_admission::{AdmissionOutcome, AdmissionSource, KeyAdmissionService};
 use crate::orchestrator::PubkeyMap;
 use crate::quiesce::{QuiesceRegistry, TrackedKeys};
@@ -271,7 +273,8 @@ impl KeystoreManagerAdapter {
     }
 
     /// Keystore unlink, then the keystore-directory fsync, then the import
-    /// secret, then M-12 sidecars, then the denylist.
+    /// secret, then M-12 sidecars and a staged `.json.partial`, then the
+    /// denylist. A sidecar or partial that cannot be removed is logged.
     ///
     /// The secret and the sidecars are removed only after the fsync succeeds, so
     /// a crash cannot bring back the keystore without them.
@@ -283,16 +286,7 @@ impl KeystoreManagerAdapter {
     /// caller removes the signing-registry entry only after this returns `Ok`.
     /// `Ok(true)` means a keystore file was unlinked.
     fn remove_key_files(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
-        let keystore_removed = remove_matching_keystore_files(&self.keystore_dir, pubkey)?;
-        let removal = sync_keystore_dir_after_delete(&self.keystore_dir)
-            .and_then(|()| remove_import_secret(&self.keystore_dir, pubkey));
-        if removal.is_ok() {
-            let _ = std::fs::remove_file(import_meta_path(&self.keystore_dir, pubkey));
-            let _ = std::fs::remove_file(staged_meta_path(&self.keystore_dir, pubkey));
-            remove_leftover_removing_sidecars(&self.keystore_dir, pubkey);
-        }
-        insert_denylist_after_secret(self.denylist.as_ref(), pubkey, removal)?;
-        Ok(keystore_removed)
+        remove_key_files(&self.keystore_dir, self.denylist.as_ref(), pubkey)
     }
 }
 
@@ -330,32 +324,6 @@ fn staged_keystore_path(keystore_dir: &Path, pubkey: &Pubkey) -> PathBuf {
 
 fn staged_meta_path(keystore_dir: &Path, pubkey: &Pubkey) -> PathBuf {
     keystore_dir.join(format!("{}.import_meta.json.partial", pubkey_hex(pubkey)))
-}
-
-/// Drop leftover `0x<pubkey>.import_meta.json.removing.<n>` files.
-///
-/// Older cleanups renamed the final sidecar aside before unlink. A crash left
-/// those set-asides on disk; boot still treats them as unfinished. DELETE and
-/// Safe cleanup remove them under `tracked_keys`.
-fn remove_leftover_removing_sidecars(keystore_dir: &Path, pubkey: &Pubkey) {
-    let prefix = format!("{}.import_meta.json.removing.", pubkey_hex(pubkey));
-    let entries = match std::fs::read_dir(keystore_dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        let after = &name[prefix.len()..];
-        if after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let _ = std::fs::remove_file(entry.path());
-    }
 }
 
 /// Write a new file with mode `0600`.
@@ -396,10 +364,43 @@ thread_local! {
     /// with `PermissionDenied`.
     pub(super) static KEYSTORE_UNLINK_FAILS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Runs one time in [`remove_matching_keystore_files`], before the first
+    /// read of a candidate.
+    pub(super) static BEFORE_KEYSTORE_READ: OnceHook = const { std::cell::RefCell::new(None) };
+    /// Runs one time in [`remove_matching_keystore_files`], after the
+    /// directory is open and before its entries are listed.
+    pub(super) static BEFORE_KEYSTORE_LIST: OnceHook = const { std::cell::RefCell::new(None) };
+}
+
+/// A test hook that runs one time.
+#[cfg(test)]
+type OnceHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+fn run_once(slot: &'static std::thread::LocalKey<OnceHook>) {
+    if let Some(hook) = slot.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 fn sync_keystore_dir(dir: &Path) -> Result<(), ImportKeystoreError> {
     #[cfg(test)]
+    injected_sync_failure(dir)?;
+    let file = std::fs::File::open(dir).map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
+    file.sync_all().map_err(|e| ImportKeystoreError::Io(e.to_string()))
+}
+
+/// [`sync_keystore_dir`] on an open directory. `path` names it in messages.
+#[cfg(unix)]
+fn sync_dir_handle(dir: &DirHandle, path: &Path) -> Result<(), ImportKeystoreError> {
+    #[cfg(test)]
+    injected_sync_failure(path)?;
+    let _ = path;
+    dir.file().sync_all().map_err(|e| ImportKeystoreError::Io(e.to_string()))
+}
+
+#[cfg(test)]
+fn injected_sync_failure(dir: &Path) -> Result<(), ImportKeystoreError> {
     {
         let call = IMPORT_SECRET_DIR_SYNC_CALLS.with(|slot| {
             let next = slot.get().saturating_add(1);
@@ -418,30 +419,12 @@ fn sync_keystore_dir(dir: &Path) -> Result<(), ImportKeystoreError> {
             )));
         }
     }
-    let file = std::fs::File::open(dir).map_err(|e| ImportKeystoreError::Io(e.to_string()))?;
-    file.sync_all().map_err(|e| ImportKeystoreError::Io(e.to_string()))
-}
-
-/// A missing keystore directory has nothing to fsync.
-fn sync_keystore_dir_after_delete(keystore_dir: &Path) -> Result<(), ImportKeystoreError> {
-    match std::fs::metadata(keystore_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => sync_keystore_dir(keystore_dir)
-            .map_err(|e| ImportKeystoreError::Io(format!("sync keystore directory: {e}"))),
-    }
+    Ok(())
 }
 
 fn unlink_import_path(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if IMPORT_SECRET_REMOVE_FAILS.with(|flag| flag.replace(false)) {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"));
-    }
-    std::fs::remove_file(path)
-}
-
-fn unlink_keystore_file(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if KEYSTORE_UNLINK_FAILS.with(|flag| flag.replace(false)) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"));
     }
     std::fs::remove_file(path)
@@ -749,13 +732,19 @@ fn remove_import_secret(keystore_dir: &Path, pubkey: &Pubkey) -> Result<(), Impo
 ///
 /// A failure of either still denylists the key. Registry updates stay with
 /// the caller and run only when this returns `Ok`.
+#[cfg(unix)]
 fn insert_denylist_after_secret(
     denylist: Option<&Arc<DeletionDenylist>>,
+    dir: Option<&DirHandle>,
     pubkey: &Pubkey,
     secret_removed: Result<(), ImportKeystoreError>,
 ) -> Result<(), DeleteKeystoreError> {
     if let Some(denylist) = denylist {
-        if let Err(e) = denylist.insert(pubkey) {
+        let inserted = match dir {
+            Some(dir) => denylist.insert_in(dir, pubkey),
+            None => denylist.insert(pubkey),
+        };
+        if let Err(e) = inserted {
             let deny = e.to_string();
             return Err(match secret_removed {
                 Ok(()) => DeleteKeystoreError::Io(deny),
@@ -949,8 +938,51 @@ fn empty_unless_excluded(
     }
 }
 
-/// Unlink every keystore JSON under `keystore_dir` whose `pubkey` field
-/// decodes to `pubkey`.
+/// Remove the files of `pubkey` from `keystore_dir`, then write the denylist.
+///
+/// The directory is opened one time. Each list, read, unlink, and fsync, the
+/// import-secret removal, and the denylist write (when the denylist file is
+/// in this directory) go through that handle. A change of `keystore_dir`, or
+/// of a parent, to a symlink after the open thus cannot make DELETE read,
+/// write, or remove a file in another directory.
+#[cfg(unix)]
+fn remove_key_files(
+    keystore_dir: &Path,
+    denylist: Option<&Arc<DeletionDenylist>>,
+    pubkey: &Pubkey,
+) -> Result<bool, DeleteKeystoreError> {
+    let io = |e: std::io::Error| DeleteKeystoreError::Io(e.to_string());
+    let Some(dir) = DirHandle::open(keystore_dir).map_err(io)? else {
+        // No directory, so no file to remove. The denylist write can create it.
+        insert_denylist_after_secret(denylist, None, pubkey, Ok(()))?;
+        return Ok(false);
+    };
+    let keystore_removed = remove_matching_keystore_files(&dir, pubkey)?;
+    let removal = sync_dir_handle(&dir, keystore_dir)
+        .map_err(|e| ImportKeystoreError::Io(format!("sync keystore directory: {e}")))
+        .and_then(|()| remove_import_secret_in(&dir, keystore_dir, pubkey));
+    if removal.is_ok() {
+        remove_leftover_files(&dir, pubkey);
+    }
+    let in_dir = denylist.is_some_and(|denylist| {
+        denylist.path() == crate::deletion_denylist::deleted_keys_path(keystore_dir)
+    });
+    insert_denylist_after_secret(denylist, in_dir.then_some(&dir), pubkey, removal)?;
+    Ok(keystore_removed)
+}
+
+/// DELETE is supported only on Unix.
+#[cfg(not(unix))]
+fn remove_key_files(
+    _keystore_dir: &Path,
+    _denylist: Option<&Arc<DeletionDenylist>>,
+    _pubkey: &Pubkey,
+) -> Result<bool, DeleteKeystoreError> {
+    Err(DeleteKeystoreError::Io("keystore DELETE is supported only on Unix".into()))
+}
+
+/// Unlink every keystore JSON in `dir` whose `pubkey` field decodes to
+/// `pubkey`.
 ///
 /// The match is the 48 decoded bytes. A filename that contains the hex,
 /// including the canonical `0x{hex}.json` name, is not enough: the JSON
@@ -958,30 +990,23 @@ fn empty_unless_excluded(
 ///
 /// Returns whether any file was unlinked. No matching file is `Ok(false)`.
 ///
-/// Path containment: each candidate is canonicalized and must stay under
-/// `keystore_dir` before it is read or unlinked. A symlink that resolves
-/// outside the directory is skipped.
+/// A symlink entry is read only when its text is a relative path with no
+/// `..` and no symlink on the way ([`DirHandle::open_link_inside`]). DELETE
+/// then unlinks the link and keeps its target. Each other link is skipped.
+#[cfg(unix)]
 fn remove_matching_keystore_files(
-    keystore_dir: &Path,
+    dir: &DirHandle,
     pubkey: &Pubkey,
 ) -> Result<bool, DeleteKeystoreError> {
-    let entries = match std::fs::read_dir(keystore_dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(DeleteKeystoreError::Io(e.to_string())),
-    };
-
-    let canonical_dir = match keystore_dir.canonicalize() {
-        Ok(path) => path,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(DeleteKeystoreError::Io(e.to_string())),
-    };
+    let io = |e: std::io::Error| DeleteKeystoreError::Io(e.to_string());
+    #[cfg(test)]
+    run_once(&BEFORE_KEYSTORE_LIST);
+    let names = dir.names().map_err(io)?;
 
     let canonical_name = format!("{}.json", pubkey_hex(*pubkey));
     let mut removed = false;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+    for entry in names {
+        let Some(name) = entry.to_str() else {
             continue;
         };
         // Only keystore JSON; never the import-meta sidecar (handled separately).
@@ -989,29 +1014,23 @@ fn remove_matching_keystore_files(
             continue;
         }
 
-        let canonical_file = match path.canonicalize() {
-            Ok(path) => path,
-            Err(e) => {
-                warn_unreadable_keystore(pubkey, &name, &e);
+        #[cfg(test)]
+        run_once(&BEFORE_KEYSTORE_READ);
+        let content = match read_candidate(dir, &entry) {
+            Ok(Candidate::Keystore(content)) => content,
+            // Boot also skips a path that is not a file.
+            Ok(Candidate::NotFile) => continue,
+            Ok(Candidate::Refused) => {
+                warn!(
+                    pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                    file = ?name,
+                    "DELETE skips a keystore link that is not a relative path inside the \
+                     keystore directory and leaves it in place"
+                );
                 continue;
             }
-        };
-        if !canonical_file.starts_with(&canonical_dir) {
-            warn!(
-                path = %path.display(),
-                "Skipping keystore candidate outside keystore directory during delete"
-            );
-            continue;
-        }
-        // Boot also skips a path that is not a file.
-        if !canonical_file.is_file() {
-            continue;
-        }
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
             Err(e) => {
-                warn_unreadable_keystore(pubkey, &name, &e);
+                warn_unreadable_keystore(pubkey, name, &e);
                 continue;
             }
         };
@@ -1019,7 +1038,7 @@ fn remove_matching_keystore_files(
             continue;
         }
 
-        match unlink_keystore_file(&path) {
+        match unlink_keystore_entry(dir, &entry) {
             Ok(()) => {
                 removed = true;
                 if name != canonical_name {
@@ -1030,11 +1049,202 @@ fn remove_matching_keystore_files(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(DeleteKeystoreError::Io(e.to_string())),
+            Err(e) => return Err(io(e)),
         }
     }
 
     Ok(removed)
+}
+
+/// A candidate entry of the keystore directory.
+#[cfg(unix)]
+enum Candidate {
+    /// The text of a regular file, or of the file that an accepted link names.
+    Keystore(String),
+    /// A directory, a FIFO, or another entry that is not a regular file.
+    NotFile,
+    /// A link that [`DirHandle::open_link_inside`] does not follow.
+    Refused,
+}
+
+#[cfg(unix)]
+fn read_candidate(dir: &DirHandle, name: &std::ffi::OsStr) -> std::io::Result<Candidate> {
+    use std::io::Read;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = match dir.open_at(name, flags, 0) {
+        Err(e) if crate::dir_handle::refused_link(&e) => match dir.open_link_inside(name)? {
+            Some(file) => file,
+            None => return Ok(Candidate::Refused),
+        },
+        opened => opened?,
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(Candidate::NotFile);
+    }
+    let mut content = String::new();
+    (&file).read_to_string(&mut content)?;
+    Ok(Candidate::Keystore(content))
+}
+
+#[cfg(unix)]
+fn unlink_keystore_entry(dir: &DirHandle, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    #[cfg(test)]
+    if KEYSTORE_UNLINK_FAILS.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"));
+    }
+    dir.unlink(name)
+}
+
+/// Remove the sidecars, the staged keystore, and each leftover
+/// `0x<pubkey>.import_meta.json.removing.<n>` of `pubkey` from `dir`.
+///
+/// Older cleanups renamed the final sidecar aside before unlink. A crash left
+/// those set-asides on disk; boot still treats them as unfinished. DELETE and
+/// Safe cleanup remove them under `tracked_keys`.
+///
+/// The removal is best effort: a failure leaves the file and logs its name.
+/// The denylist stops the key after a restart.
+#[cfg(unix)]
+fn remove_leftover_files(dir: &DirHandle, pubkey: &Pubkey) {
+    use std::ffi::OsString;
+    let hex_key = pubkey_hex(pubkey);
+    let mut names: Vec<OsString> = [
+        format!("{hex_key}.import_meta.json"),
+        format!("{hex_key}.import_meta.json.partial"),
+        format!("{hex_key}.json.partial"),
+    ]
+    .map(OsString::from)
+    .into();
+    let removing = format!("{hex_key}.import_meta.json.removing.");
+    match dir.names() {
+        Ok(all) => names.extend(all.into_iter().filter(|name| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix(&removing))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })),
+        Err(e) => warn!(
+            pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+            error = %e,
+            "DELETE cannot list the keystore directory for leftover files of the key"
+        ),
+    }
+    for name in names {
+        match dir.unlink(&name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                file = ?name,
+                error = %e,
+                "DELETE cannot remove a leftover file of the key"
+            ),
+        }
+    }
+}
+
+/// [`remove_import_secret`] through `dir`, the open keystore directory.
+/// `keystore_dir` names it in messages.
+///
+/// `.rvc.keymanager-secrets` is opened from `dir` with `O_NOFOLLOW`, so a
+/// symlink at that name is an error and nothing is removed through it.
+#[cfg(unix)]
+fn remove_import_secret_in(
+    dir: &DirHandle,
+    keystore_dir: &Path,
+    pubkey: &Pubkey,
+) -> Result<(), ImportKeystoreError> {
+    let secrets_name = std::ffi::OsStr::new(crate::config::Config::IMPORT_SECRETS_DIR);
+    let secrets = match dir.open_subdir(secrets_name) {
+        Ok(Some(secrets)) => secrets,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            return Err(ImportKeystoreError::Io(format!("open import secret directory: {e}")));
+        }
+    };
+    let secrets_path = import_secrets_dir(keystore_dir);
+    let mut removed = false;
+    let mut first_err = None;
+    match unlink_secret_entry(&secrets, std::ffi::OsStr::new(&pubkey_hex(pubkey))) {
+        Ok(()) => removed = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn!(
+                pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                error = %e,
+                "failed to remove an import password secret"
+            );
+            first_err =
+                Some(ImportKeystoreError::Io(format!("remove import password secret: {e}")));
+        }
+    }
+    // Partials are attempted even when the final secret could not be removed.
+    if let Err(e) = remove_staged_secret_partials_in(&secrets, &secrets_path, pubkey) {
+        first_err = Some(match first_err {
+            Some(first) => attach_import_sync(Some(first), e),
+            None => e,
+        });
+    }
+    if removed {
+        if let Err(sync_err) = sync_dir_handle(&secrets, &secrets_path) {
+            first_err = Some(attach_import_sync(first_err, sync_err));
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// [`remove_staged_secret_partials`] through `secrets`, the open secrets
+/// directory at `secrets_path`.
+#[cfg(unix)]
+fn remove_staged_secret_partials_in(
+    secrets: &DirHandle,
+    secrets_path: &Path,
+    pubkey: &Pubkey,
+) -> Result<(), ImportKeystoreError> {
+    let prefix = format!(".{}.", pubkey_hex(pubkey));
+    let names = secrets
+        .names()
+        .map_err(|e| ImportKeystoreError::Io(format!("read import secret directory: {e}")))?;
+    let mut removed = false;
+    let mut first_err = None;
+    for name in names {
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if !text.starts_with(&prefix) || !crate::config::is_staged_import_secret_name(text) {
+            continue;
+        }
+        match unlink_secret_entry(secrets, &name) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err =
+                        Some(ImportKeystoreError::Io(format!("remove staged import secret: {e}")));
+                }
+            }
+        }
+    }
+    if removed {
+        if let Err(sync_err) = sync_dir_handle(secrets, secrets_path) {
+            first_err = Some(attach_import_sync(first_err, sync_err));
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn unlink_secret_entry(secrets: &DirHandle, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    #[cfg(test)]
+    if IMPORT_SECRET_REMOVE_FAILS.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"));
+    }
+    secrets.unlink(name)
 }
 
 /// The file can belong to any key. The denylist stops `pubkey` after a restart.
@@ -1605,7 +1815,8 @@ impl KeystoreManagerAdapter {
         //      in step 1 (or in an earlier attempt) is durable.
         //   3. Remove the import secret when step 2 succeeds, including the
         //      secrets-dir fsync.
-        //   4. M-12 sidecars when step 3 succeeds.
+        //   4. M-12 sidecars and a staged `.json.partial` when step 3
+        //      succeeds. Best effort: a failure is logged.
         //   5. Durable denylist.insert, including when step 2 or 3 fails. The
         //      first insert also fsyncs the denylist's directory.
         //   6. Remove from the signing registry only when this returns Ok.

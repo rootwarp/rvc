@@ -2414,6 +2414,296 @@ fn delete_skips_a_keystore_symlink_that_resolves_outside_the_directory() {
     assert_eq!(std::fs::read(&outside_file).unwrap(), keystore_document(&pk, false).as_bytes());
 }
 
+/// Where a test swaps the keystore directory for a symlink.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum Swap {
+    /// To another directory, before DELETE lists the opened directory.
+    BeforeList,
+    /// To another directory, before DELETE reads the first candidate.
+    BeforeRead,
+    /// To a directory that DELETE cannot open by its path, before the list.
+    ToLocked,
+}
+
+/// Each entry under `dir`, by its relative path: kind, mode, and the bytes or
+/// the link text. Links are not followed.
+#[cfg(unix)]
+fn tree_snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, (u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let body = if meta.file_type().is_symlink() {
+                std::fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes()
+            } else if meta.is_dir() {
+                pending.push(path.clone());
+                Vec::new()
+            } else {
+                std::fs::read(&path).unwrap()
+            };
+            let key = path.strip_prefix(dir).unwrap().display().to_string();
+            out.insert(key, (meta.mode(), body));
+        }
+    }
+    out
+}
+
+/// The keystore directory becomes a symlink while a DELETE runs. DELETE
+/// lists, reads, unlinks, and fsyncs only in the directory that it opened,
+/// and writes the denylist entry there. The other directory, and each file
+/// that its symlinks name, does not change.
+#[cfg(unix)]
+#[test]
+fn delete_touches_only_the_directory_that_it_opened() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for swap in [Swap::BeforeList, Swap::BeforeRead, Swap::ToLocked] {
+        let parent = TempDir::new().unwrap();
+        let path = |name: &str| parent.path().join(name);
+        let (keys, moved, other, victim) =
+            (path("keys"), path("moved"), path("other"), path("victim"));
+        for dir in [&keys, &other, &victim] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let (adapter, _composite, _validators) = validators_backed_adapter(&keys);
+        let pk = SecretKey::generate().public_key().to_bytes();
+        let decoy = neighbour_pubkey(&pk, 0);
+        let hex_key = pubkey_hex(pk);
+
+        // The opened directory: two keystores of the key (a file and a link),
+        // a decoy keystore, an absolute link, and the leftovers of the key.
+        write_named_keystore(&keys, "a.json", &decoy, false);
+        write_named_keystore(&keys, "b.json", &pk, false);
+        write_named_keystore(&keys, "store.txt", &pk, false);
+        symlink("store.txt", keys.join("link.json")).unwrap();
+        write_named_keystore(&keys, "abs-target.txt", &decoy, false);
+        symlink(keys.join("abs-target.txt"), keys.join("abs.json")).unwrap();
+        write_secret_bytes(&keys, &pk, b"secret-material");
+        let staged_secret = format!(".{hex_key}.1.2.keymanager-secret.partial");
+        std::fs::write(keys.join(".rvc.keymanager-secrets").join(&staged_secret), b"s").unwrap();
+        write_sidecars(&keys, &pk);
+        write_named_keystore(&keys, &format!("{hex_key}.json.partial"), &pk, false);
+
+        // The other directory: the same leftovers, and links to the victim.
+        std::fs::write(victim.join("validators.toml"), b"[defaults]\n").unwrap();
+        std::fs::set_permissions(victim.join("validators.toml"), PermissionsExt::from_mode(0o644))
+            .unwrap();
+        write_secret_bytes(&victim, &pk, b"victim-secret");
+        symlink(victim.join("validators.toml"), other.join(".rvc.deleted_keys")).unwrap();
+        symlink(victim.join(".rvc.keymanager-secrets"), other.join(".rvc.keymanager-secrets"))
+            .unwrap();
+        write_sidecars(&other, &pk);
+        write_named_keystore(&other, &format!("{hex_key}.json.partial"), &pk, false);
+        write_named_keystore(&other, "abs-target.txt", &pk, false);
+        match swap {
+            Swap::BeforeList => write_named_keystore(&other, "c.json", &pk, false),
+            Swap::BeforeRead | Swap::ToLocked => {
+                for name in ["a.json", "b.json", "store.txt"] {
+                    write_named_keystore(&other, name, &pk, false);
+                }
+                symlink("store.txt", other.join("link.json")).unwrap();
+            }
+        }
+        let locked = path("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let before = (tree_snapshot(&other), tree_snapshot(&victim));
+
+        let to = if matches!(swap, Swap::ToLocked) { locked.clone() } else { other.clone() };
+        let (from, aside) = (keys.clone(), moved.clone());
+        let lock = locked.clone();
+        let hook: Box<dyn FnOnce()> = Box::new(move || {
+            std::fs::rename(&from, &aside).unwrap();
+            symlink(&to, &from).unwrap();
+            set_mode(&lock, 0o000);
+        });
+        let slot = match swap {
+            Swap::BeforeList | Swap::ToLocked => &super::super::keystore::BEFORE_KEYSTORE_LIST,
+            Swap::BeforeRead => &super::super::keystore::BEFORE_KEYSTORE_READ,
+        };
+        slot.with(|slot| *slot.borrow_mut() = Some(hook));
+
+        let result = adapter.delete_keystore(&pk);
+        set_mode(&locked, 0o700);
+        assert!(matches!(result, Ok(true)), "{swap:?}: {result:?}");
+        assert_eq!((tree_snapshot(&other), tree_snapshot(&victim)), before, "{swap:?}");
+        assert!(tree_snapshot(&locked).is_empty(), "{swap:?}");
+
+        for name in ["b.json", "link.json"] {
+            assert!(std::fs::symlink_metadata(moved.join(name)).is_err(), "{swap:?}: {name}");
+        }
+        for name in ["a.json", "store.txt", "abs.json", "abs-target.txt"] {
+            assert!(std::fs::symlink_metadata(moved.join(name)).is_ok(), "{swap:?}: {name}");
+        }
+        assert!(!secret_file(&moved, &pk).exists(), "{swap:?}");
+        assert!(!moved.join(".rvc.keymanager-secrets").join(&staged_secret).exists(), "{swap:?}");
+        for leftover in sidecar_paths(&moved, &pk) {
+            assert!(!leftover.exists(), "{swap:?}: {}", leftover.display());
+        }
+        assert!(!moved.join(format!("{hex_key}.json.partial")).exists(), "{swap:?}");
+        let denylist = moved.join(".rvc.deleted_keys");
+        let meta = std::fs::symlink_metadata(&denylist).expect("the entry is in the opened dir");
+        assert!(meta.is_file(), "{swap:?}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{swap:?}");
+        assert!(reloaded_denylist(&moved).contains(&pk), "{swap:?}");
+    }
+}
+
+/// DELETE follows a keystore link only by a relative path inside the
+/// directory. An absolute link, a link through `..`, and a link to a link
+/// stay, also when the file that they name holds the key.
+#[cfg(unix)]
+#[test]
+#[tracing_test::traced_test]
+fn delete_leaves_a_keystore_link_that_is_not_a_relative_path_inside() {
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let pk = SecretKey::generate().public_key().to_bytes();
+    let dir = keystore_dir.path();
+    write_named_keystore(dir, "store.txt", &pk, false);
+    let dir_name = dir.file_name().unwrap().to_str().unwrap();
+    std::os::unix::fs::symlink(dir.join("store.txt"), dir.join("abs.json")).unwrap();
+    std::os::unix::fs::symlink(format!("../{dir_name}/store.txt"), dir.join("up.json")).unwrap();
+    std::os::unix::fs::symlink("abs.json", dir.join("chain.json")).unwrap();
+
+    assert!(!adapter.delete_keystore(&pk).expect("delete"));
+    for name in ["abs.json", "up.json", "chain.json"] {
+        assert!(std::fs::symlink_metadata(dir.join(name)).is_ok(), "{name}");
+        assert!(logs_contain(name), "{name}");
+    }
+    assert!(logs_contain("DELETE skips a keystore link that is not a relative path inside"));
+    assert!(dir.join("store.txt").exists());
+}
+
+/// `.rvc.keymanager-secrets` and `.rvc.deleted_keys` are opened with
+/// `O_NOFOLLOW`. A symlink at either name fails the DELETE, and DELETE
+/// removes, writes, or chmods nothing through it.
+#[cfg(unix)]
+#[test]
+fn delete_does_not_follow_a_symlinked_secrets_dir_or_denylist() {
+    for linked in [".rvc.keymanager-secrets", ".rvc.deleted_keys"] {
+        let keystore_dir = TempDir::new().unwrap();
+        let victim = TempDir::new().unwrap();
+        let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+        let pk = SecretKey::generate().public_key().to_bytes();
+        write_named_keystore(keystore_dir.path(), "k.json", &pk, false);
+        write_secret_bytes(victim.path(), &pk, b"victim-secret");
+        std::fs::write(victim.path().join("validators.toml"), b"[defaults]\n").unwrap();
+        set_mode(&victim.path().join("validators.toml"), 0o644);
+        let target = match linked {
+            ".rvc.keymanager-secrets" => victim.path().join(".rvc.keymanager-secrets"),
+            _ => victim.path().join("validators.toml"),
+        };
+        std::os::unix::fs::symlink(&target, keystore_dir.path().join(linked)).unwrap();
+        let before = tree_snapshot(victim.path());
+
+        let err = adapter.delete_keystore(&pk).expect_err(linked);
+        assert!(matches!(err, keymanager_api::traits::DeleteKeystoreError::Io(_)), "{err}");
+        assert_eq!(tree_snapshot(victim.path()), before, "{linked}");
+        assert!(!keystore_dir.path().join("k.json").exists(), "{linked}");
+    }
+}
+
+/// Boot loads a `*.json` link to a file in the directory. DELETE removes the
+/// link and keeps the file that it points to.
+#[cfg(unix)]
+#[test]
+fn delete_removes_an_inward_keystore_symlink_and_keeps_its_target() {
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let pk = SecretKey::generate().public_key().to_bytes();
+    let target = keystore_dir.path().join("store.txt");
+    std::fs::write(&target, keystore_document(&pk, false)).unwrap();
+    let link = keystore_dir.path().join("linked.json");
+    std::os::unix::fs::symlink("store.txt", &link).unwrap();
+
+    assert!(adapter.delete_keystore(&pk).expect("delete"));
+    assert!(std::fs::symlink_metadata(&link).is_err(), "the link is removed");
+    assert_eq!(std::fs::read(&target).unwrap(), keystore_document(&pk, false).as_bytes());
+}
+
+/// A staged `0x<pk>.json.partial` holds the key material of an import that
+/// stopped before its rename. DELETE removes it with the sidecars.
+#[test]
+fn delete_removes_a_staged_keystore_partial() {
+    for loaded in [false, true] {
+        let keystore_dir = TempDir::new().unwrap();
+        let (adapter, composite, _validators) = validators_backed_adapter(keystore_dir.path());
+        let sk = SecretKey::generate();
+        let pk = sk.public_key().to_bytes();
+        if loaded {
+            composite.add_local_key(sk);
+        }
+        let other = SecretKey::generate().public_key().to_bytes();
+        for key in [&pk, &other] {
+            let staged = format!("{}.json.partial", pubkey_hex(key));
+            write_named_keystore(keystore_dir.path(), &staged, key, false);
+        }
+
+        adapter.delete_keystore(&pk).expect("delete");
+        let staged = keystore_dir.path().join(format!("{}.json.partial", pubkey_hex(pk)));
+        assert!(!staged.exists(), "loaded={loaded}");
+        let kept = keystore_dir.path().join(format!("{}.json.partial", pubkey_hex(other)));
+        assert!(kept.exists(), "another key's partial stays: loaded={loaded}");
+    }
+}
+
+/// The sidecars and the staged keystore go before the denylist write. A
+/// failed denylist write thus leaves none of them.
+#[test]
+fn delete_removes_the_sidecars_before_a_failed_denylist_write() {
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let pk = SecretKey::generate().public_key().to_bytes();
+    let staged = keystore_dir.path().join(format!("{}.json.partial", pubkey_hex(pk)));
+    write_named_keystore(keystore_dir.path(), &format!("{}.json", pubkey_hex(pk)), &pk, false);
+    std::fs::write(&staged, keystore_document(&pk, false)).unwrap();
+    write_secret_bytes(keystore_dir.path(), &pk, b"secret-material");
+    write_sidecars(keystore_dir.path(), &pk);
+    let denylist = keystore_dir.path().join(".rvc.deleted_keys");
+    let _ = std::fs::remove_file(&denylist);
+    std::fs::create_dir(&denylist).unwrap();
+
+    let err = adapter.delete_keystore(&pk).expect_err("the denylist write fails");
+    assert!(matches!(err, keymanager_api::traits::DeleteKeystoreError::Io(_)), "{err}");
+    assert!(!secret_file(keystore_dir.path(), &pk).exists());
+    for path in sidecar_paths(keystore_dir.path(), &pk) {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    assert!(!staged.exists());
+}
+
+/// A sidecar that DELETE cannot remove stays, and DELETE logs its name.
+#[test]
+#[tracing_test::traced_test]
+fn delete_logs_a_sidecar_that_it_cannot_remove() {
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let pk = SecretKey::generate().public_key().to_bytes();
+    let hex_key = pubkey_hex(pk);
+    let names = [
+        format!("{hex_key}.import_meta.json"),
+        format!("{hex_key}.import_meta.json.partial"),
+        format!("{hex_key}.import_meta.json.removing.1"),
+        format!("{hex_key}.json.partial"),
+    ];
+    for name in &names {
+        let blocked = keystore_dir.path().join(name);
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("entry"), b"x").unwrap();
+    }
+
+    adapter.delete_keystore(&pk).expect("sidecar removal is best effort");
+    assert!(reloaded_denylist(keystore_dir.path()).contains(&pk));
+    for name in &names {
+        assert!(keystore_dir.path().join(name).exists(), "{name}");
+        assert!(logs_contain(name), "{name}");
+    }
+    assert!(logs_contain("DELETE cannot remove a leftover file of the key"));
+}
+
 struct RestoreDirPerms(std::path::PathBuf);
 
 impl Drop for RestoreDirPerms {

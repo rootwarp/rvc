@@ -677,6 +677,38 @@ async fn delete_export_behind_a_held_gate_is_503_and_deletes_nothing() {
     drop(holder);
 }
 
+/// A DELETE with no key to export reads no row. It does not wait for the gate,
+/// and its response still carries the genesis validators root.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn delete_with_no_key_to_export_does_not_wait_for_a_held_gate() {
+    let rig = DeleteRig::open(8_000, true);
+    let holder = rig.gate.admit(0).await.expect("the test holds the gate");
+    for pubkeys in [vec![], vec!["0xnot-a-pubkey".to_string()]] {
+        let started = Instant::now();
+        let result = rig.delete(pubkeys.clone()).await;
+        assert!(result.is_ok(), "no wait for the gate: {pubkeys:?}: {result:?}");
+        let body = result.expect("checked");
+        assert_eq!(started.elapsed(), Duration::ZERO, "{pubkeys:?}");
+        assert_eq!(body.data.len(), pubkeys.len());
+        let json: serde_json::Value =
+            serde_json::from_str(&body.slashing_protection).expect("json");
+        assert_eq!(
+            json["metadata"]["genesis_validators_root"],
+            export_floor::CHAIN_GVR_HEX,
+            "{pubkeys:?}"
+        );
+        assert_eq!(json["metadata"]["interchange_format_version"], "5");
+        assert_eq!(json["data"], serde_json::json!([]), "{pubkeys:?}");
+    }
+    assert!(rig.gate.admission_in_progress(), "the test's guard is still the holder");
+    assert_eq!(rig.keys.deletes(), 0);
+    assert!(rig.keys.has_key(&rig.key));
+    assert!(rig.keystore_file.exists());
+    assert!(rig.store.is_signing_enabled(&rig.key), "no member was disabled");
+    assert_eq!(rig.db.get_attestations(&rig.hex_key).expect("rows").len(), 1);
+    drop(holder);
+}
+
 /// An export admitted at once, inside the free window, waited 0 ms. It writes
 /// no "deferred" line.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1194,34 +1226,6 @@ async fn ensure_still_fits_failing_after_admission_aborts_and_removes_nothing() 
     assert!(message.contains("NoFreeWindow"), "{message}");
     assert!(message.contains("send the request again"), "{message}");
     rig.assert_nothing_removed();
-    assert!(!rig.gate.admission_in_progress());
-}
-
-/// An empty DELETE still asks the adapter for the node's genesis validators
-/// root, so a held import gate makes it wait and then return 503. No member
-/// is disabled and nothing is removed.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn an_empty_delete_admits_the_export_and_503s_when_the_gate_is_held() {
-    let rig = DeleteRig::open(8_000, true);
-    let holder = rig.gate.admit(0).await.expect("hold");
-    assert!(rig.store.is_signing_enabled(&rig.key));
-    let started = Instant::now();
-    let err = rig.delete(Vec::new()).await.expect_err("empty request still admits");
-    assert_eq!(
-        started.elapsed(),
-        Duration::from_secs(24),
-        "QUEUE_WAIT_SLOTS is 2 and the slot is 12s"
-    );
-    let response = unavailable_response(err, Some(24));
-    assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    let retry_after = response.headers().get("Retry-After").expect("Retry-After");
-    assert_eq!(retry_after.to_str().expect("header"), "24");
-    assert!(rig.gate.admission_in_progress(), "the test's guard is still the holder");
-    assert_eq!(rig.keys.deletes(), 0);
-    assert!(rig.keys.has_key(&rig.key));
-    assert!(rig.keystore_file.exists());
-    assert!(rig.store.is_signing_enabled(&rig.key), "no member was disabled");
-    drop(holder);
     assert!(!rig.gate.admission_in_progress());
 }
 

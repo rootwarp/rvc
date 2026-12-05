@@ -67,6 +67,8 @@ struct SpyVm {
     removes: Mutex<Vec<Pubkey>>,
     /// The disable of this key is published in memory, and then its write fails.
     failing_disable: Option<Pubkey>,
+    /// The removal of this key's validators-file row fails.
+    failing_remove: Option<Pubkey>,
 }
 
 impl SpyVm {
@@ -76,11 +78,16 @@ impl SpyVm {
             sets: Mutex::new(Vec::new()),
             removes: Mutex::new(Vec::new()),
             failing_disable: None,
+            failing_remove: None,
         }
     }
 
     fn with_failing_disable(pubkey: Pubkey) -> Self {
         Self { failing_disable: Some(pubkey), ..Self::new() }
+    }
+
+    fn with_failing_remove(pubkey: Pubkey) -> Self {
+        Self { failing_remove: Some(pubkey), ..Self::new() }
     }
 }
 
@@ -91,6 +98,9 @@ impl ValidatorManager for SpyVm {
     }
     fn remove_validator(&self, pubkey: &Pubkey) -> Result<bool, String> {
         self.removes.lock().expect("removes").push(*pubkey);
+        if self.failing_remove.as_ref() == Some(pubkey) {
+            return Err("validators file /etc/rvc/validators.toml: write failed".into());
+        }
         Ok(self.enabled.lock().expect("vm").remove(pubkey).is_some())
     }
     fn set_validator_enabled(&self, pubkey: &Pubkey, enabled: bool) -> Result<(), String> {
@@ -254,6 +264,38 @@ async fn a_failed_delete_leaves_the_key_disabled_and_quiesced() {
         vm.sets.lock().expect("sets")
     );
     assert_eq!(quiesce.calls.lock().expect("quiesce").as_slice(), &[key]);
+}
+
+/// The keystore is removed, and then the validators-file row cannot be removed.
+/// The item is `error` with a fixed message, and the row stays disabled.
+#[tokio::test]
+async fn a_failed_validators_file_removal_after_the_keystore_delete_is_an_error() {
+    let (key, other) = (pk(7), pk(8));
+    let vm = Arc::new(SpyVm::with_failing_remove(key));
+    for each in [key, other] {
+        vm.add_validator(each, true).unwrap();
+    }
+    let quiesce = Arc::new(SpyQuiesce::new());
+    let keys = Arc::new(Keys { present: vec![key, other], fail: None });
+    let slash = Arc::new(OkSlash { exported: Mutex::new(Vec::new()) });
+    let state = state_for(keys, Arc::clone(&vm), quiesce, slash);
+
+    let Json(resp) = delete_keystores(
+        State(state),
+        Json(DeleteKeystoresRequest { pubkeys: vec![hex_pk(7), hex_pk(8)] }),
+    )
+    .await
+    .expect("item error stays inside the response");
+
+    assert_eq!(resp.data.len(), 2);
+    assert_eq!(resp.data[0].status, DeleteStatus::Error);
+    assert_eq!(resp.data[0].message, "validator config update failed");
+    assert_eq!(resp.data[1].status, DeleteStatus::Deleted);
+    assert_eq!(resp.data[1].message, "");
+    assert_eq!(vm.removes.lock().expect("removes").as_slice(), &[key, other]);
+    let enabled = vm.enabled.lock().expect("vm").clone();
+    assert_eq!(enabled.get(&key), Some(&false), "the row stays, disabled");
+    assert!(!enabled.contains_key(&other));
 }
 
 /// The disable of the second key is not persisted. DELETE returns the 500, and the signer

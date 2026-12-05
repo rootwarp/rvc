@@ -726,3 +726,13 @@ The one-time warning about a missing `--remote-signer-allowed-hosts` list now co
 - The `rvc-keygen` minimum error says `bytes`: `Password too short after EIP-2335 processing: minimum 8 bytes, got N`. The minimum did not change.
 - The warning for a keystore that opened with its unprocessed password bytes names the keystore by its truncated `pubkey` only when that field is 96 hex characters, with an optional `0x`. Other values of the field are not logged: the warning names the `uuid`.
 - `docs/keygen-guide.md` lists which characters each password source removes, and the steps to re-encrypt a keystore with `rvc-keygen existing-mnemonic`.
+
+## Keymanager API: DELETE removes files only in the keystore directory that it opened, and removes a staged keystore
+
+- `DELETE /eth/v1/keystores` opens the keystore directory one time for each key. The list, the reads, the removals, the fsync, the removal of the import password, and the denylist entry all go through that open directory. Before, a change of the directory path, or of a parent directory, to a symlink during a DELETE could make it remove or read a file in another directory, write the denylist line into a file that a symlink named, and change the mode of that file. This needed write access to a parent of the keystore directory. A change of the path before DELETE opens the directory is not protected. See "Directory changes during a DELETE" in `docs/keymanager-api.md`.
+- DELETE follows a `*.json` symlink only when its text is a relative path with no `..` and with no symlink on the way. Before, DELETE followed each link that resolved inside the directory. A link that DELETE does not follow stays, and rvc logs a warning; the denylist stops the key after a restart.
+- DELETE does not follow a symlink at `.rvc.keymanager-secrets` or at `.rvc.deleted_keys`: it reports `error` instead of a removal or a write through that link. Before, DELETE followed it. Each other write of the denylist file (an import rollback, a re-import that clears an entry) also does not follow a symlink at the file or at its `.tmp` copy, and sets the mode on the open file.
+- DELETE also removes a `0x<pubkey>.json.partial` file that an interrupted import left. This file holds the encrypted key.
+- DELETE logs a warning with the name of each sidecar or staged file of the key that it cannot remove. Before, it ignored such a failure without a log line.
+- A DELETE with no valid pubkey (for example `{"pubkeys": []}`) does not wait for the free slot window, and an import that holds the window does not make it fail with `503`.
+- `docs/keymanager-api.md` now says that the refusal of a remote key applies only to keys that `POST /eth/v1/remotekeys` added. A key of the gRPC remote signer is not refused.
