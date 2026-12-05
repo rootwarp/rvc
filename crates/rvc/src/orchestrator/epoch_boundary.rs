@@ -1764,7 +1764,8 @@ mod tests {
     /// step inside the runner's own pass. The step is done before the pass,
     /// and it runs again after the subscription step, with the new root. No
     /// `DutyOrchestrator` exists here. An unchanged root, or no builder
-    /// service, sends none.
+    /// service, sends none. Each arm also checks the call order, so a
+    /// control arm with no POST shows that ReorgCheck requested E and E+1.
     #[tokio::test(flavor = "current_thread")]
     async fn reorg_root_change_rebroadcasts_from_the_runner() {
         let epoch = create_test_fork_schedule().gloas_fork_epoch;
@@ -1784,17 +1785,16 @@ mod tests {
 
             let prefs = f.mock.submit_proposer_preferences_calls();
             assert_eq!(prefs.len(), want_posts, "{arm}");
-            if want_posts == 0 {
-                continue;
+            if want_posts == 1 {
+                assert_eq!(prefs[0].len(), 1, "{arm}");
+                let message = &prefs[0][0].message;
+                assert_eq!(message.proposal_slot, proposal_slot);
+                assert_eq!(message.validator_index, 42);
+                assert_eq!(
+                    message.dependent_root,
+                    eth_types::canonical::gvr_hex::parse_gvr_hex(ROOT_B).expect("root B")
+                );
             }
-            assert_eq!(prefs[0].len(), 1, "{arm}");
-            let message = &prefs[0][0].message;
-            assert_eq!(message.proposal_slot, proposal_slot);
-            assert_eq!(message.validator_index, 42);
-            assert_eq!(
-                message.dependent_root,
-                eth_types::canonical::gvr_hex::parse_gvr_hex(ROOT_B).expect("root B")
-            );
             let order: Vec<MockMethod> = f
                 .mock
                 .call_stamps()
@@ -1814,19 +1814,17 @@ mod tests {
             // 1. The proposer request of the seed.
             // 2. The proposer requests of ReorgCheck for E and E+1.
             // 3. The two subscription POSTs.
-            // 4. The POST of the re-opened preferences step.
-            assert_eq!(
-                order,
-                [
-                    MockMethod::GetProposerDuties,
-                    MockMethod::GetProposerDuties,
-                    MockMethod::GetProposerDuties,
-                    MockMethod::SubmitBeaconCommitteeSubscriptions,
-                    MockMethod::SubmitBeaconCommitteeSubscriptions,
-                    MockMethod::SubmitProposerPreferences,
-                ],
-                "The calls must occur in the order of the list above."
-            );
+            // 4. The POST of the re-opened preferences step, when the arm
+            //    expects one.
+            let mut want_order = vec![
+                MockMethod::GetProposerDuties,
+                MockMethod::GetProposerDuties,
+                MockMethod::GetProposerDuties,
+                MockMethod::SubmitBeaconCommitteeSubscriptions,
+                MockMethod::SubmitBeaconCommitteeSubscriptions,
+            ];
+            want_order.extend(vec![MockMethod::SubmitProposerPreferences; want_posts]);
+            assert_eq!(order, want_order, "{arm}: The calls must occur in the order above.");
         }
     }
 

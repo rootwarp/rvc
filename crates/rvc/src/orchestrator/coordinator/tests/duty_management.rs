@@ -1201,8 +1201,10 @@ fn retirement_deps(
         pubkey_map_inner.insert(pk_bytes, pk);
         key_manager.insert(sk);
     }
-    // Signable but not in pubkey_map: a missing find_pubkey gate would submit these.
+    // Signable and enabled in the store, but not in pubkey_map: only the
+    // find_pubkey gate keeps these out.
     for sk in foreign_keys {
+        validator_store.add_validator(ValidatorConfig::new(sk.public_key().to_bytes())).unwrap();
         key_manager.insert(sk);
     }
 
