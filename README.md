@@ -86,7 +86,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed diagrams and crate descripti
 ```bash
 cargo check                       # Type check
 cargo fmt                         # Format
-cargo clippy                      # Lint
+make clippy                       # Lint: the CI clippy commands (AGENTS.md)
 cargo test                        # Run all tests
 cargo test test_name              # Run single test
 cargo test -- --nocapture         # Run with output

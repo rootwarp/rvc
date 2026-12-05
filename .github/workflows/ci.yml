@@ -107,6 +107,14 @@ jobs:
       - name: Run clippy (dvt feature — Gate 1 secret-sink coverage)
         run: cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings
 
+      # #1220: the steps above build dev-dependencies, and these turn on
+      # `test-utils` and `test-fixtures` in the libraries. Then a helper that
+      # only test-gated code calls is not dead code, and a binary can call a
+      # `test-utils` item. `--lib --bins` with resolver 2 builds no
+      # dev-dependencies, as a production build does.
+      - name: Run clippy (libraries and binaries, no dev-dependencies)
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+
       # #949: rustdoc with warnings denied. A doc link to a private, missing or
       # cfg-gated item fails here. Both feature sets: a link to a
       # `test-utils`-only item breaks only the default build. `--lib` because

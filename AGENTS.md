@@ -13,10 +13,11 @@ Guidance for coding agents (Cursor, Claude Code, Codex) working in rvc. `CLAUDE.
 
 ## Before opening the PR
 - `cargo fmt --all -- --check`
-- The three clippy commands of the CI `check` job, as `ci.yml` gives them. Without `--workspace`, clippy checks only the `default-members`, with a different feature set. `scripts/tests/test_agents_clippy_parity.py` keeps this list the same as `ci.yml`.
+- The four clippy commands of the CI `check` job, as `ci.yml` gives them. Without `--workspace`, clippy checks only the `default-members`, with a different feature set. `make clippy` runs the same commands. `scripts/tests/test_agents_clippy_parity.py` keeps this list and the `Makefile` the same as `ci.yml`. The other developer docs point to this list.
   - `cargo clippy --locked --workspace --all-targets -- -D warnings`
   - `cargo clippy --locked --workspace --all-features --all-targets -- -D warnings`
   - `cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings`
+  - `cargo clippy --locked --workspace --lib --bins -- -D warnings` builds no dev-dependencies, so `test-utils` and `test-fixtures` stay off. It finds a helper that only test-gated code calls, and a binary that calls a `test-utils` item.
 - `cargo nextest run --workspace --all-features` (or `-p` for touched crates plus dependents)
 - `python3 scripts/gitleaks_strict_config.py --out-dir target/gitleaks` writes the strict configs that CI scans with. `useDefault` alone merges default allowlist entries that hide real secrets, so do not scan with `.gitleaks.toml` directly.
 - `gitleaks detect --no-git --source . --config target/gitleaks/gitleaks.toml --ignore-gitleaks-allow --redact --no-banner --exit-code 1`

@@ -16,7 +16,7 @@ cargo build --release
 # Check and lint
 cargo check
 cargo fmt
-cargo clippy
+make clippy        # The CI clippy commands: AGENTS.md "Before opening the PR"
 
 # Test (the pre-PR gate in AGENTS.md is nextest: one process per test)
 cargo nextest run --workspace --all-features
@@ -48,7 +48,7 @@ cargo nextest run --no-capture             # Run with output
 
 ### Style
 - Run `cargo fmt` before committing
-- Run `cargo clippy` and address warnings
+- Run `make clippy` (the CI clippy commands that AGENTS.md lists) and address warnings
 - Prefer `impl Trait` over `dyn Trait` when possible
 - Use `Self` to refer to the implementing type in impl blocks
 - Prefer iterators and combinators over manual loops when clearer

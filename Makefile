@@ -32,9 +32,13 @@ fmt:
 fmt-check:
 	cargo fmt --check
 
+# The clippy commands of the CI `check` job, in the same order.
+# scripts/tests/test_agents_clippy_parity.py keeps this list the same as ci.yml.
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 	cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings
+	cargo clippy --locked --workspace --lib --bins -- -D warnings
 
 # Test. `cargo nextest` is the default. Plain `cargo test` still runs the
 # same suite; it shares one process per test binary. nextest does not run
