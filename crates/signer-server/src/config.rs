@@ -114,9 +114,9 @@ impl HttpTlsMode {
         match s {
             "mtls" => Ok(Self::Mtls),
             "server-tls-only" => Ok(Self::ServerTlsOnly),
-            other => Err(format!(
-                "invalid [signer.http] tls_mode {other:?}: expected \"mtls\" or \"server-tls-only\""
-            )),
+            // The value is not in the error: the error is logged.
+            _ => Err("invalid [signer.http] tls_mode or --http-tls-mode: expected \"mtls\" or \"server-tls-only\""
+                .to_string()),
         }
     }
 }
@@ -615,10 +615,11 @@ pub fn merge_with_cli(
         voluntary_exits: dvt.allow_voluntary_exits.unwrap_or(false),
         fee_recipients: Vec::new(),
     };
-    for value in dvt.allow_fee_recipients.unwrap_or_default() {
+    for (entry, value) in (1..).zip(dvt.allow_fee_recipients.unwrap_or_default()) {
         let mut address = [0u8; 20];
-        hex::decode_to_slice(value.strip_prefix("0x").unwrap_or(&value), &mut address)
-            .map_err(|e| format!("invalid allow_fee_recipients entry {value:?}: {e}"))?;
+        hex::decode_to_slice(value.strip_prefix("0x").unwrap_or(&value), &mut address).map_err(
+            |_| format!("invalid allow_fee_recipients entry {entry}: expected 20 bytes of hex"),
+        )?;
         dvt_allowed_duties.fee_recipients.push(address);
     }
 
@@ -704,12 +705,14 @@ pub fn merge_with_cli(
 }
 
 /// Map a network name onto [`eth_types::NetworkPreset`] genesis fork version.
+///
+/// The error does not contain `name`, because it is logged.
 pub fn resolve_network_genesis_fork_version(
     name: &str,
 ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
-    eth_types::network_from_name(name).map(|p| p.genesis_fork_version).ok_or_else(|| {
-        format!("unknown network {name:?}: expected mainnet, hoodi, holesky, or sepolia").into()
-    })
+    eth_types::network_from_name(name)
+        .map(|p| p.genesis_fork_version)
+        .ok_or_else(|| "unknown network: expected mainnet, hoodi, holesky, or sepolia".into())
 }
 
 /// The chain that the operator named. The default network is not a decision of the operator.
@@ -1061,7 +1064,50 @@ index = 1
         };
         let err = merge_with_cli(config, &empty_cli()).unwrap_err().to_string();
         assert!(err.contains("unknown network"), "error: {err}");
-        assert!(err.contains("not-a-network"), "error: {err}");
+    }
+
+    /// `rvc-signer` logs these errors, and a value can be a secret in the wrong place.
+    #[test]
+    fn test_resolve_errors_do_not_contain_the_value() {
+        let secret = || Some("s3cret".to_string());
+        let file = |signer: SignerSection| SignerConfig {
+            signer: Some(SignerSection { keystore_dir: Some(PathBuf::from("/ks")), ..signer }),
+            ..Default::default()
+        };
+        let http = HttpSection { tls_mode: secret(), ..Default::default() };
+        let dvt = DvtConfig {
+            allow_fee_recipients: Some(vec!["ab".repeat(20), "s3cret".to_string()]),
+            ..Default::default()
+        };
+        for (config, cli, expected) in [
+            (
+                file(SignerSection { network: secret(), ..Default::default() }),
+                empty_cli(),
+                "unknown network: expected mainnet, hoodi, holesky, or sepolia",
+            ),
+            (
+                SignerConfig::default(),
+                ServeArgs { network: secret(), ..cli_with_keystore("/ks") },
+                "unknown network: expected mainnet, hoodi, holesky, or sepolia",
+            ),
+            (
+                file(SignerSection { http: Some(http), ..Default::default() }),
+                empty_cli(),
+                "invalid [signer.http] tls_mode or --http-tls-mode: expected \"mtls\" or \"server-tls-only\"",
+            ),
+            (
+                SignerConfig::default(),
+                ServeArgs { http_tls_mode: secret(), ..cli_with_keystore("/ks") },
+                "invalid [signer.http] tls_mode or --http-tls-mode: expected \"mtls\" or \"server-tls-only\"",
+            ),
+            (
+                file(SignerSection { dvt: Some(dvt), ..Default::default() }),
+                empty_cli(),
+                "invalid allow_fee_recipients entry 2: expected 20 bytes of hex",
+            ),
+        ] {
+            assert_eq!(merge_with_cli(config, &cli).unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]
@@ -1420,7 +1466,6 @@ tls_ca_cert = "/http/ca.pem"
         };
         let err = merge_with_cli(config, &empty_cli()).unwrap_err().to_string();
         assert!(err.contains("tls_mode"), "error must name the offending field: {err}");
-        assert!(err.contains("none"), "error must name the bad value: {err}");
     }
 
     #[test]

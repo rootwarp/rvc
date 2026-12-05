@@ -556,6 +556,7 @@ If rvc could not save a disabled key that had a doppelganger hold, it moved `val
 - A key of `[signer]` at the top level of the file gives a warning. The signer still ignores it.
 - `rvc-signer` still accepts the file of `rvc`. It also accepts the old key `password_dir`, with a warning.
 - If the file has an error, the message no longer shows the line or the value from the file. It names the position.
+- The errors for a wrong `network`, `tls_mode` or `allow_fee_recipients` also no longer show the value.
 
 ## Boot: the forks of a named network must match the preset
 
