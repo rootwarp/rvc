@@ -32,7 +32,7 @@ fn metrics_lock() -> std::sync::MutexGuard<'static, ()> {
     METRICS.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-const OTHER_PUBKEY: &str = "0xaaaa";
+const OTHER_PUBKEY: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// Row and watermark domain of the setter export proptest, its candidate grid,
 /// and the low band of the wide export proptest.
 const EXPORT_DOMAIN: u64 = 8;
@@ -103,11 +103,11 @@ fn a_dropped_conflicting_attestation_is_logged_and_counted() {
     let gvr = chain_gvr();
     let before = conflicts();
 
-    db.import(&interchange(vec![att("1", "10", Some("0xexisting".into()))], vec![]), &gvr)
+    db.import(&interchange(vec![att("1", "10", Some(canonical("e1")))], vec![]), &gvr)
         .expect("first import lands");
     assert_eq!(conflicts(), before, "a landed attestation is not a conflict");
 
-    db.import(&interchange(vec![att("5", "10", Some("0xother".into()))], vec![]), &gvr)
+    db.import(&interchange(vec![att("5", "10", Some(canonical("e2")))], vec![]), &gvr)
         .expect("conflicting import");
     assert_eq!(conflicts(), before + 1, "one dropped attestation increments once");
 
@@ -135,10 +135,7 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
     db.import(
         &interchange(
             vec![],
-            vec![InterchangeBlock {
-                slot: "100".to_string(),
-                signing_root: Some("0xblock".into()),
-            }],
+            vec![InterchangeBlock { slot: "100".to_string(), signing_root: Some(canonical("b1")) }],
         ),
         &gvr,
     )
@@ -148,10 +145,7 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
     db.import(
         &interchange(
             vec![],
-            vec![InterchangeBlock {
-                slot: "100".to_string(),
-                signing_root: Some("0xotherblock".into()),
-            }],
+            vec![InterchangeBlock { slot: "100".to_string(), signing_root: Some(canonical("b2")) }],
         ),
         &gvr,
     )
@@ -161,7 +155,7 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
     let blocks = db.get_blocks(PUBKEY).expect("blocks");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].slot, 100);
-    assert_eq!(blocks[0].signing_root.as_ref().map(|r| r.as_hex()), Some("0xblock"));
+    assert_eq!(blocks[0].signing_root.as_ref().map(|r| r.as_hex()), Some(canonical("b1").as_str()));
 
     assert!(
         logs_contain("dropped conflicting interchange block slot=100"),
@@ -205,7 +199,7 @@ fn a_dropped_conflicting_row_still_raises_the_watermark() {
     let gvr = chain_gvr();
     db.seed_attestation(PUBKEY, 1, 10, Some("0xrow".into()), &gvr).expect("seed (1, 10)");
 
-    db.import(&interchange(vec![att("5", "10", Some("0xconflict".into()))], vec![]), &gvr)
+    db.import(&interchange(vec![att("5", "10", Some(canonical("c1")))], vec![]), &gvr)
         .expect("conflicting import");
 
     let rows = db.get_attestations(PUBKEY).expect("rows");
@@ -1366,11 +1360,13 @@ fn legacy_source_wrapped_row_clamps_the_export_floor_and_refuses_a_surround() {
     let destination = SlashingDb::open_in_memory().expect("destination");
     let err = destination.import(&file, &gvr).expect_err("2^63 floor is not a signed epoch");
     match err {
-        SlashingError::OutOfRange { field, value } => {
-            assert_eq!(field, "source_epoch");
-            assert_eq!(value, wrapped);
+        SlashingError::InvalidInterchangeFormat(msg) => {
+            assert!(
+                msg.ends_with("signed_attestations[0]: source_epoch is above i64::MAX"),
+                "{msg}"
+            );
         }
-        other => panic!("expected OutOfRange, got {other:?}"),
+        other => panic!("expected InvalidInterchangeFormat, got {other:?}"),
     }
 }
 
@@ -1530,6 +1526,11 @@ fn validate_interchange_ranges_refuses_what_import_refuses() {
         interchange(vec![att("1", &big, None)], vec![block("x")]),
         interchange(vec![att("1", "2", None)], vec![block(&big)]),
         second_record,
+        interchange(vec![att("1", "2", Some("0xabcd".into()))], vec![]),
+        interchange(
+            vec![],
+            vec![InterchangeBlock { slot: "3".into(), signing_root: Some("0x".into()) }],
+        ),
     ] {
         let scanned = SlashingDb::validate_interchange_ranges(&file).expect_err("refused");
         let db = SlashingDb::open_in_memory().expect("open");
@@ -1852,20 +1853,20 @@ fn export_import_export_is_non_weakening_and_bounded_by_the_surviving_maxima() {
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xlow".into()), &gvr).expect("seed");
-    db.seed_attestation(PUBKEY, 8, 20, Some("0xhigh".into()), &gvr).expect("seed");
+    db.seed_attestation(PUBKEY, 8, 20, Some(canonical("44")), &gvr).expect("seed");
     db.set_attestation_watermark(PUBKEY, 1, 11).expect("att watermark");
     db.seed_block(PUBKEY, 3, Some("0xoldblk".into()), &gvr).expect("block");
-    db.seed_block(PUBKEY, 9, Some("0xnewblk".into()), &gvr).expect("block");
+    db.seed_block(PUBKEY, 9, Some(canonical("99")), &gvr).expect("block");
     db.set_block_watermark(PUBKEY, 4).expect("block watermark");
 
     let first = db.export(&gvr).expect("first export");
     let record = only_validator(&first, PUBKEY);
-    assert_eq!(attestation_triples(record), vec![(5, 11, None), (8, 20, Some("0xhigh".into()))]);
+    assert_eq!(attestation_triples(record), vec![(5, 11, None), (8, 20, Some(canonical("44")))]);
     assert_eq!(record.signed_blocks.len(), 2);
     assert_eq!(record.signed_blocks[0].slot, "4");
     assert!(record.signed_blocks[0].signing_root.is_none());
     assert_eq!(record.signed_blocks[1].slot, "9");
-    assert_eq!(record.signed_blocks[1].signing_root.as_deref(), Some("0xnewblk"));
+    assert_eq!(record.signed_blocks[1].signing_root.as_deref(), Some(canonical("99").as_str()));
 
     let destination = SlashingDb::open_in_memory().expect("destination");
     destination.import(&first, &gvr).expect("import");
@@ -2206,7 +2207,7 @@ fn conn_hold_for_10mb_import_stays_within_budget() {
     );
 }
 
-/// An interchange value above `i64::MAX` is `OutOfRange` before BEGIN.
+/// An interchange value above `i64::MAX` is refused before BEGIN.
 /// Rows and watermarks already in the database stay as they were, including
 /// when a valid record precedes the bad one in the same file.
 #[test]
@@ -2227,11 +2228,11 @@ fn import_rejects_an_epoch_above_i64_max_before_begin() {
         let hold_before = hold_samples();
         let err = db.import(&file, &chain_gvr()).expect_err(field);
         match err {
-            SlashingError::OutOfRange { field: got, value } => {
-                assert_eq!(got, field, "{field}");
-                assert_eq!(value, 1 << 63, "{field}");
+            SlashingError::InvalidInterchangeFormat(msg) => {
+                assert!(msg.ends_with(&format!("{field} is above i64::MAX")), "{msg}");
+                assert_no_echo(&msg, &above);
             }
-            other => panic!("{field}: expected OutOfRange, got {other:?}"),
+            other => panic!("{field}: expected InvalidInterchangeFormat, got {other:?}"),
         }
         assert_eq!(
             hold_samples(),
@@ -2262,14 +2263,15 @@ fn import_rejects_an_epoch_above_i64_max_before_begin() {
         ],
     };
     let err = db.import(&prefixed, &chain_gvr()).expect_err("bad record after a valid one");
-    let msg = err.to_string();
     match err {
-        SlashingError::OutOfRange { field, value } => {
-            assert_eq!(field, "target_epoch");
-            assert_eq!(value, 1 << 63);
-            assert!(msg.contains("target_epoch") && msg.contains(&i64::MAX.to_string()), "{msg}");
+        SlashingError::InvalidInterchangeFormat(msg) => {
+            assert!(msg.starts_with("data[1] "), "{msg}");
+            assert!(
+                msg.ends_with("signed_attestations[0]: target_epoch is above i64::MAX"),
+                "{msg}"
+            );
         }
-        other => panic!("expected OutOfRange, got {other:?}"),
+        other => panic!("expected InvalidInterchangeFormat, got {other:?}"),
     }
     assert_eq!(hold_samples(), hold_before, "a later bad record must return before conn.lock()");
     assert_seed_unchanged(&db);
@@ -2295,4 +2297,389 @@ fn assert_seed_unchanged(db: &SlashingDb) {
     assert!(db.get_attestations(PUBKEY).expect("atts").is_empty(), "import must not add a row");
     assert_eq!(db.get_block_watermark(PUBKEY).expect("block wm"), Some(4));
     assert_eq!(db.get_attestation_watermark(PUBKEY).expect("att wm"), Some((3, 8)));
+}
+
+// ── #1256: the import stores each signing root in the v4 canonical form ────
+
+fn blk(slot: &str, signing_root: Option<String>) -> InterchangeBlock {
+    InterchangeBlock { slot: slot.to_string(), signing_root }
+}
+
+fn canonical(byte: &str) -> String {
+    format!("0x{}", byte.repeat(32))
+}
+
+#[test]
+fn import_stores_uppercase_and_bare_hex_signing_roots_in_the_canonical_form() {
+    let _guard = metrics_lock();
+    let db = SlashingDb::open_in_memory().expect("open");
+    let file = interchange(
+        vec![
+            att("1", "2", Some(format!("0X{}", "AB".repeat(32)))),
+            att("2", "3", Some("Cd".repeat(32))),
+            att("3", "4", None),
+        ],
+        vec![blk("5", Some("ef".repeat(32))), blk("6", Some(format!("0x{}", "A1".repeat(32))))],
+    );
+
+    db.import(&file, &chain_gvr()).expect("a 32-byte root in any case and prefix form imports");
+
+    let attestation_roots: Vec<Option<String>> = db
+        .get_attestations(PUBKEY)
+        .expect("attestations")
+        .into_iter()
+        .map(|a| a.signing_root.map(String::from))
+        .collect();
+    assert_eq!(attestation_roots, [Some(canonical("ab")), Some(canonical("cd")), None]);
+    let block_roots: Vec<Option<String>> = db
+        .get_blocks(PUBKEY)
+        .expect("blocks")
+        .into_iter()
+        .map(|b| b.signing_root.map(String::from))
+        .collect();
+    assert_eq!(block_roots, [Some(canonical("ef")), Some(canonical("a1"))]);
+}
+
+/// Each text that is not 32 bytes of hex, after at most one `0x` or `0X`.
+fn malformed_roots() -> Vec<String> {
+    vec![
+        "0xabcd".to_string(),
+        String::new(),
+        "0x".to_string(),
+        canonical("ab")[..64].to_string(),
+        format!("{}ab", canonical("ab")),
+        format!("0x{}", "zz".repeat(32)),
+        format!("0x0x{}", "ab".repeat(31)),
+        format!("0x {}", &"ab".repeat(32)[1..]),
+    ]
+}
+
+/// The error holds no part of `value` after its prefix: no run of 3 or more characters.
+fn assert_no_echo(msg: &str, value: &str) {
+    let body = value.strip_prefix("0x").unwrap_or(value).replace(' ', "");
+    let chars: Vec<char> = body.chars().collect();
+    for run in chars.windows(3) {
+        let run: String = run.iter().collect();
+        assert!(!msg.contains(&run), "{run:?} of {value:?} is in the error: {msg}");
+    }
+}
+
+fn assert_nothing_imported(db: &SlashingDb, pubkey: &str) {
+    assert!(db.get_attestations(pubkey).expect("attestations").is_empty(), "no attestation row");
+    assert!(db.get_blocks(pubkey).expect("blocks").is_empty(), "no block row");
+    assert_eq!(db.get_attestation_watermark(pubkey).expect("att wm"), None);
+    assert_eq!(db.get_block_watermark(pubkey).expect("block wm"), None);
+}
+
+/// The message of a refused import. `hold_before` is [`hold_samples`] before the import.
+fn refusal_message(imported: Result<(), SlashingError>, root: &str, hold_before: u64) -> String {
+    match imported {
+        Err(SlashingError::InvalidInterchangeFormat(msg)) => {
+            assert_eq!(hold_samples(), hold_before, "root {root:?} is refused before conn.lock()");
+            msg
+        }
+        other => panic!("root {root:?}: expected InvalidInterchangeFormat, got {other:?}"),
+    }
+}
+
+#[test]
+fn import_refuses_an_attestation_signing_root_that_is_not_32_bytes_and_names_the_record() {
+    let _guard = metrics_lock();
+    for root in malformed_roots() {
+        let db = SlashingDb::open_in_memory().expect("open");
+        let file = interchange(
+            vec![att("1", "2", Some(canonical("ab"))), att("2", "3", Some(root.clone()))],
+            vec![blk("5", Some(canonical("cd")))],
+        );
+
+        let hold_before = hold_samples();
+        let msg = refusal_message(db.import(&file, &chain_gvr()), &root, hold_before);
+
+        for part in [
+            "data[0]",
+            PUBKEY_TRUNCATED,
+            "signed_attestations[1]",
+            "source_epoch 2",
+            "target_epoch 3",
+            "signing_root is not 32 bytes of hex",
+            &format!("({} characters)", root.chars().count()),
+        ] {
+            assert!(msg.contains(part), "root {root:?}: {part:?} missing from {msg:?}");
+        }
+        assert_no_echo(&msg, &root);
+        assert_nothing_imported(&db, PUBKEY);
+    }
+}
+
+#[test]
+fn import_refuses_a_block_signing_root_that_is_not_32_bytes_and_names_the_record() {
+    let _guard = metrics_lock();
+    for root in malformed_roots() {
+        let db = SlashingDb::open_in_memory().expect("open");
+        let file = interchange(
+            vec![att("1", "2", Some(canonical("ab")))],
+            vec![blk("5", Some(canonical("cd"))), blk("6", Some(root.clone()))],
+        );
+
+        let hold_before = hold_samples();
+        let msg = refusal_message(db.import(&file, &chain_gvr()), &root, hold_before);
+
+        for part in [
+            "data[0]",
+            PUBKEY_TRUNCATED,
+            "signed_blocks[1]",
+            "slot 6",
+            "signing_root is not 32 bytes of hex",
+            &format!("({} characters)", root.chars().count()),
+        ] {
+            assert!(msg.contains(part), "root {root:?}: {part:?} missing from {msg:?}");
+        }
+        assert_no_echo(&msg, &root);
+        assert_nothing_imported(&db, PUBKEY);
+    }
+}
+
+#[test]
+fn a_malformed_root_of_a_later_validator_refuses_the_whole_file() {
+    let _guard = metrics_lock();
+    let db = SlashingDb::open_in_memory().expect("open");
+    let mut file = interchange(vec![att("1", "2", Some(canonical("ab")))], vec![]);
+    let other = pubkey_of(0x5c);
+    file.data.push(ValidatorRecord {
+        pubkey: other.clone(),
+        signed_blocks: vec![blk("7", Some("0xABCD".to_string()))],
+        signed_attestations: vec![],
+    });
+
+    let hold_before = hold_samples();
+    let msg = refusal_message(db.import(&file, &chain_gvr()), "0xABCD", hold_before);
+
+    assert!(msg.contains("data[1]") && msg.contains("signed_blocks[0]"), "{msg}");
+    assert!(
+        !msg.to_lowercase().contains("abcd"),
+        "the error shows no character of the root: {msg}"
+    );
+    assert_nothing_imported(&db, PUBKEY);
+    assert_nothing_imported(&db, &other);
+}
+
+#[test]
+fn the_error_gives_the_length_of_a_malformed_root_and_none_of_its_characters() {
+    let _guard = metrics_lock();
+    let near_root = format!("0x{}zz", "5e".repeat(31));
+    for (root, length) in [(near_root, "66 characters"), ("f".repeat(4096), "4096 characters")] {
+        let db = SlashingDb::open_in_memory().expect("open");
+        let file = interchange(vec![att("1", "2", Some(root.clone()))], vec![]);
+
+        let hold_before = hold_samples();
+        let msg = refusal_message(db.import(&file, &chain_gvr()), "secret-like root", hold_before);
+
+        assert!(msg.contains(length), "{msg}");
+        for run in ["5e5e", "zz", "ffff"] {
+            assert!(!msg.contains(run), "{run:?} of the root is in the error: {msg}");
+        }
+    }
+}
+
+#[test]
+fn an_imported_file_with_legacy_root_forms_round_trips_through_export() {
+    let _guard = metrics_lock();
+    let gvr = chain_gvr();
+    let legacy = interchange(
+        vec![att("1", "2", Some(format!("0X{}", "AB".repeat(32)))), att("4", "9", None)],
+        vec![blk("5", Some("CD".repeat(32))), blk("11", Some(canonical("ef")))],
+    );
+    let canonical_twin = interchange(
+        vec![att("1", "2", Some(canonical("ab"))), att("4", "9", None)],
+        vec![blk("5", Some(canonical("cd"))), blk("11", Some(canonical("ef")))],
+    );
+
+    let first = SlashingDb::open_in_memory().expect("open");
+    first.import(&legacy, &gvr).expect("import the legacy forms");
+    let twin = SlashingDb::open_in_memory().expect("open");
+    twin.import(&canonical_twin, &gvr).expect("import the canonical twin");
+    assert_eq!(
+        first.get_attestations(PUBKEY).expect("rows"),
+        twin.get_attestations(PUBKEY).expect("rows")
+    );
+    assert_eq!(first.get_blocks(PUBKEY).expect("rows"), twin.get_blocks(PUBKEY).expect("rows"));
+
+    let exported = first.export(&gvr).expect("export");
+    assert_eq!(exported, twin.export(&gvr).expect("export"), "same export as the canonical twin");
+    let second = SlashingDb::open_in_memory().expect("open");
+    second.import(&exported, &gvr).expect("the export imports");
+    assert_eq!(second.export(&gvr).expect("export"), exported, "export -> import -> export");
+}
+
+/// Each text that is not 48 bytes of hex, after at most one `0x` or `0X`.
+fn malformed_pubkeys() -> Vec<String> {
+    let body = &PUBKEY[2..];
+    vec![
+        "0xaaaa".to_string(),
+        String::new(),
+        "0x".to_string(),
+        format!("0x0x{body}"),
+        format!(" {PUBKEY} "),
+        format!("0x{}", &body[..94]),
+        format!("{PUBKEY}ab"),
+        format!("0x{}zz", &body[..94]),
+    ]
+}
+
+#[test]
+fn import_refuses_a_pubkey_that_is_not_48_bytes_and_names_the_record() {
+    let _guard = metrics_lock();
+    for pubkey in malformed_pubkeys() {
+        let db = SlashingDb::open_in_memory().expect("open");
+        let mut file = interchange(vec![att("1", "2", Some(canonical("ab")))], vec![]);
+        file.data.push(ValidatorRecord {
+            pubkey: pubkey.clone(),
+            signed_blocks: vec![blk("5", Some(canonical("cd")))],
+            signed_attestations: vec![att("1", "2", None)],
+        });
+
+        let hold_before = hold_samples();
+        let msg = refusal_message(db.import(&file, &chain_gvr()), &pubkey, hold_before);
+
+        for part in [
+            "data[1]",
+            "pubkey is not 48 bytes of hex",
+            &format!("({} characters)", pubkey.chars().count()),
+        ] {
+            assert!(msg.contains(part), "pubkey {pubkey:?}: {part:?} missing from {msg:?}");
+        }
+        assert_no_echo(&msg, &pubkey);
+        assert_nothing_imported(&db, PUBKEY);
+        assert_eq!(
+            SlashingDb::validate_interchange_ranges(&file).expect_err("pre-check").to_string(),
+            SlashingError::InvalidInterchangeFormat(msg).to_string(),
+            "the pre-check refuses the pubkey with the same error"
+        );
+    }
+}
+
+/// An import of legacy forms writes only canonical pubkeys, roots and GVRs.
+#[test]
+fn an_import_of_legacy_pubkey_gvr_and_root_forms_stores_only_canonical_forms() {
+    let _guard = metrics_lock();
+    let gvr = chain_gvr();
+    let upper_key = format!("0X{}", PUBKEY[2..].to_uppercase());
+    let bare_key = pubkey_of(0x6d)[2..].to_uppercase();
+    let canonical_bare_key = pubkey_of(0x6d);
+    let file = InterchangeFormat {
+        metadata: InterchangeMetadata {
+            interchange_format_version: "5".to_string(),
+            genesis_validators_root: CHAIN_GVR_HEX[2..].to_uppercase(),
+        },
+        data: vec![
+            ValidatorRecord {
+                pubkey: upper_key,
+                signed_blocks: vec![blk("5", Some("CD".repeat(32)))],
+                signed_attestations: vec![
+                    att("1", "2", Some(format!("0X{}", "AB".repeat(32)))),
+                    att("2", "3", None),
+                ],
+            },
+            ValidatorRecord {
+                pubkey: bare_key,
+                signed_blocks: vec![],
+                signed_attestations: vec![att("4", "7", Some("Ef".repeat(32)))],
+            },
+        ],
+    };
+    let (dir, db) = open_after_second_connection(|_| {});
+    let path = dir.path().join("slashing.db");
+
+    db.import(&file, &gvr).expect("legacy forms import");
+
+    let conn = rusqlite::Connection::open(&path).expect("read connection");
+    let column = |sql: &str| -> Vec<Option<String>> {
+        let mut statement = conn.prepare(sql).expect("prepare");
+        let rows = statement.query_map([], |row| row.get(0)).expect("query");
+        rows.map(|row| row.expect("row")).collect()
+    };
+    let pubkeys = column(
+        "SELECT pubkey FROM attestations UNION ALL SELECT pubkey FROM blocks \
+         UNION ALL SELECT pubkey FROM watermarks ORDER BY 1",
+    );
+    assert!(!pubkeys.is_empty());
+    for pubkey in pubkeys.iter().flatten() {
+        assert!(pubkey == PUBKEY || *pubkey == canonical_bare_key, "stored pubkey {pubkey}");
+    }
+    let gvrs = column(
+        "SELECT genesis_validators_root FROM attestations \
+         UNION ALL SELECT genesis_validators_root FROM blocks",
+    );
+    assert_eq!(gvrs.len(), 4);
+    assert!(gvrs.iter().all(|stored| stored.as_deref() == Some(CHAIN_GVR_HEX)), "{gvrs:?}");
+    let roots = column(
+        "SELECT signing_root FROM attestations WHERE signing_root IS NOT NULL \
+         UNION ALL SELECT signing_root FROM blocks ORDER BY 1",
+    );
+    assert_eq!(roots, [Some(canonical("ab")), Some(canonical("cd")), Some(canonical("ef"))]);
+
+    assert_eq!(db.get_attestations(PUBKEY).expect("rows").len(), 2);
+    assert_eq!(db.get_attestation_watermark(PUBKEY).expect("wm"), Some((2, 3)));
+    assert_eq!(db.get_block_watermark(PUBKEY).expect("wm"), Some(5));
+    assert_eq!(db.get_attestation_watermark(&canonical_bare_key).expect("wm"), Some((4, 7)));
+    let keys = [PUBKEY.to_string(), canonical_bare_key.clone()];
+    assert_eq!(db.history_row_count(&keys).expect("count"), 4);
+
+    let double_vote = db.check_and_record_attestation(PUBKEY, 2, 3, Some(canonical("99")), &gvr);
+    assert!(double_vote.is_err(), "the live rule sees the imported (2, 3): {double_vote:?}");
+    let double_block = db.check_and_record_block(PUBKEY, 5, Some(canonical("98")), &gvr);
+    assert!(double_block.is_err(), "the live rule sees the imported slot 5: {double_block:?}");
+    let surround = db.check_and_record_attestation(&canonical_bare_key, 5, 6, None, &gvr);
+    assert!(surround.is_err(), "the live rule sees the imported (4, 7): {surround:?}");
+    db.check_and_record_attestation(PUBKEY, 3, 4, Some(canonical("97")), &gvr)
+        .expect("above the imported watermarks");
+}
+
+/// A slot or epoch that is not a number, or is above `i64::MAX`, names the
+/// record, the field and the reason, and holds no character of the text.
+#[test]
+fn a_malformed_number_names_the_record_and_holds_no_character_of_it() {
+    let _guard = metrics_lock();
+    let above = (1_u64 << 63).to_string();
+    let token = "s3cr3t-T0KEN-value".to_string();
+    let long = "7x".repeat(100_000);
+    let cases = [
+        (
+            interchange(vec![att(&token, "2", None)], vec![]),
+            "signed_attestations[0]: source_epoch is not a number",
+            token.clone(),
+        ),
+        (
+            interchange(vec![att("1", "2", None), att("1", &long, None)], vec![]),
+            "signed_attestations[1]: target_epoch is not a number",
+            long.clone(),
+        ),
+        (
+            interchange(vec![], vec![blk("-1", None)]),
+            "signed_blocks[0]: slot is not a number",
+            "-1".to_string(),
+        ),
+        (
+            interchange(vec![], vec![blk("5", None), blk(&above, None)]),
+            "signed_blocks[1]: slot is above i64::MAX",
+            above.clone(),
+        ),
+    ];
+    for (file, reason, raw) in cases {
+        let db = SlashingDb::open_in_memory().expect("open");
+        let hold_before = hold_samples();
+        let msg = refusal_message(db.import(&file, &chain_gvr()), reason, hold_before);
+
+        assert!(msg.starts_with(&format!("data[0] {PUBKEY_TRUNCATED} ")), "{msg}");
+        assert!(msg.ends_with(reason), "{reason:?}: {msg}");
+        assert!(msg.len() < 120, "the error does not grow with the text: {msg}");
+        if raw.len() > 2 {
+            assert_no_echo(&msg, &raw);
+        }
+        assert_nothing_imported(&db, PUBKEY);
+        assert_eq!(
+            SlashingDb::validate_interchange_ranges(&file).expect_err("pre-check").to_string(),
+            SlashingError::InvalidInterchangeFormat(msg).to_string(),
+        );
+    }
 }

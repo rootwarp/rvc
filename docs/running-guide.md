@@ -585,7 +585,11 @@ rvc v0.1.0 and v0.2.0 stored a slashing pubkey and a signing root as bare hex
 bare GVR of that release into each row. The first open by a later rvc writes
 each pubkey, `signing_root` and `genesis_validators_root` in the canonical
 form `0x` + lowercase hex (schema v4). Before the first change, it writes
-`<db file>.bak-v4.<UNIX_TS>`.
+`<db file>.bak-v4.<UNIX_TS>`. An interchange import also writes each pubkey
+and `signing_root` in this form. It refuses a file with a pubkey that is not
+48 bytes of hex or a `signing_root` that is not 32 bytes of hex. The error
+names the record (`data[<i>]`, `signed_attestations[<j>]` or
+`signed_blocks[<j>]`) and gives the length of the value, not its characters.
 
 The open is refused in two cases. Then the DB stays at schema v3, rvc does not
 start, and no backup is written. A restart changes nothing, and it does not

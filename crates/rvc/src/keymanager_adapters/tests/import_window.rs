@@ -251,7 +251,7 @@ async fn an_out_of_range_interchange_is_a_400_naming_the_field() {
             "genesis_validators_root": format!("0x{}", hex::encode(gvr))
         },
         "data": [{
-            "pubkey": "0xaaaa",
+            "pubkey": format!("0x{}", "aa".repeat(48)),
             "signed_blocks": [],
             "signed_attestations": [{
                 "source_epoch": "1",
@@ -276,8 +276,8 @@ async fn an_out_of_range_interchange_is_a_400_naming_the_field() {
     let SlashingProtectionError::InvalidInterchange(msg) = &err else {
         panic!("expected InvalidInterchange, got {err:?}");
     };
-    assert!(msg.contains("target_epoch"), "{msg}");
-    assert!(msg.contains(&(1_u64 << 63).to_string()), "{msg}");
+    assert!(msg.ends_with("signed_attestations[0]: target_epoch is above i64::MAX"), "{msg}");
+    assert!(!msg.contains("922337"), "the error holds no digit of the epoch: {msg}");
 
     let response =
         map_slashing_protection_error(err, "slashing protection import failed").into_response();
@@ -291,7 +291,60 @@ async fn an_out_of_range_interchange_is_a_400_naming_the_field() {
         json.get("code").is_none(),
         "same message-only shape as other InvalidInterchange errors, got {json}"
     );
-    assert!(db.get_attestations("0xaaaa").expect("rows").is_empty());
+    assert!(db.get_attestations(&format!("0x{}", "aa".repeat(48))).expect("rows").is_empty());
+}
+
+/// A `signing_root` that is not 32 bytes is `InvalidInterchange` on the first
+/// poll, before `admit`. The 400 names the record and holds no character of the root.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_malformed_signing_root_is_a_400_before_the_window_wait() {
+    let (_clock, gate) = gate_at(1_000, Duration::from_secs(12));
+    let gvr = [0x11u8; 32];
+    let db = Arc::new(SlashingDb::open_in_memory().unwrap());
+    let adapter = SlashingProtectionAdapter::new(Arc::clone(&db), gvr, gate);
+    let pubkey = format!("0x{}", "aa".repeat(48));
+    let root = format!("0x{}", "5e".repeat(33));
+    let json = serde_json::json!({
+        "metadata": {
+            "interchange_format_version": "5",
+            "genesis_validators_root": format!("0x{}", hex::encode(gvr))
+        },
+        "data": [{
+            "pubkey": pubkey,
+            "signed_blocks": [],
+            "signed_attestations": [{
+                "source_epoch": "1",
+                "target_epoch": "2",
+                "signing_root": root
+            }]
+        }]
+    })
+    .to_string();
+
+    let started = Instant::now();
+    let import = adapter.import_interchange(&json);
+    tokio::pin!(import);
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(import.as_mut(), cx))
+    })
+    .await;
+    let std::task::Poll::Ready(Err(err)) = first_poll else {
+        panic!("the first poll must refuse the file, got {first_poll:?}");
+    };
+    assert_eq!(Instant::now(), started, "a malformed root must not wait for the window");
+    let SlashingProtectionError::InvalidInterchange(msg) = &err else {
+        panic!("expected InvalidInterchange, got {err:?}");
+    };
+    assert!(msg.contains("data[0]") && msg.contains("signed_attestations[0]"), "{msg}");
+    assert!(msg.contains("signing_root is not 32 bytes of hex (68 characters)"), "{msg}");
+    assert!(!msg.contains("5e5e"), "the error holds no part of the root: {msg}");
+
+    let response =
+        map_slashing_protection_error(err, "slashing protection import failed").into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("5e5e"), "the 400 body holds no root");
+    assert!(db.get_attestations(&pubkey).expect("rows").is_empty());
 }
 
 fn history_interchange(gvr: [u8; 32], pubkey: &str) -> String {
@@ -468,8 +521,8 @@ impl DeleteRig {
         let gvr = export_floor::chain_gvr();
         let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
         if with_history {
-            db.seed_attestation(&hex_key, 1, 2, Some("0xrow".into()), &gvr).expect("attestation");
-            db.seed_block(&hex_key, 7, Some("0xblk".into()), &gvr).expect("block");
+            db.seed_attestation(&hex_key, 1, 2, seeded_root(0x01), &gvr).expect("attestation");
+            db.seed_block(&hex_key, 7, seeded_root(0x0b), &gvr).expect("block");
         }
         let adapter =
             Arc::new(SlashingProtectionAdapter::new(Arc::clone(&db), gvr, Arc::clone(&gate)));
@@ -1237,7 +1290,7 @@ async fn a_delete_of_a_member_and_an_unloaded_key_exports_both() {
     let stranger = test_pubkey(99);
     let stranger_hex = pubkey_hex(stranger);
     let gvr = export_floor::chain_gvr();
-    rig.db.seed_attestation(&stranger_hex, 9, 10, Some("0xother".into()), &gvr).expect("stranger");
+    rig.db.seed_attestation(&stranger_hex, 9, 10, seeded_root(0x0c), &gvr).expect("stranger");
 
     let body =
         rig.delete(vec![rig.hex_key.clone(), stranger_hex.clone()]).await.expect("mixed request");

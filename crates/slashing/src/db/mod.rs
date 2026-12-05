@@ -79,6 +79,25 @@ pub(crate) fn normalize_pubkey(
     }
 }
 
+/// The 64 hex digits of a 32-byte root after at most one `0x` or `0X`, or `None`.
+pub(crate) fn root_hex_digits(text: &str) -> Option<&str> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    (digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digits)
+}
+
+/// `0x` + 64 lowercase hex digits, or `None` for a text that is not 32 bytes of hex.
+///
+/// The canonical form of a stored `signing_root` and `genesis_validators_root`
+/// (schema v4).
+pub(crate) fn canonical_root(text: &str) -> Option<String> {
+    root_hex_digits(text).map(canonical_root_from_digits)
+}
+
+/// `0x` + `digits` in lowercase.
+pub(crate) fn canonical_root_from_digits(digits: &str) -> String {
+    format!("0x{}", digits.to_ascii_lowercase())
+}
+
 /// Convert a slot or epoch to the signed integer SQLite stores.
 ///
 /// `i64::try_from` refuses any value above [`i64::MAX`]. Callers propagate

@@ -84,7 +84,8 @@ fn assert_hard_linked(result: Result<SlashingDb, SlashingError>, db_path: &Path,
 }
 
 fn reserve_one_block(db: &SlashingDb) {
-    let reservation = db.reserve_block(PUBKEY, 100, Some("0xroot_a".into()), GVR).expect("reserve");
+    let root = format!("0x{}", "a1".repeat(32));
+    let reservation = db.reserve_block(PUBKEY, 100, Some(root), GVR).expect("reserve");
     assert!(reservation.inserted);
 }
 

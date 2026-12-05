@@ -358,7 +358,7 @@ fn test_reconcile_after_a_minified_import_cannot_reopen_a_closed_slot() {
             genesis_validators_root: CHAIN_GVR_HEX.into(),
         },
         data: vec![ValidatorRecord {
-            pubkey: PUBKEY.into(),
+            pubkey: FULL_PUBKEY.into(),
             signed_blocks: vec![InterchangeBlock { slot: "100".into(), signing_root: None }],
             signed_attestations: vec![InterchangeAttestation {
                 source_epoch: "10".into(),
@@ -368,30 +368,30 @@ fn test_reconcile_after_a_minified_import_cannot_reopen_a_closed_slot() {
         }],
     };
     db.import(&interchange, &CHAIN_GVR).expect("minified import");
-    assert_eq!(db.get_block_watermark(PUBKEY).expect("wm"), Some(100));
-    assert_eq!(db.get_attestation_watermark(PUBKEY).expect("wm"), Some((10, 20)));
+    assert_eq!(db.get_block_watermark(FULL_PUBKEY).expect("wm"), Some(100));
+    assert_eq!(db.get_attestation_watermark(FULL_PUBKEY).expect("wm"), Some((10, 20)));
 
     let reservation = db
-        .reserve_block(PUBKEY, 200, Some("0xabove_floor".into()), &CHAIN_GVR)
+        .reserve_block(FULL_PUBKEY, 200, Some("0xabove_floor".into()), &CHAIN_GVR)
         .expect("reserve above imported floor");
     assert!(reservation.inserted);
     let outcome = db.reconcile_unsigned(&reservation);
     assert!(matches!(outcome, ReconcileOutcome::Deleted));
 
     assert_eq!(
-        db.get_block_watermark(PUBKEY).expect("wm"),
+        db.get_block_watermark(FULL_PUBKEY).expect("wm"),
         Some(100),
         "reconcile must not lower the imported floor"
     );
-    assert_eq!(db.get_attestation_watermark(PUBKEY).expect("wm"), Some((10, 20)));
+    assert_eq!(db.get_attestation_watermark(FULL_PUBKEY).expect("wm"), Some((10, 20)));
 
-    let below = db.reserve_block(PUBKEY, 50, Some("0xreopen".into()), &CHAIN_GVR);
+    let below = db.reserve_block(FULL_PUBKEY, 50, Some("0xreopen".into()), &CHAIN_GVR);
     assert!(
         matches!(below, Err(SlashingError::BelowBlockWatermark { .. })),
         "slot at or below the minified floor must stay refused, got: {below:?}"
     );
 
-    let at_floor = db.reserve_block(PUBKEY, 100, Some("0xat_floor".into()), &CHAIN_GVR);
+    let at_floor = db.reserve_block(FULL_PUBKEY, 100, Some("0xat_floor".into()), &CHAIN_GVR);
     assert!(at_floor.is_err(), "the imported floor slot must stay closed, got: {at_floor:?}");
 
     // Watermark-only isolation: no history at the floor, only the raised watermark.

@@ -37,6 +37,11 @@ fn test_pubkey(id: u8) -> Pubkey {
     pk
 }
 
+/// A 32-byte signing root, every byte `byte`, that an interchange import accepts.
+fn seeded_root(byte: u8) -> Option<String> {
+    Some(format!("0x{}", hex::encode([byte; 32])))
+}
+
 fn create_empty_composite_signer() -> Arc<CompositeSigner> {
     Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())))
 }

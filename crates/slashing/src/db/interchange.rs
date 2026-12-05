@@ -10,7 +10,11 @@ use observability::logging::TruncatedPubkey;
 use observability::pubkey::CanonicalPubkey;
 
 use super::watermarks::{read_watermark, WatermarkKind};
-use super::{normalize_pubkey, to_sql_i64, SlashingDb};
+use eth_types::canonical::pubkey_hex::{parse_pubkey_hex, PubkeyHex};
+
+use super::{
+    canonical_root_from_digits, normalize_pubkey, root_hex_digits, to_sql_i64, SlashingDb,
+};
 use crate::error::SlashingError;
 use crate::metrics;
 use crate::types::{
@@ -261,26 +265,26 @@ fn saturating_history_rows(attestations: usize, blocks: usize) -> usize {
 }
 
 /// One attestation row parsed before the connection is taken.
-struct ParsedAttestation<'a> {
+struct ParsedAttestation {
     source_epoch: Epoch,
     target_epoch: Epoch,
-    signing_root: &'a Option<String>,
+    signing_root: Option<String>,
 }
 
 /// One block row parsed before the connection is taken.
-struct ParsedBlock<'a> {
+struct ParsedBlock {
     slot: Slot,
-    signing_root: &'a Option<String>,
+    signing_root: Option<String>,
 }
 
 /// One interchange validator, parsed before `conn.lock()`.
 ///
 /// Carries the normalised pubkey, the per-row attestations and blocks, and the
 /// `max_source` / `max_target` / `max_slot` maxima used for raise-only watermarks.
-struct ParsedValidator<'a> {
+struct ParsedValidator {
     pubkey: CanonicalPubkey,
-    attestations: Vec<ParsedAttestation<'a>>,
-    blocks: Vec<ParsedBlock<'a>>,
+    attestations: Vec<ParsedAttestation>,
+    blocks: Vec<ParsedBlock>,
     max_source: Option<Epoch>,
     max_target: Option<Epoch>,
     max_slot: Option<Slot>,
@@ -302,52 +306,136 @@ WHERE NOT EXISTS ( \
 SELECT 1 FROM blocks WHERE pubkey = ?1 AND slot = ?2 \
 )";
 
-fn parse_in_range(text: &str, field: &'static str) -> Result<u64, SlashingError> {
-    let value = text
-        .parse()
-        .map_err(|_| SlashingError::InvalidInterchangeFormat(format!("invalid {field}: {text}")))?;
-    to_sql_i64(value, field)?;
-    Ok(value)
+/// The slot or epoch in `text`, for the `field` of `record`.
+///
+/// A text that is not a `u64`, or a value above `i64::MAX`, is
+/// [`SlashingError::InvalidInterchangeFormat`]. The error names the record, the
+/// field and the reason, and holds no character of the text.
+fn parse_in_range(
+    text: &str,
+    field: &'static str,
+    record: impl FnOnce() -> String,
+) -> Result<u64, SlashingError> {
+    let reason = match text.parse::<u64>() {
+        Ok(value) if to_sql_i64(value, field).is_ok() => return Ok(value),
+        Ok(_) => "is above i64::MAX",
+        Err(_) => "is not a number",
+    };
+    Err(SlashingError::InvalidInterchangeFormat(format!("{}: {field} {reason}", record())))
 }
 
-/// Parse pubkeys and numeric fields before `import` takes `conn`.
+/// The canonical pubkey of record `data[index]`.
 ///
-/// A malformed `source_epoch`, `target_epoch`, or `slot` returns `Err` here.
-/// The caller does not lock the database for that file. The format-version
-/// check and the genesis-validators-root check stay in `import`, ahead of this
-/// function.
+/// A text that is not 48 bytes of hex is [`SlashingError::InvalidInterchangeFormat`].
+/// The error gives the length of the text, not its characters.
+fn checked_pubkey(index: usize, text: &str) -> Result<PubkeyHex, SlashingError> {
+    parse_pubkey_hex(text).map_err(|_| {
+        SlashingError::InvalidInterchangeFormat(format!(
+            "data[{index}]: pubkey is not 48 bytes of hex ({} characters)",
+            text.chars().count()
+        ))
+    })
+}
+
+/// The hex digits of a `signing_root`, or `None` when the record has no root.
+///
+/// A root that is not 32 bytes of hex is [`SlashingError::InvalidInterchangeFormat`].
+/// The error names the record and gives the length of the root, not its characters.
+fn checked_signing_root(
+    root: Option<&str>,
+    record: impl FnOnce() -> String,
+) -> Result<Option<&str>, SlashingError> {
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    root_hex_digits(root).map(Some).ok_or_else(|| {
+        SlashingError::InvalidInterchangeFormat(format!(
+            "{}: signing_root is not 32 bytes of hex ({} characters)",
+            record(),
+            root.chars().count()
+        ))
+    })
+}
+
+fn canonical_pubkey_hex(pubkey: &PubkeyHex) -> String {
+    format!("0x{}", hex::encode(pubkey.as_bytes()))
+}
+
+/// Check one validator of an interchange in import order, before `conn.lock()`.
+///
+/// The pubkey comes first, then each attestation (`source_epoch`, `target_epoch`,
+/// `signing_root`), then each block (`slot`, `signing_root`). `on_attestation` and
+/// `on_block` get each checked record, with the hex digits of its root.
+/// [`SlashingDb::validate_interchange_ranges`] and [`parse_interchange`] both use
+/// this function, so the pre-check refuses what the import refuses.
+fn check_validator<'a>(
+    index: usize,
+    validator: &'a ValidatorRecord,
+    mut on_attestation: impl FnMut(Epoch, Epoch, Option<&'a str>),
+    mut on_block: impl FnMut(Slot, Option<&'a str>),
+) -> Result<PubkeyHex, SlashingError> {
+    let pubkey = checked_pubkey(index, &validator.pubkey)?;
+    let shown = || TruncatedPubkey::new(&canonical_pubkey_hex(&pubkey)).to_string();
+    for (position, attestation) in validator.signed_attestations.iter().enumerate() {
+        let record = || format!("data[{index}] {} signed_attestations[{position}]", shown());
+        let source_epoch = parse_in_range(&attestation.source_epoch, "source_epoch", record)?;
+        let target_epoch = parse_in_range(&attestation.target_epoch, "target_epoch", record)?;
+        let root = checked_signing_root(attestation.signing_root.as_deref(), || {
+            format!(
+                "data[{index}] {} signed_attestations[{position}] \
+                 (source_epoch {source_epoch}, target_epoch {target_epoch})",
+                shown()
+            )
+        })?;
+        on_attestation(source_epoch, target_epoch, root);
+    }
+    for (position, block) in validator.signed_blocks.iter().enumerate() {
+        let slot = parse_in_range(&block.slot, "slot", || {
+            format!("data[{index}] {} signed_blocks[{position}]", shown())
+        })?;
+        let root = checked_signing_root(block.signing_root.as_deref(), || {
+            format!("data[{index}] {} signed_blocks[{position}] (slot {slot})", shown())
+        })?;
+        on_block(slot, root);
+    }
+    Ok(pubkey)
+}
+
+/// Parse pubkeys, numeric fields and signing roots before `import` takes `conn`.
+///
+/// A pubkey that is not 48 bytes of hex, a malformed `source_epoch`,
+/// `target_epoch`, or `slot`, or a `signing_root` that is not 32 bytes of hex
+/// returns `Err` here. The caller does not lock the database for that file.
+/// Each pubkey and root comes out in the canonical form of schema v4. The
+/// format-version check and the genesis-validators-root check stay in `import`,
+/// ahead of this function.
 fn parse_interchange(
     interchange: &InterchangeFormat,
-) -> Result<Vec<ParsedValidator<'_>>, SlashingError> {
+) -> Result<Vec<ParsedValidator>, SlashingError> {
     let mut parsed = Vec::with_capacity(interchange.data.len());
-    for validator in &interchange.data {
-        let pubkey = normalize_pubkey(&validator.pubkey)?;
+    for (index, validator) in interchange.data.iter().enumerate() {
         let mut attestations = Vec::with_capacity(validator.signed_attestations.len());
         let mut blocks = Vec::with_capacity(validator.signed_blocks.len());
-        let mut max_source: Option<Epoch> = None;
-        let mut max_target: Option<Epoch> = None;
-        let mut max_slot: Option<Slot> = None;
-
-        for attestation in &validator.signed_attestations {
-            let source_epoch = parse_in_range(&attestation.source_epoch, "source_epoch")?;
-            let target_epoch = parse_in_range(&attestation.target_epoch, "target_epoch")?;
-            max_source = Some(max_source.map_or(source_epoch, |current| current.max(source_epoch)));
-            max_target = Some(max_target.map_or(target_epoch, |current| current.max(target_epoch)));
-            attestations.push(ParsedAttestation {
-                source_epoch,
-                target_epoch,
-                signing_root: &attestation.signing_root,
-            });
-        }
-
-        for block in &validator.signed_blocks {
-            let slot = parse_in_range(&block.slot, "slot")?;
-            max_slot = Some(max_slot.map_or(slot, |current| current.max(slot)));
-            blocks.push(ParsedBlock { slot, signing_root: &block.signing_root });
-        }
-
+        let pubkey = check_validator(
+            index,
+            validator,
+            |source_epoch, target_epoch, root| {
+                attestations.push(ParsedAttestation {
+                    source_epoch,
+                    target_epoch,
+                    signing_root: root.map(canonical_root_from_digits),
+                });
+            },
+            |slot, root| {
+                blocks
+                    .push(ParsedBlock { slot, signing_root: root.map(canonical_root_from_digits) });
+            },
+        )?;
+        let max_source = attestations.iter().map(|att| att.source_epoch).max();
+        let max_target = attestations.iter().map(|att| att.target_epoch).max();
+        let max_slot = blocks.iter().map(|block| block.slot).max();
         parsed.push(ParsedValidator {
-            pubkey,
+            pubkey: normalize_pubkey(&canonical_pubkey_hex(&pubkey))?,
             attestations,
             blocks,
             max_source,
@@ -623,22 +711,20 @@ impl SlashingDb {
         Ok(())
     }
 
-    /// Range check for every slot and epoch in `interchange`, with no connection lock.
+    /// Pubkey, range and `signing_root` check of every record in `interchange`, with
+    /// no connection lock.
     ///
-    /// Same checks as [`Self::import`], in the same order. A value above `i64::MAX` is
-    /// [`SlashingError::OutOfRange`]. Callers that admit an import into a slot
-    /// window run this before admission so a rejected file does not wait.
+    /// Same checks as [`Self::import`], in the same order, and it keeps no parsed
+    /// record. A slot or epoch that is not a number or is above `i64::MAX`, a pubkey
+    /// that is not 48 bytes of hex, or a `signing_root` that is not 32 bytes of hex
+    /// is [`SlashingError::InvalidInterchangeFormat`]. The error names the record and
+    /// holds no character of the refused text. Callers that admit an import into a
+    /// slot window run this before admission so a rejected file does not wait.
     pub fn validate_interchange_ranges(
         interchange: &InterchangeFormat,
     ) -> Result<(), SlashingError> {
-        for validator in &interchange.data {
-            for attestation in &validator.signed_attestations {
-                parse_in_range(&attestation.source_epoch, "source_epoch")?;
-                parse_in_range(&attestation.target_epoch, "target_epoch")?;
-            }
-            for block in &validator.signed_blocks {
-                parse_in_range(&block.slot, "slot")?;
-            }
+        for (index, validator) in interchange.data.iter().enumerate() {
+            check_validator(index, validator, |_, _, _| {}, |_, _| {})?;
         }
         Ok(())
     }
@@ -676,8 +762,14 @@ impl SlashingDb {
     /// `rvc_slashing_import_duration_ms` is the whole call.
     /// `rvc_slashing_import_conn_hold_ms` is `conn.lock()` through `COMMIT`
     /// (one sample on rollback after the lock is taken; none if the call
-    /// returns before the lock). Numeric fields are parsed by
+    /// returns before the lock). Numeric fields and signing roots are parsed by
     /// `parse_interchange` before the lock.
+    ///
+    /// # Signing roots
+    ///
+    /// Each `signing_root` is stored in the canonical form of schema v4 (`0x` +
+    /// lowercase hex). A root that is not 32 bytes of hex refuses the whole file
+    /// with [`SlashingError::InvalidInterchangeFormat`], which names the record.
     pub fn import(
         &self,
         interchange: &InterchangeFormat,
@@ -715,7 +807,7 @@ impl SlashingDb {
                         pubkey,
                         to_sql_i64(attestation.source_epoch, "source_epoch")?,
                         to_sql_i64(attestation.target_epoch, "target_epoch")?,
-                        attestation.signing_root,
+                        &attestation.signing_root,
                         &gvr_hex,
                     ))?;
                     if inserted == 0 {
@@ -735,7 +827,7 @@ impl SlashingDb {
                     let inserted = insert_block.execute((
                         pubkey,
                         to_sql_i64(block.slot, "slot")?,
-                        block.signing_root,
+                        &block.signing_root,
                         &gvr_hex,
                     ))?;
                     if inserted == 0 {
@@ -962,6 +1054,11 @@ mod tests {
         gvr_from_hex(CHAIN_GVR_HEX)
     }
 
+    /// A 32-byte signing root in the canonical form, every byte `byte`.
+    fn root(byte: &str) -> String {
+        format!("0x{}", byte.repeat(32))
+    }
+
     fn gvr_from_hex(hex: &str) -> Root {
         let h = hex.strip_prefix("0x").unwrap_or(hex);
         let bytes = hex::decode(h).expect("valid hex");
@@ -1106,7 +1203,7 @@ mod tests {
                     InterchangeAttestation {
                         source_epoch: "100".to_string(),
                         target_epoch: "101".to_string(),
-                        signing_root: Some("0xabcd".to_string()),
+                        signing_root: Some(root("ab")),
                     },
                     InterchangeAttestation {
                         source_epoch: "101".to_string(),
@@ -1123,7 +1220,10 @@ mod tests {
         assert_eq!(attestations.len(), 2);
         assert_eq!(attestations[0].source_epoch, 100);
         assert_eq!(attestations[0].target_epoch, 101);
-        assert_eq!(attestations[0].signing_root.as_ref().map(|r| r.as_hex()), Some("0xabcd"));
+        assert_eq!(
+            attestations[0].signing_root.as_ref().map(|r| r.as_hex()),
+            Some(root("ab").as_str())
+        );
         assert_eq!(attestations[1].source_epoch, 101);
         assert_eq!(attestations[1].target_epoch, 102);
         assert!(attestations[1].signing_root.is_none());
@@ -1145,7 +1245,7 @@ mod tests {
                 pubkey: pubkey.to_string(),
                 signed_blocks: vec![InterchangeBlock {
                     slot: "1000".to_string(),
-                    signing_root: Some("0xefgh".to_string()),
+                    signing_root: Some(root("ef")),
                 }],
                 signed_attestations: vec![],
             }],
@@ -1156,7 +1256,7 @@ mod tests {
         let blocks = db.get_blocks(pubkey).expect("get should succeed");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].slot, 1000);
-        assert_eq!(blocks[0].signing_root.as_ref().map(|r| r.as_hex()), Some("0xefgh"));
+        assert_eq!(blocks[0].signing_root.as_ref().map(|r| r.as_hex()), Some(root("ef").as_str()));
     }
 
     #[test]
@@ -1165,11 +1265,11 @@ mod tests {
         let genesis_root_bytes = chain_gvr();
         let pubkey = "0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723bed";
 
-        db1.seed_attestation(pubkey, 100, 101, Some("0xabcd".to_string()), &TEST_GVR)
+        db1.seed_attestation(pubkey, 100, 101, Some(root("ab")), &TEST_GVR)
             .expect("record should succeed");
         db1.seed_attestation(pubkey, 101, 102, None, &TEST_GVR).expect("record should succeed");
 
-        let block = SignedBlock::new(pubkey, 1000, Some("0xefgh")).expect("valid hex pubkey");
+        let block = SignedBlock::new(pubkey, 1000, Some(&root("ef"))).expect("valid hex pubkey");
         db1.insert_block(&block, &TEST_GVR).expect("insert should succeed");
 
         let interchange = db1.export(&genesis_root_bytes).expect("export should succeed");
@@ -1429,7 +1529,7 @@ mod tests {
                 pubkey: pubkey.to_string(),
                 signed_blocks: vec![InterchangeBlock {
                     slot: "42".to_string(),
-                    signing_root: Some("0xef".to_string()),
+                    signing_root: Some(root("ef")),
                 }],
                 signed_attestations: vec![],
             }],
@@ -1908,7 +2008,7 @@ mod tests {
                 signed_attestations: vec![InterchangeAttestation {
                     source_epoch: "40".to_string(),
                     target_epoch: target_epoch.to_string(),
-                    signing_root: Some("0ximport_root".to_string()),
+                    signing_root: Some(root("11")),
                 }],
             }],
         };
@@ -1956,8 +2056,8 @@ mod tests {
         let gvr = chain_gvr();
         let pubkey = "0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723bed";
 
-        db1.seed_attestation(pubkey, 10, 11, Some("0xatt".into()), &gvr).expect("seed att");
-        db1.seed_block(pubkey, 99, Some("0xblk".into()), &gvr).expect("seed block");
+        db1.seed_attestation(pubkey, 10, 11, Some(root("a7")), &gvr).expect("seed att");
+        db1.seed_block(pubkey, 99, Some(root("b1")), &gvr).expect("seed block");
 
         let exported = db1.export(&gvr).expect("export");
         assert_eq!(
@@ -2053,7 +2153,7 @@ mod tests {
             },
             data: vec![
                 ValidatorRecord {
-                    pubkey: "0xaaa".to_string(),
+                    pubkey: format!("0x{}", "aa".repeat(48)),
                     signed_blocks: vec![InterchangeBlock {
                         slot: "10".to_string(),
                         signing_root: None,
@@ -2065,15 +2165,15 @@ mod tests {
                     }],
                 },
                 ValidatorRecord {
-                    pubkey: "0xbbb".to_string(),
+                    pubkey: format!("0x{}", "bb".repeat(48)),
                     signed_blocks: vec![InterchangeBlock {
                         slot: "20".to_string(),
-                        signing_root: Some("0xroot".to_string()),
+                        signing_root: Some(root("01")),
                     }],
                     signed_attestations: vec![InterchangeAttestation {
                         source_epoch: "3".to_string(),
                         target_epoch: "4".to_string(),
-                        signing_root: Some("0xroot2".to_string()),
+                        signing_root: Some(root("02")),
                     }],
                 },
             ],
@@ -2081,11 +2181,11 @@ mod tests {
 
         db.import(&interchange, &genesis_root_bytes).expect("import should succeed");
 
-        let att_a = db.get_attestations("0xaaa").expect("query failed");
+        let att_a = db.get_attestations(&format!("0x{}", "aa".repeat(48))).expect("query failed");
         assert_eq!(att_a.len(), 1);
         assert_eq!(att_a[0].source_epoch, 1);
 
-        let blocks_b = db.get_blocks("0xbbb").expect("query failed");
+        let blocks_b = db.get_blocks(&format!("0x{}", "bb".repeat(48))).expect("query failed");
         assert_eq!(blocks_b.len(), 1);
         assert_eq!(blocks_b[0].slot, 20);
     }
@@ -2095,12 +2195,13 @@ mod tests {
         let db = SlashingDb::open_in_memory().expect("failed to open db");
         let genesis_root = CHAIN_GVR_HEX;
         let genesis_root_bytes = chain_gvr();
+        let pubkey = |i: usize| format!("0x{i:096x}");
 
-        // Validators 1-5 are valid, validator 6 has invalid epoch
+        // Validators 0-4 are valid, validator 5 has an invalid epoch.
         let mut data = Vec::new();
         for i in 0..5 {
             data.push(ValidatorRecord {
-                pubkey: format!("0x{:04x}", i),
+                pubkey: pubkey(i),
                 signed_blocks: vec![InterchangeBlock {
                     slot: format!("{}", i * 100),
                     signing_root: None,
@@ -2108,13 +2209,12 @@ mod tests {
                 signed_attestations: vec![InterchangeAttestation {
                     source_epoch: format!("{}", i),
                     target_epoch: format!("{}", i + 1),
-                    signing_root: None,
+                    signing_root: Some(root("ab")),
                 }],
             });
         }
-        // Validator 6 with invalid epoch
         data.push(ValidatorRecord {
-            pubkey: "0xbad".to_string(),
+            pubkey: pubkey(5),
             signed_blocks: vec![],
             signed_attestations: vec![InterchangeAttestation {
                 source_epoch: "not_a_number".to_string(),
@@ -2131,22 +2231,25 @@ mod tests {
             data,
         };
 
-        let result = db.import(&interchange, &genesis_root_bytes);
-        assert!(result.is_err());
+        match db.import(&interchange, &genesis_root_bytes) {
+            Err(SlashingError::InvalidInterchangeFormat(msg)) => {
+                assert!(msg.starts_with("data[5] "), "{msg}");
+                assert!(
+                    msg.ends_with("signed_attestations[0]: source_epoch is not a number"),
+                    "{msg}"
+                );
+            }
+            other => panic!("validator 5 must refuse the file, got {other:?}"),
+        }
 
         // The malformed epoch is rejected before BEGIN IMMEDIATE, so the valid
         // prefix never lands.
-        for i in 0..5 {
-            let pubkey = format!("0x{:04x}", i);
-            let attestations = db.get_attestations(&pubkey).expect("query failed");
-            assert_eq!(
-                attestations.len(),
-                0,
-                "validator {} should have no attestations after rollback",
-                i
-            );
-            let blocks = db.get_blocks(&pubkey).expect("query failed");
-            assert_eq!(blocks.len(), 0, "validator {} should have no blocks after rollback", i);
+        for i in 0..6 {
+            let key = pubkey(i);
+            assert!(db.get_attestations(&key).expect("query").is_empty(), "validator {i}");
+            assert!(db.get_blocks(&key).expect("query").is_empty(), "validator {i}");
+            assert_eq!(db.get_attestation_watermark(&key).expect("wm"), None, "validator {i}");
+            assert_eq!(db.get_block_watermark(&key).expect("wm"), None, "validator {i}");
         }
     }
 
@@ -2159,7 +2262,7 @@ mod tests {
         let mut data = Vec::new();
         for i in 0..1000 {
             data.push(ValidatorRecord {
-                pubkey: format!("0x{:06x}", i),
+                pubkey: format!("0x{:096x}", i),
                 signed_blocks: vec![InterchangeBlock {
                     slot: format!("{}", i * 10),
                     signing_root: None,
@@ -2183,13 +2286,13 @@ mod tests {
         db.import(&interchange, &genesis_root_bytes).expect("large import should succeed");
 
         // Spot-check a few validators
-        let att_0 = db.get_attestations("0x000000").expect("query failed");
+        let att_0 = db.get_attestations(&format!("0x{:096x}", 0)).expect("query failed");
         assert_eq!(att_0.len(), 1);
-        let att_999 = db.get_attestations("0x0003e7").expect("query failed");
+        let att_999 = db.get_attestations(&format!("0x{:096x}", 999)).expect("query failed");
         assert_eq!(att_999.len(), 1);
         assert_eq!(att_999[0].source_epoch, 999);
 
-        let blocks_500 = db.get_blocks("0x0001f4").expect("query failed");
+        let blocks_500 = db.get_blocks(&format!("0x{:096x}", 500)).expect("query failed");
         assert_eq!(blocks_500.len(), 1);
         assert_eq!(blocks_500[0].slot, 5000);
     }

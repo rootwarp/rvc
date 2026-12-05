@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use super::{normalize_pubkey, SlashingDb};
+use super::{canonical_root, normalize_pubkey, SlashingDb};
 use crate::error::SlashingError;
 
 /// Read the `schema_version` integer from the `metadata` table.
@@ -709,13 +709,6 @@ fn rewrite_legacy_forms(tx: &Connection) -> Result<(), SlashingError> {
 
 fn canonical_pubkey(pubkey: &str) -> Result<String, SlashingError> {
     Ok(normalize_pubkey(pubkey)?.to_string())
-}
-
-/// `0x` + 64 lowercase hex digits, or `None` for a text that is not 32 bytes of hex.
-fn canonical_root(text: &str) -> Option<String> {
-    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
-    (digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| format!("0x{}", digits.to_ascii_lowercase()))
 }
 
 /// SQL that is true for a root in `column` that is not in the canonical form.

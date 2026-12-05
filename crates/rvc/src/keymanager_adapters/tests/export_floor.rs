@@ -24,7 +24,9 @@ use keymanager_api::DoppelgangerLifecycle;
 use slashing::{raise_watermark, read_watermark, SlashingDb, WatermarkKind};
 use validator_store::ValidatorStore;
 
-use super::{pubkey_hex, test_pubkey, SlashingProtectionAdapter, ValidatorManagerAdapter};
+use super::{
+    pubkey_hex, seeded_root, test_pubkey, SlashingProtectionAdapter, ValidatorManagerAdapter,
+};
 use crate::config::Config;
 
 pub(super) const CHAIN_GVR_HEX: &str =
@@ -191,7 +193,7 @@ async fn a_pruned_key_delete_exports_a_floor_not_an_empty_record() {
     let pruned_hex = pubkey_hex(pruned);
     let gvr = chain_gvr();
     let db = Arc::new(SlashingDb::open_in_memory().expect("open"));
-    db.seed_attestation(&pruned_hex, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
+    db.seed_attestation(&pruned_hex, 5, 10, seeded_root(0x01), &gvr).expect("seed");
     db.set_attestation_watermark(&pruned_hex, 1, 11).expect("watermark");
     db.prune_below_watermarks().expect("prune");
     assert_eq!(db.get_attestation_watermark(&pruned_hex).expect("wm"), Some((5, 11)));
@@ -235,8 +237,8 @@ async fn export_fails_closed_delete_aborts_and_key_stays_disabled() {
             .expect("one-sided source watermark");
     }
     let db = Arc::new(SlashingDb::open(&path).expect("reopen"));
-    db.seed_attestation(&bad_hex, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
-    db.seed_attestation(&good_hex, 1, 2, Some("0xok".into()), &gvr).expect("other");
+    db.seed_attestation(&bad_hex, 5, 10, seeded_root(0x01), &gvr).expect("seed");
+    db.seed_attestation(&good_hex, 1, 2, seeded_root(0x02), &gvr).expect("other");
     db.set_attestation_watermark(&good_hex, 1, 3).expect("other watermark");
 
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
@@ -349,9 +351,9 @@ async fn delete_of_a_healthy_key_succeeds_when_an_unrelated_key_cannot_be_export
             .expect("one-sided source watermark");
     }
     let db = Arc::new(SlashingDb::open(&path).expect("reopen"));
-    db.seed_attestation(&bad_hex, 5, 10, Some("0xbad".into()), &gvr).expect("bad row");
-    db.seed_attestation(&good_hex, 1, 2, Some("0xlow".into()), &gvr).expect("low row");
-    db.seed_attestation(&good_hex, 4, 10, Some("0xhigh".into()), &gvr).expect("high row");
+    db.seed_attestation(&bad_hex, 5, 10, seeded_root(0x03), &gvr).expect("bad row");
+    db.seed_attestation(&good_hex, 1, 2, seeded_root(0x04), &gvr).expect("low row");
+    db.seed_attestation(&good_hex, 4, 10, seeded_root(0x05), &gvr).expect("high row");
     db.set_attestation_watermark(&good_hex, 1, 3).expect("good watermark");
 
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
@@ -401,9 +403,9 @@ async fn a_delete_export_leaves_the_slashing_db_unchanged() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("slashing.db");
     let db = Arc::new(SlashingDb::open(&path).expect("open"));
-    db.seed_attestation(&good_hex, 2, 4, Some("0xa".into()), &gvr).expect("good");
+    db.seed_attestation(&good_hex, 2, 4, seeded_root(0x06), &gvr).expect("good");
     db.set_attestation_watermark(&good_hex, 2, 5).expect("good wm");
-    db.seed_attestation(&other_hex, 8, 9, Some("0xb".into()), &gvr).expect("other");
+    db.seed_attestation(&other_hex, 8, 9, seeded_root(0x07), &gvr).expect("other");
     db.set_attestation_watermark(&other_hex, 3, 9).expect("other wm");
     let before = stored_rows(&path);
     assert_eq!(before.len(), 6, "two attestations and four watermarks: {before:?}");
@@ -478,8 +480,8 @@ async fn delete_edge_requests_export_members_and_unloaded_keys() {
     let stranger_hex = pubkey_hex(stranger);
     let gvr = chain_gvr();
     let db = Arc::new(SlashingDb::open_in_memory().expect("open"));
-    db.seed_attestation(&known_hex, 1, 2, Some("0xknown".into()), &gvr).expect("known");
-    db.seed_attestation(&stranger_hex, 7, 8, Some("0xstranger".into()), &gvr).expect("stranger");
+    db.seed_attestation(&known_hex, 1, 2, seeded_root(0x08), &gvr).expect("known");
+    db.seed_attestation(&stranger_hex, 7, 8, seeded_root(0x09), &gvr).expect("stranger");
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
     let (_keys, _store, state) = loaded_state(vec![known, quiet], Arc::clone(&adapter) as _);
 
@@ -560,7 +562,7 @@ async fn export_error_leaves_the_real_keystore_file_secret_and_sidecar() {
         raise_watermark(&conn, &bad_hex, WatermarkKind::AttestationSource, 20).expect("one-sided");
     }
     let db = Arc::new(SlashingDb::open(&path).expect("reopen"));
-    db.seed_attestation(&bad_hex, 5, 10, Some("0xrow".into()), &gvr).expect("row");
+    db.seed_attestation(&bad_hex, 5, 10, seeded_root(0x01), &gvr).expect("row");
 
     let slashing = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
     let store = Arc::new(ValidatorStore::new([0u8; 20], 30_000_000));
@@ -609,8 +611,8 @@ async fn a_retried_delete_is_not_active_and_keeps_the_history() {
     let hex_key = pubkey_hex(key);
     let gvr = chain_gvr();
     let db = Arc::new(SlashingDb::open_in_memory().expect("open"));
-    db.seed_attestation(&hex_key, 3, 4, Some("0xatt".into()), &gvr).expect("attestation");
-    db.seed_block(&hex_key, 9, Some("0xblk".into()), &gvr).expect("block");
+    db.seed_attestation(&hex_key, 3, 4, seeded_root(0x0a), &gvr).expect("attestation");
+    db.seed_block(&hex_key, 9, seeded_root(0x0b), &gvr).expect("block");
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
 
     let (keys, _store, state) =
@@ -653,8 +655,8 @@ async fn a_retry_that_only_removes_a_leftover_secret_is_not_active_with_history_
     let clean_hex = pubkey_hex(without);
     let gvr = chain_gvr();
     let db = Arc::new(SlashingDb::open_in_memory().expect("open"));
-    db.seed_attestation(&history_hex, 6, 7, Some("0xrow".into()), &gvr).expect("attestation");
-    db.seed_block(&history_hex, 12, Some("0xblk".into()), &gvr).expect("block");
+    db.seed_attestation(&history_hex, 6, 7, seeded_root(0x01), &gvr).expect("attestation");
+    db.seed_block(&history_hex, 12, seeded_root(0x0b), &gvr).expect("block");
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(db, gvr));
     let (keys, _store, state) = loaded_state(Vec::new(), adapter);
     assert_eq!(keys.deletes(), 0);
@@ -701,8 +703,8 @@ async fn delete_aborts_when_a_requested_not_loaded_key_cannot_be_exported() {
             .expect("one-sided source watermark");
     }
     let db = Arc::new(SlashingDb::open(&path).expect("reopen"));
-    db.seed_attestation(&bad_hex, 5, 10, Some("0xbad".into()), &gvr).expect("bad");
-    db.seed_attestation(&good_hex, 1, 2, Some("0xok".into()), &gvr).expect("good");
+    db.seed_attestation(&bad_hex, 5, 10, seeded_root(0x03), &gvr).expect("bad");
+    db.seed_attestation(&good_hex, 1, 2, seeded_root(0x02), &gvr).expect("good");
 
     let keystore_dir = tempfile::tempdir().expect("keystore");
     write_keystore_bundle(keystore_dir.path(), &good_hex);
@@ -765,8 +767,10 @@ fn assert_refused(result: Result<DeleteKeystoresResponse, ApiError>, refused: &s
                 message.starts_with("slashing protection export failed; no keystores deleted"),
                 "{message}"
             );
-            let reason = format!("{refused} cannot be imported (out of range: source_epoch=");
+            let reason =
+                format!("{refused} cannot be imported (invalid interchange format: data[0] ");
             assert!(message.contains(&reason), "{message}");
+            assert!(message.contains("source_epoch is above i64::MAX"), "{message}");
             assert_eq!(message.matches("cannot be imported").count(), 1, "{message}");
         }
         other => panic!("DELETE must refuse an export that cannot be imported, got {other:?}"),
@@ -784,7 +788,7 @@ async fn delete_refuses_a_request_with_a_history_that_cannot_be_imported() {
     let gvr = chain_gvr();
     let dir = tempfile::tempdir().expect("db");
     let db = db_with_wrapped_row(dir.path(), &bad_hex);
-    db.seed_attestation(&good_hex, 1, 2, Some("0xok".into()), &gvr).expect("good");
+    db.seed_attestation(&good_hex, 1, 2, seeded_root(0x02), &gvr).expect("good");
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
     let (keys, store, state) = loaded_state(vec![good, bad], adapter);
 
@@ -801,6 +805,34 @@ async fn delete_refuses_a_request_with_a_history_that_cannot_be_imported() {
     let json: serde_json::Value = serde_json::from_str(&body.slashing_protection).expect("json");
     assert_eq!(attestation_epochs(&json, &good_hex), vec![("1".into(), "2".into())]);
     assert!(keys.has_key(&bad));
+    assert_eq!(db.get_attestations(&bad_hex).expect("bad").len(), 1, "the history stays");
+}
+
+/// An import refuses a stored `signing_root` that is not 32 bytes, so a DELETE
+/// of that key is refused and its history stays.
+#[tokio::test]
+async fn delete_refuses_a_key_whose_stored_signing_root_an_import_refuses() {
+    let good = test_pubkey(54);
+    let bad = test_pubkey(55);
+    let good_hex = pubkey_hex(good);
+    let bad_hex = pubkey_hex(bad);
+    let gvr = chain_gvr();
+    let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
+    db.seed_attestation(&good_hex, 1, 2, seeded_root(0x02), &gvr).expect("good");
+    db.seed_attestation(&bad_hex, 3, 4, Some("0xabcd".into()), &gvr).expect("short root");
+    let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
+    let (keys, _store, state) = loaded_state(vec![good, bad], adapter);
+
+    match delete(state, vec![good_hex, bad_hex.clone()]).await {
+        Err(ApiError::Internal(message)) => {
+            let reason = format!("the history of {bad_hex} cannot be imported (");
+            assert!(message.contains(&reason), "{message}");
+            assert!(message.contains("signing_root is not 32 bytes of hex"), "{message}");
+            assert_eq!(message.matches("cannot be imported").count(), 1, "{message}");
+        }
+        other => panic!("DELETE must refuse a history with a short root, got {other:?}"),
+    }
+    assert_eq!(keys.deletes(), 0, "nothing is removed");
     assert_eq!(db.get_attestations(&bad_hex).expect("bad").len(), 1, "the history stays");
 }
 
