@@ -84,10 +84,10 @@ pub struct KeystoreManagerAdapter {
     kdf_budget: Arc<KdfBudget>,
     /// In-flight DELETE counts. Touched only while `tracked_keys` is held.
     ///
-    /// `requests` is how many [`KeystoreManager::membership_for_delete`]
-    /// snapshots have not yet been ended. `per_key` counts the pubkeys in
-    /// those snapshots. [`KeystoreManager::end_delete_export`] decrements
-    /// only the pubkeys that snapshot returned.
+    /// `per_key` counts the pubkeys in the [`KeystoreManager::membership_for_delete`]
+    /// snapshots that have not yet been ended. [`KeystoreManager::end_delete_export`]
+    /// decrements only the pubkeys that snapshot returned. The count blocks a
+    /// re-import. It does not decide a removal: each request uses its own snapshot.
     delete_inflight: Arc<Mutex<DeleteInflight>>,
     /// Shared pubkey map + generation notifier for the orchestrator (RF1-06 / RF1-07).
     /// Used for DELETE (`remove_and_notify`); import goes through [`KeyAdmissionService`].
@@ -299,7 +299,6 @@ impl KeystoreManagerAdapter {
 /// Per-pubkey DELETE snapshots that have not yet finished.
 #[derive(Debug, Default)]
 struct DeleteInflight {
-    requests: u32,
     per_key: HashMap<Pubkey, u32>,
 }
 
@@ -1463,7 +1462,6 @@ impl KeystoreManager for KeystoreManagerAdapter {
             }
         }
         let mut inflight = self.delete_inflight.lock();
-        inflight.requests = inflight.requests.saturating_add(1);
         for pubkey in &members {
             let count = inflight.per_key.entry(*pubkey).or_insert(0);
             *count = count.saturating_add(1);
@@ -1484,7 +1482,6 @@ impl KeystoreManager for KeystoreManagerAdapter {
     fn end_delete_export(&self, members: &[Pubkey]) {
         let _keys = self.tracked_keys.lock();
         let mut inflight = self.delete_inflight.lock();
-        inflight.requests = inflight.requests.saturating_sub(1);
         for pubkey in members {
             let next = inflight.per_key.get(pubkey).copied().unwrap_or(0).saturating_sub(1);
             if next == 0 {
@@ -1562,18 +1559,32 @@ impl KeystoreManager for KeystoreManagerAdapter {
     }
 
     fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
+        self.delete(pubkey, None)
+    }
+
+    fn delete_exported_keystore(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+    ) -> Result<bool, DeleteKeystoreError> {
+        self.delete(pubkey, Some(members))
+    }
+}
+
+impl KeystoreManagerAdapter {
+    /// With `members`, a loaded key outside that snapshot is refused.
+    fn delete(
+        &self,
+        pubkey: &Pubkey,
+        members: Option<&[Pubkey]>,
+    ) -> Result<bool, DeleteKeystoreError> {
         // Serialize with import via the same lock so concurrent import/delete
         // cannot race. Registry membership is the real local signing set.
         let mut keys = self.tracked_keys.lock();
+        if members.is_some_and(|members| !members.contains(pubkey))
+            && self.composite_signer.has_local_key(pubkey)
         {
-            let inflight = self.delete_inflight.lock();
-            let snapshotted = inflight.per_key.get(pubkey).copied().unwrap_or(0) > 0;
-            if inflight.requests > 0 && self.composite_signer.has_local_key(pubkey) && !snapshotted
-            {
-                return Err(DeleteKeystoreError::Io(
-                    "refusing to delete a key absent from the slashing-protection export".into(),
-                ));
-            }
+            return Err(DeleteKeystoreError::NotInThisExport);
         }
         if !self.composite_signer.has_local_key(pubkey) {
             // A remote import holds the same lock, so it cannot land after this check.

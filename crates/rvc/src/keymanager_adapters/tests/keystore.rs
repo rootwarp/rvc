@@ -33,14 +33,13 @@ fn delete_refuses_a_local_key_absent_from_the_armed_export() {
     let (adapter, _, _) = test_keystore_adapter(dir.path().to_path_buf(), Arc::clone(&composite));
     let secret = SecretKey::generate();
     let pk = secret.public_key().to_bytes();
-    let members = adapter.membership_for_delete(&[]);
-    adapter.begin_delete_export(&members);
+    let members = adapter.membership_for_delete(&[pk]);
     composite.add_local_key(secret);
-    let err = adapter.delete_keystore(&pk).expect_err("outside the export");
-    assert!(matches!(err, keymanager_api::traits::DeleteKeystoreError::Io(_)));
+    let other_request = adapter.membership_for_delete(&[pk]);
+    let err = adapter.delete_exported_keystore(&pk, &members).expect_err("outside the export");
+    assert!(matches!(err, keymanager_api::traits::DeleteKeystoreError::NotInThisExport));
     assert!(adapter.has_key(&pk), "admitted key is not removed");
-    adapter.end_delete_export(&members);
-    assert!(adapter.delete_keystore(&pk).unwrap(), "unarmed delete still removes");
+    assert!(adapter.delete_exported_keystore(&pk, &other_request).unwrap());
     assert!(!adapter.has_key(&pk));
 }
 

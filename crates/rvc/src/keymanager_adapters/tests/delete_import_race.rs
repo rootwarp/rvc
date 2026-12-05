@@ -5,8 +5,8 @@
 //! the import after its adapter call returned, so `tracked_keys` is free, and
 //! before the handler calls `on_import`.
 //!
-//! #1157: a remote import between the remote check of a keystore DELETE and the
-//! delete. [`ImportAfterCheck`] runs the import.
+//! #1157, #911: an import between the checks of a keystore DELETE and the delete.
+//! [`ImportAfterCheck`] runs the import.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, OnceLock};
@@ -67,6 +67,14 @@ impl KeystoreManager for Paused<KeystoreManagerAdapter> {
         self.inner.delete_keystore(pubkey)
     }
 
+    fn delete_exported_keystore(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+    ) -> Result<bool, DeleteKeystoreError> {
+        self.inner.delete_exported_keystore(pubkey, members)
+    }
+
     fn membership_for_delete(&self, candidates: &[Pubkey]) -> Vec<Pubkey> {
         self.inner.membership_for_delete(candidates)
     }
@@ -100,13 +108,20 @@ impl RemoteKeyManager for Paused<Arc<RemoteKeyManagerAdapter>> {
     }
 }
 
-/// Imports the key directly after the second `has_remote_key` answer. The first
+/// Runs `import` directly after the second `has_remote_key` answer. The first
 /// answer selects the keys to export, and the second one is the check before the
 /// delete.
 struct ImportAfterCheck {
     inner: Arc<RemoteKeyManagerAdapter>,
     answers: AtomicUsize,
-    lifecycle: OnceLock<Arc<keymanager_api::DoppelgangerLifecycle>>,
+    import: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl ImportAfterCheck {
+    fn new(inner: &Arc<RemoteKeyManagerAdapter>) -> Arc<Self> {
+        let (answers, import) = (AtomicUsize::new(0), OnceLock::new());
+        Arc::new(Self { inner: Arc::clone(inner), answers, import })
+    }
 }
 
 impl RemoteKeyManager for ImportAfterCheck {
@@ -118,9 +133,7 @@ impl RemoteKeyManager for ImportAfterCheck {
         let answer = self.inner.has_remote_key(pubkey);
         if self.answers.fetch_add(1, Ordering::SeqCst) == 1 {
             assert!(!answer, "the key is not a remote key at the check");
-            self.import_remote_key(*pubkey, "https://1.1.1.1".into()).expect("import");
-            let lifecycle = self.lifecycle.get().expect("the test sets the lifecycle");
-            lifecycle.on_import(*pubkey, ImportKind::Remote).expect("on_import");
+            self.import.get().expect("the test sets the import")();
         }
         answer
     }
@@ -275,11 +288,7 @@ async fn keystore_delete_keeps_a_remote_key_that_is_imported_after_its_check() {
     let fixture = remote_and_keystore_fixture();
     let public = SecretKey::generate().public_key();
     let pk = public.to_bytes();
-    let remotes = Arc::new(ImportAfterCheck {
-        inner: Arc::clone(&fixture.remote),
-        answers: AtomicUsize::new(0),
-        lifecycle: OnceLock::new(),
-    });
+    let remotes = ImportAfterCheck::new(&fixture.remote);
     let server = server(
         &fixture.store,
         &fixture.machine,
@@ -287,7 +296,12 @@ async fn keystore_delete_keeps_a_remote_key_that_is_imported_after_its_check() {
         Arc::clone(&remotes) as Arc<dyn RemoteKeyManager>,
     );
     let lifecycle = server.doppelganger_lifecycle();
-    assert!(remotes.lifecycle.set(Arc::clone(&lifecycle)).is_ok());
+    let (remote, on_import) = (Arc::clone(&fixture.remote), Arc::clone(&lifecycle));
+    let import = move || {
+        remote.import_remote_key(pk, "https://1.1.1.1".into()).expect("import");
+        on_import.on_import(pk, ImportKind::Remote).expect("on_import");
+    };
+    assert!(remotes.import.set(Box::new(import)).is_ok());
 
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber =
@@ -312,5 +326,46 @@ async fn keystore_delete_keeps_a_remote_key_that_is_imported_after_its_check() {
     assert!(!denylist.expect("denylist").contains(&pk), "the key is not on the denylist");
     let task = lifecycle.current_cancel_token(&pk).expect("the enable task stays");
     assert!(!task.is_cancelled());
+    assert_ne!(fixture.machine.status(&public), ForwardWindowStatus::Unmonitored);
+}
+
+/// #911: the export of this DELETE does not have the history that came with the
+/// import. The second DELETE has the key in its snapshot, and the first one must
+/// not use that. The refusal keeps the enable task that the import armed.
+#[tokio::test]
+async fn keystore_delete_keeps_a_key_and_its_enable_task_when_only_another_delete_exports_it() {
+    let fixture = remote_and_keystore_fixture();
+    let secret = SecretKey::generate();
+    let public = secret.public_key();
+    let pk = public.to_bytes();
+    let keystores = Arc::new(fixture.keystore);
+    let remotes = ImportAfterCheck::new(&fixture.remote);
+    let server = server(
+        &fixture.store,
+        &fixture.machine,
+        Arc::clone(&keystores) as Arc<dyn KeystoreManager>,
+        Arc::clone(&remotes) as Arc<dyn RemoteKeyManager>,
+    );
+    let lifecycle = server.doppelganger_lifecycle();
+    let (composite, on_import) = (Arc::clone(&fixture.composite), Arc::clone(&lifecycle));
+    let secret = parking_lot::Mutex::new(Some(secret));
+    let import = move || {
+        composite.add_local_key(secret.lock().take().expect("one import"));
+        on_import.on_import(pk, ImportKind::Local).expect("on_import");
+        assert_eq!(keystores.membership_for_delete(&[pk]), [pk], "the second DELETE starts");
+    };
+    assert!(remotes.import.set(Box::new(import)).is_ok());
+
+    let delete = json!({ "pubkeys": [pubkey_hex(pk)] });
+    let result = send(server.router(), "DELETE", "/eth/v1/keystores", delete).await;
+
+    assert_eq!(
+        result,
+        json!({ "status": "error", "message": "not in the slashing-protection export; not deleted" })
+    );
+    assert!(fixture.composite.has_local_key(&pk), "the key stays");
+    assert!(fixture.store.get_config(&pk).is_some(), "the validator row stays");
+    let task = lifecycle.current_cancel_token(&pk).expect("the enable task stays");
+    assert!(!task.is_cancelled(), "the enable task is not cancelled");
     assert_ne!(fixture.machine.status(&public), ForwardWindowStatus::Unmonitored);
 }

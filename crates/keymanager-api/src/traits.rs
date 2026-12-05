@@ -41,6 +41,10 @@ pub enum DeleteKeystoreError {
     /// The key is not a local key. Nothing was changed.
     #[error("registered as a remote key; delete it through /eth/v1/remotekeys")]
     RemoteKey,
+    /// The key was loaded after the snapshot of this DELETE, so the export of
+    /// this DELETE does not have its history. Nothing was changed.
+    #[error("not in the slashing-protection export; not deleted")]
+    NotInThisExport,
 }
 
 /// Manages BLS keystores: decryption, import, removal, and file operations.
@@ -54,6 +58,24 @@ pub trait KeystoreManager: Send + Sync {
         password: &str,
     ) -> Result<Pubkey, ImportKeystoreError>;
     fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError>;
+
+    /// [`Self::delete_keystore`] for a DELETE request whose membership snapshot is `members`.
+    ///
+    /// A loaded key that is not in `members` is
+    /// [`DeleteKeystoreError::NotInThisExport`]: the export of this
+    /// request can be without its history. The snapshot of another request does
+    /// not count. The VC adapter decides under the lock of
+    /// [`Self::import_keystore`]. The default has no lock.
+    fn delete_exported_keystore(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+    ) -> Result<bool, DeleteKeystoreError> {
+        if self.has_key(pubkey) && !members.contains(pubkey) {
+            return Err(DeleteKeystoreError::NotInThisExport);
+        }
+        self.delete_keystore(pubkey)
+    }
 
     /// Which of `candidates` are members, decided under the same lock as
     /// [`Self::import_keystore`] and [`Self::delete_keystore`] when the
@@ -375,4 +397,50 @@ pub trait SigningQuiesce: Send + Sync {
     /// per-pubkey lock. DELETE calls it when a disable was not persisted, before it returns
     /// its error. Only the re-admission that ends a quiesce opens the gate again.
     fn close(&self, pubkey: &Pubkey);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// One loaded key. Counts the calls of `delete_keystore`.
+    struct OneKey {
+        key: Pubkey,
+        deletes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl KeystoreManager for OneKey {
+        fn list_keys(&self) -> Vec<Pubkey> {
+            vec![self.key]
+        }
+
+        fn has_key(&self, pubkey: &Pubkey) -> bool {
+            *pubkey == self.key
+        }
+
+        async fn import_keystore(&self, _: &str, _: &str) -> Result<Pubkey, ImportKeystoreError> {
+            Err(ImportKeystoreError::Duplicate)
+        }
+
+        fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            Ok(self.has_key(pubkey))
+        }
+    }
+
+    #[test]
+    fn default_delete_exported_keystore_deletes_only_a_key_of_its_own_export() {
+        let keys = OneKey { key: [1; 48], deletes: AtomicUsize::new(0) };
+
+        let refused = keys.delete_exported_keystore(&[1; 48], &[[2; 48]]);
+        assert!(matches!(refused, Err(DeleteKeystoreError::NotInThisExport)), "{refused:?}");
+        assert_eq!(keys.deletes.load(Ordering::SeqCst), 0, "a refused key is not deleted");
+
+        assert!(!keys.delete_exported_keystore(&[3; 48], &[]).expect("an absent key"));
+        assert!(keys.delete_exported_keystore(&[1; 48], &[[1; 48]]).expect("a member"));
+        assert_eq!(keys.deletes.load(Ordering::SeqCst), 2);
+    }
 }

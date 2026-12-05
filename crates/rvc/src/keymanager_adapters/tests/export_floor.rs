@@ -254,8 +254,8 @@ async fn export_fails_closed_delete_aborts_and_key_stays_disabled() {
 
     let store = Arc::new(ValidatorStore::new([0u8; 20], 30_000_000));
     let manager = ValidatorManagerAdapter::new(Arc::clone(&store));
-    manager.add_validator(bad, false).unwrap();
-    assert!(!store.is_signing_enabled(&bad));
+    manager.add_validator(bad, true).unwrap();
+    assert!(store.is_signing_enabled(&bad));
     let validator_manager: Arc<dyn ValidatorManager> = Arc::new(manager);
 
     let keystore_dir = tempfile::tempdir().expect("keystore dir");
@@ -373,6 +373,23 @@ async fn delete_of_a_healthy_key_succeeds_when_an_unrelated_key_cannot_be_export
     assert!(db.get_attestation_watermark(&bad_hex).expect("bad wm").is_none());
 }
 
+/// Each row of the history and watermark tables. An export leaves out rows below a watermark.
+fn stored_rows(path: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).expect("second connection");
+    let mut rows = Vec::new();
+    for table in ["attestations", "blocks", "watermarks"] {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).expect(table);
+        let columns = stmt.column_count();
+        let mut found = stmt.query([]).expect(table);
+        while let Some(row) = found.next().expect(table) {
+            let cells: Vec<rusqlite::types::Value> =
+                (0..columns).map(|column| row.get(column).expect("cell")).collect();
+            rows.push(format!("{table} {cells:?}"));
+        }
+    }
+    rows
+}
+
 #[tokio::test]
 async fn a_delete_export_leaves_the_slashing_db_unchanged() {
     let good = test_pubkey(5);
@@ -380,20 +397,22 @@ async fn a_delete_export_leaves_the_slashing_db_unchanged() {
     let good_hex = pubkey_hex(good);
     let other_hex = pubkey_hex(other);
     let gvr = chain_gvr();
-    let db = Arc::new(SlashingDb::open_in_memory().expect("open"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("slashing.db");
+    let db = Arc::new(SlashingDb::open(&path).expect("open"));
     db.seed_attestation(&good_hex, 2, 4, Some("0xa".into()), &gvr).expect("good");
     db.set_attestation_watermark(&good_hex, 2, 5).expect("good wm");
     db.seed_attestation(&other_hex, 8, 9, Some("0xb".into()), &gvr).expect("other");
     db.set_attestation_watermark(&other_hex, 3, 9).expect("other wm");
-    let before = serde_json::to_string(&db.export(&gvr).expect("before")).expect("before json");
+    let before = stored_rows(&path);
+    assert_eq!(before.len(), 6, "two attestations and four watermarks: {before:?}");
 
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
     let (keys, _store, state) = loaded_state(vec![good], adapter);
     let body = delete(Arc::clone(&state), vec![good_hex.clone()]).await.expect("delete");
     assert_eq!(body.data[0].status, DeleteStatus::Deleted);
     assert_eq!(keys.deletes(), 1);
-    let after = serde_json::to_string(&db.export(&gvr).expect("after")).expect("after json");
-    assert_eq!(before, after, "DELETE export must not write rows or watermarks");
+    assert_eq!(before, stored_rows(&path), "DELETE export must not write rows or watermarks");
 
     let again = delete(state, vec![good_hex.clone()]).await.expect("already deleted");
     assert_eq!(again.data.len(), 1);
@@ -408,8 +427,7 @@ async fn a_delete_export_leaves_the_slashing_db_unchanged() {
         again_json["data"], first_json["data"],
         "the not_active retry carries the same floors as the first DELETE"
     );
-    let still = serde_json::to_string(&db.export(&gvr).expect("still")).expect("still json");
-    assert_eq!(before, still);
+    assert_eq!(before, stored_rows(&path));
 }
 
 #[tokio::test]

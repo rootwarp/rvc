@@ -397,15 +397,20 @@ async fn delete_keystores_inner(
                 // critical section inside DoppelgangerLifecycle::on_delete.
                 let (config, delete_result) =
                     state.doppelganger.on_delete(pubkey, ImportKind::Local, || {
-                        match state.keystore_manager.delete_keystore(pubkey) {
+                        match state
+                            .keystore_manager
+                            .delete_exported_keystore(pubkey, &existing_keys)
+                        {
                             // Absent keystore still drops a leftover config row.
                             Ok(present) => {
                                 (ConfigTouch::Apply { keystore_present: present }, Ok(present))
                             }
-                            // A remote import finished after the live remote check.
-                            Err(e @ DeleteKeystoreError::RemoteKey) => {
-                                (ConfigTouch::Refused, Err(e))
-                            }
+                            // An import finished after the checks. The enable
+                            // task belongs to that import.
+                            Err(
+                                e @ (DeleteKeystoreError::RemoteKey
+                                | DeleteKeystoreError::NotInThisExport),
+                            ) => (ConfigTouch::Refused, Err(e)),
                             Err(e) => (ConfigTouch::Skip, Err(e)),
                         }
                     });
@@ -436,6 +441,13 @@ async fn delete_keystores_inner(
                                 pubkey = %TruncatedPubkey::new(pubkey_hex),
                                 status = "error",
                                 "refusing a remote-only key on keystores DELETE"
+                            );
+                        }
+                        if matches!(e, DeleteKeystoreError::NotInThisExport) {
+                            warn!(
+                                pubkey = %TruncatedPubkey::new(pubkey_hex),
+                                status = "error",
+                                "refusing a key left out of the slashing-protection export"
                             );
                         }
                         // M-8: central mapper sanitizes Backend-class payloads.

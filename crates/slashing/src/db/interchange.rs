@@ -205,6 +205,23 @@ impl HistoryTable {
     }
 }
 
+/// The canonical form of each requested key, without duplicates, in first-seen order.
+///
+/// A text that is not 48 bytes of hex is [`SlashingError::InvalidPubkey`].
+fn requested_pubkeys(pubkeys: &[String]) -> Result<Vec<String>, SlashingError> {
+    let mut seen = HashSet::with_capacity(pubkeys.len());
+    let mut requested = Vec::with_capacity(pubkeys.len());
+    for pubkey in pubkeys {
+        let parsed = eth_types::canonical::pubkey_hex::parse_pubkey_hex(pubkey)
+            .map_err(|_| SlashingError::InvalidPubkey("not 48 bytes of hex"))?;
+        let canonical = format!("0x{}", hex::encode(parsed.as_bytes()));
+        if seen.insert(canonical.clone()) {
+            requested.push(canonical);
+        }
+    }
+    Ok(requested)
+}
+
 /// `COUNT(*)` for `pubkeys` in one history table.
 ///
 /// `pubkeys` is non-empty. Placeholders are bound, not interpolated.
@@ -459,7 +476,7 @@ impl SlashingDb {
     /// Export slashing protection for `pubkeys` only.
     ///
     /// The second value lists the requested keys that had any row or any
-    /// watermark, in first-seen order after [`normalize_pubkey`] dedup. A key
+    /// watermark, in first-seen order after [`requested_pubkeys`] dedup. A key
     /// with neither is an explicit empty record and is absent from that list.
     /// A watermark-only key is included: [`export_validator`] emits a synthetic
     /// floor for every watermark, so an empty record is exactly "no rows and
@@ -475,6 +492,8 @@ impl SlashingDb {
     /// value stored as `i64::MIN` reads back as `2^63`. This function does not
     /// use a signed SQL `MAX` or `MIN` on those columns.
     ///
+    /// A requested text that is not 48 bytes of hex fails the call.
+    ///
     /// [`SlashingDb::export`] remains the whole-database export.
     #[tracing::instrument(name = "slashing.db.export_pubkeys", skip_all)]
     pub fn export_pubkeys(
@@ -482,14 +501,7 @@ impl SlashingDb {
         genesis_validators_root: &Root,
         pubkeys: &[String],
     ) -> Result<(InterchangeFormat, Vec<String>), SlashingError> {
-        let mut seen = HashSet::with_capacity(pubkeys.len());
-        let mut requested = Vec::with_capacity(pubkeys.len());
-        for pubkey in pubkeys {
-            let canonical = normalize_pubkey(pubkey)?.to_string();
-            if seen.insert(canonical.clone()) {
-                requested.push(canonical);
-            }
-        }
+        let requested = requested_pubkeys(pubkeys)?;
 
         // Single held lock: the same consistent snapshot as [`Self::export`],
         // limited to the requested keys. Normalisation happens before the lock.
@@ -510,7 +522,7 @@ impl SlashingDb {
         Ok((interchange, with_history))
     }
 
-    /// Count attestation and block rows for the normalised, deduped `pubkeys`.
+    /// Count attestation and block rows for the deduped `pubkeys`.
     ///
     /// The admission estimate for a DELETE export. Watermark-only keys add
     /// nothing: a watermark is not a history row. An empty request is `0`
@@ -519,17 +531,11 @@ impl SlashingDb {
     /// One `conn` hold covers both counts. The totals are added with
     /// saturating arithmetic. This function does not read slot or epoch
     /// values, so a legacy `i64::MIN` row (meaning `2^63`) is still a row.
-    /// A query error is `Err`, never `Ok(0)`.
+    /// A query error is `Err`, never `Ok(0)`. So is a requested text that is
+    /// not 48 bytes of hex.
     #[tracing::instrument(name = "slashing.db.history_row_count", skip_all)]
     pub fn history_row_count(&self, pubkeys: &[String]) -> Result<usize, SlashingError> {
-        let mut seen = HashSet::with_capacity(pubkeys.len());
-        let mut requested = Vec::with_capacity(pubkeys.len());
-        for pubkey in pubkeys {
-            let canonical = normalize_pubkey(pubkey)?.to_string();
-            if seen.insert(canonical.clone()) {
-                requested.push(canonical);
-            }
-        }
+        let requested = requested_pubkeys(pubkeys)?;
         if requested.is_empty() {
             return Ok(0);
         }

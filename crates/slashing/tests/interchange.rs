@@ -1194,6 +1194,7 @@ fn validate_interchange_ranges_refuses_what_import_refuses() {
 
 #[test]
 fn export_pubkeys_returns_only_the_requested_key() {
+    let _guard = export_metric_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     let other = pubkey_of(0x22);
@@ -1230,6 +1231,7 @@ fn export_pubkeys_returns_only_the_requested_key() {
 
 #[test]
 fn export_pubkeys_skips_an_unrequested_unrepresentable_key() {
+    let _guard = export_metric_lock();
     let gvr = chain_gvr();
     let healthy = pubkey_of(0x11);
     let (_dir, db) = open_after_second_connection(|conn| {
@@ -1271,6 +1273,7 @@ fn export_pubkeys_skips_an_unrequested_unrepresentable_key() {
 #[test]
 fn export_pubkeys_gives_an_empty_record_for_an_unknown_key_and_counts_a_watermark_only_key_as_history(
 ) {
+    let _guard = export_metric_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     let pruned = pubkey_of(0x31);
@@ -1317,6 +1320,7 @@ fn export_pubkeys_gives_an_empty_record_for_an_unknown_key_and_counts_a_watermar
 
 #[test]
 fn export_pubkeys_reads_wrapped_legacy_rows_in_the_u64_domain() {
+    let _guard = export_metric_lock();
     let gvr = chain_gvr();
     let source_row = pubkey_of(0x41);
     let target_row = pubkey_of(0x42);
@@ -1443,6 +1447,32 @@ fn export_pubkeys_reads_wrapped_legacy_rows_in_the_u64_domain() {
         })
         .expect("wrapped row");
     assert_eq!(stored_row_source, i64::MIN, "export must not rewrite a wrapped row");
+}
+
+#[test]
+fn export_pubkeys_reads_wrapped_legacy_blocks_in_the_u64_domain() {
+    let _guard = export_metric_lock();
+    let (_dir, db) = open_after_second_connection(|conn| {
+        insert_legacy_block(conn, PUBKEY, -2);
+        insert_legacy_block(conn, PUBKEY, i64::MIN);
+    });
+    db.set_block_watermark(PUBKEY, 7).expect("watermark");
+
+    let (file, _) = db.export_pubkeys(&chain_gvr(), &[PUBKEY.to_string()]).expect("export");
+    let slots: Vec<&str> = file.data[0].signed_blocks.iter().map(|b| b.slot.as_str()).collect();
+    assert_eq!(slots, ["7", "9223372036854775808", "18446744073709551614"]);
+}
+
+#[test]
+fn a_request_for_text_that_is_not_a_pubkey_is_refused() {
+    let db = SlashingDb::open_in_memory().expect("open");
+    for text in ["0xzz", "", "0x12", &PUBKEY[..96], &format!("{PUBKEY}00")] {
+        let requested = [PUBKEY.to_string(), text.to_string()];
+        let export = db.export_pubkeys(&chain_gvr(), &requested);
+        assert!(matches!(export, Err(SlashingError::InvalidPubkey(_))), "{text:?}: {export:?}");
+        let rows = db.history_row_count(&requested);
+        assert!(matches!(rows, Err(SlashingError::InvalidPubkey(_))), "{text:?}: {rows:?}");
+    }
 }
 
 #[test]
