@@ -59,6 +59,11 @@ const DEFAULT_IS_SAFE: &[(&str, &str, &str)] = &[
         "RaceMonitor",
         "test double; detection-race monitor, cancel defaults to stop",
     ),
+    (
+        "crates/keymanager-api/src/lifecycle.rs",
+        "LateDetection",
+        "test double; late-detection monitor, cancel defaults to stop",
+    ),
     ("crates/keymanager-api/src/server.rs", "StubDoppelganger", "test double"),
     (
         "crates/keymanager-api/src/handlers.rs",

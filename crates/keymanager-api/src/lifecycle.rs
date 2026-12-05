@@ -113,6 +113,19 @@ pub enum ImportKind {
 /// Runs under `state_lock`, so it must not take that lock.
 pub type KeyLoaded = Arc<dyn Fn(&Pubkey, ImportKind) -> bool + Send + Sync>;
 
+/// The shortest wait of an early-wake re-arm. A zero window clamps the rest
+/// of a stored deadline to zero, and without a floor the re-arm spins.
+const MIN_REARM_RESIDUAL: Duration = Duration::from_secs(1);
+
+/// The wait of a residual that `Instant` cannot add: 30 years, the
+/// far-future value of tokio.
+const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+/// When an enable task that sleeps `residual` from `now` wakes.
+fn enable_deadline(now: tokio::time::Instant, residual: Duration) -> tokio::time::Instant {
+    now.checked_add(residual).unwrap_or_else(|| now + FAR_FUTURE)
+}
+
 thread_local! {
     /// This thread already holds [`DoppelgangerLifecycle::state_lock`].
     /// A disable hook invoked from under that lock must not lock it again.
@@ -211,18 +224,14 @@ impl DoppelgangerLifecycle {
         self
     }
 
-    /// Disable `pubkey` and cancel a pending doppelganger enable task.
-    ///
-    /// The enable task is the path that would set `enabled` back to true.
-    /// Cancelling it here, before the drain, means a failed delete is not
-    /// undone by a window that elapses during export. Does not remove the
-    /// validator; [`Self::on_delete`] still owns removal.
+    /// Take the KM-2 `state_lock` and mark this thread as its holder.
     fn lock_state(&self) -> StateLockGuard<'_> {
         let guard = self.state_lock.lock().expect("doppelganger state_lock poisoned");
         STATE_LOCK_HELD.with(|held| held.set(true));
         StateLockGuard { _guard: guard }
     }
 
+    /// Remove the enable-task token of `pubkey` and cancel it. Caller holds `state_lock`.
     fn cancel_enable_token(&self, pubkey: &Pubkey) {
         if let Some(token) =
             self.cancel_tokens.lock().expect("cancel_tokens poisoned").remove(pubkey)
@@ -231,6 +240,12 @@ impl DoppelgangerLifecycle {
         }
     }
 
+    /// Disable `pubkey` and cancel a pending doppelganger enable task.
+    ///
+    /// The enable task is the path that would set `enabled` back to true.
+    /// Cancelling it here, before the drain, means a failed delete is not
+    /// undone by a window that elapses during export. Does not remove the
+    /// validator; [`Self::on_delete`] still owns removal.
     pub fn disable_for_delete(&self, pubkey: &Pubkey) -> Result<(), String> {
         let _guard = self.lock_state();
         // Cancel first. A failed write must not leave the enable task able to
@@ -446,7 +461,8 @@ impl DoppelgangerLifecycle {
                             }
                             Ok(false) => {
                                 if self.validator_manager.is_doppelganger_hold(&pubkey) {
-                                    let residual = self.hold_residual(&pubkey, kind);
+                                    let residual =
+                                        self.hold_residual(&pubkey, kind).max(MIN_REARM_RESIDUAL);
                                     // Spawn from a sync helper. Building that future
                                     // inside this async fn, while `state_lock` is
                                     // held, makes the enable task `!Send`.
@@ -498,11 +514,17 @@ impl DoppelgangerLifecycle {
     /// Returns `false` when a detection rollback could not be persisted, so the
     /// caller retries. The store write has already happened; this is the
     /// post-write re-check.
+    ///
+    /// INV2 rolls `enabled` back for a detection that lands before or at the
+    /// closed-by-detection read: a Detected key closes signing, and the one
+    /// rollback check runs after that read. A detection after it is the same
+    /// as one after this task: `enabled` stays true and the detection latch
+    /// refuses signing.
     fn complete_enable(&self, pubkey: &Pubkey, pubkey_hex: &str) -> bool {
-        if !self.rollback_if_detection_closed(pubkey, pubkey_hex) {
-            return false;
-        }
         if self.monitor.signing_closed_by_detection(pubkey) {
+            if !self.rollback_if_detection_closed(pubkey, pubkey_hex) {
+                return false;
+            }
             // Do not stop_monitoring: the forward window is not satisfied.
             // The task is done, so drop its cancel token. A non-detected key
             // keeps the enabled=true that release already wrote.
@@ -609,13 +631,17 @@ impl DoppelgangerLifecycle {
         let pubkey_hex = format!("0x{}", hex::encode(pubkey));
         // Capture the `Instant` before spawn so a paused test clock still
         // sees a fixed deadline.
-        let deadline = tokio::time::Instant::now() + residual;
+        let deadline = enable_deadline(tokio::time::Instant::now(), residual);
         tokio::spawn(async move {
             this.run_enable_task(pubkey, kind, token, deadline, pubkey_hex).await;
         });
     }
 
     /// Re-arm a hold that was already persisted. Does not write the validators file.
+    ///
+    /// `residual` is not clamped to the window: a hold armed before the restart
+    /// waits until its stored deadline. A later enable fails safe. A residual
+    /// past the range of `Instant` waits [`FAR_FUTURE`].
     pub fn rearm_persisted_hold(self: &Arc<Self>, pubkey: Pubkey, residual: Duration) {
         let _guard = self.lock_state();
         self.monitor.start_monitoring(pubkey);
@@ -1010,7 +1036,7 @@ mod tests {
     /// A wake before the stored deadline must not enable the key.
     #[tokio::test(start_paused = true)]
     async fn test_early_release_rearms_instead_of_enabling() {
-        let vm = Arc::new(EarlyRelease::new(100));
+        let vm = Arc::new(EarlyRelease::new(FAR_OFF_SECS));
         let window = Duration::from_secs(4);
         let life = Arc::new(DoppelgangerLifecycle::new(
             window,
@@ -1211,6 +1237,10 @@ mod tests {
             Some(self.until)
         }
     }
+
+    /// A stored deadline that no test run reaches on the wall clock, so an
+    /// early wake never computes a zero residual.
+    const FAR_OFF_SECS: u64 = 365 * 86_400;
 
     /// Hold stays set. `release` reports that it is too early to enable.
     struct EarlyRelease {
@@ -1603,6 +1633,273 @@ mod tests {
             "each wait must be the rest of the stored deadline: {waits:?}"
         );
         assert_eq!(waits.len(), 2, "two early wakes by 25 s: {waits:?}");
+    }
+
+    /// A zero window and a future stored deadline: an early wake re-arms after
+    /// `MIN_REARM_RESIDUAL`, not at once.
+    #[tokio::test(start_paused = true)]
+    async fn early_wake_rearm_waits_the_floor_with_a_zero_window() {
+        let vm = Arc::new(EarlyRelease::new(FAR_OFF_SECS));
+        let life = Arc::new(DoppelgangerLifecycle::new(
+            Duration::ZERO,
+            Arc::new(PendingSetMonitor::new()),
+            Arc::clone(&vm) as Arc<dyn ValidatorManager>,
+        ));
+        let pk = test_pubkey(51);
+        life.rearm_persisted_hold(pk, Duration::ZERO);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(vm.release_calls(), 1, "a zero residual must not re-arm at once");
+        tokio::time::sleep(Duration::from_millis(999)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(vm.release_calls(), 1, "the re-arm waits at least 1 s");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(vm.release_calls(), 2, "the re-armed task wakes after 1 s");
+        assert!(!vm.is_enabled(&pk), "an early release must not enable the key");
+    }
+
+    /// The validators file of a remote key: no row, thus no hold. It records
+    /// each call, because a remote enable task must not read or write it.
+    #[derive(Default)]
+    struct NoRow {
+        calls: StdMutex<Vec<&'static str>>,
+    }
+
+    impl NoRow {
+        fn record(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl ValidatorManager for NoRow {
+        fn add_validator(&self, _pubkey: Pubkey, _enabled: bool) -> Result<(), String> {
+            self.record("add_validator");
+            Ok(())
+        }
+
+        fn remove_validator(&self, _pubkey: &Pubkey) -> Result<bool, String> {
+            self.record("remove_validator");
+            Ok(false)
+        }
+
+        fn set_validator_enabled(&self, _pubkey: &Pubkey, _enabled: bool) -> Result<(), String> {
+            self.record("set_validator_enabled");
+            Ok(())
+        }
+
+        fn begin_doppelganger_hold(&self, _pubkey: Pubkey, _until: u64) -> Result<bool, String> {
+            self.record("begin_doppelganger_hold");
+            Ok(false)
+        }
+
+        fn armed_hold_unix(&self, _pubkey: &Pubkey) -> Option<u64> {
+            self.record("armed_hold_unix");
+            None
+        }
+
+        fn is_doppelganger_hold(&self, _pubkey: &Pubkey) -> bool {
+            self.record("is_doppelganger_hold");
+            false
+        }
+
+        fn release_doppelganger_hold(&self, _pubkey: &Pubkey) -> Result<bool, String> {
+            self.record("release_doppelganger_hold");
+            Ok(false)
+        }
+    }
+
+    /// The enable task of a remote import finishes after the window: it stops
+    /// monitoring and drops its token, and it does not touch the validators file.
+    #[tokio::test(start_paused = true)]
+    async fn remote_import_completes_after_the_window_without_the_validators_file() {
+        let vm = Arc::new(NoRow::default());
+        let gate = Arc::new(PendingSetMonitor::new());
+        let window = Duration::from_secs(60);
+        let life = Arc::new(DoppelgangerLifecycle::new(
+            window,
+            gate.clone() as Arc<dyn DoppelgangerMonitor>,
+            vm.clone() as Arc<dyn ValidatorManager>,
+        ));
+        let pk = test_pubkey(50);
+        life.on_import(pk, ImportKind::Remote).expect("remote import");
+        assert!(!gate.is_doppelganger_safe(&pk), "the window starts at the import");
+        tokio::time::sleep(window + Duration::from_secs(1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(gate.is_doppelganger_safe(&pk), "the remote enable task must stop monitoring");
+        assert!(life.current_cancel_token(&pk).is_none(), "the remote enable task drops its token");
+        let calls = vm.calls.lock().unwrap().clone();
+        assert!(calls.is_empty(), "a remote key has no validators row: {calls:?}");
+    }
+
+    /// Detection lands when the enable task reads `signing_closed_by_detection`:
+    /// the key is not detected before that read, and is detected from it on.
+    #[derive(Default)]
+    struct LateDetection {
+        detected: std::sync::atomic::AtomicBool,
+    }
+
+    impl DoppelgangerMonitor for LateDetection {
+        fn start_monitoring(&self, _pubkey: Pubkey) {}
+
+        fn stop_monitoring(&self, _pubkey: &Pubkey) {}
+
+        fn is_doppelganger_safe(&self, _pubkey: &Pubkey) -> bool {
+            false
+        }
+
+        fn signing_closed_by_detection(&self, _pubkey: &Pubkey) -> bool {
+            self.detected.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+
+        fn is_detected_key(&self, _pubkey: &Pubkey) -> bool {
+            self.detected.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// INV2: the rollback check runs after the closed-by-detection read, so a
+    /// detection that lands at that read still rolls `enabled` back.
+    #[tokio::test(start_paused = true)]
+    async fn detection_at_the_closed_by_detection_read_still_rolls_back() {
+        let vm = Arc::new(SpyValidatorManager::new());
+        let pk = test_pubkey(52);
+        vm.add_validator(pk, false).expect("the held row");
+        let monitor = Arc::new(LateDetection::default());
+        let life = Arc::new(DoppelgangerLifecycle::new(
+            Duration::from_secs(60),
+            monitor.clone() as Arc<dyn DoppelgangerMonitor>,
+            vm.clone() as Arc<dyn ValidatorManager>,
+        ));
+        life.rearm_persisted_hold(pk, Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(vm.is_tracked(&pk), "the rollback keeps the row");
+        assert!(!vm.is_enabled(&pk), "a key detected at the closed read must not end enabled");
+        assert!(life.current_cancel_token(&pk).is_none(), "the enable task must finish");
+    }
+
+    /// The key is Detected from the start. Each `enabled = false` write from
+    /// the `fail_from`-th on fails. Records each write.
+    struct RollbackFailsFrom {
+        fail_from: usize,
+        writes: StdMutex<Vec<bool>>,
+    }
+
+    impl ValidatorManager for RollbackFailsFrom {
+        fn add_validator(&self, _pubkey: Pubkey, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn remove_validator(&self, _pubkey: &Pubkey) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn set_validator_enabled(&self, _pubkey: &Pubkey, enabled: bool) -> Result<(), String> {
+            let mut writes = self.writes.lock().unwrap();
+            writes.push(enabled);
+            let disables = writes.iter().filter(|&&write| !write).count();
+            if !enabled && disables >= self.fail_from {
+                return Err("injected rollback write failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    /// A Detected key is rolled back with one write. When that write fails,
+    /// the token stays registered, so a delete cancels the retrying task.
+    /// When it lands, the task is finished. Either way, no write follows the
+    /// delete.
+    #[tokio::test(start_paused = true)]
+    async fn rollback_write_failure_leaves_the_task_cancellable() {
+        for fail_from in [1, 2] {
+            let vm = Arc::new(RollbackFailsFrom { fail_from, writes: StdMutex::new(Vec::new()) });
+            let pk = test_pubkey(54);
+            let monitor = Arc::new(RaceMonitor {
+                closed: std::sync::atomic::AtomicBool::new(true),
+                next: std::sync::atomic::AtomicU64::new(0),
+                events: StdMutex::new(Vec::new()),
+                only: Some(pk),
+            });
+            let life = Arc::new(DoppelgangerLifecycle::new(
+                Duration::from_secs(60),
+                monitor as Arc<dyn DoppelgangerMonitor>,
+                vm.clone() as Arc<dyn ValidatorManager>,
+            ));
+            life.rearm_persisted_hold(pk, Duration::from_secs(30));
+            let token = life.current_cancel_token(&pk).expect("the re-armed task holds a token");
+            // The deadline, and no retry interval after it.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let rollbacks = vm.writes.lock().unwrap().iter().filter(|&&w| !w).count();
+            assert_eq!(rollbacks, 1, "fail_from {fail_from}: one rollback write per attempt");
+            life.on_delete(&pk, ImportKind::Local, || (ConfigTouch::Skip, ()));
+            let at_delete = vm.writes.lock().unwrap().len();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let writes = vm.writes.lock().unwrap().clone();
+            assert_eq!(
+                writes.len(),
+                at_delete,
+                "fail_from {fail_from}: write after delete {writes:?}"
+            );
+            if fail_from == 1 {
+                assert!(token.is_cancelled(), "a failed rollback keeps the token for the delete");
+            }
+        }
+    }
+
+    /// The overflow fallback is computed only on overflow. An `Instant` less
+    /// than [`FAR_FUTURE`] before the end of its range still adds a short
+    /// residual.
+    #[test]
+    fn enable_deadline_near_the_instant_ceiling_adds_a_short_residual() {
+        let now = tokio::time::Instant::now();
+        let (mut fits, mut overflows) = (0u64, u64::MAX);
+        while overflows - fits > 1 {
+            let mid = fits + (overflows - fits) / 2;
+            if now.checked_add(Duration::from_secs(mid)).is_some() {
+                fits = mid;
+            } else {
+                overflows = mid;
+            }
+        }
+        let near_ceiling = now + Duration::from_secs(fits - FAR_FUTURE.as_secs() / 2);
+        let residual = Duration::from_secs(1);
+        assert_eq!(enable_deadline(near_ceiling, residual), near_ceiling + residual);
+    }
+
+    /// A boot residual past the range of `Instant` does not panic. The key
+    /// stays held, and a delete still cancels the enable task.
+    #[tokio::test(start_paused = true)]
+    async fn rearm_with_a_residual_past_the_instant_range_stays_held() {
+        let vm = Arc::new(SpyValidatorManager::new());
+        let pk = test_pubkey(53);
+        vm.add_validator(pk, false).expect("the held row");
+        let (life, gate) = lifecycle(Duration::from_secs(60), vm.clone());
+        life.rearm_persisted_hold(pk, Duration::MAX);
+        let token = life.current_cancel_token(&pk).expect("the re-armed task holds a token");
+        tokio::time::advance(Duration::from_secs(FAR_OFF_SECS)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!vm.is_enabled(&pk), "the hold must not end before its stored deadline");
+        assert!(!gate.is_doppelganger_safe(&pk), "the key stays monitored");
+        life.on_delete(&pk, ImportKind::Local, || (ConfigTouch::Skip, ()));
+        assert!(token.is_cancelled(), "a delete cancels the far-off enable task");
     }
 
     /// A validators double whose `remove_validator` returns the given result.
@@ -2007,13 +2304,28 @@ mod tests {
             .filter_map(|at| {
                 let name_at = at + 2 + (code[at + 2..].len() - code[at + 2..].trim_start().len());
                 let len = code[name_at..].find(|c: char| !ident_char(c))?;
-                let open = name_at + code[name_at..].find(['{', ';'])?;
+                let open = item_end(code, name_at)?;
                 let body_end = (len > 0 && code[open..].starts_with('{'))
                     .then(|| block_end(code, open))
                     .flatten()?;
                 Some((&code[name_at..name_at + len], at..body_end))
             })
             .collect()
+    }
+
+    /// The first `{` or `;` after `from` outside brackets and parentheses: the
+    /// body of a `fn` item, or the end of a signature without one.
+    fn item_end(code: &str, from: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (offset, c) in code[from..].char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.checked_sub(1)?,
+                '{' | ';' if depth == 0 => return Some(from + offset),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The innermost `fn` item around `at`.
@@ -2225,6 +2537,17 @@ mod tests {
     fn hold_residual_has_one_owner() {
         let violations = residual_violations(include_str!("lifecycle.rs"));
         assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// The `;` of an array type does not end a signature, so the item keeps
+    /// its body.
+    #[test]
+    fn fn_items_reads_a_signature_with_an_array_type() {
+        let code = "fn a(pk: [u8; 48]) -> [u8; 2] { x } fn b(f: fn([u8; 4])); fn c() { y }";
+        let items = fn_items(code);
+        let names: Vec<&str> = items.iter().map(|&(name, _)| name).collect();
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(&code[items[0].1.clone()], "fn a(pk: [u8; 48]) -> [u8; 2] { x }");
     }
 
     const ARMING_FIXTURE: &str = r##"
