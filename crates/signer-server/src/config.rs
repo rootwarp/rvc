@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use observability::toml_error::classify_document_message;
 use rvc_config::ForkScheduleConfig;
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -78,6 +79,7 @@ impl std::fmt::Display for Backend {
 
 // ── TOML config surface ──────────────────────────────────────────────────────
 
+/// The top level accepts unknown keys, because operators can give `rvc-signer` the file of `rvc`.
 #[derive(Debug, Default, Deserialize)]
 pub struct SignerConfig {
     pub signer: Option<SignerSection>,
@@ -120,10 +122,13 @@ impl HttpTlsMode {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignerSection {
     pub listen_address: Option<String>,
     pub keystore_dir: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
+    /// Removed in v0.7.0 and without effect. Accepted so that an old file still starts.
+    pub password_dir: Option<serde::de::IgnoredAny>,
     pub backend: Option<Backend>,
     pub dry_run: Option<bool>,
     pub tls_cert: Option<PathBuf>,
@@ -155,6 +160,7 @@ pub struct SignerSection {
 /// HTTP TLS material is independent of the gRPC listener's (FR-30), so gRPC can
 /// run mTLS while HTTP runs server-TLS-only.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HttpSection {
     /// Enable the HTTP API. Default `false` (opt-in, FR-27).
     pub enabled: Option<bool>,
@@ -172,6 +178,7 @@ pub struct HttpSection {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DvtConfig {
     pub peers: Option<Vec<String>>,
     pub threshold: Option<u64>,
@@ -478,8 +485,56 @@ pub fn load_config(path: &Path) -> Result<SignerConfig, Box<dyn std::error::Erro
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read config file {}: {}", path.display(), e))?;
     let config: SignerConfig =
-        toml::from_str(&content).map_err(|e| format!("failed to parse config: {}", e))?;
+        toml::from_str(&content).map_err(|e| parse_error_without_value(&e, &content))?;
+    let mut password_dir =
+        config.signer.as_ref().is_some_and(|signer| signer.password_dir.is_some());
+    for key in misplaced_keys(&content) {
+        let section = match key.as_str() {
+            "password_dir" => {
+                password_dir = true;
+                continue;
+            }
+            "dvt" => "[signer.dvt]",
+            "http" => "[signer.http]",
+            _ => "[signer]",
+        };
+        tracing::warn!(
+            key = %key,
+            section,
+            "rvc-signer ignores this key at the top level of the configuration file. \
+             If it is for rvc-signer, move it to the section"
+        );
+    }
+    if password_dir {
+        tracing::warn!("password_dir has no effect. Use password_file in [signer]");
+    }
     Ok(config)
+}
+
+/// The error is logged, and a value or a source line can hold a secret.
+fn parse_error_without_value(err: &toml::de::Error, content: &str) -> String {
+    let classified = classify_document_message(err.message(), err.span(), Some(content));
+    // The text of an unknown key has no line.
+    let line = match (&classified.unknown_key, classified.line) {
+        (Some(_), Some(line)) => format!(" at line {line}"),
+        _ => String::new(),
+    };
+    format!("failed to parse config: {classified}{line}")
+}
+
+/// Keys of `[signer]` that are at the top level of the file.
+fn misplaced_keys(content: &str) -> Vec<String> {
+    let top: toml::Table = toml::from_str(content).unwrap_or_default();
+    top.into_iter().map(|(key, _)| key).filter(|key| is_signer_key(key)).collect()
+}
+
+fn is_signer_key(key: &str) -> bool {
+    // serde refuses an unknown key before it reads the value, so the value can be of any type.
+    let probe = toml::Table::from_iter([(key.to_string(), toml::Value::Boolean(false))]);
+    match SignerSection::deserialize(toml::Value::Table(probe)) {
+        Ok(_) => true,
+        Err(e) => !e.message().starts_with("unknown field"),
+    }
 }
 
 /// Load the config file (if any) and merge with CLI args.
@@ -791,6 +846,86 @@ keystore_dir = "/data/keystores"
         let result = load_config(f.path());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("failed to parse config"));
+    }
+
+    #[test]
+    fn test_load_config_refuses_an_unknown_key_in_each_signer_section() {
+        for section in ["signer", "signer.dvt", "signer.http"] {
+            let f = write_toml(&format!("# file\n[{section}]\nno_such_key = \"s3cret\"\n"));
+            let err = load_config(f.path()).unwrap_err().to_string();
+            assert!(err.contains("unknown key `no_such_key` at line 3"), "{section}: {err}");
+            assert!(
+                !err.contains("s3cret"),
+                "{section}: the value must not be in the error: {err}"
+            );
+        }
+    }
+
+    /// `rvc-signer` logs this error, and a value can be a secret in the wrong place.
+    #[test]
+    fn test_load_config_error_does_not_contain_the_value() {
+        for (content, expected) in [
+            ("[signer]\ndry_run = \"s3cret\"\n", "invalid type: expected a boolean at line 2"),
+            ("[signer]\nbackend = \"s3cret\"\n", "unknown variant: expected "),
+            ("[signer]\nreload_interval_secs = -73567\n", "invalid value: expected u64 at line 2"),
+            ("signer = \"s3cret\"\n", "invalid type: expected struct SignerSection at line 1"),
+            ("[signer]\nlisten_address = s3cret\n", "at line 2"),
+        ] {
+            let err = load_config(write_toml(content).path()).unwrap_err().to_string();
+            assert!(err.contains(expected), "{content}: {err}");
+            assert!(!err.contains("s3cret") && !err.contains("73567"), "{content}: {err}");
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_load_config_warns_that_password_dir_has_no_effect() {
+        for content in [
+            "[signer]\npassword_dir = \"/old\"\n",
+            "password_dir = \"/old\"\n[signer]\nkeystore_dir = \"/ks\"\n",
+        ] {
+            load_config(write_toml(content).path()).expect("an old file still starts");
+        }
+        logs_assert(|lines| {
+            let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+            match (count("password_dir has no effect"), count("move it to the section")) {
+                (2, 0) => Ok(()),
+                other => Err(format!("{other:?}: {lines:#?}")),
+            }
+        });
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_load_config_warns_for_a_signer_key_at_the_top_level() {
+        let content = r#"
+genesis_validators_root = "0x01"
+beacon_url = "http://localhost:5052"
+
+[http]
+enabled = true
+
+[slashing]
+group_commit_batch_size = 50
+
+[fork_schedule]
+gloas_fork_epoch = 100
+
+[signer]
+keystore_dir = "/ks"
+"#;
+        assert_eq!(misplaced_keys(content), ["genesis_validators_root", "http"]);
+
+        load_config(write_toml(content).path()).expect("a misplaced key does not stop the start");
+        assert!(logs_contain("rvc-signer ignores this key at the top level"));
+        assert!(logs_contain("[signer.http]"));
+    }
+
+    /// Operators can give `rvc-signer` the file of `rvc`.
+    #[test]
+    fn test_load_config_accepts_the_example_file_of_rvc() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
+        load_config(Path::new(path)).expect("the file of rvc");
     }
 
     #[test]
@@ -1146,8 +1281,8 @@ dry_run = true
 
     #[test]
     fn test_config_with_legacy_password_dir_key() {
-        // Serde ignores unknown fields by default; a stale `password_dir` key
-        // must not break load, and must not be treated as a password source.
+        // A stale `password_dir` key must not break load, and must not be
+        // treated as a password source.
         let f = write_toml(
             r#"
 [signer]

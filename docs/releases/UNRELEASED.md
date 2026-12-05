@@ -526,6 +526,17 @@ Now each import makes sure that the denylist file `.rvc.deleted_keys` exists bef
 
 If rvc could not save a disabled key that had a doppelganger hold, it moved `validators.toml` to `validators.toml.rejected`. If that also failed, for example in a read-only directory, rvc emptied the file. The settings of all validators were lost, and the next start stopped. Now rvc writes the current settings into the file in that case, with the key disabled. If a power loss stops this write, the file is not valid, and the next start stops. If the file is a symbolic link, rvc does not write it and logs an error.
 
+## Remote signing: an unknown key in `[signer]` stops `rvc-signer`
+
+`rvc-signer` refuses an unknown key in `[signer]`, `[signer.dvt]` and `[signer.http]`. Before, it ignored the key with no message.
+
+**Risk:** a signer that starts today does not start after the upgrade if its file has such a key. The message names the key and the line. Before the upgrade, run the new `rvc-signer serve --dry-run` with your file.
+
+- Some settings are only flags, for example `--data-dir`, `--metrics-address` and `--allowed-client-cns`. Remove them from the file.
+- A key of `[signer]` at the top level of the file gives a warning. The signer still ignores it.
+- `rvc-signer` still accepts the file of `rvc`. It also accepts the old key `password_dir`, with a warning.
+- If the file has an error, the message no longer shows the line or the value from the file. It names the position.
+
 ## Boot: the forks of a named network must match the preset
 
 On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs and fork versions that the beacon nodes agree on with built-in values, from Phase0 to Fulu. If one value differs, startup fails. The error names the fork, the beacon node value and the preset value. The `genesis_fork_version` of `/eth/v1/beacon/genesis` must also match the preset. Before, all beacon nodes could agree on a wrong schedule, and rvc signed with it. Gloas is not in the presets, and `[fork_schedule]` stays its local source.
