@@ -4117,6 +4117,76 @@ mod tests {
         assert!(!captured.contains("SECRET"), "hold pre-read log quotes the file:\n{captured}");
     }
 
+    /// A `fee_recipient` whose first bad character is the `~` of the marker.
+    const NON_HEX_FEE: &str = "0x~SECRET~00000000000000000000000000000000";
+
+    /// Text of [`NON_HEX_FEE`] that no rendering of the error may contain.
+    const LEAK_MARKERS: [&str; 2] = ["~", "SECRET"];
+
+    fn assert_no_leak_marker(text: &str) {
+        for marker in LEAK_MARKERS {
+            assert!(!text.contains(marker), "the error quotes {marker} of the value:\n{text}");
+        }
+    }
+
+    /// A non-hex fee recipient fails the pre-read with a fixed reason and no
+    /// character of the value.
+    #[test]
+    fn doppelganger_pre_read_hex_error_is_value_free() {
+        let (_sk, pk) = restart_keypair();
+        let paths = restart_paths();
+        std::fs::write(
+            &paths.validators,
+            format!(
+                "[defaults]\nfee_recipient = \"{NON_HEX_FEE}\"\n\n[[validators]]\npubkey = \"0x{}\"\n",
+                hex::encode(pk.to_bytes()),
+            ),
+        )
+        .unwrap();
+        let err = open_doppelganger_holds(&paths.validators, &map_of(std::slice::from_ref(&pk)), 0)
+            .unwrap_err();
+        assert_eq!(err, "config error: [defaults] fee_recipient: not valid hex");
+        assert_no_leak_marker(&format!("{err}\n{err:?}"));
+    }
+
+    /// Boot refuses a non-hex fee recipient. Display, Debug and the anyhow
+    /// chain of the error name the field and do not quote the value.
+    #[test]
+    fn build_validator_store_hex_error_is_value_free() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("validators.toml");
+        let row = [0x11u8; 48];
+        let bad_files = [
+            (
+                format!("[defaults]\nfee_recipient = \"{NON_HEX_FEE}\"\n"),
+                "[defaults] fee_recipient: not valid hex".to_string(),
+            ),
+            (
+                validators_with_fee_rows(&[(row, Some(NON_HEX_FEE))]),
+                format!("validator 0x{}: fee_recipient: not valid hex", hex::encode(row)),
+            ),
+        ];
+        for (body, reason) in bad_files {
+            std::fs::write(&config_path, body).unwrap();
+            let err = match ServiceBuilder::new(create_minimal_config())
+                .build_validator_store(Some(&config_path))
+            {
+                Err(err) => err,
+                Ok(_) => panic!("boot must refuse a non-hex fee recipient"),
+            };
+            let shown = err.to_string();
+            assert!(
+                shown.contains(&format!("{}: config error: {reason}", config_path.display())),
+                "{shown}"
+            );
+            let chained = anyhow::Error::from(err);
+            assert_no_leak_marker(&format!(
+                "{shown}\n{chained:?}\n{chained:#}\n{:?}",
+                chained.root_cause()
+            ));
+        }
+    }
+
     /// The pre-read error string names the unknown key and does not quote the file.
     #[test]
     fn doppelganger_pre_read_error_is_value_free() {

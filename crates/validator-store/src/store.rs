@@ -56,10 +56,13 @@ struct TomlValidator {
     min_bid: Option<u64>,
 }
 
-fn parse_hex_bytes<const N: usize>(s: &str) -> Result<[u8; N], ValidatorStoreError> {
+/// Decode `s` (with or without `0x`) into `N` bytes.
+///
+/// The error is a fixed reason. It does not contain a character of `s`.
+fn parse_hex_bytes<const N: usize>(s: &str) -> Result<[u8; N], String> {
     let s = s.strip_prefix("0x").unwrap_or(s);
-    let bytes = hex::decode(s).map_err(|e| ValidatorStoreError::Config(e.to_string()))?;
-    bytes.try_into().map_err(|_| ValidatorStoreError::Config(format!("expected {N} bytes")))
+    let bytes = hex::decode(s).map_err(|_| "not valid hex".to_string())?;
+    bytes.try_into().map_err(|_| format!("expected {N} bytes"))
 }
 
 /// The zero address. A fee recipient with this value burns the fees.
@@ -156,7 +159,9 @@ fn parse_config(
 
     if let Some(defaults) = &toml_config.defaults {
         if let Some(ref fr) = defaults.fee_recipient {
-            fee_recipient = parse_hex_bytes(fr)?;
+            fee_recipient = parse_hex_bytes(fr).map_err(|reason| {
+                ValidatorStoreError::Config(format!("[defaults] fee_recipient: {reason}"))
+            })?;
         }
         if let Some(gl) = defaults.gas_limit {
             ensure_toml_u64("defaults.gas_limit", gl)?;
@@ -1504,7 +1509,12 @@ fn parse_row_fee_recipient(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let fee_recipient: [u8; 20] = parse_hex_bytes(raw)?;
+    let fee_recipient: [u8; 20] = parse_hex_bytes(raw).map_err(|reason| {
+        ValidatorStoreError::Config(format!(
+            "validator 0x{}: fee_recipient: {reason}",
+            hex::encode(pubkey)
+        ))
+    })?;
     if fee_recipient == ZERO_ADDRESS {
         return Err(ValidatorStoreError::ZeroValidatorFeeRecipient { pubkey });
     }
@@ -7524,6 +7534,110 @@ builder_boost_factor = 175
         store.reload_config().unwrap();
         assert_eq!(store.default_fee_recipient(), nonzero);
         assert_ne!(store.default_fee_recipient(), [0u8; 20]);
+    }
+
+    /// A `fee_recipient` whose first bad character is the `~` of the marker.
+    /// The hex error of the `hex` crate quotes that character.
+    const NON_HEX_FEE: &str = "0x~SECRET~00000000000000000000000000000000";
+
+    /// Text of [`NON_HEX_FEE`] that no rendering of the error may contain.
+    /// No error text, type name or test path has a `~`.
+    const LEAK_MARKERS: [&str; 2] = ["~", "SECRET"];
+
+    /// Bad `fee_recipient` values and the fixed reason of each.
+    const BAD_FEE_REASONS: [(&str, &str); 3] = [
+        (NON_HEX_FEE, "not valid hex"),
+        ("0x~SECRET~0", "not valid hex"),
+        ("0x00000000000000000000000000000000000001", "expected 20 bytes"),
+    ];
+
+    /// Display and Debug of `err` and of each `source` under it.
+    fn error_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
+        let mut text = String::new();
+        let mut next = Some(err);
+        while let Some(level) = next {
+            text.push_str(&format!("{level}\n{level:?}\n"));
+            next = level.source();
+        }
+        text
+    }
+
+    fn assert_value_free(err: &ValidatorStoreError, bad: &str) {
+        let text = error_chain_text(err);
+        for marker in LEAK_MARKERS {
+            assert!(!text.contains(marker), "the error quotes {marker} of {bad}:\n{text}");
+        }
+    }
+
+    /// A bad `[defaults] fee_recipient` names the field and a fixed reason.
+    #[test]
+    fn parse_config_refuses_a_bad_defaults_fee_recipient_without_its_value() {
+        assert_eq!(NON_HEX_FEE.len(), 42, "the marker value has the length of an address");
+        for (bad, reason) in BAD_FEE_REASONS {
+            let err = parse_config(&format!("[defaults]\nfee_recipient = \"{bad}\"\n"))
+                .expect_err("a bad defaults fee recipient must fail the parse");
+            assert_eq!(
+                err.to_string(),
+                format!("config error: [defaults] fee_recipient: {reason}")
+            );
+            assert_value_free(&err, bad);
+        }
+    }
+
+    /// A bad row `fee_recipient` names the row pubkey, the field and a fixed reason.
+    #[test]
+    fn parse_config_refuses_a_bad_row_fee_recipient_without_its_value() {
+        let pubkey = test_pubkey(1);
+        for (bad, reason) in BAD_FEE_REASONS {
+            let body =
+                format!("{}{}", fee_defaults(test_fee_recipient(1)), fee_row(pubkey, Some(bad)));
+            let err = parse_config(&body).expect_err("a bad row fee recipient must fail the parse");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "config error: validator 0x{}: fee_recipient: {reason}",
+                    hex::encode(pubkey)
+                )
+            );
+            assert_value_free(&err, bad);
+        }
+    }
+
+    /// A reload of a non-hex fee recipient fails, and neither the error nor
+    /// the reload warning quotes the value.
+    #[tracing_test::traced_test]
+    #[test]
+    fn reload_config_refuses_a_non_hex_fee_recipient_without_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let pubkey = test_pubkey(1);
+        std::fs::write(&path, fee_defaults(test_fee_recipient(1))).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        let bad_files = [
+            format!("[defaults]\nfee_recipient = \"{NON_HEX_FEE}\"\n"),
+            format!(
+                "{}{}",
+                fee_defaults(test_fee_recipient(1)),
+                fee_row(pubkey, Some(NON_HEX_FEE))
+            ),
+        ];
+        for body in bad_files {
+            std::fs::write(&path, body).unwrap();
+            let err =
+                store.reload_config().expect_err("reload must refuse a non-hex fee recipient");
+            assert!(err.to_string().ends_with("fee_recipient: not valid hex"), "{err}");
+            assert_value_free(&err, NON_HEX_FEE);
+        }
+        assert_eq!(store.default_fee_recipient(), test_fee_recipient(1));
+        assert!(logs_contain("fee_recipient: not valid hex"));
+        // `logs_contain` reads only the first line of an event; a multi-line
+        // field continues on lines without the test scope.
+        let captured =
+            String::from_utf8(tracing_test::internal::global_buf().lock().unwrap().clone())
+                .unwrap();
+        for marker in LEAK_MARKERS {
+            assert!(!captured.contains(marker), "the reload warning quotes {marker}:\n{captured}");
+        }
     }
 
     /// The zero address with and without `0x`. `parse_hex_bytes` accepts both.
