@@ -904,6 +904,9 @@ fn warn_ignored_entry(pubkey: &str, error: &impl std::fmt::Display) {
 /// completion, including a release of omitted fields. Shutdown does not roll
 /// that release back. A cancelled or failed join is not logged or counted
 /// as success.
+///
+/// If the executor aborts this task, a started apply finishes without it.
+/// `spawn_background_tasks` says why that is safe.
 pub async fn start_proposer_config_refresh<A>(
     settings: ProposerConfigUrlSettings,
     shutdown: CancellationToken,
@@ -1123,7 +1126,8 @@ async fn aborted_apply_join_for_test(meters: &RefreshMeters) -> Option<Result<()
 /// a Tokio worker.
 ///
 /// The caller awaits the [`JoinHandle`], so shutdown of this task waits for
-/// an apply that has already started. `Err` is a cancelled or failed join.
+/// an apply that has already started, unless the executor aborts the task.
+/// `Err` is a cancelled or failed join.
 /// A panic is resumed. The caller must not count `Err` as a successful refresh.
 async fn invoke_apply<A>(
     apply_fn: &Arc<A>,

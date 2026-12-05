@@ -182,6 +182,14 @@ pub fn spawn_background_tasks(
                     // `spawn_blocking`. `apply` waits on `save_lock`, which
                     // durable writers hold across `write_toml_atomic` and
                     // `sync_parent_dir`.
+                    //
+                    // If the tier budget ends first, the executor aborts the
+                    // task and this closure runs on. It needs no tracking:
+                    // - It changes only memory, and a save of the validators
+                    //   file leaves the URL values out.
+                    // - The duty tiers are already drained, and no task
+                    //   restarts in this process.
+                    // - The exit waits for it at most `RUNTIME_SHUTDOWN_GRACE`.
                     let mut applier = proposer_config_applier.lock();
                     applier.apply(&validator_store, fetched.updates, fetched.default_update);
                 },
