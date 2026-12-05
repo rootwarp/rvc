@@ -331,7 +331,7 @@ cargo build --release -p rvc-signer-bin --features dvt
 SIGNER=basic scripts/devnet/run.sh --profile gloas < /dev/null
 ```
 
-`attach-rvc.sh` starts `signer.sh`, which makes the certificates, the passwords and the shares under `data/signer/`. The log of each node is `data/signer/node-<i>/signer.log`. `SIGNER_GRPC_PORT` (50061) and `SIGNER_METRICS_PORT` (9111) are the ports of the first node. `rvc.json` records the mode. `down.sh` stops the processes and deletes `data/signer/`, also without `--data`.
+`attach-rvc.sh` starts `signer.sh`, which makes the certificates, the passwords and the shares under `data/signer/`. The log of each node is `data/signer/node-<i>/signer.log`. Before `down.sh` runs, `run.sh` copies it to `runs/<id>/logs/signer-<i>.log`. `SIGNER_GRPC_PORT` (50061) and `SIGNER_METRICS_PORT` (9111) are the ports of the first node. `rvc.json` records the mode. `down.sh` stops the processes and deletes `data/signer/`, also without `--data`.
 
 ## Safe profile
 
@@ -421,7 +421,7 @@ scripts/devnet/runs/<id>/                    # kept after teardown
   metrics-start.txt  metrics-end.txt  samples.jsonl
   client.json  chain.json  report.txt  verdict.json
   rvc/{config.toml,validators.toml}          # copies, not live paths
-  logs/<container>.log
+  logs/<container>.log  logs/rvc.log  logs/signer-<i>.log
 ```
 
 ### `run.json` (writer: `run.sh`)
@@ -522,7 +522,7 @@ Architecture's 75 minutes predates the safe-profile offset. P6-A2: RVC withholds
 
 ### Artifact
 
-A finished run dir contains `run.json`, `client.json`, `chain.json`, `report.txt`, `verdict.json`, `metrics-start.txt`, `metrics-end.txt`, `samples.jsonl`. `logs/` is written only when a stage exits non-zero (`run.sh` dumps `docker logs` into `runs/<id>/logs/<container>.log`). Default teardown (and the `if: always()` `down.sh --data`) leaves no `eth-devnet-*` container or network; `runs/` is kept (ADR-005).
+A finished run dir contains `run.json`, `client.json`, `chain.json`, `report.txt`, `verdict.json`, `metrics-start.txt`, `metrics-end.txt`, `samples.jsonl`. Before `down.sh` purges `data/`, `run.sh` copies `rvc.log` and, when `SIGNER` is not `off`, the log of each signer node into `runs/<id>/logs/`. It does this only when the run attached rvc, thus a failed `up.sh` saves no old log. When `SIGNER` is unset or empty in a resumed `--stages` run, the mode in `rvc.json` applies. `scripts/devnet_save_logs.py` makes the copy: it refuses a symlink on the path from `DATA_DIR` to each log and from the run dir to `logs/`, it refuses a log that is not a regular file (for example a FIFO) without a block, and it keeps an empty log. A failed run prints its run dir and its `logs/` path. The container logs are written only when a stage exits non-zero (`run.sh` dumps `docker logs` into `runs/<id>/logs/<container>.log`). Default teardown (and the `if: always()` `down.sh --data`) leaves no `eth-devnet-*` container or network; `runs/` is kept (ADR-005).
 
 Dispatch from Actions → **Devnet (nightly)** → Run workflow. `profile` default `safe`, `epochs` default `8`.
 

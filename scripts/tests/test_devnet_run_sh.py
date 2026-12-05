@@ -66,6 +66,7 @@ _ISOLATE_KEYS = (
     "DEVNET_FAIL_CODE",
     "DEVNET_DOWN_CODE",
     "DEVNET_LOG_DUMP_TIMEOUT_S",
+    "SIGNER",
 )
 
 _MNEMONIC = "test test test test test test test test test test junk"
@@ -1237,3 +1238,225 @@ def test_run_sh_log_dump_timeout_00_falls_back_to_default():
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "30"
 
+
+
+_RVC_LOG = "RVC LOG LINE\n"
+
+
+def plant_vc_logs(tmp_path: Path, nodes: int = 0) -> None:
+    rvc_dir = tmp_path / "data" / "rvc"
+    rvc_dir.mkdir(parents=True, exist_ok=True)
+    (rvc_dir / "rvc.log").write_text(_RVC_LOG, encoding="utf-8")
+    for i in range(1, nodes + 1):
+        node = tmp_path / "data" / "signer" / f"node-{i}"
+        node.mkdir(parents=True, exist_ok=True)
+        (node / "signer.log").write_text(f"SIGNER {i}\n", encoding="utf-8")
+
+
+def _saved_logs(tmp_path: Path, run_id: str) -> Path:
+    return tmp_path / "runs" / run_id / "logs"
+
+
+def _saved_text(path: Path) -> str:
+    assert path.is_file(), f"not saved: {path}"
+    return path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fail_stage", ["soak.sh", "report.sh", ""])
+def test_run_sh_saves_rvc_log_before_teardown(tmp_path: Path, fail_stage: str):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path)
+    env = {"DEVNET_FAIL_STAGE": fail_stage, "DEVNET_FAIL_CODE": "4"}
+    proc, slog, _runs = run_run(
+        tmp_path, ["--profile", "fast", "--run-id", "vc"], env=env
+    )
+    assert proc.returncode == (4 if fail_stage else 0), proc.stderr
+    assert "down.sh" in stage_names(slog)
+    assert not (tmp_path / "data").exists()
+    saved = _saved_logs(tmp_path, "vc") / "rvc.log"
+    assert _saved_text(saved) == _RVC_LOG
+    assert saved.stat().st_mode & 0o777 == 0o600
+
+
+def test_run_sh_saves_rvc_log_before_the_down_stage(tmp_path: Path):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path)
+    proc, slog, _runs = run_run(
+        tmp_path,
+        ["--profile", "fast", "--run-id", "vc", "--stages", "soak,report,down"],
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert stage_names(slog) == ["soak.sh", "report.sh", "down.sh"]
+    assert not (tmp_path / "data").exists()
+    saved = _saved_logs(tmp_path, "vc") / "rvc.log"
+    assert _saved_text(saved) == _RVC_LOG
+
+
+@pytest.mark.parametrize(("signer", "nodes"), [("basic", 1), ("dvt", 3)])
+def test_run_sh_saves_the_log_of_each_signer_node(
+    tmp_path: Path, signer: str, nodes: int
+):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path, nodes)
+    env = {"SIGNER": signer, "DEVNET_FAIL_STAGE": "report.sh", "DEVNET_FAIL_CODE": "4"}
+    proc, _slog, _runs = run_run(
+        tmp_path, ["--profile", "fast", "--run-id", "vc"], env=env
+    )
+    assert proc.returncode == 4, proc.stderr
+    logs = _saved_logs(tmp_path, "vc")
+    assert _saved_text(logs / "rvc.log") == _RVC_LOG
+    for i in range(1, nodes + 1):
+        saved = logs / f"signer-{i}.log"
+        assert _saved_text(saved) == f"SIGNER {i}\n"
+        assert saved.stat().st_mode & 0o777 == 0o600
+    assert not (logs / f"signer-{nodes + 1}.log").exists()
+
+
+def test_run_sh_saves_no_signer_log_when_signer_is_off(tmp_path: Path):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path, 1)
+    proc, _slog, _runs = run_run(tmp_path, ["--profile", "fast", "--run-id", "vc"])
+    assert proc.returncode == 0, proc.stderr
+    logs = _saved_logs(tmp_path, "vc")
+    assert (logs / "rvc.log").is_file()
+    assert not list(logs.glob("signer-*.log"))
+
+
+def test_run_sh_saves_no_stale_rvc_log_when_up_fails(tmp_path: Path):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path, 1)
+    env = {
+        "SIGNER": "basic",
+        "DEVNET_FAIL_STAGE": "03-chain.sh",
+        "DEVNET_FAIL_CODE": "1",
+    }
+    proc, slog, _runs = run_run(
+        tmp_path, ["--profile", "fast", "--run-id", "vc"], env=env
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "down.sh" in stage_names(slog)
+    logs = _saved_logs(tmp_path, "vc")
+    assert not (logs / "rvc.log").exists()
+    assert not list(logs.glob("signer-*.log"))
+
+
+@pytest.mark.parametrize(
+    "link", ["source", "dest", "signer_dir", "data_dir", "rvc_dir", "logs_dir"]
+)
+def test_run_sh_save_vc_logs_refuses_symlinks(tmp_path: Path, link: str):
+    if link == "data_dir":
+        (tmp_path / "realdata").mkdir()
+        (tmp_path / "data").symlink_to(tmp_path / "realdata")
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path, 1)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("SECRET\n", encoding="utf-8")
+    logs = _saved_logs(tmp_path, "vc")
+    logs.mkdir(parents=True)
+    if link == "source":
+        rvc_log = tmp_path / "data" / "rvc" / "rvc.log"
+        rvc_log.unlink()
+        rvc_log.symlink_to(victim)
+    elif link == "dest":
+        (logs / "rvc.log").symlink_to(victim)
+    elif link == "signer_dir":
+        signer = tmp_path / "data" / "signer"
+        real = tmp_path / "elsewhere"
+        signer.rename(real)
+        signer.symlink_to(real)
+    elif link == "rvc_dir":
+        rvc_dir = tmp_path / "data" / "rvc"
+        real = tmp_path / "elsewhere"
+        rvc_dir.rename(real)
+        rvc_dir.symlink_to(real)
+    elif link == "logs_dir":
+        logs.rmdir()
+        (tmp_path / "elsewhere").mkdir()
+        logs.symlink_to(tmp_path / "elsewhere")
+    env = {"SIGNER": "basic"}
+    proc, slog, _runs = run_run(
+        tmp_path, ["--profile", "fast", "--run-id", "vc"], env=env
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "down.sh" in stage_names(slog)
+    assert victim.read_text(encoding="utf-8") == "SECRET\n"
+    saved = logs / "rvc.log"
+    if link == "dest":
+        assert saved.is_symlink()
+    elif link == "data_dir":
+        assert not saved.exists()
+        assert not (logs / "signer-1.log").exists()
+    elif link in ("source", "rvc_dir"):
+        assert not saved.exists()
+        assert _saved_text(logs / "signer-1.log") == "SIGNER 1\n"
+    elif link == "logs_dir":
+        assert not list((tmp_path / "elsewhere").iterdir())
+    else:
+        assert _saved_text(saved) == _RVC_LOG
+        assert not (logs / "signer-1.log").exists()
+    assert "refusing symlink" in proc.stderr
+
+
+def test_run_sh_saves_an_empty_rvc_log(tmp_path: Path):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path)
+    (tmp_path / "data" / "rvc" / "rvc.log").write_bytes(b"")
+    env = {"DEVNET_FAIL_STAGE": "report.sh", "DEVNET_FAIL_CODE": "4"}
+    proc, _slog, _runs = run_run(
+        tmp_path, ["--profile", "fast", "--run-id", "vc"], env=env
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert _saved_text(_saved_logs(tmp_path, "vc") / "rvc.log") == ""
+    assert "cannot save" not in proc.stderr
+    assert "failed to copy" not in proc.stderr
+
+
+def test_run_sh_saves_a_log_of_many_chunks_unchanged(tmp_path: Path):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path)
+    blob = os.urandom((5 << 20) // 2 + 7)
+    (tmp_path / "data" / "rvc" / "rvc.log").write_bytes(blob)
+    proc, _slog, _runs = run_run(tmp_path, ["--profile", "fast", "--run-id", "vc"])
+    assert proc.returncode == 0, proc.stderr
+    saved = _saved_logs(tmp_path, "vc") / "rvc.log"
+    assert saved.is_file()
+    assert saved.read_bytes() == blob
+
+
+@pytest.mark.parametrize(
+    ("env_signer", "expect_nodes"), [(None, 3), ("", 3), ("off", 0), ("basic", 3)]
+)
+def test_run_sh_resumed_run_takes_the_signer_mode_of_rvc_json(
+    tmp_path: Path, env_signer: str | None, expect_nodes: int
+):
+    plant_data(tmp_path)
+    plant_vc_logs(tmp_path, 3)
+    run_dir = tmp_path / "runs" / "vc"
+    run_dir.mkdir(parents=True)
+    (run_dir / "rvc.json").write_text('{"signer":"dvt"}\n', encoding="utf-8")
+    env = {} if env_signer is None else {"SIGNER": env_signer}
+    proc, _slog, _runs = run_run(
+        tmp_path,
+        ["--profile", "fast", "--run-id", "vc", "--stages", "soak,report,down"],
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    logs = _saved_logs(tmp_path, "vc")
+    saved = sorted(p.name for p in logs.glob("signer-*.log"))
+    assert saved == [f"signer-{i}.log" for i in range(1, expect_nodes + 1)]
+
+
+def test_run_sh_names_the_run_dir_of_a_failed_run(tmp_path: Path):
+    env = {"DEVNET_FAIL_STAGE": "report.sh", "DEVNET_FAIL_CODE": "4"}
+    proc, _slog, runs = run_run(tmp_path, ["--profile", "fast"], env=env)
+    assert proc.returncode == 4, proc.stderr
+    assert proc.stdout == ""
+    (run_dir,) = run_dirs(runs)
+    real = os.path.realpath(run_dir)
+    assert f"run dir {real}, logs {real}/logs" in proc.stderr
+
+
+def test_run_sh_names_no_run_dir_on_a_good_run(tmp_path: Path):
+    proc, _slog, _runs = run_run(tmp_path, ["--profile", "fast"])
+    assert proc.returncode == 0, proc.stderr
+    assert "run dir " not in proc.stderr

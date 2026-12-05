@@ -4,6 +4,11 @@
 set -euo pipefail
 
 _RUN_SH_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd -P)"
+# common.sh sets SIGNER=off when it is unset or empty. A resumed run then reads rvc.json.
+_SIGNER_FROM_ENV=0
+if [[ -n "${SIGNER:-}" ]]; then
+    _SIGNER_FROM_ENV=1
+fi
 
 # Process env wins over sourced devnet.env (CHAIN_ID, RVC_KEYS, unpinned IMG_*, …).
 if ! command -v python3 >/dev/null 2>&1; then
@@ -55,6 +60,7 @@ _STOP=0
 _DID_DOWN=0
 _CLEANED=0
 _REUSE_RUN_JSON=0
+_VC_LOGS_OURS=0
 EXIT_CODE=0
 _REPO_ROOT=""
 
@@ -405,6 +411,37 @@ dump_stage_logs() {
     _capture_logs_bounded "$VALIDATOR_CONTAINER" || true
 }
 
+# The signer mode of the logs to save: SIGNER of the process env, else the mode
+# that attach-rvc.sh wrote in rvc.json (a resumed --stages run), else off.
+_vc_signer_mode() {
+    local mode="" json="${RUN_DIR}/rvc.json"
+    if [[ "$_SIGNER_FROM_ENV" -eq 1 ]]; then
+        mode="$SIGNER"
+    elif [[ -f "$json" && ! -L "$json" ]]; then
+        mode="$(jq -r '.signer // empty' <"$json" 2>/dev/null || true)"
+    fi
+    case "$mode" in
+        basic | dvt) printf '%s' "$mode" ;;
+        *) printf '%s' "off" ;;
+    esac
+}
+
+# down.sh purges data/, which holds rvc.log and the log of each signer node.
+# Save them first, but only when this run started that rvc: after a failed up,
+# data/ can still hold the logs of an older run. A problem only warns.
+save_vc_logs() {
+    local out="" line
+    if [[ "$_VC_LOGS_OURS" -ne 1 || -z "${RUN_DIR:-}" || -z "${DATA_DIR:-}" ]]; then
+        return 0
+    fi
+    out="$(python3 "${_RUN_SH_DIR}/../devnet_save_logs.py" --data-dir "$DATA_DIR" \
+        --run-dir "$RUN_DIR" --signer "$(_vc_signer_mode)")" ||
+        log_warn "cannot save the logs of rvc into ${RUN_DIR}/logs"
+    while IFS= read -r line; do
+        [[ -z "$line" ]] || log_warn "$line"
+    done <<<"$out"
+}
+
 want_stage() {
     local name="$1"
     if [[ -z "$STAGES_SET" ]]; then
@@ -496,6 +533,9 @@ run_verb() {
             ;;
     esac
 
+    if [[ "$name" == "down" ]]; then
+        save_vc_logs || true
+    fi
     log_info "running ${script}"
     start="$SECONDS"
     set +e
@@ -742,6 +782,7 @@ _run_down() {
         return 0
     fi
     _DID_DOWN=1
+    save_vc_logs || true
     path="${DEVNET_STAGE_DIR}/down.sh"
     if [[ -L "$path" || ! -f "$path" || ! -x "$path" ]]; then
         log_warn "down.sh missing or not executable at ${path}"
@@ -774,6 +815,9 @@ _on_exit() {
         _run_down || true
     fi
     write_run_json_end || true
+    if [[ "$EXIT_CODE" -ne 0 && -n "${RUN_DIR:-}" ]]; then
+        log_error "run ${RUN_ID} failed (exit ${EXIT_CODE}): run dir ${RUN_DIR}, logs ${RUN_DIR}/logs"
+    fi
     exit "$EXIT_CODE"
 }
 
@@ -1004,7 +1048,11 @@ main() {
             _snapshot_run_identity
         fi
     fi
+    if ! want_stage up && ! want_stage attach; then
+        _VC_LOGS_OURS=1
+    fi
     if [[ "$_STOP" -eq 0 ]] && want_stage attach; then
+        _VC_LOGS_OURS=1
         run_verb attach
         if [[ "$_STOP" -eq 0 ]]; then
             _snapshot_run_identity
