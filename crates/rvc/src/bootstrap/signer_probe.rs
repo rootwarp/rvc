@@ -581,10 +581,7 @@ mod tests {
     async fn test_capability_probe_timeout_is_unknown_unsupported() {
         let _lock = probe_metric_lock().await;
 
-        // Transport error: bound-then-closed port.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (_reserved, addr) = crate::test_net::closed_port();
         let transport_url = format!("http://{addr}");
         let (config, dir) = empty_keystore_config(transport_url.clone(), Some(600_000));
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));

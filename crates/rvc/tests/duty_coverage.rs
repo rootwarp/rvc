@@ -1085,9 +1085,7 @@ async fn grpc_connect_failure_logs_no_retry_promise() {
     let subscriber = tracing_subscriber::registry().with(LogCapture { buf: Arc::clone(&logs) });
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let (_reserved, addr) = rvc::test_net::closed_port();
 
     let dir = TempDir::new().expect("tempdir");
     let ks = dir.path().join("keys");

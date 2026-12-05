@@ -289,10 +289,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_beacon_reports_unreachable_node() {
-        // Bound-but-closed port: connection refused during genesis validation.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (_reserved, addr) = crate::test_net::closed_port();
         let url = format!("http://{addr}");
 
         let dir = TempDir::new().unwrap();

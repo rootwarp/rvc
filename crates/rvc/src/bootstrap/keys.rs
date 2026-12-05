@@ -596,10 +596,7 @@ mod tests {
         std::fs::create_dir_all(&ks_dir).unwrap();
         let password_file = write_password_file(&dir);
 
-        // Bound-then-closed port → connection refused.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (_reserved, addr) = crate::test_net::closed_port();
 
         let mut config = base_config(ks_dir, password_file);
         config.grpc_signer.url = Some(format!("http://{addr}"));
