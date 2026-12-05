@@ -249,6 +249,30 @@ struct StoreState {
     /// Live `default_config` overlay. Disk snapshots write `durable`, never
     /// the remote value.
     remote_defaults: RemoteDefaults,
+    #[cfg(test)]
+    identity: StateIdentity,
+}
+
+/// Test-only identity of one [`StoreState`] value. A clone gets a new
+/// identity, so live state that is changed in place keeps its identity, and
+/// live state that is replaced by a clone does not.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct StateIdentity(u64);
+
+#[cfg(test)]
+impl Default for StateIdentity {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+impl Clone for StateIdentity {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl StoreState {
@@ -380,6 +404,8 @@ impl ValidatorStore {
                 next_validator_gen: 1,
                 url_owned: HashMap::new(),
                 remote_defaults: RemoteDefaults::default(),
+                #[cfg(test)]
+                identity: StateIdentity::default(),
             }),
             config_path: None,
             save_lock: Mutex::new(()),
@@ -441,6 +467,8 @@ impl ValidatorStore {
                 next_validator_gen,
                 url_owned: HashMap::new(),
                 remote_defaults: RemoteDefaults::default(),
+                #[cfg(test)]
+                identity: StateIdentity::default(),
             }),
             config_path: Some(path.to_path_buf()),
             save_lock: Mutex::new(()),
@@ -620,7 +648,11 @@ impl ValidatorStore {
     ///
     /// Returns `Ok(false)` without writing when the row already exists, so a
     /// slashed `enabled = false` cannot be replaced. The check and the insert
-    /// share `save_lock`. Import makes signing possible, so a new row is
+    /// share `save_lock`, which each durable writer takes. Only the
+    /// memory-only `add_validator` and `remove_validator`, for startup
+    /// registration and tests, change membership without it. `set_enabled`
+    /// and `update_config` also skip it, but they do not add or remove a row.
+    /// Import makes signing possible, so a new row is
     /// published only after the validators file write succeeds. No config path
     /// inserts in memory only. A failed write leaves memory unchanged. A
     /// parent-directory `fsync` failure restores the previous file, or moves
@@ -648,8 +680,12 @@ impl ValidatorStore {
     ///
     /// The live validator stays until the write succeeds, so readers do not act
     /// on an unpersisted delete. A parent-directory `fsync` failure restores
-    /// the previous file. `Ok(None)` is an unknown pubkey (nothing was written).
-    /// Without a validators file the row is removed in memory only.
+    /// the previous file. `Ok(None)` is an unknown pubkey: nothing is written.
+    /// The check holds against each durable writer, because it shares
+    /// `save_lock` with the write. A memory-only `remove_validator` does not
+    /// take `save_lock` and can take the row after the check. The file is then
+    /// written without the row, and the result is `Ok(None)`. Without a
+    /// validators file the row is removed in memory only.
     pub fn remove_validator_durable(
         &self,
         pubkey: &[u8; 48],
@@ -1237,7 +1273,9 @@ impl ValidatorStore {
         let mut candidate = live;
         mutate(&mut candidate);
         commit_less_safe(path, &self.disk_toml(&candidate), &previous)?;
-        Ok(mutate(&mut self.state.write()))
+        // A tail-expression guard would outlive `candidate` and `previous`.
+        let published = mutate(&mut self.state.write());
+        Ok(published)
     }
 
     #[tracing::instrument(name = "validator_store.save_config", skip_all)]
@@ -8119,6 +8157,67 @@ builder_boost_factor = 175
         assert!(!fixture.store.has_validator(&row_pk()));
     }
 
+    /// R6: the DELETE pre-check asks for presence, not for an enabled row. A
+    /// disabled row and a doppelganger hold leave live state and the file.
+    #[test]
+    fn durable_delete_removes_a_disabled_row_and_a_held_row() {
+        for pk in [disabled_pk(), held_pk()] {
+            let fixture = durable_fixture();
+            let removed = fixture.store.remove_validator_durable(&pk).expect("the delete persists");
+            assert_eq!(removed.map(|row| (row.pubkey, row.enabled)), Some((pk, false)));
+            assert!(!fixture.store.has_validator(&pk), "{pk:?}: still live");
+            let disk = ValidatorStore::load_from_config(&fixture.path).expect("the file loads");
+            assert!(!disk.has_validator(&pk), "{pk:?}: still in the file");
+            assert!(disk.has_validator(&row_pk()), "the other rows stay in the file");
+        }
+    }
+
+    /// R5: no routed writer holds a `state` guard across the durable write. A
+    /// writer that keeps its clone guard (L1) or takes the publish guard before
+    /// the write (L2) fails this assertion at once, not on a deadlock timeout.
+    #[test]
+    fn routed_writers_hold_no_state_guard_across_the_write() {
+        for caller in routed_durable_callers() {
+            let fixture = durable_fixture();
+            let _clear = ClearHooks;
+            let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (hooked, seen, name) =
+                (Arc::clone(&fixture.store), std::rc::Rc::clone(&probes), caller.name);
+            super::DURABLE_WRITE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert!(hooked.state.try_write().is_some(), "{name}: a state guard is held");
+                    seen.set(seen.get() + 1);
+                }));
+            });
+            let result = (caller.call)(&fixture.store);
+            clear_test_hooks();
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(probes.get(), 1, "{name}: one durable write");
+        }
+    }
+
+    /// R4 at run time: each routed writer changes live state in place. Live
+    /// state keeps its [`StateIdentity`], so it was not replaced by a
+    /// post-commit clone or by the candidate.
+    #[test]
+    fn routed_writers_change_live_state_in_place() {
+        let identity = |store: &ValidatorStore| store.state.read().identity.0;
+        for caller in routed_durable_callers() {
+            let fixture = durable_fixture();
+            let before = identity(&fixture.store);
+            (caller.call)(&fixture.store).unwrap_or_else(|e| panic!("{}: {e}", caller.name));
+            assert!((caller.applied)(&fixture.store), "{}: published", caller.name);
+            assert_eq!(identity(&fixture.store), before, "{}: live replaced", caller.name);
+        }
+    }
+
+    #[test]
+    fn a_state_clone_gets_a_new_identity() {
+        let store = durable_fixture_store();
+        let live = store.state.read();
+        assert_ne!(live.clone().identity, live.identity);
+    }
+
     /// `"<LEVEL> <message and fields>"` of one captured fmt line.
     fn log_event(line: &str) -> String {
         let levels = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
@@ -8984,6 +9083,8 @@ mod tests {
         let mut violations = Vec::new();
         if !publish.contains("mutate(&mut self.state.write())") {
             violations.push("mutate is not re-applied onto the live guard");
+        } else if !publish.contains("= mutate(&mut self.state.write());") {
+            violations.push("the live guard is held while the candidate drops");
         }
         if publish.matches("self.state").count() != 1 {
             violations.push("live state is accessed more than once");
@@ -8992,7 +9093,8 @@ mod tests {
     }
 
     /// R4: after the commit, live state is re-applied, never replaced by a
-    /// fresh clone or by the candidate.
+    /// fresh clone or by the candidate. The publish guard is a temporary of a
+    /// `let`, so it drops before the candidate and the previous document.
     #[test]
     fn commit_then_publish_never_replaces_live_state_after_the_commit() {
         let code = production_code(include_str!("store.rs"));
@@ -9011,8 +9113,9 @@ mod tests {
         };
         let not_reapplied = "mutate is not re-applied onto the live guard";
         let twice = "live state is accessed more than once";
+        let tail_guard = "the live guard is held while the candidate drops";
         for (publish, expected) in [
-            ("Ok(mutate(&mut self.state.write()))", vec![]),
+            ("Ok(mutate(&mut self.state.write()))", vec![tail_guard]),
             ("let out = mutate(&mut self.state.write()); Ok(out)", vec![]),
             (
                 "let mut fresh = self.state.read().clone(); let out = mutate(&mut fresh); \
