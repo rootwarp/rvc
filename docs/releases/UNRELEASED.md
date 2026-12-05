@@ -677,3 +677,7 @@ sqlite3 -readonly <slashing-db> \
 The query shows a wrapped epoch as a negative number. Its real value is the number plus `2^64`.
 
 **Do not delete such a row.** The key signed that attestation. If it also signs an attestation that surrounds it, the two signatures together are slashable.
+
+## Secret providers: the logs of a failed key load have no secret text
+
+A secret-provider task that panics logs `kind=panicked` and the task id. The log line and the load summary do not have the text of the panic. A task that the runtime cancels at shutdown logs `kind=cancelled`, and `rvc_secret_provider_errors_total` counts it with `error_type="task_cancelled"`, not `task_panic`. The error for a keystore secret with an unsupported KDF, cipher, checksum or PRF, or with a hex field that is not valid, does not quote the name or the value from the keystore.

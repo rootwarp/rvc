@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crypto::{KeyManager, Keystore, SecretKey};
+use crypto::{KeyManager, Keystore, KeystoreError, SecretKey};
 use eth_types::canonical::pubkey_hex::parse_pubkey_hex;
 use observability::logging::TruncatedPubkey;
 use tokio::sync::OwnedSemaphorePermit;
@@ -25,11 +25,13 @@ pub const DEFAULT_KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// refresh loop (RF4-14 Finding 2 / F72 concurrency axis).
 pub const DEFAULT_FETCH_CONCURRENCY: usize = 8;
 
-/// At most this many keystore conversions run at once on one [`DecryptLimiter`].
+/// At most this many keystore conversions run at once on one `DecryptLimiter`.
 ///
-/// Boot and refresh each own a limiter. A task acquires the permit on the async
-/// side and moves it into `spawn_blocking`, so the cap still holds if that task
-/// is dropped while the conversion runs.
+/// One scrypt decrypt can use up to [`crypto::MAX_KDF_WORKING_SET_BYTES`] (1 GiB),
+/// so one limiter at this cap can hold 2 GiB. Boot and refresh each own a limiter.
+/// A task acquires the permit on the async side and moves it into
+/// `spawn_blocking`, so the cap still holds if that task is dropped while the
+/// conversion runs.
 pub const DEFAULT_DECRYPT_CONCURRENCY: usize = 2;
 
 /// Test-only counters for the decrypt cap harness. Not a process-wide static.
@@ -40,24 +42,29 @@ pub(crate) trait DecryptProbe: Send + Sync {
     fn before_convert(&self) {}
 }
 
+/// A semaphore size in `1..=Semaphore::MAX_PERMITS`. `Semaphore::new` panics above that limit.
+fn permit_count(requested: usize) -> usize {
+    requested.clamp(1, tokio::sync::Semaphore::MAX_PERMITS)
+}
+
 /// Bounds concurrent secret-provider conversions (raw keys and keystore KDF).
 ///
 /// [`Self::acquire`] waits on the async task. The owned permit moves into the
 /// `spawn_blocking` closure and drops only when that body returns, including
 /// unwind. A closed pool is [`SecretProviderError::Provider`], not a panic.
 #[derive(Clone)]
-pub struct DecryptLimiter {
+pub(crate) struct DecryptLimiter {
     inner: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     probe: Option<Arc<dyn DecryptProbe>>,
 }
 
 impl DecryptLimiter {
-    /// Build a pool. `permits` below 1 is raised to 1 so a load cannot park forever.
-    pub fn new(permits: usize) -> Self {
-        let permits = permits.max(1);
+    /// Build a pool. `permits` below 1 is raised to 1 so a load cannot park forever,
+    /// and `permits` above `Semaphore::MAX_PERMITS` is lowered to that limit.
+    pub(crate) fn new(permits: usize) -> Self {
         Self {
-            inner: Arc::new(tokio::sync::Semaphore::new(permits)),
+            inner: Arc::new(tokio::sync::Semaphore::new(permit_count(permits))),
             #[cfg(test)]
             probe: None,
         }
@@ -66,7 +73,7 @@ impl DecryptLimiter {
     /// Take one decrypt permit.
     ///
     /// A closed semaphore returns [`SecretProviderError::Provider`].
-    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit, SecretProviderError> {
+    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, SecretProviderError> {
         self.inner
             .clone()
             .acquire_owned()
@@ -106,7 +113,7 @@ impl DecryptLimiter {
     }
 }
 
-/// How [`fetch_provider_keys`] updates `RVC_SECRET_PROVIDER_KEYS_LOADED`.
+/// How `fetch_provider_keys` updates `RVC_SECRET_PROVIDER_KEYS_LOADED`.
 ///
 /// Boot sets an absolute per-source total. Refresh must **not** overwrite that
 /// gauge with a per-cycle delta (often 0 when all keys are already known), or
@@ -141,7 +148,8 @@ pub struct ProviderFetchResult {
 }
 
 enum FetchOutcome {
-    /// `convert_key_material` finished on a blocking thread.
+    /// `convert_key_material` finished on a blocking thread, or no decrypt permit
+    /// was available for it.
     Converted(Result<SecretKey, SecretProviderError>),
     Error(SecretProviderError),
     Timeout,
@@ -175,7 +183,7 @@ pub fn record_list_keys_failure(provider_name: &str, err: &SecretProviderError, 
 /// `decrypt_limiter` caps conversions. The fetch permit is dropped before that
 /// wait, and `convert_key_material` runs inside `spawn_blocking`.
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_provider_keys(
+pub(crate) async fn fetch_provider_keys(
     provider: Arc<dyn SecretProvider>,
     entries: &[SecretKeyEntry],
     is_denied: Option<SkipPubkey>,
@@ -192,8 +200,7 @@ pub async fn fetch_provider_keys(
     let mut keys = Vec::new();
     let mut denied = Vec::new();
 
-    let concurrency = concurrency.max(1);
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(permit_count(concurrency)));
     let mut join_set = tokio::task::JoinSet::new();
     for entry in entries {
         // Early skip when list_keys already provides the pubkey.
@@ -260,7 +267,7 @@ pub async fn fetch_provider_keys(
         let (entry_id, outcome) = match join_result {
             Ok(pair) => pair,
             Err(err) => {
-                record_task_panic(&provider_name, &err, &mut skipped, &mut errors);
+                record_task_failure(&provider_name, &err, &mut skipped, &mut errors);
                 continue;
             }
         };
@@ -304,7 +311,7 @@ pub async fn fetch_provider_keys(
                 errors.push(format!("{}: {}", entry_id, e));
             }
             FetchOutcome::TaskPanic(err) => {
-                record_task_panic(&provider_name, &err, &mut skipped, &mut errors);
+                record_task_failure(&provider_name, &err, &mut skipped, &mut errors);
             }
             FetchOutcome::Error(e) => {
                 tracing::Span::current().in_scope(|| {
@@ -352,29 +359,41 @@ pub async fn fetch_provider_keys(
     ProviderFetchResult { name: provider_name, loaded, skipped, errors, keys, denied }
 }
 
-/// Existing `task_panic` skip: the key is counted and never loaded.
-fn record_task_panic(
+/// Skip the key of a task that panicked or was cancelled. The key is counted
+/// and never loaded.
+///
+/// The log and `errors` get the kind and the task id. The text of `err` can
+/// contain the panic payload, thus it is not used.
+fn record_task_failure(
     provider_name: &str,
     err: &tokio::task::JoinError,
     skipped: &mut usize,
     errors: &mut Vec<String>,
 ) {
+    let (kind, error_type) = if err.is_cancelled() {
+        ("cancelled", "task_cancelled")
+    } else {
+        ("panicked", "task_panic")
+    };
+    let task_id = err.id();
     warn!(
         provider = %provider_name,
-        error = %err,
-        "JoinSet task panicked, skipping"
+        task_id = %task_id,
+        kind,
+        "Secret-provider task did not finish, skipping"
     );
-    RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&[provider_name, "task_panic"]).inc();
+    RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&[provider_name, error_type]).inc();
     *skipped += 1;
-    errors.push(format!("task panic: {err}"));
+    errors.push(format!("task {task_id} {kind}"));
 }
 
 /// Acquire a decrypt permit, then run [`convert_key_material`] on the blocking pool.
 ///
 /// The permit is moved into the closure (`let _permit = permit`) and drops when
-/// the body returns or unwinds. The fetch permit is already gone. The current
-/// `secret_provider.fetch_key` span is entered inside the closure; its fields
-/// stay `key.id` and `provider.name`.
+/// the body returns or unwinds. The fetch permit is already gone. The closure
+/// runs under the caller's tracing dispatcher and enters the current
+/// `secret_provider.fetch_key` span; its fields stay `key.id` and `provider.name`.
+/// A closed pool is a conversion error, not a fetch error.
 async fn convert_with_decrypt_permit(
     limiter: &DecryptLimiter,
     id: &str,
@@ -385,23 +404,26 @@ async fn convert_with_decrypt_permit(
         Ok(permit) => permit,
         Err(err) => {
             limiter.note_queued(-1);
-            return FetchOutcome::Error(err);
+            return FetchOutcome::Converted(Err(err));
         }
     };
     limiter.note_queued(-1);
 
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     let id = id.to_owned();
     #[cfg(test)]
     let probe = limiter.probe.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let _entered = span.enter();
-        #[cfg(test)]
-        if let Some(probe) = probe.as_ref() {
-            probe.before_convert();
-        }
-        convert_key_material(&id, material)
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _entered = span.enter();
+            #[cfg(test)]
+            if let Some(probe) = probe.as_ref() {
+                probe.before_convert();
+            }
+            convert_key_material(&id, material)
+        })
     })
     .await;
 
@@ -463,8 +485,10 @@ impl KeySourceManager {
         self
     }
 
-    /// Replace this manager's decrypt pool. `permits` below 1 is raised to 1.
-    pub fn with_decrypt_concurrency(mut self, permits: usize) -> Self {
+    /// Replace this manager's decrypt pool. `permits` below 1 is raised to 1, and
+    /// `permits` above `Semaphore::MAX_PERMITS` is lowered to that limit.
+    #[cfg(test)]
+    pub(crate) fn with_decrypt_concurrency(mut self, permits: usize) -> Self {
         self.decrypt_limiter = DecryptLimiter::new(permits);
         self
     }
@@ -609,16 +633,41 @@ pub fn convert_key_material(
             let keystore = Keystore::from_json(&keystore_json).map_err(|e| {
                 SecretProviderError::DecryptionFailed {
                     id: id.to_string(),
-                    reason: format!("invalid keystore JSON: {}", e),
+                    reason: format!("invalid keystore JSON: {}", keystore_error_reason(&e)),
                 }
             })?;
             keystore.decrypt(password.as_bytes()).map_err(|e| {
                 SecretProviderError::DecryptionFailed {
                     id: id.to_string(),
-                    reason: format!("decryption failed: {}", e),
+                    reason: format!("decryption failed: {}", keystore_error_reason(&e)),
                 }
             })
         }
+    }
+}
+
+/// The text of a keystore error without a name or a value of the document.
+///
+/// The match has no wildcard, so a new [`KeystoreError`] variant must be examined here.
+fn keystore_error_reason(err: &KeystoreError) -> String {
+    match err {
+        KeystoreError::UnsupportedKdf(_) => "unsupported KDF function".to_string(),
+        KeystoreError::UnsupportedCipher(_) => "unsupported cipher function".to_string(),
+        KeystoreError::UnsupportedChecksum(_) => "unsupported checksum function".to_string(),
+        KeystoreError::InvalidHex(_) => "invalid hex encoding".to_string(),
+        KeystoreError::KeyDerivationFailed(_) => "key derivation failed".to_string(),
+        KeystoreError::DecryptionFailed(_) => "decryption failed".to_string(),
+        KeystoreError::RateLimitExceeded(_) => "rate limit exceeded".to_string(),
+        KeystoreError::Io(_) => "read error".to_string(),
+        // Fixed text, numbers, or (for InvalidJson) the kind and the position only.
+        KeystoreError::InvalidJson(_)
+        | KeystoreError::UnsupportedVersion(_)
+        | KeystoreError::ChecksumMismatch
+        | KeystoreError::InvalidScryptParams(_)
+        | KeystoreError::InvalidPbkdf2Params(_)
+        | KeystoreError::InvalidIvLength { .. }
+        | KeystoreError::InvalidSecretKey(_)
+        | KeystoreError::InvalidPassword(_) => err.to_string(),
     }
 }
 
@@ -690,6 +739,18 @@ pub mod mock {
                 }
             }
             Err(SecretProviderError::NotFound(format!("key {} not found in mock", id)))
+        }
+    }
+
+    /// An EIP-2335 keystore of `sk` with cheap scrypt (n = 2), for tests that run a real KDF.
+    #[cfg(test)]
+    pub(crate) fn cheap_scrypt_keystore(sk: &crypto::SecretKey, password: &str) -> KeyMaterial {
+        let kdf = crypto::EncryptionKdf::ScryptWith { n: 2, r: 1, p: 1, dklen: 32 };
+        let keystore =
+            crypto::Keystore::encrypt(sk, password.as_bytes(), "", kdf).expect("encrypt keystore");
+        KeyMaterial::Keystore {
+            keystore_json: keystore.to_json().expect("keystore json"),
+            password: zeroize::Zeroizing::new(password.to_string()),
         }
     }
 }
@@ -1970,10 +2031,24 @@ mod tests {
         let ksm = cap_manager("decrypt-closed", vec![make_raw_key_entry("closed-key", &sk)]);
         ksm.decrypt_limiter.inner.close();
         let mut km = KeyManager::new();
+        let (events, _guard) = capture_events();
         let summary = ksm.load_all(&mut km).await.expect("closed pool is a typed error");
         assert_eq!(summary.per_provider[0].loaded, 0);
         assert_eq!(summary.per_provider[0].skipped, 1);
         assert!(km.is_empty());
+        let events = events.lock();
+        assert!(
+            events.iter().all(|event| event.level != tracing::Level::ERROR),
+            "a closed decrypt pool is not a fetch error"
+        );
+        let warned = events
+            .iter()
+            .filter(|event| {
+                event.level == tracing::Level::WARN
+                    && event.field("message") == Some("Key fetch failure")
+            })
+            .count();
+        assert_eq!(warned, 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2022,12 +2097,283 @@ mod tests {
         let ksm = cap_manager("decrypt-panic", vec![make_raw_key_entry("panic-key", &sk)])
             .with_decrypt_probe(Arc::new(PanicProbe));
         let mut km = KeyManager::new();
+        let before = errors_total("decrypt-panic", "task_panic");
         let summary = ksm.load_all(&mut km).await.expect("blocking panic stays off the runtime");
         assert_eq!(summary.per_provider[0].loaded, 0);
         assert_eq!(summary.per_provider[0].skipped, 1);
         assert_eq!(summary.per_provider[0].errors.len(), 1);
+        assert!(summary.per_provider[0].errors[0].ends_with(" panicked"));
+        assert_eq!(errors_total("decrypt-panic", "task_panic"), before + 1);
         assert!(km.is_empty());
         assert!(!km.contains(&sk.public_key().to_bytes()));
         assert_eq!(ksm.decrypt_limiter.inner.available_permits(), DEFAULT_DECRYPT_CONCURRENCY);
+    }
+
+    // ── Follow-ups of the decrypt pool review ─────────────────────────────
+
+    struct CapturedEvent {
+        level: tracing::Level,
+        span: Option<String>,
+        fields: Vec<(String, String)>,
+    }
+
+    impl CapturedEvent {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.trim_matches('"'))
+        }
+    }
+
+    struct EventCapture {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for EventCapture
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = Vec::new();
+            event.record(&mut PairVisitor(&mut fields));
+            let span = ctx.event_span(event).map(|span| span.name().to_string());
+            self.events.lock().push(CapturedEvent {
+                level: *event.metadata().level(),
+                span,
+                fields,
+            });
+        }
+    }
+
+    struct PairVisitor<'a>(&'a mut Vec<(String, String)>);
+
+    impl tracing::field::Visit for PairVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_string(), format!("{value:?}")));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    fn capture_events() -> (Arc<Mutex<Vec<CapturedEvent>>>, tracing::subscriber::DefaultGuard) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let layer = EventCapture { events: Arc::clone(&events) };
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        tracing::callsite::rebuild_interest_cache();
+        (events, guard)
+    }
+
+    fn errors_total(source: &str, error_type: &str) -> u64 {
+        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&[source, error_type]).get()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_task_panic_logs_the_kind_and_not_the_payload() {
+        let err = tokio::spawn(async { panic!("sentinel-913-payload") })
+            .await
+            .expect_err("the task panics");
+        let source = "task-failure-panic";
+        let (events, _guard) = capture_events();
+        let mut skipped = 0;
+        let mut errors = Vec::new();
+
+        record_task_failure(source, &err, &mut skipped, &mut errors);
+
+        assert_eq!(skipped, 1);
+        assert_eq!(errors, [format!("task {} panicked", err.id())]);
+        assert_eq!(errors_total(source, "task_panic"), 1);
+        assert_eq!(errors_total(source, "task_cancelled"), 0);
+        let events = events.lock();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(events[0].field("kind"), Some("panicked"));
+        assert_eq!(events[0].field("task_id"), Some(err.id().to_string().as_str()));
+        assert!(
+            events[0].fields.iter().all(|(_, value)| !value.contains("sentinel")),
+            "the panic payload is not logged: {:?}",
+            events[0].fields
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_task_is_counted_apart_from_a_panic() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.expect_err("the task is cancelled");
+        let source = "task-failure-cancel";
+        let (events, _guard) = capture_events();
+        let mut skipped = 0;
+        let mut errors = Vec::new();
+
+        record_task_failure(source, &err, &mut skipped, &mut errors);
+
+        assert_eq!(skipped, 1);
+        assert_eq!(errors, [format!("task {} cancelled", err.id())]);
+        assert_eq!(errors_total(source, "task_cancelled"), 1);
+        assert_eq!(errors_total(source, "task_panic"), 0);
+        assert_eq!(events.lock()[0].field("kind"), Some("cancelled"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panic_in_the_conversion_is_a_task_panic_outcome() {
+        let sk = SecretKey::generate();
+        let limiter =
+            DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(Arc::new(PanicProbe));
+        let material = KeyMaterial::RawKey(Zeroizing::new(sk.to_bytes()));
+
+        let outcome = convert_with_decrypt_permit(&limiter, "panic-key", material).await;
+
+        assert!(
+            matches!(outcome, FetchOutcome::TaskPanic(ref err) if err.is_panic()),
+            "a panic in the blocking body is a TaskPanic outcome"
+        );
+        assert_eq!(limiter.available_permits(), DEFAULT_DECRYPT_CONCURRENCY);
+    }
+
+    #[test]
+    fn permit_counts_are_clamped_to_the_semaphore_limit() {
+        assert_eq!(permit_count(0), 1);
+        assert_eq!(permit_count(3), 3);
+        assert_eq!(permit_count(usize::MAX), tokio::sync::Semaphore::MAX_PERMITS);
+        let built = std::panic::catch_unwind(|| DecryptLimiter::new(usize::MAX));
+        assert!(built.is_ok(), "a decrypt limiter above the semaphore limit is clamped");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_concurrency_above_the_semaphore_limit_still_loads_the_key() {
+        let sk = SecretKey::generate();
+        let ksm = cap_manager("permit-clamp", vec![make_raw_key_entry("clamp-key", &sk)])
+            .with_fetch_concurrency(usize::MAX)
+            .with_decrypt_concurrency(usize::MAX);
+        assert_eq!(ksm.decrypt_limiter.available_permits(), tokio::sync::Semaphore::MAX_PERMITS);
+        let pubkey = sk.public_key().to_bytes();
+
+        let joined = tokio::spawn(async move {
+            let mut km = KeyManager::new();
+            let summary = ksm.load_all(&mut km).await.expect("load");
+            (summary.per_provider[0].loaded, km.contains(&pubkey))
+        })
+        .await;
+
+        assert!(joined.is_ok(), "the fetch semaphore above its limit is clamped, not a panic");
+        assert_eq!(joined.ok(), Some((1, true)));
+    }
+
+    #[test]
+    fn one_limiter_holds_at_most_two_gib_of_scrypt_memory() {
+        let bound = DEFAULT_DECRYPT_CONCURRENCY as u64 * crypto::MAX_KDF_WORKING_SET_BYTES;
+        assert_eq!(bound, 2 << 30);
+    }
+
+    fn cheap_keystore_json(kdf: crypto::EncryptionKdf) -> serde_json::Value {
+        let sk = SecretKey::generate();
+        let keystore = Keystore::encrypt(&sk, b"pw", "", kdf).expect("encrypt keystore");
+        serde_json::from_str(&keystore.to_json().expect("keystore json")).expect("json value")
+    }
+
+    #[test]
+    fn keystore_errors_do_not_quote_the_document() {
+        let scrypt =
+            cheap_keystore_json(crypto::EncryptionKdf::ScryptWith { n: 2, r: 1, p: 1, dklen: 32 });
+        let pbkdf2 =
+            cheap_keystore_json(crypto::EncryptionKdf::Pbkdf2With { c: 10_000, dklen: 32 });
+        let cases = [
+            (&scrypt, "/crypto/kdf/function", "unsupported KDF function"),
+            (&scrypt, "/crypto/cipher/function", "unsupported cipher function"),
+            (&scrypt, "/crypto/checksum/function", "unsupported checksum function"),
+            (&scrypt, "/crypto/kdf/params/salt", "invalid hex encoding"),
+            (&pbkdf2, "/crypto/kdf/params/prf", "key derivation failed"),
+        ];
+        for (template, pointer, reason) in cases {
+            let mut json = template.clone();
+            *json.pointer_mut(pointer).expect(pointer) = "marker".into();
+            let material = KeyMaterial::Keystore {
+                keystore_json: json.to_string(),
+                password: Zeroizing::new("pw".to_string()),
+            };
+
+            let err = convert_key_material("ks-id", material).expect_err(pointer);
+
+            let text = format!("{err} {err:?}");
+            assert!(text.contains(reason), "{pointer}: {text}");
+            assert!(!text.contains("marker") && !text.contains("'m'"), "{pointer}: {text}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_scrypt_keystore_loads_through_the_blocking_conversion() {
+        let runtime_thread = std::thread::current().id();
+        let ids = Arc::new(StdMutex::new(Vec::new()));
+        let sk = SecretKey::generate();
+        let provider = MockSecretProvider {
+            name: "scrypt-keystore".to_string(),
+            keys: vec![(
+                SecretKeyEntry { id: "ks".to_string(), pubkey_hex: None },
+                Ok(mock::cheap_scrypt_keystore(&sk, "cheap-password")),
+            )],
+            list_error: None,
+        };
+        let ksm = KeySourceManager::new(vec![Box::new(provider)])
+            .with_decrypt_probe(Arc::new(ThreadProbe { ids: Arc::clone(&ids) }));
+        let mut km = KeyManager::new();
+
+        let summary = ksm.load_all(&mut km).await.expect("load");
+
+        assert_eq!(summary.per_provider[0].loaded, 1);
+        assert!(km.contains(&sk.public_key().to_bytes()));
+        let recorded = ids.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(recorded.len(), 1);
+        assert_ne!(recorded[0], runtime_thread);
+    }
+
+    struct SpanProbe {
+        runtime_thread: ThreadId,
+        spans: Arc<StdMutex<Vec<Option<String>>>>,
+    }
+
+    impl DecryptProbe for SpanProbe {
+        fn before_convert(&self) {
+            if std::thread::current().id() == self.runtime_thread {
+                return;
+            }
+            let span = tracing::Span::current().metadata().map(|meta| meta.name().to_string());
+            self.spans.lock().unwrap_or_else(|err| err.into_inner()).push(span);
+            tracing::info!("blocking conversion probe");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_conversion_runs_in_the_fetch_span_of_the_callers_dispatcher() {
+        let spans = Arc::new(StdMutex::new(Vec::new()));
+        let probe =
+            SpanProbe { runtime_thread: std::thread::current().id(), spans: Arc::clone(&spans) };
+        let sk = SecretKey::generate();
+        let ksm = cap_manager("span-probe", vec![make_raw_key_entry("span-key", &sk)])
+            .with_decrypt_probe(Arc::new(probe));
+        let (events, _guard) = capture_events();
+        let mut km = KeyManager::new();
+
+        let summary = ksm.load_all(&mut km).await.expect("load");
+
+        assert_eq!(summary.per_provider[0].loaded, 1);
+        let fetch_span = Some("secret_provider.fetch_key".to_string());
+        assert_eq!(
+            *spans.lock().unwrap_or_else(|err| err.into_inner()),
+            std::slice::from_ref(&fetch_span)
+        );
+        let probe_spans: Vec<_> = events
+            .lock()
+            .iter()
+            .filter(|event| event.field("message") == Some("blocking conversion probe"))
+            .map(|event| event.span.clone())
+            .collect();
+        assert_eq!(probe_spans, [fetch_span], "the caller's capture sees the blocking thread");
     }
 }

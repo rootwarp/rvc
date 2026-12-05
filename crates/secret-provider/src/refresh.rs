@@ -92,12 +92,19 @@ impl RefreshService {
         self
     }
 
-    /// Use `limiter` for this service's conversions. Callers can share one pool later.
-    pub fn with_decrypt_limiter(mut self, limiter: DecryptLimiter) -> Self {
+    /// Use `limiter` for this service's conversions.
+    #[cfg(test)]
+    pub(crate) fn with_decrypt_limiter(mut self, limiter: DecryptLimiter) -> Self {
         self.decrypt_limiter = limiter;
         self
     }
 
+    /// Fetch the listed keys that are not known yet and return them.
+    ///
+    /// Each provider's ids and pubkeys are marked known when that provider's
+    /// fetch ends. A drop of this future during a later provider keeps the
+    /// earlier providers' marks, and their keys are not returned. [`Self::run`]
+    /// never drops a refresh before it ends.
     pub async fn refresh(&mut self) -> Vec<SecretKey> {
         let start = Instant::now();
         let mut new_keys = Vec::new();
@@ -307,7 +314,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::key_source_manager::mock::MockSecretProvider;
+    use crate::key_source_manager::mock::{cheap_scrypt_keystore, MockSecretProvider};
     use crate::key_source_manager::{DecryptLimiter, DecryptProbe, DEFAULT_DECRYPT_CONCURRENCY};
     use crate::{KeyMaterial, SecretKeyEntry, SecretProvider, SecretProviderError};
 
@@ -1701,10 +1708,36 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_cached_id_skips_decrypt() {
         let sk = SecretKey::generate();
-        let pk = pubkey_of(&sk);
         let fetches = Arc::new(AtomicUsize::new(0));
-        let converts = Arc::new(AtomicUsize::new(0));
         let provider = counting_raw("cache-skip-decrypt", "validator-7", &sk, Arc::clone(&fetches));
+        assert_a_cached_id_skips_decrypt(provider, &sk, &fetches).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cached_keystore_id_skips_decrypt() {
+        let sk = SecretKey::generate();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let provider = CountingProvider {
+            inner: MockSecretProvider {
+                name: "cache-skip-keystore".to_string(),
+                keys: vec![(
+                    SecretKeyEntry { id: "validator-7".to_string(), pubkey_hex: None },
+                    Ok(cheap_scrypt_keystore(&sk, "cache-password")),
+                )],
+                list_error: None,
+            },
+            fetches: Arc::clone(&fetches),
+        };
+        assert_a_cached_id_skips_decrypt(provider, &sk, &fetches).await;
+    }
+
+    async fn assert_a_cached_id_skips_decrypt(
+        provider: impl SecretProvider + 'static,
+        sk: &SecretKey,
+        fetches: &AtomicUsize,
+    ) {
+        let pk = pubkey_of(sk);
+        let converts = Arc::new(AtomicUsize::new(0));
         let limiter = DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY)
             .with_probe(Arc::new(CountProbe(Arc::clone(&converts))));
         let mut service = fresh_service(vec![Arc::new(provider)], HashSet::new(), None)
@@ -1858,7 +1891,9 @@ mod tests {
         assert!(service.known_ids.is_empty());
         assert!(service.known_pubkeys.is_empty());
 
-        let admitted = service.refresh().await;
+        let admitted = tokio::time::timeout(Duration::from_secs(30), service.refresh())
+            .await
+            .expect("replay hang guard");
         let got: HashSet<_> = admitted.iter().map(pubkey_of).collect();
         assert_eq!(got, HashSet::from([pubkey_of(&sk_a), pubkey_of(&sk_b)]),);
     }
@@ -1868,8 +1903,9 @@ mod tests {
         let runtime_thread = std::thread::current().id();
         let (tx, mut rx) = tokio::sync::watch::channel(0usize);
         let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let probe = ParkProbe { arrived: tx, gate: Arc::clone(&gate), runtime_thread };
-        let limiter = DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(Arc::new(probe));
+        let probe = Arc::new(ParkProbe { arrived: tx, gate: Arc::clone(&gate), runtime_thread });
+        let limiter =
+            DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(Arc::clone(&probe) as _);
         let observed = limiter.clone();
         let sk_a = SecretKey::generate();
         let sk_b = SecretKey::generate();
@@ -1881,6 +1917,7 @@ mod tests {
         let mut service = fresh_service(vec![Arc::new(provider)], HashSet::new(), None)
             .with_decrypt_limiter(limiter);
         let guard = RefreshGate { gate: Arc::clone(&gate) };
+        let probe_handles = Arc::strong_count(&probe);
 
         // The refresh future drops with this block, while `guard` still holds the
         // gate shut. The per-entry tasks abort here; they are not dropped yet.
@@ -1899,10 +1936,16 @@ mod tests {
             assert_eq!(observed.available_permits(), 0);
         }
 
-        // current_thread: yield so the aborted tasks are polled and dropped
-        // before the permit check. Not a timer.
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        // A reaped per-entry task drops its limiter clone. Each parked blocking
+        // body keeps its own probe clone until the gate opens.
+        let reaped = probe_handles + DEFAULT_DECRYPT_CONCURRENCY;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while Arc::strong_count(&probe) != reaped {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the aborted per-entry tasks are reaped");
 
         {
             let (lock, _) = &*gate;
