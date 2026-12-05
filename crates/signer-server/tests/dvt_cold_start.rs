@@ -19,11 +19,12 @@ use signer_server::proto::signer_v2::peer_signer_service_server::{
 };
 use signer_server::proto::signer_v2::signer_service_client::SignerServiceClient;
 use signer_server::proto::signer_v2::{
-    self as v2, Duty, ForkInfo, PartialSignAttestationDataRequest, PartialSignBeaconBlockRequest,
-    PartialSignBlockHeaderRequest, PartialSignPayloadAttestationRequest, PartialSignResponse,
-    PartialSignRootRequest, PartialSignSyncCommitteeRequest,
+    self as v2, Duty, ForkInfo, GetStatusRequest, PartialSignAttestationDataRequest,
+    PartialSignBeaconBlockRequest, PartialSignBlockHeaderRequest,
+    PartialSignPayloadAttestationRequest, PartialSignResponse, PartialSignRootRequest,
+    PartialSignSyncCommitteeRequest,
 };
-use signer_server::server::run;
+use signer_server::server::run_with_grpc_listener;
 use signer_server::ServerError;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -38,11 +39,6 @@ fn allow_insecure() {
         std::env::set_var("RVC_SIGNER_ALLOW_INSECURE", "true");
         std::env::set_var("RVC_ALLOW_INSECURE", "true");
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
-    listener.local_addr().expect("local_addr").port()
 }
 
 fn peer_ready_sample(metrics: &SignerMetrics, peer: &str) -> Option<i64> {
@@ -60,7 +56,8 @@ fn peer_ready_sample(metrics: &SignerMetrics, peer: &str) -> Option<i64> {
 struct Running {
     listen: SocketAddr,
     shutdown: CancellationToken,
-    handle: JoinHandle<Result<(), ServerError>>,
+    /// `None` after `Cluster::stop_node` joined it.
+    handle: Option<JoinHandle<Result<(), ServerError>>>,
 }
 
 fn node_config(
@@ -89,7 +86,7 @@ fn node_config(
         dvt_timeout_ms: 2_000,
         dvt_allowed_duties: DvtAllowedDuties::default(),
         http_enabled: false,
-        http_listen_address: format!("127.0.0.1:{}", free_port()),
+        http_listen_address: "127.0.0.1:0".to_string(),
         http_tls_mode: HttpTlsMode::Mtls,
         http_tls_cert: None,
         http_tls_key: None,
@@ -103,10 +100,23 @@ fn node_config(
         group_commit_batch_size: None,
         group_commit_wait_to_fill_ms: None,
         gloas_fork_epoch: u64::MAX,
-        metrics_address: format!("127.0.0.1:{}", free_port()),
+        metrics_address: "127.0.0.1:0".to_string(),
         enable_log_reload: false,
         allowed_client_cns: None,
         dvt_allowed_peers: Some(allow_list),
+    }
+}
+
+/// The test binds each listener first, so a TCP connect succeeds from the
+/// backlog before the node serves. Only a gRPC answer shows that it serves.
+async fn answers_get_status(listen: SocketAddr) {
+    loop {
+        if let Ok(mut client) = SignerServiceClient::connect(format!("http://{listen}")).await {
+            if client.get_status(GetStatusRequest {}).await.is_ok() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -114,20 +124,13 @@ async fn wait_serving(node: &mut Running) {
     let bound = Duration::from_secs(20);
     let listen = node.listen;
     tokio::select! {
-        joined = &mut node.handle => {
+        joined = node.handle.as_mut().expect("node is running") => {
             let result = joined.expect("run task panicked");
             panic!("startup exited before {listen} served: {result:?}");
         }
-        () = async {
-            loop {
-                if tokio::net::TcpStream::connect(listen).await.is_ok() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        } => {}
+        () = answers_get_status(listen) => {}
         () = tokio::time::sleep(bound) => {
-            panic!("gRPC listener {listen} was not accepting within {bound:?}");
+            panic!("gRPC listener {listen} did not answer GetStatus within {bound:?}");
         }
     }
 }
@@ -201,10 +204,14 @@ async fn start_cluster_with(allowed_duties: [DvtAllowedDuties; 3]) -> Cluster {
     )
     .unwrap();
 
+    let mut grpc_listeners = Vec::new();
+    for _ in 0..3 {
+        grpc_listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind gRPC"));
+    }
     let listens: Vec<SocketAddr> =
-        (0..3).map(|_| SocketAddr::from(([127, 0, 0, 1], free_port()))).collect();
+        grpc_listeners.iter().map(|l| l.local_addr().expect("gRPC local_addr")).collect();
     let mut nodes = Vec::new();
-    for (i, dir) in share_dirs.iter().enumerate() {
+    for ((i, dir), grpc) in share_dirs.iter().enumerate().zip(grpc_listeners) {
         let peers: Vec<String> = listens
             .iter()
             .enumerate()
@@ -225,8 +232,8 @@ async fn start_cluster_with(allowed_duties: [DvtAllowedDuties; 3]) -> Cluster {
         cfg.dvt_allowed_duties = allowed_duties[i].clone();
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
-        let handle = tokio::spawn(async move { run(cfg, token).await });
-        nodes.push(Running { listen: listens[i], shutdown, handle });
+        let handle = tokio::spawn(async move { run_with_grpc_listener(cfg, grpc, token).await });
+        nodes.push(Running { listen: listens[i], shutdown, handle: Some(handle) });
     }
     for node in &mut nodes {
         wait_serving(node).await;
@@ -244,22 +251,29 @@ impl Cluster {
         self.secret_key.sign(&root32(root)).to_bytes().to_vec()
     }
 
-    fn stop_node(&self, i: usize) {
-        self.nodes[i].shutdown.cancel();
+    /// Stops node `i` and waits until its `run` returned and closed its listener.
+    async fn stop_node(&mut self, i: usize) {
+        let node = &mut self.nodes[i];
+        node.shutdown.cancel();
+        join_stopped(node.handle.take().expect("node is running")).await;
     }
 
     async fn stop(self) {
         for node in &self.nodes {
             node.shutdown.cancel();
         }
-        for node in self.nodes {
-            let result = tokio::time::timeout(Duration::from_secs(5), node.handle)
-                .await
-                .expect("shutdown hung")
-                .expect("run task panicked");
-            assert!(result.is_ok(), "server failed after serving: {result:?}");
+        for handle in self.nodes.into_iter().filter_map(|node| node.handle) {
+            join_stopped(handle).await;
         }
     }
+}
+
+async fn join_stopped(handle: JoinHandle<Result<(), ServerError>>) {
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("shutdown hung")
+        .expect("run task panicked");
+    assert!(result.is_ok(), "server failed after serving: {result:?}");
 }
 
 #[tokio::test]
@@ -785,7 +799,7 @@ async fn a_peer_refuses_a_slashable_block() {
 
 #[tokio::test]
 async fn one_node_down_still_signs_and_two_do_not() {
-    let cluster = start_cluster().await;
+    let mut cluster = start_cluster().await;
     let mut c = cluster.client().await;
     let request = v2::SignSyncCommitteeMessageRequest {
         pubkey: cluster.loaded[0].aggregate_pubkey.to_vec(),
@@ -794,17 +808,12 @@ async fn one_node_down_still_signs_and_two_do_not() {
         beacon_block_root: vec![0x22; 32],
         fork_id: 4,
     };
-    cluster.stop_node(2);
+    cluster.stop_node(2).await;
     let signed = c.sign_sync_committee_message(request.clone()).await.expect("two of three nodes");
     let root = rvc_spec_vectors::spec_kat::KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT;
     assert_eq!(signed.into_inner().signature, cluster.signature(root));
 
-    cluster.stop_node(1);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while tokio::net::TcpStream::connect(cluster.listens[1]).await.is_ok() {
-        assert!(Instant::now() < deadline, "node 2 did not stop");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    cluster.stop_node(1).await;
     c.sign_sync_committee_message(request).await.expect_err("one node is below the threshold");
     cluster.stop().await;
 }

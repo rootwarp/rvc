@@ -17,8 +17,10 @@ use crypto::{EncryptionKdf, Keystore, SecretKey};
 use signer_server::backend::dvt::{PartialSignDuty, PeerRequestError, PeerRequester};
 use signer_server::config::{Backend, HttpTlsMode, ResolvedConfig};
 use signer_server::dvt::peer_client::{GrpcPeerRequester, PeerConnectInfo};
+use signer_server::proto::signer_v2::signer_service_client::SignerServiceClient;
 use signer_server::proto::signer_v2::ForkInfo;
-use signer_server::server::run;
+use signer_server::proto::signer_v2::GetStatusRequest;
+use signer_server::server::{run, run_with_grpc_listener};
 use signer_server::ServerError;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -28,16 +30,13 @@ use tokio_util::sync::CancellationToken;
 const CONNECT_TIMEOUT_MS: u64 = 200;
 const STARTUP_BOUND: Duration = Duration::from_secs(5);
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
-    listener.local_addr().expect("local_addr").port()
-}
-
-fn closed_peer() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("closed-peer bind");
-    let addr = listener.local_addr().expect("local_addr").to_string();
-    drop(listener);
-    addr
+/// A bound socket that never listens: the port stays reserved for the test,
+/// and a connect to it is refused. Keep the socket alive while it is in use.
+fn closed_peer() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("closed-peer socket");
+    socket.bind("127.0.0.1:0".parse().expect("loopback")).expect("closed-peer bind");
+    let addr = socket.local_addr().expect("local_addr").to_string();
+    (socket, addr)
 }
 
 /// Accepts TCP and never speaks. Startup must still serve; this does not
@@ -94,7 +93,7 @@ fn resolved(
     std::fs::create_dir(&data_dir).expect("data dir");
 
     ResolvedConfig {
-        listen_address: format!("127.0.0.1:{}", free_port()),
+        listen_address: "127.0.0.1:0".to_string(),
         keystore_dir,
         password_file: Some(password_file),
         backend: Backend::Dvt,
@@ -110,7 +109,7 @@ fn resolved(
         dvt_timeout_ms: CONNECT_TIMEOUT_MS,
         dvt_allowed_duties: Default::default(),
         http_enabled: false,
-        http_listen_address: format!("127.0.0.1:{}", free_port()),
+        http_listen_address: "127.0.0.1:0".to_string(),
         http_tls_mode: HttpTlsMode::Mtls,
         http_tls_cert: None,
         http_tls_key: None,
@@ -124,7 +123,7 @@ fn resolved(
         group_commit_batch_size: None,
         group_commit_wait_to_fill_ms: None,
         gloas_fork_epoch: u64::MAX,
-        metrics_address: format!("127.0.0.1:{}", free_port()),
+        metrics_address: "127.0.0.1:0".to_string(),
         enable_log_reload: false,
         allowed_client_cns: None,
         dvt_allowed_peers: allow,
@@ -138,28 +137,34 @@ fn allow_insecure() {
     }
 }
 
-async fn wait_accept(sock: SocketAddr) {
+/// The test binds the listener first, so a TCP connect succeeds from the
+/// backlog before the server serves. Only a gRPC answer shows that it serves.
+async fn answers_get_status(listen: SocketAddr) {
     loop {
-        if tokio::net::TcpStream::connect(sock).await.is_ok() {
-            return;
+        if let Ok(mut client) = SignerServiceClient::connect(format!("http://{listen}")).await {
+            if client.get_status(GetStatusRequest {}).await.is_ok() {
+                return;
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 async fn run_until_serving(resolved: ResolvedConfig) {
-    let listen: SocketAddr = resolved.listen_address.parse().expect("listen addr");
+    let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind gRPC");
+    let listen = grpc.local_addr().expect("gRPC local_addr");
     let shutdown = CancellationToken::new();
     let shutdown_task = shutdown.clone();
-    let mut handle = tokio::spawn(async move { run(resolved, shutdown_task).await });
+    let mut handle =
+        tokio::spawn(async move { run_with_grpc_listener(resolved, grpc, shutdown_task).await });
     tokio::select! {
         joined = &mut handle => {
             let result = joined.expect("run task panicked");
             panic!("startup exited before the gRPC listener served: {result:?}");
         }
-        () = wait_accept(listen) => {}
+        () = answers_get_status(listen) => {}
         () = tokio::time::sleep(STARTUP_BOUND) => {
-            panic!("gRPC listener {listen} was not accepting within {STARTUP_BOUND:?}");
+            panic!("gRPC listener {listen} did not answer GetStatus within {STARTUP_BOUND:?}");
         }
     };
     shutdown.cancel();
@@ -196,7 +201,9 @@ fn with_tls(mut resolved: ResolvedConfig, dir: &Path) -> ResolvedConfig {
 async fn unreachable_peer_does_not_block_serving() {
     allow_insecure();
     let tmp = TempDir::new().unwrap();
-    let peers = vec![closed_peer(), closed_peer()];
+    let (_closed_a, peer_a) = closed_peer();
+    let (_closed_b, peer_b) = closed_peer();
+    let peers = vec![peer_a, peer_b];
     let allow = allow_list(
         tmp.path(),
         r#"
@@ -241,7 +248,7 @@ where
 fn unreachable_peer_logs_warn_not_error() {
     allow_insecure();
     let tmp = TempDir::new().unwrap();
-    let peer = closed_peer();
+    let (_closed, peer) = closed_peer();
     let allow = allow_list(
         tmp.path(),
         r#"

@@ -9,6 +9,12 @@ use std::time::Duration;
 
 use tonic::transport::Server;
 
+/// `TCP_NODELAY` on each accepted gRPC socket.
+pub(crate) const TCP_NODELAY: bool = true;
+
+/// TCP keepalive on each accepted gRPC socket.
+pub(crate) const TCP_KEEPALIVE: Option<Duration> = Some(Duration::from_secs(60));
+
 /// Returns a Tonic [`Server`] builder pre-configured with hardening parameters
 /// recommended by research/05 §"Recommended values" for a security-sensitive
 /// signing RPC:
@@ -44,7 +50,8 @@ pub fn hardened_server_builder() -> Server {
         .concurrency_limit_per_connection(32)
         .max_concurrent_streams(Some(64))
         .timeout(Duration::from_secs(10))
-        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .tcp_nodelay(TCP_NODELAY)
+        .tcp_keepalive(TCP_KEEPALIVE)
         .http2_keepalive_interval(Some(Duration::from_secs(60)))
         .http2_keepalive_timeout(Some(Duration::from_secs(20)))
 }

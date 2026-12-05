@@ -18,6 +18,9 @@ path = "src/lib.rs"
 default = []
 # Enables PeerSignerService client stubs (DVT dial-out) via the shared proto crate.
 dvt = ["vsss-rs", "bls12_381_plus", "rand", "signer-proto/client", "signer-registry/dvt"]
+# Exposes `server::run_with_grpc_listener` for tests that bind the gRPC
+# listener first. Do not enable on production binary dependency lines.
+test-utils = []
 
 [dependencies]
 async-trait.workspace = true
@@ -100,6 +103,8 @@ rand = { workspace = true, optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+# Feature-unify `test-utils` so integration tests see `run_with_grpc_listener`.
+rvc-signer-server = { path = ".", features = ["test-utils"] }
 async-trait.workspace = true
 hex.workspace = true
 reqwest.workspace = true

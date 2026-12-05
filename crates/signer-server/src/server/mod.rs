@@ -221,11 +221,53 @@ pub async fn run(
     resolved: crate::config::ResolvedConfig,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), ServerError> {
+    run_on(resolved, None, shutdown).await
+}
+
+/// Run the signer server like [`run`], but serve gRPC on `grpc_listener`.
+///
+/// The server does not bind `listen_address`. It sets `listen_address` to the
+/// local address of `grpc_listener`, thus the insecure loopback gate and the
+/// logs use the address that is bound. A caller that binds port 0 knows the
+/// address before startup, and no other process can take the port before the
+/// server serves.
+///
+/// Only with the `test-utils` feature: no production binary calls it.
+///
+/// ```rust,no_run
+/// # async fn example(
+/// #     resolved: signer_server::config::ResolvedConfig,
+/// # ) -> Result<(), signer_server::ServerError> {
+/// let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+/// let peer_address = listener.local_addr()?;
+/// // Give `peer_address` to the other nodes before this node starts.
+/// let shutdown = tokio_util::sync::CancellationToken::new();
+/// signer_server::server::run_with_grpc_listener(resolved, listener, shutdown).await
+/// # }
+/// ```
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn run_with_grpc_listener(
+    mut resolved: crate::config::ResolvedConfig,
+    grpc_listener: tokio::net::TcpListener,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<(), ServerError> {
+    let local = grpc_listener
+        .local_addr()
+        .map_err(|e| ServerError::bind(format!("gRPC listener address: {e}")))?;
+    resolved.listen_address = local.to_string();
+    run_on(resolved, Some(grpc_listener), shutdown).await
+}
+
+async fn run_on(
+    resolved: crate::config::ResolvedConfig,
+    grpc_listener: Option<tokio::net::TcpListener>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<(), ServerError> {
     let deadline = active_shutdown_deadline();
     let mut children = Children::default();
     let parent = shutdown.clone();
     let mut work = Box::pin(async {
-        let result = run_inner(&mut children, resolved, shutdown).await;
+        let result = run_inner(&mut children, resolved, grpc_listener, shutdown).await;
         // Bound joins on every exit path (cancel, success, and run_inner Err).
         let joined = match tokio::time::timeout(deadline, children.shutdown()).await {
             Ok(joined) => joined,
@@ -297,6 +339,7 @@ fn combine_shutdown(
 async fn run_inner(
     children: &mut Children,
     resolved: crate::config::ResolvedConfig,
+    grpc_listener: Option<tokio::net::TcpListener>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), ServerError> {
     // Install the rustls crypto provider before any TLS work. Idempotent and
@@ -533,6 +576,7 @@ async fn run_inner(
     serve_until_shutdown(
         built_grpc.router,
         built_grpc.listen_addr,
+        grpc_listener,
         shutdown,
         children.http_shutdown.clone(),
     )
@@ -543,6 +587,9 @@ async fn run_inner(
 
 /// Stop HTTP accepts, then drain gRPC.
 ///
+/// gRPC serves on `grpc_listener` when the caller bound one; otherwise tonic
+/// binds `listen_addr`.
+///
 /// `http_shutdown` is cancelled when `shutdown` fires, and only then is the
 /// gRPC drain signal cancelled. The HTTP accept loop stops new TCP accepts and
 /// each open connection's hyper graceful shutdown disables keep-alive, so a
@@ -552,14 +599,29 @@ async fn run_inner(
 async fn serve_until_shutdown(
     router: tonic::transport::server::Router,
     listen_addr: std::net::SocketAddr,
+    grpc_listener: Option<tokio::net::TcpListener>,
     shutdown: tokio_util::sync::CancellationToken,
     http_shutdown: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<(), ServerError> {
     let grpc_shutdown = tokio_util::sync::CancellationToken::new();
     let grpc_stop = grpc_shutdown.clone();
-    let mut serve = Box::pin(router.serve_with_shutdown(listen_addr, async move {
+    let drain_signal = async move {
         grpc_shutdown.cancelled().await;
-    }));
+    };
+    let mut serve: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), tonic::transport::Error>> + Send>,
+    > = match grpc_listener {
+        None => Box::pin(router.serve_with_shutdown(listen_addr, drain_signal)),
+        Some(listener) => {
+            let incoming = tonic::transport::server::TcpIncoming::from_listener(
+                listener,
+                crate::grpc_tls::server_builder::TCP_NODELAY,
+                crate::grpc_tls::server_builder::TCP_KEEPALIVE,
+            )
+            .map_err(|e| ServerError::bind(e.to_string()))?;
+            Box::pin(router.serve_with_incoming_shutdown(incoming, drain_signal))
+        }
+    };
 
     tokio::select! {
         biased;
@@ -852,19 +914,12 @@ mod tests {
         resolved.disable_slashing_protection = false;
     }
 
-    /// Slashing off, metrics and gRPC on port 0, HTTP left disabled.
+    /// Slashing off, HTTP left disabled.
     fn live_resolved(tmp: &TempDir) -> ResolvedConfig {
         let mut resolved = base_resolved(tmp);
-        resolved.listen_address = "127.0.0.1:0".to_string();
-        resolved.metrics_address = "127.0.0.1:0".to_string();
         resolved.disable_slashing_protection = true;
         resolved.init_slashing_db = false;
         resolved
-    }
-
-    fn free_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-        listener.local_addr().expect("local_addr").port()
     }
 
     fn create_keystore(dir: &std::path::Path, password: &str) {
@@ -897,11 +952,9 @@ mod tests {
         std::fs::write(&password_file, password).unwrap();
         let data_dir = tmp.path().join("data");
         std::fs::create_dir(&data_dir).unwrap();
-        let listen = free_port();
-        let metrics = free_port();
 
         ResolvedConfig {
-            listen_address: format!("127.0.0.1:{listen}"),
+            listen_address: "127.0.0.1:0".to_string(),
             keystore_dir,
             password_file: Some(password_file),
             backend: Backend::Basic,
@@ -931,7 +984,7 @@ mod tests {
             group_commit_batch_size: None,
             group_commit_wait_to_fill_ms: None,
             gloas_fork_epoch: u64::MAX,
-            metrics_address: format!("127.0.0.1:{metrics}"),
+            metrics_address: "127.0.0.1:0".to_string(),
             enable_log_reload: false,
             allowed_client_cns: None,
             #[cfg(feature = "dvt")]
@@ -1699,5 +1752,176 @@ mod tests {
         expect_abort_finished("reloader", &snap.reloader).await;
         expect_abort_finished("metrics", &snap.metrics).await;
         expect_abort_finished("http", &snap.http).await;
+    }
+
+    /// One `GetStatus` call on `endpoint`, bounded by `HANG_GUARD`.
+    async fn status_once(
+        endpoint: &tonic::transport::Endpoint,
+    ) -> Option<crate::proto::signer_v2::GetStatusResponse> {
+        use crate::proto::signer_v2::signer_service_client::SignerServiceClient;
+        let call = async {
+            let channel = endpoint.connect().await.ok()?;
+            let request = crate::proto::signer_v2::GetStatusRequest {};
+            let response = SignerServiceClient::new(channel).get_status(request).await.ok()?;
+            Some(response.into_inner())
+        };
+        tokio::time::timeout(HANG_GUARD, call).await.ok().flatten()
+    }
+
+    /// Retries until the server answers, so a startup failure is reported by
+    /// the caller's `run` branch and not by a reset connection.
+    async fn get_status(addr: std::net::SocketAddr) -> crate::proto::signer_v2::GetStatusResponse {
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .expect("plaintext endpoint");
+        loop {
+            if let Some(status) = status_once(&endpoint).await {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// gRPC serves on the caller's listener. `listen_address` is a TEST-NET
+    /// address that is neither bindable nor loopback, so a bind of it or an
+    /// insecure gate that reads it fails startup.
+    #[tokio::test]
+    async fn run_with_grpc_listener_serves_on_the_given_listener() {
+        let _g = env_lock();
+        let _env = InsecureEnv::enable();
+        let tmp = TempDir::new().unwrap();
+        let mut resolved = live_resolved(&tmp);
+        resolved.listen_address = "192.0.2.1:9".to_string();
+        let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind gRPC");
+        let addr = grpc.local_addr().expect("gRPC local_addr");
+
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let mut handle =
+            tokio::spawn(async move { run_with_grpc_listener(resolved, grpc, token).await });
+        let status = tokio::select! {
+            joined = &mut handle => {
+                panic!("run exited before it served: {:?}", joined.expect("run task panicked"))
+            }
+            status = tokio::time::timeout(HANG_GUARD, get_status(addr)) => {
+                status.expect("GetStatus hung")
+            }
+        };
+        assert!(status.ready, "GetStatus on the given listener: {status:?}");
+
+        shutdown.cancel();
+        let result = tokio::time::timeout(HANG_GUARD, handle)
+            .await
+            .expect("shutdown hung")
+            .expect("run task panicked");
+        assert!(result.is_ok(), "run must stop cleanly: {result:?}");
+    }
+
+    /// mTLS stays on for the caller's listener. The insecure opt-in is set and
+    /// the listener is loopback, so only the TLS material keeps plaintext out.
+    #[tokio::test]
+    async fn run_with_grpc_listener_serves_mtls_on_the_given_listener() {
+        let _g = env_lock();
+        let _env = InsecureEnv::enable();
+        crate::http_api::tls_config::install_crypto_provider();
+        let tmp = TempDir::new().unwrap();
+        let pki = rvc_test_support::TestPki::generate(rvc_test_support::TestPkiParams {
+            ca_name: "rvc-signer-ca".to_string(),
+            server_sans: vec!["localhost".to_string()],
+            client_name: "rvc-client".to_string(),
+        });
+        let server_dir = tmp.path().join("server-pem");
+        let client_dir = tmp.path().join("client-pem");
+        std::fs::create_dir(&server_dir).unwrap();
+        std::fs::create_dir(&client_dir).unwrap();
+        let server_pem = pki.write_server_pem(&server_dir);
+        let client_pem = pki.write_client_pem(&client_dir);
+        let mut resolved = live_resolved(&tmp);
+        resolved.tls_cert = Some(server_pem.cert);
+        resolved.tls_key = Some(server_pem.key);
+        resolved.tls_ca_cert = Some(server_pem.ca_cert);
+        resolved.insecure = false;
+        let client_tls =
+            crate::grpc_tls::TlsConfig::new(client_pem.cert, client_pem.key, client_pem.ca_cert)
+                .to_client_tls_config()
+                .expect("client TLS config")
+                .domain_name("localhost");
+        let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind gRPC");
+        let addr = grpc.local_addr().expect("gRPC local_addr");
+        let mtls = tonic::transport::Endpoint::from_shared(format!("https://{addr}"))
+            .expect("mTLS endpoint")
+            .tls_config(client_tls)
+            .expect("mTLS endpoint TLS");
+        let plaintext = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .expect("plaintext endpoint");
+
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let mut handle =
+            tokio::spawn(async move { run_with_grpc_listener(resolved, grpc, token).await });
+        let first_answer = async {
+            loop {
+                if let Some(status) = status_once(&mtls).await {
+                    return ("mTLS", status);
+                }
+                if let Some(status) = status_once(&plaintext).await {
+                    return ("plaintext", status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (transport, status) = tokio::select! {
+            joined = &mut handle => {
+                panic!("run exited before it served: {:?}", joined.expect("run task panicked"))
+            }
+            answer = tokio::time::timeout(HANG_GUARD, first_answer) => {
+                answer.expect("no transport answered GetStatus")
+            }
+        };
+        assert_eq!(transport, "mTLS", "the given listener must serve mTLS only: {status:?}");
+        assert!(status.ready, "GetStatus over mTLS: {status:?}");
+        let plaintext_status = status_once(&plaintext).await;
+        assert!(
+            plaintext_status.is_none(),
+            "plaintext GetStatus must fail on an mTLS listener: {plaintext_status:?}"
+        );
+
+        shutdown.cancel();
+        let result = tokio::time::timeout(HANG_GUARD, handle)
+            .await
+            .expect("shutdown hung")
+            .expect("run task panicked");
+        assert!(result.is_ok(), "run must stop cleanly: {result:?}");
+    }
+
+    /// H-9: `--insecure` is refused on a non-loopback listener, although
+    /// `listen_address` is loopback. The socket is bound and never listens,
+    /// so nothing accepts on a public interface. The token is cancelled
+    /// first: a startup that passes the gate returns `Ok` at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_grpc_listener_refuses_insecure_on_a_non_loopback_listener() {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let _g = env_lock();
+        let _env = InsecureEnv::enable();
+        let tmp = TempDir::new().unwrap();
+        let resolved = live_resolved(&tmp);
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.bind("0.0.0.0:0".parse().expect("unspecified")).expect("bind 0.0.0.0");
+        // SAFETY: `into_raw_fd` gives up ownership of a valid open socket, and
+        // the std listener becomes its only owner.
+        let bound = unsafe { std::net::TcpListener::from_raw_fd(socket.into_raw_fd()) };
+        bound.set_nonblocking(true).expect("nonblocking");
+        let grpc = tokio::net::TcpListener::from_std(bound).expect("tokio listener");
+        assert!(!grpc.local_addr().expect("local_addr").ip().is_loopback());
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let result =
+            tokio::time::timeout(HANG_GUARD, run_with_grpc_listener(resolved, grpc, shutdown))
+                .await
+                .expect("run hung");
+        let err = result.expect_err("--insecure on a non-loopback listener must fail startup");
+        assert!(matches!(err, ServerError::Config(_)), "expected Config, got {err:?}");
+        assert!(err.to_string().contains("loopback"), "H-9 gate message, got {err}");
     }
 }

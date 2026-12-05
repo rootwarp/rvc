@@ -4575,6 +4575,7 @@ dependencies = [
  "rvc-signer",
  "rvc-signer-proto",
  "rvc-signer-registry",
+ "rvc-signer-server",
  "rvc-slashing",
  "rvc-spec-vectors",
  "rvc-telemetry",
