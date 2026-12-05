@@ -979,16 +979,17 @@ impl DutyManagementService {
     }
 }
 
-/// A point in [`DutyManagementService::prepare_proposers`] where a test can
-/// change the index registry.
+/// This enum defines the points in [`DutyManagementService::prepare_proposers`]
+/// where a test can change the index registry.
 #[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparePoint {
-    /// Before the read lock that captures the token and the indices.
+    /// The hook runs before the read lock captures the token and the indices.
     BeforeSnapshot,
-    /// After that read lock ends, before the token check before the POST.
+    /// The hook runs after the read lock ends and before the token check that
+    /// precedes the POST.
     AfterSnapshot,
-    /// After the token check that follows a successful POST.
+    /// The hook runs after the token check that follows a successful POST.
     AfterPostCheck,
 }
 
@@ -1052,7 +1053,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Runs the hook that [`arm_prepare_hook`] set on this thread, if one is set.
+/// This function runs the hook that [`arm_prepare_hook`] sets on this thread,
+/// if a hook is set.
 #[cfg(test)]
 fn reach_prepare_point(point: PreparePoint) {
     PREPARE_HOOK.with(|slot| {
@@ -1062,14 +1064,16 @@ fn reach_prepare_point(point: PreparePoint) {
     });
 }
 
-/// Runs `hook` at each [`PreparePoint`] on this thread until the guard drops.
+/// This function runs `hook` at each [`PreparePoint`] on this thread until the
+/// guard drops.
 #[cfg(test)]
 pub(crate) fn arm_prepare_hook(hook: impl FnMut(PreparePoint) + 'static) -> PrepareHookGuard {
     PREPARE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     PrepareHookGuard
 }
 
-/// Removes the prepare hook when it drops, also after a failed assertion.
+/// The guard removes the prepare hook when it drops, including after a failed
+/// assertion.
 #[cfg(test)]
 pub(crate) struct PrepareHookGuard;
 

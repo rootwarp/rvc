@@ -2884,9 +2884,11 @@ mod tests {
         assert!(signer.sign_calls.lock().is_empty());
     }
 
-    /// RSA B1: the first POST rejects the entry at index 1. The broadcast
-    /// must keep the accepted entry and return an error. The retry must send
-    /// only the rejected entry.
+    /// RSA B1 requires these results:
+    ///
+    /// - The first POST rejects the entry at index 1.
+    /// - The broadcast keeps the accepted entry and returns an error.
+    /// - The retry sends only the rejected entry.
     #[tokio::test]
     async fn test_broadcast_builder_preferences_400_keeps_accepted_entries() {
         let pk = gen_pubkey_bytes();
@@ -2948,9 +2950,12 @@ mod tests {
         ]
     }
 
-    /// RSA B2: a proposer-preferences signature error must give an error
-    /// and keep the unsigned entry pending. The POST must carry only the
-    /// signed entries. The retry must sign and send only the unsigned entries.
+    /// RSA B2 requires these results:
+    ///
+    /// - A proposer signature error keeps the unsigned entry pending and
+    ///   returns an error.
+    /// - The POST carries only the signed entries.
+    /// - The retry signs and sends only the unsigned entries.
     #[tokio::test]
     async fn test_broadcast_proposer_preferences_signature_error_keeps_the_entry_pending() {
         let pk = gen_pubkey_bytes();
@@ -3000,10 +3005,12 @@ mod tests {
         }
     }
 
-    /// RSA B2: a builder-request-auth signature error must give an error and
-    /// keep the unsigned entry pending. The key has one builder URL. The
-    /// POST must carry only the signed entries. The retry must sign and send
-    /// only the unsigned entries.
+    /// The key has one builder URL. RSA B2 requires these results:
+    ///
+    /// - An auth signature error keeps the unsigned entry pending and returns
+    ///   an error.
+    /// - The POST carries only the signed entries.
+    /// - The retry signs and sends only the unsigned entries.
     #[tokio::test]
     async fn test_broadcast_builder_preferences_signature_error_keeps_the_entry_pending() {
         let pk = gen_pubkey_bytes();
@@ -3445,8 +3452,12 @@ mod tests {
     /// - A beacon client that supplies only a revoked admission.
     /// - One key and one Gloas proposal.
     ///
-    /// The call must return `Ok` and log one warning. It must not call the
-    /// signer, and it must not send a POST.
+    /// The call must give these results:
+    ///
+    /// - The call returns `Ok`.
+    /// - The call emits one warning.
+    /// - The call does not ask the signer for a signature.
+    /// - The call sends no POST.
     #[tokio::test]
     async fn broadcast_proposer_preferences_without_admission_signs_and_sends_nothing() {
         let bn = Arc::new(MockBn::new().with_admission(tracked_admission(false)));
@@ -3475,8 +3486,12 @@ mod tests {
     /// - A beacon client that supplies only a revoked admission.
     /// - One key with one builder URL, and one Gloas proposal.
     ///
-    /// The call must return `Ok` and log one warning. It must not call the
-    /// signer, and it must not send a POST.
+    /// The call must give these results:
+    ///
+    /// - The call returns `Ok`.
+    /// - The call emits one warning.
+    /// - The call does not ask the signer for a signature.
+    /// - The call sends no POST.
     #[tokio::test]
     async fn broadcast_builder_preferences_without_admission_signs_and_sends_nothing() {
         let bn = Arc::new(MockBn::new().with_admission(tracked_admission(false)));
@@ -3505,8 +3520,11 @@ mod tests {
     ///
     /// 1. The admission holds. The first call signs the auth and sends it.
     /// 2. The test revokes the admission and changes the dependent root of
-    ///    the proposal. The second call must return `Ok` and log one
-    ///    warning. It must not call the signer, and it must not send a POST.
+    ///    the proposal. The second call must give these results:
+    ///    - The call returns `Ok`.
+    ///    - The call emits one warning.
+    ///    - The call does not ask the signer for a signature.
+    ///    - The call sends no POST.
     #[tokio::test]
     async fn broadcast_builder_preferences_without_admission_sends_no_cached_auth() {
         let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));

@@ -693,6 +693,9 @@ impl EpochBoundaryRunner {
                 self.timeouts.duty_fetch.as_secs()
             );
         }
+        // The cache reads below are outside the `duty_fetch` bound. Under
+        // lock contention, they can wait longer than the bound. No writer
+        // holds a cache lock across a beacon-node call.
         for epoch in epochs {
             if !self.duty_tracker.is_epoch_cached(epoch).await
                 || !self.duty_tracker.is_proposer_epoch_cached(epoch).await
@@ -1903,6 +1906,8 @@ mod tests {
         }
         f.failing_attester.lock().extend([(1, 2), (2, 1)]);
         let attester_seeded = f.mock.get_attester_duties_calls().len();
+        let warns = Warns::default();
+        let _guard = warns.install();
 
         f.runner.run_pending(32).await;
 
@@ -1913,6 +1918,25 @@ mod tests {
         );
         assert!(f.duty_tracker.is_epoch_cached(2).await);
         assert!(f.subscription_slots.lock().is_empty(), "E is still uncached");
+        assert_eq!(
+            warn_fields(&warns, ATTESTER_FETCH_FAILED),
+            [format!("epoch=1 error={FAILED_FETCH}")],
+            "DutyFetch must log one warning for its failed attester request of E."
+        );
+    }
+
+    const ATTESTER_FETCH_FAILED: &str = "Epoch boundary attester duty fetch failed";
+    const PROPOSER_FETCH_FAILED: &str = "Epoch boundary proposer duty fetch failed";
+    /// The `error` field of a failed fetch: the 503 of [`unavailable`].
+    const FAILED_FETCH: &str = "Beacon client error: Beacon node returned error: 503 - unavailable";
+
+    /// All fields of each warning with `message`, in order.
+    fn warn_fields(warns: &Warns, message: &str) -> Vec<String> {
+        warns
+            .lines()
+            .iter()
+            .filter_map(|line| Some(line.strip_prefix(message)?.trim_start().to_string()))
+            .collect()
     }
 
     /// A failed proposer fetch does not stop the next fetch either. ReorgCheck's
@@ -1929,6 +1953,8 @@ mod tests {
         f.duty_tracker.clear_epoch_cache(2).await;
         f.failing_attester.lock().insert(2, 1);
         failing_proposer.lock().extend([(1, 2), (2, 1)]);
+        let warns = Warns::default();
+        let _guard = warns.install();
         let seeded = f.mock.call_stamps().len();
         let attester_seeded = f.mock.get_attester_duties_calls().len();
         let proposer_seeded = f.mock.get_proposer_duties_calls().len();
@@ -1945,6 +1971,59 @@ mod tests {
         assert!(!f.duty_tracker.is_proposer_epoch_cached(1).await, "both E requests failed");
         assert!(f.duty_tracker.is_proposer_epoch_cached(2).await);
         assert_eq!(*f.subscription_slots.lock(), slots(&[&["65"], &["33"]]));
+        assert_eq!(
+            warn_fields(&warns, PROPOSER_FETCH_FAILED),
+            [format!("epoch=1 error={FAILED_FETCH}")],
+            "DutyFetch must log one warning for its failed proposer request of E."
+        );
+    }
+
+    /// The local key has no validator index, and the attester endpoint fails
+    /// on each request. The subscription step waits for the attester duties,
+    /// so each wake runs DutyFetch again. The requests must stay bounded:
+    ///
+    /// - The first wake requests the attester duties of E and E+1 two times,
+    ///   one time for ReorgCheck and one time for DutyFetch.
+    /// - Each later wake requests the attester duties of E and E+1 one time,
+    ///   for DutyFetch. ReorgCheck is done.
+    /// - Each request carries an empty index list.
+    /// - After each wake, the subscription step is `NotReady` and not done,
+    ///   and the step sends no subscription.
+    /// - The key has no index, thus PrepareProposers is `NotReady` and not
+    ///   done after each wake too. The test asserts this state on purpose.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_node_with_no_index_gets_bounded_attester_requests_per_wake() {
+        use BoundaryStep::{CommitteeSubscriptions, PrepareProposers};
+        let f = fixture_seeded(proposer_duties_at(ROOT_A), SecretKey::generate(), false, &[]).await;
+        *f.index_source.registry.write() = PubkeyIndexRegistry::default();
+        f.failing_attester.lock().extend([(1, usize::MAX), (2, usize::MAX)]);
+        let requests = |epochs: &[u64]| -> Vec<(u64, Vec<String>)> {
+            epochs.iter().map(|&epoch| (epoch, Vec::new())).collect()
+        };
+        let not_ready = (Some(StepOutcome::NotReady), false);
+
+        for (slot, epochs) in [(32, &[1, 2, 1, 2][..]), (33, &[1, 2]), (34, &[1, 2]), (35, &[1, 2])]
+        {
+            let seeded = f.mock.get_attester_duties_calls().len();
+            f.runner.run_pending(slot).await;
+            assert_eq!(
+                f.mock.get_attester_duties_calls()[seeded..],
+                requests(epochs),
+                "Slot {slot}: the wake must request E and E+1 for each step that runs, with no \
+                 index. ReorgCheck runs only at slot 32."
+            );
+            assert_eq!(
+                step_state(&f.runner, CommitteeSubscriptions),
+                not_ready,
+                "Slot {slot}: the subscription step must wait for the attester duties."
+            );
+            assert_eq!(
+                step_state(&f.runner, PrepareProposers),
+                not_ready,
+                "Slot {slot}: the key has no index, so PrepareProposers must wait."
+            );
+        }
+        assert!(f.subscription_slots.lock().is_empty(), "The step must send no subscription.");
     }
 
     /// DutyFetch is `Done` only when all four entries, the attester and
@@ -2348,6 +2427,13 @@ mod tests {
             .with_method_delay(MockMethod::GetAttesterDuties, Duration::from_secs(3_600));
         let f = fixture_seeded(held, SecretKey::generate(), false, &[]).await;
         let duty_fetch = create_test_config().timeouts.duty_fetch;
+        let warns = Warns::default();
+        let _guard = warns.install();
+        let timed_out = || {
+            let message =
+                format!("Epoch boundary duty fetch timed out after {}s", duty_fetch.as_secs());
+            warn_fields(&warns, &message)
+        };
         let attester_stamps = || -> Vec<tokio::time::Instant> {
             f.mock
                 .call_stamps()
@@ -2373,6 +2459,7 @@ mod tests {
         );
         assert!(f.subscription_slots.lock().is_empty());
         assert!(f.runner.has_pending(33), "the subscription step stays pending");
+        assert_eq!(timed_out(), ["epoch=1"], "DutyFetch must log one timeout warning.");
 
         let start = tokio::time::Instant::now();
         f.runner.run_pending(33).await;
@@ -2389,6 +2476,7 @@ mod tests {
         );
         assert!(f.subscription_slots.lock().is_empty());
         assert!(f.runner.has_pending(34));
+        assert_eq!(timed_out(), ["epoch=1", "epoch=1"], "The retry must log one more warning.");
     }
 
     /// The one `timeouts.duty_fetch` bound covers the proposer fetches too.
@@ -2424,6 +2512,10 @@ mod tests {
     /// DutyFetch calls the tracker directly. Eviction, PTC duties and the
     /// next-period sync prefetch stay with the slot loop's warm-up, so
     /// `maybe_prefetch_next_sync_period` keeps its single-task invariant.
+    ///
+    /// This test scans the source text. It does not find a call through a
+    /// wrapper function, for example a helper that calls
+    /// `fetch_epoch_duties`.
     #[test]
     fn duty_fetch_does_not_call_fetch_epoch_duties() {
         let source = include_str!("epoch_boundary.rs");
@@ -5211,7 +5303,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, ProposerPreferences),
             (Some(StepOutcome::Failed), false),
-            "The builder POST failed, so the step must be failed and pending."
+            "The builder POST failed, so the runner must mark the step Failed. The step must \
+             remain pending."
         );
         assert_eq!(
             preference_slots(&f.mock),
@@ -5413,7 +5506,8 @@ mod tests {
             assert_eq!(
                 step_state(&f.runner, ProposerPreferences),
                 (Some(StepOutcome::Failed), false),
-                "{arm}: The proposer POST failed, so the step must be failed and pending."
+                "{arm}: The proposer POST failed, so the runner must mark the step Failed. The \
+                 step must remain pending."
             );
             if builder_failures == 1 {
                 let failed = "Epoch preferences broadcast failed";
@@ -5490,7 +5584,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, ProposerPreferences),
             (Some(StepOutcome::Failed), false),
-            "The beacon node rejected an entry, so the step must be failed and pending."
+            "The beacon node rejected an entry, so the runner must mark the step Failed. The step \
+             must remain pending."
         );
 
         f.runner.run_pending(first + 1).await;
@@ -5544,7 +5639,8 @@ mod tests {
             assert_eq!(
                 step_state(&f.runner, ProposerPreferences),
                 (Some(StepOutcome::Failed), false),
-                "{arm}: A signature failed, so the step must be failed and pending."
+                "{arm}: A signature failed, so the runner must mark the step Failed. The step \
+                 must remain pending."
             );
 
             f.runner.run_pending(first + 1).await;
@@ -5599,7 +5695,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, ProposerPreferences),
             (Some(StepOutcome::Failed), false),
-            "With no admitted node, the step must be failed and pending."
+            "With no admitted node, the runner must mark the step Failed. The step must remain \
+             pending."
         );
         assert_eq!(
             warns.lines(),
@@ -5687,9 +5784,12 @@ mod tests {
     /// - The step sends no preference.
     /// - The step has the `Failed` state and remains pending.
     ///
-    /// The next pass must fetch the proposer duties of E and E+1 again. It
-    /// must sign and send the preference under a new admission, and it must
-    /// finish the step.
+    /// The next pass must give these results:
+    ///
+    /// - The pass fetches the proposer duties of E and E+1 again.
+    /// - The pass signs the preference under a new admission.
+    /// - The pass sends the preference.
+    /// - The pass finishes the step.
     #[tokio::test(flavor = "current_thread")]
     async fn preferences_revoked_after_the_duty_read_are_not_signed() {
         use BoundaryStep::ProposerPreferences;
@@ -5731,7 +5831,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, ProposerPreferences),
             (Some(StepOutcome::Failed), false),
-            "After the revocation, the step must be failed and pending."
+            "After the revocation, the runner must mark the step Failed. The step must remain \
+             pending."
         );
 
         let fetched = f.mock.get_proposer_duties_calls().len();
@@ -5819,7 +5920,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, ProposerPreferences),
             (Some(StepOutcome::Failed), false),
-            "After the revocation, the step must be failed and pending."
+            "After the revocation, the runner must mark the step Failed. The step must remain \
+             pending."
         );
     }
 
@@ -5854,7 +5956,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, CommitteeSubscriptions),
             (Some(StepOutcome::Failed), false),
-            "After the revocation, the subscription step must be failed and pending."
+            "After the revocation, the runner must mark the subscription step Failed. The \
+             subscription step must remain pending."
         );
 
         f.runner.run_pending(33).await;
@@ -5948,7 +6051,8 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, CommitteeSubscriptions),
             (Some(StepOutcome::Failed), false),
-            "After the revocation, the subscription step must be failed and pending."
+            "After the revocation, the runner must mark the subscription step Failed. The \
+             subscription step must remain pending."
         );
 
         f.runner.run_pending(33).await;
@@ -6403,7 +6507,7 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, CommitteeSubscriptions),
             (Some(StepOutcome::Failed), false),
-            "After the 503, the step must be failed and pending."
+            "After the 503, the runner must mark the step Failed. The step must remain pending."
         );
         assert_eq!(
             subscribed_epochs(&f.runner),
@@ -6614,7 +6718,7 @@ mod tests {
         assert_eq!(
             step_state(&f.runner, SyncCommitteeSubscriptions),
             (Some(StepOutcome::Failed), false),
-            "After the 503, the step must be failed and pending."
+            "After the 503, the runner must mark the step Failed. The step must remain pending."
         );
 
         f.runner.run_pending(33).await;

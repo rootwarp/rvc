@@ -5705,8 +5705,9 @@ mod tests {
     /// already. The test requires these results:
     ///
     /// - Each open descriptor has the `O_NONBLOCK` status flag.
-    /// - The create mode returns `AlreadyExists` for the record, a hard link
-    ///   to it, and a symlink to it.
+    /// - The create mode returns `AlreadyExists` for the record.
+    /// - The create mode returns `AlreadyExists` for a hard link to the record.
+    /// - The create mode returns `AlreadyExists` for a symlink to the record.
     /// - The open of the record does not follow a leaf symlink.
     /// - The bytes of the record do not change.
     #[cfg(unix)]
