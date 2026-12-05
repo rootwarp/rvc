@@ -83,6 +83,11 @@ impl TrackerOutcome {
     fn marks_incapable(self) -> bool {
         matches!(self, Self::Unsupported | Self::UnrecognisedFork)
     }
+
+    /// `false` for [`Self::Rejected`]: applying it changes no tracker.
+    pub(crate) fn changes_health(self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
 }
 
 /// Operations whose endpoint a beacon node may not serve (#1061).
@@ -563,7 +568,8 @@ pub struct BnManager {
     sync_polled: Arc<tokio::sync::Notify>,
 }
 
-/// Apply health-tracker updates. Each call takes the write lock once.
+/// Apply health-tracker updates. Each call takes the write lock once. A call
+/// with only [`TrackerOutcome::Rejected`] does not take it.
 ///
 /// Sequential strategies flush per attempt so cancellation cannot drop
 /// earlier failures. Best-of, its drain, and the proposal fallback queue
@@ -579,7 +585,7 @@ pub(crate) async fn record_outcomes(
     op_name: &str,
     outcomes: &[(usize, TrackerOutcome)],
 ) {
-    if outcomes.is_empty() {
+    if !outcomes.iter().any(|(_, outcome)| outcome.changes_health()) {
         return;
     }
     let observe_latency = crate::metrics::is_proposer_block_production_op(op_name);
@@ -2344,11 +2350,7 @@ impl BnManager {
             .query_best_inner(op_name, role, min_tier, budget, None, &op, select, None)
             .instrument(strategy_span)
             .await?;
-        ranked
-            .into_iter()
-            .next()
-            .map(|(_, value)| value)
-            .ok_or_else(|| all_candidates_rejected(op_name, &[]))
+        ranked.into_iter().next().map(|(_, value)| value).ok_or_else(|| no_best_candidate(op_name))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3010,18 +3012,22 @@ fn note_transport(stored: &mut Option<(usize, BeaconError)>, index: usize, err: 
     }
 }
 
+/// `query_best_inner` returns `Ok` only with a candidate, so an empty ranking
+/// is a broken invariant. It fails closed and claims no reject reason.
+fn no_best_candidate(operation: &str) -> BeaconError {
+    BeaconError::HttpError(format!("{operation}: best-selection returned an empty ranking"))
+}
+
+/// Each caller passes at least one rejection: a round with none is not an
+/// all-rejected round.
 fn all_candidates_rejected(operation: &str, rejections: &[(usize, &'static str)]) -> BeaconError {
     let mut ordered = rejections.to_vec();
     ordered.sort_by_key(|(index, _)| *index);
-    let reasons = if ordered.is_empty() {
-        "no candidate".to_string()
-    } else {
-        ordered
-            .into_iter()
-            .map(|(index, reason)| format!("bn {index} {reason}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let reasons = ordered
+        .into_iter()
+        .map(|(index, reason)| format!("bn {index} {reason}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     BeaconError::Produce(beacon::ProduceError::AllCandidatesRejected {
         operation: operation.to_string(),
         reasons,
@@ -5127,7 +5133,7 @@ fn first_ranked(ranked: Vec<RankedBlock>) -> Result<ProduceBlockResponse, Beacon
         .into_iter()
         .next()
         .map(|block| block.response)
-        .ok_or_else(|| all_candidates_rejected("produce_block_v3", &[]))
+        .ok_or_else(|| no_best_candidate("produce_block_v3"))
 }
 
 #[async_trait]
@@ -8713,6 +8719,71 @@ mod tests {
             .await
             .expect("primary parent on fallback");
         assert_eq!(accepted.execution_payload_value.as_deref(), Some("7000"));
+    }
+
+    /// A synced hard reject and a fallback re-org parent: the error names
+    /// each reason, and the fallback miss is `fallback_parent`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fallback_reorg_parent_is_named_in_the_all_rejected_error() {
+        let primary = [0x11u8; 32];
+        let reorg = [0x22u8; 32];
+        let checks = checks_from_duty(
+            1,
+            ProduceDuty {
+                expected_proposer_index: 7,
+                expected_parent_root: Some(primary),
+                alternate_parent_root: Some(reorg),
+                parent_closed: false,
+                expected_fee_recipient: None,
+                expected_consensus_version: ForkName::Deneb,
+                shape: ShapeConstraint::Any,
+            },
+        );
+        let manager = manager_with_endpoints(&["synced-slot", "fallback-reorg"]);
+        set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
+        set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
+        let err = manager
+            .query_best_filtered(
+                "produce_block_v3",
+                BnRole::Proposal,
+                HealthTier::Synced,
+                Some(Duration::from_secs(3)),
+                |client| {
+                    let endpoint = client.endpoint().to_string();
+                    Box::pin(async move {
+                        if endpoint.contains("fallback-reorg") {
+                            Ok(duty_response("9000", 1, 7, reorg, None))
+                        } else {
+                            Ok(duty_response("8000", 2, 7, primary, None))
+                        }
+                    })
+                },
+                produce_best_select(Some(checks), FeeRecipientPolicy::Sign),
+            )
+            .await
+            .expect_err("no candidate passes");
+        assert!(
+            matches!(err, BeaconError::Produce(beacon::ProduceError::AllCandidatesRejected { .. })),
+            "both candidates are rejects, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "produce_block_v3: all candidates rejected: bn 0 slot, bn 1 fallback_parent"
+        );
+    }
+
+    /// An empty ranking is not an all-rejected round: no reason was seen.
+    #[test]
+    fn empty_ranking_is_not_an_all_rejected_error() {
+        let err = first_ranked(Vec::new()).expect_err("no block to return");
+        assert!(
+            !matches!(
+                err,
+                BeaconError::Produce(beacon::ProduceError::AllCandidatesRejected { .. })
+            ),
+            "an empty ranking must not claim rejections, got {err:?}"
+        );
+        assert!(!err.to_string().contains("no candidate"), "got {err}");
     }
 
     fn parent_checks(parent: [u8; 32]) -> BlockDutyChecks {

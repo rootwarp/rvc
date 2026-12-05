@@ -50,7 +50,8 @@
 //! queue is full, an error or a timeout sample can be dropped. The drop is
 //! counted on that path's skip counter. A hard reject is
 //! [`crate::manager::TrackerOutcome::Rejected`]: the health score does not
-//! move. A fee-only penalty is a success.
+//! move, so the sample is not queued and cannot take the place of an error.
+//! A fee-only penalty is a success.
 //! Cancelling the caller does not drop a sample that was already queued.
 //! Detached drains are counted on this runtime and joined by
 //! [`wait_for_broadcast_drains`], which bootstrap runs after the orchestrator
@@ -938,12 +939,18 @@ async fn drain_best_of<T: Send>(
 ///
 /// A full or closed recorder queue drops the sample and counts that drop.
 /// The caller, including [`best_of`] and [`drain_best_of`], does not wait.
+/// A sample that changes no tracker returns before the recorder is looked up.
 pub(crate) fn queue_health_sample(
     health: &SharedHealthTrackers,
     op_name: &str,
     index: usize,
     outcome: TrackerOutcome,
 ) {
+    if !outcome.changes_health() {
+        #[cfg(test)]
+        note_health_applied();
+        return;
+    }
     enqueue_health(
         &health_sender(),
         health.clone(),
@@ -972,7 +979,8 @@ fn note_health_applied() {
     }
 }
 
-/// Samples the recorder has applied on this process.
+/// Samples the recorder has applied on this process, plus each sample that
+/// changes no tracker and is not queued.
 #[cfg(test)]
 pub(crate) fn health_samples_applied() -> u64 {
     HEALTH_APPLIED.load(Ordering::Acquire)
@@ -1497,6 +1505,19 @@ struct HealthRecorder {
     tx: tokio::sync::mpsc::Sender<HealthSample>,
 }
 
+static RECORDER: std::sync::Mutex<Option<HealthRecorder>> = std::sync::Mutex::new(None);
+
+/// `true` when a health recorder runs on the current runtime.
+#[cfg(test)]
+fn recorder_runs_on_this_runtime() -> bool {
+    let runtime_id = tokio::runtime::Handle::current().id();
+    RECORDER
+        .lock()
+        .expect("health recorder lock")
+        .as_ref()
+        .is_some_and(|recorder| recorder.runtime_id == runtime_id && !recorder.tx.is_closed())
+}
+
 /// One task per runtime applies samples in enqueue order. `try_send` never
 /// waits. A sample that does not fit is counted and dropped, so an error or
 /// a timeout cannot pin the attempt result to the queue.
@@ -1505,7 +1526,6 @@ struct HealthRecorder {
 /// end of a test runtime, drops it, so a queued sample is not kept. A later
 /// call on a new runtime starts a fresh recorder.
 fn health_sender() -> tokio::sync::mpsc::Sender<HealthSample> {
-    static RECORDER: std::sync::Mutex<Option<HealthRecorder>> = std::sync::Mutex::new(None);
     let runtime_id = tokio::runtime::Handle::current().id();
     let mut slot = RECORDER.lock().expect("health recorder lock");
     if let Some(recorder) = slot.as_ref() {
@@ -1565,6 +1585,11 @@ fn enqueue_health(
     outcome: TrackerOutcome,
     family: SkipFamily,
 ) {
+    if !outcome.changes_health() {
+        #[cfg(test)]
+        note_health_applied();
+        return;
+    }
     let sample = HealthSample { health, op_name, index, outcome };
     if tx.try_send(sample).is_err() {
         note_queue_skip(family);
@@ -1808,6 +1833,8 @@ pub async fn testing_broadcast_improving_partial_then_slow(
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::task::Context;
+
+    use futures::FutureExt;
 
     use super::*;
     use crate::health::new_shared_health_trackers;
@@ -2148,6 +2175,53 @@ mod tests {
         assert!(trackers[0].latency_ema_ms().is_some(), "the block in hand is a success");
         assert!(trackers[1].latency_ema_ms().is_none(), "the drained hard reject is not a success");
         assert_eq!(trackers[1].error_rate(), 0.0, "the drained hard reject is not an error");
+    }
+
+    /// A hard reject does not move health, so it takes no recorder queue slot.
+    /// The error sample after it still fits in a queue of one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_sample_leaves_the_queue_slot_to_an_error() {
+        let health = health_for(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        for outcome in [TrackerOutcome::Rejected, TrackerOutcome::Error] {
+            enqueue_health(
+                &tx,
+                health.clone(),
+                "produce_block_v3".to_string(),
+                0,
+                outcome,
+                SkipFamily::BestOf,
+            );
+        }
+        let queued = rx.try_recv().expect("one sample is queued");
+        assert!(
+            matches!(queued.outcome, TrackerOutcome::Error),
+            "the error sample must hold the slot, got {:?}",
+            queued.outcome
+        );
+        assert!(rx.try_recv().is_err(), "the hard reject is not queued");
+    }
+
+    /// A hard-rejected candidate starts no recorder. An error sample does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hard_reject_starts_no_health_recorder() {
+        let health = health_for(1);
+        queue_health_sample(&health, "produce_block_v3", 0, TrackerOutcome::Rejected);
+        assert!(!recorder_runs_on_this_runtime(), "a hard reject must not start the recorder");
+        queue_health_sample(&health, "produce_block_v3", 0, TrackerOutcome::Error);
+        assert!(recorder_runs_on_this_runtime(), "an error sample starts the recorder");
+    }
+
+    /// A hard reject does not wait on the health write lock.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_outcome_does_not_take_the_health_write_lock() {
+        let health = health_for(1);
+        let reader = health.read().await;
+        let recorded =
+            record_outcomes(&health, "produce_block_v3", &[(0, TrackerOutcome::Rejected)])
+                .now_or_never();
+        assert!(recorded.is_some(), "a hard reject must not wait for the write lock");
+        drop(reader);
     }
 
     /// The best-of drain pool skip uses its own counter.
