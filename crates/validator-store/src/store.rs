@@ -649,6 +649,7 @@ impl ValidatorStore {
     /// The live validator stays until the write succeeds, so readers do not act
     /// on an unpersisted delete. A parent-directory `fsync` failure restores
     /// the previous file. `Ok(None)` is an unknown pubkey (nothing was written).
+    /// Without a validators file the row is removed in memory only.
     pub fn remove_validator_durable(
         &self,
         pubkey: &[u8; 48],
@@ -674,7 +675,8 @@ impl ValidatorStore {
     /// re-enable the key. `enabled = true` is persisted first and published
     /// only after that write succeeds. An unknown pubkey is `Ok(())` and does
     /// not create a row. A successful disable notifies the disable hook only
-    /// after `save_lock` is dropped.
+    /// after `save_lock` is dropped. Without a validators file both directions
+    /// change memory only.
     pub fn set_enabled_durable(
         &self,
         pubkey: &[u8; 48],
@@ -693,6 +695,7 @@ impl ValidatorStore {
     }
 
     /// Persist `enabled = true` before publishing it. An unknown pubkey is `Ok(())`.
+    /// Without a validators file the enable is published in memory only.
     fn persist_signing_enable(&self, pubkey: &[u8; 48]) -> Result<(), ValidatorStoreError> {
         let _save_guard = self.save_lock.lock();
         if !self.state.read().validators.contains_key(pubkey) {
@@ -759,7 +762,8 @@ impl ValidatorStore {
     /// `enabled = false` with the deadline, then written. If that write fails,
     /// the previous enabled document is moved off the boot path. A new row is
     /// persisted before it is published. A row that already carries a hold
-    /// keeps the later of the two deadlines.
+    /// keeps the later of the two deadlines. Without a validators file the
+    /// hold is published in memory only.
     pub fn begin_doppelganger_hold(
         &self,
         pubkey: &[u8; 48],
@@ -808,10 +812,28 @@ impl ValidatorStore {
     /// The check and the write share `save_lock`, so a disable that already
     /// cleared the hold is not overwritten with `enabled = true`. `Ok(false)`
     /// means the row is not a hold, or the deadline has not been reached, and
-    /// the row was left unchanged.
+    /// the row was left unchanged. The wall clock is read under `save_lock`.
+    /// `Ok(true)` means the write succeeded, also when the live row is gone
+    /// when the enable is published. Without a validators file the enable is
+    /// published in memory only.
     pub fn release_doppelganger_hold(
         &self,
         pubkey: &[u8; 48],
+    ) -> Result<bool, ValidatorStoreError> {
+        self.release_doppelganger_hold_with_clock(pubkey, || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        })
+    }
+
+    /// [`Self::release_doppelganger_hold`] with `now_unix` read after the
+    /// pre-check found a hold, under `save_lock`.
+    fn release_doppelganger_hold_with_clock(
+        &self,
+        pubkey: &[u8; 48],
+        now_unix: impl FnOnce() -> u64,
     ) -> Result<bool, ValidatorStoreError> {
         let _save_guard = self.save_lock.lock();
         let until =
@@ -819,11 +841,7 @@ impl ValidatorStore {
         let Some(until) = until else {
             return Ok(false);
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if now < until {
+        if now_unix() < until {
             return Ok(false);
         }
         if self.commit_then_publish(|state| state.enable_signing(pubkey))? {
@@ -835,6 +853,8 @@ impl ValidatorStore {
     /// Re-enable holds whose deadline has passed. Still-open holds are returned
     /// as `(pubkey, residual_secs)` so the caller can re-arm the enable task.
     /// A failed re-enable is retried, then returned with a zero residual.
+    /// Each re-enable checks the hold again under `save_lock`, so a row whose
+    /// hold was cleared or moved later after the listing is left unchanged.
     pub fn reconcile_doppelganger_holds_at_boot(&self, now_unix: u64) -> Vec<([u8; 48], u64)> {
         let holds: Vec<([u8; 48], u64)> = self
             .state
@@ -848,7 +868,7 @@ impl ValidatorStore {
             if now_unix >= until {
                 let mut released = false;
                 for _ in 0..3 {
-                    if self.set_enabled_durable(&pk, true).is_ok() {
+                    if self.release_doppelganger_hold_with_clock(&pk, || now_unix).is_ok() {
                         released = true;
                         break;
                     }
@@ -1201,8 +1221,10 @@ impl ValidatorStore {
     /// validators file, `mutate` runs on live state only. Otherwise the file
     /// gets [`Self::disk_toml`] of the candidate, and a failed write returns
     /// `Err` with live state unchanged. On success `mutate` runs again on live
-    /// state instead of replacing it, so a `set_enabled` that does not take
-    /// `save_lock` is kept. Returns the live run's result.
+    /// state instead of replacing it. A `set_enabled` that does not take
+    /// `save_lock` and changes another row during the write is thus kept. A
+    /// change to a field that `mutate` sets is not: a re-applied enable
+    /// overwrites a same-key `set_enabled(false)`. Returns the live run's result.
     fn commit_then_publish<R>(
         &self,
         mutate: impl Fn(&mut StoreState) -> R,
@@ -2003,6 +2025,9 @@ fn set_enabled_fields(cfg: &mut ValidatorConfig, enabled: bool, hold: Option<u64
     cfg.doppelganger_hold_until = hold;
 }
 
+/// Log a published enable. The state write guard is already dropped, so a
+/// later `set_enabled(false)`, which does not take `save_lock`, can log
+/// "validator disabled" before this event.
 fn log_validator_enabled(pubkey: &[u8; 48]) {
     info!(pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)), "validator enabled");
 }
@@ -7676,7 +7701,7 @@ builder_boost_factor = 175
         test_pubkey(0x55)
     }
 
-    /// A hold with deadline 0, due without reading the clock.
+    /// A hold with deadline 0: due at any clock value.
     fn held_pk() -> [u8; 48] {
         test_pubkey(0x56)
     }
@@ -7824,7 +7849,7 @@ builder_boost_factor = 175
                 },
             },
             DurableCaller {
-                name: "release_doppelganger_hold",
+                name: "release_doppelganger_hold_with_clock",
                 call: |store| {
                     store
                         .release_doppelganger_hold(&held_pk())
@@ -7863,7 +7888,12 @@ builder_boost_factor = 175
                 });
                 let result = (caller.call)(&fixture.store);
                 clear_test_hooks();
-                assert!(result.is_err(), "{} at {step:?} must fail", caller.name);
+                let injected = format!("injected write fault at {step:?}");
+                assert!(
+                    matches!(&result, Err(ValidatorStoreError::Config(msg)) if *msg == injected),
+                    "{} at {step:?} must return the fault: {result:?}",
+                    caller.name
+                );
                 assert_eq!(
                     live_fingerprint(&fixture.store),
                     live_before,
@@ -7895,12 +7925,22 @@ builder_boost_factor = 175
     }
 
     /// INV1 (FU-A8): every durable writer persists the local baseline, never a
-    /// URL-owned value, while live state keeps the URL values.
+    /// URL-owned value, while live state keeps the URL values. The last row
+    /// disables, then enables, the row whose fee the URL owns.
     #[test]
     fn commit_then_publish_persists_the_local_baseline_not_url_values() {
         let fixture = durable_fixture();
         let store = &fixture.store;
-        for caller in routed_durable_callers() {
+        let enable_url_row = DurableCaller {
+            name: "persist_signing_enable of the URL-owned row",
+            call: |store| {
+                store.set_enabled_durable(&url_pk(), false)?;
+                assert!(!store.is_signing_enabled(&url_pk()), "the URL-owned row is disabled");
+                store.set_enabled_durable(&url_pk(), true)
+            },
+            applied: |store| store.is_signing_enabled(&url_pk()),
+        };
+        for caller in routed_durable_callers().into_iter().chain([enable_url_row]) {
             (caller.call)(store).unwrap_or_else(|e| panic!("{}: {e}", caller.name));
             let disk = ValidatorStore::load_from_config(&fixture.path).unwrap();
             assert!((caller.applied)(store), "{}: published", caller.name);
@@ -8099,7 +8139,7 @@ builder_boost_factor = 175
         let [_, _, enable, _, release] = routed_durable_callers();
         assert_eq!(
             [enable.name, release.name],
-            ["persist_signing_enable", "release_doppelganger_hold"]
+            ["persist_signing_enable", "release_doppelganger_hold_with_clock"]
         );
         let enable_events_are = |expected: &[String], at: &str| {
             logs_assert(|lines| {
@@ -8155,11 +8195,13 @@ builder_boost_factor = 175
 
     /// The enable and release pre-checks return before any write: an unknown
     /// pubkey, a row without a hold and a hold before its deadline each succeed
-    /// while every write would fail.
+    /// while every write would fail. The deadline is the latest one a
+    /// validators file can hold, so the clock does not reach it.
     #[test]
     fn routed_enable_and_release_pre_checks_do_not_write() {
         let fixture = durable_fixture();
-        fixture.store.begin_doppelganger_hold(&hold_pk(), HOLD_UNTIL).expect("a future hold");
+        let latest = i64::MAX as u64;
+        fixture.store.begin_doppelganger_hold(&hold_pk(), latest).expect("a future hold");
         let live_before = live_fingerprint(&fixture.store);
         let file_before = file_fingerprint(&fixture.path);
         let _clear = ClearHooks;
@@ -8176,6 +8218,65 @@ builder_boost_factor = 175
         assert!(matches!(early, Ok(false)), "{early:?}");
         assert_eq!(live_fingerprint(&fixture.store), live_before);
         assert_eq!(file_fingerprint(&fixture.path), file_before);
+    }
+
+    /// The release pre-check compares the clock with the deadline: one second
+    /// before it the hold stays, at it the row is enabled.
+    #[test]
+    fn release_enables_a_hold_at_its_deadline_and_not_a_second_before() {
+        let store = durable_fixture_store();
+        store.begin_doppelganger_hold(&hold_pk(), HOLD_UNTIL).expect("a new hold");
+        let early = store.release_doppelganger_hold_with_clock(&hold_pk(), || HOLD_UNTIL - 1);
+        assert!(matches!(early, Ok(false)), "{early:?}");
+        assert!(!store.is_signing_enabled(&hold_pk()));
+        let due = store.release_doppelganger_hold_with_clock(&hold_pk(), || HOLD_UNTIL);
+        assert!(matches!(due, Ok(true)), "{due:?}");
+        assert!(store.is_signing_enabled(&hold_pk()));
+    }
+
+    /// Release reads the wall clock: a hold whose nonzero deadline has passed
+    /// is enabled.
+    #[test]
+    fn release_enables_a_hold_whose_nonzero_deadline_has_passed() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after 1970")
+            .as_secs();
+        let store = durable_fixture_store();
+        store.begin_doppelganger_hold(&hold_pk(), now - 1).expect("a new hold");
+        let released = store.release_doppelganger_hold(&hold_pk());
+        assert!(matches!(released, Ok(true)), "{released:?}");
+        assert!(store.is_signing_enabled(&hold_pk()));
+    }
+
+    /// Boot reconcile enables a due hold only while the row still has it: a
+    /// disable that clears a listed hold before its release write is kept. The
+    /// hook runs in the first release write and disables both held rows. That
+    /// release re-applies its enable onto live state; the other finds no hold.
+    #[test]
+    fn reconcile_keeps_a_disable_that_cleared_a_listed_hold() {
+        let fixture = durable_fixture();
+        fixture.store.begin_doppelganger_hold(&hold_pk(), 1).expect("a new hold");
+        let _clear = ClearHooks;
+        let hooked = Arc::clone(&fixture.store);
+        let mut fired = false;
+        super::DURABLE_WRITE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                if !std::mem::replace(&mut fired, true) {
+                    hooked.set_enabled(&held_pk(), false);
+                    hooked.set_enabled(&hold_pk(), false);
+                }
+            }));
+        });
+        let open = fixture.store.reconcile_doppelganger_holds_at_boot(2);
+        clear_test_hooks();
+        assert!(open.is_empty(), "{open:?}");
+        let enabled = [held_pk(), hold_pk()].map(|pk| fixture.store.is_signing_enabled(&pk));
+        assert_eq!(enabled.iter().filter(|&&on| on).count(), 1, "{enabled:?}");
+        for pk in [held_pk(), hold_pk()] {
+            let row = fixture.store.get_config(&pk).expect("the row stays");
+            assert_eq!(row.doppelganger_hold_until, None, "no hold is left");
+        }
     }
 
     /// H2: live `next_validator_gen` advances exactly once per inserted row.
@@ -8215,24 +8316,28 @@ builder_boost_factor = 175
         "remove_validator_durable",
         "persist_signing_enable",
         "begin_doppelganger_hold",
-        "release_doppelganger_hold",
+        "release_doppelganger_hold_with_clock",
     ];
 
     /// The production items that may name `commit_less_safe`, once each: its
     /// definition and the two owners of the persist-then-publish write.
     const COMMIT_LESS_SAFE_OWNERS: [&str; 3] =
-        ["commit_less_safe", "commit_then_publish<R>", "update_config_durable"];
+        ["commit_less_safe", "commit_then_publish", "update_config_durable"];
 
     /// What else writes or moves the validators file without `save_lock`. A
     /// [`ROUTED_WRITERS`] body names none of these directly, apart from
-    /// [`ROUTED_DIRECT_WRITES`].
-    const FILE_WRITERS: [&str; 6] = [
+    /// [`ROUTED_DIRECT_WRITES`]. `write_toml_atomic` writes through a
+    /// `tempfile::NamedTempFile` and its `persist`.
+    const FILE_WRITERS: [&str; 9] = [
         "write_toml_atomic",
         "commit_snapshot",
         "persist_disabled_snapshot",
         "quarantine_held_validators_file",
         "quarantine_validators_file",
         "fs",
+        "tempfile",
+        "NamedTempFile",
+        "persist",
     ];
 
     /// The most direct uses of a [`FILE_WRITERS`] item in a routed body: the
@@ -8242,9 +8347,34 @@ builder_boost_factor = 175
         ("begin_doppelganger_hold", "quarantine_held_validators_file", 2),
     ];
 
-    /// Everything before the file's `#[cfg(test)] mod tests`.
-    fn production_source(src: &str) -> &str {
-        src.split_once("#[cfg(test)]\nmod tests {").expect("a #[cfg(test)] mod tests").0
+    /// `src` through [`code_only`], with the `#[cfg(test)] mod tests` block
+    /// blanked. Code after that block stays. Newlines are kept.
+    fn production_code(src: &str) -> String {
+        const TESTS: &str = "#[cfg(test)]\nmod tests {";
+        let code = code_only(src);
+        let start = code.find(TESTS).expect("a #[cfg(test)] mod tests");
+        let end = block_end(&code, start + TESTS.len() - 1).unwrap_or(code.len());
+        let tests: String =
+            code[start..end].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect();
+        format!("{}{tests}{}", &code[..start], &code[end..])
+    }
+
+    /// The end of the `{` block that opens at byte `open` of `code`.
+    fn block_end(code: &str, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (offset, c) in code[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(open + offset + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Length of the block comment that opens `rest`. Block comments nest.
@@ -8327,20 +8457,87 @@ builder_boost_factor = 175
     fn fn_item(code: &str, name: &str) -> Option<(usize, std::ops::Range<usize>)> {
         let start = code.find(&format!("fn {name}("))?;
         let open = start + code[start..].find('{')?;
-        let mut depth = 0usize;
-        for (offset, c) in code[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((start, open..open + offset + 1));
-                    }
+        block_end(code, open).map(|end| (start, open..end))
+    }
+
+    /// One `fn` item of [`fn_items`].
+    struct FnItem<'a> {
+        name: &'a str,
+        start: usize,
+        /// From `{` through the matching `}`. `None` for a declaration, or a
+        /// body that is not closed.
+        body: Option<std::ops::Range<usize>>,
+    }
+
+    /// Each `fn` item in `code`, nested ones included. A `fn(..)` pointer type
+    /// is not an item.
+    fn fn_items(code: &str) -> Vec<FnItem<'_>> {
+        let part = |c: char| c == '_' || c.is_alphanumeric();
+        ident_offsets(code, "fn")
+            .filter_map(|start| {
+                let rest = code[start + 2..].trim_start();
+                let at = code.len() - rest.len();
+                let name = &code[at..at + rest.find(|c| !part(c)).unwrap_or(rest.len())];
+                if name.is_empty() {
+                    return None;
                 }
-                _ => {}
+                let mut depth = 0usize;
+                let open = code[at..].char_indices().find_map(|(offset, c)| match c {
+                    '(' | '[' => {
+                        depth += 1;
+                        None
+                    }
+                    ')' | ']' => {
+                        depth = depth.saturating_sub(1);
+                        None
+                    }
+                    '{' | ';' if depth == 0 => Some((c == '{').then_some(at + offset)),
+                    _ => None,
+                });
+                let body =
+                    open.flatten().and_then(|open| block_end(code, open).map(|end| open..end));
+                Some(FnItem { name, start, body })
+            })
+            .collect()
+    }
+
+    /// Each `(helper, writer)` where `body` reaches a fn of `items` through a
+    /// name, and that fn names `writer`: a [`FILE_WRITERS`] item or
+    /// `commit_less_safe`. Names are followed through every definition, depth
+    /// first. `commit_then_publish` and the writers are not followed.
+    fn reached_writes<'a>(
+        code: &'a str,
+        items: &[FnItem<'a>],
+        body: &'a str,
+    ) -> Vec<(&'a str, &'static str)> {
+        let writers: Vec<&'static str> =
+            FILE_WRITERS.into_iter().chain(["commit_less_safe"]).collect();
+        let mut followed = vec!["commit_then_publish"];
+        followed.extend(&writers);
+        let mut texts = vec![body];
+        let mut reached = Vec::new();
+        while let Some(text) = texts.pop() {
+            for item in items {
+                if followed.contains(&item.name) || ident_offsets(text, item.name).next().is_none()
+                {
+                    continue;
+                }
+                followed.push(item.name);
+                for helper in items.iter().filter(|other| other.name == item.name) {
+                    let Some(range) = helper.body.clone() else {
+                        continue;
+                    };
+                    let helper_body = &code[range];
+                    for &writer in &writers {
+                        if ident_offsets(helper_body, writer).next().is_some() {
+                            reached.push((helper.name, writer));
+                        }
+                    }
+                    texts.push(helper_body);
+                }
             }
         }
-        None
+        reached
     }
 
     /// Body of the first `fn <name>(` in `code`, from its `{` to the matching `}`.
@@ -8362,24 +8559,38 @@ builder_boost_factor = 175
     }
 
     /// Each break of the single-owner rule in the production part of `src`: a
-    /// [`ROUTED_WRITERS`] body that does not call `commit_then_publish` or
-    /// names a [`FILE_WRITERS`] item more often than [`ROUTED_DIRECT_WRITES`]
-    /// allows, or a `commit_less_safe` outside [`COMMIT_LESS_SAFE_OWNERS`].
-    /// A write reached through another fn is not seen.
+    /// [`ROUTED_WRITERS`] or [`COMMIT_LESS_SAFE_OWNERS`] name defined other
+    /// than once, a routed body that does not call `commit_then_publish`, has
+    /// a `cfg` attribute, names a [`FILE_WRITERS`] item more often than
+    /// [`ROUTED_DIRECT_WRITES`] allows or reaches one through another fn of
+    /// `src`, or a `commit_less_safe` outside its owners. The test module is
+    /// not scanned; code after it is. A write reached through code of another
+    /// file is not seen.
     fn routing_violations(src: &str) -> Vec<String> {
-        let code = code_only(production_source(src));
+        let code = production_code(src);
+        let items = fn_items(&code);
+        let defined = |name: &'static str| items.iter().filter(move |item| item.name == name);
         let mut violations = Vec::new();
-        for name in ROUTED_WRITERS {
-            let definitions = code.matches(&format!("fn {name}(")).count();
+        for name in ROUTED_WRITERS.into_iter().chain(COMMIT_LESS_SAFE_OWNERS) {
+            let definitions = defined(name).count();
             if definitions != 1 {
                 violations.push(format!("{name}: {definitions} definitions"));
             }
-            let Some(body) = fn_body(&code, name) else {
+        }
+        for name in ROUTED_WRITERS {
+            let Some(body) = defined(name).find_map(|item| item.body.clone()) else {
                 violations.push(format!("{name}: no body"));
                 continue;
             };
+            let body = &code[body];
             if !calls(body, "commit_then_publish") {
                 violations.push(format!("{name}: no commit_then_publish("));
+            }
+            if body.contains("#[cfg") {
+                violations.push(format!("{name}: a cfg attribute in the body"));
+            }
+            for (helper, writer) in reached_writes(&code, &items, body) {
+                violations.push(format!("{name}: reaches {writer} through {helper}"));
             }
             for writer in FILE_WRITERS {
                 let allowed = ROUTED_DIRECT_WRITES
@@ -8395,7 +8606,9 @@ builder_boost_factor = 175
         }
         let mut owned = Vec::new();
         for owner in COMMIT_LESS_SAFE_OWNERS {
-            let Some((start, body)) = fn_item(&code, owner) else {
+            let Some((start, body)) =
+                defined(owner).find_map(|item| item.body.clone().map(|body| (item.start, body)))
+            else {
                 violations.push(format!("{owner}: no body"));
                 continue;
             };
@@ -8450,8 +8663,8 @@ impl ValidatorStore {
         Ok(true)
     }
 
-    pub fn release_doppelganger_hold(&self, pubkey: &[u8; 48]) -> Result<bool, E> {
-        let _ = (commit_less_safe_v2, recommit_less_safe);
+    fn release_doppelganger_hold_with_clock(&self, pubkey: &[u8; 48]) -> Result<bool, E> {
+        let _ = (commit_less_safe_v2, commit_less_safe2, recommit_less_safe);
         self.re_commit_then_publish(|s| s.enable_signing(pubkey)).map(|_| true)
     }
 
@@ -8479,13 +8692,19 @@ mod tests {
 "##;
 
     /// The scan cannot pass vacuously: it sees every `fn` body, the lexer
-    /// blanks each literal and comment kind (nested block comments included),
-    /// and every kind of violation is reported.
+    /// blanks each literal and comment kind (nested block comments included)
+    /// and keeps an unclosed comment as code, and every kind of violation is
+    /// reported, also through a wrapper fn and after the test module.
     #[test]
     fn routing_scan_sees_every_fn_body_in_a_fixture() {
-        let code = code_only(production_source(ROUTING_FIXTURE));
+        let code = production_code(ROUTING_FIXTURE);
+        let items = fn_items(&code);
         for name in ROUTED_WRITERS.into_iter().chain(COMMIT_LESS_SAFE_OWNERS) {
-            let body = fn_body(&code, name).unwrap_or_else(|| panic!("{name}: no body"));
+            let body = items
+                .iter()
+                .find_map(|item| item.body.clone().filter(|_| item.name == name))
+                .map(|body| &code[body])
+                .unwrap_or_else(|| panic!("{name}: no body"));
             assert!(body.starts_with('{') && body.ends_with('}'), "{name}: {body}");
         }
         let add = fn_body(&code, "add_validator_durable").expect("add body");
@@ -8500,7 +8719,7 @@ mod tests {
             [
                 "remove_validator_durable: no commit_then_publish(",
                 "persist_signing_enable: no commit_then_publish(",
-                "release_doppelganger_hold: no commit_then_publish(",
+                "release_doppelganger_hold_with_clock: no commit_then_publish(",
                 "line 20: commit_less_safe outside its owners",
                 "line 27: commit_less_safe outside its owners",
                 "line 32: commit_less_safe outside its owners",
@@ -8525,7 +8744,7 @@ mod tests {
         );
         reported(
             fixture("commit_less_safe(path, &next_doc, &previous_doc)?;", "write(path)?;"),
-            "commit_then_publish<R>: names commit_less_safe 0 times",
+            "commit_then_publish: names commit_less_safe 0 times",
         );
         let unclosed = "fn add_validator_durable(&self) {\n    self.commit_then_publish(|s| s)\n\
                         #[cfg(test)]\nmod tests {\n}\n";
@@ -8540,10 +8759,73 @@ mod tests {
             ),
             "add_validator_durable: names persist_disabled_snapshot directly (1 > 0)",
         );
+        let helpers = "fn extra_commit(path: &Path) {\n    inner_write(path);\n}\n\n\
+                       fn inner_write(path: &Path) {\n    commit_snapshot(path, &doc).ok();\n}\n\n";
+        let wrapped = fixture(after_add, &format!("Self::extra_commit(&path);\n{after_add}"))
+            .replacen("#[cfg(any())]", &format!("{helpers}#[cfg(any())]"), 1);
+        reported(
+            wrapped.clone(),
+            "add_validator_durable: reaches commit_snapshot through inner_write",
+        );
+        assert_eq!(
+            routing_violations(&wrapped)
+                .into_iter()
+                .filter(|v| v.starts_with("add_validator_durable"))
+                .collect::<Vec<_>>(),
+            ["add_validator_durable: reaches commit_snapshot through inner_write"],
+            "extra_commit names no writer itself"
+        );
+        reported(
+            format!("{ROUTING_FIXTURE}{helpers}").replacen(
+                after_add,
+                &format!("extra_commit(&path);\n{after_add}"),
+                1,
+            ),
+            "add_validator_durable: reaches commit_snapshot through inner_write",
+        );
+        let late =
+            format!("{ROUTING_FIXTURE}fn late(path: &Path) {{\n    commit_less_safe(path);\n}}\n");
+        let late_line = ROUTING_FIXTURE.matches('\n').count() + 2;
+        reported(late, &format!("line {late_line}: commit_less_safe outside its owners"));
+        reported(
+            fixture("let write = commit_less_safe;", "fn commit_then_publish() {}"),
+            "commit_then_publish: 2 definitions",
+        );
+        reported(
+            fixture("#[cfg(any())]", "fn update_config_durable() {}\n#[cfg(any())]"),
+            "update_config_durable: 2 definitions",
+        );
+        reported(
+            fixture(
+                "self.commit_then_publish(|s| s.insert_validator(config",
+                "#[cfg(any())]\nself.commit_then_publish(|s| s.insert_validator(config",
+            ),
+            "add_validator_durable: a cfg attribute in the body",
+        );
+        let temp_write = "tempfile::NamedTempFile::new_in(dir)?.persist(&path)?;\n";
+        let release_write = "self.re_commit_then_publish(";
+        let temp_direct =
+            routing_violations(&fixture(release_write, &format!("{temp_write}{release_write}")));
+        for writer in ["tempfile", "NamedTempFile", "persist"] {
+            let violation =
+                format!("release_doppelganger_hold_with_clock: names {writer} directly (1 > 0)");
+            assert!(temp_direct.contains(&violation), "{violation}: {temp_direct:#?}");
+        }
+        let temp_helper = format!("fn temp_commit(path: &Path) {{\n    {temp_write}}}\n\n");
+        reported(
+            fixture(after_add, &format!("temp_commit(&path);\n{after_add}")).replacen(
+                "#[cfg(any())]",
+                &format!("{temp_helper}#[cfg(any())]"),
+                1,
+            ),
+            "add_validator_durable: reaches persist through temp_commit",
+        );
+        let unterminated = "a /* commit_less_safe(";
+        assert_eq!(code_only(unterminated), unterminated, "an open comment stays code");
         let release = "self.re_commit_then_publish(";
         reported(
             fixture(release, &format!("std::fs::write(&path, doc)?;\n{release}")),
-            "release_doppelganger_hold: names fs directly (1 > 0)",
+            "release_doppelganger_hold_with_clock: names fs directly (1 > 0)",
         );
         let hold = "let write = commit_less_safe;\n";
         let hold_writes = |times: usize| -> Vec<String> {
@@ -8581,7 +8863,7 @@ mod tests {
     /// `let <guard> = self.save_lock.lock();`, or a guard named again (a
     /// `drop`, a move, `MutexGuard::unlocked`).
     fn save_lock_violations(src: &str) -> Vec<String> {
-        let production = code_only(production_source(src));
+        let production = production_code(src);
         let mut found = Vec::new();
         for name in ROUTED_WRITERS {
             let Some(body) = fn_body(&production, name) else {
@@ -8713,7 +8995,7 @@ mod tests {
     /// fresh clone or by the candidate.
     #[test]
     fn commit_then_publish_never_replaces_live_state_after_the_commit() {
-        let code = code_only(production_source(include_str!("store.rs")));
+        let code = production_code(include_str!("store.rs"));
         assert_eq!(publish_violations(&code), Vec::<&str>::new());
 
         let fixture = |publish: &str| {
