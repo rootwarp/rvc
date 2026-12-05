@@ -1874,14 +1874,21 @@ impl ValidatorSigner for SignerService {
     ) -> Result<Signature, SignerError> {
         let ctx = SigningCtx { fork_schedule, genesis_validators_root: *genesis_validators_root };
         let signing_root = signing_root_for(&DutyRef::SelectionProof(slot), &ctx);
-        let backend = self.bls_backend_for_duty(pubkey, signing_root, None);
+        let gvr = *genesis_validators_root;
+        let sign_ctx =
+            sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
+        let fork_name = sign_ctx.fork_name;
+        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
+            grpc.sign_selection_proof(slot, &sign_ctx).await
+        });
+        let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
             pubkey,
             signing_root,
             SigningDuty::SelectionProof,
             "selection_proof",
             backend,
-            Some(ForkName::from_epoch(slot / SLOTS_PER_EPOCH, fork_schedule)),
+            Some(fork_name),
         )
         .await
     }

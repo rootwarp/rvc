@@ -54,7 +54,8 @@ use eth_types::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER,
     DOMAIN_BEACON_BUILDER, DOMAIN_BEACON_PROPOSER, DOMAIN_BUILDER_REQUEST_AUTH,
     DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PROPOSER_PREFERENCES, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO,
-    DOMAIN_SYNC_COMMITTEE, DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, DOMAIN_VOLUNTARY_EXIT,
+    DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE, DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
+    DOMAIN_VOLUNTARY_EXIT,
 };
 use observability::logging::TruncatedPubkey;
 
@@ -65,8 +66,8 @@ use crate::proto::signer_v2::{
     SignAggregateAndProofRequest, SignAttestationDataRequest, SignBeaconBlockRequest,
     SignBlindedBeaconBlockRequest, SignBlockHeaderRequest, SignBuilderRegistrationRequest,
     SignContributionAndProofRequest, SignRandaoRevealRequest, SignResponse, SignRootRequest,
-    SignSyncAggregatorSelectionDataRequest, SignSyncCommitteeMessageRequest,
-    SignVoluntaryExitRequest,
+    SignSelectionProofRequest, SignSyncAggregatorSelectionDataRequest,
+    SignSyncCommitteeMessageRequest, SignVoluntaryExitRequest,
 };
 
 // RF2-15: v1 SignerService surface fully retired from this crate; connect and
@@ -314,6 +315,10 @@ impl GrpcRemoteSigner {
                 rpc: rpc_name,
                 details: status.message().to_string(),
             }
+        } else if status.code() == tonic::Code::Unimplemented && rpc_name == "SignSelectionProof" {
+            SigningError::RemoteSignerError(
+                "the remote signer has no SignSelectionProof call: update rvc-signer".to_string(),
+            )
         } else {
             SigningError::RemoteSignerError(format!(
                 "gRPC {rpc_name} failed ({}): {}",
@@ -818,6 +823,29 @@ impl TypedSigner for GrpcRemoteSigner {
             move |mut client, request| async move {
                 client.sign_sync_aggregator_selection_data(request).await
             },
+        )
+        .await
+    }
+
+    async fn sign_selection_proof(
+        &self,
+        slot: Slot,
+        ctx: &SignContext,
+    ) -> Result<Signature, SigningError> {
+        let req = SignSelectionProofRequest {
+            pubkey: ctx.pubkey.to_bytes().to_vec(),
+            fork_info: Some(Self::make_fork_info(ctx)),
+            slot,
+        };
+        let fork_version = ctx.fork_info.current_version;
+        let gvr = ctx.fork_info.genesis_validators_root;
+        self.sign_rpc(
+            ctx,
+            "selection_proof",
+            "SignSelectionProof",
+            || signing_root_with_fork_version(&slot, DOMAIN_SELECTION_PROOF, fork_version, gvr),
+            req,
+            move |mut client, request| async move { client.sign_selection_proof(request).await },
         )
         .await
     }
@@ -1781,6 +1809,13 @@ mod tests {
         async fn sign_sync_committee_message(
             &self,
             _request: tonic::Request<SignSyncCommitteeMessageRequest>,
+        ) -> Result<tonic::Response<SignResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused in traceparent test"))
+        }
+
+        async fn sign_selection_proof(
+            &self,
+            _request: tonic::Request<crate::proto::signer_v2::SignSelectionProofRequest>,
         ) -> Result<tonic::Response<SignResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in traceparent test"))
         }

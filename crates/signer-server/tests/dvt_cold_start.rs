@@ -473,6 +473,12 @@ async fn every_signer_request_gets_a_threshold_signature() {
             fork_id: 4,
         }
     );
+    let selection_kat = hex::encode(crypto::test_utils::KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0);
+    sign!(
+        sign_selection_proof,
+        &selection_kat,
+        SignSelectionProofRequest { fork_info: fork([0; 4], &[0xaa; 32]), slot: 100 }
+    );
     let contribution = eth_types::SyncCommitteeContribution {
         slot: 5,
         beacon_block_root: [0x11; 32],

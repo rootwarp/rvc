@@ -36,6 +36,7 @@ const SIGNER_SPANS: &[&str] = &[
     "signer.v2.sign_voluntary_exit",
     "signer.v2.sign_block_header",
     "signer.v2.sign_root",
+    "signer.v2.sign_selection_proof",
 ];
 
 const PEER_SPANS: &[&str] = &[
@@ -230,6 +231,13 @@ async fn test_signer_span_pubkey_attributes_are_truncated() {
                 fork_id: 0,
             },
         ))
+        .await;
+    let _ = svc
+        .sign_selection_proof(Request::new(sv2::SignSelectionProofRequest {
+            pubkey: pubkey.clone(),
+            fork_info: None,
+            slot: 0,
+        }))
         .await;
     let _ = svc
         .sign_contribution_and_proof(Request::new(sv2::SignContributionAndProofRequest {

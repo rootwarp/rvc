@@ -202,6 +202,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            proto_message_fields(PROTO, "SignSelectionProofRequest"),
+            [("pubkey".into(), 1), ("fork_info".into(), 2), ("slot".into(), 3)]
+        );
+        assert_eq!(
             proto_message_fields(PROTO, "PartialSignBlockHeaderRequest"),
             [
                 ("requester_index".into(), 1),
@@ -257,6 +261,33 @@ mod tests {
 
     /// Gloas `fork_id` is accepted on the new request (object-root / field path).
     /// `validate_fork_id` (the four `decode_*_ssz` helpers) still rejects 7.
+    /// The first byte of an encoded field is `number << 3 | wire type`.
+    #[test]
+    fn partial_sign_typed_duty_field_numbers_are_pinned() {
+        use super::signer_v2::{
+            partial_sign_typed_duty_request::Duty, PartialSignTypedDutyRequest,
+        };
+
+        for (duty, number, wire_type) in [
+            (Duty::RandaoEpoch(1), 4, 0),
+            (Duty::SyncSelection(Default::default()), 5, 2),
+            (Duty::VoluntaryExit(Default::default()), 6, 2),
+            (Duty::BuilderRegistration(Default::default()), 7, 2),
+            (Duty::ProposerPreferences(Default::default()), 8, 2),
+            (Duty::AggregationSlot(1), 9, 0),
+        ] {
+            let request = PartialSignTypedDutyRequest { duty: Some(duty), ..Default::default() };
+            assert_eq!(request.encode_to_vec()[0], (number << 3) | wire_type, "{request:?}");
+        }
+        let common = PartialSignTypedDutyRequest {
+            requester_index: 1,
+            pubkey: vec![7],
+            fork_info: Some(Default::default()),
+            duty: None,
+        };
+        assert_eq!(common.encode_to_vec(), [8, 1, 18, 1, 7, 26, 0]);
+    }
+
     #[test]
     fn test_partial_sign_payload_attestation_accepts_gloas_fork_id() {
         assert_eq!(ForkName::Gloas.id(), 7);
@@ -532,6 +563,13 @@ mod tests {
             ) -> Result<Response<SignResponse>, Status> {
                 Err(Status::unimplemented("test stub"))
             }
+            async fn sign_selection_proof(
+                &self,
+                _request: Request<crate::signer_v2::SignSelectionProofRequest>,
+            ) -> Result<Response<SignResponse>, Status> {
+                Err(Status::unimplemented("test stub"))
+            }
+
             async fn sign_sync_aggregator_selection_data(
                 &self,
                 _request: Request<SignSyncAggregatorSelectionDataRequest>,

@@ -373,6 +373,19 @@ impl SignerServiceV2 for SigningV2 {
         Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
     }
 
+    async fn sign_selection_proof(
+        &self,
+        request: Request<rvc_grpc_signer::proto::signer_v2::SignSelectionProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        let r = request.into_inner();
+        let fi =
+            r.fork_info.as_ref().ok_or_else(|| Status::invalid_argument("missing fork_info"))?;
+        let (curr, gvr) = Self::extract_fork(fi);
+        let domain = compute_domain(eth_types::DOMAIN_SELECTION_PROOF, curr, gvr);
+        let root = compute_signing_root(&r.slot, domain);
+        Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         request: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -583,6 +596,16 @@ impl SignerServiceV2 for RecordingV2 {
     ) -> Result<Response<SignResponse>, Status> {
         delegate_sign!(self, "sign_sync_committee_message", request, sign_sync_committee_message)
     }
+    async fn sign_selection_proof(
+        &self,
+        request: Request<rvc_grpc_signer::proto::signer_v2::SignSelectionProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        if self.legacy_only {
+            return Err(Status::unimplemented("SignSelectionProof"));
+        }
+        delegate_sign!(self, "sign_selection_proof", request, sign_selection_proof)
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         request: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -1183,4 +1206,19 @@ async fn proposer_preferences_go_with_their_fields() {
         target_gas_limit: fields.target_gas_limit,
     };
     assert_eq!(decoded, prefs());
+}
+
+#[tokio::test]
+async fn old_signer_without_selection_proof_gives_an_update_error() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, _calls, _h) = start_recording_server(sk, true).await;
+    let signer = connect(addr).await;
+
+    match TypedSigner::sign_selection_proof(&signer, 100, &fulu_ctx(pk)).await {
+        Err(crypto::SigningError::RemoteSignerError(msg)) => {
+            assert!(msg.contains("update rvc-signer"), "{msg}");
+        }
+        other => panic!("expected RemoteSignerError, got {other:?}"),
+    }
 }

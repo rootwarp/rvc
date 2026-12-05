@@ -175,9 +175,9 @@ fn registered_methods_count_matches_live_listener() {
     // Update when a v2 (or DVT) signing method is added/removed
     // (see crates/signer-registry/src/lib.rs).
     #[cfg(not(feature = "dvt"))]
-    const EXPECTED: usize = 12;
+    const EXPECTED: usize = 13;
     #[cfg(feature = "dvt")]
-    const EXPECTED: usize = 19;
+    const EXPECTED: usize = 20;
     let run = if cfg!(feature = "dvt") { " --features dvt" } else { " default features" };
     assert_eq!(
         signer_registry::REGISTERED_METHODS.len(),

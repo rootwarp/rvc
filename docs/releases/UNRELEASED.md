@@ -606,3 +606,11 @@ allow_fee_recipients = ["0x..."]
 - rvc logs a warning at startup if a secret provider lists no key.
 - rvc logs a warning if the id of a secret names a different pubkey than its key.
 - The error for a secret that is not valid hex no longer contains a character of the secret.
+
+## Remote signing: rvc gets attestation selection proofs from a gRPC remote signer
+
+With a gRPC remote signer, rvc could not get an attestation selection proof, so its validators were never aggregators. `rvc-signer` now has the call `SignSelectionProof`, and rvc uses it (#1133).
+
+**On Electra and Fulu, rvc still makes no aggregates with a gRPC remote signer.** It cannot sign the aggregate itself over gRPC yet (#762).
+
+**Operators:** update `rvc-signer` before `rvc`. In a DVT cluster, update all nodes. With an old `rvc-signer`, the error tells you to update it. Other duties continue.

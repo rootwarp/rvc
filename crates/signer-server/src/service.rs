@@ -75,8 +75,9 @@ use crate::proto::signer_v2::{
     SignAttestationDataRequest, SignBeaconBlockRequest, SignBlindedBeaconBlockRequest,
     SignBlockHeaderRequest, SignBuilderRegistrationRequest, SignContributionAndProofRequest,
     SignRandaoRevealRequest, SignResponse as SignResponseV2, SignRootRequest,
-    SignSyncAggregatorSelectionDataRequest, SignSyncCommitteeMessageRequest,
-    SignVoluntaryExitRequest, SyncSelectionDuty, VoluntaryExitDuty,
+    SignSelectionProofRequest, SignSyncAggregatorSelectionDataRequest,
+    SignSyncCommitteeMessageRequest, SignVoluntaryExitRequest, SyncSelectionDuty,
+    VoluntaryExitDuty,
 };
 
 use crypto::PublicKey;
@@ -891,6 +892,68 @@ impl SignerServiceV2 for SignerServiceImpl {
                 target_epoch,
                 client_cn = %client_cn,
                 "sign_aggregate_and_proof: success"
+            );
+            Ok(Response::new(SignResponseV2 { signature: sig }))
+        }
+        .instrument(span)
+        .await
+    }
+
+    // ── SignSelectionProof ────────────────────────────────────────────────────
+
+    /// Sign an attestation aggregator selection proof over `slot`. Not slashable.
+    async fn sign_selection_proof(
+        &self,
+        req: Request<SignSelectionProofRequest>,
+    ) -> Result<Response<SignResponseV2>, Status> {
+        let span = trace_ctx::server_span("signer.v2.sign_selection_proof", req.metadata());
+        async move {
+            let client_cn = audit::cn::extract_client_cn(&req);
+            self.authorize_client_cn(&client_cn)?;
+            let r = req.into_inner();
+
+            let pubkey_bytes = validate_pubkey(&r.pubkey)?;
+            let pubkey_hex_str = pubkey_hex(&pubkey_bytes);
+            record_display(
+                &tracing::Span::current(),
+                fields::PUBKEY,
+                TruncatedPubkey::new(pubkey_hex_str.as_str()),
+            );
+
+            let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+            let slot = r.slot;
+            Span::current().record("slot", slot);
+
+            let plan = plan_sign(&PlanInput::AggregationSlot { slot, fork_version, gvr });
+            let ctx = self.request_ctx(
+                client_cn.clone(),
+                pubkey_from_bytes(&pubkey_bytes)?,
+                pubkey_bytes,
+                grpc_sign_type::AGGREGATION_SLOT,
+            );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Typed {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    duty: TypedDuty::AggregationSlot(slot),
+                })
+            })?;
+            let sig = dispatch_non_slashable(
+                gate.as_deref(),
+                self.backend.as_ref(),
+                self.metrics.as_deref(),
+                &self.backend_name,
+                &ctx,
+                &plan,
+                NonSlashableOp::SelectionProof,
+            )
+            .await
+            .map_err(dispatch_err_to_status)?;
+
+            tracing::info!(
+                pubkey = %pubkey_hex_str,
+                slot,
+                client_cn = %client_cn,
+                "sign_selection_proof: success"
             );
             Ok(Response::new(SignResponseV2 { signature: sig }))
         }
@@ -2355,6 +2418,15 @@ mod tests {
         .await
         .expect("sync_committee_message");
 
+        // 15. aggregation_slot
+        svc.sign_selection_proof(Request::new(SignSelectionProofRequest {
+            pubkey: pubkey.to_vec(),
+            fork_info: Some(sample_fork_info()),
+            slot: 650,
+        }))
+        .await
+        .expect("selection_proof");
+
         // 7. sync_aggregator_selection_data
         svc.sign_sync_aggregator_selection_data(Request::new(
             SignSyncAggregatorSelectionDataRequest {
@@ -2459,7 +2531,7 @@ mod tests {
         // Every type in the bounded set must have recorded a success.
         assert_eq!(
             grpc_sign_type::ALL.len(),
-            14,
+            15,
             "bounded type set must list every dispatched gRPC label"
         );
         for rpc_type in grpc_sign_type::ALL {

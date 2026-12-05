@@ -135,6 +135,13 @@ impl SignerServiceV2 for TestService {
         Err(Status::unimplemented("test mock"))
     }
 
+    async fn sign_selection_proof(
+        &self,
+        _request: Request<grpc_signer::proto::signer_v2::SignSelectionProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        Err(Status::unimplemented("test mock"))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         _request: Request<SignSyncAggregatorSelectionDataRequest>,

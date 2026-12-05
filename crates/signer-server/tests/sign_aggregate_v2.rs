@@ -188,3 +188,31 @@ async fn test_aggregate_signer_failure_does_not_persist_row() {
         "sign_aggregate_and_proof failure must not commit any attestation row"
     );
 }
+
+#[tokio::test]
+async fn selection_proof_signs_the_known_answer_and_stages_no_row() {
+    let (svc, db_path) = make_service_with_db();
+    let response = svc
+        .sign_selection_proof(Request::new(sv2::SignSelectionProofRequest {
+            pubkey: KNOWN_PUBKEY_BYTES.to_vec(),
+            fork_info: Some(sv2::ForkInfo {
+                previous_version: vec![0; 4],
+                current_version: vec![0; 4],
+                epoch: 0,
+                genesis_validators_root: vec![0xaa; 32],
+            }),
+            slot: 100,
+        }))
+        .await
+        .expect("sign_selection_proof");
+
+    let signature = crypto::Signature::from_bytes(&response.into_inner().signature).unwrap();
+    let pubkey = crypto::PublicKey::from_bytes(&*KNOWN_PUBKEY_BYTES).unwrap();
+    signature
+        .verify(&pubkey, &crypto::test_utils::KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0)
+        .expect("DOMAIN_SELECTION_PROOF over the slot");
+
+    let db = slashing::SlashingDb::open(&db_path).expect("re-open db");
+    let pubkey_hex = format!("0x{}", hex::encode(*KNOWN_PUBKEY_BYTES));
+    assert!(db.get_attestations(&pubkey_hex).expect("get_attestations").is_empty());
+}

@@ -19,6 +19,7 @@ service SignerService {
   rpc SignSyncCommitteeMessage         (SignSyncCommitteeMessageRequest)         returns (SignResponse);
   rpc SignSyncAggregatorSelectionData  (SignSyncAggregatorSelectionDataRequest)  returns (SignResponse);
   rpc SignContributionAndProof         (SignContributionAndProofRequest)         returns (SignResponse);
+  rpc SignSelectionProof               (SignSelectionProofRequest)               returns (SignResponse);
   rpc SignBuilderRegistration          (SignBuilderRegistrationRequest)          returns (SignResponse);
   rpc SignRandaoReveal                 (SignRandaoRevealRequest)                 returns (SignResponse);
   rpc SignVoluntaryExit                (SignVoluntaryExitRequest)                returns (SignResponse);
@@ -85,6 +86,12 @@ message SignSyncAggregatorSelectionDataRequest {
   uint64   slot               = 3;
   uint64   subcommittee_index = 4;
   uint32   fork_id            = 5;   // PHASE0 .. FULU enum
+}
+// Attestation aggregator selection proof: DOMAIN_SELECTION_PROOF over the slot.
+message SignSelectionProofRequest {
+  bytes    pubkey    = 1;
+  ForkInfo fork_info = 2;
+  uint64   slot      = 3;
 }
 message SignContributionAndProofRequest {
   bytes    pubkey            = 1;
@@ -296,5 +303,6 @@ message PartialSignTypedDutyRequest {
     VoluntaryExitDuty       voluntary_exit       = 6;
     BuilderRegistrationDuty builder_registration = 7;
     ProposerPreferencesDuty proposer_preferences = 8;
+    uint64                  aggregation_slot     = 9;
   }
 }

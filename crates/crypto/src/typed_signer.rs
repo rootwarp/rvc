@@ -205,6 +205,18 @@ pub trait TypedSigner: Send + Sync {
         ctx: &SignContext,
     ) -> Result<Signature, SigningError>;
 
+    /// Sign an attestation selection proof (DOMAIN_SELECTION_PROOF).
+    ///
+    /// Default: unsupported. Only a gRPC remote signer needs the typed duty.
+    async fn sign_selection_proof(
+        &self,
+        slot: Slot,
+        ctx: &SignContext,
+    ) -> Result<Signature, SigningError> {
+        let _ = (slot, ctx);
+        Err(SigningError::UnsupportedDuty { duty: "selection_proof" })
+    }
+
     /// Sign a contribution-and-proof (DOMAIN_CONTRIBUTION_AND_PROOF).
     async fn sign_contribution_and_proof(
         &self,

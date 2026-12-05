@@ -57,8 +57,8 @@ pub enum MessageKind {
     /// Gloas-safe `SignRoot` / `PartialSignRoot` — duty selected on the wire
     /// (non-slashable; aggregate, contribution, PTC, proposer preferences).
     Root,
-    /// `PartialSignTypedDuty` — RANDAO, sync selection, exit or builder
-    /// registration, selected on the wire (non-slashable).
+    /// `PartialSignTypedDuty` — RANDAO, selection proof, sync selection, exit or
+    /// builder registration, selected on the wire (non-slashable).
     TypedDuty,
 }
 
@@ -255,6 +255,13 @@ pub const REGISTERED_METHODS: &[SigningMethod] = &[
         message_kind: MessageKind::SyncSelection,
         gate_routing: GateRouting::NonSlashable,
         gate_method: Some("sign_sync_committee_selection_proof"),
+    },
+    SigningMethod {
+        service: V2_SIGNER_SERVICE,
+        method: "SignSelectionProof",
+        message_kind: MessageKind::Selection,
+        gate_routing: GateRouting::NonSlashable,
+        gate_method: Some("sign_selection_proof"),
     },
     SigningMethod {
         service: V2_SIGNER_SERVICE,

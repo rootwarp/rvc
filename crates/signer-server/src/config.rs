@@ -200,7 +200,9 @@ impl DvtAllowedDuties {
             }
             TypedDuty::BuilderRegistration(d) => &d.fee_recipient,
             TypedDuty::ProposerPreferences(d) => &d.fee_recipient,
-            TypedDuty::RandaoEpoch(_) | TypedDuty::SyncSelection(_) => return Ok(()),
+            TypedDuty::RandaoEpoch(_)
+            | TypedDuty::SyncSelection(_)
+            | TypedDuty::AggregationSlot(_) => return Ok(()),
         };
         if self.fee_recipients.iter().any(|allowed| allowed[..] == fee_recipient[..]) {
             Ok(())

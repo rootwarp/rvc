@@ -41,6 +41,7 @@ use eth_types::{
 use rvc_crypto::test_utils::{
     KAT_AGGREGATE_AND_PROOF_SIGNING_ROOT_PHASE0, KAT_ATTESTATION_SIGNING_ROOT_ELECTRA_BOUNDARY,
     KAT_BLOCK_SIGNING_ROOT_PHASE0, KAT_BUILDER_REGISTRATION_SIGNING_ROOT,
+    KAT_SELECTION_PROOF_SIGNING_ROOT_ALTAIR, KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0,
     KAT_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT_PHASE0, KAT_VOLUNTARY_EXIT_SIGNING_ROOT_EIP7044_DENEB,
 };
 use rvc_crypto::{
@@ -322,14 +323,12 @@ fn kat_attestation_signing_root_electra_boundary() {
 
 #[test]
 fn kat_selection_proof_signing_root_phase0() {
-    const EXPECTED: Root = [
-        0x49, 0x98, 0x34, 0x4d, 0xc2, 0x6f, 0x87, 0x23, 0xf3, 0x8c, 0x80, 0x43, 0xd9, 0x6b, 0x76,
-        0xa8, 0x92, 0x14, 0xee, 0xd0, 0x54, 0x0e, 0x3c, 0x28, 0x3c, 0x8a, 0xd0, 0x4c, 0x8f, 0x4d,
-        0xb7, 0xaf,
-    ];
     let schedule = compressed_schedule();
     let slot: Slot = 100;
-    assert_eq!(signing_root_for(&DutyRef::SelectionProof(slot), &signing_ctx(&schedule)), EXPECTED);
+    assert_eq!(
+        signing_root_for(&DutyRef::SelectionProof(slot), &signing_ctx(&schedule)),
+        KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0
+    );
 }
 
 // Altair fork-aware selection proof (test_sign_selection_proof_fork_aware).
@@ -338,14 +337,9 @@ fn kat_selection_proof_signing_root_phase0() {
 // assert signing_root_for parity on a compressed-schedule Altair slot.
 #[test]
 fn kat_selection_proof_signing_root_altair() {
-    const EXPECTED: Root = [
-        0x5f, 0xcb, 0x4a, 0xf2, 0x8d, 0x98, 0x73, 0xca, 0x50, 0xd8, 0x04, 0xa0, 0xcf, 0xbb, 0x9f,
-        0xdb, 0x69, 0x17, 0xe4, 0xa9, 0xad, 0x9f, 0x14, 0x8c, 0xd8, 0x6c, 0x58, 0x91, 0xeb, 0xf1,
-        0x49, 0xac,
-    ];
     let slot: Slot = 74240 * SLOTS_PER_EPOCH;
     let domain = compute_domain(DOMAIN_SELECTION_PROOF, ALTAIR, GVR);
-    assert_eq!(compute_signing_root(&slot, domain), EXPECTED);
+    assert_eq!(compute_signing_root(&slot, domain), KAT_SELECTION_PROOF_SIGNING_ROOT_ALTAIR);
 
     let schedule = compressed_schedule();
     let altair_slot = 10 * SLOTS_PER_EPOCH;

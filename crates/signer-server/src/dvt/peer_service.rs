@@ -836,6 +836,9 @@ impl PeerSignerService for PeerSignerServiceImpl {
             TypedDuty::RandaoEpoch(epoch) => {
                 plan_sign(&PlanInput::Randao { epoch, fork_version, gvr })
             }
+            TypedDuty::AggregationSlot(slot) => {
+                plan_sign(&PlanInput::AggregationSlot { slot, fork_version, gvr })
+            }
             TypedDuty::SyncSelection(d) => plan_sign(&PlanInput::SyncCommitteeSelection {
                 data: SyncAggregatorSelectionData {
                     slot: d.slot,

@@ -852,6 +852,19 @@ impl SignerServiceV2 for CapturingV2 {
         Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
     }
 
+    async fn sign_selection_proof(
+        &self,
+        request: Request<grpc_signer::proto::signer_v2::SignSelectionProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        let r = request.into_inner();
+        self.record("sign_selection_proof", r.encode_to_vec());
+        let fi = r.fork_info.as_ref().ok_or_else(|| Status::invalid_argument("fork_info"))?;
+        let (curr, gvr) = Self::fork(fi);
+        let domain = crypto::compute_domain(eth_types::DOMAIN_SELECTION_PROOF, curr, gvr);
+        let root = crypto::compute_signing_root(&r.slot, domain);
+        Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         request: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -1352,6 +1365,7 @@ async fn test_remaining_duties_request_bytes_match_direct_typed_signer() {
     TypedSigner::sign_randao_reveal(&grpc, 3, &ctx).await.unwrap();
     TypedSigner::sign_sync_committee_message(&grpc, 100, [0x88; 32], &ctx).await.unwrap();
     TypedSigner::sign_sync_aggregator_selection(&grpc, 100, 2, &ctx).await.unwrap();
+    TypedSigner::sign_selection_proof(&grpc, 100, &ctx).await.unwrap();
     TypedSigner::sign_contribution_and_proof(&grpc, &cap, &ctx).await.unwrap();
     TypedSigner::sign_voluntary_exit(&grpc, &exit, &ctx).await.unwrap();
     TypedSigner::sign_builder_registration(&grpc, &reg, [0; 4], &ctx).await.unwrap();
@@ -1362,6 +1376,7 @@ async fn test_remaining_duties_request_bytes_match_direct_typed_signer() {
             "sign_randao_reveal",
             "sign_sync_committee_message",
             "sign_sync_aggregator_selection_data",
+            "sign_selection_proof",
             "sign_contribution_and_proof",
             "sign_voluntary_exit",
             "sign_builder_registration",
@@ -1375,6 +1390,7 @@ async fn test_remaining_duties_request_bytes_match_direct_typed_signer() {
     svc.sign_randao_reveal(3, &pk, &schedule, &GVR).await.unwrap();
     svc.sign_sync_committee_message(&[0x88; 32], 100, &pk, &schedule, &GVR).await.unwrap();
     svc.sign_sync_committee_selection_proof(100, 2, &pk, &schedule, &GVR).await.unwrap();
+    svc.sign_selection_proof(100, &pk, &schedule, &GVR).await.unwrap();
     svc.sign_contribution_and_proof(&cap, &pk, &schedule, &GVR).await.unwrap();
     svc.sign_voluntary_exit(&exit, &pk, &schedule, &GVR).await.unwrap();
     svc.sign_builder_registration(&reg, &pk, [0; 4]).await.unwrap();
@@ -1745,4 +1761,27 @@ async fn test_gloas_header_with_body_ssz_selects_sign_block_header() {
         !bytes.windows(hdr.body_ssz.len()).any(|w| w == hdr.body_ssz.as_slice()),
         "body_ssz must not appear on the SignBlockHeader wire"
     );
+}
+
+/// #1133: rvc gets the attestation selection proof from a gRPC remote signer.
+#[tokio::test]
+async fn grpc_selection_proof_signs_the_known_answer() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, _capture, _handle) = start_capturing_server(sk.to_bytes()).await;
+    let svc = grpc_vc(connect_grpc(addr).await);
+    // The slot itself is after the Bellatrix epoch: only `slot / 32` is in Altair.
+    let mainnet = ForkSchedule {
+        altair_fork_epoch: 74_240,
+        bellatrix_fork_epoch: 144_896,
+        ..phase0_schedule()
+    };
+
+    for (slot, schedule, root) in [
+        (100, phase0_schedule(), crypto::test_utils::KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0),
+        (74_240 * 32, mainnet, crypto::test_utils::KAT_SELECTION_PROOF_SIGNING_ROOT_ALTAIR),
+    ] {
+        let signature = svc.sign_selection_proof(slot, &pk, &schedule, &[0xaa; 32]).await.unwrap();
+        signature.verify(&pk, &root).expect("DOMAIN_SELECTION_PROOF and the fork of the slot");
+    }
 }

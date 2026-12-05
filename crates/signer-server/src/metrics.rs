@@ -22,8 +22,7 @@ pub mod grpc_sign_type {
     pub const CONTRIBUTION_AND_PROOF: &str = "contribution_and_proof";
     pub const BUILDER_REGISTRATION: &str = "builder_registration";
     pub const VOLUNTARY_EXIT: &str = "voluntary_exit";
-    /// Web3Signer `AGGREGATION_SLOT` (HTTP-only; domain 0x05 selection proof).
-    /// Not a v2 gRPC RPC, but shares the A7 `sign_*` series when HTTP dispatches.
+    /// Web3Signer `AGGREGATION_SLOT` and gRPC `SignSelectionProof` (domain 0x05).
     pub const AGGREGATION_SLOT: &str = "aggregation_slot";
     /// Web3Signer `PAYLOAD_ATTESTATION` and gRPC `SignRoot` (domain 0x0C PTC attester).
     pub const PAYLOAD_ATTESTATION: &str = "payload_attestation";
@@ -50,6 +49,7 @@ pub mod grpc_sign_type {
         PROPOSER_PREFERENCES,
         BUILDER_REQUEST_AUTH,
         EXECUTION_PAYLOAD_ENVELOPE,
+        AGGREGATION_SLOT,
     ];
 }
 
@@ -818,13 +818,14 @@ mod tests {
 
     #[test]
     fn test_grpc_sign_type_all_lists_dispatched_handlers() {
-        assert_eq!(grpc_sign_type::ALL.len(), 14);
+        assert_eq!(grpc_sign_type::ALL.len(), 15);
         assert_eq!(grpc_sign_type::ALL[0], grpc_sign_type::BEACON_BLOCK);
         assert_eq!(grpc_sign_type::ALL[9], grpc_sign_type::VOLUNTARY_EXIT);
         assert_eq!(grpc_sign_type::ALL[10], grpc_sign_type::PAYLOAD_ATTESTATION);
         assert_eq!(grpc_sign_type::ALL[11], grpc_sign_type::PROPOSER_PREFERENCES);
         assert_eq!(grpc_sign_type::ALL[12], grpc_sign_type::BUILDER_REQUEST_AUTH);
         assert_eq!(grpc_sign_type::ALL[13], grpc_sign_type::EXECUTION_PAYLOAD_ENVELOPE);
+        assert_eq!(grpc_sign_type::ALL[14], grpc_sign_type::AGGREGATION_SLOT);
     }
 
     #[tokio::test]
