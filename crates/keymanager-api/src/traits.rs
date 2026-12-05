@@ -115,6 +115,11 @@ pub enum SlashingProtectionError {
     /// [`Self::NoFreeWindow`].
     #[error("interchange import queue exceeded the wait bound; retry after {retry_after_secs}s")]
     ImportQueueFull { retry_after_secs: u64 },
+    /// The export has values that an import refuses. No key was removed.
+    ///
+    /// The string names each such key and the reason. It is safe to surface.
+    #[error("{0}")]
+    NotImportable(String),
 }
 
 /// Interchange blob returned by [`SlashingProtection::export_interchange`].

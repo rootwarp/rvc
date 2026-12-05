@@ -723,51 +723,77 @@ async fn delete_aborts_when_a_requested_not_loaded_key_cannot_be_exported() {
     assert_eq!(db.get_attestations(&bad_hex).expect("bad").len(), 1);
 }
 
-#[tokio::test]
-async fn a_not_loaded_key_with_wrapped_legacy_rows_is_not_active_with_the_same_floors() {
-    let key = test_pubkey(51);
-    let hex_key = pubkey_hex(key);
-    let gvr = chain_gvr();
-    let wrapped = (1_u64 << 63).to_string();
-    let dir = tempfile::tempdir().expect("db");
-    let path = dir.path().join("wrapped.db");
+/// A database with one old row. Its source epoch `2^63` is stored as `i64::MIN`.
+fn db_with_wrapped_row(dir: &std::path::Path, hex_key: &str) -> Arc<SlashingDb> {
+    let path = dir.join("wrapped.db");
     drop(SlashingDb::open(&path).expect("schema"));
-    {
-        let conn = rusqlite::Connection::open(&path).expect("second connection");
-        conn.execute(
+    rusqlite::Connection::open(&path)
+        .expect("second connection")
+        .execute(
             "INSERT INTO attestations \
              (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root) \
              VALUES ('local-vc', ?1, ?2, 101, '0xleg', ?3)",
-            (&hex_key, i64::MIN, CHAIN_GVR_HEX),
+            (hex_key, i64::MIN, CHAIN_GVR_HEX),
         )
         .expect("legacy row");
+    Arc::new(SlashingDb::open(&path).expect("reopen"))
+}
+
+fn assert_refused(result: Result<DeleteKeystoresResponse, ApiError>, refused: &str) {
+    match result {
+        Err(ApiError::Internal(message)) => {
+            assert!(
+                message.starts_with("slashing protection export failed; no keystores deleted"),
+                "{message}"
+            );
+            let reason = format!("{refused} cannot be imported (out of range: source_epoch=");
+            assert!(message.contains(&reason), "{message}");
+            assert_eq!(message.matches("cannot be imported").count(), 1, "{message}");
+        }
+        other => panic!("DELETE must refuse an export that cannot be imported, got {other:?}"),
     }
-    let db = Arc::new(SlashingDb::open(&path).expect("reopen"));
+}
+
+/// One key with a history that cannot be imported stops the whole request, also
+/// on a retry. The other key is then deleted with its history.
+#[tokio::test]
+async fn delete_refuses_a_request_with_a_history_that_cannot_be_imported() {
+    let good = test_pubkey(51);
+    let bad = test_pubkey(52);
+    let good_hex = pubkey_hex(good);
+    let bad_hex = pubkey_hex(bad);
+    let gvr = chain_gvr();
+    let dir = tempfile::tempdir().expect("db");
+    let db = db_with_wrapped_row(dir.path(), &bad_hex);
+    db.seed_attestation(&good_hex, 1, 2, Some("0xok".into()), &gvr).expect("good");
     let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), gvr));
-    let (_keys, _store, state) = loaded_state(Vec::new(), adapter);
+    let (keys, store, state) = loaded_state(vec![good, bad], adapter);
 
-    let first = delete(Arc::clone(&state), vec![hex_key.clone()]).await.expect("first");
-    assert_eq!(first.data[0].status, DeleteStatus::NotActive);
-    let first_json: serde_json::Value =
-        serde_json::from_str(&first.slashing_protection).expect("json");
-    assert_eq!(first_json["metadata"]["genesis_validators_root"], CHAIN_GVR_HEX);
-    assert_eq!(
-        attestation_epochs(&first_json, &hex_key),
-        vec![(wrapped, "101".into())],
-        "a legacy i64::MIN source is exported as 2^63, not a signed epoch"
-    );
+    for _ in 0..2 {
+        let request = vec![good_hex.clone(), bad_hex.clone()];
+        assert_refused(delete(Arc::clone(&state), request).await, &bad_hex);
+        assert_eq!(keys.deletes(), 0, "nothing is removed");
+        assert!(keys.has_key(&good) && keys.has_key(&bad), "both keys stay loaded");
+        assert!(!store.is_signing_enabled(&good) && !store.is_signing_enabled(&bad));
+    }
 
-    let second = delete(state, vec![hex_key.clone()]).await.expect("retry");
-    assert_eq!(second.data[0].status, DeleteStatus::NotActive);
-    let second_json: serde_json::Value =
-        serde_json::from_str(&second.slashing_protection).expect("json");
-    assert_eq!(second_json, first_json);
+    let body = delete(state, vec![good_hex.clone()]).await.expect("without the refused key");
+    assert_eq!(body.data[0].status, DeleteStatus::Deleted);
+    let json: serde_json::Value = serde_json::from_str(&body.slashing_protection).expect("json");
+    assert_eq!(attestation_epochs(&json, &good_hex), vec![("1".into(), "2".into())]);
+    assert!(keys.has_key(&bad));
+    assert_eq!(db.get_attestations(&bad_hex).expect("bad").len(), 1, "the history stays");
+}
 
-    let conn = rusqlite::Connection::open(&path).expect("read back");
-    let stored: i64 = conn
-        .query_row("SELECT source_epoch FROM attestations WHERE pubkey = ?1", [&hex_key], |row| {
-            row.get(0)
-        })
-        .expect("stored source");
-    assert_eq!(stored, i64::MIN, "export must not rewrite the wrapped row");
+/// A key that is not loaded can still have a keystore file, so it is refused too.
+#[tokio::test]
+async fn delete_refuses_a_not_loaded_key_with_a_history_that_cannot_be_imported() {
+    let hex_key = pubkey_hex(test_pubkey(53));
+    let dir = tempfile::tempdir().expect("db");
+    let db = db_with_wrapped_row(dir.path(), &hex_key);
+    let adapter = Arc::new(SlashingProtectionAdapter::new_in_free_window(db, chain_gvr()));
+    let (keys, _store, state) = loaded_state(Vec::new(), adapter);
+
+    assert_refused(delete(state, vec![hex_key.clone()]).await, &hex_key);
+    assert_eq!(keys.deletes(), 0, "nothing is removed");
 }

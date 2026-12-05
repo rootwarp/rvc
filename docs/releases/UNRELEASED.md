@@ -540,6 +540,10 @@ The new counter `rvc_slot_context_head_fallback_total` counts the slots that use
 
 Old releases could store a source epoch of `2^63` or more as a negative number. The surround check did not see such a row. Now rvc refuses each attestation that surrounds it. Only a database with such a row is affected, and the key then cannot attest above that row.
 
+## Keymanager API: DELETE refuses a key whose history cannot be imported
+
+Old releases could store an epoch or a slot of `2^63` or more. DELETE then removed the key and returned a history that rvc refuses to import. Now DELETE returns HTTP 500, names the key, and removes no key of the request. The keys stay disabled. `docs/keymanager-api.md` says what to do next.
+
 ## Health: `/health` and `/readyz` read the live state on each request
 
 This is part 2 of #670, and it completes #670.

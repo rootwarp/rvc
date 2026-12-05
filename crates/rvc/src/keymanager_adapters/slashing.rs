@@ -299,7 +299,7 @@ impl SlashingProtection for SlashingProtectionAdapter {
     /// one `conn` lock for the whole read and runs the per-validator export
     /// only for those keys. An unrepresentable floor on a key that was not
     /// requested does not fail this call. A requested key that cannot be
-    /// represented does.
+    /// represented does, and so does a key whose record an import refuses.
     ///
     /// The history count and the export each run on a `spawn_blocking` thread.
     /// The count takes `conn` and drops it before this function awaits the
@@ -393,6 +393,7 @@ impl SlashingProtection for SlashingProtectionAdapter {
                     db.export_pubkeys(&gvr, &requested).map_err(map_slashing_db_error)?;
                 #[cfg(test)]
                 run_test_hook(&after_export_read);
+                let interchange = refuse_unimportable(interchange)?;
                 let json = serde_json::to_string(&interchange).map_err(|e| {
                     SlashingProtectionError::Backend(format!("serialization failed: {e}"))
                 })?;
@@ -410,6 +411,33 @@ impl SlashingProtection for SlashingProtectionAdapter {
         }
         Ok(ExportedInterchange { json, with_history })
     }
+}
+
+/// Return `interchange`, or an error that names each key whose record
+/// [`SlashingDb::import`] refuses.
+///
+/// Old releases stored an epoch or a slot of `2^63` or more. The export writes
+/// such a value, but an import refuses it. Without this check, a DELETE removes
+/// the key and its history cannot go with it.
+fn refuse_unimportable(
+    interchange: slashing::InterchangeFormat,
+) -> Result<slashing::InterchangeFormat, SlashingProtectionError> {
+    if SlashingDb::validate_interchange_ranges(&interchange).is_ok() {
+        return Ok(interchange);
+    }
+    let metadata = interchange.metadata;
+    let refused: Vec<String> = interchange
+        .data
+        .into_iter()
+        .filter_map(|record| {
+            let pubkey = record.pubkey.clone();
+            let single =
+                slashing::InterchangeFormat { metadata: metadata.clone(), data: vec![record] };
+            let err = SlashingDb::validate_interchange_ranges(&single).err()?;
+            Some(format!("the history of {pubkey} cannot be imported ({err})"))
+        })
+        .collect();
+    Err(SlashingProtectionError::NotImportable(refused.join(", ")))
 }
 
 fn pubkey_from_canonical_hex(hex_key: &str) -> Result<Pubkey, SlashingProtectionError> {

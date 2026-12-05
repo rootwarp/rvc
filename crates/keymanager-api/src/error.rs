@@ -134,6 +134,7 @@ pub fn map_slashing_protection_error(err: SlashingProtectionError, ctx: &str) ->
             ),
             retry_after_secs: Some(retry_after_secs),
         },
+        SlashingProtectionError::NotImportable(msg) => ApiError::Internal(msg),
         SlashingProtectionError::Backend(detail) => map_backend_to_api_error(&detail, ctx),
     }
 }
@@ -160,6 +161,17 @@ pub fn map_slashing_export_error(err: SlashingProtectionError) -> ApiError {
             ),
             retry_after_secs: Some(retry_after_secs),
         },
+        SlashingProtectionError::NotImportable(detail) => {
+            tracing::error!(
+                error = %escape_log_control_chars(&detail),
+                "DELETE aborted: the slashing-protection export cannot be imported"
+            );
+            ApiError::Internal(format!(
+                "slashing protection export failed; no keystores deleted: {detail}. The keys of \
+                 this request stay disabled. Send the request again without the named keys, and \
+                 do not move the named keys to another client"
+            ))
+        }
         SlashingProtectionError::Backend(detail) => {
             let req_id = Uuid::new_v4();
             let safe = escape_log_control_chars(&detail);
@@ -336,6 +348,10 @@ mod tests {
             (SlashingProtectionError::InvalidInterchange("x".into()), StatusCode::BAD_REQUEST),
             (SlashingProtectionError::Backend("db".into()), StatusCode::INTERNAL_SERVER_ERROR),
             (
+                SlashingProtectionError::NotImportable("key".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
                 SlashingProtectionError::NoFreeWindow(
                     "NoFreeWindow: estimated hold 1 ms does not fit a free window of 0 ms; split the payload"
                         .into(),
@@ -388,6 +404,22 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let msg = json["message"].as_str().unwrap_or("");
         assert!(msg.contains("retry"), "msg={msg}");
+    }
+
+    #[test]
+    fn test_export_that_cannot_be_imported_names_the_key() {
+        let api = map_slashing_export_error(SlashingProtectionError::NotImportable("0xab".into()));
+        match api {
+            ApiError::Internal(msg) => {
+                assert!(
+                    msg.starts_with(
+                        "slashing protection export failed; no keystores deleted: 0xab. "
+                    ),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Internal, got {other:?}"),
+        }
     }
 
     #[tokio::test]
