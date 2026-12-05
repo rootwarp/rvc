@@ -899,13 +899,16 @@ struct ScannedFile<'a> {
 /// Fns in a set of coordinator test files that drive a slot loop without
 /// holding [`m2_metric_lock`].
 ///
-/// A fn drives the loop when its body has `.run()` or `::run(`, or calls a
-/// fn that drives it without holding the lock. Calls are matched by name in
-/// every file of the set, so a helper reached from a child module or a
-/// sibling file counts. The lock is held at a call when the body's top level
-/// binds `let <name> = m2_metric_lock().await;` before it, `<name>` is not
-/// `_`, and no `drop(<name>)` comes in between. Comments and literals are
-/// blanked first. A run site outside every fn body, and a lockless helper
+/// A fn drives the loop when its body has `.run()` or `::run(`, or names a
+/// fn that drives it without holding the lock. A name counts as a call
+/// also when it is not followed by `(` (a fn value such as
+/// `let drive = helper;`), but not in a `use` item or after `.`. Names are
+/// matched in every file of the set, so a helper reached from a child module
+/// or a sibling file counts. The lock is held at a call when the body's top
+/// level binds `let <name> = m2_metric_lock().await;` before it, `<name>` is
+/// not `_`, and `<name>` does not occur in between. Any occurrence (a
+/// `drop`, a move into a block or another binding) counts as a release.
+/// Comments and literals are blanked first. A run site outside every fn body, and a lockless helper
 /// that no fn calls, are reported. A test whose body has a
 /// `// m2_lock_exempt: <reason>` comment is listed in `exempt` instead.
 /// `include!` and `path` attributes (also inside `cfg_attr`) are listed in
@@ -1186,7 +1189,7 @@ fn fn_items(code: &[u8]) -> Vec<ScannedFn> {
 }
 
 /// `true` when a top-level `let <name> = m2_metric_lock().await;` of `f`
-/// comes before `at` and no `drop(<name>)` sits between them.
+/// comes before `at` and `<name>` does not occur between them.
 fn lock_held(code: &[u8], f: &ScannedFn, at: usize) -> bool {
     let mut depth = 0usize;
     let mut i = f.body.start;
@@ -1197,13 +1200,8 @@ fn lock_held(code: &[u8], f: &ScannedFn, at: usize) -> bool {
             _ => {}
         }
         if depth == 1 && is_word_at(code, i, b"let") {
-            if let Some(name) = lock_binding(code, i + 3) {
-                let dropped = find_all(&code[i..at], b"drop(").into_iter().any(|offset| {
-                    let arg = skip_ws(code, i + offset + 5);
-                    let arg_end = ident_end(code, arg);
-                    code[arg..arg_end] == *name.as_bytes() && code[skip_ws(code, arg_end)] == b')'
-                });
-                if !dropped {
+            if let Some((name, end)) = lock_binding(code, i + 3) {
+                if end <= at && find_words(&code[end..at], name.as_bytes()).is_empty() {
                     return true;
                 }
             }
@@ -1213,8 +1211,9 @@ fn lock_held(code: &[u8], f: &ScannedFn, at: usize) -> bool {
     false
 }
 
-/// The `<name>` of `let [mut] <name> = m2_metric_lock().await;` at `at`.
-fn lock_binding(code: &[u8], at: usize) -> Option<String> {
+/// The `<name>` of `let [mut] <name> = m2_metric_lock().await;` at `at`, and
+/// the offset after its `;`.
+fn lock_binding(code: &[u8], at: usize) -> Option<(String, usize)> {
     let mut i = skip_ws(code, at);
     if is_word_at(code, i, b"mut") {
         i = skip_ws(code, i + 3);
@@ -1232,21 +1231,133 @@ fn lock_binding(code: &[u8], at: usize) -> Option<String> {
         }
         i += token.len();
     }
-    Some(name)
+    Some((name, i))
 }
 
-/// Calls of the plain fn `name(` (not `fn name`, not a `.name(` method).
+/// Uses of the plain fn `name` (not `fn name`, a `.name` method or field).
+/// A call `name(` and any other use (an argument) is a site. For a fn value
+/// `let <var> = name;`, the sites are the uses of `<var>` in the rest of
+/// that block, so the lock is checked where the value is called. In a `use`
+/// item, `name as <alias>` gives the uses of `<alias>`, and other names are
+/// not sites. `r#use` and a `use<..>` bound do not start a `use` item.
 fn call_sites(code: &[u8], name: &str) -> Vec<usize> {
-    find_words(code, name.as_bytes())
-        .into_iter()
-        .filter(|&at| code[skip_ws(code, at + name.len())] == b'(')
-        .filter(|&at| {
-            let before = &code[..at];
-            let prev = before.iter().rposition(|c| !c.is_ascii_whitespace());
-            let after_fn = prev.is_some_and(|p| p >= 1 && is_word_at(code, p - 1, b"fn"));
-            !after_fn && prev.is_none_or(|p| code[p] != b'.')
-        })
-        .collect()
+    uses_of(code, name.as_bytes(), 0..code.len(), 0)
+}
+
+fn uses_of(code: &[u8], name: &[u8], range: std::ops::Range<usize>, depth: usize) -> Vec<usize> {
+    let mut sites = Vec::new();
+    for at in find_words(&code[..range.end], name).into_iter().filter(|&at| at >= range.start) {
+        let prev = code[..at].iter().rposition(|c| !c.is_ascii_whitespace());
+        let after_fn = prev.is_some_and(|p| p >= 1 && is_word_at(code, p - 1, b"fn"));
+        if after_fn || prev.is_some_and(|p| code[p] == b'.') {
+            continue;
+        }
+        if depth > 8 {
+            sites.push(at);
+            continue;
+        }
+        let next = skip_ws(code, at + name.len());
+        if use_item_end(code, at).is_some() {
+            if is_word_at(code, next, b"as") {
+                let alias_at = skip_ws(code, next + 2);
+                let alias = &code[alias_at..ident_end(code, alias_at)];
+                if !alias.is_empty() && alias != b"_" {
+                    sites.extend(uses_of(code, alias, 0..code.len(), depth + 1));
+                }
+            }
+            continue;
+        }
+        match fn_value_binding(code, at, name.len()) {
+            Some(var) if var == b"_" => {}
+            Some(var) => {
+                let rest = at + name.len()..block_end(code, at);
+                sites.extend(uses_of(code, var, rest, depth + 1));
+            }
+            None => sites.push(at),
+        }
+    }
+    sites
+}
+
+/// The `<var>` of `let [mut] <var>[: <type>] = [<path>::]<name>;` when `at`
+/// is that `<name>`.
+fn fn_value_binding(code: &[u8], at: usize, name_len: usize) -> Option<&[u8]> {
+    if code.get(skip_ws(code, at + name_len)) != Some(&b';') {
+        return None;
+    }
+    let prev_non_ws = |end: usize| code[..end].iter().rposition(|c| !c.is_ascii_whitespace());
+    let mut path_at = at;
+    while let Some(colons) = prev_non_ws(path_at).filter(|&p| p >= 1 && &code[p - 1..=p] == b"::") {
+        path_at = colons - 1;
+        let Some(segment_end) = prev_non_ws(path_at).filter(|&p| is_ident_byte(code[p])) else {
+            break;
+        };
+        path_at =
+            code[..=segment_end].iter().rposition(|&c| !is_ident_byte(c)).map_or(0, |p| p + 1);
+    }
+    let eq = prev_non_ws(path_at)?;
+    if code[eq] != b'=' || eq == 0 || b"=!<>+-*/%&|^".contains(&code[eq - 1]) {
+        return None;
+    }
+    let let_at = *find_words(&code[..eq], b"let").last()?;
+    let mut depth = 0i32;
+    for &byte in &code[let_at..eq] {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'{' | b'}' => return None,
+            b';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    let mut var_at = skip_ws(code, let_at + 3);
+    if is_word_at(code, var_at, b"mut") {
+        var_at = skip_ws(code, var_at + 3);
+    }
+    let var = &code[var_at..ident_end(code, var_at)];
+    (!var.is_empty()).then_some(var)
+}
+
+/// The offset of the `}` that closes the block that holds `at`.
+fn block_end(code: &[u8], at: usize) -> usize {
+    let mut depth = 0usize;
+    for (offset, &byte) in code[at..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return at + offset,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// The offset of the `;` of the `use` item that holds `at`, if one does.
+fn use_item_end(code: &[u8], at: usize) -> Option<usize> {
+    let start =
+        find_words(&code[..at], b"use").into_iter().rev().find(|&u| use_item_starts_at(code, u))?;
+    find_from(code, b";", start).filter(|&end| at < end)
+}
+
+/// `true` when the word `use` at `u` starts an item: only a visibility, an
+/// attribute or a block edge comes before it. Thus `r#use` (after `#`) and a
+/// `use<..>` bound (after `+`) do not.
+fn use_item_starts_at(code: &[u8], u: usize) -> bool {
+    let prev_non_ws = |end: usize| code[..end].iter().rposition(|c| !c.is_ascii_whitespace());
+    let mut prev = prev_non_ws(u);
+    if let Some(p) = prev.filter(|&p| code[p] == b')') {
+        let Some(open) = code[..p].iter().rposition(|&c| c == b'(') else {
+            return false;
+        };
+        prev = prev_non_ws(open);
+        if !prev.is_some_and(|q| q >= 2 && is_word_at(code, q - 2, b"pub")) {
+            return false;
+        }
+    }
+    if let Some(q) = prev.filter(|&q| q >= 2 && is_word_at(code, q - 2, b"pub")) {
+        prev = prev_non_ws(q - 2);
+    }
+    prev.is_none_or(|p| b";{}]".contains(&code[p]))
 }
 
 fn has_exempt_reason(item: &str) -> bool {
@@ -1431,6 +1542,77 @@ macro_rules! generated {
         orchestrator.run().await;
     };
 }
+
+use self::helper_without_lock as _;
+
+#[tokio::test]
+async fn calls_helper_through_a_fn_value_unlocked() {
+    let drive = helper_without_lock;
+    drive([0; 32]).await;
+}
+
+#[tokio::test]
+async fn calls_helper_through_a_fn_value_locked() {
+    let _guard = m2_metric_lock().await;
+    let drive = helper_without_lock;
+    drive([0; 32]).await;
+}
+
+#[tokio::test]
+async fn guard_moved_into_a_block() {
+    let guard = m2_metric_lock().await;
+    {
+        let _moved = guard;
+    }
+    orchestrator.run().await;
+}
+
+#[tokio::test]
+async fn guard_moved_then_dropped() {
+    let guard = m2_metric_lock().await;
+    let moved = guard;
+    drop(moved);
+    orchestrator.run().await;
+}
+
+#[tokio::test]
+async fn guard_used_after_run() {
+    let guard = m2_metric_lock().await;
+    orchestrator.run().await;
+    drop(guard);
+}
+
+use self::helper_without_lock as drive_alias;
+
+#[tokio::test]
+async fn calls_helper_through_a_use_alias() {
+    drive_alias([0; 32]).await;
+}
+
+#[tokio::test]
+async fn raw_use_ident_does_not_hide_a_call() {
+    let r#use = helper_without_lock([0; 32]).await;
+}
+
+fn rpit_use_bound_does_not_hide_a_call() -> impl Future<Output = [u8; 32]> + use<> {
+    helper_without_lock([0; 32])
+}
+
+#[tokio::test]
+async fn guard_dropped_before_the_fn_value_call() {
+    let guard = m2_metric_lock().await;
+    let drive: fn([u8; 32]) -> _ = helper_without_lock;
+    drop(guard);
+    drive([0; 32]).await;
+}
+
+#[tokio::test]
+async fn guard_dropped_before_a_path_fn_value_call() {
+    let guard = m2_metric_lock().await;
+    let drive = self::fixture :: helper_without_lock;
+    drop(guard);
+    drive([0; 32]).await;
+}
 "####;
 
 #[test]
@@ -1449,12 +1631,20 @@ fn slot_loop_lock_scan_reports_each_unlocked_shape() {
         "orphan_helper (no caller)",
         "exempt_without_reason",
         "lock_in_a_nested_fn",
+        "calls_helper_through_a_fn_value_unlocked",
+        "guard_moved_into_a_block",
+        "guard_moved_then_dropped",
+        "calls_helper_through_a_use_alias",
+        "raw_use_ident_does_not_hide_a_call",
+        "rpit_use_bound_does_not_hide_a_call (no caller)",
+        "guard_dropped_before_the_fn_value_call",
+        "guard_dropped_before_a_path_fn_value_call",
         "outside a fn at line 118",
     ];
     assert_eq!(scan.unlocked, unlocked.map(|name| format!("fixture.rs::{name}")));
     assert_eq!(scan.exempt, ["fixture.rs::exempt_never_polled"]);
     assert!(scan.escapes.is_empty(), "{:?}", scan.escapes);
-    assert_eq!(scan.run_sites, 16);
+    assert_eq!(scan.run_sites, 19);
 }
 
 /// One row per cross-file rule of [`slot_loop_lock_scan`]: `parent.rs` and its

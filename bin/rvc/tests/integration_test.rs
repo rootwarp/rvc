@@ -251,7 +251,14 @@ struct LogCapture {
     readers: Arc<(Mutex<ReaderState>, Condvar)>,
     /// Held by the stdout reader until [`Self::drain`] waits on it too.
     gate: Option<Arc<Barrier>>,
+    /// How long a drop waits for both streams to close before it leaves the
+    /// readers detached.
+    drop_wait: Duration,
 }
+
+/// The default [`LogCapture::drop_wait`]. A killed child closes its pipes at
+/// once, so the wait ends early.
+const LOG_CAPTURE_DROP_WAIT: Duration = Duration::from_secs(5);
 
 struct ReaderState {
     orchestrator: bool,
@@ -260,6 +267,9 @@ struct ReaderState {
     /// rises under the lock just before the caller sleeps, so a test that
     /// reads a non-zero count knows only a notify can wake that caller.
     parked: usize,
+    /// Times a [`LogCapture::wait_streams_closed`] caller went to sleep, as
+    /// [`Self::parked`] counts it.
+    eof_waits: usize,
 }
 
 /// How [`LogCapture::wait_for_orchestrator`] ended.
@@ -326,14 +336,19 @@ impl LogCapture {
     ) -> Self {
         let buffer = Arc::new(Mutex::new(String::new()));
         let readers = Arc::new((
-            Mutex::new(ReaderState { orchestrator: false, open_streams: 2, parked: 0 }),
+            Mutex::new(ReaderState {
+                orchestrator: false,
+                open_streams: 2,
+                parked: 0,
+                eof_waits: 0,
+            }),
             Condvar::new(),
         ));
         let handles = vec![
             spawn_log_reader(stdout, Arc::clone(&buffer), Arc::clone(&readers), true, gate.clone()),
             spawn_log_reader(stderr, Arc::clone(&buffer), Arc::clone(&readers), false, None),
         ];
-        Self { buffer, handles, readers, gate }
+        Self { buffer, handles, readers, gate, drop_wait: LOG_CAPTURE_DROP_WAIT }
     }
 
     fn saw_orchestrator(&self) -> bool {
@@ -365,11 +380,38 @@ impl LogCapture {
         self.buffer.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// Wait up to `bound` for EOF on both streams. `true` when both closed.
+    fn wait_streams_closed(&self, bound: Duration) -> bool {
+        let (lock, cv) = &*self.readers;
+        let Ok(state) = lock.lock() else {
+            return false;
+        };
+        cv.wait_timeout_while(state, bound, |state| {
+            let sleeps = state.open_streams > 0;
+            state.eof_waits += usize::from(sleeps);
+            sleeps
+        })
+        .is_ok_and(|(state, _)| state.open_streams == 0)
+    }
+
     /// Release a gated reader, then join every reader.
     fn drain(&mut self) {
+        self.drain_within(SHUTDOWN_TIMEOUT);
+    }
+
+    /// [`Self::drain`], but panic when a stream is still open after `bound`:
+    /// another process (a grandchild) still holds the child's pipe.
+    fn drain_within(&mut self, bound: Duration) {
         if let Some(gate) = self.gate.take() {
             gate.wait();
         }
+        if self.handles.is_empty() {
+            return;
+        }
+        assert!(
+            self.wait_streams_closed(bound),
+            "the child's log streams are still open after {bound:?}; a process holds a pipe"
+        );
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -382,8 +424,18 @@ impl LogCapture {
 }
 
 impl Drop for LogCapture {
+    /// Waits up to [`Self::drop_wait`] for both streams to close, then joins
+    /// the readers. A child that still holds a pipe after that wait (a panic
+    /// before its kill) leaves them detached, so the drop does not hang.
     fn drop(&mut self) {
-        self.drain();
+        if let Some(gate) = self.gate.take() {
+            gate.wait();
+        }
+        if self.wait_streams_closed(self.drop_wait) {
+            for handle in self.handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -394,8 +446,9 @@ impl Drop for LogCapture {
 #[cfg(unix)]
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
+/// A `sh -c` child for a [`SmokeHarness`], which kills and reaps it on drop.
 #[cfg(unix)]
-fn fake_child(script: &str) -> Child {
+fn fake_process(script: &str) -> Child {
     Command::new("sh")
         .arg("-c")
         .arg(script)
@@ -404,6 +457,39 @@ fn fake_child(script: &str) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn sh")
+}
+
+/// A `sh -c` child that is killed and reaped on drop, also when a test panics.
+#[cfg(unix)]
+struct FakeChild(Child);
+
+#[cfg(unix)]
+impl std::ops::Deref for FakeChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+impl std::ops::DerefMut for FakeChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+fn fake_child(script: &str) -> FakeChild {
+    FakeChild(fake_process(script))
 }
 
 #[cfg(unix)]
@@ -544,7 +630,7 @@ async fn exit_1_is_not_respawned() {
     assert_eq!(classify_exit(status.code(), &mut logs), ExitAction::Fail);
 
     let mut harness =
-        SmokeHarness::start_with(MockBn::start().await, None, |_, _| fake_child("exit 1"));
+        SmokeHarness::start_with(MockBn::start().await, None, |_, _| fake_process("exit 1"));
     let fake = harness.child.id();
     assert_eq!(harness.child.wait().expect("wait").code(), Some(1));
     let attempt =
@@ -558,7 +644,7 @@ async fn exit_1_is_not_respawned() {
 async fn exit_15_before_the_marker_respawns_the_child() {
     let bind = rvc::startup::EXIT_LISTENER_BIND;
     let mut harness = SmokeHarness::start_with(MockBn::start().await, None, move |_, _| {
-        fake_child(&format!("echo 'Binding listeners'; exit {bind}"))
+        fake_process(&format!("echo 'Binding listeners'; exit {bind}"))
     });
     let fake = harness.child.id();
     assert_eq!(harness.child.wait().expect("wait").code(), Some(bind));
@@ -572,7 +658,7 @@ async fn retry_port_bind_race_drains_before_it_classifies() {
     let bind = rvc::startup::EXIT_LISTENER_BIND;
     let gate = Some(Arc::new(Barrier::new(2)));
     let mut harness = SmokeHarness::start_with(MockBn::start().await, gate, move |_, _| {
-        fake_child(&format!("echo '{ORCHESTRATOR_MARKER}'; exit {bind}"))
+        fake_process(&format!("echo '{ORCHESTRATOR_MARKER}'; exit {bind}"))
     });
     let fake = harness.child.id();
     assert_eq!(harness.child.wait().expect("wait").code(), Some(bind));
@@ -584,6 +670,76 @@ async fn retry_port_bind_race_drains_before_it_classifies() {
     assert_eq!(harness.child.id(), fake, "exit {bind} after the marker must not respawn");
 }
 
+/// The child ignores EOF on stdin, so only the kill ends it: without the
+/// kill, the hang guard ends the test.
+#[cfg(unix)]
+#[test]
+fn a_dropped_fake_child_is_killed_and_reaped() {
+    let child = fake_child("exec sleep 3600");
+    let pid = libc::pid_t::try_from(child.id()).expect("pid fits pid_t");
+    within_hang_guard("the drop of a fake child that ignores EOF", move || drop(child));
+    // SAFETY: signal 0 sends nothing; it only checks that `pid` exists.
+    let exists = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!exists, "a dropped fake child must be killed and reaped, pid {pid} remains");
+}
+
+/// The hang guard ends the test if the drop waits for the live child.
+#[cfg(unix)]
+#[test]
+fn dropping_a_capture_waits_at_most_its_bound_for_a_live_child() {
+    let mut child = fake_child("read line");
+    let mut logs = capture(&mut child, None);
+    logs.drop_wait = Duration::ZERO;
+    let mut stdin = stdin_of(&mut child);
+    within_hang_guard("the drop of a capture on a live child", move || drop(logs));
+    assert!(child.try_wait().expect("try_wait").is_none(), "the child must still run");
+    release(&mut stdin);
+    assert!(child.wait().expect("wait").success());
+}
+
+/// The child runs until its stdin closes, so the drop must sleep on EOF
+/// before it can join. Only then is stdin closed.
+#[cfg(unix)]
+#[test]
+fn dropping_a_capture_joins_its_readers_after_the_child_exits() {
+    let mut child = fake_child("read line; exit 0");
+    let mut logs = capture(&mut child, None);
+    // A slow runner must not end the drop's wait before the poll sees it.
+    logs.drop_wait = HANG_GUARD;
+    let readers = Arc::clone(&logs.readers);
+    let stdin = stdin_of(&mut child);
+    let dropped = on_thread(move || drop(logs));
+    let mut returned = false;
+    poll_until("the drop to wait for EOF or to return", || {
+        returned = dropped.try_recv().is_ok();
+        returned || readers.0.lock().expect("log readers").eof_waits > 0
+    });
+    assert!(!returned, "the drop must wait for EOF while the child holds its pipes");
+    drop(stdin);
+    hang_guarded("the drop after EOF", dropped);
+    assert!(child.wait().expect("wait").success());
+    assert_eq!(Arc::strong_count(&readers), 1, "the drop must join both readers");
+}
+
+/// The hang guard ends the test if the drain waits for the live child.
+#[cfg(unix)]
+#[test]
+fn drain_fails_when_a_stream_stays_open_past_its_bound() {
+    let mut child = fake_child("read line");
+    let mut logs = capture(&mut child, None);
+    let mut stdin = stdin_of(&mut child);
+    let (drained, mut logs) = within_hang_guard("a bounded drain on a live child", move || {
+        let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            logs.drain_within(Duration::ZERO);
+        }));
+        (drained.is_ok(), logs)
+    });
+    assert!(!drained, "a drain must not succeed while the child holds its pipes");
+    release(&mut stdin);
+    assert!(child.wait().expect("wait").success());
+    logs.drain();
+}
+
 #[cfg(unix)]
 #[test]
 fn classify_exit_retries_exit_15_before_the_marker() {
@@ -592,7 +748,9 @@ fn classify_exit_retries_exit_15_before_the_marker() {
     let mut logs = capture(&mut child, None);
     let status = child.wait().expect("wait");
     assert_eq!(classify_exit(status.code(), &mut logs), ExitAction::Respawn);
-    expect_respawn(status, 1, &mut logs);
+    for attempt in 1..READY_ATTEMPTS {
+        expect_respawn(status, attempt, &mut logs);
+    }
     let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         expect_respawn(status, READY_ATTEMPTS, &mut logs)
     }));
@@ -612,7 +770,7 @@ async fn fake_start(script: &str) -> (SmokeHarness, wiremock::MockServer) {
         .await;
     let script = script.to_owned();
     let mut harness =
-        SmokeHarness::start_with(MockBn::start().await, None, move |_, _| fake_child(&script));
+        SmokeHarness::start_with(MockBn::start().await, None, move |_, _| fake_process(&script));
     harness.ports = TestPorts { metrics: health.address().port() };
     (harness, health)
 }

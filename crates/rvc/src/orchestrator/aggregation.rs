@@ -3462,8 +3462,9 @@ mod tests {
         assert_eq!(submits, 1, "a matching Electra aggregate is published once");
     }
 
-    /// The exported series moves with the thread-local mirror. Other tests in
-    /// this process can only raise it, so the `>=` delta cannot fail on them.
+    /// The exported series rises by `by`. Other tests in this process can only
+    /// raise it, and by much less than 1,000 between the two reads, so the
+    /// bounds fail only on a lost or a doubled increment.
     #[test]
     fn note_aggregations_failed_increments_the_prometheus_failed_series() {
         let series = || {
@@ -3474,7 +3475,10 @@ mod tests {
         let before = series();
         super::note_aggregations_failed(1_000);
         let added = series() - before;
-        assert!(added >= 1_000, "rvc_aggregations_total{{status=failed}} rose by {added}");
+        assert!(
+            (1_000..2_000).contains(&added),
+            "rvc_aggregations_total{{status=failed}} rose by {added}"
+        );
     }
 
     // -----------------------------------------------------------------------

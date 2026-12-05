@@ -776,7 +776,8 @@ async fn assert_reorg_check_cuts_each_call_at_duty_fetch(
 ) {
     use bn_manager::MockMethod;
 
-    let timeouts = fast_timeouts();
+    // Every other timeout is 200 ms, so a fetch bound by another field is seen.
+    let timeouts = OperationTimeouts { duty_fetch: Duration::from_millis(300), ..fast_timeouts() };
     let held = timeouts.duty_fetch + Duration::from_millis(500);
     let beacon = Arc::new(
         bn_manager::MockBeaconNodeClient::new()

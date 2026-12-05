@@ -11,6 +11,8 @@ thread_local! {
     static AGG_FAILED: Cell<u64> = const { Cell::new(0) };
     static BLOCK_START_COLD_N: Cell<u64> = const { Cell::new(0) };
     static BLOCK_START_COLD_SUM: Cell<f64> = const { Cell::new(0.0) };
+    static BLOCK_START_WARM_N: Cell<u64> = const { Cell::new(0) };
+    static BLOCK_START_WARM_SUM: Cell<f64> = const { Cell::new(0.0) };
     static PHASE_BLOCK_N: Cell<u64> = const { Cell::new(0) };
     static PHASE_BLOCK_SUM: Cell<f64> = const { Cell::new(0.0) };
     static IMPORT_DEFERRED_N: Cell<u64> = const { Cell::new(0) };
@@ -50,6 +52,15 @@ pub fn add_block_start_cold(offset_ms: f64) {
 
 pub fn block_start_cold() -> (u64, f64) {
     (BLOCK_START_COLD_N.with(Cell::get), BLOCK_START_COLD_SUM.with(Cell::get))
+}
+
+pub fn add_block_start_warm(offset_ms: f64) {
+    BLOCK_START_WARM_N.with(|cell| add(cell, 1));
+    BLOCK_START_WARM_SUM.with(|cell| add_sum(cell, offset_ms));
+}
+
+pub fn block_start_warm() -> (u64, f64) {
+    (BLOCK_START_WARM_N.with(Cell::get), BLOCK_START_WARM_SUM.with(Cell::get))
 }
 
 pub fn add_phase_block(offset_ms: f64) {

@@ -5,137 +5,24 @@ use metrics::definitions::{
     slot_phase_cache, slot_phase_offset, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS,
     RVC_SLOT_PHASE_OFFSET_MS,
 };
-use wiremock::matchers::{method, path_regex};
-use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn empty_duty_body() -> serde_json::Value {
-    serde_json::json!({
-        "dependent_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
-        "execution_optimistic": false,
-        "data": []
-    })
-}
-
-fn slot_from_block_id(slot: &str) -> u64 {
-    if slot.is_empty() || !slot.bytes().all(|byte| byte.is_ascii_digit()) {
-        return 1;
-    }
-    let mut value = 0u64;
-    for byte in slot.bytes() {
-        value = value.saturating_mul(10).saturating_add(u64::from(byte - b'0'));
-    }
-    value
-}
-
-fn consistent_stub_header(slot: &str) -> String {
-    let slot_n = slot_from_block_id(slot);
-    let parent = [2u8; 32];
-    let state = [3u8; 32];
-    let body = [4u8; 32];
-    let header = eth_types::BeaconBlockHeader {
-        slot: slot_n,
-        proposer_index: 1,
-        parent_root: parent,
-        state_root: state,
-        body_root: body,
-    };
-    let root = hex::encode(header.hash_tree_root_bytes());
-    format!(
-        r#"{{"execution_optimistic":false,"finalized":false,"data":{{"root":"0x{root}","canonical":true,"header":{{"message":{{"slot":"{slot_n}","proposer_index":"1","parent_root":"0x{}","state_root":"0x{}","body_root":"0x{}"}},"signature":"0x00"}}}}}}"#,
-        hex::encode(parent),
-        hex::encode(state),
-        hex::encode(body),
-    )
-}
-
-fn block_root_body() -> serde_json::Value {
-    serde_json::json!({
-        "execution_optimistic": false,
-        "data": { "root": "0x0000000000000000000000000000000000000000000000000000000000000001" }
-    })
-}
-
-/// Mount empty attester/proposer duty responses and a block-root for `SlotContext`.
-async fn mount_slot_loop_mocks(mock_server: &MockServer) {
-    Mock::given(method("POST"))
-        .and(path_regex(r"/eth/v1/validator/duties/attester/.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(empty_duty_body()))
-        .mount(mock_server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path_regex(r"/eth/v1/validator/duties/proposer/.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(empty_duty_body()))
-        .mount(mock_server)
-        .await;
-
-    // Sync committee duties (empty) so the fetch path completes quickly.
-    Mock::given(method("POST"))
-        .and(path_regex(r"/eth/v1/validator/duties/sync/.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(empty_duty_body()))
-        .mount(mock_server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path_regex(r"/eth/v1/beacon/blocks/.*/root"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(block_root_body()))
-        .mount(mock_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path_regex(r"/eth/v1/beacon/headers/.*"))
-        .respond_with(move |request: &wiremock::Request| {
-            let id = request.url.path().rsplit('/').next().unwrap_or("1");
-            let slot = if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
-                id
-            } else {
-                "1"
-            };
-            ResponseTemplate::new(200).set_body_string(consistent_stub_header(slot))
-        })
-        .mount(mock_server)
-        .await;
-}
-
-fn histogram_count(cache: &str) -> u64 {
-    RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]).get_sample_count()
-}
-
-fn histogram_sum(cache: &str) -> f64 {
-    RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]).get_sample_sum()
-}
 
 fn phase_offset_count(phase: &str) -> u64 {
     RVC_SLOT_PHASE_OFFSET_MS.with_label_values(&[phase]).get_sample_count()
 }
 
-/// Drive one slot through `run()` and assert the M2 histogram records a sample.
-#[tokio::test(flavor = "current_thread")]
-async fn test_slot_phase_block_start_offset_is_recorded_each_slot() {
-    let _guard = m2_metric_lock().await;
-
-    let mock_server = MockServer::start().await;
-    mount_slot_loop_mocks(&mock_server).await;
-
-    let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
-    // Non-boundary slot; past 2/3 so phase waits are zero.
-    clock.set_slot(65);
-    clock.advance_time(9);
-
-    let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
-
+/// Deps over a `MockBeaconNodeClient` with no duties, so `run()` makes no
+/// socket call and paused time ends each wait at once.
+fn mock_beacon_deps(
+    clock: Arc<MockSlotClock>,
+) -> OrchestratorDeps<MockSlotClock, MockSubmitter, MockBlockBeacon> {
+    let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
+    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
-
-    let cold_before = histogram_count(slot_phase_cache::COLD);
-    let warm_before = histogram_count(slot_phase_cache::WARM);
-    let cold_sum_before = histogram_sum(slot_phase_cache::COLD);
-
-    let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
+    OrchestratorDeps::for_test(
         clock,
         duty_tracker,
         signer,
@@ -146,7 +33,69 @@ async fn test_slot_phase_block_start_offset_is_recorded_each_slot() {
         create_mock_validator_store(),
         create_test_config().with_timeouts(fast_timeouts()),
         Arc::new(parking_lot::RwLock::new(HashMap::new())),
-    ));
+    )
+}
+
+/// `rvc_slot_phase_block_start_offset_ms` as (count, sum), per `cache` label:
+/// this thread's mirror and the process-global series.
+#[derive(Clone, Copy)]
+struct BlockStartOffsets {
+    cold: (u64, f64),
+    warm: (u64, f64),
+    cold_series: (u64, f64),
+    warm_series: (u64, f64),
+}
+
+impl BlockStartOffsets {
+    fn now() -> Self {
+        let series = |cache: &str| {
+            let histogram = RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]);
+            (histogram.get_sample_count(), histogram.get_sample_sum())
+        };
+        Self {
+            cold: crate::test_metrics::block_start_cold(),
+            warm: crate::test_metrics::block_start_warm(),
+            cold_series: series(slot_phase_cache::COLD),
+            warm_series: series(slot_phase_cache::WARM),
+        }
+    }
+
+    /// The samples added since `before`. The series must hold at least this
+    /// thread's samples: other tests in this process can only add to it.
+    fn added_since(before: Self) -> Self {
+        let now = Self::now();
+        let delta = |b: (u64, f64), a: (u64, f64)| (a.0 - b.0, a.1 - b.1);
+        let added = Self {
+            cold: delta(before.cold, now.cold),
+            warm: delta(before.warm, now.warm),
+            cold_series: delta(before.cold_series, now.cold_series),
+            warm_series: delta(before.warm_series, now.warm_series),
+        };
+        for (label, mirror, series) in
+            [("cold", added.cold, added.cold_series), ("warm", added.warm, added.warm_series)]
+        {
+            assert!(
+                series.0 >= mirror.0 && series.1 >= mirror.1,
+                "cache={label}: the series added {series:?}, this thread {mirror:?}"
+            );
+        }
+        added
+    }
+}
+
+/// Drive one slot through `run()` and assert the M2 histogram records a sample.
+/// Paused clock: the slot is read 9000 ms after its start.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn test_slot_phase_block_start_offset_is_recorded_each_slot() {
+    let _guard = m2_metric_lock().await;
+
+    let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
+    // Non-boundary slot; past 2/3 so phase waits are zero.
+    clock.set_slot(65);
+    clock.advance_time(9);
+
+    let (mut orchestrator, handle) = DutyOrchestrator::new(mock_beacon_deps(clock));
+    let before = BlockStartOffsets::now();
 
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -155,29 +104,9 @@ async fn test_slot_phase_block_start_offset_is_recorded_each_slot() {
 
     let _ = orchestrator.run().await;
 
-    // First slot after boot is cold. Global registry may receive concurrent
-    // samples from sibling tests; under the metric lock among M2 cases we
-    // still require exactly one new sample from this single-slot drive when
-    // no other slot-loop test races us.
-    let cold_after = histogram_count(slot_phase_cache::COLD);
-    let warm_after = histogram_count(slot_phase_cache::WARM);
-    let cold_added = cold_after - cold_before;
-    let warm_added = warm_after - warm_before;
-    let samples = cold_added + warm_added;
-    assert!(
-        samples >= 1,
-        "at least one sample per driven slot; cold+{cold_added}/warm+{warm_added}"
-    );
-    assert!(cold_added >= 1, "first slot after boot must be labelled cache=cold");
-    // When isolation holds, the single-slot drive records exactly one cold sample.
-    if samples == 1 {
-        assert_eq!(cold_added, 1);
-        assert_eq!(warm_added, 0);
-    }
-
-    let cold_sum_after = histogram_sum(slot_phase_cache::COLD);
-    let observed = cold_sum_after - cold_sum_before;
-    assert!(observed >= 0.0, "offset must be >= 0, got {observed}");
+    let added = BlockStartOffsets::added_since(before);
+    assert_eq!(added.cold, (1, 9000.0), "the first slot after boot is one cache=cold sample");
+    assert_eq!(added.warm, (0, 0.0), "the first slot after boot is not cache=warm");
 }
 
 /// The t=0 parent-header delay appears in the cold block-start sample
@@ -257,80 +186,47 @@ async fn test_offset_reflects_pre_proposal_work() {
 }
 
 /// After a key_gen invalidation the next slot's offset is labelled `cache=cold`.
-#[tokio::test(flavor = "current_thread")]
+/// Paused clock: slots 65, 66 and 67 are each read 9000 ms after their start.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_offset_labels_cold_after_key_gen_invalidation() {
     let _guard = m2_metric_lock().await;
-
-    let mock_server = MockServer::start().await;
-    mount_slot_loop_mocks(&mock_server).await;
 
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(65);
     clock.advance_time(9);
 
-    let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
-
-    let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
-    let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-    let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
-
     let (key_gen_tx, key_gen_rx) = watch::channel(0u64);
-
-    let cold_before = histogram_count(slot_phase_cache::COLD);
-    let warm_before = histogram_count(slot_phase_cache::WARM);
-
-    let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps {
-        key_gen_rx,
-        ..OrchestratorDeps::for_test(
-            clock.clone(),
-            duty_tracker,
-            signer,
-            propagator,
-            beacon,
-            create_mock_block_beacon(),
-            None,
-            create_mock_validator_store(),
-            create_test_config().with_timeouts(fast_timeouts()),
-            Arc::new(parking_lot::RwLock::new(HashMap::new())),
-        )
-    });
+    let (mut orchestrator, handle) =
+        DutyOrchestrator::new(OrchestratorDeps { key_gen_rx, ..mock_beacon_deps(clock.clone()) });
 
     // Drain the initial watch "changed" so only a real bump re-marks cold via key_gen.
     orchestrator.apply_key_gen_cache_invalidation().await;
     // Boot flag is still cold until the first offset sample; first slot → cold.
+    let before = BlockStartOffsets::now();
 
     let clock_adv = clock.clone();
     tokio::spawn(async move {
-        // Slot 65 (cold / post-boot). time_until next ≈ 3 s after advance_time(9).
+        // Slot 65 (cold / post-boot). time_until next = 3 s after advance_time(9).
         tokio::time::sleep(Duration::from_millis(500)).await;
         clock_adv.set_slot(66);
         clock_adv.advance_time(9);
 
-        // Slot 66 (warm): wait for processing after the ~3 s next-slot wait.
+        // Slot 66 (warm) runs at 3 s; the next slot comes at 6 s.
         tokio::time::sleep(Duration::from_millis(3500)).await;
         key_gen_tx.send_modify(|gen| *gen += 1);
         clock_adv.set_slot(67);
         clock_adv.advance_time(9);
 
-        // Slot 67 (cold / post-key_gen).
+        // Slot 67 (cold / post-key_gen) runs at 6 s.
         tokio::time::sleep(Duration::from_millis(3500)).await;
         handle.shutdown();
     });
 
     let _ = orchestrator.run().await;
 
-    let cold_added = histogram_count(slot_phase_cache::COLD) - cold_before;
-    let warm_added = histogram_count(slot_phase_cache::WARM) - warm_before;
-
-    assert!(warm_added >= 1, "steady-state slot after boot must be warm; warm_added={warm_added}");
-    assert!(
-        cold_added >= 2,
-        "post-boot and post-key_gen slots must both be cold; cold_added={cold_added}"
-    );
+    let added = BlockStartOffsets::added_since(before);
+    assert_eq!(added.cold, (2, 18_000.0), "the post-boot and post-key_gen slots are cache=cold");
+    assert_eq!(added.warm, (1, 9_000.0), "the steady-state slot is cache=warm");
 }
 
 /// Anchor captured 600 ms into the slot. The histogram must observe that

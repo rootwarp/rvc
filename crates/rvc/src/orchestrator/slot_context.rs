@@ -1697,8 +1697,9 @@ mod tests {
         }
     }
 
-    /// The exported series moves with the thread-local mirror, per reason.
-    /// Other tests in this process can only raise it, so `>=` cannot fail on them.
+    /// The exported series rises by one per call, per reason. Other tests in
+    /// this process can only raise it, and by much less than 1,000 between
+    /// the two reads, so the bounds fail only on a lost or a doubled increment.
     #[test]
     fn note_parent_fallback_increments_the_prometheus_series() {
         let series = |reason: &str| {
@@ -1716,7 +1717,10 @@ mod tests {
                 note_parent_fallback(reason);
             }
             let added = series(reason) - before;
-            assert!(added >= 1_000, "parent fallback {{reason={reason}}} rose by {added}");
+            assert!(
+                (1_000..2_000).contains(&added),
+                "parent fallback {{reason={reason}}} rose by {added}"
+            );
         }
     }
 

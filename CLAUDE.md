@@ -18,10 +18,12 @@ cargo check
 cargo fmt
 cargo clippy
 
-# Test
-cargo test
-cargo test test_name              # Run single test
-cargo test -- --nocapture         # Run with output
+# Test (the pre-PR gate in AGENTS.md is nextest: one process per test)
+cargo nextest run --workspace --all-features
+cargo nextest run -p <crate> test_name     # Run single test
+cargo nextest run --no-capture             # Run with output
+# Plain `cargo test` is best-effort: one process per test binary, so
+# process-global metrics can race.
 ```
 
 ## Git Workflow

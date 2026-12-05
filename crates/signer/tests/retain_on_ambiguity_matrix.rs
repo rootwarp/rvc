@@ -53,7 +53,9 @@ struct ReconcileSnap {
 /// plain `cargo test` runs this file's tests in one process.
 static RECONCILE_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// Takes the [`RECONCILE_LOCK`] guard, so a test that skips the lock does not compile.
+/// Takes a `MutexGuard<'static, ()>`, so a call without some guard does not
+/// compile. The type does not prove that the guard is of [`RECONCILE_LOCK`],
+/// or that the caller holds it until its last read.
 fn snap_reconcile(_held: &MutexGuard<'static, ()>) -> ReconcileSnap {
     let kind = tx_hold_kind::BLOCK;
     ReconcileSnap {

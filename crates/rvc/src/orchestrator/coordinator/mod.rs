@@ -1820,6 +1820,8 @@ fn observe_block_start_offset(cache: &str, offset_ms: f64) {
     #[cfg(any(test, feature = "test-utils"))]
     if cache == slot_phase_cache::COLD {
         crate::test_metrics::add_block_start_cold(offset_ms);
+    } else if cache == slot_phase_cache::WARM {
+        crate::test_metrics::add_block_start_warm(offset_ms);
     }
 }
 
