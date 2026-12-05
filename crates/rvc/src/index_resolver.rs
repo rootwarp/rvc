@@ -69,6 +69,9 @@ enum PassTrigger {
     /// The last `get_validators` returned `Err`.
     Failed,
     /// The map has keys and the registry holds none of them.
+    ///
+    /// The pass opens its tick span also when an `Ok` answer has backed off
+    /// every key to the next epoch. That pass asks the BN nothing.
     Empty,
     /// One epoch has passed since the last pass.
     EpochDue,
@@ -139,6 +142,14 @@ impl IndexResolver {
     /// The first pass runs before the first wait. Each pass is one
     /// `index.resolve.tick` span. A slot wake without a [`PassTrigger`] opens
     /// no span and makes no BN call.
+    ///
+    /// A slot wake starts at most one pass. This is not a limit on
+    /// `get_validators` calls: a `key_gen` wake also passes, and a pass asks
+    /// again for a key that arrives during its call. Each failed
+    /// `get_validators` call logs one WARN, also in a pass that a later call of
+    /// the same pass recovers. A pass longer than a slot ends after the next
+    /// slot wake is due. That wake comes when the pass ends, and it starts the
+    /// next pass only if a [`PassTrigger`] holds. Passes do not overlap.
     pub async fn run(mut self) {
         info!("index resolver started");
         self.publish_gauge();
@@ -585,7 +596,12 @@ mod tests {
         (resolver, registry, key_gen_tx, key_gen_rx)
     }
 
-    /// Epoch 0 for 384 s of wall time, so a paused-clock test never crosses an epoch.
+    /// Epoch 0 for 384 s of wall time.
+    ///
+    /// The clock reads `std::time::Instant`. Paused Tokio time does not move it,
+    /// so a `run` test that advances Tokio time by epochs stays in epoch 0. A
+    /// test that must cross an epoch moves the std clock itself (see
+    /// `run_asks_an_omitted_pubkey_again_when_the_clock_epoch_advances`).
     fn fixed_clock() -> Arc<MonotonicEpochClock> {
         Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000))
     }
@@ -1323,6 +1339,154 @@ mod tests {
             None,
             "no keys is not an empty registry"
         );
+    }
+
+    /// `Empty` looks only at the map's keys: an index of a key outside the map
+    /// does not count.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn empty_ignores_registry_entries_outside_the_map() {
+        let (pk, _bytes, _hex) = fresh_key();
+        let (_other_pk, other, _other_hex) = fresh_key();
+        let mock = Arc::new(MockBeaconNodeClient::new());
+        let (resolver, registry, _tx, _rx) = resolver_for(mock, map_with(&pk));
+        registry.write().insert(other, "9".to_string());
+        let last = LastPass { at: tokio::time::Instant::now(), bn_error: false };
+        assert_eq!(
+            resolver.slot_trigger(last, EPOCH),
+            Some(PassTrigger::Empty),
+            "the registry holds none of the map's keys"
+        );
+    }
+
+    /// `EpochDue` counts from the start of the last pass, not from its end.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn epoch_due_counts_from_the_start_of_the_last_pass() {
+        const ANSWER: Duration = Duration::from_secs(5);
+        let log = ResolverLog::default();
+        let _guard = log.install();
+        let (pk, bytes, hex) = fresh_key();
+        let mock = Arc::new(
+            MockBeaconNodeClient::new()
+                .with_method_delay(MockMethod::GetValidators, ANSWER)
+                .with_get_validators(move |pks| {
+                    let data =
+                        pks.iter().filter(|p| *p == &hex).map(|p| validator(p, "8")).collect();
+                    Ok(ValidatorsResponse { data })
+                }),
+        );
+        let (resolver, registry, _tx, _rx) = resolver_for(mock.clone(), map_with(&pk));
+        let start = tokio::time::Instant::now();
+        let (cancel, task) = spawn_run(resolver);
+
+        tokio::time::sleep_until(start + EPOCH + SLOT / 2).await;
+        assert_eq!(registry.read().index_of(&bytes), Some("8"));
+        assert_eq!(bn_calls(&mock, start), [Duration::ZERO]);
+        assert_eq!(
+            log.ticks(start),
+            [ANSWER, EPOCH],
+            "the first pass starts at 0 s and ends at 5 s; the epoch pass is due at the \
+             slot wake one epoch after its start"
+        );
+        cancel.cancel();
+        task.await.expect("resolver task");
+    }
+
+    /// A wake reports the `bn_error` of its last resolve. Key B arrives during
+    /// the first call of the first pass, so that pass asks a second time.
+    ///
+    /// - `Err` then `Ok`: no failed pass, so no `Failed` slot pass follows. The
+    ///   failed call still warns.
+    /// - `Ok` then `Err`: a failed pass. Key A is in the registry, so `Empty`
+    ///   does not hold; only `Failed` asks for B at the next slot.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_wake_reports_the_bn_error_of_its_last_resolve() {
+        let recovered = late_key_wake(0).await;
+        assert_eq!(recovered.calls, [Duration::ZERO, Duration::ZERO], "Err, then Ok in one pass");
+        assert_eq!(recovered.ticks, [Duration::ZERO], "no Failed slot pass follows");
+        assert_eq!(recovered.warns, 1, "the failed call of a recovered pass still warns");
+        assert!(recovered.resolved, "the second call resolves A and B");
+
+        let failed = late_key_wake(1).await;
+        assert_eq!(
+            failed.calls,
+            [Duration::ZERO, Duration::ZERO, SLOT],
+            "Ok, then Err in one pass; the Failed slot pass asks for B again"
+        );
+        assert_eq!(failed.ticks, [Duration::ZERO, SLOT], "the Failed slot pass is one tick");
+        assert_eq!(failed.warns, 1, "only the second call failed");
+        assert!(failed.resolved, "the Failed slot pass resolves B");
+    }
+
+    /// What [`late_key_wake`] saw by 2.5 slots.
+    struct LateKeyWake {
+        calls: Vec<Duration>,
+        ticks: Vec<Duration>,
+        warns: usize,
+        resolved: bool,
+    }
+
+    /// `run` with key A in the map. Its first call adds key B to the map, and
+    /// call `failing` (from 0) returns a 503. Every other call answers.
+    async fn late_key_wake(failing: usize) -> LateKeyWake {
+        let log = ResolverLog::default();
+        let _guard = log.install();
+        let (pk_a, bytes_a, hex_a) = fresh_key();
+        let (pk_b, bytes_b, _hex_b) = fresh_key();
+        let pubkey_map = map_with(&pk_a);
+        let late = Mutex::new(Some((Arc::clone(&pubkey_map), bytes_b, pk_b)));
+        let calls = AtomicUsize::new(0);
+        let mock = Arc::new(MockBeaconNodeClient::new().with_get_validators(move |pks| {
+            if let Some((map, bytes, pk)) = late.lock().expect("late key").take() {
+                map.write().insert(bytes, pk);
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) == failing {
+                return Err(unavailable());
+            }
+            let index = |p: &String| if *p == hex_a { "1" } else { "2" };
+            Ok(ValidatorsResponse { data: pks.iter().map(|p| validator(p, index(p))).collect() })
+        }));
+        let (resolver, registry, _tx, _rx) = resolver_for(mock.clone(), pubkey_map);
+        let start = tokio::time::Instant::now();
+        let (cancel, task) = spawn_run(resolver);
+
+        tokio::time::sleep_until(start + 2 * SLOT + SLOT / 2).await;
+        cancel.cancel();
+        task.await.expect("resolver task");
+        let registry = registry.read();
+        LateKeyWake {
+            calls: bn_calls(&mock, start),
+            ticks: log.ticks(start),
+            warns: log.warns().len(),
+            resolved: registry.index_of(&bytes_a) == Some("1")
+                && registry.index_of(&bytes_b) == Some("2"),
+        }
+    }
+
+    /// A failing pass longer than a slot: the next slot wake is already due when
+    /// it ends, so the passes run back to back. They never overlap, and each one
+    /// warns once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_failing_pass_longer_than_a_slot_is_retried_when_it_ends() {
+        const ANSWER: Duration = Duration::from_secs(18);
+        let log = ResolverLog::default();
+        let _guard = log.install();
+        let (pk, _bytes, _hex) = fresh_key();
+        let mock = Arc::new(
+            MockBeaconNodeClient::new()
+                .with_method_delay(MockMethod::GetValidators, ANSWER)
+                .with_get_validators(|_| Err(unavailable())),
+        );
+        let (resolver, _registry, _tx, _rx) = resolver_for(mock.clone(), map_with(&pk));
+        let start = tokio::time::Instant::now();
+        let (cancel, task) = spawn_run(resolver);
+
+        tokio::time::sleep_until(start + 3 * ANSWER + SLOT / 2).await;
+        let ends = [ANSWER, 2 * ANSWER, 3 * ANSWER];
+        assert_eq!(bn_calls(&mock, start), [Duration::ZERO, ends[0], ends[1], ends[2]]);
+        assert_eq!(log.ticks(start), ends, "each pass ends where the next one starts");
+        assert_eq!(log.warns().len(), ends.len(), "one WARN per failed pass: {:?}", log.warns());
+        cancel.cancel();
+        task.await.expect("resolver task");
     }
 
     #[test]
