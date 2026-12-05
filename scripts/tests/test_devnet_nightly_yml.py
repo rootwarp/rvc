@@ -114,8 +114,8 @@ def test_build_matches_ci_check_cache_and_pins():
     assert 'version: "27.x"' in build
     assert "cargo build --release --locked -p rvc-bin" in build
     upload = _sha_pin(build, "actions/upload-artifact")
-    assert upload.split("#")[-1].strip().startswith("v4."), (
-        f"The build job must pin a v4 release of actions/upload-artifact, not {upload!r}."
+    assert upload.split("#")[-1].strip().startswith("v7."), (
+        f"The build job must pin a v7 release of actions/upload-artifact, not {upload!r}."
     )
     assert "path: target/release/rvc" in build
     assert "name: rvc-bin" in build
@@ -126,8 +126,8 @@ def test_build_matches_ci_check_cache_and_pins():
 def test_soak_downloads_to_run_sh_path_and_chmod():
     soak = _jobs(NIGHTLY.read_text(encoding="utf-8"))["soak"]
     download = _sha_pin(soak, "actions/download-artifact")
-    assert download.split("#")[-1].strip().startswith("v4."), (
-        f"The soak job must pin a v4 release of actions/download-artifact, not {download!r}."
+    assert download.split("#")[-1].strip().startswith("v8."), (
+        f"The soak job must pin a v8 release of actions/download-artifact, not {download!r}."
     )
     assert "name: rvc-bin" in soak
     assert "path: target/release" in soak

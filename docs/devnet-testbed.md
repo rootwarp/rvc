@@ -512,7 +512,7 @@ Two jobs:
 | `build` | 60 min | `dtolnay/rust-toolchain@stable`, `arduino/setup-protoc@v3`, `actions/cache@v4` keyed as the CI `check` job, `cargo build --release --locked -p rvc-bin`, upload `target/release/rvc` as artifact `rvc-bin`. |
 | `soak` | **110 min** | Download that artifact to `target/release/` (so `run.sh` finds `target/release/rvc`), `chmod +x`, `run.sh --profile safe --epochs 8 --run-id "$GITHUB_RUN_ID"`. |
 
-`upload-artifact@v4` strips common leading directories, so a path of `target/release/rvc` stores a file named `rvc`. `download-artifact` therefore uses `path: target/release`. The executable bit does not survive the round trip; `chmod +x` is a required step — omitting it is usage **2** (`RVC_BIN is not executable`) before a run dir is minted.
+`upload-artifact` strips common leading directories, so a path of `target/release/rvc` stores a file named `rvc`. `download-artifact` therefore uses `path: target/release`. The executable bit does not survive the round trip; `chmod +x` is a required step — omitting it is usage **2** (`RVC_BIN is not executable`) before a run dir is minted.
 
 `--run-id` is `${GITHUB_RUN_ID}` (ADR-012) so the upload path is the single `scripts/devnet/runs/<id>/`. The soak step has no `continue-on-error`: orchestrator exit ≠ 0 fails the job. `if: always()` then uploads that run dir (`include-hidden-files: true`, `retention-days: 7`) and runs `down.sh --data`.
 

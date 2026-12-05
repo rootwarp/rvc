@@ -9,7 +9,7 @@ name: Docker scan
 # a missing action ref in a release pull request before the tag push. Keep the
 # trivy `uses:` line identical to docker.yml. The check name is
 # `pr-scan (<target>)` so it does not collide with docker.yml's
-# `scan (<target>)`. This workflow cannot push images.
+# `scan (<target>, <arch>)`. This workflow cannot push images.
 #
 # Gate policy:
 # - Gate A fails the job for each CRITICAL finding. It sets ignore-unfixed to
@@ -62,7 +62,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ${{ matrix.target }}:scan
-          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-from: type=gha,scope=${{ matrix.target }}-amd64
 
       - name: Show Trivy findings
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

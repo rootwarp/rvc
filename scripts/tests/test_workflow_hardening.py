@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import fnmatch
+import json
 import os
 import re
 import subprocess
@@ -20,12 +21,6 @@ _SHA_AT_END = re.compile(r"@[0-9a-f]{40}$")
 # A version comment is `# v` and a number, for example `# v3.7.0`. `# vulnerable` is not.
 _VERSION_COMMENT_RE = re.compile(r"#\s+v\d+(\.\d+)*\b")
 
-# qemu-v10.2.3 index digest. setup-qemu-action otherwise runs binfmt:latest.
-BINFMT_IMAGE = (
-    "tonistiigi/binfmt@sha256:"
-    "400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0"
-)
-
 # docker-scan.yml runs only for a release. These are its triggers: a pull
 # request into main, a push of a `v*` tag, and a manual run.
 RELEASE_SCAN_TRIGGERS = {
@@ -39,6 +34,13 @@ _PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
 
 TARGET_EXPR = "${{ matrix.target }}"
 SCAN_REF = f"{TARGET_EXPR}:scan"
+
+# The artifact with the OCI layout of one image, and the folder that holds the layout.
+IMAGE_ARTIFACT = "image-${{ matrix.arch }}-${{ matrix.target }}"
+IMAGE_LAYOUT = "image"
+
+# The Dockerfile targets that a release publishes.
+TARGETS = ["rvc", "rvc-signer", "rvc-keygen"]
 
 # This constant names the only Trivy ignore file. Both Trivy workflows pass it as `trivyignores`.
 IGNORE_FILE = ".trivyignore.yaml"
@@ -88,14 +90,15 @@ TRIVY_ALLOWED_INPUTS = frozenset(
     }
 )
 
-# The only images that a Trivy step can scan. The build step of the job makes this image.
+# The only images that a Trivy step can scan by name. The build step of the job makes this
+# image. A Trivy step can scan IMAGE_LAYOUT instead.
 ALLOWED_IMAGE_REFS = frozenset({"${{ matrix.target }}:scan"})
 
 # The only steps that can come before the last SARIF gate of a Trivy job.
 TRIVY_JOB_PRE_GATE_ACTIONS = frozenset(
     {
         "actions/checkout",
-        "docker/setup-qemu-action",
+        "actions/download-artifact",
         "docker/setup-buildx-action",
         "docker/metadata-action",
         "docker/login-action",
@@ -346,9 +349,11 @@ def _trivy_step_problems(where: str, step: dict) -> tuple[list[str], dict[str, o
     problems.extend(trivy_env_problems(f"{where}: env", step.get("env")))
     inputs, input_problems = _step_inputs(where, step)
     problems.extend(input_problems)
-    problems.extend(f"{where}: input {key}" for key in inputs if key not in TRIVY_ALLOWED_INPUTS)
+    layout = inputs.get("input") == IMAGE_LAYOUT and "image-ref" not in inputs
+    allowed = TRIVY_ALLOWED_INPUTS | ({"input"} if layout else set())
+    problems.extend(f"{where}: input {key}" for key in inputs if key not in allowed)
     image_ref = inputs.get("image-ref")
-    if not isinstance(image_ref, str) or image_ref not in ALLOWED_IMAGE_REFS:
+    if not layout and (not isinstance(image_ref, str) or image_ref not in ALLOWED_IMAGE_REFS):
         problems.append(f"{where}: image-ref {image_ref!r}")
     if inputs.get("limit-severities-for-sarif") is not True:
         problems.append(f"{where}: limit-severities-for-sarif")
@@ -358,6 +363,20 @@ def _trivy_step_problems(where: str, step: dict) -> tuple[list[str], dict[str, o
     if policy not in _REVIEWED_POLICIES:
         problems.append(f"{where}: severity policy {policy!r}")
     return problems, inputs
+
+
+def _download_problems(job_name: str, steps: list[dict], layout: bool) -> list[str]:
+    """A job that scans a layout always downloads it before the first Trivy step, and only it."""
+    first_trivy = next((i for i, step in enumerate(steps) if _is_trivy_step(step)), len(steps))
+    downloads = [
+        (i < first_trivy, {key: step[key] for key in step if key not in ("name", "uses")})
+        for i, step in enumerate(steps)
+        if action_name(step.get("uses", "")) == "actions/download-artifact"
+    ]
+    expected = (True, {"with": {"name": IMAGE_ARTIFACT, "path": IMAGE_LAYOUT}})
+    if downloads == ([expected] if layout else []):
+        return []
+    return [f"{job_name}: downloads {downloads!r}"]
 
 
 def _build_problems(job_name: str, steps: list[dict], image_refs: set[str]) -> list[str]:
@@ -391,6 +410,7 @@ def _trivy_job_problems(workflow: str, job_name: str, job: dict, steps: list[dic
         problems.append(f"{job_name}: job if {job['if']!r} is not allowed")
     gates: list[int] = []
     image_refs: set[str] = set()
+    layout = False
     for number, step in enumerate(steps, start=1):
         problems.extend(_run_step_problems(f"{job_name}: step {number}", step))
         if not _is_trivy_step(step):
@@ -400,6 +420,7 @@ def _trivy_job_problems(workflow: str, job_name: str, job: dict, steps: list[dic
         problems.extend(step_problems)
         if isinstance(inputs.get("image-ref"), str):
             image_refs.add(inputs["image-ref"])
+        layout |= "input" in inputs
         if _is_sarif_gate(inputs):
             gates.append(number)
     before_gate = steps[: gates[-1] - 1] if gates else []
@@ -409,6 +430,7 @@ def _trivy_job_problems(workflow: str, job_name: str, job: dict, steps: list[dic
         if "uses" not in step or action_name(step["uses"]) not in TRIVY_JOB_PRE_GATE_ACTIONS
     )
     problems.extend(_build_problems(job_name, steps, image_refs))
+    problems.extend(_download_problems(job_name, steps, layout))
     return problems, len(gates)
 
 
@@ -1405,10 +1427,10 @@ def test_trivy_uses_line_is_identical_and_gate_holds():
     assert "GITHUB_STEP_SUMMARY" in scan_text
 
     scan_job = docker["jobs"]["scan"]
-    assert scan_job["name"] == "scan (${{ matrix.target }})"
+    assert scan_job["name"] == "scan (${{ matrix.target }}, ${{ matrix.arch }})"
     assert scan_job["if"] == "github.event_name != 'pull_request'"
     assert docker["jobs"]["push"]["needs"] == ["build", "scan"]
-    assert docker["jobs"]["push"]["if"] == "startsWith(github.ref, 'refs/tags/')"
+    assert docker["jobs"]["push"]["if"] == "startsWith(github.ref, 'refs/tags/v')"
     assert "workflow_dispatch" in docker["on"]
     sarif_uploads = [
         normalize_uses(step["uses"])
@@ -1535,18 +1557,154 @@ def test_trivy_summary_fence_cannot_be_closed_by_the_report(tmp_path, report, fe
     assert actual == expected, f"The summary must be {expected!r}, not {actual!r}."
 
 
-def test_qemu_binfmt_is_digest_pinned():
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        pytest.param("  input: image\n", "  input: other\n", "input input", id="layout"),
+        pytest.param("  path: image\n", "  path: .\n", "downloads", id="path"),
+        pytest.param("  name: image-${{ matrix.arch }}", "  name: x", "downloads", id="name"),
+        pytest.param(
+            "- name: Download the image\n",
+            "- name: Download the image\n        if: false\n",
+            "downloads",
+            id="condition",
+        ),
+        pytest.param(
+            "- name: Download the image\n",
+            "- name: Download the image\n        continue-on-error: true\n",
+            "downloads",
+            id="ignored-error",
+        ),
+    ],
+)
+def test_release_scan_reads_only_the_downloaded_image(old, new, expected):
     text = (WORKFLOWS / "docker.yml").read_text(encoding="utf-8")
-    found = 0
-    for step in iter_use_steps(load_workflow(text)):
-        if not action_name(step.get("uses")).startswith("docker/setup-qemu-action"):
-            continue
-        found += 1
-        image = (step.get("with") or {}).get("image")
-        assert image == BINFMT_IMAGE
-        assert ":latest" not in image
-    assert found == 2
-    assert "qemu-v10.2.3" in text
+    before, scan = text.split("\n  scan:\n")
+    assert scan.count(old) == 1
+    changed = f"{before}\n  scan:\n{scan.replace(old, new)}"
+    problems = trivy_gate_problems(load_workflow(changed), "docker.yml")
+    assert any(expected in problem for problem in problems), problems
+
+
+def test_release_scan_downloads_the_image_before_the_scan():
+    workflow = load_workflow((WORKFLOWS / "docker.yml").read_text(encoding="utf-8"))
+    scan = workflow["jobs"]["scan"]
+    (download,) = _steps_with(scan, "actions/download-artifact")
+    scan["steps"].remove(download)
+    scan["steps"].append(download)
+    problems = trivy_gate_problems(workflow, "docker.yml")
+    assert any("downloads" in problem for problem in problems), problems
+
+
+def _docker_jobs() -> dict:
+    return load_workflow((WORKFLOWS / "docker.yml").read_text(encoding="utf-8"))["jobs"]
+
+
+def _steps_with(job: dict, action: str) -> list[dict]:
+    return [step for step in job["steps"] if action_name(step.get("uses", "")) == action]
+
+
+def test_release_publishes_only_the_scanned_images():
+    """The build job makes each image one time. The scan and the push read that image."""
+    jobs = _docker_jobs()
+    build, scan, push = jobs["build"], jobs["scan"], jobs["push"]
+
+    assert build["permissions"] == {"contents": "read"}
+    assert "packages" not in scan["permissions"]
+    assert push["permissions"]["packages"] == "write"
+
+    assert scan["needs"] == "build"
+    assert build["strategy"]["matrix"] == {"target": TARGETS, "arch": ["amd64", "arm64"]}
+    assert scan["strategy"] == build["strategy"], "Each image that is built must be scanned."
+
+    assert _build_problems("build", build["steps"], set()) == []
+    (image,) = _steps_with(build, "docker/build-push-action")
+    assert image["with"]["outputs"] == f"type=oci,tar=false,dest={IMAGE_LAYOUT}"
+    assert image["with"]["platforms"] == "linux/${{ matrix.arch }}"
+    assert "tags" not in image["with"]
+    assert image["with"]["provenance"] == "mode=max"
+    assert image["with"]["no-cache-filters"] == TARGET_EXPR, "A cache must not hide apk upgrade."
+    (upload,) = _steps_with(build, "actions/upload-artifact")
+    assert (upload["with"]["name"], upload["with"]["path"]) == (IMAGE_ARTIFACT, IMAGE_LAYOUT)
+    assert upload["with"]["overwrite"] is True, "A rerun must be able to upload again."
+
+    for job in (scan, push):
+        assert _steps_with(job, "docker/build-push-action") == [], "Only the build job can build."
+    assert "strategy" not in push, "One job must push all images before it moves a tag."
+    assert push["runs-on"] == "ubuntu-24.04", "The push needs the skopeo of this runner."
+    for step in build["steps"] + push["steps"]:
+        assert not {"if", "continue-on-error"} & step.keys(), step["name"]
+    assert [action_name(step.get("uses", "")) for step in push["steps"]] == [
+        "actions/download-artifact",
+        "docker/setup-buildx-action",
+        "docker/login-action",
+        "docker/metadata-action",
+        "",
+    ]
+    download, _, _, metadata, publish = push["steps"]
+    assert download["with"] == {"pattern": "image-*"}
+    assert metadata["with"]["images"].split("\n")[:-1] == [
+        f"${{{{ env.IMAGE_PREFIX }}}}/{target}" for target in TARGETS
+    ]
+    assert publish["env"] == {"TAGS": "${{ steps.meta.outputs.tags }}"}
+
+
+def _run_push(tmp_path, manifests: int = 1, skopeo_exit: int = 0):
+    """Run the push step with a fake skopeo and docker. Return its exit code and their calls."""
+    log = tmp_path / "calls"
+    for name, code in (("skopeo", skopeo_exit), ("docker", 0)):
+        tool = tmp_path / "bin" / name
+        tool.parent.mkdir(exist_ok=True)
+        script = f'#!/bin/sh\necho "{name} $*" >> "{log}"\nexit {code}\n'
+        tool.write_text(script, encoding="utf-8")
+        tool.chmod(0o755)
+    for target in TARGETS:
+        for arch in ("amd64", "arm64"):
+            layout = tmp_path / f"image-{arch}-{target}"
+            layout.mkdir()
+            index = {"manifests": [{"digest": f"sha256:{arch}-{target}"}] * manifests}
+            (layout / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    (step,) = [step for step in _docker_jobs()["push"]["steps"] if "run" in step]
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+            "IMAGE_PREFIX": "ghcr.io/o/r",
+            "TAGS": "\n".join(f"ghcr.io/o/r/{t}:{v}" for t in TARGETS for v in ("1.2.3", "latest")),
+        },
+        check=False,
+    )
+    return result.returncode, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def test_push_publishes_every_image_by_digest_and_then_the_tags(tmp_path):
+    copies = [
+        f"skopeo copy --all --preserve-digests oci:image-{arch}-{target}"
+        f" docker://ghcr.io/o/r/{target}@sha256:{arch}-{target}"
+        for target in TARGETS
+        for arch in ("amd64", "arm64")
+    ]
+    tags = [
+        f"docker buildx imagetools create --tag {image}:1.2.3 --tag {image}:latest"
+        f" {image}@sha256:amd64-{target} {image}@sha256:arm64-{target}"
+        for target in TARGETS
+        for image in [f"ghcr.io/o/r/{target}"]
+    ]
+    assert _run_push(tmp_path) == (0, copies + tags)
+
+
+def test_push_sets_no_tag_after_a_failed_copy(tmp_path):
+    code, calls = _run_push(tmp_path, skopeo_exit=1)
+    assert code != 0
+    assert len(calls) == 1 and calls[0].startswith("skopeo ")
+
+
+@pytest.mark.parametrize("manifests", [0, 2])
+def test_push_refuses_a_layout_without_exactly_one_image(tmp_path, manifests):
+    code, calls = _run_push(tmp_path, manifests=manifests)
+    assert code != 0
+    assert calls == []
 
 
 def test_reviewed_trivyignore_is_the_only_ignore_file():

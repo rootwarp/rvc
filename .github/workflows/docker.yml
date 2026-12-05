@@ -15,9 +15,14 @@ env:
   REGISTRY: ghcr.io
   IMAGE_PREFIX: ghcr.io/${{ github.repository }}
 
+# `build` writes one OCI layout for each target and architecture. `scan` scans
+# that layout, and `push` publishes the same files by digest. Only `push` can
+# write packages.
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: build (${{ matrix.target }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 120
     permissions:
       contents: read
 
@@ -25,18 +30,13 @@ jobs:
       fail-fast: false
       matrix:
         target: [rvc, rvc-signer, rvc-keygen]
+        arch: [amd64, arm64]
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
-        with:
-          # qemu-v10.2.3. The action default is tonistiigi/binfmt:latest.
-          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -52,25 +52,37 @@ jobs:
             type=sha,prefix=
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # `tags` is not set, because each tag adds an entry to index.json.
+      # The runtime stage uses no cache, so `apk upgrade` runs in each build.
       - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: ${{ matrix.target }}
-          # For faster arm64 builds, use native arm64 runners instead of QEMU
-          platforms: linux/amd64,linux/arm64
-          push: false
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=oci,tar=false,dest=image
+          provenance: mode=max
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,scope=${{ matrix.target }},mode=max
+          no-cache-filters: ${{ matrix.target }}
+          cache-from: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }},mode=max
           build-args: |
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] || '' }}
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] || '' }}
 
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}-${{ matrix.target }}
+          path: image
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
   scan:
-    name: scan (${{ matrix.target }})
+    name: scan (${{ matrix.target }}, ${{ matrix.arch }})
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -82,6 +94,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [rvc, rvc-signer, rvc-keygen]
+        arch: [amd64, arm64]
 
     steps:
       - name: Checkout
@@ -89,18 +102,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build image for scanning
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          context: .
-          target: ${{ matrix.target }}
-          platforms: linux/amd64
-          load: true
-          tags: ${{ matrix.target }}:scan
-          cache-from: type=gha,scope=${{ matrix.target }}
+          name: image-${{ matrix.arch }}-${{ matrix.target }}
+          path: image
 
       # SARIF drops the severity filter unless limit-severities-for-sarif is
       # true. With that flag, exit-code 1 applies to HIGH and CRITICAL
@@ -109,9 +115,9 @@ jobs:
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ matrix.target }}:scan
+          input: image
           format: sarif
-          output: trivy-${{ matrix.target }}.sarif
+          output: trivy-${{ matrix.target }}-${{ matrix.arch }}.sarif
           severity: HIGH,CRITICAL
           exit-code: '1'
           limit-severities-for-sarif: true
@@ -121,32 +127,21 @@ jobs:
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         if: success() || failure()
         with:
-          sarif_file: trivy-${{ matrix.target }}.sarif
+          sarif_file: trivy-${{ matrix.target }}-${{ matrix.arch }}.sarif
 
   push:
     needs: [build, scan]
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
 
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [rvc, rvc-signer, rvc-keygen]
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the scanned images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
-        with:
-          # qemu-v10.2.3. The action default is tonistiigi/binfmt:latest.
-          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          pattern: image-*
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -162,24 +157,37 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ${{ env.IMAGE_PREFIX }}/${{ matrix.target }}
+          images: |
+            ${{ env.IMAGE_PREFIX }}/rvc
+            ${{ env.IMAGE_PREFIX }}/rvc-signer
+            ${{ env.IMAGE_PREFIX }}/rvc-keygen
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # One job pushes all images, and the tags come last. A failed push moves no tag.
       - name: Push
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          target: ${{ matrix.target }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          build-args: |
-            VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] || '' }}
-            GIT_SHA=${{ github.sha }}
-            BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] || '' }}
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          targets=(rvc rvc-signer rvc-keygen)
+          digest() {
+            jq -er '.manifests | if length == 1 then .[0].digest else error("not one image") end' "image-$1/index.json"
+          }
+          for target in "${targets[@]}"; do
+            for arch in amd64 arm64; do
+              digest=$(digest "$arch-$target")
+              skopeo copy --all --preserve-digests "oci:image-$arch-$target" "docker://$IMAGE_PREFIX/$target@$digest"
+            done
+          done
+          for target in "${targets[@]}"; do
+            image="$IMAGE_PREFIX/$target"
+            args=()
+            while read -r tag; do
+              if [[ $tag == "$image:"* ]]; then args+=(--tag "$tag"); fi
+            done <<< "$TAGS"
+            for arch in amd64 arm64; do args+=("$image@$(digest "$arch-$target")"); done
+            docker buildx imagetools create "${args[@]}"
+          done
