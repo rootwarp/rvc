@@ -30,7 +30,9 @@ impl SlashingDb {
     ///
     /// Creates the file and runs schema migrations if it doesn't exist or is at v1.
     /// Schema v2 migration runs **eagerly** and is idempotent (re-opening a v2 DB is a no-op).
-    /// A backup `<path>.bak.<UNIX_TS>` is written before any ALTER fires.
+    /// A backup `<path>.bak.<UNIX_TS>` is written before any ALTER fires, and
+    /// `<path>.bak-v4.<UNIX_TS>` before v4 rewrites a pubkey, a `signing_root` or a
+    /// `genesis_validators_root`.
     ///
     /// # SEC-3 fail-closed preflight
     ///
@@ -101,10 +103,13 @@ impl SlashingDb {
         // Then `migrate_to_v2` checks if the existing schema is v1 and upgrades.
         // For a brand-new DB, `migrate()` creates v2 tables and `migrate_to_v2` will
         // set schema_version=2 without needing a backup (tables are fresh/empty).
-        // Finally `migrate_to_v3` re-keys indices from CN-scoped to pubkey-scoped.
+        // `migrate_to_v3` re-keys indices from CN-scoped to pubkey-scoped.
+        // Finally `migrate_to_v4` writes each pubkey, signing root and row GVR in
+        // its canonical form.
         db.migrate()?;
         db.migrate_to_v2(&db_file)?;
         db.migrate_to_v3()?;
+        db.migrate_to_v4(Some(&db_file))?;
         {
             let conn = db.conn.lock();
             crate::history::ensure_history_indexes(&conn)?;
@@ -309,6 +314,7 @@ impl SlashingDb {
                 .map_err(|e| SlashingError::MigrationFailed(format!("{e}")))?;
         }
         db.migrate_to_v3()?;
+        db.migrate_to_v4(None)?;
         {
             let conn = db.conn.lock();
             crate::history::ensure_history_indexes(&conn)?;
@@ -319,7 +325,7 @@ impl SlashingDb {
 
     /// Open an in-memory database for testing.
     ///
-    /// Creates the full v3 schema directly (no backup needed — there is no file).
+    /// Creates the full v4 schema directly (no backup needed — there is no file).
     pub fn open_in_memory() -> Result<Self, SlashingError> {
         let conn = Connection::open_in_memory()?;
         let db = Self::from_connection(conn, None, None);
@@ -335,6 +341,7 @@ impl SlashingDb {
         }
         // Migrate to v3: replace CN-keyed indices with pubkey+gvr-scoped indices.
         db.migrate_to_v3()?;
+        db.migrate_to_v4(None)?;
         {
             let conn = db.conn.lock();
             crate::history::ensure_history_indexes(&conn)?;

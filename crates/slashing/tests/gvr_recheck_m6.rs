@@ -279,7 +279,7 @@ fn test_legacy_row_no_per_row_gvr_does_not_break_violation_checks() {
         // Insert a row with NULL genesis_validators_root (legacy-style).
         conn.execute(
             "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-             VALUES ('local-vc', ?1, 1, 5, '0xlegacy_root', NULL)",
+             VALUES ('local-vc', ?1, 1, 5, '0x1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e', NULL)",
             [PUBKEY],
         )
         .expect("insert legacy row");

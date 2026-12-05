@@ -27,6 +27,13 @@ use rvc_slashing::{
 const PUBKEY: &str =
     "0xabababababababababababababababababababababababababababababababababababababababababababababababababababab";
 
+/// 32-byte signing roots of the cases (the v4 migration refuses another length).
+const ROOT_SAME: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+/// Case 2 keeps the smaller root: `ROOT_A` < `ROOT_B` (`0x0b0b…`).
+const ROOT_A: &str = "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+/// Case 5 keeps the row of cn-A (`ATT_ROOT_Z`), not cn-B (`0x5959…`).
+const ATT_ROOT_Z: &str = "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
 /// GVR used in all rows.
 const GVR_HEX: &str = "0x0707070707070707070707070707070707070707070707070707070707070707";
 
@@ -82,28 +89,28 @@ fn build_v2_db_with_duplicates(path: &std::path::Path) {
     // Expected: keep one row, client_cn = lexicographically smaller ('cn-A').
     conn.execute(
         "INSERT INTO blocks (client_cn, pubkey, slot, signing_root, genesis_validators_root)
-         VALUES ('cn-B', ?1, 1000, '0xroot_same', ?2)",
+         VALUES ('cn-B', ?1, 1000, '0x1111111111111111111111111111111111111111111111111111111111111111', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case1 cn-B block");
     conn.execute(
         "INSERT INTO blocks (client_cn, pubkey, slot, signing_root, genesis_validators_root)
-         VALUES ('cn-A', ?1, 1000, '0xroot_same', ?2)",
+         VALUES ('cn-A', ?1, 1000, '0x1111111111111111111111111111111111111111111111111111111111111111', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case1 cn-A block");
 
     // ── Case 2: Blocks same (pubkey, gvr, slot=2000), differing signing_root.
-    // Expected: keep row with MIN signing_root ('0xroot_a' < '0xroot_b'); marker=1.
+    // Expected: keep row with MIN signing_root ('0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' < '0x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b'); marker=1.
     conn.execute(
         "INSERT INTO blocks (client_cn, pubkey, slot, signing_root, genesis_validators_root)
-         VALUES ('cn-A', ?1, 2000, '0xroot_b', ?2)",
+         VALUES ('cn-A', ?1, 2000, '0x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case2 root_b block");
     conn.execute(
         "INSERT INTO blocks (client_cn, pubkey, slot, signing_root, genesis_validators_root)
-         VALUES ('cn-B', ?1, 2000, '0xroot_a', ?2)",
+         VALUES ('cn-B', ?1, 2000, '0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case2 root_a block");
@@ -112,13 +119,13 @@ fn build_v2_db_with_duplicates(path: &std::path::Path) {
     // Expected: keep one row.
     conn.execute(
         "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-         VALUES ('cn-B', ?1, 40, 50, '0xatt_root_same', ?2)",
+         VALUES ('cn-B', ?1, 40, 50, '0x2222222222222222222222222222222222222222222222222222222222222222', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case3 cn-B att");
     conn.execute(
         "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-         VALUES ('cn-A', ?1, 40, 50, '0xatt_root_same', ?2)",
+         VALUES ('cn-A', ?1, 40, 50, '0x2222222222222222222222222222222222222222222222222222222222222222', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case3 cn-A att");
@@ -127,13 +134,13 @@ fn build_v2_db_with_duplicates(path: &std::path::Path) {
     // Expected: keep row with LARGER source_epoch (40 > 30); marker=1.
     conn.execute(
         "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-         VALUES ('cn-A', ?1, 30, 60, '0xatt_root_case4', ?2)",
+         VALUES ('cn-A', ?1, 30, 60, '0x4444444444444444444444444444444444444444444444444444444444444444', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case4 source=30 att");
     conn.execute(
         "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-         VALUES ('cn-B', ?1, 40, 60, '0xatt_root_case4', ?2)",
+         VALUES ('cn-B', ?1, 40, 60, '0x4444444444444444444444444444444444444444444444444444444444444444', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case4 source=40 att");
@@ -142,13 +149,13 @@ fn build_v2_db_with_duplicates(path: &std::path::Path) {
     // Expected: keep one (first by source_epoch DESC then cn ASC); marker=1.
     conn.execute(
         "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-         VALUES ('cn-A', ?1, 55, 70, '0xatt_root_z', ?2)",
+         VALUES ('cn-A', ?1, 55, 70, '0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case5 root_z att");
     conn.execute(
         "INSERT INTO attestations (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root)
-         VALUES ('cn-B', ?1, 55, 70, '0xatt_root_y', ?2)",
+         VALUES ('cn-B', ?1, 55, 70, '0x5959595959595959595959595959595959595959595959595959595959595959', ?2)",
         [PUBKEY, GVR_HEX],
     )
     .expect("case5 root_y att");
@@ -189,8 +196,8 @@ fn test_v3_migration_resolves_all_five_cases() {
 
     let conn = Connection::open(&path).expect("direct open");
 
-    // Schema version = 3.
-    assert_eq!(read_schema_version(&conn), Some(3));
+    // Schema version = 4: v3 and then v4 (no legacy pubkey here) run on open.
+    assert_eq!(read_schema_version(&conn), Some(4));
 
     // ── Case 1: block at slot=1000, same root, differing CN.
     let (cn_1, marker_1, root_1): (String, i64, Option<String>) = conn
@@ -204,7 +211,7 @@ fn test_v3_migration_resolves_all_five_cases() {
 
     assert_eq!(cn_1, "cn-A", "case1: keeper client_cn must be lexicographically smaller 'cn-A'");
     assert_eq!(marker_1, 0, "case1: no conflicting root → marker=0");
-    assert_eq!(root_1.as_deref(), Some("0xroot_same"));
+    assert_eq!(root_1.as_deref(), Some(ROOT_SAME));
 
     let count_1: i64 = conn
         .query_row("SELECT COUNT(*) FROM blocks WHERE pubkey = ?1 AND slot = 1000", [PUBKEY], |r| {
@@ -225,8 +232,8 @@ fn test_v3_migration_resolves_all_five_cases() {
 
     assert_eq!(
         root_2.as_deref(),
-        Some("0xroot_a"),
-        "case2: keeper must have MIN signing_root '0xroot_a'"
+        Some(ROOT_A),
+        "case2: keeper must have MIN signing_root '0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'"
     );
     assert_eq!(marker_2, 1, "case2: conflicting root → marker=1");
 
@@ -274,7 +281,7 @@ fn test_v3_migration_resolves_all_five_cases() {
 
     // ── Case 5: attestation at target_epoch=70, differing signing_root.
     // Both rows have source_epoch=55; sorted by client_cn ASC → 'cn-A' is keeper.
-    // Keeper has root='0xatt_root_z'; cn-B's root='0xatt_root_y' is deleted.
+    // Keeper has root='0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a'; cn-B's root='0x5959595959595959595959595959595959595959595959595959595959595959' is deleted.
     let (att_root_5, att_cn_5, att_marker_5): (Option<String>, String, i64) = conn
         .query_row(
             "SELECT signing_root, client_cn, slashing_history_marker
@@ -286,8 +293,8 @@ fn test_v3_migration_resolves_all_five_cases() {
 
     assert_eq!(
         att_root_5.as_deref(),
-        Some("0xatt_root_z"),
-        "case5: keeper must have signing_root='0xatt_root_z' (cn-A, first by client_cn ASC)"
+        Some(ATT_ROOT_Z),
+        "case5: keeper must have signing_root='0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a' (cn-A, first by client_cn ASC)"
     );
     assert_eq!(
         att_cn_5, "cn-A",
@@ -377,7 +384,7 @@ fn test_v3_migration_is_idempotent() {
         let c = Connection::open(&path).unwrap();
         read_schema_version(&c)
     };
-    assert_eq!(version, Some(3), "idempotent: schema_version stays 3");
+    assert_eq!(version, Some(4), "idempotent: schema_version stays 4");
 }
 
 // ── Test 4: Migration invariant — pre-migration rejections still work ─────────

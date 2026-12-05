@@ -1,0 +1,51 @@
+-- A slashing DB that rvc v0.2.0 wrote (issue #1174). `sqlite3 .dump` output.
+--
+-- Made with the `rvc-slashing` crate of tag v0.2.0, with the calls of that release:
+-- - startup: set_genesis_validators_root(<bare lowercase hex>)
+-- - signer: check_and_record_attestation / check_and_record_block with
+--   hex::encode(pubkey) and hex::encode(signing_root), that is bare hex
+-- - keymanager import: the interchange pubkey and root as given (here uppercase 0x)
+-- - watermarks of key c3 under its bare and its uppercase form
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE attestations (
+                id INTEGER PRIMARY KEY,
+                pubkey TEXT NOT NULL,
+                source_epoch INTEGER NOT NULL,
+                target_epoch INTEGER NOT NULL,
+                signing_root TEXT,
+                UNIQUE(pubkey, target_epoch)
+            );
+INSERT INTO attestations VALUES(1,'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',10,11,'1111111111111111111111111111111111111111111111111111111111111111');
+INSERT INTO attestations VALUES(2,'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',11,12,'1212121212121212121212121212121212121212121212121212121212121212');
+INSERT INTO attestations VALUES(3,'0xB2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2',20,21,'0x2121212121212121212121212121212121212121212121212121212121212121');
+INSERT INTO attestations VALUES(4,'0xC3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3',5,6,'0x0606060606060606060606060606060606060606060606060606060606060606');
+INSERT INTO attestations VALUES(5,'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3',5,6,'0606060606060606060606060606060606060606060606060606060606060606');
+INSERT INTO attestations VALUES(6,'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3',6,7,'0707070707070707070707070707070707070707070707070707070707070707');
+CREATE TABLE blocks (
+                id INTEGER PRIMARY KEY,
+                pubkey TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                signing_root TEXT,
+                UNIQUE(pubkey, slot)
+            );
+INSERT INTO blocks VALUES(1,'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',100,'b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1');
+INSERT INTO blocks VALUES(2,'0xB2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2',200,'0xB2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2');
+CREATE TABLE metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+INSERT INTO metadata VALUES('genesis_validators_root','04700007fabc8282644aed6d1c7c9e21d38a03a0c4ba193f3afe428824b3a673');
+CREATE TABLE watermarks (
+                pubkey TEXT NOT NULL,
+                watermark_type TEXT NOT NULL,
+                value INTEGER NOT NULL,
+                UNIQUE(pubkey, watermark_type)
+            );
+INSERT INTO watermarks VALUES('c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3','block',50);
+INSERT INTO watermarks VALUES('0xC3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3','block',70);
+INSERT INTO watermarks VALUES('c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3','att_source',4);
+INSERT INTO watermarks VALUES('c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3','att_target',5);
+INSERT INTO watermarks VALUES('0xC3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3','att_source',3);
+INSERT INTO watermarks VALUES('0xC3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3','att_target',6);
+COMMIT;

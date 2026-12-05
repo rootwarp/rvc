@@ -6,7 +6,7 @@
 //! Tables: `attestations`, `blocks`, `metadata`, `watermarks`.
 //! Uniqueness: `(pubkey, target_epoch)` / `(pubkey, slot)`.
 //!
-//! ## v2 (current — ISSUE-1.2)
+//! ## v2 (ISSUE-1.2)
 //! Added columns on `attestations` and `blocks`:
 //! - `client_cn TEXT NOT NULL DEFAULT '__legacy__'` — per-client-CN namespace.
 //!   Sentinel values: `'__legacy__'` for pre-migration rows; `'local-vc'` for VC-side
@@ -16,13 +16,26 @@
 //! New uniqueness indexes: `(client_cn, pubkey, target_epoch)` / `(client_cn, pubkey, slot)`.
 //! `metadata.schema_version = '2'` is set on every v2 open.
 //!
+//! ## v3
+//! Uniqueness: `(pubkey, genesis_validators_root, target_epoch)` /
+//! `(pubkey, genesis_validators_root, slot)`.
+//!
+//! ## v4 (current — #1174)
+//! Each `pubkey` in `attestations`, `blocks` and `watermarks` is `0x` + lowercase
+//! hex, the form of each lookup. Each `signing_root` and `genesis_validators_root`
+//! in `attestations` and `blocks` is `0x` + 64 lowercase hex digits. v0.1.0 and
+//! v0.2.0 wrote other forms. The v4 migration refuses a root that is not 32
+//! bytes of hex, and two different messages of one key at one epoch or slot.
+//!
 //! Migration runs eagerly on `SlashingDb::open` and is idempotent.
-//! A backup `<path>.bak.<UNIX_TS>` is written before any ALTER fires.
+//! A backup `<path>.bak.<UNIX_TS>` is written before any ALTER fires, and
+//! `<path>.bak-v4.<UNIX_TS>` before v4 rewrites a pubkey, a `signing_root` or a
+//! `genesis_validators_root`.
 //!
 //! # Module layout (E2)
 //!
 //! - [`open`] — connection open, preflight, pragmas, permissions
-//! - [`migrations`] — schema v1→v2→v3
+//! - [`migrations`] — schema v1→v2→v3→v4
 //! - [`records`] — attestation/block row CRUD and liveness queries
 //! - [`interchange`] — EIP-3076 import/export and GVR metadata
 //! - [`watermarks`] — `WatermarkKind` helpers plus set/get/prune API
@@ -1275,7 +1288,7 @@ mod edge_case_tests {
             let conn = db.conn.lock();
             assert_eq!(
                 super::migrations::read_schema_version(&conn).unwrap(),
-                Some(3),
+                Some(4),
                 "FU-33 gate must not add a schema migration"
             );
         }

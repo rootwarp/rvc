@@ -578,6 +578,77 @@ lock. The lock is advisory. On a network filesystem it possibly does not see a
 holder on a different host, which is one more reason to keep the DB on a
 local volume.
 
+### Schema v4 refusal
+
+rvc v0.1.0 and v0.2.0 stored a slashing pubkey and a signing root as bare hex
+(signer) or as the interchange text (import), and the v3 migration copied the
+bare GVR of that release into each row. The first open by a later rvc writes
+each pubkey, `signing_root` and `genesis_validators_root` in the canonical
+form `0x` + lowercase hex (schema v4). Before the first change, it writes
+`<db file>.bak-v4.<UNIX_TS>`.
+
+The open is refused in two cases. Then the DB stays at schema v3, rvc does not
+start, and no backup is written. A restart changes nothing, and it does not
+write a file.
+
+- A `signing_root` or `genesis_validators_root` is not 32 bytes of hex. The
+  error names the table, the row id, the pubkey and the column. See "A root
+  that is not 32 bytes" below.
+- One key has two **different** messages at one target epoch
+  (`attestations`) or one slot (`blocks`). The error names the table, the two
+  row ids, the pubkey, the epoch or slot, and the columns that differ.
+
+Two different messages mean that the key signed twice for that epoch or slot,
+probably once before and once after the upgrade. Look for a slashing of the
+validator on a beacon chain explorer.
+
+Both rows are slashing protection. Do not delete a row before step 3:
+
+1. Stop rvc, and stop its restart policy.
+2. Copy the DB file, for example
+   `cp slashing_protection.sqlite slashing_protection.sqlite.before-v4`.
+3. Put the two rows into watermarks, then delete the **second** row id of the
+   error. That is the row that the migration was changing; it has a legacy
+   form. In `sqlite3` on the stopped DB, with `<pk>` the pubkey of the error
+   (it is `0x` + lowercase hex) and `<id>` the second row id:
+
+   ```sql
+   -- attestations: <S> = the larger source_epoch of the two rows, <T> = the target epoch
+   INSERT INTO watermarks (pubkey, watermark_type, value) VALUES ('<pk>', 'att_source', <S>)
+     ON CONFLICT(pubkey, watermark_type) DO UPDATE
+     SET value = CASE WHEN value < 0 THEN value ELSE max(value, excluded.value) END;
+   INSERT INTO watermarks (pubkey, watermark_type, value) VALUES ('<pk>', 'att_target', max(<S>, <T>))
+     ON CONFLICT(pubkey, watermark_type) DO UPDATE
+     SET value = CASE WHEN value < 0 THEN value ELSE max(value, excluded.value) END;
+   DELETE FROM attestations WHERE id = <id>;
+   ```
+
+   ```sql
+   -- blocks: <N> = the slot
+   INSERT INTO watermarks (pubkey, watermark_type, value) VALUES ('<pk>', 'block', <N>)
+     ON CONFLICT(pubkey, watermark_type) DO UPDATE
+     SET value = CASE WHEN value < 0 THEN value ELSE max(value, excluded.value) END;
+   DELETE FROM blocks WHERE id = <id>;
+   ```
+
+   The watermarks refuse each message that either row refused, so the delete
+   removes no protection. The statements never lower a watermark: a stored
+   negative `value` is a value of 2^63 or more, and they keep it.
+4. Start rvc. The migration continues with the next row.
+
+A root that is not 32 bytes: stop rvc and copy the DB file as in steps 1 and 2.
+In `sqlite3`, run the statement of the column in the error, with `<table>` and
+`<id>` from the error:
+
+```sql
+-- signing_root: NULL is an unknown root. It refuses each new signature at
+-- that epoch or slot, so it keeps the protection of the row.
+UPDATE <table> SET signing_root = NULL WHERE id = <id>;
+-- genesis_validators_root: give the row the root of its chain, for example
+-- the value of metadata.genesis_validators_root with `0x` before it.
+UPDATE <table> SET genesis_validators_root = '0x<64 hex digits>' WHERE id = <id>;
+```
+
 ### `keystore_path` / `slashing_db_path` must travel together
 
 These two paths are **independently settable** in config and CLI:

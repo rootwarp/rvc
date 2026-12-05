@@ -1,4 +1,4 @@
-//! Schema migrations for [`SlashingDb`] (v1→v2→v3).
+//! Schema migrations for [`SlashingDb`] (v1→v2→v3→v4).
 //!
 //! Absorbs the former top-level `migration.rs` (v3) and the migrate cluster from
 //! the monolithic `db.rs`. A single [`read_schema_version`] is shared by all
@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use super::SlashingDb;
+use super::{normalize_pubkey, SlashingDb};
 use crate::error::SlashingError;
 
 /// Read the `schema_version` integer from the `metadata` table.
@@ -86,12 +86,15 @@ impl SlashingDb {
         Ok(())
     }
 
-    /// Create an atomic backup of the database file to `<path>.bak.<UNIX_TS>`.
+    /// Create an atomic backup of the database file to `<path>.<label>.<UNIX_TS>`.
+    ///
+    /// Each migration has its own `label` (`bak` for v2, `bak-v4` for v4). Thus
+    /// two migrations in one second do not replace the first backup.
     ///
     /// # Approach
     /// 1. Issue `PRAGMA wal_checkpoint(TRUNCATE)` to flush WAL into the main DB file
     ///    so the backup contains a clean, self-contained snapshot.
-    /// 2. Copy `path` to `<path>.bak.<ts>` via a temp file in the same directory
+    /// 2. Copy `path` to `<path>.<label>.<ts>` via a temp file in the same directory
     ///    (atomic on POSIX: write to temp, `sync_all`, rename).
     /// 3. Return the backup path on success.
     ///
@@ -111,6 +114,7 @@ impl SlashingDb {
     pub(crate) fn backup_before_migrate(
         conn: &Connection,
         path: &Path,
+        label: &str,
     ) -> Result<PathBuf, SlashingError> {
         // Checkpoint the WAL so the main file is self-consistent.
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
@@ -126,14 +130,14 @@ impl SlashingDb {
             .parent()
             .ok_or_else(|| SlashingError::MigrationFailed("DB path has no parent dir".into()))?;
 
-        let backup_name = format!("{file_name}.bak.{ts}");
+        let backup_name = format!("{file_name}.{label}.{ts}");
         let backup_path = parent.join(&backup_name);
 
         // Write to a temp file first, then rename (atomic on POSIX). The temp
         // name embeds the same UNIX_TS as the final backup so concurrent
         // migrations on different DB files in the same parent dir cannot
         // collide on the temp path.
-        let tmp_name = format!("{file_name}.bak.{ts}.tmp");
+        let tmp_name = format!("{file_name}.{label}.{ts}.tmp");
         let tmp_path = parent.join(&tmp_name);
 
         std::fs::copy(path, &tmp_path).map_err(|e| {
@@ -221,7 +225,7 @@ impl SlashingDb {
         // Existing v1 DB: take a backup, then migrate.
         {
             let conn = self.conn.lock();
-            Self::backup_before_migrate(&conn, path)
+            Self::backup_before_migrate(&conn, path, "bak")
                 .map_err(|e| SlashingError::MigrationFailed(format!("backup failed: {e}")))?;
         }
 
@@ -258,6 +262,66 @@ impl SlashingDb {
                 "schema v3 migration failed; database remains at v2 with CN-scoped indices"
             );
             e
+        })
+    }
+
+    /// Migrate the database to schema v4: each pubkey and root in its canonical form.
+    ///
+    /// Gate: `schema_version >= 4` → no-op (idempotent).
+    ///
+    /// Up to v0.2.0 the signer wrote bare-hex pubkeys and roots, and an import
+    /// wrote the interchange text as given. Each lookup uses `0x` + lowercase
+    /// hex only, so those rows did not protect their key (#1174), and a root
+    /// in another form did not match a re-sign of the same message.
+    ///
+    /// When a row has another form and `db_file` is a file:
+    /// 1. A dry run of the rewrite, rolled back, finds a row that cannot merge.
+    ///    Then the open fails and no backup is written, so a restart loop on a
+    ///    refused database does not fill the disk.
+    /// 2. A backup `<db_file>.bak-v4.<UNIX_TS>` is written. A backup failure
+    ///    stops the open before a change.
+    ///
+    /// [`migrate_to_v4`] runs in one `IMMEDIATE` transaction. A row that cannot
+    /// merge rolls back all of it, and the open fails: the database stays at v3.
+    pub(crate) fn migrate_to_v4(&self, db_file: Option<&Path>) -> Result<(), SlashingError> {
+        let mut conn = self.conn.lock();
+        if read_schema_version(&conn)?.unwrap_or(0) >= 4 {
+            return Ok(());
+        }
+        let mut backup = None;
+        let result = match db_file {
+            Some(path) if has_legacy_form(&conn)? => check_v4_rewrite(&mut conn)
+                .and_then(|()| {
+                    Self::backup_before_migrate(&conn, path, "bak-v4").map_err(|e| {
+                        SlashingError::MigrationFailed(format!("v4 backup failed: {e}"))
+                    })
+                })
+                .and_then(|written| {
+                    backup = Some(written);
+                    migrate_to_v4(&mut conn)
+                }),
+            _ => migrate_to_v4(&mut conn),
+        };
+        result.map_err(|e| {
+            tracing::error!(error = %e, "schema v4 migration failed; database remains at v3");
+            match (e, db_file, backup) {
+                (e, Some(path), Some(backup)) => SlashingError::MigrationFailed(format!(
+                    "{e} The database {} is unchanged at schema v3. The v4 backup {} holds \
+                     the database as it was before the migration. See \
+                     \"Schema v4 refusal\" in docs/running-guide.md.",
+                    path.display(),
+                    backup.display()
+                )),
+                (SlashingError::MigrationFailed(message), Some(path), None) => {
+                    SlashingError::MigrationFailed(format!(
+                        "{message} The database {} is unchanged at schema v3, and no v4 backup \
+                         was written: copy that file before a change. See \
+                         \"Schema v4 refusal\" in docs/running-guide.md.",
+                        path.display()
+                    ))
+                }
+                (e, _, _) => e,
+            }
         })
     }
 
@@ -588,6 +652,346 @@ fn resolve_duplicate_attestations(tx: &Connection) -> Result<(), SlashingError> 
     Ok(())
 }
 
+// ── v4 migration: canonical pubkeys, signing roots and GVRs (#1174) ─────
+
+/// The tables that store a pubkey.
+const PUBKEY_TABLES: [&str; 3] = ["attestations", "blocks", "watermarks"];
+
+/// Run the v3 → v4 migration on an already-open connection.
+///
+/// Gate: if `schema_version >= 4` this is a no-op (idempotent).
+///
+/// Each history row with a pubkey, a `signing_root` or a
+/// `genesis_validators_root` that is not in the canonical form changes, in
+/// the order of its `id`. A pubkey becomes `0x` + lowercase hex; a root
+/// becomes `0x` + 64 lowercase hex digits. Then, among the other rows of the
+/// canonical pubkey at the same target epoch or slot:
+///
+/// - No row: the row takes the canonical forms.
+/// - A row of the same message (same source, signing root and GVR after the
+///   canonical forms): the row is a copy, and the migration deletes it.
+/// - Only rows of other messages: the migration stops and changes nothing.
+///   Neither row is safe to drop.
+///
+/// A root that is not 32 bytes of hex also stops the migration. A watermark
+/// of the same type as a canonical one merges to the larger value, compared
+/// as `u64` like every other read.
+pub(crate) fn migrate_to_v4(conn: &mut Connection) -> Result<(), SlashingError> {
+    if read_schema_version(conn)?.unwrap_or(0) >= 4 {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| {
+        SlashingError::MigrationFailed(format!("failed to begin v4 migration transaction: {e}"))
+    })?;
+    rewrite_legacy_forms(&tx)?;
+    tx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '4')", [])
+        .map_err(|e| SlashingError::MigrationFailed(format!("set schema_version=4: {e}")))?;
+    tx.commit().map_err(|e| SlashingError::MigrationFailed(format!("v4 commit failed: {e}")))
+}
+
+/// Run the v4 rewrite in a transaction that is always rolled back.
+fn check_v4_rewrite(conn: &mut Connection) -> Result<(), SlashingError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| SlashingError::MigrationFailed(format!("failed to begin v4 dry run: {e}")))?;
+    let result = rewrite_legacy_forms(&tx);
+    tx.rollback()
+        .map_err(|e| SlashingError::MigrationFailed(format!("v4 dry run rollback: {e}")))?;
+    result
+}
+
+fn rewrite_legacy_forms(tx: &Connection) -> Result<(), SlashingError> {
+    canonicalize_history(tx, History::Attestations)?;
+    canonicalize_history(tx, History::Blocks)?;
+    canonicalize_watermarks(tx)
+}
+
+fn canonical_pubkey(pubkey: &str) -> Result<String, SlashingError> {
+    Ok(normalize_pubkey(pubkey)?.to_string())
+}
+
+/// `0x` + 64 lowercase hex digits, or `None` for a text that is not 32 bytes of hex.
+fn canonical_root(text: &str) -> Option<String> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    (digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("0x{}", digits.to_ascii_lowercase()))
+}
+
+/// SQL that is true for a root in `column` that is not in the canonical form.
+/// NULL (no root) is canonical.
+fn legacy_root_sql(column: &str) -> String {
+    format!(
+        "({column} IS NOT NULL AND (length({column}) != 66 OR substr({column}, 1, 2) != '0x' \
+         OR substr({column}, 3) GLOB '*[^0-9a-f]*'))"
+    )
+}
+
+/// The hex digits of a root, without `0x` and in lowercase.
+fn hex_digits(text: &str) -> String {
+    text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text).to_lowercase()
+}
+
+fn same_hex(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => hex_digits(a) == hex_digits(b),
+        _ => false,
+    }
+}
+
+/// Each pubkey of `table` that is not in the canonical form.
+fn legacy_pubkeys(tx: &Connection, table: &str) -> Result<Vec<String>, SlashingError> {
+    let all: Vec<String> =
+        query_vec(tx, &format!("SELECT DISTINCT pubkey FROM {table}"), [], |row| row.get(0))?;
+    let mut legacy = Vec::new();
+    for pubkey in all {
+        if canonical_pubkey(&pubkey)? != pubkey {
+            legacy.push(pubkey);
+        }
+    }
+    Ok(legacy)
+}
+
+/// True when a pubkey, a signing root or a GVR is not in the canonical form.
+fn has_legacy_form(conn: &Connection) -> Result<bool, SlashingError> {
+    for table in PUBKEY_TABLES {
+        if !legacy_pubkeys(conn, table)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    for history in [History::Attestations, History::Blocks] {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
+            history.table(),
+            history.legacy_root_filter()
+        );
+        let any: bool = conn.query_row(&sql, [], |row| row.get(0))?;
+        if any {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Copy)]
+enum History {
+    Attestations,
+    Blocks,
+}
+
+impl History {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Attestations => "attestations",
+            Self::Blocks => "blocks",
+        }
+    }
+
+    /// One message of a key per value: the target epoch or the slot.
+    fn position(self) -> &'static str {
+        match self {
+            Self::Attestations => "target_epoch",
+            Self::Blocks => "slot",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Attestations => "source_epoch",
+            Self::Blocks => "NULL",
+        }
+    }
+
+    fn legacy_root_filter(self) -> String {
+        format!(
+            "{} OR {}",
+            legacy_root_sql("signing_root"),
+            legacy_root_sql("genesis_validators_root")
+        )
+    }
+
+    /// The id of each row with a legacy form, in ascending order.
+    fn legacy_ids(self, tx: &Connection) -> Result<Vec<i64>, SlashingError> {
+        let table = self.table();
+        let sql = format!("SELECT id FROM {table} WHERE {}", self.legacy_root_filter());
+        let mut ids: Vec<i64> = query_vec(tx, &sql, [], |row| row.get(0))?;
+        for legacy in legacy_pubkeys(tx, table)? {
+            let sql = format!("SELECT id FROM {table} WHERE pubkey = ?1");
+            ids.extend(query_vec(tx, &sql, [&legacy], |row| row.get::<_, i64>(0))?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn row(self, tx: &Connection, id: i64) -> Result<Option<HistoryRow>, SlashingError> {
+        Ok(self.query(tx, "id = ?1", rusqlite::params![id])?.pop())
+    }
+
+    fn rows_at(
+        self,
+        tx: &Connection,
+        pubkey: &str,
+        position: i64,
+    ) -> Result<Vec<HistoryRow>, SlashingError> {
+        let filter = format!("pubkey = ?1 AND {} = ?2", self.position());
+        self.query(tx, &filter, rusqlite::params![pubkey, position])
+    }
+
+    fn query(
+        self,
+        tx: &Connection,
+        filter: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<HistoryRow>, SlashingError> {
+        let sql = format!(
+            "SELECT id, pubkey, {}, {}, signing_root, genesis_validators_root FROM {} \
+             WHERE {filter}",
+            self.position(),
+            self.source(),
+            self.table()
+        );
+        query_vec(tx, &sql, params, |row| {
+            Ok(HistoryRow {
+                id: row.get(0)?,
+                pubkey: row.get(1)?,
+                position: row.get(2)?,
+                source: row.get(3)?,
+                signing_root: row.get(4)?,
+                gvr: row.get(5)?,
+            })
+        })
+    }
+}
+
+struct HistoryRow {
+    id: i64,
+    pubkey: String,
+    position: i64,
+    source: Option<i64>,
+    signing_root: Option<String>,
+    gvr: Option<String>,
+}
+
+impl HistoryRow {
+    /// The columns that differ from `other`. Empty for the same message.
+    fn differences(&self, other: &Self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.source != other.source {
+            fields.push("source_epoch");
+        }
+        if !same_hex(self.signing_root.as_deref(), other.signing_root.as_deref()) {
+            fields.push("signing_root");
+        }
+        if !same_hex(self.gvr.as_deref(), other.gvr.as_deref()) {
+            fields.push("genesis_validators_root");
+        }
+        fields
+    }
+}
+
+fn canonicalize_history(tx: &Connection, history: History) -> Result<(), SlashingError> {
+    let table = history.table();
+    for id in history.legacy_ids(tx)? {
+        let Some(row) = history.row(tx, id)? else { continue };
+        let pubkey = canonical_pubkey(&row.pubkey)?;
+        let root = |column: &str, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|text| {
+                    canonical_root(text).ok_or_else(|| {
+                        SlashingError::MigrationFailed(format!(
+                            "v4 migration refused: {table} row {id} of pubkey {pubkey} has a \
+                             {column} that is not 32 bytes of hex."
+                        ))
+                    })
+                })
+                .transpose()
+        };
+        let signing_root = root("signing_root", &row.signing_root)?;
+        let gvr = root("genesis_validators_root", &row.gvr)?;
+
+        let others: Vec<HistoryRow> = history
+            .rows_at(tx, &pubkey, row.position)?
+            .into_iter()
+            .filter(|other| other.id != id)
+            .collect();
+        let changed = if others.is_empty() {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET pubkey = ?1, signing_root = ?2, \
+                     genesis_validators_root = ?3 WHERE id = ?4"
+                ),
+                rusqlite::params![pubkey, signing_root, gvr, id],
+            )
+        } else if others.iter().any(|kept| kept.differences(&row).is_empty()) {
+            tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+        } else {
+            let kept = &others[0];
+            return Err(SlashingError::MigrationFailed(format!(
+                "v4 migration refused: {table} rows {} and {id} of pubkey {pubkey} are two \
+                 different messages at {} {} ({} differ). Both rows are slashing protection: \
+                 do not delete one of them without the steps of the guide.",
+                kept.id,
+                history.position(),
+                row.position,
+                kept.differences(&row).join(", ")
+            )));
+        };
+        changed.map_err(|e| SlashingError::MigrationFailed(format!("v4 {table} row {id}: {e}")))?;
+    }
+    Ok(())
+}
+
+fn canonicalize_watermarks(tx: &Connection) -> Result<(), SlashingError> {
+    let mut moving = Vec::new();
+    for legacy in legacy_pubkeys(tx, "watermarks")? {
+        let canonical = canonical_pubkey(&legacy)?;
+        let rows = query_vec(
+            tx,
+            "SELECT rowid, watermark_type, value FROM watermarks WHERE pubkey = ?1",
+            [&legacy],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        )?;
+        moving.extend(rows.into_iter().map(|row| (canonical.clone(), row)));
+    }
+    moving.sort_by_key(|(_, (rowid, _, _))| *rowid);
+
+    let failed = |e: rusqlite::Error| SlashingError::MigrationFailed(format!("v4 watermark: {e}"));
+    for (canonical, (rowid, kind, value)) in moving {
+        let kept: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM watermarks WHERE pubkey = ?1 AND watermark_type = ?2",
+                [&canonical, &kind],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(failed)?;
+        match kept {
+            None => {
+                tx.execute(
+                    "UPDATE watermarks SET pubkey = ?1 WHERE rowid = ?2",
+                    rusqlite::params![canonical, rowid],
+                )
+                .map_err(failed)?;
+            }
+            Some(kept) => {
+                // A legacy value of 2^63 or more reads back negative.
+                if value as u64 > kept as u64 {
+                    tx.execute(
+                        "UPDATE watermarks SET value = ?1 WHERE pubkey = ?2 AND watermark_type = ?3",
+                        rusqlite::params![value, canonical, kind],
+                    )
+                    .map_err(failed)?;
+                }
+                tx.execute("DELETE FROM watermarks WHERE rowid = ?1", [rowid]).map_err(failed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute a query and collect all rows into a Vec using the given row-mapper.
 ///
 /// This helper avoids the rusqlite MappedRows lifetime issue that arises when
@@ -661,15 +1065,15 @@ mod tests {
     }
 
     /// Licenses collapsing the former dual schema-version readers (db + migration)
-    /// into one shared [`read_schema_version`]. Fresh open yields v3; explicit
+    /// into one shared [`read_schema_version`]. Fresh open yields v4; explicit
     /// metadata writes cover the v1-absent and v2 gates.
     #[test]
     fn test_schema_version_readers_agree() {
-        // Fresh DB is migrated to v3 on open — single reader must report 3.
+        // Fresh DB is migrated to v4 on open — single reader must report 4.
         let db = SlashingDb::open_in_memory().expect("open");
         {
             let conn = db.conn.lock();
-            assert_eq!(read_schema_version(&conn).unwrap(), Some(3));
+            assert_eq!(read_schema_version(&conn).unwrap(), Some(4));
         }
 
         // Simulate a v2-gated DB: set schema_version=2 and re-read.

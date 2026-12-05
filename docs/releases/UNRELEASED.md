@@ -778,3 +778,24 @@ At shutdown, the secret-provider refresh task now stops at once, also during a r
 ## Secret providers: `rvc_secret_provider_keys_loaded` counts a refresh key only after the validator store accepts it
 
 The refresh task now adds a key to `rvc_secret_provider_keys_loaded` only after the validator store accepts the key (#1253). Before this fix, the refresh task added each new key when the refresh ended, before it gave the key to the validator store. A key that the store refused (for example, because rvc could not write the validators file) stayed counted. The next refresh fetched that key again and counted it again, thus the gauge increased at each refresh interval while the store refused the key. A key that a shutdown left not offered also stayed counted. A key that the store skips without an error is counted, as before: a key that the store already has, or a key that a DELETE put on the deletion denylist during the refresh. The value that boot sets did not change.
+
+## Slashing protection: rows that v0.1.0 and v0.2.0 wrote protect their key again (schema v4)
+
+- v0.1.0 and v0.2.0 stored a slashing pubkey as bare hex, and an import stored the interchange
+  text as given. Since v0.4.0 each lookup uses `0x` + lowercase hex only. On a database of those
+  releases, the signer did not see the old attestations, blocks and watermarks of a key. It could
+  sign a double vote, a surround vote or a double proposal against that history. A keystore DELETE
+  exported an empty record for the key, and the whole-database export listed the old rows under a
+  second pubkey.
+- At the first open, rvc migrates the database to schema v4. Each `pubkey`, `signing_root` and row
+  `genesis_validators_root` gets the form `0x` + lowercase hex, in one transaction. Two rows of the
+  same message merge to one row. Two watermarks of one type merge to the larger value. The export
+  then writes canonical roots.
+- Before it changes a row, rvc writes the backup `<db file>.bak-v4.<UNIX_TS>`. A database that has
+  only canonical forms gets no backup.
+- rvc does not start, and changes no row and writes no backup, when one key has two different
+  messages at one target epoch or slot, or when a root is not 32 bytes of hex. The error names the
+  table, the row ids, the pubkey, the epoch or slot, and the columns. "Schema v4 refusal" in
+  `docs/running-guide.md` gives the steps that keep the protection.
+- rvc v0.4.0 and later can open a v4 database. Do not go back to v0.1.0 or v0.2.0: they look up
+  bare-hex pubkeys only and do not see the migrated history.

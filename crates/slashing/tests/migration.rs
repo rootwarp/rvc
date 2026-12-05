@@ -97,7 +97,7 @@ fn build_v1_db(path: &std::path::Path, att_count: usize, blk_count: usize) {
     for (pk_idx, pubkey) in pubkeys.iter().enumerate() {
         for i in 0..per_pubkey_blk {
             let slot = (pk_idx * 200000 + i) as i64;
-            let signing_root = format!("0xblock{:059x}", pk_idx * 100000 + i);
+            let signing_root = format!("0xb10c{:060x}", pk_idx * 100000 + i);
             conn.execute(
                 "INSERT INTO blocks (pubkey, slot, signing_root) VALUES (?1, ?2, ?3)",
                 rusqlite::params![pubkey, slot, signing_root],
@@ -160,9 +160,9 @@ fn find_backup_files(original_path: &std::path::Path) -> Vec<PathBuf> {
 // Test 1: v1 populated DB migrates losslessly
 // ---------------------------------------------------------------------------
 
-/// Verifies that opening a populated v1 database migrates cleanly to v3:
+/// Verifies that opening a populated v1 database migrates cleanly to v4:
 /// - creates a backup file `<path>.bak.<UNIX_TS>` that is byte-for-byte identical
-/// - sets `schema_version = 3` in metadata
+/// - sets `schema_version = 4` in metadata
 /// - preserves all row data losslessly
 /// - fills `client_cn = '__legacy__'` for all migrated rows
 /// - back-fills `genesis_validators_root` from metadata for all NULL rows
@@ -218,11 +218,11 @@ fn test_v1_populated_migrates_losslessly() {
 
     let after_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
 
-    // 1. schema_version = 3 (v1→v2→v3 in one open() call)
+    // 1. schema_version = 4 (v1→v2→v3→v4 in one open() call)
     {
         let conn = Connection::open(&db_path).unwrap();
         let version = read_schema_version(&conn);
-        assert_eq!(version, Some(3), "schema_version should be 3 after v1→v2→v3 migration");
+        assert_eq!(version, Some(4), "schema_version should be 4 after v1→v2→v3→v4 migration");
     }
 
     // 2. Backup file exists and matches byte-for-byte (WAL is checkpointed before backup).
@@ -354,31 +354,31 @@ fn test_v1_populated_migrates_losslessly() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: re-opening a v3 DB is a no-op (idempotent)
+// Test 2: re-opening a v4 DB is a no-op (idempotent)
 // ---------------------------------------------------------------------------
 
-/// Verifies that opening a database (which now starts at v3) is idempotent:
+/// Verifies that opening a database (which now starts at v4) is idempotent:
 /// - does NOT create a backup file for a brand-new DB
-/// - sets schema_version = 3
+/// - sets schema_version = 4
 /// - a second open is a complete no-op
 #[test]
 fn test_v2_open_is_idempotent() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("slashing.db");
 
-    // First open: creates a fresh v3 DB.
+    // First open: creates a fresh v4 DB.
     {
         let db = SlashingDb::open(&db_path).expect("first open should succeed");
         drop(db);
     }
 
-    // Verify it is at v3 (fresh DBs go directly to v3 via v2→v3 migration in open()).
+    // Verify it is at v4 (fresh DBs go directly to v4 via the migrations in open()).
     {
         let conn = Connection::open(&db_path).unwrap();
         assert_eq!(
             read_schema_version(&conn),
-            Some(3),
-            "fresh DB should be at schema_version=3 after v2+v3 migrations"
+            Some(4),
+            "fresh DB should be at schema_version=4 after v2+v3+v4 migrations"
         );
     }
 
@@ -396,13 +396,13 @@ fn test_v2_open_is_idempotent() {
     let backups_after_second = find_backup_files(&db_path);
     assert!(
         backups_after_second.is_empty(),
-        "no backup should be created on idempotent re-open of v3 DB"
+        "no backup should be created on idempotent re-open of v4 DB"
     );
 
-    // Schema version still 3.
+    // Schema version still 4.
     {
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(read_schema_version(&conn), Some(3), "schema_version must remain 3");
+        assert_eq!(read_schema_version(&conn), Some(4), "schema_version must remain 4");
     }
 }
 
