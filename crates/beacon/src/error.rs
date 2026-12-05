@@ -76,6 +76,27 @@ pub enum ProduceError {
     AllCandidatesRejected { operation: String, reasons: String },
 }
 
+/// The text of a reqwest error without the request URL.
+///
+/// reqwest adds `for url (<request URL>)` to the text of an error. That URL
+/// has the path of the configured endpoint and the query of the request, and a
+/// hosted beacon node can keep an API key there. Make the text of each reqwest
+/// error that goes to a log field or to a [`BeaconError`] with this function.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn example() {
+/// let err = reqwest::get("http://127.0.0.1:9/key/eth/v1/node/health?token=abc")
+///     .await
+///     .expect_err("the port refuses the connection");
+/// assert_eq!(beacon::transport_error_text(err), "error sending request");
+/// # }
+/// ```
+pub fn transport_error_text(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

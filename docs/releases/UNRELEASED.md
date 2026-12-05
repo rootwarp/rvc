@@ -487,6 +487,10 @@ Beacon nodes that use one host and port with different paths share one `endpoint
 
 The DevNet report now reads `rvc_slot_phase_offset_ms{phase="block"}` for K10. The deprecated `rvc_slot_phase_block_start_offset_ms` stays.
 
+## Logs: a transport error of a beacon node does not show the request URL
+
+reqwest adds the full request URL to the text of a transport error, for example `error sending request for url (http://node:5052/<path>/eth/v1/beacon/states/head/validators?id=0x…)`. That URL has the path of the configured endpoint and the query of the request. A hosted beacon node can keep an API key in the path. rvc now removes the URL from this text. The WARN and ERROR log lines of a failed beacon-node request, the head-event (SSE) disconnection line, and the error text that later log lines and boot errors show now have only the error class, for example `error sending request`. The `endpoint` and `bn_url` fields do not change (#1209).
+
 ## Committee subscriptions: a revocation during the wait for an aggregation selection proof
 
 A committee subscription can wait for the selection proof that an aggregation duty signs for the same key and slot. If a beacon node loses its admission during that wait, the client sends no subscription with the duty from before the revocation, and the step tries again with current duties. The changes of #1043 and #1044 already give this behavior, and new tests now cover it (#1040). rvc behavior does not change.

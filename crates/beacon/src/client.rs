@@ -47,7 +47,7 @@ use crate::v4_wire::{
     PUBLISH_EXECUTION_PAYLOAD_ENVELOPES_PATH, QUERY_BROADCAST_VALIDATION, QUERY_GRAFFITI,
     QUERY_INCLUDE_PAYLOAD, QUERY_RANDAO_REVEAL,
 };
-use crate::{BeaconError, DutyFence};
+use crate::{transport_error_text, BeaconError, DutyFence};
 
 #[derive(Debug, Deserialize)]
 struct AttestationSubmissionError {
@@ -293,7 +293,7 @@ impl BeaconClient {
             .timeout(config.timeout)
             .redirect(redirect)
             .build()
-            .map_err(|e| BeaconError::HttpError(e.to_string()))
+            .map_err(|e| BeaconError::HttpError(transport_error_text(e)))
     }
 
     /// Install a holding duty-fence generation on this client.
@@ -1462,11 +1462,12 @@ impl BeaconClient {
                     continue;
                 }
                 Err(e) if e.is_connect() || e.is_request() => {
-                    last_error = Some(BeaconError::HttpError(e.to_string()));
-                    warn!(attempt, error = %e, "Aggregate attestation v2 connect failed, will retry");
+                    let text = transport_error_text(e);
+                    warn!(attempt, error = %text, "Aggregate attestation v2 connect failed, will retry");
+                    last_error = Some(BeaconError::HttpError(text));
                     continue;
                 }
-                Err(e) => return Err(BeaconError::HttpError(e.to_string())),
+                Err(e) => return Err(BeaconError::HttpError(transport_error_text(e))),
             };
 
             let status = response.status();
@@ -2218,16 +2219,17 @@ impl BeaconClient {
                     }
 
                     if e.is_connect() || e.is_request() {
-                        last_error = Some(BeaconError::HttpError(e.to_string()));
+                        let text = transport_error_text(e);
                         if gate.is_some() {
                             warn!(attempt = attempt, "Connection error, will retry");
                         } else {
-                            warn!(attempt = attempt, error = %e, "Connection error, will retry");
+                            warn!(attempt = attempt, error = %text, "Connection error, will retry");
                         }
+                        last_error = Some(BeaconError::HttpError(text));
                         continue;
                     }
 
-                    return Err(BeaconError::HttpError(e.to_string()));
+                    return Err(BeaconError::HttpError(transport_error_text(e)));
                 }
             }
         }

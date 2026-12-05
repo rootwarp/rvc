@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 
-use crate::BeaconError;
+use crate::{transport_error_text, BeaconError};
 
 /// Per-response size limits for BN-facing HTTP traffic.
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +76,8 @@ pub(crate) async fn read_body_capped(
             Ok(None) => break,
             Err(e) => {
                 return Err(BeaconError::ParseError(format!(
-                    "failed to read response body chunk: {e}"
+                    "failed to read response body chunk: {}",
+                    transport_error_text(e)
                 )))
             }
         }

@@ -419,7 +419,7 @@ async fn subscribe_events_admitted_inner<F>(
     let client = match reqwest::Client::builder().pool_max_idle_per_host(0).build() {
         Ok(client) => client,
         Err(err) => {
-            warn!(error = %err, "failed to build SSE HTTP client");
+            warn!(error = %beacon::transport_error_text(err), "failed to build SSE HTTP client");
             return;
         }
     };
@@ -539,7 +539,7 @@ async fn subscribe_events_admitted_inner<F>(
                 return;
             }
             response = tokio::time::timeout(RESPONSE_TIMEOUT, request) => match response {
-                Ok(response) => response.map_err(|err| err.to_string()),
+                Ok(response) => response.map_err(beacon::transport_error_text),
                 Err(_) => Err("no response headers in time".to_string()),
             },
         };
@@ -711,7 +711,7 @@ async fn subscribe_events_admitted_inner<F>(
                 Err(err) => {
                     warn!(
                         bn_url = %RedactedUrl(endpoint),
-                        reason = %err,
+                        reason = %beacon::transport_error_text(err),
                         "SSE disconnection"
                     );
                     true
@@ -2535,5 +2535,121 @@ mod tests {
                 assert!(gap >= slot * 32 && gap < slot * 33, "{nodes} nodes: {gap:?}");
             }
         }
+    }
+
+    type Fields = Vec<(String, String)>;
+
+    const PATH_MARKER: &str = "path-marker-1209";
+    const QUERY_MARKER: &str = "query-marker-1209";
+    const USER_MARKER: &str = "user-marker-1209";
+
+    /// Keeps the fields of each event and signals each disconnection.
+    struct DisconnectionLog(Arc<std::sync::Mutex<Vec<Fields>>>, Arc<tokio::sync::Notify>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DisconnectionLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = Vec::new();
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                fields.push((field.name().to_string(), format!("{value:?}")));
+            });
+            let disconnection = fields
+                .iter()
+                .any(|(name, value)| name == "message" && value == "SSE disconnection");
+            self.0.lock().expect("The lock must not be poisoned.").push(fields);
+            if disconnection {
+                self.1.notify_one();
+            }
+        }
+    }
+
+    /// Runs the subscriber on `http://user:<marker>@<host>/<marker>/?<marker>`
+    /// until its first disconnection. Returns the `reason` of that event. No
+    /// field has a marker. `bn_url` shows the endpoint through `RedactedUrl`
+    /// (#669, #1045), which hides only the userinfo.
+    async fn first_disconnection_reason(host: &str) -> String {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let disconnected = Arc::new(tokio::sync::Notify::new());
+        let layer = DisconnectionLog(Arc::clone(&events), Arc::clone(&disconnected));
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let endpoint = format!("http://user:{USER_MARKER}@{host}/{PATH_MARKER}/?{QUERY_MARKER}");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let subscriber = subscribe_events(vec![SseConfig::new(endpoint)], |_| {}, shutdown_rx);
+        tokio::pin!(subscriber);
+        tokio::select! {
+            _ = &mut subscriber => panic!("The subscriber must run until the shutdown."),
+            _ = disconnected.notified() => {}
+        }
+        shutdown_tx.send(true).expect("The subscriber must hold the receiver.");
+        subscriber.await;
+
+        let events = events.lock().expect("The lock must not be poisoned.");
+        for fields in events.iter() {
+            for (name, value) in fields {
+                let markers: &[&str] = if name == "bn_url" {
+                    &[USER_MARKER]
+                } else {
+                    &[PATH_MARKER, QUERY_MARKER, USER_MARKER]
+                };
+                for marker in markers {
+                    assert!(
+                        !value.contains(marker),
+                        "The field {name} contains {marker}: {fields:?}"
+                    );
+                }
+            }
+        }
+        events
+            .iter()
+            .find(|fields| fields.iter().any(|(_, value)| value == "SSE disconnection"))
+            .and_then(|fields| fields.iter().find(|(name, _)| name == "reason"))
+            .map(|(_, reason)| reason.clone())
+            .expect("The disconnection event must have a reason.")
+    }
+
+    /// #1209: reqwest adds the request URL, with the endpoint path and query,
+    /// to the text of a connect error. The `reason` must not have it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sse_connect_error_reason_has_no_request_url() {
+        let reason = first_disconnection_reason("127.0.0.1:9").await;
+
+        assert!(reason.contains("error sending request"), "The reason must be the class: {reason}");
+    }
+
+    /// #1209: the stream breaks after its first chunk (a chunk-size line that
+    /// is not hex). The `reason` of the `resp.chunk()` error must not have the
+    /// request URL. reqwest 0.12.28 gives a body error no URL. The source scan
+    /// `reqwest_error_text_has_no_url` fails if this site logs the raw error.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sse_mid_stream_chunk_error_reason_has_no_request_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let host = listener.local_addr().expect("The listener must have an address.").to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let first = ": first chunk\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\nzz\r\n",
+                first.len()
+            );
+            stream.write_all(response.as_bytes()).await.expect("write");
+            stream.flush().await.expect("flush");
+            let _ = stream.read(&mut request).await;
+        });
+
+        let reason = first_disconnection_reason(&host).await;
+        server.abort();
+
+        assert!(reason.contains("body"), "The reason must be the body error class: {reason}");
     }
 }

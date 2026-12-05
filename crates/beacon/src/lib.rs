@@ -22,7 +22,7 @@ pub use block_json::{
 };
 pub use client::{ensure_genesis_validators_root, hex_ids_equal, BeaconClient, BeaconClientConfig};
 pub use endpoint_label::{endpoint_label, has_valid_node_name, request_base};
-pub use error::{BeaconError, ProduceError};
+pub use error::{transport_error_text, BeaconError, ProduceError};
 pub use http_caps::ResponseCaps;
 pub use prepare_check::{
     check_preparable, CandidateMemo, GloasEnvelope, GloasPrepared, PrepareReject, Prepared,
