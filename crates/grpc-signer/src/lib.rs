@@ -191,6 +191,7 @@ mod tests {
             object_root: vec![0u8; 32],
             duty: 0,
             fork_id: 7,
+            proposer_preferences: None,
         };
         assert_eq!(req.duty, 0);
         assert_eq!(req.fork_id, 7);

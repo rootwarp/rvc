@@ -57,6 +57,9 @@ pub enum MessageKind {
     /// Gloas-safe `SignRoot` / `PartialSignRoot` — duty selected on the wire
     /// (non-slashable; aggregate, contribution, PTC, proposer preferences).
     Root,
+    /// `PartialSignTypedDuty` — RANDAO, sync selection, exit or builder
+    /// registration, selected on the wire (non-slashable).
+    TypedDuty,
 }
 
 impl MessageKind {
@@ -333,6 +336,14 @@ pub const REGISTERED_METHODS: &[SigningMethod] = &[
         service: DVT_PEER_SERVICE,
         method: "PartialSignRoot",
         message_kind: MessageKind::Root,
+        gate_routing: GateRouting::NonSlashable,
+        gate_method: None,
+    },
+    #[cfg(feature = "dvt")]
+    SigningMethod {
+        service: DVT_PEER_SERVICE,
+        method: "PartialSignTypedDuty",
+        message_kind: MessageKind::TypedDuty,
         gate_routing: GateRouting::NonSlashable,
         gate_method: None,
     },

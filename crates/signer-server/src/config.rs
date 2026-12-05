@@ -5,6 +5,8 @@ use rvc_config::ForkScheduleConfig;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::proto::signer_v2::partial_sign_typed_duty_request::Duty as TypedDuty;
+
 // ── Built-in defaults (single source of truth for merge + docs) ──────────────
 
 /// Default gRPC listen address (loopback).
@@ -175,6 +177,37 @@ pub struct DvtConfig {
     pub threshold: Option<u64>,
     pub index: Option<u64>,
     pub timeout_ms: Option<u64>,
+    /// Use the key share of this node for voluntary exits. Default `false`.
+    pub allow_voluntary_exits: Option<bool>,
+    /// Fee recipients (0x hex) for builder registrations and proposer preferences. Default: none.
+    pub allow_fee_recipients: Option<Vec<String>>,
+}
+
+/// Duties that need the decision of a threshold of DVT operators. Default: refused.
+#[derive(Debug, Clone, Default)]
+pub struct DvtAllowedDuties {
+    pub voluntary_exits: bool,
+    pub fee_recipients: Vec<[u8; 20]>,
+}
+
+impl DvtAllowedDuties {
+    /// The error names the setting that refuses `duty`.
+    pub fn check(&self, duty: &TypedDuty) -> Result<(), &'static str> {
+        let fee_recipient = match duty {
+            TypedDuty::VoluntaryExit(_) if self.voluntary_exits => return Ok(()),
+            TypedDuty::VoluntaryExit(_) => {
+                return Err("a voluntary exit needs allow_voluntary_exits in [signer.dvt]");
+            }
+            TypedDuty::BuilderRegistration(d) => &d.fee_recipient,
+            TypedDuty::ProposerPreferences(d) => &d.fee_recipient,
+            TypedDuty::RandaoEpoch(_) | TypedDuty::SyncSelection(_) => return Ok(()),
+        };
+        if self.fee_recipients.iter().any(|allowed| allowed[..] == fee_recipient[..]) {
+            Ok(())
+        } else {
+            Err("the fee recipient is not in allow_fee_recipients of [signer.dvt]")
+        }
+    }
 }
 
 // ── Resolved runtime config ──────────────────────────────────────────────────
@@ -197,6 +230,7 @@ pub struct ResolvedConfig {
     pub dvt_threshold: Option<u64>,
     pub dvt_index: Option<u64>,
     pub dvt_timeout_ms: u64,
+    pub dvt_allowed_duties: DvtAllowedDuties,
     /// Web3Signer HTTP API (opt-in; default off). gRPC is unaffected by these.
     pub http_enabled: bool,
     pub http_listen_address: String,
@@ -520,6 +554,17 @@ pub fn merge_with_cli(
     #[cfg(not(feature = "dvt"))]
     let dvt_timeout_ms = dvt.timeout_ms.unwrap_or(DEFAULT_DVT_TIMEOUT_MS);
 
+    let mut dvt_allowed_duties = DvtAllowedDuties {
+        voluntary_exits: dvt.allow_voluntary_exits.unwrap_or(false),
+        fee_recipients: Vec::new(),
+    };
+    for value in dvt.allow_fee_recipients.unwrap_or_default() {
+        let mut address = [0u8; 20];
+        hex::decode_to_slice(value.strip_prefix("0x").unwrap_or(&value), &mut address)
+            .map_err(|e| format!("invalid allow_fee_recipients entry {value:?}: {e}"))?;
+        dvt_allowed_duties.fee_recipients.push(address);
+    }
+
     // --- Web3Signer HTTP API (opt-in; FR-25/27/28/30). ---
     let http = section.http.unwrap_or_default();
 
@@ -570,6 +615,7 @@ pub fn merge_with_cli(
         dvt_threshold,
         dvt_index,
         dvt_timeout_ms,
+        dvt_allowed_duties,
         http_enabled,
         http_listen_address,
         http_tls_mode,
@@ -919,6 +965,7 @@ index = 1
                     threshold: Some(2),
                     index: Some(1),
                     timeout_ms: Some(3000),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -956,6 +1003,7 @@ index = 1
                     threshold: Some(2),
                     index: Some(1),
                     timeout_ms: Some(3000),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -1344,6 +1392,35 @@ tls_ca_cert = "/http/ca.pem"
     }
 
     #[test]
+    fn test_dvt_duties_are_off_until_the_operator_allows_them() {
+        let resolve = |dvt: DvtConfig| {
+            let signer = Some(SignerSection {
+                keystore_dir: Some(PathBuf::from("/ks")),
+                dvt: Some(dvt),
+                ..Default::default()
+            });
+            merge_with_cli(SignerConfig { signer, ..Default::default() }, &empty_cli())
+                .map(|resolved| resolved.dvt_allowed_duties)
+                .map_err(|e| e.to_string())
+        };
+        let recipients = |value: String| DvtConfig {
+            allow_fee_recipients: Some(vec![value]),
+            ..Default::default()
+        };
+
+        let duties = resolve(DvtConfig::default()).unwrap();
+        assert!(!duties.voluntary_exits);
+        assert!(duties.fee_recipients.is_empty());
+
+        let exits = DvtConfig { allow_voluntary_exits: Some(true), ..Default::default() };
+        assert!(resolve(exits).unwrap().voluntary_exits);
+
+        let duties = resolve(recipients(format!("0x{}", "ab".repeat(20)))).unwrap();
+        assert_eq!(duties.fee_recipients, vec![[0xab; 20]]);
+        assert!(resolve(recipients("0xab".to_string())).unwrap_err().contains("invalid"));
+    }
+
+    #[test]
     fn test_dvt_flags_resolve_under_both_feature_sets() {
         // Non-dvt (and dvt) builds always resolve timeout from file/default when
         // the CLI flag is absent. With the dvt feature, an explicit CLI value wins.
@@ -1355,6 +1432,7 @@ tls_ca_cert = "/http/ca.pem"
                     peers: Some(vec!["file-peer:1".to_string()]),
                     threshold: Some(2),
                     index: Some(1),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -1376,6 +1454,7 @@ tls_ca_cert = "/http/ca.pem"
                         peers: Some(vec!["file-peer:1".to_string()]),
                         threshold: Some(2),
                         index: Some(1),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),

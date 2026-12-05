@@ -61,11 +61,12 @@ use observability::logging::TruncatedPubkey;
 use crate::proto::signer_v2::signer_service_client::SignerServiceClient as SignerServiceClientV2;
 use crate::proto::signer_v2::{
     AttestationData as ProtoAttestationData, BeaconBlockHeader as ProtoBeaconBlockHeader,
-    Checkpoint as ProtoCheckpoint, Duty, ForkInfo as ProtoForkInfo, SignAggregateAndProofRequest,
-    SignAttestationDataRequest, SignBeaconBlockRequest, SignBlindedBeaconBlockRequest,
-    SignBlockHeaderRequest, SignBuilderRegistrationRequest, SignContributionAndProofRequest,
-    SignRandaoRevealRequest, SignResponse, SignRootRequest, SignSyncAggregatorSelectionDataRequest,
-    SignSyncCommitteeMessageRequest, SignVoluntaryExitRequest,
+    Checkpoint as ProtoCheckpoint, Duty, ForkInfo as ProtoForkInfo, ProposerPreferencesDuty,
+    SignAggregateAndProofRequest, SignAttestationDataRequest, SignBeaconBlockRequest,
+    SignBlindedBeaconBlockRequest, SignBlockHeaderRequest, SignBuilderRegistrationRequest,
+    SignContributionAndProofRequest, SignRandaoRevealRequest, SignResponse, SignRootRequest,
+    SignSyncAggregatorSelectionDataRequest, SignSyncCommitteeMessageRequest,
+    SignVoluntaryExitRequest,
 };
 
 // RF2-15: v1 SignerService surface fully retired from this crate; connect and
@@ -490,6 +491,17 @@ impl GrpcRemoteSigner {
         ctx: &SignContext,
         signing_root: [u8; 32],
     ) -> Result<Signature, SigningError> {
+        self.sign_root_with_fields(object_root, duty, ctx, signing_root, None).await
+    }
+
+    async fn sign_root_with_fields(
+        &self,
+        object_root: [u8; 32],
+        duty: Duty,
+        ctx: &SignContext,
+        signing_root: [u8; 32],
+        proposer_preferences: Option<ProposerPreferencesDuty>,
+    ) -> Result<Signature, SigningError> {
         let fork_id = Self::fork_id(ctx);
         let req = SignRootRequest {
             pubkey: ctx.pubkey.to_bytes().to_vec(),
@@ -497,6 +509,7 @@ impl GrpcRemoteSigner {
             object_root: object_root.to_vec(),
             duty: duty as i32,
             fork_id,
+            proposer_preferences,
         };
         self.sign_rpc(
             ctx,
@@ -954,7 +967,21 @@ impl TypedSigner for GrpcRemoteSigner {
         let gvr = ctx.fork_info.genesis_validators_root;
         let signing_root =
             signing_root_with_fork_version(prefs, DOMAIN_PROPOSER_PREFERENCES, fork_version, gvr);
-        self.sign_root_rpc(object_root, Duty::ProposerPreferences, ctx, signing_root).await
+        let preferences = ProposerPreferencesDuty {
+            dependent_root: prefs.dependent_root.to_vec(),
+            proposal_slot: prefs.proposal_slot,
+            validator_index: prefs.validator_index,
+            fee_recipient: prefs.fee_recipient.to_vec(),
+            target_gas_limit: prefs.target_gas_limit,
+        };
+        self.sign_root_with_fields(
+            object_root,
+            Duty::ProposerPreferences,
+            ctx,
+            signing_root,
+            Some(preferences),
+        )
+        .await
     }
 
     async fn sign_builder_request_auth(

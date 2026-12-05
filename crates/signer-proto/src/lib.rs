@@ -112,6 +112,7 @@ mod tests {
                 "PartialSignPayloadAttestation",
                 "PartialSignBlockHeader",
                 "PartialSignRoot",
+                "PartialSignTypedDuty",
             ]
         );
 
@@ -197,6 +198,7 @@ mod tests {
                 ("object_root".into(), 3),
                 ("duty".into(), 4),
                 ("fork_id".into(), 5),
+                ("proposer_preferences".into(), 6),
             ]
         );
         assert_eq!(
@@ -344,6 +346,13 @@ mod tests {
             ) -> Result<Response<PartialSignResponse>, Status> {
                 Err(Status::unimplemented("test stub"))
             }
+
+            async fn partial_sign_typed_duty(
+                &self,
+                _request: Request<crate::signer_v2::PartialSignTypedDutyRequest>,
+            ) -> Result<Response<PartialSignResponse>, Status> {
+                Err(Status::unimplemented("test stub"))
+            }
         }
 
         let _ = Stub;
@@ -448,6 +457,7 @@ mod tests {
             object_root: vec![0x44; 32],
             duty: 0,
             fork_id: ForkName::Gloas.id(),
+            proposer_preferences: None,
         };
         let decoded = SignRootRequest::decode(unspecified.encode_to_vec().as_slice())
             .expect("UNSPECIFIED duty must encode/decode");
@@ -460,6 +470,7 @@ mod tests {
             object_root: vec![0x44; 32],
             duty: 99,
             fork_id: ForkName::Gloas.id(),
+            proposer_preferences: None,
         };
         let decoded = SignRootRequest::decode(unknown.encode_to_vec().as_slice())
             .expect("unknown duty must remain representable on the wire");

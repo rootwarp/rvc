@@ -1117,6 +1117,7 @@ async fn test_unknown_duty_and_fork_id_fail_closed() {
             object_root: vec![0x11; 32],
             duty: Duty::PayloadAttestation as i32,
             fork_id: 8,
+            proposer_preferences: None,
         })
         .await
         .unwrap_err();
@@ -1161,4 +1162,25 @@ async fn test_ptc_kat_signature_verifies() {
     let kat: [u8; 32] =
         hex::decode(KAT_GLOAS_PAYLOAD_ATTESTATION_SIGNING_ROOT).unwrap().try_into().unwrap();
     assert!(sig.verify(&pk, &kat).is_ok(), "PTC signature must verify over the KAT signing root");
+}
+
+/// A signer with DVT peers shows the fee recipient to its peers, so it needs the fields.
+#[tokio::test]
+async fn proposer_preferences_go_with_their_fields() {
+    let sk = SecretKey::generate();
+    let ctx = gloas_ctx(sk.public_key());
+    let (addr, calls, _h) = start_recording_server(sk, false).await;
+    let signer = connect(addr).await;
+    TypedSigner::sign_proposer_preferences(&signer, &prefs(), &ctx).await.unwrap();
+
+    let sent = SignRootRequest::decode(RecordingV2::bytes(&calls, "sign_root").as_slice()).unwrap();
+    let fields = sent.proposer_preferences.expect("fields");
+    let decoded = ProposerPreferences {
+        dependent_root: fields.dependent_root.try_into().unwrap(),
+        proposal_slot: fields.proposal_slot,
+        validator_index: fields.validator_index,
+        fee_recipient: fields.fee_recipient.try_into().unwrap(),
+        target_gas_limit: fields.target_gas_limit,
+    };
+    assert_eq!(decoded, prefs());
 }

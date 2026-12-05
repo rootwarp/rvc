@@ -324,7 +324,7 @@ Missing `target/release/rvc` → usage **2** naming `cargo build --release`, **b
 |----------|-----------|
 | `off` (default) | None. RVC holds its keys. |
 | `basic` | One `rvc-signer` that holds each key. |
-| `dvt` | Three `rvc-signer` nodes that hold the key shares, with threshold 2. They sign no duty until #1127 is fixed. |
+| `dvt` | Three `rvc-signer` nodes that hold the key shares, with threshold 2. |
 
 ```bash
 cargo build --release -p rvc-signer-bin --features dvt

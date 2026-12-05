@@ -150,6 +150,7 @@ pub const ALL: &[&str] = &[
     "signer.dvt.partial_sign_payload_attestation",
     "signer.dvt.partial_sign_root",
     "signer.dvt.partial_sign_sync_committee",
+    "signer.dvt.partial_sign_typed_duty",
     "slashing.check",
     "slashing.db.attestation",
     "slashing.db.block",

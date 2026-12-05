@@ -464,6 +464,7 @@ async fn test_aggregate_and_proof_root_rpc_matches_http() {
             object_root: object_root.to_vec(),
             duty: Duty::AggregateAndProof as i32,
             fork_id: 4,
+            proposer_preferences: None,
         }),
     )
     .await
@@ -504,6 +505,7 @@ async fn test_contribution_and_proof_root_rpc_matches_http() {
             object_root: object_root.to_vec(),
             duty: Duty::ContributionAndProof as i32,
             fork_id: 4,
+            proposer_preferences: None,
         }),
     )
     .await
@@ -545,6 +547,7 @@ async fn test_payload_attestation_plan_identical_across_transports() {
             object_root: object_root.to_vec(),
             duty: Duty::PayloadAttestation as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }),
     )
     .await
@@ -599,6 +602,7 @@ async fn test_proposer_preferences_plan_identical_across_transports() {
             object_root: object_root.to_vec(),
             duty: Duty::ProposerPreferences as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }),
     )
     .await
@@ -647,6 +651,7 @@ async fn test_builder_request_auth_plan_identical_across_transports() {
             object_root: object_root.to_vec(),
             duty: Duty::BuilderRequestAuth as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }),
     )
     .await

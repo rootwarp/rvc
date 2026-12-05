@@ -18,3 +18,15 @@ containers:
     domain: DOMAIN_CONTRIBUTION_AND_PROOF
     root: '0xed0f4c90a8f736c0e410527b7c3c30ef9817d3640f65d03d818f78d043c9a9fb'
     signing_root: '0xeeaab43a040cc725098c92d34b2108bb75c94bf75e73a53d481c7ad2b505b99c'
+  - name: BeaconBlock
+    domain: DOMAIN_BEACON_PROPOSER
+    root: '0x86714640e5ee761d6ccc664996816f10ec496324bcac46a999f778abce1f906e'
+    signing_root: '0xb17bcecd4a6c7ab2cb4fa155a42ff0e53c8bacd0ce5038a18cb3bee7f0934f43'
+  - name: RandaoReveal
+    domain: DOMAIN_RANDAO
+    root: '0x2a00000000000000000000000000000000000000000000000000000000000000'
+    signing_root: '0x46a8356f2fdc61f589e7221abc7d49d00862ad48c24411b0220a6ffdfe5e7f93'
+  - name: SyncAggregatorSelectionData
+    domain: DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF
+    root: '0x82c08189ff219812df8de8f8563a87353600e70199073e91d46468324da42b84'
+    signing_root: '0xebceab88be2923b2153e01b1f11edd41fb3dc8ba2846c711f43d5a3ac204c9c2'

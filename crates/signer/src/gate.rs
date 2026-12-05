@@ -21,8 +21,8 @@
 //!    - record the standard RVC slashable metric families via
 //!      [`crate::core::StandardSlashableHooks`].
 //!
-//! The gate's timeout policy is always discard-on-timeout, which is sound for the
-//! **in-process** BLS backends production `rvc-signer` wires today. Dropping the
+//! The gate's timeout policy is discard-on-timeout, which is sound for the
+//! **in-process** BLS backends. [`SigningGate::for_remote_duty`] retains the row. Dropping the
 //! timed-out client future does **not** prove “no signature” for an arbitrary
 //! remote-capable `dyn Signer` — do not place remote backends behind
 //! `DiscardStagedRow`. Remote fail-closed retain is RF4-06
@@ -101,8 +101,8 @@
 //! - [`TimeoutPolicy::DiscardStagedRow`] — this gate, for in-process backends.  Reconcile the row
 //!   with `reconcile_unsigned`.  A failed delete retains the row.
 //! - [`TimeoutPolicy::RetainStagedRow`] — remote-capable backends (`SignerService` maps
-//!   `BackendKind::Remote` and `Unknown` here).  Leave the committed row in place.  This gate
-//!   always passes [`TimeoutPolicy::DiscardStagedRow`].
+//!   `BackendKind::Remote` and `Unknown` here, and [`SigningGate::for_remote_duty`] uses it).
+//!   Leave the committed row in place.
 //!
 //! Configure the bound with `with_sign_timeout`.
 
@@ -159,6 +159,7 @@ pub struct SigningGate {
     /// already-committed reservation, and returns
     /// `Err(SigningFailed("signer timed out"))`.  Defaults to 4 seconds.
     sign_timeout: Duration,
+    timeout_policy: TimeoutPolicy,
 }
 
 impl SigningGate {
@@ -175,6 +176,7 @@ impl SigningGate {
             signer: signer as Arc<dyn Signer>,
             locks,
             sign_timeout: DEFAULT_SIGN_TIMEOUT,
+            timeout_policy: TimeoutPolicy::DiscardStagedRow,
         }
     }
 
@@ -203,7 +205,30 @@ impl SigningGate {
         locks: Arc<ValidatorLockMap>,
         sign_timeout: Duration,
     ) -> Self {
-        Self { slashing_db, enablement, signer, locks, sign_timeout }
+        Self {
+            slashing_db,
+            enablement,
+            signer,
+            locks,
+            sign_timeout,
+            timeout_policy: TimeoutPolicy::DiscardStagedRow,
+        }
+    }
+
+    /// This gate for one duty that `signer` sends to other machines.
+    ///
+    /// It shares the locks, the slashing database and the checks of `self`. A
+    /// remote machine can have signed when the call times out or fails, so the
+    /// reserved row stays ([`TimeoutPolicy::RetainStagedRow`]).
+    pub fn for_remote_duty(&self, signer: Arc<dyn Signer>) -> Self {
+        Self {
+            slashing_db: Arc::clone(&self.slashing_db),
+            enablement: Arc::clone(&self.enablement),
+            signer,
+            locks: Arc::clone(&self.locks),
+            sign_timeout: self.sign_timeout,
+            timeout_policy: TimeoutPolicy::RetainStagedRow,
+        }
     }
 
     /// Entry check for `pubkey` and `duty`: doppelganger first, then beacon admission.
@@ -301,7 +326,6 @@ impl SigningGate {
             );
         })?;
 
-        // Explicit policy: gate backends are in-process — discard on timeout.
         sign_slashable(SignSlashableRequest {
             locks: self.locks.as_ref(),
             pubkey,
@@ -309,7 +333,7 @@ impl SigningGate {
             signer: Arc::clone(&self.signer),
             signing_root,
             sign_timeout: self.sign_timeout,
-            policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+            policy: TimeoutPolicySource::Fixed(self.timeout_policy),
             hooks: Arc::new(StandardSlashableHooks::block()),
             op_name: "sign_block",
             slashing_db: Arc::clone(&self.slashing_db),
@@ -374,7 +398,6 @@ impl SigningGate {
             );
         })?;
 
-        // Explicit policy: gate backends are in-process — discard on timeout.
         sign_slashable(SignSlashableRequest {
             locks: self.locks.as_ref(),
             pubkey,
@@ -382,7 +405,7 @@ impl SigningGate {
             signer: Arc::clone(&self.signer),
             signing_root,
             sign_timeout: self.sign_timeout,
-            policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+            policy: TimeoutPolicySource::Fixed(self.timeout_policy),
             hooks: Arc::new(StandardSlashableHooks::attestation()),
             op_name: "sign_attestation",
             slashing_db: Arc::clone(&self.slashing_db),

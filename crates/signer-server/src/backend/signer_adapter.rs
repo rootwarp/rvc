@@ -55,7 +55,7 @@ impl Signer for SigningBackendAsSigner {
     }
 }
 
-fn map_backend_err(e: SigningBackendError) -> SigningError {
+pub(super) fn map_backend_err(e: SigningBackendError) -> SigningError {
     match e {
         SigningBackendError::KeyNotFound(pk) => {
             SigningError::KeyNotFound(format!("0x{}", hex::encode(pk)))

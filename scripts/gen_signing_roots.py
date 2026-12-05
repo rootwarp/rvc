@@ -644,8 +644,20 @@ DUTY_TARGET_EPOCH = 2
 DUTY_SYNC_BLOCK_ROOT = bytes.fromhex("22" * 32)
 DUTY_CONTRIBUTION_BLOCK_ROOT = bytes.fromhex("11" * 32)
 DUTY_CONTRIBUTION_BITS = bytes.fromhex("00" * 16)
+DUTY_RANDAO_EPOCH = 42
+DUTY_SUBCOMMITTEE_INDEX = 1
+# eth-types EXTERNAL_DENEB_BLOCK_ROOT_HEX (remerkleable).
+DUTY_DENEB_BLOCK_ROOT = bytes.fromhex(
+    "86714640e5ee761d6ccc664996816f10ec496324bcac46a999f778abce1f906e"
+)
+PHASE0_DUTY_DOMAIN_NAMES = (
+    "DOMAIN_BEACON_PROPOSER",
+    "DOMAIN_RANDAO",
+    "DOMAIN_AGGREGATE_AND_PROOF",
+)
 ALTAIR_DOMAIN_NAMES = (
     "DOMAIN_SYNC_COMMITTEE",
+    "DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF",
     "DOMAIN_CONTRIBUTION_AND_PROOF",
 )
 
@@ -666,6 +678,11 @@ class AggregateAndProof(Container):
     aggregator_index: Uint64
     aggregate: Attestation
     selection_proof: BLSSignature
+
+
+class SyncAggregatorSelectionData(Container):
+    slot: Uint64
+    subcommittee_index: Uint64
 
 
 def duty_aggregate_and_proof() -> AggregateAndProof:
@@ -714,6 +731,16 @@ def emit_duty_yaml(
             "ContributionAndProof",
             "DOMAIN_CONTRIBUTION_AND_PROOF",
             duty_contribution_and_proof(),
+        ),
+        ("BeaconBlock", "DOMAIN_BEACON_PROPOSER", Root(DUTY_DENEB_BLOCK_ROOT)),
+        ("RandaoReveal", "DOMAIN_RANDAO", Uint64(DUTY_RANDAO_EPOCH)),
+        (
+            "SyncAggregatorSelectionData",
+            "DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF",
+            SyncAggregatorSelectionData(
+                slot=Uint64(DUTY_SLOT),
+                subcommittee_index=Uint64(DUTY_SUBCOMMITTEE_INDEX),
+            ),
         ),
     )
     lines = [
@@ -800,7 +827,7 @@ def main() -> int:
             for fork in ("phase0", "altair")
         )
         domains = parse_domain_types(
-            markdown, ("DOMAIN_AGGREGATE_AND_PROOF",) + ALTAIR_DOMAIN_NAMES
+            markdown, PHASE0_DUTY_DOMAIN_NAMES + ALTAIR_DOMAIN_NAMES
         )
         write_yaml(
             Path(args.out),

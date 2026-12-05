@@ -70,6 +70,7 @@ pub(crate) fn build_v2_signer_service(deps: &GrpcRouterDeps<'_>) -> SignerServic
         .with_metrics(Arc::clone(&deps.signer_metrics))
         .with_client_cn_allow_list(deps.client_cn_allow_list.clone())
         .with_genesis_fork_version(deps.resolved.genesis_fork_version)
+        .with_allowed_duties(deps.resolved.dvt_allowed_duties.clone())
     } else {
         SignerServiceImpl::new(Arc::clone(&deps.signing_backend), deps.resolved.backend.to_string())
             .with_metrics(Arc::clone(&deps.signer_metrics))
@@ -106,7 +107,8 @@ pub(crate) fn build_grpc_router(deps: GrpcRouterDeps<'_>) -> Result<BuiltGrpcRou
                 allow_list,
                 deps.slashing_db.clone(),
             )
-            .with_genesis_fork_version(deps.resolved.genesis_fork_version),
+            .with_genesis_fork_version(deps.resolved.genesis_fork_version)
+            .with_allowed_duties(deps.resolved.dvt_allowed_duties.clone()),
         )
     } else {
         None
@@ -231,6 +233,7 @@ mod tests {
             dvt_threshold: None,
             dvt_index: None,
             dvt_timeout_ms: 2000,
+            dvt_allowed_duties: Default::default(),
             http_enabled: false,
             http_listen_address: "127.0.0.1:9000".to_string(),
             http_tls_mode: HttpTlsMode::Mtls,

@@ -8,6 +8,7 @@
 //! `cfg(any(test, feature = "test-utils"))` as the old-vs-new equivalence
 //! oracle.
 
+use eth_types::canonical::signing_root_hex::parse_signing_root_hex;
 use eth_types::{Epoch, Slot};
 use observability::logging::TruncatedPubkey;
 
@@ -192,6 +193,16 @@ impl BlockHistory for FullScanBlockHistory {
 
 // ── Pure checks ───────────────────────────────────────────────────────────────
 
+/// Databases have roots with and without `0x`. Both sides must decode to the same 32 bytes.
+/// Text that is not a root is equal only to itself.
+fn is_same_root(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (parse_signing_root_hex(a), parse_signing_root_hex(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
 /// EIP-3076 block safety check (double proposal, slot-below-minimum, watermark).
 ///
 /// `pubkey` is used only for error payloads and debug logs.
@@ -216,7 +227,7 @@ pub(crate) fn check_block(
     let existing = history.signing_root_at_slot(candidate.slot)?;
     if let Some(existing_root) = existing {
         let is_resign = match (&existing_root, &candidate.signing_root) {
-            (Some(er), Some(nr)) if er == nr => true,
+            (Some(er), Some(nr)) if is_same_root(er, nr) => true,
             (None, None) if !strict => true,
             _ => false,
         };
@@ -280,7 +291,7 @@ pub(crate) fn check_attestation(
 
     if let Some(existing) = history.conflicting_at_target(candidate.target_epoch)? {
         match (&existing.signing_root, &candidate.signing_root) {
-            (Some(er), Some(nr)) if er == nr => {
+            (Some(er), Some(nr)) if is_same_root(er, nr) => {
                 if candidate.source_epoch != existing.source_epoch {
                     tracing::warn!(
                         pubkey = %TruncatedPubkey::new(pubkey),
@@ -524,6 +535,32 @@ mod tests {
 
     fn cand_block(slot: Slot, root: Option<&str>) -> BlockCandidate {
         BlockCandidate { slot, signing_root: root.map(str::to_string) }
+    }
+
+    #[test]
+    fn roots_are_equal_in_each_text_form_and_different_roots_never_are() {
+        let forms = |root: &[u8; 32]| {
+            let bare = hex::encode(root);
+            [format!("0x{bare}"), format!("0X{}", bare.to_uppercase()), bare]
+        };
+        let root: [u8; 32] = std::array::from_fn(|i| i as u8 * 7);
+        let same = forms(&root);
+        for a in &same {
+            assert!(same.iter().all(|b| is_same_root(a, b)), "{a}");
+        }
+        for bit in 0..256 {
+            let mut other = root;
+            other[bit / 8] ^= 1 << (bit % 8);
+            for a in &same {
+                assert!(forms(&other).iter().all(|b| !is_same_root(a, b)), "bit {bit}: {a}");
+            }
+        }
+        // Text that is not a root is equal only to itself.
+        for text in ["", "0x", "0xab", "ab", &same[0][..64], &format!("0x{}", same[0])] {
+            assert!(is_same_root(text, text));
+            assert!(same.iter().all(|a| !is_same_root(a, text)), "{text}");
+        }
+        assert!(!is_same_root("0xab", "ab"));
     }
 
     /// RED-first pure-trait test: double vote detected with no database.

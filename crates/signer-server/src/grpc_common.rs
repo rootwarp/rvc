@@ -11,7 +11,7 @@ use crate::metrics::grpc_sign_type;
 use crate::proto::signer_v2::PayloadAttestationData as ProtoPayloadAttestationData;
 use crate::proto::signer_v2::{
     AttestationData as ProtoAttestationData, BeaconBlockHeader as ProtoBeaconBlockHeader, Duty,
-    ForkInfo as ProtoForkInfo,
+    ForkInfo as ProtoForkInfo, ProposerPreferencesDuty,
 };
 use crate::sign_plan::{NonSlashableOp, PlanInput};
 #[cfg(feature = "dvt")]
@@ -22,8 +22,8 @@ use eth_types::{
     decode_blinded_beacon_block_ssz as eth_decode_blinded_beacon_block_ssz,
     decode_sync_committee_contribution_ssz as eth_decode_sync_committee_contribution_ssz,
     Attestation, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock,
-    BodyForkLayout, Checkpoint, ForkName, SszDecodeError, SyncCommitteeContribution,
-    NETWORK_PRESETS,
+    BodyForkLayout, Checkpoint, ForkName, ProposerPreferences, SszDecodeError,
+    SyncCommitteeContribution, NETWORK_PRESETS,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,6 +256,24 @@ pub fn root_duty_plan(
         }),
         Err(_) => Err(Status::invalid_argument(format!("unknown duty: {duty}"))),
     }
+}
+
+/// Decode proto `ProposerPreferencesDuty` into the eth-types struct.
+#[allow(clippy::result_large_err)]
+pub fn decode_proposer_preferences(
+    duty: &ProposerPreferencesDuty,
+) -> Result<ProposerPreferences, Status> {
+    Ok(ProposerPreferences {
+        dependent_root: validate_root32(&duty.dependent_root, "dependent_root")?,
+        proposal_slot: duty.proposal_slot,
+        validator_index: duty.validator_index,
+        fee_recipient: duty
+            .fee_recipient
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("fee_recipient must be 20 bytes"))?,
+        target_gas_limit: duty.target_gas_limit,
+    })
 }
 
 /// Decode proto `PayloadAttestationData` into the eth-types struct.

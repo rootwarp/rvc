@@ -180,6 +180,7 @@ mod tests {
             dvt_threshold: None,
             dvt_index: None,
             dvt_timeout_ms: 2000,
+            dvt_allowed_duties: Default::default(),
             http_enabled,
             http_listen_address: "127.0.0.1:0".to_string(),
             http_tls_mode: HttpTlsMode::Mtls,

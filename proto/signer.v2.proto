@@ -145,6 +145,7 @@ service PeerSignerService {
   rpc PartialSignPayloadAttestation (PartialSignPayloadAttestationRequest) returns (PartialSignResponse);
   rpc PartialSignBlockHeader      (PartialSignBlockHeaderRequest)      returns (PartialSignResponse);
   rpc PartialSignRoot             (PartialSignRootRequest)             returns (PartialSignResponse);
+  rpc PartialSignTypedDuty        (PartialSignTypedDutyRequest)        returns (PartialSignResponse);
 }
 message PartialSignBeaconBlockRequest {
   uint64   requester_index = 1;   // server enforces matches peer cert CN (allow-list)
@@ -236,6 +237,8 @@ message SignRootRequest {
   Duty     duty        = 4;
   // Object-root / field path (not decode_*_ssz). Gloas=7 is valid here.
   uint32   fork_id     = 5;   // PHASE0 .. GLOAS enum
+  // The fields behind object_root. A signer with DVT peers needs them.
+  ProposerPreferencesDuty proposer_preferences = 6;
 }
 
 message PartialSignBlockHeaderRequest {
@@ -255,4 +258,43 @@ message PartialSignRootRequest {
   Duty     duty            = 5;
   // Object-root / field path (not decode_*_ssz). Gloas=7 is valid here.
   uint32   fork_id         = 6;   // PHASE0 .. GLOAS enum
+}
+
+message SyncSelectionDuty {
+  uint64 slot               = 1;
+  uint64 subcommittee_index = 2;
+}
+
+message VoluntaryExitDuty {
+  uint64 epoch           = 1;
+  uint64 validator_index = 2;
+}
+
+message BuilderRegistrationDuty {
+  bytes  fee_recipient = 1;   // 20 bytes
+  uint64 gas_limit     = 2;
+  uint64 timestamp     = 3;
+}
+
+message ProposerPreferencesDuty {
+  bytes  dependent_root   = 1;   // 32 bytes
+  uint64 proposal_slot    = 2;
+  uint64 validator_index  = 3;
+  bytes  fee_recipient    = 4;   // 20 bytes
+  uint64 target_gas_limit = 5;
+}
+
+// Non-slashable duties without an own peer RPC. The peer computes the signing
+// root from these fields.
+message PartialSignTypedDutyRequest {
+  uint64   requester_index = 1;   // server enforces matches peer cert CN (allow-list)
+  bytes    pubkey          = 2;
+  ForkInfo fork_info       = 3;   // a builder registration uses the genesis fork of the peer
+  oneof duty {
+    uint64                  randao_epoch         = 4;
+    SyncSelectionDuty       sync_selection       = 5;
+    VoluntaryExitDuty       voluntary_exit       = 6;
+    BuilderRegistrationDuty builder_registration = 7;
+    ProposerPreferencesDuty proposer_preferences = 8;
+  }
 }

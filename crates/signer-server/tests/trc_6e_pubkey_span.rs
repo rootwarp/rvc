@@ -45,6 +45,7 @@ const PEER_SPANS: &[&str] = &[
     "signer.dvt.partial_sign_payload_attestation",
     "signer.dvt.partial_sign_block_header",
     "signer.dvt.partial_sign_root",
+    "signer.dvt.partial_sign_typed_duty",
 ];
 
 struct CapturedSpan {
@@ -273,6 +274,7 @@ async fn test_signer_span_pubkey_attributes_are_truncated() {
             object_root: Vec::new(),
             duty: 0,
             fork_id: 0,
+            proposer_preferences: None,
         }))
         .await;
 
@@ -332,6 +334,14 @@ async fn test_signer_span_pubkey_attributes_are_truncated() {
             object_root: Vec::new(),
             duty: 0,
             fork_id: 0,
+        }))
+        .await;
+    let _ = peer
+        .partial_sign_typed_duty(Request::new(sv2::PartialSignTypedDutyRequest {
+            requester_index: 1,
+            pubkey: pubkey.clone(),
+            fork_info: None,
+            duty: None,
         }))
         .await;
 

@@ -177,7 +177,7 @@ fn registered_methods_count_matches_live_listener() {
     #[cfg(not(feature = "dvt"))]
     const EXPECTED: usize = 12;
     #[cfg(feature = "dvt")]
-    const EXPECTED: usize = 18;
+    const EXPECTED: usize = 19;
     let run = if cfg!(feature = "dvt") { " --features dvt" } else { " default features" };
     assert_eq!(
         signer_registry::REGISTERED_METHODS.len(),
@@ -365,6 +365,7 @@ fn dvt_partial_sign_methods_are_registered() {
         "PartialSignPayloadAttestation",
         "PartialSignBlockHeader",
         "PartialSignRoot",
+        "PartialSignTypedDuty",
     ];
     let dvt_count = REGISTERED_METHODS.iter().filter(|m| m.service == DVT_PEER_SERVICE).count();
     assert_eq!(

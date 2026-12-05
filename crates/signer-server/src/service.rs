@@ -49,12 +49,14 @@ use tree_hash::TreeHash;
 
 use crate::audit;
 use crate::backend::signer_adapter::SigningBackendAsSigner;
-use crate::backend::{SigningBackend, SigningBackendError};
+use crate::backend::{PartialSignDuty, SigningBackend, SigningBackendError};
+use crate::config::DvtAllowedDuties;
 use crate::grpc_common::{
     block_body_layout, decode_attestation, decode_attestation_data, decode_beacon_block,
     decode_beacon_block_header, decode_blinded_beacon_block, decode_block_fork_info,
-    decode_fork_info, decode_sync_committee_contribution, root_duty_plan, validate_pubkey,
-    validate_root32, validate_selection_proof, validate_transport_fork_id,
+    decode_fork_info, decode_proposer_preferences, decode_sync_committee_contribution,
+    root_duty_plan, validate_pubkey, validate_root32, validate_selection_proof,
+    validate_transport_fork_id,
 };
 use crate::metrics::{grpc_sign_type, SignerMetrics};
 use crate::sign_plan::{
@@ -64,22 +66,23 @@ use crate::sign_plan::{
 use crate::trace_ctx;
 
 // V2 imports
+use crate::proto::signer_v2::partial_sign_typed_duty_request::Duty as TypedDuty;
 use crate::proto::signer_v2::signer_service_server::SignerService as SignerServiceV2;
 use crate::proto::signer_v2::{
-    GetStatusRequest as GetStatusRequestV2, GetStatusResponse as GetStatusResponseV2,
-    ListPublicKeysRequest as ListPublicKeysRequestV2,
+    BuilderRegistrationDuty, Duty, ForkInfo, GetStatusRequest as GetStatusRequestV2,
+    GetStatusResponse as GetStatusResponseV2, ListPublicKeysRequest as ListPublicKeysRequestV2,
     ListPublicKeysResponse as ListPublicKeysResponseV2, SignAggregateAndProofRequest,
     SignAttestationDataRequest, SignBeaconBlockRequest, SignBlindedBeaconBlockRequest,
     SignBlockHeaderRequest, SignBuilderRegistrationRequest, SignContributionAndProofRequest,
     SignRandaoRevealRequest, SignResponse as SignResponseV2, SignRootRequest,
     SignSyncAggregatorSelectionDataRequest, SignSyncCommitteeMessageRequest,
-    SignVoluntaryExitRequest,
+    SignVoluntaryExitRequest, SyncSelectionDuty, VoluntaryExitDuty,
 };
 
 use crypto::PublicKey;
 use eth_types::{
-    AggregateAndProof, ContributionAndProof, SyncAggregatorSelectionData, ValidatorRegistrationV1,
-    VoluntaryExit,
+    AggregateAndProof, BeaconBlockHeader, ContributionAndProof, SyncAggregatorSelectionData,
+    ValidatorRegistrationV1, VoluntaryExit,
 };
 use signer::{SigningGate, SigningGateError, ValidatorLockMap};
 use slashing::SlashingDb; // kept for new_v2 constructor parameter type
@@ -149,6 +152,31 @@ pub struct SignerServiceImpl {
     /// Sole source for builder-registration domain computation across gRPC and
     /// HTTP. Default is mainnet (`0x00000000`).
     genesis_fork_version: [u8; 4],
+    allowed_duties: DvtAllowedDuties,
+}
+
+/// The fork for a peer. A signing root does not use the other `ForkInfo` fields.
+fn peer_fork_info(fork_version: [u8; 4], gvr: [u8; 32]) -> ForkInfo {
+    ForkInfo {
+        previous_version: fork_version.to_vec(),
+        current_version: fork_version.to_vec(),
+        epoch: 0,
+        genesis_validators_root: gvr.to_vec(),
+    }
+}
+
+fn header_duty(header: &BeaconBlockHeader, fork_info: ForkInfo, fork_id: u32) -> PartialSignDuty {
+    PartialSignDuty::BlockHeader {
+        fork_info,
+        header: crate::proto::signer_v2::BeaconBlockHeader {
+            slot: header.slot,
+            proposer_index: header.proposer_index,
+            parent_root: header.parent_root.to_vec(),
+            state_root: header.state_root.to_vec(),
+            body_root: header.body_root.to_vec(),
+        },
+        fork_id,
+    }
 }
 
 impl SignerServiceImpl {
@@ -165,6 +193,7 @@ impl SignerServiceImpl {
             gate: None,
             client_cn_allow_list: None,
             genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+            allowed_duties: DvtAllowedDuties::default(),
         }
     }
 
@@ -229,6 +258,7 @@ impl SignerServiceImpl {
             gate: Some(gate),
             client_cn_allow_list: None,
             genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+            allowed_duties: DvtAllowedDuties::default(),
         }
     }
 
@@ -259,6 +289,12 @@ impl SignerServiceImpl {
     /// signatures across transports.
     pub fn with_genesis_fork_version(mut self, genesis_fork_version: [u8; 4]) -> Self {
         self.genesis_fork_version = genesis_fork_version;
+        self
+    }
+
+    /// Set the duties that the operator allows for a backend with peers. Default: none.
+    pub fn with_allowed_duties(mut self, allowed_duties: DvtAllowedDuties) -> Self {
+        self.allowed_duties = allowed_duties;
         self
     }
 
@@ -350,6 +386,38 @@ impl SignerServiceImpl {
                  RVC_ALLOW_INSECURE=true",
             )
         })
+    }
+
+    /// The gate for one duty.
+    ///
+    /// A backend with peers signs `duty` through them. Other backends use the
+    /// shared gate, and `duty` is not built. `None` when no gate is configured.
+    #[allow(clippy::result_large_err)]
+    fn gate_for(
+        &self,
+        duty: impl FnOnce() -> Result<PartialSignDuty, String>,
+    ) -> Result<Option<Arc<SigningGate>>, Status> {
+        let Some(gate) = &self.gate else { return Ok(None) };
+        Ok(Some(match Arc::clone(&self.backend).peer_backend() {
+            Some(peers) => {
+                let duty = duty().map_err(Status::invalid_argument)?;
+                if let PartialSignDuty::Typed { duty, .. } = &duty {
+                    self.allowed_duties.check(duty).map_err(Status::permission_denied)?;
+                }
+                Arc::new(gate.for_remote_duty(peers.duty_signer(duty)))
+            }
+            None => Arc::clone(gate),
+        }))
+    }
+
+    /// [`Self::gate_for`] a slashable duty, which must not sign without a gate.
+    #[allow(clippy::result_large_err)]
+    fn slashable_gate_for(
+        &self,
+        duty: impl FnOnce() -> Result<PartialSignDuty, String>,
+    ) -> Result<Arc<SigningGate>, Status> {
+        self.require_gate()?;
+        Ok(self.gate_for(duty)?.expect("require_gate checked the gate"))
     }
 
     /// Reject the request when a client-CN allow-list is configured and `client_cn`
@@ -505,11 +573,10 @@ impl SignerServiceV2 for SignerServiceImpl {
             Span::current().record("slot", slot);
 
             // SEC-6c: typed body leaf — malformed Electra body SSZ must error, not panic.
-            let object_root = block
-                .try_tree_hash_root_for_layout(block_body_layout(r.fork_id)?)
-                .map_err(|e| {
-                    Status::invalid_argument(format!("invalid block body for tree_hash_root: {e}"))
-                })?;
+            let layout = block_body_layout(r.fork_id)?;
+            let object_root = block.try_tree_hash_root_for_layout(layout).map_err(|e| {
+                Status::invalid_argument(format!("invalid block body for tree_hash_root: {e}"))
+            })?;
             let plan = plan_sign(&PlanInput::Block {
                 object_root: object_root.0,
                 slot,
@@ -523,15 +590,22 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::BEACON_BLOCK,
             );
-            let sig = dispatch_slashable(
-                self.require_gate()?,
-                self.metrics.as_deref(),
-                &self.backend_name,
-                &ctx,
-                &plan,
-            )
-            .await
-            .map_err(dispatch_err_to_status)?;
+            let gate = self.slashable_gate_for(|| {
+                let body_root = eth_types::body_tree_hash_root_for_layout(&block.body, layout)
+                    .map_err(|e| format!("invalid block body: {e}"))?;
+                let header = BeaconBlockHeader {
+                    slot,
+                    proposer_index: block.proposer_index,
+                    parent_root: block.parent_root,
+                    state_root: block.state_root,
+                    body_root: body_root.0,
+                };
+                Ok(header_duty(&header, peer_fork_info(fork_version, gvr), r.fork_id))
+            })?;
+            let sig =
+                dispatch_slashable(&gate, self.metrics.as_deref(), &self.backend_name, &ctx, &plan)
+                    .await
+                    .map_err(dispatch_err_to_status)?;
 
             tracing::info!(
                 pubkey = %pubkey_hex_str,
@@ -571,13 +645,12 @@ impl SignerServiceV2 for SignerServiceImpl {
             let slot = block.slot;
             Span::current().record("slot", slot);
 
-            let object_root = block
-                .try_tree_hash_root_for_layout(block_body_layout(r.fork_id)?)
-                .map_err(|e| {
-                    Status::invalid_argument(format!(
-                        "invalid blinded block body for tree_hash_root: {e}"
-                    ))
-                })?;
+            let layout = block_body_layout(r.fork_id)?;
+            let object_root = block.try_tree_hash_root_for_layout(layout).map_err(|e| {
+                Status::invalid_argument(format!(
+                    "invalid blinded block body for tree_hash_root: {e}"
+                ))
+            })?;
             let plan = plan_sign(&PlanInput::Block {
                 object_root: object_root.0,
                 slot,
@@ -591,15 +664,23 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::BLINDED_BEACON_BLOCK,
             );
-            let sig = dispatch_slashable(
-                self.require_gate()?,
-                self.metrics.as_deref(),
-                &self.backend_name,
-                &ctx,
-                &plan,
-            )
-            .await
-            .map_err(dispatch_err_to_status)?;
+            let gate = self.slashable_gate_for(|| {
+                let body_root =
+                    eth_types::blinded_body_tree_hash_root_for_layout(&block.body, layout)
+                        .map_err(|e| format!("invalid block body: {e}"))?;
+                let header = BeaconBlockHeader {
+                    slot,
+                    proposer_index: block.proposer_index,
+                    parent_root: block.parent_root,
+                    state_root: block.state_root,
+                    body_root: body_root.0,
+                };
+                Ok(header_duty(&header, peer_fork_info(fork_version, gvr), r.fork_id))
+            })?;
+            let sig =
+                dispatch_slashable(&gate, self.metrics.as_deref(), &self.backend_name, &ctx, &plan)
+                    .await
+                    .map_err(dispatch_err_to_status)?;
 
             tracing::info!(
                 pubkey = %pubkey_hex_str,
@@ -644,8 +725,14 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::RANDAO_REVEAL,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Typed {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    duty: TypedDuty::RandaoEpoch(epoch),
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -690,7 +777,7 @@ impl SignerServiceV2 for SignerServiceImpl {
 
             let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
             // EIP-7549 index-zeroing is the client's responsibility (H-2 / Phase 2).
-            let (att_data, source_epoch, target_epoch) = decode_attestation_data(r.data)?;
+            let (att_data, source_epoch, target_epoch) = decode_attestation_data(r.data.clone())?;
             Span::current().record("source_epoch", source_epoch);
             Span::current().record("target_epoch", target_epoch);
 
@@ -701,15 +788,17 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::ATTESTATION_DATA,
             );
-            let sig = dispatch_slashable(
-                self.require_gate()?,
-                self.metrics.as_deref(),
-                &self.backend_name,
-                &ctx,
-                &plan,
-            )
-            .await
-            .map_err(dispatch_err_to_status)?;
+            let gate = self.slashable_gate_for(|| {
+                Ok(PartialSignDuty::AttestationData {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    data: r.data.unwrap_or_default(),
+                    fork_id: r.fork_id,
+                })
+            })?;
+            let sig =
+                dispatch_slashable(&gate, self.metrics.as_deref(), &self.backend_name, &ctx, &plan)
+                    .await
+                    .map_err(dispatch_err_to_status)?;
 
             tracing::info!(
                 pubkey = %pubkey_hex_str,
@@ -776,8 +865,16 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::AGGREGATE_AND_PROOF,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Root {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    object_root: object_root.0.to_vec(),
+                    duty: Duty::AggregateAndProof as i32,
+                    fork_id: r.fork_id,
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -840,8 +937,16 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::SYNC_COMMITTEE_MESSAGE,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::SyncCommittee {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    slot,
+                    beacon_block_root: beacon_block_root.to_vec(),
+                    fork_id: r.fork_id,
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -906,8 +1011,17 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::SYNC_AGGREGATOR_SELECTION_DATA,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Typed {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    duty: TypedDuty::SyncSelection(SyncSelectionDuty {
+                        slot,
+                        subcommittee_index: r.subcommittee_index,
+                    }),
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -979,8 +1093,16 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::CONTRIBUTION_AND_PROOF,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Root {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    object_root: object_root.to_vec(),
+                    duty: Duty::ContributionAndProof as i32,
+                    fork_id: r.fork_id,
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -1052,8 +1174,18 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::BUILDER_REGISTRATION,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Typed {
+                    fork_info: peer_fork_info(genesis_fork_version, [0; 32]),
+                    duty: TypedDuty::BuilderRegistration(BuilderRegistrationDuty {
+                        fee_recipient: fee_recipient.to_vec(),
+                        gas_limit: r.gas_limit,
+                        timestamp: r.timestamp,
+                    }),
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -1110,8 +1242,17 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::VOLUNTARY_EXIT,
             );
+            let gate = self.gate_for(|| {
+                Ok(PartialSignDuty::Typed {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    duty: TypedDuty::VoluntaryExit(VoluntaryExitDuty {
+                        epoch: exit.epoch,
+                        validator_index: exit.validator_index,
+                    }),
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -1174,15 +1315,13 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 grpc_sign_type::BEACON_BLOCK,
             );
-            let sig = dispatch_slashable(
-                self.require_gate()?,
-                self.metrics.as_deref(),
-                &self.backend_name,
-                &ctx,
-                &plan,
-            )
-            .await
-            .map_err(dispatch_err_to_status)?;
+            let gate = self.slashable_gate_for(|| {
+                Ok(header_duty(&header, peer_fork_info(fork_version, gvr), r.fork_id))
+            })?;
+            let sig =
+                dispatch_slashable(&gate, self.metrics.as_deref(), &self.backend_name, &ctx, &plan)
+                    .await
+                    .map_err(dispatch_err_to_status)?;
 
             tracing::info!(
                 pubkey = %pubkey_hex_str,
@@ -1231,8 +1370,30 @@ impl SignerServiceV2 for SignerServiceImpl {
                 pubkey_bytes,
                 planned.rpc_type,
             );
+            let gate = self.gate_for(|| {
+                if r.duty == Duty::ProposerPreferences as i32 {
+                    let duty = r.proposer_preferences.ok_or(
+                        "a signer with DVT peers needs the proposer_preferences fields: update rvc",
+                    )?;
+                    let preferences = decode_proposer_preferences(&duty)
+                        .map_err(|status| status.message().to_string())?;
+                    if preferences.tree_hash_root().0 != object_root {
+                        return Err("object_root is not the root of proposer_preferences".into());
+                    }
+                    return Ok(PartialSignDuty::Typed {
+                        fork_info: peer_fork_info(fork_version, gvr),
+                        duty: TypedDuty::ProposerPreferences(duty),
+                    });
+                }
+                Ok(PartialSignDuty::Root {
+                    fork_info: peer_fork_info(fork_version, gvr),
+                    object_root: object_root.to_vec(),
+                    duty: r.duty,
+                    fork_id: r.fork_id,
+                })
+            })?;
             let sig = dispatch_non_slashable(
-                self.gate.as_deref(),
+                gate.as_deref(),
                 self.backend.as_ref(),
                 self.metrics.as_deref(),
                 &self.backend_name,
@@ -2255,6 +2416,7 @@ mod tests {
             object_root: vec![0x11; 32],
             duty: crate::proto::signer_v2::Duty::PayloadAttestation as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }))
         .await
         .expect("payload_attestation");
@@ -2265,6 +2427,7 @@ mod tests {
             object_root: vec![0x22; 32],
             duty: crate::proto::signer_v2::Duty::ProposerPreferences as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }))
         .await
         .expect("proposer_preferences");
@@ -2276,6 +2439,7 @@ mod tests {
             object_root: vec![0x33; 32],
             duty: crate::proto::signer_v2::Duty::BuilderRequestAuth as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }))
         .await
         .expect("builder_request_auth");
@@ -2287,6 +2451,7 @@ mod tests {
             object_root: vec![0x44; 32],
             duty: crate::proto::signer_v2::Duty::ExecutionPayloadEnvelope as i32,
             fork_id: 7,
+            proposer_preferences: None,
         }))
         .await
         .expect("execution_payload_envelope");
@@ -2345,6 +2510,7 @@ mod tests {
             object_root: vec![0xAA; 32],
             duty: crate::proto::signer_v2::Duty::AggregateAndProof as i32,
             fork_id: 4,
+            proposer_preferences: None,
         }))
         .await
         .expect("sign_root aggregate");
@@ -2367,6 +2533,7 @@ mod tests {
             object_root: vec![0xBB; 32],
             duty: crate::proto::signer_v2::Duty::ContributionAndProof as i32,
             fork_id: 4,
+            proposer_preferences: None,
         }))
         .await
         .expect("sign_root contribution");
@@ -2456,6 +2623,7 @@ mod tests {
                 object_root: vec![0x11; 32],
                 duty: crate::proto::signer_v2::Duty::Unspecified as i32,
                 fork_id: 7,
+                proposer_preferences: None,
             }))
             .await
             .expect_err("UNSPECIFIED must fail closed");
@@ -2468,6 +2636,7 @@ mod tests {
                 object_root: vec![0x11; 32],
                 duty: 99,
                 fork_id: 7,
+                proposer_preferences: None,
             }))
             .await
             .expect_err("unknown duty must fail closed");
@@ -2486,6 +2655,7 @@ mod tests {
                 object_root: vec![0x11; 32],
                 duty: crate::proto::signer_v2::Duty::PayloadAttestation as i32,
                 fork_id: u32::MAX,
+                proposer_preferences: None,
             }))
             .await
             .expect_err("u32::MAX fork_id must fail closed");
@@ -2507,6 +2677,7 @@ mod tests {
                 object_root,
                 duty: crate::proto::signer_v2::Duty::ExecutionPayloadEnvelope as i32,
                 fork_id: 7,
+                proposer_preferences: None,
             }))
             .await
             .expect("gloas execution payload envelope");
@@ -2534,6 +2705,7 @@ mod tests {
                 object_root,
                 duty: crate::proto::signer_v2::Duty::PayloadAttestation as i32,
                 fork_id: 7,
+                proposer_preferences: None,
             }))
             .await
             .expect("gloas payload attestation");
@@ -2559,6 +2731,7 @@ mod tests {
                 object_root,
                 duty: crate::proto::signer_v2::Duty::ProposerPreferences as i32,
                 fork_id: 7,
+                proposer_preferences: None,
             }))
             .await
             .expect("gloas proposer preferences");
@@ -2586,6 +2759,7 @@ mod tests {
                 object_root,
                 duty: crate::proto::signer_v2::Duty::BuilderRequestAuth as i32,
                 fork_id: 7,
+                proposer_preferences: None,
             }))
             .await
             .expect("builder request auth");

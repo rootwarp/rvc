@@ -8,62 +8,14 @@ use tracing::info;
 
 use observability::logging::TruncatedRoot;
 
-use super::{SigningBackend, SigningBackendError};
+pub use super::PartialSignDuty;
+use super::{signer_adapter::map_backend_err, PeerBackend, SigningBackend, SigningBackendError};
 use crate::dvt::lagrange::{combine_partial_signatures, verify_combined_signature};
 use crate::dvt::types::ShareInfo;
 use crate::metrics::DvtMetrics;
-use crate::proto::signer_v2::{
-    AttestationData, BeaconBlockHeader, Duty, ForkInfo, PayloadAttestationData,
-};
+use crate::proto::signer_v2::{Duty, ForkInfo};
 
 const BLS_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
-
-/// Typed duty payload for a DVT peer partial-sign request (v2 `PeerSignerService`).
-///
-/// The v2 peer RPCs compute the signing root server-side from the duty (same
-/// C-2/C-3 fix as the main signing path). A raw 32-byte root must not cross the
-/// DVT client API.
-#[derive(Debug, Clone)]
-pub enum PartialSignDuty {
-    BeaconBlock {
-        fork_info: ForkInfo,
-        block_ssz: Vec<u8>,
-        fork_id: u32,
-    },
-    AttestationData {
-        fork_info: ForkInfo,
-        data: AttestationData,
-        fork_id: u32,
-    },
-    SyncCommittee {
-        fork_info: ForkInfo,
-        slot: u64,
-        beacon_block_root: Vec<u8>,
-        fork_id: u32,
-    },
-    PayloadAttestation {
-        fork_info: ForkInfo,
-        data: PayloadAttestationData,
-        fork_id: u32,
-        object_root: Vec<u8>,
-    },
-    /// Gloas-safe header (4.20c): `PartialSignBlockHeader`, never SSZ body bytes.
-    BlockHeader {
-        fork_info: ForkInfo,
-        header: BeaconBlockHeader,
-        fork_id: u32,
-    },
-    /// Gloas-safe root (4.20c): `PartialSignRoot` for aggregate / contribution /
-    /// prefs / P6 envelope and request-auth. PTC stays on [`Self::PayloadAttestation`]
-    /// so the 4.11c filter applies; a `Root` with `Duty::PayloadAttestation` is
-    /// still treated as a PTC session.
-    Root {
-        fork_info: ForkInfo,
-        object_root: Vec<u8>,
-        duty: i32,
-        fork_id: u32,
-    },
-}
 
 /// PTC aggregation session: the requesting VC's planned root and fork version.
 ///
@@ -474,7 +426,7 @@ impl DvtSigner {
         // partials (including gRPC `None` session) to the coordinator
         // signing_root before Lagrange so a lying 96-byte share cannot
         // poison an otherwise threshold-met aggregate.
-        if matches!(duty, Some(PartialSignDuty::PayloadAttestation { .. })) {
+        if duty.is_some_and(|d| !matches!(d.ptc_duty_kind(), PtcDutyKind::NotPtc)) {
             let before = partials.len();
             partials =
                 bind_ptc_partials_to_signing_root(&partials, threshold, pubkey, signing_root);
@@ -549,6 +501,44 @@ impl SigningBackend for DvtSigner {
     fn public_keys(&self) -> Vec<[u8; 48]> {
         self.keys.keys().copied().collect()
     }
+
+    fn peer_backend(self: Arc<Self>) -> Option<Arc<dyn PeerBackend>> {
+        self.peer_requester.is_some().then_some(self as Arc<dyn PeerBackend>)
+    }
+}
+
+impl PeerBackend for DvtSigner {
+    fn duty_signer(self: Arc<Self>, duty: PartialSignDuty) -> Arc<dyn crypto::Signer> {
+        Arc::new(DutySigner { backend: self, duty })
+    }
+}
+
+/// Signs one duty with the peers of `backend`.
+struct DutySigner {
+    backend: Arc<DvtSigner>,
+    duty: PartialSignDuty,
+}
+
+#[async_trait]
+impl crypto::Signer for DutySigner {
+    async fn sign(
+        &self,
+        signing_root: &eth_types::Root,
+        pubkey: &[u8; 48],
+    ) -> Result<crypto::Signature, crypto::SigningError> {
+        let raw = self
+            .backend
+            .sign_with_duty(signing_root, pubkey, &self.duty)
+            .await
+            .map_err(map_backend_err)?;
+        crypto::Signature::from_bytes(&raw).map_err(|e| {
+            crypto::SigningError::RemoteSignerError(format!("invalid signature bytes: {e}"))
+        })
+    }
+
+    fn public_keys(&self) -> Vec<[u8; 48]> {
+        self.backend.public_keys()
+    }
 }
 
 #[cfg(test)]
@@ -565,6 +555,7 @@ mod tests {
         use zeroize::Zeroizing;
 
         use crate::dvt::bridge::blst_sk_to_scalar;
+        use crate::proto::signer_v2::PayloadAttestationData;
 
         type BlsShare = DefaultShare<IdentifierPrimeField<Scalar>, IdentifierPrimeField<Scalar>>;
 
@@ -1562,11 +1553,20 @@ mod tests {
                 Duration::from_secs(5),
             );
 
-            let duty = ptc_duty(PTC_ROOT, PTC_FORK);
-            let sig = signer.sign_with_duty(&signing_root, &pk, &duty).await.expect(
-                "own+honest must still aggregate; liar must not take the verify-failed path",
-            );
-            assert_eq!(sig, sk.sign(&signing_root).to_bytes());
+            // `SignRoot` gives the same duty as a root.
+            let PartialSignDuty::PayloadAttestation { fork_info, object_root, fork_id, .. } =
+                ptc_duty(PTC_ROOT, PTC_FORK)
+            else {
+                unreachable!("ptc_duty builds a payload attestation")
+            };
+            let duty = Duty::PayloadAttestation as i32;
+            let root = PartialSignDuty::Root { fork_info, object_root, duty, fork_id };
+            for duty in [ptc_duty(PTC_ROOT, PTC_FORK), root] {
+                let sig = signer.sign_with_duty(&signing_root, &pk, &duty).await.expect(
+                    "own+honest must still aggregate; liar must not take the verify-failed path",
+                );
+                assert_eq!(sig, sk.sign(&signing_root).to_bytes());
+            }
         }
 
         #[tokio::test]

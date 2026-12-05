@@ -101,6 +101,9 @@ const DUTY_SIGNING_KAT: &[(&str, &str)] = &[
     ("AggregateAndProof", "KAT_DUTY_AGGREGATE_AND_PROOF_SIGNING_ROOT"),
     ("SyncCommitteeMessage", "KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT"),
     ("ContributionAndProof", "KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT"),
+    ("BeaconBlock", "KAT_DUTY_BLOCK_SIGNING_ROOT"),
+    ("RandaoReveal", "KAT_DUTY_RANDAO_REVEAL_SIGNING_ROOT"),
+    ("SyncAggregatorSelectionData", "KAT_DUTY_SYNC_SELECTION_SIGNING_ROOT"),
 ];
 
 /// Island L3 signing roots copied from the 4.0 pyspec recipe (issue 5.13a).

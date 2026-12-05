@@ -553,3 +553,21 @@ genesis_validators_root = "0x..."
 - **The signer ignores the setting outside of `[signer]`.** Look for the warning in the log.
 
 The signer does not start if its database belongs to another chain than the configured one. Then correct the configuration. Do not delete a database that has a signing history.
+
+## DVT: an `rvc-signer` with peers signs again
+
+An `rvc-signer` with `backend = "dvt"` and peers refused each duty of a validator client. This is fixed for the gRPC API (#1127). The HTTP API with peers still refuses each duty.
+
+**Operators:** update all nodes of a cluster. An old node cannot sign a RANDAO reveal, a sync selection proof, a voluntary exit, a builder registration or proposer preferences for its peers. After Gloas, update `rvc` too: proposer preferences need it.
+
+A node with peers uses its key share for a voluntary exit, a builder registration or proposer preferences only if its operator allows it. This is also true for the node that gets the request. One compromised node can thus not exit a validator or change the fee recipient of these messages. Set this on a threshold of nodes, and also on the node that `rvc` uses:
+
+```toml
+[signer.dvt]
+allow_voluntary_exits = true
+allow_fee_recipients = ["0x..."]
+```
+
+- The default is to refuse all of them. Set `allow_fee_recipients` if you use external builders or, after Gloas, proposer preferences.
+- Turn `allow_voluntary_exits` on only for the time of an exit. The node logs each request of a peer for an exit.
+- A retry of the same block or attestation through another node of the cluster now gets a signature. Before, the slashing database could refuse it.

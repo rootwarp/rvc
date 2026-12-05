@@ -108,6 +108,7 @@ fn resolved(
         dvt_threshold: Some(2),
         dvt_index: Some(1),
         dvt_timeout_ms: CONNECT_TIMEOUT_MS,
+        dvt_allowed_duties: Default::default(),
         http_enabled: false,
         http_listen_address: format!("127.0.0.1:{}", free_port()),
         http_tls_mode: HttpTlsMode::Mtls,

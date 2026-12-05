@@ -915,6 +915,7 @@ mod tests {
             dvt_threshold: None,
             dvt_index: None,
             dvt_timeout_ms: 2000,
+            dvt_allowed_duties: Default::default(),
             http_enabled: false,
             http_listen_address: "127.0.0.1:9000".to_string(),
             http_tls_mode: HttpTlsMode::Mtls,

@@ -4,8 +4,8 @@
 //!
 //! [`SignedAttestation`] and [`SignedBlock`] are **internal** history records.
 //! `pubkey` is [`CanonicalPubkey`] (normalised); `signing_root` is stored TEXT
-//! identity ([`SigningRoot`]), not hex-canonical — live equality is the same
-//! string compare as before.
+//! identity ([`SigningRoot`]), not hex-canonical. The live rules compare the
+//! 32 bytes of two roots, and the text only if one of them is not a root.
 //!
 //! The `Interchange*` types ([`InterchangeFormat`], [`InterchangeMetadata`],
 //! [`ValidatorRecord`], [`InterchangeBlock`], [`InterchangeAttestation`]) are

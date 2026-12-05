@@ -14,7 +14,7 @@ use crate::proto::signer_v2::peer_signer_service_client::PeerSignerServiceClient
 use crate::proto::signer_v2::{
     PartialSignAttestationDataRequest, PartialSignBeaconBlockRequest,
     PartialSignBlockHeaderRequest, PartialSignPayloadAttestationRequest, PartialSignResponse,
-    PartialSignRootRequest, PartialSignSyncCommitteeRequest,
+    PartialSignRootRequest, PartialSignSyncCommitteeRequest, PartialSignTypedDutyRequest,
 };
 
 #[derive(Error, Debug)]
@@ -320,6 +320,15 @@ impl GrpcPeerRequester {
                     "PartialSignRoot",
                 )
             }
+            PartialSignDuty::Typed { fork_info, duty } => {
+                let req = PartialSignTypedDutyRequest {
+                    requester_index,
+                    pubkey: pubkey.to_vec(),
+                    fork_info: Some(fork_info.clone()),
+                    duty: Some(duty.clone()),
+                };
+                client.partial_sign_typed_duty(req).await
+            }
         }
     }
 
@@ -547,6 +556,16 @@ mod tests {
             }
             Ok(tonic::Response::new(dummy_partial()))
         }
+        async fn partial_sign_typed_duty(
+            &self,
+            _request: tonic::Request<PartialSignTypedDutyRequest>,
+        ) -> Result<tonic::Response<PartialSignResponse>, tonic::Status> {
+            self.calls.lock().unwrap().push("partial_sign_typed_duty".into());
+            if self.legacy_only {
+                return Err(tonic::Status::unimplemented("PartialSignTypedDuty"));
+            }
+            Ok(tonic::Response::new(dummy_partial()))
+        }
     }
 
     async fn start_peer(legacy_only: bool) -> (SocketAddr, RpcLog, tokio::task::JoinHandle<()>) {
@@ -701,5 +720,25 @@ mod tests {
             .unwrap();
         let names = calls.lock().unwrap().clone();
         assert_eq!(names, vec!["partial_sign_payload_attestation".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn an_older_peer_gives_no_partial_signature_for_a_typed_duty() {
+        use crate::proto::signer_v2::partial_sign_typed_duty_request::Duty as TypedDuty;
+
+        let (addr, calls, _h) = start_peer(true).await;
+        let requester = GrpcPeerRequester::connect(
+            &[PeerConnectInfo { addr: addr.to_string(), sni_cn: String::new() }],
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let duty = PartialSignDuty::Typed { fork_info: fi(4), duty: TypedDuty::RandaoEpoch(1) };
+        let err =
+            requester.request_partial(&addr.to_string(), &duty, &[0u8; 48], 1).await.unwrap_err();
+        assert!(err.to_string().contains("PartialSignTypedDuty"), "{err}");
+        assert_eq!(*calls.lock().unwrap(), ["partial_sign_typed_duty"]);
     }
 }

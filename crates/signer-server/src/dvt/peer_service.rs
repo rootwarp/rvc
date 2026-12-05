@@ -34,6 +34,7 @@ use tracing::Span;
 use tree_hash::TreeHash;
 
 use crate::audit;
+use crate::config::DvtAllowedDuties;
 use crate::dvt::allow_list::AllowedPeers;
 use crate::dvt::types::ShareInfo;
 use slashing::PubkeyScopedDb;
@@ -43,17 +44,22 @@ use crate::proto::signer_v2::peer_signer_service_server::PeerSignerService;
 use crate::proto::signer_v2::{
     PartialSignAttestationDataRequest, PartialSignBeaconBlockRequest,
     PartialSignBlockHeaderRequest, PartialSignPayloadAttestationRequest, PartialSignResponse,
-    PartialSignRootRequest, PartialSignSyncCommitteeRequest,
+    PartialSignRootRequest, PartialSignSyncCommitteeRequest, PartialSignTypedDutyRequest,
 };
 
 use slashing::SlashingDb;
 
 use crate::grpc_common::{
     block_body_layout, decode_attestation_data, decode_beacon_block, decode_beacon_block_header,
-    decode_block_fork_info, decode_fork_info, decode_payload_attestation_data, root_duty_plan,
-    validate_pubkey, validate_root32, validate_transport_fork_id,
+    decode_block_fork_info, decode_fork_info, decode_payload_attestation_data,
+    decode_proposer_preferences, root_duty_plan, validate_pubkey, validate_root32,
+    validate_transport_fork_id,
 };
-use crate::sign_plan::{plan_sign, PlanInput, SignPlan};
+use crate::proto::signer_v2::partial_sign_typed_duty_request::Duty as TypedDuty;
+use crate::sign_plan::{
+    plan_builder_registration, plan_sign, plan_voluntary_exit, PlanInput, SignPlan,
+};
+use eth_types::{SyncAggregatorSelectionData, ValidatorRegistrationV1, VoluntaryExit};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PeerSignerServiceImpl (v2)
@@ -77,6 +83,7 @@ pub struct PeerSignerServiceImpl {
     /// Network genesis fork for builder-registration-idiom duties
     /// (`BUILDER_REQUEST_AUTH`). Must match HTTP/gRPC full-sign.
     genesis_fork_version: [u8; 4],
+    allowed_duties: DvtAllowedDuties,
 }
 
 impl PeerSignerServiceImpl {
@@ -94,6 +101,7 @@ impl PeerSignerServiceImpl {
             allow_list,
             slashing_db,
             genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+            allowed_duties: DvtAllowedDuties::default(),
         }
     }
 
@@ -104,6 +112,12 @@ impl PeerSignerServiceImpl {
             (Some(db), Some(gvr)) => db.check_chain(&gvr).map_err(slashing_err),
             _ => Ok(()),
         }
+    }
+
+    /// Set the duties that the operator of this node allows. Default: none.
+    pub fn with_allowed_duties(mut self, allowed_duties: DvtAllowedDuties) -> Self {
+        self.allowed_duties = allowed_duties;
+        self
     }
 
     /// Set the network genesis fork used for `BUILDER_REQUEST_AUTH` plans.
@@ -148,10 +162,6 @@ fn slashing_err(e: slashing::SlashingError) -> Status {
 
 fn pubkey_hex(pubkey: &[u8; 48]) -> String {
     format!("0x{}", hex::encode(pubkey))
-}
-
-fn root_hex(root: &[u8; 32]) -> String {
-    format!("0x{}", hex::encode(root))
 }
 
 /// Sign the given `signing_root` using the share's secret key.
@@ -271,7 +281,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
         let plan =
             plan_sign(&PlanInput::Block { object_root: object_root.0, slot, fork_version, gvr });
         let signing_root = plan.signing_root;
-        let signing_root_hex = Some(root_hex(&signing_root));
+        let signing_root_hex = Some(hex::encode(signing_root));
 
         // 4. Get share — clone to own, then explicitly drop the Arc<HashMap> so the
         // borrow checker sees the borrow of `shares` is finished before spawn_blocking.
@@ -383,7 +393,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
 
         let plan = plan_sign(&PlanInput::Attestation { data: att_data, fork_version, gvr });
         let signing_root = plan.signing_root;
-        let signing_root_hex = Some(root_hex(&signing_root));
+        let signing_root_hex = Some(hex::encode(signing_root));
 
         // 4. Get share — clone to own, explicitly drop Arc<HashMap>.
         let share =
@@ -644,7 +654,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
         let object_root = header.tree_hash_root().0;
         let plan = plan_sign(&PlanInput::Block { object_root, slot, fork_version, gvr });
         let signing_root = plan.signing_root;
-        let signing_root_hex = Some(root_hex(&signing_root));
+        let signing_root_hex = Some(hex::encode(signing_root));
 
         let share =
             shares.get(&pubkey).ok_or_else(|| Status::not_found("unknown public key"))?.clone();
@@ -739,6 +749,12 @@ impl PeerSignerService for PeerSignerServiceImpl {
 
         validate_transport_fork_id(r.fork_id)?;
         let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+        // The fee recipient is not visible in a root.
+        if r.duty == crate::proto::signer_v2::Duty::ProposerPreferences as i32 {
+            return Err(Status::permission_denied(
+                "proposer preferences need PartialSignTypedDuty: update the DVT peer",
+            ));
+        }
         let object_root = validate_root32(&r.object_root, "object_root")?;
         let planned =
             root_duty_plan(r.duty, object_root, fork_version, gvr, self.genesis_fork_version)?;
@@ -764,6 +780,106 @@ impl PeerSignerService for PeerSignerServiceImpl {
         Ok(Response::new(PartialSignResponse {
             partial_signature: sig.to_vec(),
             share_index: signing_share_index,
+        }))
+    }
+
+    /// `signer.v2.PeerSignerService/PartialSignTypedDuty` (#1127).
+    ///
+    /// Non-slashable. Computes the signing root from the fields of the duty.
+    #[tracing::instrument(
+        name = "signer.dvt.partial_sign_typed_duty",
+        skip_all,
+        fields(pubkey, peer_cn, share_index)
+    )]
+    #[allow(clippy::result_large_err)]
+    async fn partial_sign_typed_duty(
+        &self,
+        req: Request<PartialSignTypedDutyRequest>,
+    ) -> Result<Response<PartialSignResponse>, Status> {
+        let peer_cn = audit::cn::extract_client_cn(&req);
+        Span::current().record("peer_cn", peer_cn.as_str());
+        let r = req.into_inner();
+        let share_index =
+            authenticate_peer(&self.allow_list, &peer_cn, r.requester_index)?.share_index;
+        Span::current().record("share_index", share_index);
+
+        let pubkey = validate_pubkey(&r.pubkey)?;
+        let pubkey_hex_str = pubkey_hex(&pubkey);
+        record_display(
+            &tracing::Span::current(),
+            fields::PUBKEY,
+            TruncatedPubkey::new(pubkey_hex_str.as_str()),
+        );
+        let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+        let duty = r.duty.ok_or_else(|| Status::invalid_argument("duty required"))?;
+        let allowed = self.allowed_duties.check(&duty);
+        if let TypedDuty::VoluntaryExit(d) = &duty {
+            tracing::warn!(
+                pubkey = %pubkey_hex_str,
+                peer_cn = %peer_cn,
+                epoch = d.epoch,
+                validator_index = d.validator_index,
+                allowed = allowed.is_ok(),
+                "a DVT peer asks for a partial signature of a voluntary exit"
+            );
+        }
+        if let Err(reason) = allowed {
+            tracing::warn!(
+                pubkey = %pubkey_hex_str,
+                peer_cn = %peer_cn,
+                reason,
+                "refused a duty of a DVT peer"
+            );
+            return Err(Status::permission_denied(reason));
+        }
+        let plan = match duty {
+            TypedDuty::RandaoEpoch(epoch) => {
+                plan_sign(&PlanInput::Randao { epoch, fork_version, gvr })
+            }
+            TypedDuty::SyncSelection(d) => plan_sign(&PlanInput::SyncCommitteeSelection {
+                data: SyncAggregatorSelectionData {
+                    slot: d.slot,
+                    subcommittee_index: d.subcommittee_index,
+                },
+                fork_version,
+                gvr,
+            }),
+            TypedDuty::VoluntaryExit(d) => plan_voluntary_exit(
+                &VoluntaryExit { epoch: d.epoch, validator_index: d.validator_index },
+                fork_version,
+                gvr,
+            ),
+            TypedDuty::BuilderRegistration(d) => {
+                let fee_recipient: [u8; 20] = d
+                    .fee_recipient
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("fee_recipient must be 20 bytes"))?;
+                let (gas_limit, timestamp) = (d.gas_limit, d.timestamp);
+                plan_builder_registration(
+                    &ValidatorRegistrationV1 { fee_recipient, gas_limit, timestamp, pubkey },
+                    self.genesis_fork_version,
+                )
+            }
+            TypedDuty::ProposerPreferences(d) => {
+                let object_root = decode_proposer_preferences(&d)?.tree_hash_root().0;
+                plan_sign(&PlanInput::ProposerPreferences { object_root, fork_version, gvr })
+            }
+        };
+        self.check_chain(&plan)?;
+
+        let share =
+            self.shares.get(&pubkey).ok_or_else(|| Status::not_found("unknown public key"))?;
+        let sig = partial_sign_with_share(&plan.signing_root, share)?;
+        tracing::info!(
+            pubkey = %pubkey_hex_str,
+            peer_cn = %peer_cn,
+            share_index,
+            "partial_sign_typed_duty: success"
+        );
+        Ok(Response::new(PartialSignResponse {
+            partial_signature: sig.to_vec(),
+            share_index: share.index,
         }))
     }
 }
@@ -1281,6 +1397,12 @@ mod tests {
         };
         let ptc_root = sample_payload_attestation_object_root();
         let ptc = sample_ptc_request(1, pk, sample_fork_info(), ptc_root.clone());
+        let typed = PartialSignTypedDutyRequest {
+            requester_index: 1,
+            pubkey: pubkey.clone(),
+            fork_info: fork_info.clone(),
+            duty: Some(TypedDuty::RandaoEpoch(42)),
+        };
         let root = PartialSignRootRequest {
             requester_index: 1,
             pubkey,
@@ -1294,6 +1416,7 @@ mod tests {
             svc.partial_sign_sync_committee(Request::new(sync)).await,
             svc.partial_sign_payload_attestation(ptc).await,
             svc.partial_sign_root(Request::new(root)).await,
+            svc.partial_sign_typed_duty(Request::new(typed)).await,
         ] {
             let err = result.unwrap_err();
             assert_eq!(err.code(), tonic::Code::FailedPrecondition);
@@ -1598,6 +1721,8 @@ mod tests {
         let blocks = db.get_blocks(&pubkey_hex(&pk)).expect("get_blocks");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].slot, 77);
+        let stored = blocks[0].signing_root.as_ref().expect("signing root").as_hex();
+        assert!(!stored.starts_with("0x"), "SigningGate stores the same form: {stored}");
     }
 
     #[tokio::test]
@@ -1712,6 +1837,36 @@ mod tests {
             before_atts,
             "non-slashable envelope duty must not write an attestation row"
         );
+    }
+
+    #[tokio::test]
+    async fn test_partial_sign_typed_duty_refuses_a_bad_request() {
+        use crate::proto::signer_v2::BuilderRegistrationDuty;
+
+        let (pk, share) = make_share(1);
+        let svc = make_service(vec![(pk, share)], make_allow_list(vec![("unknown", 1)]), None);
+        let randao = Some(TypedDuty::RandaoEpoch(42));
+        let short_recipient = Some(TypedDuty::BuilderRegistration(BuilderRegistrationDuty {
+            fee_recipient: vec![0xab; 19],
+            gas_limit: 30_000_000,
+            timestamp: 1,
+        }));
+        for (requester_index, duty, code) in [
+            (2, randao, tonic::Code::Unauthenticated),
+            (1, None, tonic::Code::InvalidArgument),
+            (1, short_recipient, tonic::Code::PermissionDenied),
+        ] {
+            let err = svc
+                .partial_sign_typed_duty(Request::new(PartialSignTypedDutyRequest {
+                    requester_index,
+                    pubkey: pk.to_vec(),
+                    fork_info: Some(sample_fork_info()),
+                    duty: duty.clone(),
+                }))
+                .await
+                .expect_err("a bad request gets no partial signature");
+            assert_eq!(err.code(), code, "{requester_index} {duty:?}");
+        }
     }
 
     #[tokio::test]

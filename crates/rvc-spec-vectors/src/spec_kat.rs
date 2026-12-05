@@ -5,7 +5,7 @@
 //! # Provenance
 //!
 //! provenance-source: ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0
-//! provenance-generated: id=duty-signing-roots sha256=d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041
+//! provenance-generated: id=duty-signing-roots sha256=89e6ae077dcd001dab3889e612729774f44b2f14cf0c751e7c5fe3dbd31d75b3
 //! provenance-generated: id=gloas-signing-roots sha256=4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
 //! provenance-generated: id=progressive sha256=af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-generated: id=signing-roots sha256=ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
@@ -19,7 +19,7 @@
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_0/serialized.ssz_snappy sha256:cac01c86ff78e57ad395c9e3bf0d0dfbb3dd41640a009b2a0cb8dc95509b3b51
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_1/roots.yaml sha256:64150d0e41e95c1a47bf3e67cc36ff1cfb48077e05d6e3ed3e18f814d85a0a72
 //! provenance-input: crates/rvc-spec-vectors/tests/fixtures/tests/minimal/electra/ssz_static/AttestationData/ssz_random/case_1/serialized.ssz_snappy sha256:b9db39ec6d2d1add2c11d9ee7c24e98fd88ee3db80c81a0b2417416fabb2f608
-//! provenance-input: crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:d2e54e6648ba51be1a6c91c4c55869443660af226280e51b96db1cbcfce0b041
+//! provenance-input: crates/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:89e6ae077dcd001dab3889e612729774f44b2f14cf0c751e7c5fe3dbd31d75b3
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:4793b7ec18ad4040af55bb49a5f8929c1ea9aa3c8eb7f29065417eeb76567803
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/progressive/roots.yaml sha256:af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-input: crates/rvc-spec-vectors/vectors-generated/signing-roots/signing_roots.yaml sha256:ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
@@ -189,3 +189,15 @@ pub const KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT: &str =
 /// ContributionAndProof signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
 pub const KAT_DUTY_CONTRIBUTION_AND_PROOF_SIGNING_ROOT: &str =
     "eeaab43a040cc725098c92d34b2108bb75c94bf75e73a53d481c7ad2b505b99c";
+
+/// BeaconBlock signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const KAT_DUTY_BLOCK_SIGNING_ROOT: &str =
+    "b17bcecd4a6c7ab2cb4fa155a42ff0e53c8bacd0ce5038a18cb3bee7f0934f43";
+
+/// RandaoReveal signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const KAT_DUTY_RANDAO_REVEAL_SIGNING_ROOT: &str =
+    "46a8356f2fdc61f589e7221abc7d49d00862ad48c24411b0220a6ffdfe5e7f93";
+
+/// SyncAggregatorSelectionData signing root from `scripts/gen_signing_roots.py --duty-roots` (ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0).
+pub const KAT_DUTY_SYNC_SELECTION_SIGNING_ROOT: &str =
+    "ebceab88be2923b2153e01b1f11edd41fb3dc8ba2846c711f43d5a3ac204c9c2";

@@ -649,6 +649,7 @@ Sign hop. `signer.v2.sign_*` includes `sign_block_header` and `sign_root`
 | `signer.dvt.partial_sign_payload_attestation` |
 | `signer.dvt.partial_sign_block_header` |
 | `signer.dvt.partial_sign_root` |
+| `signer.dvt.partial_sign_typed_duty` |
 
 Background loop and tick spans (TRC-6b). The loop root is `parent: None`
 (not a child of `slot.process`); the tick `follows_from` that loop. Do not
