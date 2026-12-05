@@ -997,6 +997,23 @@ mod tests {
         assert!(matches!(result, Err(KeystoreError::InvalidJson(_))));
     }
 
+    #[test]
+    fn test_invalid_json_error_has_the_position_and_no_value() {
+        for field in ["crypto", "uuid", "version"] {
+            let mut json: serde_json::Value =
+                serde_json::from_str(EIP2335_SCRYPT_TEST_VECTOR).expect("json");
+            json[field] = "marker".into();
+            let err = Keystore::from_json(&json.to_string()).expect_err(field);
+
+            assert!(err.to_string().contains("wrong value at line 1 column "), "{field}: {err}");
+            assert!(!format!("{err} {err:?}").contains("marker"), "{field}: {err:?}");
+            assert!(std::error::Error::source(&err).is_none(), "{field}");
+        }
+
+        let err = Keystore::from_json("{\n  \"path\": marker").expect_err("syntax");
+        assert!(err.to_string().contains("syntax error at line 2 column "), "{err}");
+    }
+
     // Scrypt parameter validation tests
     #[test]
     fn test_scrypt_n_zero_returns_error() {

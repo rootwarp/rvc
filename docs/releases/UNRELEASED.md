@@ -449,6 +449,10 @@ rvc wrote some text of a beacon node to the logs without an escape. A node could
 
 The last error of the `rvc` process and the text of a panic have the same escape. The error and its causes are now on one line.
 
+## Keystores: the error for an invalid keystore has no value of the file
+
+The error for a keystore that is not valid JSON, or that has a wrong field, could quote a value of the keystore. The error now has the kind of the problem, the line and the column. This applies to keystore files, secrets from a provider and the Keymanager API import.
+
 ## Metrics: a name for nodes behind one host
 
 Beacon nodes that use one host and port with different paths share one `endpoint` or `bn` label. To give each node its own label, add a name to its URL: `http://proxy:5052/bn-a#geth` has the label `http://proxy:5052#geth`. A name has 1 to 32 letters, digits, `-` or `_`. rvc ignores any other name and logs a warning. rvc does not send the name to the node. At start, rvc logs a warning if nodes of `beacon_nodes` and `proposer_nodes` share a label. A label never contains a path, a query or credentials, and labels without a name do not change.

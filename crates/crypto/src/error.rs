@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use serde_json::error::Category;
 use thiserror::Error;
 
 /// Errors from a raw [`crate::Signer`] backend (local, remote, or composite).
@@ -80,8 +81,9 @@ pub enum BlsError {
 
 #[derive(Error, Debug)]
 pub enum KeystoreError {
+    /// The kind and the position of the problem. It has no value of the document.
     #[error("Invalid JSON format: {0}")]
-    InvalidJson(#[from] serde_json::Error),
+    InvalidJson(String),
 
     #[error("Unsupported keystore version: {0}")]
     UnsupportedVersion(u32),
@@ -131,6 +133,19 @@ pub enum KeystoreError {
     /// EIP-2335 processing. The reason is fixed text and never the password.
     #[error("Invalid password: {0}")]
     InvalidPassword(&'static str),
+}
+
+impl From<serde_json::Error> for KeystoreError {
+    /// Drops the text of `err`, because it can quote a value of the document.
+    fn from(err: serde_json::Error) -> Self {
+        let kind = match err.classify() {
+            Category::Data => "a field is missing or has a wrong value",
+            Category::Syntax => "syntax error",
+            Category::Eof => "unexpected end",
+            Category::Io => "read error",
+        };
+        Self::InvalidJson(format!("{kind} at line {} column {}", err.line(), err.column()))
+    }
 }
 
 #[derive(Error, Debug)]

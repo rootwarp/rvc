@@ -1478,9 +1478,8 @@ impl KeystoreManager for KeystoreManagerAdapter {
         }
         // Parse on the async side (~1 KB) so admission can read r/N without
         // occupying a blocking thread.
-        let keystore: Keystore = serde_json::from_str(keystore_json)
+        let keystore = Keystore::from_json(keystore_json)
             .map_err(|e| ImportKeystoreError::InvalidKeystore(e.to_string()))?;
-        keystore.validate().map_err(|e| ImportKeystoreError::InvalidKeystore(e.to_string()))?;
 
         // Async wait. A queued import holds no blocking thread.
         let admit = self

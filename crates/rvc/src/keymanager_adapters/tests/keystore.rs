@@ -1488,6 +1488,18 @@ async fn imported_keystore_loads_on_boot_and_is_listed() {
 }
 
 #[test]
+fn import_error_has_no_value_of_an_invalid_keystore() {
+    let dir = TempDir::new().unwrap();
+    let (adapter, _, _) =
+        test_keystore_adapter(dir.path().to_path_buf(), create_empty_composite_signer());
+    let err = block_on(adapter.import_keystore(r#"{"crypto":"marker"}"#, "password"))
+        .expect_err("crypto is not an object");
+    assert!(matches!(err, ImportKeystoreError::InvalidKeystore(_)), "{err:?}");
+    assert!(err.to_string().contains("at line 1 column "), "{err}");
+    assert!(!err.to_string().contains("marker"), "{err}");
+}
+
+#[test]
 fn import_rejects_a_bad_pubkey_field_and_writes_nothing() {
     use axum::extract::{Json, State};
     use keymanager_api::handlers::{import_keystores, AppState};

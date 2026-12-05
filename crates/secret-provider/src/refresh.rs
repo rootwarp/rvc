@@ -1148,8 +1148,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_decrypt_failure_is_skipped_and_retried_next_cycle() {
         let password = Zeroizing::new("not-logged-keystore-password".to_string());
-        let broken =
-            KeyMaterial::Keystore { keystore_json: "{".to_string(), password: password.clone() };
+        let keystore_json = r#"{"crypto":"not-logged-keystore-value"}"#.to_string();
+        let broken = KeyMaterial::Keystore {
+            keystore_json: keystore_json.clone(),
+            password: password.clone(),
+        };
         let err = crate::key_source_manager::convert_key_material("validator-7", broken)
             .expect_err("malformed keystore JSON");
         assert!(
@@ -1163,10 +1166,7 @@ mod tests {
                 name: "opaque-decrypt".to_string(),
                 keys: vec![(
                     SecretKeyEntry { id: "validator-7".to_string(), pubkey_hex: None },
-                    Ok(KeyMaterial::Keystore {
-                        keystore_json: "{".to_string(),
-                        password: password.clone(),
-                    }),
+                    Ok(KeyMaterial::Keystore { keystore_json, password: password.clone() }),
                 )],
                 list_error: None,
             },
@@ -1195,12 +1195,11 @@ mod tests {
             })
             .count();
         assert_eq!(warn_count, 2, "each failed decrypt warns once");
-        let secret = password.as_str();
         assert!(
             captured
                 .iter()
-                .all(|event| { event.fields.iter().all(|(_, value)| !value.contains(secret)) }),
-            "decrypt warn must not contain the keystore password"
+                .all(|event| event.fields.iter().all(|(_, value)| !value.contains("not-logged"))),
+            "decrypt warn must not contain the keystore password or a keystore value"
         );
     }
 
