@@ -805,3 +805,10 @@ The refresh task now adds a key to `rvc_secret_provider_keys_loaded` only after 
 `POST /eth/v1/remotekeys` and `DELETE /eth/v1/remotekeys` run at most two remote key imports and deletes at the same time, for all requests together (#1188). A request over the limit waits in async code, not on a thread of the blocking pool. Before, many concurrent requests during a slow keystore import could each hold a blocking thread while they waited for the key lock, and other users of the blocking pool, for example the slashing database, then waited for a free thread.
 
 The URL check of `POST /eth/v1/remotekeys` has a separate limit for its DNS lookups: at most two at the same time, and at most 5 s for a free lookup and its answer. After 5 s, the item is an `error` (`DNS resolution for <host> did not finish in 5s`). Before, a slow or unreachable DNS server could hold one blocking thread for each request until the resolver of the system gave up. A lookup that did not answer keeps its place in the limit until the resolver returns. Slow DNS does not delay `DELETE /eth/v1/remotekeys`.
+
+## Keymanager API: `DELETE /eth/v1/keystores` shares the limit of the remote key calls
+
+The membership snapshot, the signing-gate close and each keystore removal of `DELETE /eth/v1/keystores` now take a place in the limit of two blocking key-set calls of `POST` and `DELETE /eth/v1/remotekeys` (#1259). A request over the limit waits in async code, not on a thread of the blocking pool. Before, many concurrent DELETEs during a slow keystore import could each hold a blocking thread while they waited for the key lock.
+
+The end of the in-flight DELETE count does not wait for the key lock any more. Before, a DELETE that the client dropped started a blocking task with no limit to end its count. At a shutdown, the end of the count of a live DELETE could also wait on a runtime thread until a slow import released the key lock.
+

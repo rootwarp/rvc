@@ -709,146 +709,9 @@ async fn a_panicked_remote_key_call_is_an_error_item() {
 
 // --- Remote key calls share a limit of blocking threads (#1188) ---
 
-/// The default limit of remote-key calls on the blocking pool.
-const LIMIT: usize = 2;
-
-/// How long the test waits for a call over the limit to start. The correct
-/// code waits the full time. Without the limit, the calls over the limit
-/// start in much less time.
-const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Holds each import and delete in the adapter, as on a `TrackedKeys` lock
-/// that a keystore import holds, until the test opens the gate.
-#[derive(Default)]
-struct HeldRemoteKeyManager {
-    open: Mutex<bool>,
-    opened: parking_lot::Condvar,
-}
-
-impl HeldRemoteKeyManager {
-    fn hold(&self) {
-        let mut open = self.open.lock();
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        while !*open && !self.opened.wait_until(&mut open, deadline).timed_out() {}
-    }
-
-    fn open(&self) {
-        *self.open.lock() = true;
-        self.opened.notify_all();
-    }
-}
-
-impl RemoteKeyManager for HeldRemoteKeyManager {
-    fn list_remote_keys(&self) -> Vec<(Pubkey, String)> {
-        Vec::new()
-    }
-
-    fn has_remote_key(&self, _: &Pubkey) -> bool {
-        false
-    }
-
-    fn import_remote_key(&self, _: Pubkey, _: String) -> Result<(), ImportRemoteKeyError> {
-        self.hold();
-        Ok(())
-    }
-
-    fn delete_remote_key(&self, _: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
-        self.hold();
-        Ok(true)
-    }
-}
-
-#[derive(Default)]
-struct Running {
-    now: usize,
-    peak: usize,
-}
-
-/// Counts the remote-key calls that run on a blocking thread.
-///
-/// The blocking task of a call enters the span of its handler. On a
-/// current-thread runtime, each other enter of that span is on the test
-/// thread, where the handler future is polled. The blocking task exits the
-/// span before it releases its permit, so the exit of a call is counted
-/// before the next call can enter.
-struct BlockingCalls {
-    test_thread: std::thread::ThreadId,
-    running: Mutex<Running>,
-    changed: parking_lot::Condvar,
-}
-
-impl BlockingCalls {
-    /// Counts from now until the guard is dropped. Call it on the test
-    /// thread of a current-thread runtime.
-    fn install() -> (Arc<Self>, tracing::subscriber::DefaultGuard) {
-        use tracing_subscriber::layer::SubscriberExt;
-        let calls = Arc::new(Self {
-            test_thread: std::thread::current().id(),
-            running: Mutex::new(Running::default()),
-            changed: parking_lot::Condvar::new(),
-        });
-        let layer = CountLayer(Arc::clone(&calls));
-        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
-        (calls, guard)
-    }
-
-    fn is_blocking_call(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        matches!(metadata.name(), "keymanager.import_remote_keys" | "keymanager.delete_remote_keys")
-            && std::thread::current().id() != self.test_thread
-    }
-
-    fn change(&self, f: impl FnOnce(&mut Running)) {
-        let mut running = self.running.lock();
-        f(&mut running);
-        running.peak = running.peak.max(running.now);
-        self.changed.notify_all();
-    }
-
-    /// Waits until more than `count` calls run, or `limit` elapses. Returns
-    /// the number of calls that run. Blocks, so call it off the runtime.
-    fn wait_for_more_than(&self, count: usize, limit: std::time::Duration) -> usize {
-        let mut running = self.running.lock();
-        let deadline = std::time::Instant::now() + limit;
-        while running.now <= count && !self.changed.wait_until(&mut running, deadline).timed_out() {
-        }
-        running.now
-    }
-
-    fn peak(&self) -> usize {
-        self.running.lock().peak
-    }
-}
-
-struct CountLayer(Arc<BlockingCalls>);
-
-impl<S> tracing_subscriber::Layer<S> for CountLayer
-where
-    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-{
-    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if ctx.metadata(id).is_some_and(|m| self.0.is_blocking_call(m)) {
-            self.0.change(|r| r.now += 1);
-        }
-    }
-
-    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if ctx.metadata(id).is_some_and(|m| self.0.is_blocking_call(m)) {
-            self.0.change(|r| r.now -= 1);
-        }
-    }
-}
-
-/// Waits on the blocking pool, so that the runtime polls the handlers.
-async fn running_after(
-    calls: &Arc<BlockingCalls>,
-    count: usize,
-    limit: std::time::Duration,
-) -> usize {
-    let calls = Arc::clone(calls);
-    tokio::task::spawn_blocking(move || calls.wait_for_more_than(count, limit))
-        .await
-        .expect("test wait task")
-}
+/// The handler spans that the remote-key calls enter on the blocking pool.
+const REMOTE_KEY_SPANS: &[&str] =
+    &["keymanager.import_remote_keys", "keymanager.delete_remote_keys"];
 
 #[derive(Clone, Copy)]
 enum RemoteCall {
@@ -877,7 +740,7 @@ impl RemoteCall {
 /// wait until a call returns, and then each request completes.
 async fn assert_calls_stay_at_the_limit(requests: &[RemoteCall]) {
     assert!(requests.len() > LIMIT + 1, "the test needs requests over the limit");
-    let (calls, _guard) = BlockingCalls::install();
+    let (calls, _guard) = BlockingCalls::install(REMOTE_KEY_SPANS);
     let app = TestApp::new();
     let remote = Arc::new(HeldRemoteKeyManager::default());
     let state = remote_state(&app, remote.clone(), lifecycle(&app));
@@ -921,7 +784,7 @@ async fn remote_imports_and_deletes_share_one_limit() {
 /// its permit until it returns, so a new request waits.
 #[tokio::test(flavor = "current_thread")]
 async fn a_dropped_remote_key_request_keeps_its_permit_until_the_call_returns() {
-    let (calls, _guard) = BlockingCalls::install();
+    let (calls, _guard) = BlockingCalls::install(REMOTE_KEY_SPANS);
     let app = TestApp::new();
     let remote = Arc::new(HeldRemoteKeyManager::default());
     let state = remote_state(&app, remote.clone(), lifecycle(&app));

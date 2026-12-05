@@ -744,3 +744,189 @@ impl TestApp {
         BodyExt::collect(response.into_body()).await.unwrap().to_bytes()
     }
 }
+
+// --- Key-set calls on the blocking pool ---
+
+/// The default limit of key-set calls on the blocking pool.
+pub const LIMIT: usize = 2;
+
+/// How long the test waits for a call over the limit to start. The correct
+/// code waits the full time. Without the limit, the calls over the limit
+/// start in much less time.
+pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Bounds a hold so a broken test fails instead of hanging.
+const HOLD_GUARD: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct HoldState {
+    open: bool,
+    inside: usize,
+}
+
+/// Holds the calls of the test, as on a `TrackedKeys` lock that a keystore
+/// import holds, until the test opens it. Counts the calls that wait in it.
+#[derive(Default)]
+pub struct Hold {
+    state: Mutex<HoldState>,
+    changed: parking_lot::Condvar,
+}
+
+impl Hold {
+    /// Waits until the test opens the hold, at most [`HOLD_GUARD`].
+    pub fn hold(&self) {
+        let mut state = self.state.lock();
+        state.inside += 1;
+        self.changed.notify_all();
+        let deadline = std::time::Instant::now() + HOLD_GUARD;
+        while !state.open && !self.changed.wait_until(&mut state, deadline).timed_out() {}
+        state.inside -= 1;
+        self.changed.notify_all();
+    }
+
+    pub fn open(&self) {
+        self.state.lock().open = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `count` calls wait in the hold, or `limit` elapses.
+    /// Returns the number of calls that wait. Blocks, so call it off the
+    /// runtime.
+    pub fn wait_for_inside(&self, count: usize, limit: Duration) -> usize {
+        let mut state = self.state.lock();
+        let deadline = std::time::Instant::now() + limit;
+        while state.inside < count && !self.changed.wait_until(&mut state, deadline).timed_out() {}
+        state.inside
+    }
+}
+
+/// Holds each import and delete in the adapter, as on a `TrackedKeys` lock
+/// that a keystore import holds, until the test opens the gate.
+#[derive(Default)]
+pub struct HeldRemoteKeyManager(Hold);
+
+impl HeldRemoteKeyManager {
+    pub fn hold(&self) {
+        self.0.hold();
+    }
+
+    pub fn open(&self) {
+        self.0.open();
+    }
+}
+
+impl RemoteKeyManager for HeldRemoteKeyManager {
+    fn list_remote_keys(&self) -> Vec<(Pubkey, String)> {
+        Vec::new()
+    }
+
+    fn has_remote_key(&self, _: &Pubkey) -> bool {
+        false
+    }
+
+    fn import_remote_key(&self, _: Pubkey, _: String) -> Result<(), ImportRemoteKeyError> {
+        self.hold();
+        Ok(())
+    }
+
+    fn delete_remote_key(&self, _: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
+        self.hold();
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+pub struct Running {
+    now: usize,
+    peak: usize,
+}
+
+/// Counts the key-set calls that run on a blocking thread.
+///
+/// The blocking task of a call enters the span of its handler. On a
+/// current-thread runtime, each other enter of that span is on the test
+/// thread, where the handler future is polled. The blocking task exits the
+/// span before it releases its permit, so the exit of a call is counted
+/// before the next call can enter.
+pub struct BlockingCalls {
+    test_thread: std::thread::ThreadId,
+    spans: &'static [&'static str],
+    running: Mutex<Running>,
+    changed: parking_lot::Condvar,
+}
+
+impl BlockingCalls {
+    /// Counts the enters of the handler spans `spans` from now until the
+    /// guard is dropped. Call it on the test thread of a current-thread
+    /// runtime.
+    pub fn install(
+        spans: &'static [&'static str],
+    ) -> (Arc<Self>, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let calls = Arc::new(Self {
+            test_thread: std::thread::current().id(),
+            spans,
+            running: Mutex::new(Running::default()),
+            changed: parking_lot::Condvar::new(),
+        });
+        let layer = CountLayer(Arc::clone(&calls));
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        (calls, guard)
+    }
+
+    fn is_blocking_call(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        self.spans.contains(&metadata.name()) && std::thread::current().id() != self.test_thread
+    }
+
+    fn change(&self, f: impl FnOnce(&mut Running)) {
+        let mut running = self.running.lock();
+        f(&mut running);
+        running.peak = running.peak.max(running.now);
+        self.changed.notify_all();
+    }
+
+    /// Waits until more than `count` calls run, or `limit` elapses. Returns
+    /// the number of calls that run. Blocks, so call it off the runtime.
+    pub fn wait_for_more_than(&self, count: usize, limit: std::time::Duration) -> usize {
+        let mut running = self.running.lock();
+        let deadline = std::time::Instant::now() + limit;
+        while running.now <= count && !self.changed.wait_until(&mut running, deadline).timed_out() {
+        }
+        running.now
+    }
+
+    pub fn peak(&self) -> usize {
+        self.running.lock().peak
+    }
+}
+
+struct CountLayer(Arc<BlockingCalls>);
+
+impl<S> tracing_subscriber::Layer<S> for CountLayer
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if ctx.metadata(id).is_some_and(|m| self.0.is_blocking_call(m)) {
+            self.0.change(|r| r.now += 1);
+        }
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if ctx.metadata(id).is_some_and(|m| self.0.is_blocking_call(m)) {
+            self.0.change(|r| r.now -= 1);
+        }
+    }
+}
+
+/// Waits on the blocking pool, so that the runtime polls the handlers.
+pub async fn running_after(
+    calls: &Arc<BlockingCalls>,
+    count: usize,
+    limit: std::time::Duration,
+) -> usize {
+    let calls = Arc::clone(calls);
+    tokio::task::spawn_blocking(move || calls.wait_for_more_than(count, limit))
+        .await
+        .expect("test wait task")
+}

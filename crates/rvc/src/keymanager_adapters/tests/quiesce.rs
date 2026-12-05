@@ -20,8 +20,8 @@ use keymanager_api::error::ApiError;
 use keymanager_api::handlers::{delete_keystores, import_keystores, AppState};
 use keymanager_api::traits::{
     DeleteRemoteKeyError, DoppelgangerMonitor, ExportedInterchange, ImportRemoteKeyError,
-    KeystoreManager, Pubkey, RemoteKeyManager, SlashingProtection, SlashingProtectionError,
-    ValidatorConfigManager, ValidatorManager,
+    KeystoreManager, Pubkey, QuiesceError, RemoteKeyManager, SigningQuiesce, SlashingProtection,
+    SlashingProtectionError, ValidatorConfigManager, ValidatorManager,
 };
 use keymanager_api::types::{
     DeleteKeystoresRequest, DeleteKeystoresResponse, DeleteStatus, ImportKeystoresRequest,
@@ -1253,4 +1253,384 @@ async fn a_dropped_delete_ends_its_count_only_after_its_gate_close() {
     assert!(closed_before_end, "the in-flight count ended before the signing-gate close");
     assert!(h.registry.contains(&h.pk));
     assert!(h.adapter.has_key(&h.pk), "the aborted DELETE removed the keystore");
+}
+
+// --- The end of a DELETE count does not wait for tracked_keys (#1259) ---
+
+/// The end of a count runs on the thread that drops its last handle: an async
+/// worker, or the thread that shuts the runtime down. It must not wait for
+/// `tracked_keys`, which an import holds across its file writes. It ends the
+/// count of one membership snapshot, not all of them.
+#[test]
+fn end_delete_export_does_not_wait_for_tracked_keys() {
+    use std::sync::atomic::AtomicBool;
+
+    let h = build(Build {
+        doppelganger: false,
+        drain: Duration::from_secs(2),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = super::block_on(import_one(&h.state, &h.json, None));
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+    let first = h.adapter.membership_for_delete(&[h.pk]);
+    let second = h.adapter.membership_for_delete(&[h.pk]);
+    assert_eq!((first.as_slice(), second.as_slice()), ([h.pk].as_slice(), [h.pk].as_slice()));
+
+    let keys = Arc::clone(&h.adapter.tracked_keys);
+    let key_set = keys.lock();
+    let before = keys.contended();
+    let returned = Arc::new(AtomicBool::new(false));
+    let end = std::thread::spawn({
+        let adapter = Arc::clone(&h.adapter);
+        let returned = Arc::clone(&returned);
+        move || {
+            adapter.end_delete_export(&first);
+            returned.store(true, Ordering::SeqCst);
+        }
+    });
+    super::wait_until_blocked_or_returned(&keys, before, &returned);
+    let returned_under_lock = returned.load(Ordering::SeqCst);
+    drop(key_set);
+    end.join().expect("end thread");
+
+    assert!(returned_under_lock, "end_delete_export waited for tracked_keys");
+    assert_eq!(h.adapter.delete_inflight_count(&h.pk), 1, "one end must end one count");
+    h.adapter.end_delete_export(&second);
+    assert_eq!(h.adapter.delete_inflight_count(&h.pk), 0);
+}
+
+// --- Shutdown drops a live DELETE without waiting for tracked_keys (#1259) ---
+
+/// The shutdown grace of these tests. A shutdown that waits for
+/// `tracked_keys` takes as long as the holder keeps it (5 s).
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
+
+/// How much longer than its grace a shutdown can take on a loaded host.
+const SHUTDOWN_MARGIN: Duration = Duration::from_millis(1500);
+
+/// Where the live DELETE waits when the runtime shuts down.
+#[derive(Clone, Copy, Debug)]
+enum Suspended {
+    /// In `export_interchange`.
+    Export,
+    /// In `drain_for_delete`.
+    Drain,
+    /// In the wait for a call permit before the keystore removal.
+    RemovalPermit,
+}
+
+/// Each export waits until the test adds a permit to `open`.
+///
+/// When an export returns, it records the number of parked polls of the live
+/// DELETE (see [`ParkedPolls`]) in `returned_at`.
+struct HeldExport {
+    inner: Arc<dyn SlashingProtection>,
+    started: tokio::sync::Semaphore,
+    open: tokio::sync::Semaphore,
+    parked: Arc<ParkedPolls>,
+    returned_at: Mutex<Option<u64>>,
+}
+
+#[async_trait]
+impl SlashingProtection for HeldExport {
+    async fn import_interchange(&self, json: &str) -> Result<(), SlashingProtectionError> {
+        self.inner.import_interchange(json).await
+    }
+
+    async fn export_interchange(
+        &self,
+        pubkeys: &[Pubkey],
+    ) -> Result<ExportedInterchange, SlashingProtectionError> {
+        self.started.add_permits(1);
+        self.open.acquire().await.expect("the export gate stays open").forget();
+        let exported = self.inner.export_interchange(pubkeys).await;
+        *self.returned_at.lock().expect("returned_at") = Some(self.parked.count());
+        exported
+    }
+}
+
+/// Counts the polls of a task that end `Pending`: each one parks the task at
+/// an await.
+#[derive(Default)]
+struct ParkedPolls {
+    count: std::sync::atomic::AtomicU64,
+    changed: Notify,
+}
+
+impl ParkedPolls {
+    fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Waits until more than `after` polls parked the task, at most 5 s.
+    async fn wait_for_more_than(&self, after: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.count() > after {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the live DELETE did not park after its export");
+    }
+}
+
+/// Polls `inner` and counts each poll that ends `Pending` in `parked`.
+struct ParkProbe<F> {
+    inner: std::pin::Pin<Box<F>>,
+    parked: Arc<ParkedPolls>,
+}
+
+impl<F: std::future::Future> std::future::Future for ParkProbe<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let polled = self.inner.as_mut().poll(cx);
+        if polled.is_pending() {
+            self.parked.count.fetch_add(1, Ordering::SeqCst);
+            self.parked.changed.notify_waiters();
+        }
+        polled
+    }
+}
+
+/// The VC adapter. With `endless`, its drain never ends.
+struct EndlessDrain {
+    inner: Arc<SigningQuiesceAdapter>,
+    endless: bool,
+    started: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl SigningQuiesce for EndlessDrain {
+    async fn quiesce(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
+        self.inner.quiesce(pubkey, timeout).await
+    }
+
+    fn close(&self, pubkey: &Pubkey) {
+        self.inner.close(pubkey);
+    }
+
+    async fn drain(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
+        if !self.endless {
+            return self.inner.drain(pubkey, timeout).await;
+        }
+        self.started.add_permits(1);
+        std::future::pending().await
+    }
+}
+
+/// A live DELETE that holds an in-flight count, while an import holds
+/// `tracked_keys` and two DELETEs hold both call permits.
+struct LiveDelete {
+    h: Harness,
+    holder: Holder,
+}
+
+impl LiveDelete {
+    /// The in-flight count of the live DELETE.
+    fn count(&self) -> u32 {
+        self.h.adapter.delete_inflight_count(&self.h.pk)
+    }
+
+    /// Releases `tracked_keys`. Returns whether the holder kept it until now.
+    fn release(self) -> bool {
+        let (release, holder) = self.holder;
+        let _ = release.send(());
+        holder.join().expect("holder thread")
+    }
+}
+
+async fn suspend_a_live_delete(suspended: Suspended) -> LiveDelete {
+    let h = build(Build {
+        doppelganger: false,
+        drain: Duration::from_secs(30),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = import_one(&h.state, &h.json, None).await;
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+
+    let parked = Arc::new(ParkedPolls::default());
+    let export = Arc::new(HeldExport {
+        inner: Arc::clone(&h.state.slashing_protection),
+        started: tokio::sync::Semaphore::new(0),
+        open: tokio::sync::Semaphore::new(0),
+        parked: Arc::clone(&parked),
+        returned_at: Mutex::new(None),
+    });
+    let drain = Arc::new(EndlessDrain {
+        inner: Arc::clone(&h.quiesce),
+        endless: matches!(suspended, Suspended::Drain),
+        started: tokio::sync::Semaphore::new(0),
+    });
+    let lifecycle = DoppelgangerLifecycle::new(
+        Duration::ZERO,
+        Arc::clone(h.state.doppelganger.monitor()),
+        Arc::clone(&h.state.validator_manager),
+    )
+    .with_signing_quiesce(Arc::clone(&drain) as _, Duration::from_secs(30));
+    let state = Arc::new(AppState {
+        keystore_manager: Arc::clone(&h.state.keystore_manager),
+        slashing_protection: Arc::clone(&export) as _,
+        doppelganger: Arc::new(lifecycle),
+        validator_manager: Arc::clone(&h.state.validator_manager),
+        remote_key_manager: Arc::clone(&h.state.remote_key_manager),
+        config_manager: Arc::clone(&h.state.config_manager),
+        exit_manager: None,
+        allow_insecure_remote_signer: false,
+        attesting_enabled: Arc::clone(&h.state.attesting_enabled),
+        last_set_attesting_enabled: Mutex::new(None),
+        import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
+    });
+
+    let pk = h.pk;
+    tokio::spawn(ParkProbe {
+        inner: Box::pin({
+            let state = Arc::clone(&state);
+            async move { delete_one(&state, &pk).await }
+        }),
+        parked: Arc::clone(&parked),
+    });
+    let started = match suspended {
+        Suspended::Drain => &drain.started,
+        Suspended::Export | Suspended::RemovalPermit => &export.started,
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.acquire())
+        .await
+        .expect("the live DELETE was not suspended")
+        .expect("the semaphore stays open")
+        .forget();
+
+    let keys = Arc::clone(&h.adapter.tracked_keys);
+    let before = keys.contended();
+    let holder = hold_tracked_keys(Arc::clone(&keys));
+    for id in [0xa1u8, 0xa2] {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { delete_one(&state, &[id; 48]).await });
+    }
+    wait_contended(Arc::clone(&keys), before + 1).await;
+    if let Suspended::RemovalPermit = suspended {
+        // The two DELETEs hold both permits. After its export, the live
+        // DELETE runs no await before the permit of its removal, so its
+        // first park after the export is in that permit wait.
+        let contended = keys.contended();
+        export.open.add_permits(1);
+        let returned_at = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = parked.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if let Some(at) = *export.returned_at.lock().expect("returned_at") {
+                    return at;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the export of the live DELETE did not return");
+        parked.wait_for_more_than(returned_at).await;
+        assert_eq!(keys.contended(), contended, "the live DELETE did not wait for a permit");
+    }
+    let live = LiveDelete { h, holder };
+    assert_eq!(live.count(), 1, "the live DELETE holds no count");
+    live
+}
+
+/// The runtime flavors of the shutdown tests. `main` uses `MultiThread`:
+/// its workers drop the live tasks. A current-thread runtime drops them on
+/// the thread that shuts it down.
+#[derive(Clone, Copy, Debug)]
+enum Flavor {
+    MultiThread,
+    CurrentThread,
+}
+
+fn runtime(flavor: Flavor) -> tokio::runtime::Runtime {
+    match flavor {
+        Flavor::MultiThread => {
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+        }
+        Flavor::CurrentThread => tokio::runtime::Builder::new_current_thread().enable_all().build(),
+    }
+    .expect("runtime")
+}
+
+/// Runs `shut_down` on a watchdog thread. Returns how long it took, or `None`
+/// when it did not return in its grace plus the margin and 2 s more.
+fn time_on_watchdog(shut_down: impl FnOnce() + Send + 'static) -> Option<Duration> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        shut_down();
+        let _ = done_tx.send(start.elapsed());
+    });
+    done_rx.recv_timeout(SHUTDOWN_GRACE + SHUTDOWN_MARGIN + Duration::from_secs(2)).ok()
+}
+
+/// The shutdown returned in its grace plus the margin, and the count of the
+/// live DELETE ended before it returned: no thread waits for `tracked_keys`
+/// to end it.
+fn assert_shut_down_in_time(live: LiveDelete, elapsed: Option<Duration>, what: String) {
+    let count = live.count();
+    assert!(live.release(), "the import released tracked_keys before the test");
+    assert!(
+        elapsed.is_some_and(|elapsed| elapsed < SHUTDOWN_GRACE + SHUTDOWN_MARGIN),
+        "the shutdown with a live DELETE {what} took {elapsed:?}: it waited for tracked_keys"
+    );
+    assert_eq!(count, 0, "the count of the live DELETE {what} did not end at the shutdown");
+}
+
+/// `Runtime::shutdown_timeout` drops a live DELETE handler task. The end of
+/// its count does not wait for the `tracked_keys` that an import holds.
+fn assert_shutdown_drops_a_live_delete_in_time(flavor: Flavor, suspended: Suspended) {
+    let runtime = runtime(flavor);
+    let live = runtime.block_on(suspend_a_live_delete(suspended));
+
+    let elapsed = time_on_watchdog(move || runtime.shutdown_timeout(SHUTDOWN_GRACE));
+
+    assert_shut_down_in_time(live, elapsed, format!("in {suspended:?} on {flavor:?}"));
+}
+
+#[test]
+fn shutdown_drops_a_delete_suspended_in_its_export_in_time() {
+    assert_shutdown_drops_a_live_delete_in_time(Flavor::MultiThread, Suspended::Export);
+    assert_shutdown_drops_a_live_delete_in_time(Flavor::CurrentThread, Suspended::Export);
+}
+
+#[test]
+fn shutdown_drops_a_delete_suspended_in_its_drain_in_time() {
+    assert_shutdown_drops_a_live_delete_in_time(Flavor::MultiThread, Suspended::Drain);
+    assert_shutdown_drops_a_live_delete_in_time(Flavor::CurrentThread, Suspended::Drain);
+}
+
+#[test]
+fn shutdown_drops_a_delete_waiting_for_a_removal_permit_in_time() {
+    assert_shutdown_drops_a_live_delete_in_time(Flavor::MultiThread, Suspended::RemovalPermit);
+    assert_shutdown_drops_a_live_delete_in_time(Flavor::CurrentThread, Suspended::RemovalPermit);
+}
+
+/// `block_on_then_shutdown_within` on the runtime of `main` returns in its
+/// grace while a live DELETE waits in its export and an import holds
+/// `tracked_keys`. The setup runs before the timed shutdown.
+#[test]
+fn block_on_then_shutdown_returns_in_time_with_a_live_delete() {
+    let runtime = runtime(Flavor::MultiThread);
+    let live = runtime.block_on(suspend_a_live_delete(Suspended::Export));
+
+    let elapsed = time_on_watchdog(move || {
+        crate::startup::block_on_then_shutdown_within(runtime, async {}, SHUTDOWN_GRACE);
+    });
+
+    assert_shut_down_in_time(live, elapsed, "in its export".into());
 }

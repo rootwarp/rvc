@@ -131,6 +131,12 @@ pub trait KeystoreManager: Send + Sync {
 
     /// Drop the in-flight count installed by [`Self::membership_for_delete`]
     /// for `members`.
+    ///
+    /// DELETE calls it on the thread that drops the count: an async worker, a
+    /// blocking thread, or the thread that shuts the runtime down, outside a
+    /// runtime. It must not wait for a lock that a blocking call can hold for
+    /// a long time, for example the lock that an import holds across its file
+    /// writes.
     fn end_delete_export(&self, _members: &[Pubkey]) {}
 }
 

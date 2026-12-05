@@ -58,31 +58,40 @@ pub struct AppState {
     /// from CPU-grinding the host on the keystore decrypt path.
     pub import_keystores_rate:
         Mutex<HashMap<[u8; 32], std::collections::VecDeque<tokio::time::Instant>>>,
-    /// The limits of the blocking work of `POST` and `DELETE /eth/v1/remotekeys`.
+    /// The limits of the blocking work of `POST` and `DELETE /eth/v1/remotekeys`
+    /// and of `DELETE /eth/v1/keystores`.
     pub remote_key_limits: RemoteKeyLimits,
 }
 
-/// The limits of the blocking work of `/eth/v1/remotekeys`.
+/// The limits of the blocking work of `/eth/v1/remotekeys` and of
+/// `DELETE /eth/v1/keystores`.
 ///
-/// The two limits are separate, so slow DNS cannot stall a remote key delete.
+/// The two limits are separate, so slow DNS cannot stall a remote key delete
+/// or a keystore delete.
 #[derive(Debug, Default)]
 pub struct RemoteKeyLimits {
-    /// The remote key imports and deletes.
+    /// The remote key imports and deletes, and the key-set calls of a
+    /// keystore delete.
     pub calls: RemoteKeyCallLimit,
     /// The DNS lookups of the URL check of `POST /eth/v1/remotekeys`.
     pub dns: url_validator::DnsLookupLimit,
 }
 
-/// How many calls of `POST` and `DELETE /eth/v1/remotekeys` run on the
-/// blocking pool at the same time.
+/// How many key-set calls of `POST` and `DELETE /eth/v1/remotekeys` and
+/// `DELETE /eth/v1/keystores` run on the blocking pool at the same time.
 ///
 /// Each call can wait for the `TrackedKeys` lock while a keystore import holds
 /// it. The default keystore import KDF budget also runs two derivations at a
 /// time.
 pub const REMOTE_KEY_CALL_CONCURRENCY: usize = 2;
 
-/// The limit of the blocking remote-key calls, shared by `POST` and `DELETE
-/// /eth/v1/remotekeys`.
+/// The limit of the blocking key-set calls, shared by `POST` and `DELETE
+/// /eth/v1/remotekeys` and by the membership snapshot, the signing-gate
+/// close and each keystore removal of `DELETE /eth/v1/keystores`.
+///
+/// All these calls wait for the same `TrackedKeys` lock, so they share one
+/// limit. A request takes the permit before that lock and before `state_lock`,
+/// and never waits for a permit while it holds one of them.
 ///
 /// A request waits for a permit in async code, before it starts a blocking
 /// task. The permit moves into the blocking task and is released after the
@@ -262,8 +271,11 @@ pub async fn import_keystores(
 /// for the pubkeys of one DELETE request.
 ///
 /// The last drop calls [`KeystoreManager::end_delete_export`] on the thread
-/// that drops it. That call takes the `TrackedKeys` lock, so only the
-/// blocking pool drops the last clone.
+/// that drops it: an async worker, a blocking thread, or the thread that shuts
+/// the runtime down. That call does not wait for a long lock, so the count
+/// ends exactly once, at once, in each path, also when the handler is dropped
+/// at an await. Each blocking task of the DELETE holds a clone, so the count
+/// ends after the last task ends.
 struct DeleteExportCount {
     keys: Arc<dyn KeystoreManager>,
     members: Vec<Pubkey>,
@@ -272,51 +284,6 @@ struct DeleteExportCount {
 impl Drop for DeleteExportCount {
     fn drop(&mut self) {
         self.keys.end_delete_export(&self.members);
-    }
-}
-
-/// The handler's handle on a [`DeleteExportCount`].
-///
-/// [`Self::end`] drops the count on the blocking pool before the handler
-/// returns. A drop without `end` (the handler is dropped at an await) gives
-/// the count to the blocking pool. Each blocking task of the DELETE holds a
-/// clone, so the count ends after the last task ends.
-struct DeleteExportGuard(Option<Arc<DeleteExportCount>>);
-
-impl DeleteExportGuard {
-    fn new(keys: Arc<dyn KeystoreManager>, members: Vec<Pubkey>) -> Self {
-        Self(Some(Arc::new(DeleteExportCount { keys, members })))
-    }
-
-    fn count(&self) -> Arc<DeleteExportCount> {
-        Arc::clone(self.0.as_ref().expect("the count lives until end"))
-    }
-
-    fn members(&self) -> &[Pubkey] {
-        &self.0.as_ref().expect("the count lives until end").members
-    }
-
-    async fn end(mut self) {
-        let count = self.0.take();
-        if let Err(e) = run_key_set_call(move || drop(count)).await {
-            error!(
-                task_id = %e.id(),
-                kind = join_kind(&e),
-                "keystore delete export end task did not finish"
-            );
-        }
-    }
-}
-
-impl Drop for DeleteExportGuard {
-    fn drop(&mut self) {
-        let Some(count) = self.0.take() else { return };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn_blocking(move || drop(count));
-            }
-            Err(_) => drop(count),
-        }
     }
 }
 
@@ -349,7 +316,8 @@ async fn delete_keystores_inner(
     // signs it through the gRPC signer, so it is refused untouched (#1233).
     //
     // Each call that can wait for the `TrackedKeys` lock runs on the blocking
-    // pool: an import holds that lock across its file writes and fsyncs.
+    // pool, under a permit of the key-set call limit: an import holds that
+    // lock across its file writes and fsyncs.
     let parsed: Vec<Result<Pubkey, String>> =
         request.pubkeys.iter().map(|s| parse_pubkey(s)).collect();
     let candidates: Vec<Pubkey> = parsed.iter().filter_map(|r| r.as_ref().ok().copied()).collect();
@@ -359,14 +327,14 @@ async fn delete_keystores_inner(
         .filter(|pubkey| !state.remote_key_manager.has_grpc_remote_key(pubkey))
         .copied()
         .collect();
-    // The guard is made in the task, right after the count is taken, so a
-    // dropped handler or a panic in `begin_delete_export` cannot lose the count.
-    let export_guard = run_key_set_call(move || {
+    // The count is made in the task, right after it is taken, so a dropped
+    // handler or a panic in `begin_delete_export` cannot lose it.
+    let export_count = run_key_set_call(&state.remote_key_limits.calls, move || {
         let keys = &call_state.keystore_manager;
         let members = keys.membership_for_delete(&call_candidates);
-        let guard = DeleteExportGuard::new(Arc::clone(keys), members);
-        keys.begin_delete_export(guard.members());
-        guard
+        let count = Arc::new(DeleteExportCount { keys: Arc::clone(keys), members });
+        keys.begin_delete_export(&count.members);
+        count
     })
     .await
     .map_err(|e| {
@@ -378,10 +346,7 @@ async fn delete_keystores_inner(
         ApiError::Internal("keystore delete failed; no keystores deleted".into())
     })?;
 
-    let result =
-        delete_exported_keystores(&state, &request, &parsed, &candidates, &export_guard).await;
-    export_guard.end().await;
-    result
+    delete_exported_keystores(&state, &request, &parsed, &candidates, &export_count).await
 }
 
 /// The part of `DELETE /eth/v1/keystores` after the membership snapshot.
@@ -390,9 +355,9 @@ async fn delete_exported_keystores(
     request: &DeleteKeystoresRequest,
     parsed: &[Result<Pubkey, String>],
     candidates: &[Pubkey],
-    export_guard: &DeleteExportGuard,
+    export_count: &Arc<DeleteExportCount>,
 ) -> Result<Json<DeleteKeystoresResponse>, ApiError> {
-    let existing_keys = export_guard.members();
+    let existing_keys = export_count.members.as_slice();
 
     // Disable, then close the signing gate, then drain, then export, then
     // delete. Disable goes through `ValidatorManager::set_validator_enabled`
@@ -405,8 +370,8 @@ async fn delete_exported_keystores(
     // not that non-slashable duties are idle. A drain timeout aborts before
     // export: nothing is migrated and nothing is deleted.
     let call_state = Arc::clone(state);
-    let count = export_guard.count();
-    let disabled = run_key_set_call(move || {
+    let count = Arc::clone(export_count);
+    let disabled = run_key_set_call(&state.remote_key_limits.calls, move || {
         let members = &count.members;
         for (at, pubkey) in members.iter().enumerate() {
             if let Err(e) = call_state.doppelganger.disable_for_delete(pubkey) {
@@ -574,31 +539,32 @@ async fn delete_exported_keystores(
                 // fsyncs before `finish_delete` takes `state_lock`. It runs on
                 // the blocking pool, to its end when the handler is dropped.
                 let call_state = Arc::clone(state);
-                let call_guard = export_guard.count();
+                let call_guard = Arc::clone(export_count);
                 let key = *pubkey;
-                let (config, delete_result) = run_key_set_call(move || {
-                    let members = &call_guard.members;
-                    let mut config = ConfigRemoval::NotAttempted;
-                    let deleted = call_state.keystore_manager.delete_exported_keystore_then(
-                        &key,
-                        members,
-                        &mut |result| {
-                            config = call_state.doppelganger.finish_delete(
-                                &key,
-                                ImportKind::Local,
-                                keystore_delete_touch(result),
-                            );
-                        },
-                    );
-                    (config, deleted)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    (
-                        ConfigRemoval::NotAttempted,
-                        Err(DeleteKeystoreError::Io(task_failure("keystore delete", &e))),
-                    )
-                });
+                let (config, delete_result) =
+                    run_key_set_call(&state.remote_key_limits.calls, move || {
+                        let members = &call_guard.members;
+                        let mut config = ConfigRemoval::NotAttempted;
+                        let deleted = call_state.keystore_manager.delete_exported_keystore_then(
+                            &key,
+                            members,
+                            &mut |result| {
+                                config = call_state.doppelganger.finish_delete(
+                                    &key,
+                                    ImportKind::Local,
+                                    keystore_delete_touch(result),
+                                );
+                            },
+                        );
+                        (config, deleted)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            ConfigRemoval::NotAttempted,
+                            Err(DeleteKeystoreError::Io(task_failure("keystore delete", &e))),
+                        )
+                    });
 
                 match delete_result {
                     Ok(present) => {
@@ -738,7 +704,7 @@ async fn import_remote_keys_inner(
                 // disconnect cannot skip `on_import` after the key is added.
                 let call_state = Arc::clone(&state);
                 let url = key_import.url.clone();
-                let imported = run_remote_key_call(&state.remote_key_limits.calls, move || {
+                let imported = run_key_set_call(&state.remote_key_limits.calls, move || {
                     call_state
                         .remote_key_manager
                         .import_remote_key(pubkey, url)
@@ -833,27 +799,19 @@ async fn delete_remote_keys_inner(
                 // teardown. It waits for `TrackedKeys` before `finish_delete`
                 // takes `state_lock`.
                 let call_state = Arc::clone(&state);
-                let delete_result =
-                    run_remote_key_call(&state.remote_key_limits.calls, move || {
-                        call_state.remote_key_manager.delete_remote_key_then(
-                            &pubkey,
-                            &mut |result| {
-                                let touch = match result {
-                                    Ok(true) => ConfigTouch::Apply { keystore_present: true },
-                                    Ok(false) | Err(_) => ConfigTouch::Skip,
-                                };
-                                call_state.doppelganger.finish_delete(
-                                    &pubkey,
-                                    ImportKind::Remote,
-                                    touch,
-                                );
-                            },
-                        )
+                let delete_result = run_key_set_call(&state.remote_key_limits.calls, move || {
+                    call_state.remote_key_manager.delete_remote_key_then(&pubkey, &mut |result| {
+                        let touch = match result {
+                            Ok(true) => ConfigTouch::Apply { keystore_present: true },
+                            Ok(false) | Err(_) => ConfigTouch::Skip,
+                        };
+                        call_state.doppelganger.finish_delete(&pubkey, ImportKind::Remote, touch);
                     })
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(DeleteRemoteKeyError::Backend(task_failure("remote key delete", &e)))
-                    });
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(DeleteRemoteKeyError::Backend(task_failure("remote key delete", &e)))
+                });
                 match delete_result {
                     Ok(true) => {
                         warn!(
@@ -1201,45 +1159,31 @@ fn keystore_delete_touch(result: &Result<bool, DeleteKeystoreError>) -> ConfigTo
     }
 }
 
-/// Run a key-set call on the blocking pool, in the caller's span.
+/// Run a key-set call on the blocking pool, in the caller's span, under a
+/// permit of `limit`.
 ///
 /// The keystore and remote adapters take the `TrackedKeys` lock, which a
-/// keystore import holds across its secret and keystore writes. The call runs
-/// to its end when the handler is dropped.
+/// keystore import holds across its secret and keystore writes. The wait for
+/// the permit is async, so a request over the limit holds no blocking thread.
+/// No lock is held while it waits. The blocking task owns the permit until the
+/// call and its span exit have ended. The call runs to its end when the
+/// handler is dropped, and a dropped handler does not release the permit
+/// earlier.
 async fn run_key_set_call<T: Send + 'static>(
-    call: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    run_key_set_call_holding((), call).await
-}
-
-/// [`run_key_set_call`] that drops `held` after the call and its span exit.
-async fn run_key_set_call_holding<T: Send + 'static, H: Send + 'static>(
-    held: H,
-    call: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
-        let out = span.in_scope(call);
-        drop(held);
-        out
-    })
-    .await
-}
-
-/// [`run_key_set_call`] under a permit of `limit`.
-///
-/// The wait for the permit is async, so a request over the limit holds no
-/// blocking thread. The blocking task owns the permit until the call and its
-/// span exit have ended.
-async fn run_remote_key_call<T: Send + 'static>(
     limit: &RemoteKeyCallLimit,
     call: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     let permit = Arc::clone(&limit.0)
         .acquire_owned()
         .await
-        .expect("the remote key call semaphore is never closed");
-    run_key_set_call_holding(permit, call).await
+        .expect("the key-set call semaphore is never closed");
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let out = span.in_scope(call);
+        drop(permit);
+        out
+    })
+    .await
 }
 
 /// `"<what> task <id> <kind>"` for a blocking task that did not finish, where

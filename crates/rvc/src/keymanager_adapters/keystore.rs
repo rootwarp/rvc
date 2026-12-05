@@ -87,7 +87,12 @@ pub struct KeystoreManagerAdapter {
     after_secret_before_keystore: TestHookSlot,
     /// Import KDF admission (RR2-09/10). Decrypt runs only after [`KdfBudget::admit`].
     kdf_budget: Arc<KdfBudget>,
-    /// In-flight DELETE counts. Touched only while `tracked_keys` is held.
+    /// In-flight DELETE counts. An increment and each read that decides an
+    /// import run under `tracked_keys`. A decrement does not take
+    /// `tracked_keys`: it can only lower a count, so a count that an import
+    /// reads as 0 under `tracked_keys` stays 0 until the import releases it.
+    /// Each holder keeps this lock for a few map operations and takes no other
+    /// lock under it.
     ///
     /// `per_key` counts the pubkeys in the [`KeystoreManager::membership_for_delete`]
     /// snapshots that have not yet been ended. [`KeystoreManager::end_delete_export`]
@@ -270,6 +275,12 @@ impl KeystoreManagerAdapter {
     #[cfg(test)]
     pub(crate) fn set_after_membership_scan_hook(&self, hook: TestHook) {
         *self.after_membership_scan.lock() = Some(hook);
+    }
+
+    /// The in-flight DELETE count of `pubkey`.
+    #[cfg(test)]
+    pub(crate) fn delete_inflight_count(&self, pubkey: &Pubkey) -> u32 {
+        self.delete_inflight.lock().per_key.get(pubkey).copied().unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -1707,8 +1718,10 @@ impl KeystoreManager for KeystoreManagerAdapter {
         // after one `end_delete_export` and block re-import.
     }
 
+    /// Does not take `tracked_keys`, which an import holds across its file
+    /// writes. The end runs on the thread that drops the count: an async
+    /// worker, or the thread that shuts the runtime down.
     fn end_delete_export(&self, members: &[Pubkey]) {
-        let _keys = self.tracked_keys.lock();
         let mut inflight = self.delete_inflight.lock();
         for pubkey in members {
             let next = inflight.per_key.get(pubkey).copied().unwrap_or(0).saturating_sub(1);

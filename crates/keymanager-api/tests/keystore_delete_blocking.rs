@@ -1,10 +1,13 @@
 //! `DELETE /eth/v1/keystores` waits for the key lock off the async worker.
 //!
 //! The VC adapters take the `TrackedKeys` lock in `membership_for_delete`,
-//! the quiesce gate close, `delete_exported_keystore` and `end_delete_export`.
-//! A keystore import holds that lock across its file writes and fsyncs. The
-//! doubles here wait in one of these calls, as on that lock, until the test
-//! releases it.
+//! the quiesce gate close and `delete_exported_keystore`. A keystore import
+//! holds that lock across its file writes and fsyncs. The doubles here wait in
+//! one of these calls, as on that lock, until the test releases it. These
+//! calls share one limit with the remote-key calls (#1259).
+//!
+//! `end_delete_export` does not take that lock. The count of a DELETE ends on
+//! the thread that drops its last handle.
 
 mod common;
 
@@ -18,13 +21,16 @@ use axum::Json;
 use common::*;
 use parking_lot::Mutex;
 use rvc_keymanager_api::error::ApiError;
-use rvc_keymanager_api::handlers::{delete_keystores, AppState};
+use rvc_keymanager_api::handlers::{delete_keystores, import_remote_keys, AppState};
 use rvc_keymanager_api::lifecycle::ConfigTouch;
 use rvc_keymanager_api::traits::{
     DeleteKeystoreError, ExportedInterchange, ImportKeystoreError, KeystoreManager, Pubkey,
     QuiesceError, SigningQuiesce, SlashingProtection, SlashingProtectionError, ValidatorManager,
 };
-use rvc_keymanager_api::types::{DeleteKeystoresRequest, DeleteKeystoresResponse, DeleteStatus};
+use rvc_keymanager_api::types::{
+    DeleteKeystoresRequest, DeleteKeystoresResponse, DeleteStatus, ImportRemoteKeyStatus,
+    ImportRemoteKeysRequest, RemoteKeyImport,
+};
 use rvc_keymanager_api::{DoppelgangerLifecycle, ImportKind};
 use tokio::sync::Notify;
 
@@ -36,7 +42,6 @@ const HANG_GUARD: Duration = Duration::from_secs(5);
 enum Wait {
     Membership,
     Delete,
-    End,
     Close,
     Nothing,
 }
@@ -144,7 +149,6 @@ impl KeystoreManager for GatedKeystoreManager {
     }
 
     fn end_delete_export(&self, members: &[Pubkey]) {
-        self.wait_if(Wait::End);
         let _ = self.ended.lock().send(members.to_vec());
     }
 }
@@ -361,11 +365,6 @@ async fn keystore_delete_waits_off_the_async_worker() {
     assert_delete_waits_off_the_async_worker(Wait::Delete).await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn keystore_delete_export_end_waits_off_the_async_worker() {
-    assert_delete_waits_off_the_async_worker(Wait::End).await;
-}
-
 /// A disable that was not persisted closes the signing gate of the key. The
 /// close waits off the async worker, and the DELETE still fails.
 #[tokio::test(flavor = "current_thread")]
@@ -422,6 +421,7 @@ async fn keystore_delete_result_and_export_are_unchanged() {
         Some(vec![test_pubkey(1)]),
         "the count did not end before the response"
     );
+    assert_eq!(h.ended_now(), None, "the count ended twice");
 }
 
 /// A client disconnect drops the handler while the delete waits. The delete
@@ -443,29 +443,6 @@ async fn a_dropped_keystore_delete_still_finishes_its_teardown() {
 
     assert_eq!(h.gate.releases(), [true]);
     h.assert_deleted();
-}
-
-/// A client disconnect drops the handler during the export, when the handler
-/// holds the only handle on the in-flight count. The count ends off the async
-/// worker.
-#[tokio::test(flavor = "current_thread")]
-async fn a_dropped_keystore_delete_ends_its_count_off_the_async_worker() {
-    let export = Arc::new(StalledExport { started: Notify::new() });
-    let h = Harness::new(Setup {
-        slashing: Some(Arc::clone(&export) as _),
-        ..Setup::waiting_in(Wait::End)
-    });
-
-    let delete = h.delete();
-    export.started.notified().await;
-    delete.abort();
-    assert!(delete.await.expect_err("the handler was aborted").is_cancelled());
-    h.gate.wait_for_entry().await;
-    h.gate.release();
-
-    assert_eq!(h.wait_for_end().await, [test_pubkey(1)]);
-    assert_eq!(h.gate.releases(), [true], "the dropped handler ended the count on the worker");
-    assert_eq!(*h.keystores.keys.lock(), [test_pubkey(1)], "a keystore was deleted");
 }
 
 /// `fmt` output buffer for a thread-local subscriber.
@@ -569,4 +546,469 @@ async fn a_panicked_begin_delete_export_still_ends_the_count() {
     );
     assert_eq!(*h.keystores.keys.lock(), [test_pubkey(1)], "a keystore was deleted");
     assert_eq!(*h.app.validator_manager.validators.lock(), [(test_pubkey(1), true)]);
+}
+
+// --- The key-set calls of a DELETE share one limit with the remote keys (#1259) ---
+
+/// The handler spans whose blocking calls take a permit of the shared limit.
+const KEY_SET_SPANS: &[&str] = &[
+    "keymanager.delete_keystores",
+    "keymanager.import_remote_keys",
+    "keymanager.delete_remote_keys",
+];
+
+/// A step of a keystore DELETE that runs on the blocking pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Step {
+    Membership,
+    Close,
+    Removal,
+}
+
+/// The holds of the steps, per key. The step of a key with no hold does not
+/// wait.
+#[derive(Default)]
+struct Holds(Mutex<std::collections::HashMap<(Step, Pubkey), Arc<Hold>>>);
+
+impl Holds {
+    /// One hold for `step` of each key of `ids`.
+    fn add(&self, step: Step, ids: impl IntoIterator<Item = u8>) -> Arc<Hold> {
+        let hold = Arc::new(Hold::default());
+        let mut holds = self.0.lock();
+        for id in ids {
+            holds.insert((step, test_pubkey(id)), Arc::clone(&hold));
+        }
+        hold
+    }
+
+    fn wait(&self, step: Step, pubkey: &Pubkey) {
+        let hold = self.0.lock().get(&(step, *pubkey)).cloned();
+        if let Some(hold) = hold {
+            hold.hold();
+        }
+    }
+}
+
+/// Holds keys `1..=n`. Records each membership snapshot, and each count end
+/// with the thread that ran it.
+struct HeldKeys {
+    keys: Mutex<Vec<Pubkey>>,
+    holds: Arc<Holds>,
+    snapshots: Mutex<Vec<Vec<Pubkey>>>,
+    ends: Mutex<Vec<(Vec<Pubkey>, std::thread::ThreadId)>>,
+}
+
+impl HeldKeys {
+    fn snapshot_of(&self, id: u8) -> bool {
+        self.snapshots.lock().iter().any(|members| members.contains(&test_pubkey(id)))
+    }
+
+    /// The thread of each count end of key `id`.
+    fn ends_of(&self, id: u8) -> Vec<std::thread::ThreadId> {
+        let pubkey = test_pubkey(id);
+        self.ends
+            .lock()
+            .iter()
+            .filter(|(members, _)| members.contains(&pubkey))
+            .map(|(_, thread)| *thread)
+            .collect()
+    }
+
+    fn has(&self, id: u8) -> bool {
+        self.keys.lock().contains(&test_pubkey(id))
+    }
+}
+
+#[async_trait]
+impl KeystoreManager for HeldKeys {
+    fn list_keys(&self) -> Vec<Pubkey> {
+        self.keys.lock().clone()
+    }
+
+    fn has_key(&self, pubkey: &Pubkey) -> bool {
+        self.keys.lock().contains(pubkey)
+    }
+
+    async fn import_keystore(&self, _: &str, _: &str) -> Result<Pubkey, ImportKeystoreError> {
+        Err(ImportKeystoreError::Io("not used".into()))
+    }
+
+    fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
+        self.holds.wait(Step::Removal, pubkey);
+        let mut keys = self.keys.lock();
+        let present = keys.contains(pubkey);
+        keys.retain(|key| key != pubkey);
+        Ok(present)
+    }
+
+    fn membership_for_delete(&self, candidates: &[Pubkey]) -> Vec<Pubkey> {
+        for pubkey in candidates {
+            self.holds.wait(Step::Membership, pubkey);
+        }
+        let keys = self.keys.lock();
+        let members: Vec<Pubkey> =
+            candidates.iter().copied().filter(|pubkey| keys.contains(pubkey)).collect();
+        self.snapshots.lock().push(members.clone());
+        members
+    }
+
+    fn end_delete_export(&self, members: &[Pubkey]) {
+        self.ends.lock().push((members.to_vec(), std::thread::current().id()));
+    }
+}
+
+/// The gate close of a key waits on its hold. The drain of `endless_drain`
+/// never ends.
+struct HeldGate {
+    holds: Arc<Holds>,
+    closed: Mutex<Vec<Pubkey>>,
+    endless_drain: Option<Pubkey>,
+    drain_started: Notify,
+}
+
+#[async_trait]
+impl SigningQuiesce for HeldGate {
+    async fn quiesce(&self, _: &Pubkey, _: Duration) -> Result<(), QuiesceError> {
+        Ok(())
+    }
+
+    fn close(&self, pubkey: &Pubkey) {
+        self.holds.wait(Step::Close, pubkey);
+        self.closed.lock().push(*pubkey);
+    }
+
+    async fn drain(&self, pubkey: &Pubkey, _: Duration) -> Result<(), QuiesceError> {
+        if self.endless_drain != Some(*pubkey) {
+            return Ok(());
+        }
+        self.drain_started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[derive(Default)]
+struct LimitedSetup {
+    /// The key whose drain never ends.
+    endless_drain: Option<u8>,
+    /// The export never ends.
+    stalled_export: Option<Arc<StalledExport>>,
+}
+
+/// Keystore DELETEs and remote key imports on one state with the default
+/// limit.
+struct Limited {
+    keys: Arc<HeldKeys>,
+    holds: Arc<Holds>,
+    gate: Arc<HeldGate>,
+    remote: Arc<HeldRemoteKeyManager>,
+    state: Arc<AppState>,
+    _app: TestApp,
+}
+
+impl Limited {
+    fn new(loaded: u8, setup: LimitedSetup) -> Self {
+        let app = TestApp::new();
+        let holds = Arc::new(Holds::default());
+        let ids = 1..=loaded;
+        for id in ids.clone() {
+            app.validator_manager.validators.lock().push((test_pubkey(id), true));
+        }
+        let keys = Arc::new(HeldKeys {
+            keys: Mutex::new(ids.map(test_pubkey).collect()),
+            holds: Arc::clone(&holds),
+            snapshots: Mutex::new(Vec::new()),
+            ends: Mutex::new(Vec::new()),
+        });
+        let gate = Arc::new(HeldGate {
+            holds: Arc::clone(&holds),
+            closed: Mutex::new(Vec::new()),
+            endless_drain: setup.endless_drain.map(test_pubkey),
+            drain_started: Notify::new(),
+        });
+        let remote = Arc::new(HeldRemoteKeyManager::default());
+        let doppelganger = DoppelgangerLifecycle::new(
+            Duration::ZERO,
+            app.doppelganger_monitor.clone(),
+            app.validator_manager.clone(),
+        )
+        .with_signing_quiesce(Arc::clone(&gate) as _, Duration::from_secs(1));
+        let slashing_protection: Arc<dyn SlashingProtection> = match setup.stalled_export {
+            Some(export) => export,
+            None => app.slashing_protection.clone(),
+        };
+        let state = Arc::new(AppState {
+            keystore_manager: keys.clone(),
+            slashing_protection,
+            validator_manager: app.validator_manager.clone(),
+            doppelganger: Arc::new(doppelganger),
+            remote_key_manager: remote.clone(),
+            config_manager: app.config_manager.clone(),
+            exit_manager: None,
+            allow_insecure_remote_signer: true,
+            attesting_enabled: app.attesting_enabled.clone(),
+            last_set_attesting_enabled: std::sync::Mutex::new(None),
+            import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+            remote_key_limits: Default::default(),
+        });
+        Self { keys, holds, gate, remote, state, _app: app }
+    }
+
+    fn delete(
+        &self,
+        id: u8,
+    ) -> tokio::task::JoinHandle<Result<Json<DeleteKeystoresResponse>, ApiError>> {
+        let request =
+            DeleteKeystoresRequest { pubkeys: vec![format!("0x{}", test_pubkey_hex(id))] };
+        tokio::spawn(delete_keystores(State(Arc::clone(&self.state)), Json(request)))
+    }
+
+    fn import_remote(&self, id: u8) -> tokio::task::JoinHandle<ImportRemoteKeyStatus> {
+        let request = Json(ImportRemoteKeysRequest {
+            remote_keys: vec![RemoteKeyImport {
+                pubkey: format!("0x{}", test_pubkey_hex(id)),
+                url: "https://8.8.8.8:9001".into(),
+            }],
+        });
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            let Json(mut response) = import_remote_keys(State(state), request).await;
+            response.data.remove(0).status
+        })
+    }
+}
+
+/// Waits on the blocking pool until `count` calls wait in `hold`, at most
+/// [`HANG_GUARD`].
+async fn inside_after(hold: &Arc<Hold>, count: usize) -> usize {
+    inside_within(hold, count, HANG_GUARD).await
+}
+
+/// Waits on the blocking pool until `count` calls wait in `hold`, at most
+/// `limit`.
+async fn inside_within(hold: &Arc<Hold>, count: usize, limit: Duration) -> usize {
+    let hold = Arc::clone(hold);
+    tokio::task::spawn_blocking(move || hold.wait_for_inside(count, limit))
+        .await
+        .expect("hold wait task")
+}
+
+async fn assert_deleted(
+    delete: tokio::task::JoinHandle<Result<Json<DeleteKeystoresResponse>, ApiError>>,
+) {
+    let joined = tokio::time::timeout(HANG_GUARD, delete).await.expect("the DELETE hung");
+    let Json(response) = joined.expect("delete handler").expect("delete response");
+    assert_eq!(response.data[0].status, DeleteStatus::Deleted, "{response:?}");
+}
+
+async fn assert_cancelled(
+    delete: tokio::task::JoinHandle<Result<Json<DeleteKeystoresResponse>, ApiError>>,
+) {
+    delete.abort();
+    assert!(delete.await.expect_err("the handler was aborted").is_cancelled());
+}
+
+/// Five DELETEs of five keys wait in `step`. Only the limit of calls runs on
+/// the blocking pool, and the settle window starts after that many calls wait
+/// in the step. Each DELETE over the limit completes after the hold opens.
+async fn assert_deletes_held_in_a_step_stay_at_the_limit(step: Step) {
+    let (calls, _guard) = BlockingCalls::install(KEY_SET_SPANS);
+    let h = Limited::new(5, LimitedSetup::default());
+    let hold = h.holds.add(step, 1..=5);
+
+    let deletes: Vec<_> = (1..=5).map(|id| h.delete(id)).collect();
+    assert_eq!(inside_after(&hold, LIMIT).await, LIMIT, "the limit did not start");
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT, "a call over the limit started");
+    assert_eq!(
+        inside_within(&hold, LIMIT + 1, SETTLE).await,
+        LIMIT,
+        "a call over the limit waits in {step:?}"
+    );
+
+    hold.open();
+    for delete in deletes {
+        assert_deleted(delete).await;
+    }
+    assert_eq!(calls.peak(), LIMIT, "more calls than the limit ran on the blocking pool");
+    assert!(h.keys.keys.lock().is_empty(), "a keystore stayed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keystore_deletes_held_in_the_membership_snapshot_stay_at_the_limit() {
+    assert_deletes_held_in_a_step_stay_at_the_limit(Step::Membership).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keystore_deletes_held_in_the_gate_close_stay_at_the_limit() {
+    assert_deletes_held_in_a_step_stay_at_the_limit(Step::Close).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keystore_deletes_held_in_the_removal_stay_at_the_limit() {
+    assert_deletes_held_in_a_step_stay_at_the_limit(Step::Removal).await;
+}
+
+/// Two DELETEs wait in their removal. A third DELETE waits for a permit
+/// before its membership snapshot: all steps take a permit of one limit.
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_waits_for_a_permit_that_another_step_holds() {
+    let (calls, _guard) = BlockingCalls::install(KEY_SET_SPANS);
+    let h = Limited::new(3, LimitedSetup::default());
+    let removal = h.holds.add(Step::Removal, [1, 2]);
+    let held = [h.delete(1), h.delete(2)];
+    assert_eq!(inside_after(&removal, LIMIT).await, LIMIT, "the removals did not start");
+
+    let next = h.delete(3);
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT, "a call over the limit started");
+    assert!(!h.keys.snapshot_of(3), "the membership snapshot ran over the limit");
+
+    removal.open();
+    for delete in held.into_iter().chain([next]) {
+        assert_deleted(delete).await;
+    }
+    assert_eq!(calls.peak(), LIMIT);
+}
+
+/// Two remote key imports hold every permit. A keystore DELETE waits for one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_waits_while_remote_key_calls_hold_every_permit() {
+    let (calls, _guard) = BlockingCalls::install(KEY_SET_SPANS);
+    let h = Limited::new(1, LimitedSetup::default());
+    let imports = [h.import_remote(50), h.import_remote(51)];
+    assert_eq!(
+        running_after(&calls, LIMIT - 1, HANG_GUARD).await,
+        LIMIT,
+        "the imports did not start"
+    );
+
+    let delete = h.delete(1);
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT, "a call over the limit started");
+    assert!(!h.keys.snapshot_of(1), "the keystore DELETE did not wait for a permit");
+
+    h.remote.open();
+    for import in imports {
+        let status = tokio::time::timeout(HANG_GUARD, import).await.expect("import hung");
+        assert_eq!(status.expect("import task"), ImportRemoteKeyStatus::Imported);
+    }
+    assert_deleted(delete).await;
+    assert_eq!(calls.peak(), LIMIT);
+}
+
+// --- The count of a cancelled DELETE ends exactly once (#1259) ---
+
+/// A DELETE that waits for a permit before its membership snapshot has no
+/// count. A cancel there ends no count.
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_cancelled_before_its_snapshot_ends_no_count() {
+    let (calls, _guard) = BlockingCalls::install(KEY_SET_SPANS);
+    let h = Limited::new(3, LimitedSetup::default());
+    let removal = h.holds.add(Step::Removal, [1, 2]);
+    let held = [h.delete(1), h.delete(2)];
+    assert_eq!(inside_after(&removal, LIMIT).await, LIMIT);
+    let cancelled = h.delete(3);
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT);
+
+    assert_cancelled(cancelled).await;
+    removal.open();
+    for delete in held {
+        assert_deleted(delete).await;
+    }
+
+    assert!(!h.keys.snapshot_of(3), "the cancelled DELETE took a snapshot");
+    assert_eq!(h.keys.ends_of(3), [], "a count that was not taken ended");
+    assert!(h.keys.has(3), "the cancelled DELETE removed its keystore");
+}
+
+/// The DELETE of key 3 ends `after`, then waits for the permit of its next
+/// step while two other DELETEs hold every permit, and is cancelled. Its
+/// count ends one time, on the thread that drops the handler, when it is
+/// dropped.
+async fn assert_a_cancel_in_a_permit_wait_ends_the_count_once(after: Step) {
+    let test_thread = std::thread::current().id();
+    let (calls, _guard) = BlockingCalls::install(KEY_SET_SPANS);
+    let h = Limited::new(3, LimitedSetup::default());
+    let first_hold = h.holds.add(Step::Removal, [1]);
+    let second_hold = h.holds.add(Step::Membership, [2]);
+    let before = h.holds.add(after, [3]);
+
+    let first = h.delete(1);
+    assert_eq!(inside_after(&first_hold, 1).await, 1);
+    let cancelled = h.delete(3);
+    assert_eq!(inside_after(&before, 1).await, 1);
+    // Waits for the permit of the DELETE of key 3, gets it first and keeps it.
+    let second = h.delete(2);
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT);
+    before.open();
+    assert_eq!(inside_after(&second_hold, 1).await, 1, "the second DELETE did not get the permit");
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT, "a call over the limit started");
+    assert_eq!(h.keys.ends_of(3), [], "the count ended before the cancel");
+
+    assert_cancelled(cancelled).await;
+    assert_eq!(
+        h.keys.ends_of(3),
+        [test_thread],
+        "the count did not end one time when the handler was dropped"
+    );
+
+    first_hold.open();
+    second_hold.open();
+    for delete in [first, second] {
+        assert_deleted(delete).await;
+    }
+    assert_eq!(h.keys.ends_of(3).len(), 1, "the count ended again");
+    assert!(h.keys.has(3), "the cancelled DELETE removed its keystore");
+    if after == Step::Membership {
+        let closed = h.gate.closed.lock().contains(&test_pubkey(3));
+        assert!(!closed, "the gate close ran after the cancel");
+    }
+    assert_eq!(calls.peak(), LIMIT);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_cancelled_in_its_gate_close_permit_wait_ends_its_count_once() {
+    assert_a_cancel_in_a_permit_wait_ends_the_count_once(Step::Membership).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_cancelled_in_its_removal_permit_wait_ends_its_count_once() {
+    assert_a_cancel_in_a_permit_wait_ends_the_count_once(Step::Close).await;
+}
+
+/// The count of a DELETE dropped at an await ends one time, when the handler
+/// is dropped, on the thread that drops it.
+async fn assert_a_drop_at_an_await_ends_the_count_once(h: &Limited, cancelled: DeleteHandle) {
+    let test_thread = std::thread::current().id();
+    assert_eq!(h.keys.ends_of(1), [], "the count ended before the cancel");
+
+    assert_cancelled(cancelled).await;
+    assert_eq!(
+        h.keys.ends_of(1),
+        [test_thread],
+        "the count did not end one time when the handler was dropped"
+    );
+    tokio::task::spawn_blocking(|| ()).await.expect("blocking round trip");
+    tokio::task::yield_now().await;
+    assert_eq!(h.keys.ends_of(1).len(), 1, "the count ended again");
+    assert!(h.keys.has(1), "the cancelled DELETE removed its keystore");
+}
+
+type DeleteHandle = tokio::task::JoinHandle<Result<Json<DeleteKeystoresResponse>, ApiError>>;
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_dropped_in_its_drain_ends_its_count_once() {
+    let h = Limited::new(1, LimitedSetup { endless_drain: Some(1), ..LimitedSetup::default() });
+    let delete = h.delete(1);
+    h.gate.drain_started.notified().await;
+    assert_a_drop_at_an_await_ends_the_count_once(&h, delete).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_keystore_delete_dropped_in_its_export_ends_its_count_once() {
+    let export = Arc::new(StalledExport { started: Notify::new() });
+    let h = Limited::new(
+        1,
+        LimitedSetup { stalled_export: Some(Arc::clone(&export)), ..LimitedSetup::default() },
+    );
+    let delete = h.delete(1);
+    export.started.notified().await;
+    assert_a_drop_at_an_await_ends_the_count_once(&h, delete).await;
 }
