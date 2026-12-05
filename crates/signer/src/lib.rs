@@ -146,7 +146,7 @@ pub async fn with_beacon_admission<R>(
 /// Run `fut` as a production caller that forgot the admission scope.
 ///
 /// `test-utils` otherwise leaves a missing scope open so existing signer
-/// fixtures keep signing. Production builds do not have that feature.
+/// fixtures keep signing. A build without that feature always refuses.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn require_beacon_admission_scope<R>(fut: impl std::future::Future<Output = R>) -> R {
     ADMISSION_SCOPE_REQUIRED.scope((), fut).await
@@ -191,7 +191,7 @@ pub(crate) fn admission_revoked_by(captured: &CapturedAdmission, duty: SigningDu
 
 /// The missing-scope rule. `test_utils` is whether the build has the
 /// `test-utils` feature; `opted_in` is whether the caller runs under
-/// [`require_beacon_admission_scope`]. Only a `test-utils` build that did not
+/// `require_beacon_admission_scope`. Only a `test-utils` build that did not
 /// opt in leaves a missing scope open.
 const fn missing_scope_revokes(test_utils: bool, opted_in: bool) -> bool {
     !test_utils || opted_in
@@ -203,16 +203,32 @@ fn missing_admission_scope_revokes() -> bool {
     missing_scope_revokes(true, ADMISSION_SCOPE_REQUIRED.try_with(|_| ()).is_ok())
 }
 
-/// Production builds have no opt-in, so a missing scope always refuses.
+/// A build without the `test-utils` feature has no opt-in, so a missing scope
+/// always refuses.
 #[cfg(not(feature = "test-utils"))]
 const fn missing_admission_scope_revokes() -> bool {
     missing_scope_revokes(false, false)
 }
 
-// Every build without `test-utils` evaluates the production arm here: release
-// binaries, `cargo check -p rvc-signer`, and the `rvc-signer-server` test build.
+// A build without `test-utils` evaluates the production arm here. Feature
+// unification turns `test-utils` on in a workspace build of the tests, so
+// only a standalone build evaluates it: the release binaries (ci.yml "Build
+// host bins": `cargo build -p rvc-bin -p rvc-signer-bin`), `cargo check -p
+// rvc-signer`, and the `rvc-signer-server` test build (ci.yml "Run
+// signer-server DVT enumeration gate"). A signer-server test pins the
+// production arm of `capture_admission` at run time.
 #[cfg(not(feature = "test-utils"))]
 const _: () = assert!(missing_admission_scope_revokes(), "a missing admission scope must refuse");
+
+/// Whether a sign on this task with no admission scope is refused for a duty
+/// that needs admission. Always `true` in a build without the `test-utils`
+/// feature. A test in another crate reads it to know which arm of the
+/// missing-scope rule its build has.
+#[doc(hidden)]
+#[must_use]
+pub fn missing_admission_scope_refuses() -> bool {
+    missing_admission_scope_revokes()
+}
 
 /// The store gate of a [`SignerService`]: `true` when the validator store
 /// lets `pubkey` sign `duty`.
@@ -264,7 +280,7 @@ use slashing::{SlashingDb, SlashingError};
 /// Errors that can occur during signing operations (VC / `SignerService` path).
 ///
 /// Slashing-related variants share the D3 taxonomy documented on
-/// [`error`](crate::error): **`SlashingBlocked`** (never retry different root)
+/// [`error`]: **`SlashingBlocked`** (never retry different root)
 /// vs **`CommitFailed`** (same-root retry safe; carries `signing_root`).
 #[derive(Debug, Error)]
 pub enum SignerError {
@@ -273,7 +289,7 @@ pub enum SignerError {
 
     /// Stage rejected the sign (double-vote / double-proposal / etc.).
     ///
-    /// See [`error`](crate::error) module docs — **SlashingBlocked** retry contract.
+    /// See [`error`] module docs — **SlashingBlocked** retry contract.
     ///
     /// Display intentionally omits the raw `SlashingError` (which may contain
     /// SQLite paths or lock messages on non-slashable variants). Use `source()`
@@ -283,7 +299,7 @@ pub enum SignerError {
 
     /// Sign succeeded but the slashing-DB commit failed (nothing written).
     ///
-    /// See [`error`](crate::error) module docs — **CommitFailed** retry contract.
+    /// See [`error`] module docs — **CommitFailed** retry contract.
     /// `signing_root` is the only root a VC caller may retry with.
     #[error("slashing-protection commit failed (no row written; same-root retry is safe)")]
     CommitFailed {
@@ -302,7 +318,8 @@ pub enum SignerError {
     /// Either the validator is not yet cleared through the monitoring window, or
     /// the pubkey is unknown to the enablement implementation (fail-closed).
     /// The store gate ([`SignerService::with_store_gate`]) also refuses with
-    /// this variant. No signature; a refusal after a reservation keeps the row.
+    /// this variant. No signature. A refusal before the reservation writes no
+    /// slashing-DB row; a refusal after it keeps the row this call reserved.
     #[error("signing blocked by doppelganger gate")]
     BlockedByDoppelganger,
 
@@ -462,8 +479,9 @@ struct VcSlashable {
 /// `ForwardWindowMachine` in SEC-2b) via [`SignerService::with_enablement`].
 ///
 /// Slashable paths (`sign_block` / `sign_attestation`) delegate to
-/// [`sign_slashable`]: outer enablement → per-validator lock → enablement
-/// re-check under lock → [`slashing::PubkeyScopedDb`] stage → timed sign → commit/discard
+/// [`sign_slashable`]: outer enablement and admission → per-validator lock →
+/// enablement and admission re-check under lock → [`slashing::PubkeyScopedDb`]
+/// reserve → doppelganger detection and admission check → timed sign → commit/discard
 /// per per-pubkey [`TimeoutPolicy`] (fail-closed retain for remote/unknown).
 /// Metrics use [`StandardSlashableHooks`] (same families as the gate).
 ///
@@ -1048,8 +1066,11 @@ impl SignerService {
     ///
     /// Slashable signs check both again, in the same order, under the
     /// per-validator lock (after the lock wait) and after the slashing
-    /// reservation. A doppelganger refusal after the reservation keeps the
-    /// row; an admission refusal there deletes the row this call inserted.
+    /// reservation. After the reservation the doppelganger check reads
+    /// doppelganger detection only, and its refusal keeps the row. An
+    /// admission refusal there deletes the row this call inserted; if that
+    /// delete fails, the row is kept. A row from an earlier sign is never
+    /// deleted.
     ///
     /// # Sign-start gate
     ///
@@ -1453,7 +1474,7 @@ impl ValidatorSigner for SignerService {
         fork_schedule: &ForkSchedule,
         genesis_validators_root: &Root,
     ) -> Result<Signature, SignerError> {
-        // Cheap outer enablement check (core re-checks under the lock).
+        // Entry check: enablement, then admission. Core re-checks both.
         self.admit(pubkey, SigningDuty::Attestation).await?;
 
         let start = Instant::now();
@@ -1696,7 +1717,7 @@ impl ValidatorSigner for SignerService {
 
     /// Signs payload attestation data with `DOMAIN_PTC_ATTESTER`.
     ///
-    /// Non-slashable: routes through [`Self::sign_nonslashable`], not
+    /// Non-slashable: routes through `Self::sign_nonslashable`, not
     /// [`sign_slashable`].
     #[tracing::instrument(name = "sign.payload_attestation", skip_all, fields(slot = data.slot))]
     async fn sign_payload_attestation(
@@ -1730,7 +1751,7 @@ impl ValidatorSigner for SignerService {
 
     /// Signs proposer preferences with `DOMAIN_PROPOSER_PREFERENCES`.
     ///
-    /// Non-slashable: routes through [`Self::sign_nonslashable`], not
+    /// Non-slashable: routes through `Self::sign_nonslashable`, not
     /// [`sign_slashable`].
     #[tracing::instrument(
         name = "sign.proposer_preferences",
@@ -1772,7 +1793,7 @@ impl ValidatorSigner for SignerService {
 
     /// Signs a builder request auth with `DOMAIN_BUILDER_REQUEST_AUTH`.
     ///
-    /// Non-slashable: routes through [`Self::sign_nonslashable`], not
+    /// Non-slashable: routes through `Self::sign_nonslashable`, not
     /// [`sign_slashable`]. Genesis fork version + zero GVR (builder-registration
     /// idiom).
     #[tracing::instrument(name = "sign.builder_request_auth", skip_all, fields(slot = auth.slot()))]
@@ -1816,7 +1837,7 @@ impl ValidatorSigner for SignerService {
 
     /// Signs a self-build envelope root with `DOMAIN_BEACON_BUILDER`.
     ///
-    /// Non-slashable: routes through [`Self::sign_nonslashable`], not
+    /// Non-slashable: routes through `Self::sign_nonslashable`, not
     /// [`sign_slashable`]. Per-slot uniqueness is VC-only. A second call for
     /// the same slot is refused. Timeout, remote errors, and a dropped future
     /// keep the reservation (the backend may still complete).
@@ -1944,7 +1965,7 @@ impl ValidatorSigner for SignerService {
     /// Signs a precomputed aggregate-and-proof root with DOMAIN_AGGREGATE_AND_PROOF.
     ///
     /// Non-slashable: same chain-of-custody rule as [`Self::sign_aggregate_and_proof`].
-    /// Gloas island HTR; `slot` selects the fork. Does not use [`EnvelopeSlotGuard`].
+    /// Gloas island HTR; `slot` selects the fork. Does not use `EnvelopeSlotGuard`.
     #[tracing::instrument(name = "sign.aggregate_and_proof_root", skip_all, fields(duty = %Duty::Aggregate.as_str(), slot = slot))]
     async fn sign_aggregate_and_proof_root(
         &self,
@@ -2826,7 +2847,9 @@ mod tests {
     }
 
     /// 751-6: the missing-scope rule for both builds. `(false, _)` is the
-    /// production arm, which no test build compiles as a `cfg` branch.
+    /// production arm. A test build of this crate has `test-utils`, so its
+    /// `cfg` branch is the other one; the `const` assert above evaluates the
+    /// production arm in each build without `test-utils`.
     #[test]
     fn missing_scope_revokes_table() {
         let cases = [
@@ -2905,9 +2928,9 @@ mod tests {
     ];
 
     /// No wildcard: a new `SigningDuty` variant does not compile until it has
-    /// an ordinal here and a call in [`call_without_scope`]. Add it to
-    /// [`ALL_SIGNING_DUTIES`] in the same edit and raise the `16`s; nothing
-    /// else can enforce that.
+    /// an ordinal here and a call in [`call_signing_duty`].
+    /// [`all_signing_duties_lists_every_variant_of_the_source`] fails until it
+    /// is in [`ALL_SIGNING_DUTIES`] too.
     fn duty_ordinal(duty: SigningDuty) -> usize {
         match duty {
             SigningDuty::Attestation => 0,
@@ -2929,13 +2952,60 @@ mod tests {
         }
     }
 
-    struct NoScopeFixture {
+    struct DutyFixture {
         service: SignerService,
         pubkey: PublicKey,
         schedule: ForkSchedule,
     }
 
-    impl NoScopeFixture {
+    /// The admission state that [`call_signing_duty`] runs each call under.
+    enum DutyScope {
+        /// No admission scope, with the missing-scope rule opted in.
+        Missing,
+        /// A scope whose generation moved before the call.
+        Moved(BeaconAdmission),
+    }
+
+    impl DutyScope {
+        fn moved() -> Self {
+            let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let admission = BeaconAdmission::new(0, Arc::clone(&generation));
+            generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+            Self::Moved(admission)
+        }
+    }
+
+    /// Run `fut` under `scope`. The asserts make the scope state a checked
+    /// precondition, not a comment.
+    async fn under<T>(
+        scope: &DutyScope,
+        fut: impl std::future::Future<Output = Result<T, SignerError>>,
+    ) -> Result<(), SignerError> {
+        match scope {
+            DutyScope::Missing => {
+                assert!(
+                    BEACON_ADMISSION.try_with(|_| ()).is_err(),
+                    "the missing-scope case must run with no admission scope"
+                );
+                require_beacon_admission_scope(fut).await.map(drop)
+            }
+            DutyScope::Moved(admission) => {
+                assert!(!admission.holds(), "the moved-scope case must run under a moved scope");
+                with_beacon_admission(admission.clone(), fut).await.map(drop)
+            }
+        }
+    }
+
+    /// How many `SignerService` methods [`call_signing_duty`] calls for `duty`.
+    fn methods_per_duty(duty: SigningDuty) -> usize {
+        if duty == SigningDuty::Block {
+            2
+        } else {
+            1
+        }
+    }
+
+    impl DutyFixture {
         fn new() -> Self {
             let secret_key = SecretKey::generate();
             let pubkey = secret_key.public_key();
@@ -2947,14 +3017,14 @@ mod tests {
     }
 
     /// Every `SignerService` method that signs `duty`, each run under
-    /// `require_beacon_admission_scope` with no admission scope. `Block` has
-    /// two (`sign_block`, `sign_block_header`). The payloads are the ones the
-    /// hand-written per-duty list used.
-    async fn call_without_scope(
-        fx: &NoScopeFixture,
+    /// `scope` (see [`under`]). `Block` has two (`sign_block`,
+    /// `sign_block_header`); see [`methods_per_duty`].
+    async fn call_signing_duty(
+        fx: &DutyFixture,
         duty: SigningDuty,
+        scope: &DutyScope,
     ) -> Vec<(&'static str, Result<(), SignerError>)> {
-        let NoScopeFixture { service, pubkey, schedule } = fx;
+        let DutyFixture { service, pubkey, schedule } = fx;
         let genesis_root = [0xaa; 32];
         let root = [0x11; 32];
         let electra_slot = schedule.electra_fork_epoch * SLOTS_PER_EPOCH;
@@ -2963,14 +3033,11 @@ mod tests {
                 let attestation = create_test_attestation_data(1, 2);
                 vec![(
                     "sign_attestation",
-                    require_beacon_admission_scope(service.sign_attestation(
-                        &attestation,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_attestation(&attestation, pubkey, schedule, &genesis_root),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::Block => {
@@ -2986,114 +3053,95 @@ mod tests {
                 vec![
                     (
                         "sign_block",
-                        require_beacon_admission_scope(service.sign_block(
-                            &root,
-                            1,
-                            pubkey,
-                            schedule,
-                            &genesis_root,
-                        ))
-                        .await
-                        .map(drop),
+                        under(scope, service.sign_block(&root, 1, pubkey, schedule, &genesis_root))
+                            .await,
                     ),
                     (
                         "sign_block_header",
-                        require_beacon_admission_scope(service.sign_block_header(
-                            &header,
-                            pubkey,
-                            schedule,
-                            &genesis_root,
-                        ))
-                        .await
-                        .map(drop),
+                        under(
+                            scope,
+                            service.sign_block_header(&header, pubkey, schedule, &genesis_root),
+                        )
+                        .await,
                     ),
                 ]
             }
             SigningDuty::RandaoReveal => vec![(
                 "sign_randao_reveal",
-                require_beacon_admission_scope(service.sign_randao_reveal(
-                    1,
-                    pubkey,
-                    schedule,
-                    &genesis_root,
-                ))
-                .await
-                .map(drop),
+                under(scope, service.sign_randao_reveal(1, pubkey, schedule, &genesis_root)).await,
             )],
             SigningDuty::SyncCommitteeMessage => vec![(
                 "sign_sync_committee_message",
-                require_beacon_admission_scope(service.sign_sync_committee_message(
-                    &root,
-                    1,
-                    pubkey,
-                    schedule,
-                    &genesis_root,
-                ))
-                .await
-                .map(drop),
+                under(
+                    scope,
+                    service.sign_sync_committee_message(&root, 1, pubkey, schedule, &genesis_root),
+                )
+                .await,
             )],
             SigningDuty::SelectionProof => vec![(
                 "sign_selection_proof",
-                require_beacon_admission_scope(service.sign_selection_proof(
-                    1,
-                    pubkey,
-                    schedule,
-                    &genesis_root,
-                ))
-                .await
-                .map(drop),
+                under(scope, service.sign_selection_proof(1, pubkey, schedule, &genesis_root))
+                    .await,
             )],
             SigningDuty::AggregateAndProof => {
                 let aggregate = create_test_aggregate_and_proof(100);
                 vec![(
                     "sign_aggregate_and_proof",
-                    require_beacon_admission_scope(service.sign_aggregate_and_proof(
-                        &aggregate,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_aggregate_and_proof(
+                            &aggregate,
+                            pubkey,
+                            schedule,
+                            &genesis_root,
+                        ),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::ElectraAggregateAndProof => {
                 let electra = create_test_electra_aggregate_and_proof(electra_slot);
                 vec![(
                     "sign_electra_aggregate_and_proof",
-                    require_beacon_admission_scope(service.sign_electra_aggregate_and_proof(
-                        &electra,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_electra_aggregate_and_proof(
+                            &electra,
+                            pubkey,
+                            schedule,
+                            &genesis_root,
+                        ),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::AggregateAndProofRoot => vec![(
                 "sign_aggregate_and_proof_root",
-                require_beacon_admission_scope(service.sign_aggregate_and_proof_root(
-                    &root,
-                    electra_slot,
-                    pubkey,
-                    schedule,
-                    &genesis_root,
-                ))
-                .await
-                .map(drop),
+                under(
+                    scope,
+                    service.sign_aggregate_and_proof_root(
+                        &root,
+                        electra_slot,
+                        pubkey,
+                        schedule,
+                        &genesis_root,
+                    ),
+                )
+                .await,
             )],
             SigningDuty::SyncCommitteeSelectionProof => vec![(
                 "sign_sync_committee_selection_proof",
-                require_beacon_admission_scope(service.sign_sync_committee_selection_proof(
-                    1,
-                    0,
-                    pubkey,
-                    schedule,
-                    &genesis_root,
-                ))
-                .await
-                .map(drop),
+                under(
+                    scope,
+                    service.sign_sync_committee_selection_proof(
+                        1,
+                        0,
+                        pubkey,
+                        schedule,
+                        &genesis_root,
+                    ),
+                )
+                .await,
             )],
             SigningDuty::ContributionAndProof => {
                 let contribution = eth_types::ContributionAndProof {
@@ -3109,14 +3157,16 @@ mod tests {
                 };
                 vec![(
                     "sign_contribution_and_proof",
-                    require_beacon_admission_scope(service.sign_contribution_and_proof(
-                        &contribution,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_contribution_and_proof(
+                            &contribution,
+                            pubkey,
+                            schedule,
+                            &genesis_root,
+                        ),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::PayloadAttestation => {
@@ -3128,14 +3178,11 @@ mod tests {
                 };
                 vec![(
                     "sign_payload_attestation",
-                    require_beacon_admission_scope(service.sign_payload_attestation(
-                        &payload,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_payload_attestation(&payload, pubkey, schedule, &genesis_root),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::ProposerPreferences => {
@@ -3148,14 +3195,11 @@ mod tests {
                 };
                 vec![(
                     "sign_proposer_preferences",
-                    require_beacon_admission_scope(service.sign_proposer_preferences(
-                        &prefs,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_proposer_preferences(&prefs, pubkey, schedule, &genesis_root),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::BuilderRegistration => {
@@ -3167,13 +3211,15 @@ mod tests {
                 };
                 vec![(
                     "sign_builder_registration",
-                    require_beacon_admission_scope(service.sign_builder_registration(
-                        &registration,
-                        pubkey,
-                        schedule.genesis_fork_version,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_builder_registration(
+                            &registration,
+                            pubkey,
+                            schedule.genesis_fork_version,
+                        ),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::BuilderRequestAuth => {
@@ -3182,66 +3228,90 @@ mod tests {
                         .expect("auth");
                 vec![(
                     "sign_builder_request_auth",
-                    require_beacon_admission_scope(service.sign_builder_request_auth(
-                        &auth,
-                        pubkey,
-                        schedule.genesis_fork_version,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_builder_request_auth(
+                            &auth,
+                            pubkey,
+                            schedule.genesis_fork_version,
+                        ),
+                    )
+                    .await,
                 )]
             }
             SigningDuty::ExecutionPayloadEnvelope => vec![(
                 "sign_execution_payload_envelope_root",
-                require_beacon_admission_scope(service.sign_execution_payload_envelope_root(
-                    &root,
-                    1,
-                    pubkey,
-                    schedule,
-                    &genesis_root,
-                ))
-                .await
-                .map(drop),
+                under(
+                    scope,
+                    service.sign_execution_payload_envelope_root(
+                        &root,
+                        1,
+                        pubkey,
+                        schedule,
+                        &genesis_root,
+                    ),
+                )
+                .await,
             )],
             SigningDuty::VoluntaryExit => {
                 let exit = eth_types::VoluntaryExit { epoch: 5, validator_index: 1 };
                 vec![(
                     "sign_voluntary_exit",
-                    require_beacon_admission_scope(service.sign_voluntary_exit(
-                        &exit,
-                        pubkey,
-                        schedule,
-                        &genesis_root,
-                    ))
-                    .await
-                    .map(drop),
+                    under(
+                        scope,
+                        service.sign_voluntary_exit(&exit, pubkey, schedule, &genesis_root),
+                    )
+                    .await,
                 )]
             }
         }
     }
 
-    /// 751-6: every `SigningDuty` variant runs through the exhaustive
-    /// [`call_without_scope`] with the missing-scope rule opted in. Every
-    /// call of an admission duty is refused at the service entry: one entry
-    /// WARN per call, so the under-lock re-check is not the one that refused.
-    /// Voluntary exit signs. `ElectraAggregateAndProof` and
-    /// `AggregateAndProofRoot` have no `SigningGate` method, so this is their
-    /// only missing-scope test.
-    #[tokio::test]
-    async fn every_signing_duty_variant_has_a_missing_scope_case() {
-        let mut ordinals: Vec<usize> = ALL_SIGNING_DUTIES.into_iter().map(duty_ordinal).collect();
-        ordinals.sort_unstable();
-        assert_eq!(
-            ordinals,
-            (0..16).collect::<Vec<_>>(),
-            "ALL_SIGNING_DUTIES must list every variant exactly once"
-        );
+    /// The unit variant names of `doppelganger::SigningDuty`, read from its
+    /// source. A line that is not a comment, an attribute or `Name,` fails,
+    /// so the reader cannot skip a variant.
+    fn signing_duty_variants_in_source() -> Vec<String> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../doppelganger/src/enablement.rs");
+        let source = std::fs::read_to_string(path).expect("read the SigningDuty source");
+        let (_, rest) = source.split_once("pub enum SigningDuty {").expect("SigningDuty enum");
+        let (body, _) = rest.split_once("\n}").expect("end of the SigningDuty enum");
+        body.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with("#["))
+            .map(|line| {
+                let name = line.strip_suffix(',').unwrap_or(line);
+                assert!(
+                    name.starts_with(|c: char| c.is_ascii_uppercase())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric()),
+                    "not a unit variant line: {line:?}"
+                );
+                name.to_owned()
+            })
+            .collect()
+    }
 
-        let fx = NoScopeFixture::new();
+    /// RSA N11 (#949): [`ALL_SIGNING_DUTIES`] has every variant of the enum
+    /// source exactly once, in [`duty_ordinal`] order.
+    #[test]
+    fn all_signing_duties_lists_every_variant_of_the_source() {
+        let source = signing_duty_variants_in_source();
+        let table: Vec<String> = ALL_SIGNING_DUTIES.iter().map(|d| format!("{d:?}")).collect();
+        assert_eq!(table, source, "ALL_SIGNING_DUTIES must match the SigningDuty source");
+        let ordinals: Vec<usize> = ALL_SIGNING_DUTIES.into_iter().map(duty_ordinal).collect();
+        assert_eq!(ordinals, (0..source.len()).collect::<Vec<_>>(), "duty_ordinal order");
+    }
+
+    /// Every admission duty is refused at the service entry under `scope`:
+    /// [`methods_per_duty`] calls, each `BeaconAdmissionRevoked`, and one
+    /// entry WARN per call, so a later re-check is not the one that refused.
+    /// Voluntary exit signs with no WARN.
+    async fn assert_every_duty_refused_at_entry(scope: DutyScope) {
+        let fx = DutyFixture::new();
         for duty in ALL_SIGNING_DUTIES {
-            let (calls, warns) = with_warns(call_without_scope(&fx, duty)).await;
+            let (calls, warns) = with_warns(call_signing_duty(&fx, duty, &scope)).await;
             let lines: Vec<String> =
                 warns.iter().map(|w| format!("{} {}", w.message, w.fields_text)).collect();
+            assert_eq!(calls.len(), methods_per_duty(duty), "{duty:?}: calls made");
             if duty == SigningDuty::VoluntaryExit {
                 for (method, result) in &calls {
                     assert!(result.is_ok(), "{method}: an exit needs no admission, got {result:?}");
@@ -3252,7 +3322,7 @@ mod tests {
             for (method, result) in &calls {
                 assert!(
                     matches!(result, Err(SignerError::BeaconAdmissionRevoked)),
-                    "{method} ({duty:?}): a missing scope must fail closed, got {result:?}"
+                    "{method} ({duty:?}): the admission must fail closed, got {result:?}"
                 );
             }
             assert_eq!(
@@ -3268,6 +3338,23 @@ mod tests {
                 "{duty:?}: refused at the service entry, got {lines:?}"
             );
         }
+    }
+
+    /// 751-6: every `SigningDuty` variant runs through the exhaustive
+    /// [`call_signing_duty`] with no scope and the missing-scope rule opted
+    /// in. `ElectraAggregateAndProof` and `AggregateAndProofRoot` have no
+    /// `SigningGate` method, so this is their only missing-scope test.
+    #[tokio::test]
+    async fn every_signing_duty_variant_has_a_missing_scope_case() {
+        assert_every_duty_refused_at_entry(DutyScope::Missing).await;
+    }
+
+    /// RSA N6 (#949): the same, under a scope whose generation moved. This is
+    /// the only moved-scope test of `ElectraAggregateAndProof` and
+    /// `AggregateAndProofRoot`.
+    #[tokio::test]
+    async fn every_signing_duty_variant_refuses_a_moved_admission() {
+        assert_every_duty_refused_at_entry(DutyScope::moved()).await;
     }
 
     /// RF4-03 (M1): production `sign_block` commit arm returns `CommitFailed`

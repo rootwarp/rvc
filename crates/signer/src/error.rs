@@ -30,21 +30,26 @@ pub enum SigningGateError {
     /// Either the validator is not yet cleared through the monitoring window, or
     /// the pubkey is unknown to the enablement implementation (fail-closed).
     ///
-    /// The slot/epoch was NOT consumed: no slashing-DB row was written.
+    /// No signature was produced. The entry and under-lock checks run before
+    /// the slashing reservation, so they write no slashing-DB row. The check
+    /// after the reservation reads doppelganger detection only; its refusal
+    /// keeps the row this call reserved.
     #[error("signing blocked by doppelganger gate")]
     BlockedByDoppelganger,
 
     /// The caller task's beacon admission refused the duty: a generation in
     /// its scope moved, or no scope is installed and the missing-scope rule
-    /// refuses (always, in production builds). `VoluntaryExit` is never
-    /// refused for admission.
+    /// refuses (always, in a build without the `test-utils` feature).
+    /// `VoluntaryExit` is never refused for admission.
     ///
-    /// Returned by the gate's entry check for every other duty, slashable and
-    /// non-slashable, and by the slashable core's checks under the
-    /// per-validator lock and after the slashing reservation, which
-    /// `SignerService` also runs and maps to
+    /// Returned by the gate's entry check for every other gate-supported duty
+    /// (the gate has no method for `ElectraAggregateAndProof` or
+    /// `AggregateAndProofRoot`), slashable and non-slashable, and by the
+    /// slashable core's checks under the per-validator lock and after the
+    /// slashing reservation, which `SignerService` also runs and maps to
     /// [`crate::SignerError::BeaconAdmissionRevoked`]. Doppelganger is checked
-    /// first at each of these points.
+    /// first at each of these points: the enablement at the entry and under
+    /// the lock, and doppelganger detection after the reservation.
     ///
     /// No signature was produced. The entry and under-lock checks run before
     /// the reservation, so they write no slashing-DB row. The check after the

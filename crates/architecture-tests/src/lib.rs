@@ -417,7 +417,7 @@ pub const FORBIDDEN_EDGES: &[(&str, &str)] = &[
     ("rvc-block-service", "rvc-builder"),
 ];
 
-/// Domain package names (`Layer::Domain` in [`CLASSIFICATION`]).
+/// Domain package names (`Layer::Domain` in `CLASSIFICATION`).
 ///
 /// Used by the no-domain→domain edge rule. Keep in lock-step with CLASSIFICATION
 /// yellow nodes; the unit test `domain_packages_match_classification` enforces this.

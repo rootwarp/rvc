@@ -230,7 +230,7 @@ pub fn pubkey_bytes_to_0x(bytes: &[u8; 48]) -> String {
 ///
 /// A deleted key stays in the registry until the next revalidation, and drops
 /// out of this set when it leaves the pubkey map. While a revocation leaves the
-/// registry [`RegistryFreshness::Stale`], the set is empty. `indices` holds one
+/// registry `RegistryFreshness::Stale`, the set is empty. `indices` holds one
 /// read lock on each map for the whole intersection, then returns one snapshot.
 /// Order is lexicographic (`sort` then `dedup`), a total order on the strings.
 /// The snapshot carries no generation: `DutyTracker` captures its revocation

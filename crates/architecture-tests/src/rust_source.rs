@@ -292,11 +292,11 @@ pub enum ResolveError {
         offset: usize,
         len: usize,
     },
-    /// Brace nesting passed [`MAX_NESTING`].
+    /// Brace nesting passed `MAX_NESTING`.
     NestingTooDeep {
         limit: usize,
     },
-    /// An impl generic-argument scan passed [`MAX_ANGLE_SCAN`] bytes.
+    /// An impl generic-argument scan passed `MAX_ANGLE_SCAN` bytes.
     AngleScanTooLong {
         limit: usize,
     },
@@ -305,7 +305,7 @@ pub enum ResolveError {
     /// [`ResolveError::NonAscii`]: the non-ASCII byte is rejected in
     /// [`SourceItems::parse`] before this arm runs.
     RawIdent,
-    /// The file declared more items than [`MAX_ITEMS`].
+    /// The file declared more items than `MAX_ITEMS`.
     TooManyItems {
         limit: usize,
     },

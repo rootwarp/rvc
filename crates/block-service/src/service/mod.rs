@@ -249,7 +249,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         self
     }
 
-    /// Slot length in milliseconds stored for [`PayloadDeadline`].
+    /// Slot length in milliseconds stored for `PayloadDeadline`.
     pub fn slot_duration_ms(&self) -> u64 {
         self.slot_duration_ms
     }

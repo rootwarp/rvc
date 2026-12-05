@@ -323,6 +323,8 @@ pub struct MockBeaconNodeClient {
     tracked_admission: Mutex<Option<Arc<AtomicU64>>>,
     revoke_after_attestation_data: AtomicBool,
     revoke_after_aggregate: AtomicBool,
+    revoke_in_duty_fence: AtomicBool,
+    duty_fence_http_error: Mutex<Option<String>>,
     /// Number of [`BeaconNodeClient::duty_fence`] calls.
     duty_fence_calls: AtomicU64,
     /// The duty watch of each
@@ -366,6 +368,23 @@ impl MockBeaconNodeClient {
     pub fn revoke_after_aggregate(&self) {
         let _ = self.track_admission();
         self.revoke_after_aggregate.store(true, Ordering::Release);
+    }
+
+    /// Each later [`BeaconNodeClient::duty_fence`] call bumps the tracked
+    /// generation and returns `NoAdmittedNode`: a revoke of the last admitted
+    /// node between a [`BeaconNodeClient::revocation_watch`] sample and the
+    /// fence.
+    pub fn revoke_in_duty_fence(&self) {
+        let _ = self.track_admission();
+        self.revoke_in_duty_fence.store(true, Ordering::Release);
+    }
+
+    /// Each later [`BeaconNodeClient::duty_fence`] call returns
+    /// `BeaconError::HttpError(message)`: a failure that is not
+    /// `NoAdmittedNode`.
+    pub fn fail_duty_fence(&self, message: &str) {
+        *self.duty_fence_http_error.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(message.to_owned());
     }
 
     /// Number of [`BeaconNodeClient::duty_fence`] calls so far.
@@ -442,7 +461,7 @@ impl MockBeaconNodeClient {
 
     /// Paused-clock instants when `submit_sync_committee_messages` returned.
     ///
-    /// Recorded after [`Self::charge`] and the handler, so this is when the
+    /// Recorded after `Self::charge` and the handler, so this is when the
     /// publish future finishes. [`Self::call_stamps`] is the pre-delay arrival.
     pub fn submit_sync_committee_messages_completions(&self) -> Vec<tokio::time::Instant> {
         self.sync_message_completions.lock().expect("mock completion log poisoned").clone()
@@ -450,7 +469,7 @@ impl MockBeaconNodeClient {
 
     /// Paused-clock instants when `submit_aggregate_and_proofs` returned.
     ///
-    /// Recorded after [`Self::charge`] and the handler, so this is when the
+    /// Recorded after `Self::charge` and the handler, so this is when the
     /// publish future finishes. [`Self::call_stamps`] is the pre-delay arrival.
     pub fn submit_aggregate_and_proofs_completions(&self) -> Vec<tokio::time::Instant> {
         self.aggregate_completions.lock().expect("mock completion log poisoned").clone()
@@ -1524,6 +1543,15 @@ impl LivenessApi for MockBeaconNodeClient {
 impl BeaconNodeClient for MockBeaconNodeClient {
     fn duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
         self.duty_fence_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(message) =
+            self.duty_fence_http_error.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        {
+            return Err(BeaconError::HttpError(message));
+        }
+        if self.revoke_in_duty_fence.load(Ordering::Acquire) {
+            self.bump_tracked_admission();
+            return Err(BeaconError::NoAdmittedNode);
+        }
         Ok(self.fence_now())
     }
 

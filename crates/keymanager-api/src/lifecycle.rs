@@ -22,17 +22,17 @@
 //!   future resolves).
 //!
 //! The protected paths take the locks in that order:
-//! - **import** ([`Self::on_import`]): holds the lock across the [`KeyLoaded`]
+//! - **import** (`Self::on_import`): holds the lock across the [`KeyLoaded`]
 //!   check + `add_validator` (Local only) + `start_monitoring` + cancel-token
 //!   insert (PRD §KM-2 (a)+(b)).
 //! - **arming**: `spawn_enable_task` is the only place that inserts a cancel
 //!   token and spawns the enable task. Import, the boot re-arm
 //!   ([`DoppelgangerLifecycle::rearm_persisted_hold`]) and an early wake call it
 //!   under the lock.
-//! - **disable** ([`Self::disable_for_delete`]): holds `state_lock` across
+//! - **disable** (`Self::disable_for_delete`): holds `state_lock` across
 //!   cancel-token remove/cancel, then `set_validator_enabled(false)`. The token
 //!   is cancelled even when the write fails. No `.await`.
-//! - **delete** ([`Self::on_delete`]): holds the lock across the caller's remove
+//! - **delete** (`Self::on_delete`): holds the lock across the caller's remove
 //!   operation + unconditional cancel-token remove/cancel, and on success across
 //!   `remove_validator` (Local) + `cancel_monitoring` (PRD §KM-2 (b)+(Finding 3)).
 //! - **spawned enable task** (timer branch): acquires the lock after
@@ -641,7 +641,7 @@ impl DoppelgangerLifecycle {
     ///
     /// `residual` is not clamped to the window: a hold armed before the restart
     /// waits until its stored deadline. A later enable fails safe. A residual
-    /// past the range of `Instant` waits [`FAR_FUTURE`].
+    /// past the range of `Instant` waits `FAR_FUTURE`.
     pub fn rearm_persisted_hold(self: &Arc<Self>, pubkey: Pubkey, residual: Duration) {
         let _guard = self.lock_state();
         self.monitor.start_monitoring(pubkey);

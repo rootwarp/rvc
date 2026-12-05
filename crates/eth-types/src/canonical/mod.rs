@@ -1,7 +1,7 @@
 //! Canonical hex-parsing primitives — single source of truth for hex/GVR parsing.
 //!
 //! This module is the **only** place in `eth-types` that performs prefix-strip
-//! and hex-decode. [`pubkey_hex::strip_prefix`] and [`pubkey_hex::decode_hex`]
+//! and hex-decode. `pubkey_hex::strip_prefix` and `pubkey_hex::decode_hex`
 //! are the engine; typed constructors ([`parse_pubkey_hex`](pubkey_hex::parse_pubkey_hex),
 //! [`parse_gvr_hex`](gvr_hex::parse_gvr_hex),
 //! [`parse_signing_root_hex`](signing_root_hex::parse_signing_root_hex)) and

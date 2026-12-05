@@ -300,7 +300,7 @@ impl SlashingDb {
     ///   against `metadata.genesis_validators_root` (M-6 / ISSUE-3.5).
     ///   On mismatch, `Err(SlashingError::GenesisRootMismatch)` is returned.
     ///
-    /// All rows carry [`crate::stage::AUDIT_ORIGIN`] (`"local-vc"`) in the
+    /// All rows carry `crate::stage::AUDIT_ORIGIN` (`"local-vc"`) in the
     /// `client_cn` column. Per-CN audit visibility is via [`crate::audit_log`]
     /// in [`crate::PubkeyScopedDb`].
     #[tracing::instrument(name = "slashing.db.block", skip_all, fields(slashing_result))]
@@ -330,7 +330,7 @@ impl SlashingDb {
     ///   against `metadata.genesis_validators_root` (M-6 / ISSUE-3.5).
     ///   On mismatch, `Err(SlashingError::GenesisRootMismatch)` is returned.
     ///
-    /// All rows carry [`crate::stage::AUDIT_ORIGIN`] (`"local-vc"`) in the
+    /// All rows carry `crate::stage::AUDIT_ORIGIN` (`"local-vc"`) in the
     /// `client_cn` column. Per-CN audit visibility is via [`crate::audit_log`]
     /// in [`crate::PubkeyScopedDb`].
     ///

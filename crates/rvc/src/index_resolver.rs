@@ -3,7 +3,7 @@
 //! The doppelganger liveness loop is spawned only when doppelganger detection is
 //! on, and it no longer refreshes indices. [`IndexResolver`] is spawned
 //! unconditionally and is the only production caller of
-//! [`merge_validator_indices`](crate::liveness_loop::merge_validator_indices).
+//! [`merge_validator_indices`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -88,18 +88,18 @@ struct LastPass {
 
 /// The single index writer (ADR-R05).
 ///
-/// Owns the shared registry, the live [`PubkeyMap`](crate::orchestrator::PubkeyMap),
+/// Owns the shared registry, the live [`PubkeyMap`],
 /// a beacon client, both ends of the `key_gen` watch, and the epoch clock.
 /// Passes once at start, on every `key_gen` change, and on a slot wake that has
-/// a [`PassTrigger`]. A pass resolves pubkeys that are not yet in the registry
-/// and merges them through [`merge_validator_indices`](crate::liveness_loop::merge_validator_indices).
+/// a `PassTrigger`. A pass resolves pubkeys that are not yet in the registry
+/// and merges them through [`merge_validator_indices`].
 /// A pubkey missing from an `Ok` answer is not queried again until the next
 /// epoch. A failed `get_validators` sets no backoff.
 /// When the merge grows the set, `key_gen` is re-sent **after** the registry
 /// write so duty-cache invalidation observes the new index.
 ///
 /// While a revocation leaves the registry stale, every pass revalidates it
-/// instead (see [`Self::revalidate_at`]).
+/// instead (see `Self::revalidate_at`).
 pub struct IndexResolver {
     registry: SharedPubkeyIndexRegistry,
     pubkey_map: PubkeyMap,
@@ -140,7 +140,7 @@ impl IndexResolver {
     /// Run until the process token is cancelled or `key_gen` senders are dropped.
     ///
     /// The first pass runs before the first wait. Each pass is one
-    /// `index.resolve.tick` span. A slot wake without a [`PassTrigger`] opens
+    /// `index.resolve.tick` span. A slot wake without a `PassTrigger` opens
     /// no span and makes no BN call.
     ///
     /// A slot wake starts at most one pass. This is not a limit on
@@ -149,7 +149,7 @@ impl IndexResolver {
     /// `get_validators` call logs one WARN, also in a pass that a later call of
     /// the same pass recovers. A pass longer than a slot ends after the next
     /// slot wake is due. That wake comes when the pass ends, and it starts the
-    /// next pass only if a [`PassTrigger`] holds. Passes do not overlap.
+    /// next pass only if a `PassTrigger` holds. Passes do not overlap.
     pub async fn run(mut self) {
         info!("index resolver started");
         self.publish_gauge();
@@ -229,7 +229,7 @@ impl IndexResolver {
     /// One resolve pass at `epoch`.
     ///
     /// Tests call this instead of sleeping for an epoch. Production [`Self::run`]
-    /// calls [`Self::finish_wake`] for every pass.
+    /// calls `Self::finish_wake` for every pass.
     ///
     /// Compiled only for this crate's tests or when the `test-utils` feature
     /// is enabled. Integration tests see it through the self dev-dependency.

@@ -445,7 +445,7 @@ pub struct ServeArgs {
     pub dvt_timeout: Option<u64>,
 
     /// Path to the DVT allow-list TOML file (required when backend=dvt).
-    /// Format: [[peer]] entries with peer_cn and share_index.
+    /// Format: `[[peer]]` entries with peer_cn and share_index.
     #[cfg(feature = "dvt")]
     #[arg(long)]
     pub dvt_allowed_peers: Option<PathBuf>,

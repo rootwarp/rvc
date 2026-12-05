@@ -73,7 +73,7 @@ pub enum BodyForkLayout {
 /// `"fulu"`, `Some(Gloas)` for `"gloas"`. Pre-Deneb forks have no blob
 /// commitments and return `None`.
 ///
-/// Exact, case-sensitive match via [`ForkName::from_str`] + [`ForkName::body_layout`].
+/// Exact, case-sensitive match via `ForkName::from_str` + [`ForkName::body_layout`].
 /// Unrecognised strings (including wrong case) yield `None`.
 pub fn body_fork_layout(consensus_version: &str) -> Option<BodyForkLayout> {
     use std::str::FromStr;

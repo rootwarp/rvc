@@ -505,8 +505,8 @@ const DEFAULT_SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(384);
 /// # Lock order
 ///
 /// A call that needs both locks takes `sync_statuses` and then
-/// `health_trackers`. [`Self::health_scores`], [`Self::synced_indices`], and
-/// [`Self::fallback_unsynced`] follow that order. [`record_outcomes`] writes
+/// `health_trackers`. [`Self::health_scores`], `Self::synced_indices`, and
+/// `Self::fallback_unsynced` follow that order. `record_outcomes` writes
 /// health only. Sync polling writes sync only. Both locks are fair, so a
 /// writer queued on each lock blocks new readers. Opposite reader orders
 /// deadlock those two writers. `health_scores` has no production caller in
@@ -1292,7 +1292,7 @@ impl BnManager {
 
     /// `true` when fallback selection would accept this admitted node.
     ///
-    /// Uses the same tier floor as [`Self::fallback_unsynced`]. Unknown and
+    /// Uses the same tier floor as `Self::fallback_unsynced`. Unknown and
     /// unsynced nodes are false. A synced, healthy, admitted proposal node
     /// is true.
     #[cfg(any(test, feature = "test-utils"))]
@@ -2936,7 +2936,7 @@ impl BnManager {
 
     /// Head slot from every admitted node in the All role ([`BnRole::matches`]).
     ///
-    /// [`Self::broadcast_all`] takes the duty fence before the calls. A node
+    /// `Self::broadcast_all` takes the duty fence before the calls. A node
     /// revoked while the call is in flight, a missing `head_slot`, or a value
     /// that is not a base-10 slot number fails the call.
     pub async fn admitted_head_slots(&self) -> Result<Vec<u64>, BeaconError> {
@@ -5273,7 +5273,7 @@ impl AttestationApi for BnManager {
     }
 
     /// Each node attempt first takes one of the
-    /// [`SUBSCRIPTION_ATTEMPTS_IN_FLIGHT`] permits. In a broadcast, it then
+    /// `SUBSCRIPTION_ATTEMPTS_IN_FLIGHT` permits. In a broadcast, it then
     /// takes a broadcast permit of its node. It keeps both until it ends, also
     /// on the drain after the first `Ok` (1044-B1). One attempt budget bounds
     /// the waits and the POST of a broadcast attempt. The send gate of each

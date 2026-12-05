@@ -1071,10 +1071,10 @@ impl ServiceBuilder {
 
     /// Duration and confirmation from the configured beacon nodes.
     ///
-    /// Named networks must report [`Network::slot_duration_ms`], the forks of
-    /// [`Network::forks`] and the preset `genesis_fork_version`. Responding
+    /// Named networks must report `Network::slot_duration_ms`, the forks of
+    /// `Network::forks` and the preset `genesis_fork_version`. Responding
     /// nodes must report the same duration, the same `SLOTS_PER_EPOCH` as
-    /// [`Network::slots_per_epoch`], and the same genesis time as the
+    /// `Network::slots_per_epoch`, and the same genesis time as the
     /// configured genesis. A named network skips a BN that does not respond
     /// and fails when none do. Custom requires every configured BN. A miss,
     /// a bound failure, or a disagreement fails closed.

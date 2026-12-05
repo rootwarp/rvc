@@ -38,7 +38,7 @@ pub const SPAN_ID_KEY: &str = "span_id";
 /// Cached OpenTelemetry trace and span ids for one tracing span.
 ///
 /// Stored in span extensions by [`TraceIdLayer`]. Both fields are [`Copy`]
-/// newtypes (24 bytes total); their [`Display`] impls write hex digits
+/// newtypes (24 bytes total); their [`Display`](std::fmt::Display) impls write hex digits
 /// straight into a formatter without allocating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceIds {

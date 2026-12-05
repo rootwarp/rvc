@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// Field names are section-relative; `--flag` strings stay the pre-move longs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
 pub struct GrpcSignerArgs {
-    /// gRPC remote signer URL (e.g., https://signer.example.com:50051)
+    /// gRPC remote signer URL (e.g., <https://signer.example.com:50051>)
     #[arg(id = "grpc_signer_url", long = "grpc-signer-url")]
     pub url: Option<String>,
 

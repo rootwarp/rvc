@@ -120,9 +120,9 @@ struct Registered {
 /// Composition-root task registry: named spawns, panic containment, joined shutdown.
 ///
 /// Entry points:
-/// - [`spawn`](Self::spawn) — root owns a `()` future (`tokio::spawn` inside).
-/// - [`register`](Self::register) — primitive; wrap an existing [`JoinHandle`].
-/// - [`spawn_result`](Self::spawn_result) / [`register_result`](Self::register_result) —
+/// - `spawn` — root owns a `()` future (`tokio::spawn` inside).
+/// - `register` — primitive; wrap an existing [`JoinHandle`].
+/// - `spawn_result` / `register_result` —
 ///   `Result`-returning tasks. `Ok(Err(_))` records outcome `error` and requests
 ///   failure shutdown. Criticality stays the call site's [`ShutdownTier`].
 ///

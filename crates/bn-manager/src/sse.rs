@@ -320,11 +320,11 @@ fn content_type_is_event_stream(value: &reqwest::header::HeaderValue) -> bool {
 ///
 /// Other behaviours (unchanged):
 /// - Auto-reconnects on connection drop, when the response headers do not come
-///   in [`RESPONSE_TIMEOUT`], and when no newer slot comes in [`STALL_SLOTS`].
+///   in `RESPONSE_TIMEOUT`, and when no newer slot comes in `STALL_SLOTS`.
 /// - Supports failover to secondary endpoints when multiple configs are provided.
 /// - Falls back to polling after `MAX_CONSECUTIVE_FAILURES` consecutive connection failures
 ///   on the current endpoint before switching to the next one. A zero poll interval
-///   retries after [`ZERO_POLL_RETRY`] instead of waiting for shutdown.
+///   retries after `ZERO_POLL_RETRY` instead of waiting for shutdown.
 /// - Stops when `shutdown` resolves.
 pub async fn subscribe_events<F>(
     configs: Vec<SseConfig>,

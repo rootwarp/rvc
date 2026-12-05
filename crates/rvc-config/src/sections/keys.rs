@@ -46,7 +46,7 @@ pub struct KeysArgs {
     /// rvc refuses to start if default_fee_recipient is the zero address (0x000…000).
     ///
     /// Example file:
-    ///   [defaults]
+    ///   `[defaults]`
     ///   fee_recipient = "0xYourAddress"
     ///   gas_limit = 30000000
     #[arg(long = "validators-config")]

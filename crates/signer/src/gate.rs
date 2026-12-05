@@ -15,9 +15,12 @@
 //!    - acquire the per-pubkey async lock;
 //!    - check doppelganger, then admission, again under the lock (after the
 //!      lock wait, before any reservation);
-//!    - `spawn_blocking`: reserve, check doppelganger, then admission, once
-//!      more (the last check before BLS; an admission refusal deletes the
-//!      row this call reserved), then sign (with timeout) → reconcile;
+//!    - `spawn_blocking`: reserve, check doppelganger detection, then
+//!      admission, once more (the last check before BLS), then sign (with
+//!      timeout) → reconcile. A detection refusal there keeps the row. An
+//!      admission refusal there deletes the row this call inserted; if that
+//!      delete fails, the row is kept. A row from an earlier sign is never
+//!      deleted;
 //!    - record the standard RVC slashable metric families via
 //!      [`crate::core::StandardSlashableHooks`].
 //!
@@ -65,9 +68,9 @@
 //! first (`signing_allowed`, [`SigningGateError::BlockedByDoppelganger`]),
 //! then the caller task's beacon admission for the duty
 //! ([`SigningGateError::BeaconAdmissionRevoked`]; a missing scope refuses in
-//! production builds, and `VoluntaryExit` needs no admission). For unknown
-//! pubkeys the `SigningEnablement` implementation (e.g. `ForwardWindowMachine`)
-//! returns `false`, matching the fail-closed default
+//! every build without the `test-utils` feature, and `VoluntaryExit` needs no
+//! admission). For unknown pubkeys the `SigningEnablement` implementation
+//! (e.g. `ForwardWindowMachine`) returns `false`, matching the fail-closed default
 //! `<bool as FailClosedDefault>::default_when_unknown()` = `false`.
 //!
 //! The admission boundary is the last check before BLS: after the slashing
@@ -255,11 +258,12 @@ impl SigningGate {
     /// `signing_allowed` reads the process detection latch. After that latch
     /// is stored this returns `Err(BlockedByDoppelganger)` for every key,
     /// before admission is read. Slashable signs check doppelganger, then
-    /// admission, again under the per-validator lock and after the slashing-DB
-    /// reservation. The last check before BLS (after the reservation for a
-    /// slashable sign, this one for a non-slashable sign) is the admission
-    /// boundary: it is not atomic with the backend call. A BLS call already
-    /// started finishes or hits the sign timeout.
+    /// admission, again under the per-validator lock, and doppelganger
+    /// detection, then admission, after the slashing-DB reservation. The last
+    /// check before BLS (after the reservation for a slashable sign, this one
+    /// for a non-slashable sign) is the admission boundary: it is not atomic
+    /// with the backend call. A BLS call already started finishes or hits the
+    /// sign timeout.
     fn gate_decision(&self, pubkey: &PublicKey, duty: SigningDuty) -> Result<(), SigningGateError> {
         let enabled = doppelganger::signing_allowed(self.enablement.as_ref(), pubkey, duty);
         // Codify PRD §6.3: when the enablement returns false (unknown or blocked),
@@ -300,7 +304,9 @@ impl SigningGate {
     ///
     /// 1. Outer `gate_decision` — fails closed with its error (unknown pubkey → denied).
     /// 2. [`sign_slashable`] with [`TimeoutPolicy::DiscardStagedRow`]: lock →
-    ///    re-check enablement under lock → reserve → sign (timeout) → reconcile.
+    ///    re-check enablement, then admission, under the lock → reserve →
+    ///    check doppelganger detection, then admission → sign (timeout) →
+    ///    reconcile.
     ///    On reserve error → `SlashingBlocked`. On reserve-time persist failure →
     ///    `CommitFailed` (nothing written; same-root retry safe). On timeout /
     ///    unambiguous no-signature with Discard → `reconcile_unsigned` (a failed
@@ -316,7 +322,7 @@ impl SigningGate {
     ) -> Result<Vec<u8>, SigningGateError> {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
 
-        // Cheap outer enablement check (no lock). Core re-checks under the lock.
+        // Entry check: enablement, then admission (no lock). Core re-checks both.
         self.gate_decision(pubkey, SigningDuty::Block).inspect_err(|e| {
             warn!(
                 pubkey = %TruncatedPubkey::new(&pubkey_hex),
@@ -387,7 +393,7 @@ impl SigningGate {
     ) -> Result<Vec<u8>, SigningGateError> {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
 
-        // Cheap outer enablement check (no lock). Core re-checks under the lock.
+        // Entry check: enablement, then admission (no lock). Core re-checks both.
         self.gate_decision(pubkey, SigningDuty::Attestation).inspect_err(|e| {
             warn!(
                 pubkey = %TruncatedPubkey::new(&pubkey_hex),

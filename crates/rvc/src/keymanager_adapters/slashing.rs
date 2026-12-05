@@ -342,7 +342,7 @@ impl SlashingProtection for SlashingProtectionAdapter {
     ///
     /// The history count and the export each run on a `spawn_blocking` thread.
     /// The count takes `conn` and drops it before this function awaits the
-    /// import-window gate. [`ImportWindowGate::admit_capped`](super::import_window::ImportWindowGate::admit_capped)
+    /// import-window gate. `ImportWindowGate::admit_capped`
     /// then admits the export. The admission guard moves into the export
     /// closure and is dropped only after `export_pubkeys` returns, including
     /// when the caller has gone. A count error, a [`tokio::task::JoinError`],

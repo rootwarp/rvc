@@ -42,7 +42,7 @@ impl fmt::Display for HealthTier {
 /// Bounded `capability` label values for `rvc_bn_capability_state`.
 ///
 /// Code-derived only — never request-derived (cardinality).
-/// `publish_capability` drops any label outside [`ALL`].
+/// `publish_capability` drops any label outside `ALL`.
 pub mod bn_capability {
     pub const FORK_RECOGNISED: &str = "fork_recognised";
     pub const PRODUCE_BLOCK_V4: &str = "produce_block_v4";

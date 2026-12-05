@@ -59,7 +59,7 @@ pub struct KeymanagerApiDeps {
     /// DELETE inserts here before draining `signer`.
     pub quiesce_registry: Arc<QuiesceRegistry>,
     /// Process slot clock. [`build_keymanager_api`] builds one
-    /// [`ImportWindowGate`] from it for the single slashing adapter.
+    /// `ImportWindowGate` from it for the single slashing adapter.
     /// A second gate would not share the import mutex.
     pub slot_clock: Arc<dyn SlotClock>,
     /// Same lock the liveness loop uses for Safe sidecar cleanup.

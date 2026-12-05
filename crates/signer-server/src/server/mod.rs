@@ -1,8 +1,8 @@
 //! Signer server composition root (`server::run`).
 //!
 //! RF5-19 moved the former `main::run_serve` body into the library target.
-//! RF5-20 decomposes the first two phases into [`open_slashing_db`] and
-//! [`build_backend`]; RF5-21 adds [`build_grpc_router`] and [`spawn_http_api`].
+//! RF5-20 decomposes the first two phases into `open_slashing_db` and
+//! `build_backend`; RF5-21 adds `build_grpc_router` and `spawn_http_api`.
 
 mod backend;
 mod grpc;
@@ -200,13 +200,13 @@ impl Future for AbortOnDropJoin {
 /// Run the signer server until `shutdown` is cancelled.
 ///
 /// Composition root: crypto-provider install → password → TLS material →
-/// [`build_backend`] → hot-reload / metrics → [`open_slashing_db`] → one shared
-/// gate → [`spawn_http_api`] + [`build_grpc_router`] → serve until `shutdown`.
+/// `build_backend` → hot-reload / metrics → `open_slashing_db` → one shared
+/// gate → `spawn_http_api` + `build_grpc_router` → serve until `shutdown`.
 ///
 /// When `shutdown` fires, HTTP stops accepting (and open keep-alive connections
 /// stop taking new requests) before the gRPC drain starts. The reloader,
 /// metrics server, and HTTP listener are then joined. That whole shutdown is
-/// bounded by [`SHUTDOWN_DEADLINE`] (20s). The same deadline also bounds child
+/// bounded by `SHUTDOWN_DEADLINE` (20s). The same deadline also bounds child
 /// joins when `run_inner` fails without a cancel (startup / transport errors),
 /// so a wedged reloader cannot hang `run` forever. If the reloader join or the
 /// gRPC drain is still running at the deadline, owned children are aborted, a

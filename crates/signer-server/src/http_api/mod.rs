@@ -89,7 +89,7 @@ pub struct Web3SignerState {
 /// (Phase 3 `run_serve`) wraps it in the TLS accept loop. Exercised in tests via
 /// `tower::ServiceExt::oneshot` with no socket bound.
 ///
-/// A [`DefaultBodyLimit`] of [`MAX_BODY_BYTES`] caps every request body (Issue
+/// A [`DefaultBodyLimit`] of `MAX_BODY_BYTES` caps every request body (Issue
 /// 2.11). The two other request-hardening layers are Phase-3 accept-loop
 /// concerns and are deferred there: a **per-connection serve timeout** is applied
 /// at `serve_connection`, and **panic isolation** is provided by tokio — each

@@ -147,7 +147,7 @@ impl OrchestratorConfig {
 
     /// Replace sign/publish concurrency for attestation, sync, aggregate, and PTC.
     ///
-    /// Callers pass [`DispatchLimits::validated`]. A zero is rejected there
+    /// Callers pass `DispatchLimits::validated`. A zero is rejected there
     /// because `ready_chunks(0)` panics.
     pub fn with_dispatch_limits(mut self, limits: DispatchLimits) -> Self {
         self.dispatch_limits = limits;
@@ -352,7 +352,7 @@ where
 
 /// Main orchestrator for coordinating validator duties.
 ///
-/// Fields used by sibling `impl` blocks (e.g. [`crate::orchestrator::block_proposal`])
+/// Fields used by sibling `impl` blocks (e.g. `crate::orchestrator::block_proposal`)
 /// are `pub(crate)` so methods can live outside this module without a service seam.
 pub struct DutyOrchestrator<C, S, B>
 where

@@ -52,7 +52,7 @@ pub struct AppState {
     ///
     /// Each entry maps a 32-byte SHA-256 of the bearer token to the timestamps
     /// of recent `import_keystores` invocations within the rolling
-    /// [`IMPORT_KEYSTORES_WINDOW_SECS`] window.  Excess attempts return
+    /// `IMPORT_KEYSTORES_WINDOW_SECS` window.  Excess attempts return
     /// HTTP 429 with `Retry-After`, preventing thousands of bogus passwords
     /// from CPU-grinding the host on the keystore decrypt path.
     pub import_keystores_rate:

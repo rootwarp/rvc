@@ -7,8 +7,8 @@
 //! a parse failure cannot become a signature. Pre-Deneb forks have no layout
 //! ([`crate::body_fork_layout`] returns `None`) and are unsupported.
 //!
-//! Blinded bodies use the same fork split. [`decode_blinded`] and
-//! [`encode_blinded`] read `BlindedBeaconBlockBody{Deneb,Electra}`
+//! Blinded bodies use the same fork split. `decode_blinded` and
+//! `encode_blinded` read `BlindedBeaconBlockBody{Deneb,Electra}`
 //! (`execution_payload_header` instead of `execution_payload`; Electra still
 //! has `execution_requests`). A full payload object is not a blinded body.
 //! Gloas returns [`BodySszError::GloasUnsupported`] without reading the input.
@@ -209,7 +209,7 @@ pub fn encode_blinded(ssz: &[u8], layout: BodyForkLayout) -> Result<Value, BodyS
 /// - a raw JSON number where a quoted integer is also accepted (`quoted_u64`
 ///   decodes both to the same SSZ)
 ///
-/// [`crate::hex_fixed`] and [`crate::canonical`] still accept `0X`. Those
+/// `crate::hex_fixed` and [`crate::canonical`] still accept `0X`. Those
 /// helpers are not this wire seam.
 pub fn reject_beacon_api_lenient_spellings(value: &Value) -> Result<(), BodySszError> {
     match value {

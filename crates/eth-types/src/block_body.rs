@@ -28,7 +28,7 @@
 //! Isomorphic containers (primitive / already-aliased fields) use
 //! `ssz_container! { impl Type { fields… } }`. JSON `Vec<u8>` fields that are
 //! spec bitlist / bitvector / Bytes96 get **custom** impls — naive decorate
-//! encodes `Vec<u8>` as List[byte] (variable signature / committee bits).
+//! encodes `Vec<u8>` as `List[byte]` (variable signature / committee bits).
 //!
 //! **Path C landed ARCH-7h, 2026-08-18, baseline `ce9048c`.** Do not
 //! reintroduce encode/decode-facing twins. Path A (`ssz_types` 0.11+ /

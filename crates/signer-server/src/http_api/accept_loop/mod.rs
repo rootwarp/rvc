@@ -60,7 +60,7 @@ pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Serve the Web3Signer HTTP API over TLS on `listener` (ADR-005, R7).
 ///
 /// Per accepted connection: complete the rustls handshake (bounded by
-/// [`HANDSHAKE_TIMEOUT`]), extract the leaf client cert into a [`PeerCert`]
+/// `HANDSHAKE_TIMEOUT`), extract the leaf client cert into a [`PeerCert`]
 /// request extension, and serve the **opaque** `router` over HTTP/1.1 via hyper
 /// `serve_connection` (no upgrades — research R6). Each connection runs in its
 /// own task, so one bad client (handshake failure or a panicking handler) never
@@ -68,16 +68,16 @@ pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// slow-header (slowloris) connections.
 ///
 /// Hardening (3.3 review):
-/// - a [`Semaphore`] caps concurrency at [`MAX_CONCURRENT_CONNECTIONS`] —
+/// - a [`Semaphore`] caps concurrency at `MAX_CONCURRENT_CONNECTIONS` —
 ///   acquired before each accept, so a flood applies backpressure rather than
 ///   spawning unbounded tasks;
-/// - an `accept()` error backs off [`ACCEPT_ERROR_BACKOFF`] so EMFILE/ENFILE
+/// - an `accept()` error backs off `ACCEPT_ERROR_BACKOFF` so EMFILE/ENFILE
 ///   cannot busy-spin the loop;
 /// - on `shutdown`, the loop stops accepting and each open connection's hyper
 ///   [`Connection::graceful_shutdown`](http1::Connection::graceful_shutdown) is
 ///   wired to the same token, so an idle keep-alive client cannot keep serving
 ///   new `/sign` requests during the drain; an in-progress request still finishes,
-///   then the connection closes (bounded by [`DRAIN_TIMEOUT`]).
+///   then the connection closes (bounded by `DRAIN_TIMEOUT`).
 ///
 /// `router` is taken as an opaque [`axum::Router`]; this module stays ignorant
 /// of `/sign` and the gate (extraction-readiness).

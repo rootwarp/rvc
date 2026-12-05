@@ -107,6 +107,20 @@ jobs:
       - name: Run clippy (dvt feature — Gate 1 secret-sink coverage)
         run: cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings
 
+      # #949: rustdoc with warnings denied. A doc link to a private, missing or
+      # cfg-gated item fails here. Both feature sets: a link to a
+      # `test-utils`-only item breaks only the default build. `--lib` because
+      # the `rvc` and `rvc-signer` bins have the same doc paths as their libs.
+      - name: Check rustdoc (default features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps --lib
+
+      - name: Check rustdoc (all features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --all-features --no-deps --lib
+
       # Dependency hygiene (SEC-10): fail closed on unignored RustSec advisories.
       # Policy ignores for known-blocked transitive crates live in `.cargo/audit.toml`.
       - name: Install cargo-audit
@@ -504,7 +518,11 @@ jobs:
       # this step is the test run those cfg(dvt) gates need.
       # `--final-status-level pass` lists passed names so a vacuous empty
       # feature-gated suite cannot hide in a green summary.
+      # #949: this run links rvc-signer without test-utils. The env makes
+      # tests/signer_production_arms.rs fail if test-utils is ever on here.
       - name: Run signer-server DVT enumeration gate
+        env:
+          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
         run: cargo nextest run -p rvc-signer-server --features dvt --final-status-level pass
 
       # 7.5: Gloas boundary suite + rvc-bin Gloas-head smoke. Whole packages

@@ -381,7 +381,7 @@ pub(crate) fn check_attestation(
 // ── ARCH-5h test-utils oracle ─────────────────────────────────────────────────
 
 /// First EIP-3076 slashing pair in a committed history, via production
-/// [`check_block`] / [`check_attestation`].
+/// `check_block` / `check_attestation`.
 ///
 /// Min-slot / min-target / watermark floors are **not** violations here —
 /// those are liveness constraints (a valid history may contain an older row
@@ -468,7 +468,7 @@ pub fn first_eip3076_history_violation(
     None
 }
 
-/// Whether production [`check_block`] would accept `slot`/`signing_root`
+/// Whether production `check_block` would accept `slot`/`signing_root`
 /// against `history` (no watermarks). `true` for Stage or Resign.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn eip3076_allows_block(
@@ -487,7 +487,7 @@ pub fn eip3076_allows_block(
     check_block(pubkey, &hist, &BlockWatermarks::default(), &candidate, strict).is_ok()
 }
 
-/// Whether production [`check_attestation`] would accept the candidate
+/// Whether production `check_attestation` would accept the candidate
 /// against `history` (no watermarks). `true` for Stage or Duplicate.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn eip3076_allows_attestation(

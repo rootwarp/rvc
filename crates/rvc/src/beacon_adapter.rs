@@ -271,7 +271,7 @@ mod tests {
         HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED, PUBLISH_EXECUTION_PAYLOAD_ENVELOPES_PATH,
     };
     use block_service::BeaconBlockClient;
-    use bn_manager::{BnManager, BnManagerConfig};
+    use bn_manager::{BnManager, BnManagerConfig, MockBeaconNodeClient};
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -290,6 +290,50 @@ mod tests {
             .set_body_string(
                 r#"{"data":{"slot":"1","proposer_index":"0","parent_root":"0x00","state_root":"0x00","body":{}}}"#,
             )
+    }
+
+    /// #949 (RSA N8, B4): the proposer watch is sampled before the
+    /// proposer's `duty_fence`. A revoke of its last node between the two
+    /// gives `NoAdmittedNode`, and the block fence must not hold. A sample
+    /// after the fence, or a fence that drops the watch on `NoAdmittedNode`,
+    /// would hold.
+    #[test]
+    fn a_proposer_revoke_between_the_watch_sample_and_the_fence_breaks_the_fence() {
+        let main = Arc::new(MockBeaconNodeClient::new());
+        let proposer = Arc::new(MockBeaconNodeClient::new());
+        proposer.revoke_in_duty_fence();
+        let adapter = BeaconBlockAdapter::with_proposer(main, proposer.clone());
+
+        let fence = adapter.duty_fence().expect("no admitted proposer node still fences on main");
+
+        assert_eq!(proposer.duty_fence_calls(), 1, "the proposer fence ran once");
+        assert!(!fence.holds(), "the fence must carry the pre-revoke proposer generation");
+    }
+
+    /// #949 (Harper N9, B5): a proposer `duty_fence` error other than
+    /// `NoAdmittedNode` fails the block fence. A fence that takes every error
+    /// as `NoAdmittedNode` would hold with an unchecked proposer admission.
+    #[test]
+    fn a_proposer_fence_error_other_than_no_admitted_node_fails_the_fence() {
+        let main = Arc::new(MockBeaconNodeClient::new());
+        let proposer = Arc::new(MockBeaconNodeClient::new());
+        let _ = proposer.track_admission();
+        proposer.fail_duty_fence("proposer pool down");
+        let adapter = BeaconBlockAdapter::with_proposer(main, proposer.clone());
+
+        let result = adapter.duty_fence();
+
+        assert_eq!(proposer.duty_fence_calls(), 1, "the proposer fence ran once");
+        match result {
+            Err(BlockServiceError::Beacon(message)) => assert!(
+                message.contains("proposer pool down"),
+                "the proposer error must pass through, got {message:?}"
+            ),
+            Err(other) => panic!("expected the proposer beacon error, got {other:?}"),
+            Ok(fence) => {
+                panic!("no fence may come from a failed proposer fence, holds={}", fence.holds())
+            }
+        }
     }
 
     /// First proposer node down → second is used and a block is produced.

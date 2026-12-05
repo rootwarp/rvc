@@ -64,7 +64,7 @@ impl RefreshService {
         Self::with_denylist(providers, known_pubkeys, None, interval, cancel_token)
     }
 
-    /// Like [`new`], but never re-discovers pubkeys for which `is_denied` returns true.
+    /// Like `new`, but never re-discovers pubkeys for which `is_denied` returns true.
     pub fn with_denylist(
         providers: Vec<Arc<dyn SecretProvider>>,
         known_pubkeys: HashSet<[u8; 48]>,

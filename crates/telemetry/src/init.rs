@@ -111,7 +111,7 @@ fn build_provider(
 /// silence); only the accidental-empty cases fall back to `default_level`.
 ///
 /// This never panics: `default_level` is fed through the lossy
-/// [`EnvFilter::new`], which *ignores* an invalid directive (printing a warning)
+/// `EnvFilter::new`, which *ignores* an invalid directive (printing a warning)
 /// rather than panicking. Callers pass a static `"info"`. This is the single
 /// shared implementation both `bin/rvc` and `bin/rvc-signer` route their
 /// subscriber init through, so the two binaries cannot drift on default level

@@ -324,7 +324,7 @@ pub fn self_signed_leaf_der(cn: &str) -> Vec<u8> {
 
 /// Wiremock responder that notifies a channel when a request is recorded.
 ///
-/// The send happens in [`Respond::respond`], after wiremock has stored the
+/// The send happens in `Respond::respond`, after wiremock has stored the
 /// request. Waiting on the receiver is the publish, not a clock.
 #[derive(Clone)]
 pub struct SignalOnReceipt {

@@ -481,14 +481,14 @@ impl SlashingDb {
     /// Export slashing protection for `pubkeys` only.
     ///
     /// The second value lists the requested keys that had any row or any
-    /// watermark, in first-seen order after [`requested_pubkeys`] dedup. A key
+    /// watermark, in first-seen order after `requested_pubkeys` dedup. A key
     /// with neither is an explicit empty record and is absent from that list.
-    /// A watermark-only key is included: [`export_validator`] emits a synthetic
+    /// A watermark-only key is included: `export_validator` emits a synthetic
     /// floor for every watermark, so an empty record is exactly "no rows and
     /// no watermarks".
     ///
     /// Read-only. One `conn` lock covers every requested key, and
-    /// [`export_validator`] runs only for those keys. An unrepresentable floor
+    /// `export_validator` runs only for those keys. An unrepresentable floor
     /// on a key that was not requested does not fail this call. A requested
     /// key that cannot be represented fails the whole call; no partial
     /// interchange is returned and the synthetic-record counter is unchanged.
@@ -677,7 +677,7 @@ impl SlashingDb {
     /// `rvc_slashing_import_conn_hold_ms` is `conn.lock()` through `COMMIT`
     /// (one sample on rollback after the lock is taken; none if the call
     /// returns before the lock). Numeric fields are parsed by
-    /// [`parse_interchange`] before the lock.
+    /// `parse_interchange` before the lock.
     pub fn import(
         &self,
         interchange: &InterchangeFormat,

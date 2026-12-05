@@ -13,6 +13,9 @@ pub mod metrics;
 mod reader;
 mod rules;
 mod scoped;
+// stage.rs is byte-pinned (T19 / A-12), so its one doc link to this private
+// module is allowed here and not edited in the file.
+#[allow(rustdoc::private_intra_doc_links)]
 mod stage;
 mod types;
 

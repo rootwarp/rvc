@@ -3,7 +3,7 @@
 //! Split from the former grab-bag `http_api::tls` (RF5-22 / F34). Accept-loop
 //! concerns live in [`super::accept_loop`]; audit CN derivation lives in
 //! [`crate::audit::cn::audit_cn`]. Shared path-preserving file I/O is
-//! [`crate::tls_io`].
+//! `crate::tls_io`.
 //!
 //! rustls 0.23 resolves a process-global default
 //! [`CryptoProvider`](rustls::crypto::CryptoProvider) when
@@ -91,7 +91,7 @@ pub enum HttpTlsError {
     #[error("invalid server certificate or key: {0}")]
     ServerCert(rustls::Error),
     /// A cert/key/CA file could not be read (missing, unreadable). Names the path
-    /// via the shared [`TlsFileError`] representation.
+    /// via the shared `TlsFileError` representation.
     #[error(transparent)]
     Read(#[from] TlsFileError),
     /// A PEM file failed to decode. Names the path and the fault. The fault is

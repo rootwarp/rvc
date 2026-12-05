@@ -14,7 +14,7 @@ fn default_monitoring_interval() -> u64 {
 /// Field names are section-relative; `--flag` strings stay the pre-move longs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
 pub struct MonitoringArgs {
-    /// Remote monitoring endpoint URL (e.g., https://beaconcha.in/api/v1/client/metrics?apikey=...)
+    /// Remote monitoring endpoint URL (e.g., <https://beaconcha.in/api/v1/client/metrics?apikey=...>)
     #[arg(id = "monitoring_endpoint", long = "monitoring-endpoint")]
     pub endpoint: Option<String>,
 

@@ -1696,7 +1696,7 @@ async fn finish_accepted<T: Send>(env: AttemptEnv, attempt: BnAttempt<T>) -> Fin
     Finished { index, outcome: BnOutcome { endpoint, result, latency: elapsed } }
 }
 
-/// One fast partial and one caller-supplied attempt, through [`first_ok_with`].
+/// One fast partial and one caller-supplied attempt, through `first_ok_with`.
 ///
 /// The attestation publish tests use this so a short overhang can cut the wait
 /// without a second HTTP server.
