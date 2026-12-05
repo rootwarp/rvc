@@ -358,10 +358,14 @@ impl DutyManagementService {
         }
     }
 
-    /// Sets `proposer_root_changed` as soon as a previously cached proposer
-    /// `dependent_root` changes, before the next await after the cache
-    /// write, so a caller that drops the check part way still sees a change
-    /// it cached.
+    /// Sets `proposer_root_changed` when a previously cached proposer
+    /// `dependent_root` changes, with no await after the refresh, so a caller
+    /// that drops the check part way still sees a change it cached.
+    ///
+    /// The new root is the one the refresh cached, not a later cache read. A
+    /// revocation after the cache sample makes the refresh refill the epoch;
+    /// a refill with the sampled root is not a root change and is not counted
+    /// as a reorg.
     #[tracing::instrument(name = "orchestrator.check_reorg", level = "debug", skip_all, fields(epoch = current_epoch))]
     pub(crate) async fn check_reorg_at_epoch_boundary(
         &self,
@@ -404,32 +408,38 @@ impl DutyManagementService {
                 }
             }
 
-            let proposer_cached = self.duty_tracker.is_proposer_epoch_cached(epoch).await;
             let old_proposer_root =
                 self.duty_tracker.get_cached_proposer_dependent_root(epoch).await;
-            match utils::timed(
+            #[cfg(test)]
+            reach_proposer_reorg_point(epoch, ProposerReorgPoint::AfterSample);
+            let refreshed = utils::timed(
                 "proposer_reorg_check",
                 self.config.timeouts.duty_fetch,
                 self.duty_tracker.check_and_refetch_proposer_if_root_changed(epoch),
             )
-            .await
-            {
-                TimedOutcome::Ok(true) if proposer_cached => {
+            .await;
+            #[cfg(test)]
+            reach_proposer_reorg_point(epoch, ProposerReorgPoint::AfterRefresh);
+            match refreshed {
+                TimedOutcome::Ok(Some(new_root))
+                    if old_proposer_root.as_ref() == Some(&new_root) =>
+                {
+                    debug!(epoch, head = %new_root, "Proposer duties refilled with the sampled root");
+                }
+                TimedOutcome::Ok(Some(new_root)) if old_proposer_root.is_some() => {
                     proposer_root_changed.store(true, Ordering::Release);
-                    let new_root =
-                        self.duty_tracker.get_cached_proposer_dependent_root(epoch).await;
                     warn!(
                         epoch,
                         old_head = ?old_proposer_root,
-                        new_head = ?new_root,
+                        new_head = %new_root,
                         "Reorg detected: proposer duties refetched"
                     );
                     RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["proposer"]).inc();
                 }
-                TimedOutcome::Ok(true) => {
+                TimedOutcome::Ok(Some(_)) => {
                     debug!(epoch, "Proposer duties fetched (was uncached)");
                 }
-                TimedOutcome::Ok(false) => {}
+                TimedOutcome::Ok(None) => {}
                 TimedOutcome::Err(e) => {
                     warn!(epoch, error = %e, "Failed to check proposer dependent root");
                 }
@@ -977,12 +987,43 @@ type PrepareHook = Box<dyn FnMut(PreparePoint)>;
 #[cfg(test)]
 type SlotDutiesHook = Box<dyn FnMut(Slot)>;
 
+/// A point in [`DutyManagementService::check_reorg_at_epoch_boundary`] where
+/// a test can move the admission generation.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProposerReorgPoint {
+    /// After the proposer cache sample of an epoch, before its refresh.
+    AfterSample,
+    /// After the refresh of that epoch returns, before its result is used.
+    AfterRefresh,
+}
+
+#[cfg(test)]
+type ProposerReorgHook = Box<dyn FnMut(u64, ProposerReorgPoint)>;
+
 #[cfg(test)]
 thread_local! {
     /// Runs in [`DutyManagementService::submit_committee_subscriptions`] after
     /// the read of the duties of each slot, when a test sets it on this thread.
     static AFTER_SLOT_DUTIES: std::cell::RefCell<Option<SlotDutiesHook>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs at each [`ProposerReorgPoint`] of each epoch, when a test sets it
+    /// on this thread.
+    static PROPOSER_REORG_HOOK: std::cell::RefCell<Option<ProposerReorgHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn reach_proposer_reorg_point(epoch: u64, point: ProposerReorgPoint) {
+    PROPOSER_REORG_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(epoch, point);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1568,6 +1609,148 @@ mod tests {
             config,
             Arc::default(),
         )
+    }
+
+    const REORG_EPOCH: u64 = 10;
+    const ROOT_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ROOT_B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A service whose tracker follows the mock's admission generation, with
+    /// root A cached for the two epochs that a check at `REORG_EPOCH` reads.
+    struct ProposerReorgFixture {
+        service: DutyManagementService,
+        generation: Arc<std::sync::atomic::AtomicU64>,
+        roots: Arc<parking_lot::Mutex<HashMap<u64, &'static str>>>,
+    }
+
+    impl ProposerReorgFixture {
+        async fn seeded() -> Self {
+            let roots = Arc::new(parking_lot::Mutex::new(HashMap::from([
+                (REORG_EPOCH, ROOT_A),
+                (REORG_EPOCH + 1, ROOT_A),
+            ])));
+            let answers = Arc::clone(&roots);
+            let mock = Arc::new(
+                bn_manager::MockBeaconNodeClient::new()
+                    .with_get_attester_duties(|_e, _i| Ok(empty_dependent_root_response()))
+                    .with_get_proposer_duties(move |epoch| {
+                        Ok(beacon::DependentRootResponse {
+                            dependent_root: answers.lock()[&epoch].to_string(),
+                            execution_optimistic: false,
+                            data: Vec::new(),
+                        })
+                    }),
+            );
+            let generation = mock.track_admission();
+            let service = build_service_with_mock(mock, make_config());
+            for epoch in [REORG_EPOCH, REORG_EPOCH + 1] {
+                service.duty_tracker.fetch_proposer_duties(epoch).await.expect("seed root A");
+            }
+            Self { service, generation, roots }
+        }
+
+        /// The beacon node answers `root` for `epoch` from now on.
+        fn answer(&self, epoch: u64, root: &'static str) {
+            self.roots.lock().insert(epoch, root);
+        }
+
+        /// Runs the check at `REORG_EPOCH`. The admission generation moves
+        /// at each `(epoch, point)` of `revocations`. Returns the root-change
+        /// flag.
+        async fn check_with_revocations(&self, revocations: &[(u64, ProposerReorgPoint)]) -> bool {
+            let generation = Arc::clone(&self.generation);
+            let at = revocations.to_vec();
+            PROPOSER_REORG_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |epoch, point| {
+                    if at.contains(&(epoch, point)) {
+                        generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            });
+            let changed = AtomicBool::new(false);
+            self.service.check_reorg_at_epoch_boundary(REORG_EPOCH, &changed).await;
+            PROPOSER_REORG_HOOK.with(|hook| hook.borrow_mut().take());
+            let moved = self.generation.load(Ordering::SeqCst);
+            assert_eq!(moved, revocations.len() as u64, "each revocation point was reached");
+            changed.load(Ordering::Acquire)
+        }
+
+        async fn cached_root(&self, epoch: u64) -> Option<String> {
+            self.service.duty_tracker.get_cached_proposer_dependent_root(epoch).await
+        }
+    }
+
+    fn proposer_reorgs() -> u64 {
+        RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["proposer"]).get()
+    }
+
+    /// Harper N1 / RSA N5 (#975 R1): a revocation after the proposer sample
+    /// makes the refresh refill the epoch. A refill with the sampled root is
+    /// not a root change: no flag and no reorg count.
+    #[tokio::test]
+    async fn a_revocation_refill_with_the_sampled_proposer_root_is_not_a_root_change() {
+        let f = ProposerReorgFixture::seeded().await;
+        let reorgs = proposer_reorgs();
+
+        let changed =
+            f.check_with_revocations(&[(REORG_EPOCH, ProposerReorgPoint::AfterSample)]).await;
+
+        assert!(!changed, "a same-root refill must not owe the preferences step a re-sign");
+        assert_eq!(proposer_reorgs() - reorgs, 0, "a same-root refill is not a reorg");
+        assert_eq!(f.cached_root(REORG_EPOCH).await.as_deref(), Some(ROOT_A), "refilled");
+    }
+
+    /// Review of #1214: a second revocation lands after the same-root refill
+    /// and before the caller uses the refresh result. The caller compares the
+    /// root that the refresh cached, so it sees no root change and counts no
+    /// reorg, though a cache read now finds nothing.
+    #[tokio::test]
+    async fn a_revocation_after_a_same_root_refill_is_not_a_root_change() {
+        let f = ProposerReorgFixture::seeded().await;
+        let reorgs = proposer_reorgs();
+
+        let changed = f
+            .check_with_revocations(&[
+                (REORG_EPOCH, ProposerReorgPoint::AfterSample),
+                (REORG_EPOCH, ProposerReorgPoint::AfterRefresh),
+            ])
+            .await;
+
+        assert!(!changed, "the refill had the sampled root");
+        assert_eq!(proposer_reorgs() - reorgs, 0, "a same-root refill is not a reorg");
+        assert_eq!(f.cached_root(REORG_EPOCH).await, None, "the second revocation hides it");
+    }
+
+    /// A refill after a revocation that brings a new root is a root change.
+    #[tokio::test]
+    async fn a_revocation_refill_with_a_new_proposer_root_is_a_root_change() {
+        let f = ProposerReorgFixture::seeded().await;
+        f.answer(REORG_EPOCH, ROOT_B);
+        let reorgs = proposer_reorgs();
+
+        let changed =
+            f.check_with_revocations(&[(REORG_EPOCH, ProposerReorgPoint::AfterSample)]).await;
+
+        assert!(changed, "root B over the sampled root A owes the preferences step a re-sign");
+        assert_eq!(proposer_reorgs() - reorgs, 1);
+        assert_eq!(f.cached_root(REORG_EPOCH).await.as_deref(), Some(ROOT_B));
+    }
+
+    /// Epoch E changes root with no revocation. A revocation then lands after
+    /// the sample of E+1, whose refill has the sampled root. The flag that E
+    /// set stays set, and only E counts as a reorg.
+    #[tokio::test]
+    async fn a_same_root_refill_keeps_the_root_change_of_the_epoch_before() {
+        let f = ProposerReorgFixture::seeded().await;
+        f.answer(REORG_EPOCH, ROOT_B);
+        let reorgs = proposer_reorgs();
+
+        let changed =
+            f.check_with_revocations(&[(REORG_EPOCH + 1, ProposerReorgPoint::AfterSample)]).await;
+
+        assert!(changed, "the E+1 refill must not clear the change that E owes");
+        assert_eq!(proposer_reorgs() - reorgs, 1, "only E is a reorg");
+        assert_eq!(f.cached_root(REORG_EPOCH + 1).await.as_deref(), Some(ROOT_A), "refilled");
     }
 
     /// Pre-Gloas epochs must not POST duties/ptc (avoids BN 500 → ERROR spam).

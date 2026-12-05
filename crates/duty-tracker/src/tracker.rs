@@ -861,11 +861,18 @@ impl DutyTracker {
         servable(&cache, epoch, now).map(|c| c.dependent_root.clone())
     }
 
+    /// Request `epoch`'s proposer duties again and cache the answer when the
+    /// epoch is not cached or its `dependent_root` changed.
+    ///
+    /// Returns the `dependent_root` this call cached when it reports a change:
+    /// the epoch was not cached, or `insert_proposer` saw another root.
+    /// `None` when the root did not change. The caller gets the root from the
+    /// answer, not from a later read that a revocation can make stale.
     #[tracing::instrument(name = "duty_tracker.check_proposer_reorg", level = "debug", skip_all, fields(epoch =epoch, duty = %observability::logging::fields::Duty::Block.as_str()))]
     pub async fn check_and_refetch_proposer_if_root_changed(
         &self,
         epoch: u64,
-    ) -> Result<bool, DutyTrackerError> {
+    ) -> Result<Option<String>, DutyTrackerError> {
         let stamp = self.fetch_stamp();
         // A stale entry counts as uncached.
         let cached_root = {
@@ -875,8 +882,16 @@ impl DutyTracker {
         };
 
         if cached_root.is_none() {
-            self.fetch_proposer_duties(epoch).await?;
-            return Ok(true);
+            let stamp = self.fetch_stamp();
+            let response = self
+                .beacon
+                .get_proposer_duties(epoch, &self.fork_schedule)
+                .await
+                .map_err(DutyTrackerError::BeaconError)?;
+            self.admit_proposer(epoch, response.dependent_root.clone(), &response.data, stamp)
+                .await?;
+            info!(epoch, count = response.data.len(), "Cached proposer duties for epoch");
+            return Ok(Some(response.dependent_root));
         }
 
         let response = self
@@ -893,12 +908,13 @@ impl DutyTracker {
                 "Proposer dependent root changed, refetching duties"
             );
 
-            return self
-                .admit_proposer(epoch, response.dependent_root, &response.data, stamp)
-                .await;
+            let changed = self
+                .admit_proposer(epoch, response.dependent_root.clone(), &response.data, stamp)
+                .await?;
+            return Ok(changed.then_some(response.dependent_root));
         }
 
-        Ok(false)
+        Ok(None)
     }
 
     pub async fn is_proposer_epoch_cached(&self, epoch: u64) -> bool {
@@ -2203,7 +2219,7 @@ mod tests {
         let tracker = DutyTracker::new(beacon, validator_indices);
 
         let changed = tracker.check_and_refetch_proposer_if_root_changed(10).await.unwrap();
-        assert!(changed);
+        assert_eq!(changed.as_deref(), Some("0xdeproot"));
         assert!(tracker.is_proposer_epoch_cached(10).await);
     }
 
@@ -2222,7 +2238,7 @@ mod tests {
         assert_eq!(root1, Some("0xfirst_root".to_string()));
 
         let changed = tracker.check_and_refetch_proposer_if_root_changed(10).await.unwrap();
-        assert!(changed);
+        assert_eq!(changed.as_deref(), Some("0xsecond_root"));
 
         let root2 = tracker.get_cached_proposer_dependent_root(10).await;
         assert_eq!(root2, Some("0xsecond_root".to_string()));
@@ -2241,7 +2257,7 @@ mod tests {
         tracker.fetch_proposer_duties(10).await.unwrap();
 
         let changed = tracker.check_and_refetch_proposer_if_root_changed(10).await.unwrap();
-        assert!(!changed);
+        assert_eq!(changed, None);
     }
 
     #[tokio::test]
@@ -3804,7 +3820,7 @@ mod tests {
 
         let result = refresh.await.expect("refresh task");
         assert!(
-            matches!(result, Ok(false)),
+            matches!(result, Ok(None)),
             "a same-root refresh must report no root change, got {result:?}"
         );
         assert_eq!(
@@ -3864,7 +3880,11 @@ mod tests {
         let changed =
             tracker.check_and_refetch_proposer_if_root_changed(STAMP_EPOCH).await.expect("refresh");
 
-        assert!(changed, "a stale entry counts as uncached, so the cold path reports Ok(true)");
+        assert_eq!(
+            changed.as_deref(),
+            Some("0xroot_a"),
+            "a stale entry counts as uncached, so the cold path reports its root"
+        );
         assert_eq!(proposer_entry(&tracker).await, entry("0xroot_a", 1), "re-stamped");
         for reader in ProposerReader::ALL {
             assert!(reader.hits(&tracker).await, "{reader:?} serves the re-stamped entry");
@@ -3881,14 +3901,14 @@ mod tests {
         }
         let changed =
             tracker.check_and_refetch_proposer_if_root_changed(STAMP_EPOCH).await.expect("refresh");
-        assert!(!changed, "the refresh read sees the fresh entry");
+        assert_eq!(changed, None, "the refresh read sees the fresh entry");
 
         bump(&generation);
 
         assert_no_proposer_reader_hits(&tracker, "after a bump").await;
         let changed =
             tracker.check_and_refetch_proposer_if_root_changed(STAMP_EPOCH).await.expect("refresh");
-        assert!(changed, "the refresh read treats the stale entry as uncached");
+        assert!(changed.is_some(), "the refresh read treats the stale entry as uncached");
     }
 
     /// Holds a proposer fetch, runs `clear_cache()`, bumps if asked, then
@@ -4051,6 +4071,36 @@ mod tests {
         }
     }
 
+    /// RSA N7 (#975 R1): the test-only setter loads its stamp after it takes
+    /// the write guard. A bump while it waits for the guard is in its stamp.
+    #[tokio::test]
+    async fn test_only_cache_proposer_duties_stamps_inside_its_write_guard() {
+        let (_mock, tracker, generation) =
+            stamped(mock_proposer(proposer_stamp_response("0xroot_a")));
+        let duties = proposer_stamp_response("0xroot_a").data;
+        let held = tracker.proposer_cache.write().await;
+        let mut setter =
+            std::pin::pin!(tracker.cache_proposer_duties(STAMP_EPOCH, "0xroot_a".into(), &duties));
+
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(setter.as_mut(), cx))
+        })
+        .await;
+        assert!(first.is_pending(), "the setter waits for the held write guard");
+        bump(&generation);
+        drop(held);
+
+        assert!(!setter.await, "nothing was cached before");
+        assert_eq!(
+            proposer_entry(&tracker).await,
+            entry("0xroot_a", 1),
+            "the stamp is loaded after the guard, so it holds the bump"
+        );
+        for reader in ProposerReader::ALL {
+            assert!(reader.hits(&tracker).await, "{reader:?} serves the entry");
+        }
+    }
+
     #[tokio::test]
     async fn bump_between_proposer_refresh_read_lock_and_stamp_check_takes_the_cold_path() {
         let (mock, tracker, generation) =
@@ -4064,7 +4114,7 @@ mod tests {
 
         assert_eq!(generation.load(Ordering::Acquire), 1, "hook ran");
         assert!(
-            changed.expect("refresh"),
+            changed.expect("refresh").is_some(),
             "the refresh read loads the generation inside its guard, so it sees a stale entry"
         );
         assert_eq!(mock.get_proposer_duties_calls().len(), 2, "seed, then the cold-path fetch");

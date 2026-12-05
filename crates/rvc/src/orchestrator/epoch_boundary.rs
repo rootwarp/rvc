@@ -3799,9 +3799,8 @@ mod tests {
     }
 
     /// Hands the pass to a lock holder when the first proposer reorg check
-    /// returns, after it cached the beacon node's root and before the caller
-    /// reads that root back, and waits until the holder has the proposer
-    /// cache's write lock.
+    /// returns, after it cached the beacon node's root, and waits until the
+    /// holder has the proposer cache's write lock.
     #[derive(Clone)]
     struct CachedRootGate(Arc<parking_lot::Mutex<Option<Handoff>>>);
 
@@ -3823,13 +3822,15 @@ mod tests {
     }
 
     /// RSA B1 / Harper B1 (fix2): a root change the reorg check cached is
-    /// broadcast on retry when the step bound cuts the check at its read of
-    /// the new root, the first await after the cache write. Root A is cached
-    /// for E and the beacon node answers B. When E's proposer check returns,
-    /// a thread takes the proposer cache's write lock, so that read waits
-    /// until the 2 s step bound drops the check. The retry broadcasts B once.
+    /// broadcast on retry when the step bound cuts the check after the cache
+    /// write. Root A is cached for E and the beacon node answers B. When E's
+    /// proposer check returns, a thread takes the proposer cache's write
+    /// lock. The caller flags and warns for E with no await (#983: it takes
+    /// root B from the refresh, not from a cache read), and the next proposer
+    /// cache read waits until the 2 s step bound drops the check. The retry
+    /// broadcasts B once.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_root_change_cut_at_its_cached_root_read_is_broadcast_on_retry() {
+    async fn a_root_change_cut_after_its_refresh_is_broadcast_on_retry() {
         let epoch = create_test_fork_schedule().gloas_fork_epoch;
         let local = SecretKey::generate();
         let local_hex = format!("0x{}", hex::encode(local.public_key().to_bytes()));
@@ -3866,8 +3867,14 @@ mod tests {
         assert_eq!(elapsed, bound, "at the 2 s step bound");
         assert_eq!(
             warns.lines(),
-            [format!("Epoch boundary step timed out epoch={epoch} step=ReorgCheck timeout=2s")],
-            "cut at the read, before the reorg warn"
+            [
+                format!(
+                    "Reorg detected: proposer duties refetched epoch={epoch} \
+                     old_head=Some(\"{ROOT_A}\") new_head={ROOT_B}"
+                ),
+                format!("Epoch boundary step timed out epoch={epoch} step=ReorgCheck timeout=2s"),
+            ],
+            "E's change is flagged with no await, then a later read is cut"
         );
         let root = f.duty_tracker.get_cached_proposer_dependent_root(epoch).await;
         assert_eq!(root.as_deref(), Some(ROOT_B), "B cached before the cut");
