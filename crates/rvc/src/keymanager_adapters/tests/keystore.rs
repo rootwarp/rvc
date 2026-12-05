@@ -1134,6 +1134,7 @@ fn tombstone_disable_does_not_deadlock_with_delete() {
 }
 
 /// A dropped keymanager handler never calls `DoppelgangerLifecycle::on_import`.
+/// This adapter has no import finisher, so nothing else calls it either.
 ///
 /// The blocking import still admits the key. While Pending, `SignerService`
 /// refuses signing. Reloading the validators file must still show
@@ -1330,7 +1331,7 @@ async fn disconnect_import_withholds_signing_without_on_import() {
     assert!(wiped.load(Ordering::SeqCst), "before_admit must remove the adapter pre-hold row");
     assert!(
         life.current_cancel_token(&pk).is_none(),
-        "disconnect skips on_import, so no enable task is armed"
+        "without a finisher, no enable task is armed"
     );
     assert_eq!(
         machine.status(&public),

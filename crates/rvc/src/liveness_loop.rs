@@ -910,6 +910,13 @@ pub fn prepare_liveness_loop(
     Some(LivenessLoopSpawn { pubkey_index: pubkey_index_ret, loop_task })
 }
 
+#[cfg(test)]
+impl LivenessLoopSpawn {
+    pub(crate) fn tracked_keys(&self) -> Option<&Arc<TrackedKeys>> {
+        self.loop_task.tracked_keys.as_ref()
+    }
+}
+
 /// Register the `prepared` loop on `executor` at Orchestrator tier
 /// (ARCH-2g P1-7). From here the loop can latch a detection.
 ///

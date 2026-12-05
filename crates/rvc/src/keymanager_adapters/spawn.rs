@@ -10,6 +10,8 @@ use crypto::CompositeSigner;
 use doppelganger::{ForwardWindowMachine, MonotonicEpochClock};
 use eth_types::{Epoch, ForkSchedule, Root};
 use keymanager_api::traits::{DoppelgangerMonitor, SigningQuiesce, VoluntaryExitManager};
+use keymanager_api::ImportKind;
+use observability::logging::TruncatedPubkey;
 use signer::SignerService;
 use slashing::SlashingDb;
 use tokio::sync::watch;
@@ -101,6 +103,9 @@ pub struct BuiltKeymanagerApi {
     /// Test-only: pins that the keystore adapter admits through `deps.admissions`.
     #[cfg(test)]
     pub(crate) keystore_admissions: Arc<KeyAdmissionService>,
+    /// Test-only: pins that a disconnected import arms the server's lifecycle.
+    #[cfg(test)]
+    pub(crate) keystore_adapter: Arc<KeystoreManagerAdapter>,
 }
 
 /// The [`crate::quiesce::TrackedKeys`] each keymanager adapter holds.
@@ -304,6 +309,7 @@ pub fn build_keymanager_api(
     #[cfg(test)]
     let keystore_admissions = Arc::clone(keystore_mgr.admissions());
     let signing_quiesce: Arc<dyn SigningQuiesce> = signing_quiesce;
+    let importer = Arc::clone(&keystore_mgr);
 
     let server = keymanager_api::KeymanagerServer::new(
         keymanager_api::KeymanagerDeps {
@@ -332,6 +338,17 @@ pub fn build_keymanager_api(
             life.cancel_enable_on_disable(pubkey);
         }
     }));
+    let lifecycle = Arc::downgrade(&server.doppelganger_lifecycle());
+    importer.set_import_finisher(Arc::new(move |pubkey| {
+        let Some(life) = lifecycle.upgrade() else { return };
+        if let Err(e) = life.on_import(pubkey, ImportKind::Local) {
+            error!(
+                pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                error = %e,
+                "imported key stays disabled; the client disconnected and the validators file update failed"
+            );
+        }
+    }));
     server.rearm_persisted_doppelganger_holds(open_holds);
 
     Ok(Some(BuiltKeymanagerApi {
@@ -349,6 +366,8 @@ pub fn build_keymanager_api(
         remote_window_cancel,
         #[cfg(test)]
         keystore_admissions,
+        #[cfg(test)]
+        keystore_adapter: importer,
     }))
 }
 

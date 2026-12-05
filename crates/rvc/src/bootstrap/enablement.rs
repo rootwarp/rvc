@@ -964,6 +964,29 @@ mod tests {
         );
     }
 
+    /// 628-4: the liveness loop removes import sidecars under the lock that the
+    /// keymanager gets from these handles.
+    #[tokio::test]
+    async fn liveness_loop_shares_the_keymanager_tracked_keys() {
+        let (_server, beacon) = mock_beacon(0).await;
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
+        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+
+        let handles = wire_signing_enablement(
+            &base_config(true),
+            &empty_loaded_keys(),
+            &beacon,
+            slashing_db,
+            &executor,
+        )
+        .await
+        .expect("boot");
+
+        let task = handles.liveness_task.as_ref().expect("a liveness loop");
+        let held = task.tracked_keys().expect("the loop holds the lock");
+        assert!(Arc::ptr_eq(held, &handles.tracked_keys));
+    }
+
     /// Sanity: empty keystore path still produces a usable enablement handle.
     #[tokio::test]
     async fn test_wire_signing_enablement_empty_keys_ok() {
