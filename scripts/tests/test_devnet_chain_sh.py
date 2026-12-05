@@ -284,17 +284,23 @@ def seed_keys(data: Path, n: int | None = None, *, root: Path | None = None) -> 
     return src
 
 
-def seed_rvc_pubkeys(data: Path) -> Path:
+def seed_rvc_pubkeys(data: Path, num_validators: int = _N, rvc_keys: int = _K) -> Path:
     rvc = data / "keys" / "rvc"
     rvc.mkdir(parents=True, exist_ok=True)
-    lines = [pubkey(i) + "\n" for i in range(_VC, _N)]
+    lines = [pubkey(i) + "\n" for i in range(num_validators - rvc_keys, num_validators)]
     path = rvc / "pubkeys.txt"
     path.write_text("".join(lines), encoding="utf-8")
     path.chmod(0o600)
     return path
 
 
-def seed_genesis(data: Path, *, keys: bool = True) -> None:
+def seed_genesis(
+    data: Path,
+    *,
+    keys: bool = True,
+    num_validators: int = _N,
+    rvc_keys: int = _K,
+) -> None:
     jwt = data / "jwt"
     genesis = data / "genesis"
     jwt.mkdir(parents=True, exist_ok=True)
@@ -309,8 +315,8 @@ def seed_genesis(data: Path, *, keys: bool = True) -> None:
     )
     (genesis / "genesis_validators_root.txt").write_text(_GVR + "\n", encoding="utf-8")
     if keys:
-        seed_keys(data)
-        seed_rvc_pubkeys(data)
+        seed_keys(data, num_validators - rvc_keys)
+        seed_rvc_pubkeys(data, num_validators, rvc_keys)
 
 
 def chain_env(
@@ -377,15 +383,27 @@ def source_chain(
     *,
     env: dict[str, str] | None = None,
     timeout: float = 10,
+    split: tuple[int, int] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Source 03-chain.sh and run `snippet` against seeded stubs and keys.
+
+    `split` is `(NUM_VALIDATORS, RVC_KEYS)` for the seeded keys and the shell.
+    devnet.env sets both when the script is sourced, so the override is set
+    after the source. Each VC key costs `copy_vc_keys` about 17 process
+    spawns; a small split keeps a key-copy test far below `timeout`.
+    """
+    num_validators, rvc_keys = split or (_N, _K)
     write_docker_stub(tmp_path)
     write_curl_stub(tmp_path)
-    seed_genesis(tmp_path / "data")
+    seed_genesis(tmp_path / "data", num_validators=num_validators, rvc_keys=rvc_keys)
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
     full = chain_env(tmp_path, env)
+    prefix = f"source {shlex.quote(str(CHAIN))}; "
+    if split is not None:
+        prefix += f"NUM_VALIDATORS={num_validators}; RVC_KEYS={rvc_keys}; "
     return subprocess.run(
-        ["bash", "-c", f"source {shlex.quote(str(CHAIN))}; {snippet}"],
+        ["bash", "-c", prefix + snippet],
         capture_output=True,
         text=True,
         env=full,
@@ -1230,7 +1248,8 @@ def test_copy_vc_keys_prunes_unlisted_dest(tmp_path: Path):
 
 
 def test_copy_vc_keys_refuses_rvc_pubkey_in_definitions(tmp_path: Path):
-    rvc_pk = pubkey(_N - 1)
+    n, k = 3, 2
+    rvc_pk = pubkey(n - 1)
     proc = source_chain(
         tmp_path,
         "copy_vc_keys; "
@@ -1238,6 +1257,7 @@ def test_copy_vc_keys_refuses_rvc_pubkey_in_definitions(tmp_path: Path):
         f"printf '%s\\n' '- voting_public_key: {rvc_pk}' "
         "> \"$VALIDATOR_DATA_DIR/validators/validator_definitions.yml\"; "
         "copy_vc_keys",
+        split=(n, k),
     )
     assert proc.returncode == 2, proc.stderr
     assert proc.stdout == ""
@@ -1247,7 +1267,13 @@ def test_copy_vc_keys_refuses_rvc_pubkey_in_definitions(tmp_path: Path):
     dest = tmp_path / "data" / "cl" / "validator" / "validators"
     defs = dest / "validator_definitions.yml"
     assert rvc_pk in defs.read_text(encoding="utf-8")
-    assert len(validator_dirs(dest)) == _VC
+    assert len(validator_dirs(dest)) == n - k
+    rvc_lines = (
+        (tmp_path / "data" / "keys" / "rvc" / "pubkeys.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert rvc_lines.index(rvc_pk) == 1
 
 
 def test_running_rvc_leftovers_refuse_without_noop(tmp_path: Path):
