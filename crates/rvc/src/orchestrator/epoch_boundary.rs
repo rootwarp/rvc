@@ -2939,6 +2939,130 @@ mod tests {
             .is_some_and(|p| p.done.contains(&BoundaryStep::PrepareProposers))
     }
 
+    /// Publishes one slot when a clone of its waker is dropped. See
+    /// [`publish_on_drop_waker`].
+    struct PublishOnDrop {
+        slots: watch::Sender<Option<Slot>>,
+        slot: parking_lot::Mutex<Option<Slot>>,
+    }
+
+    /// A waker that sends `hook.slot` on `hook.slots` at the first drop of
+    /// one of its clones, and then does nothing. A wake does not drop a clone
+    /// here, and it does not wake a task: the test polls by hand.
+    ///
+    /// The standard `Wake` trait has no hook for the drop of one clone, so
+    /// this waker uses its own vtable.
+    #[allow(unsafe_code)]
+    fn publish_on_drop_waker(hook: Arc<PublishOnDrop>) -> std::task::Waker {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, release, noop, drop_clone);
+
+        fn raw(hook: Arc<PublishOnDrop>) -> RawWaker {
+            RawWaker::new(Arc::into_raw(hook).cast(), &VTABLE)
+        }
+
+        unsafe fn clone(data: *const ()) -> RawWaker {
+            // SAFETY: `data` comes from `Arc::into_raw` in `raw`, and the
+            // waker that is cloned holds one strong count of it.
+            unsafe { Arc::increment_strong_count(data.cast::<PublishOnDrop>()) };
+            RawWaker::new(data, &VTABLE)
+        }
+
+        unsafe fn release(data: *const ()) {
+            // SAFETY: as in `clone`. The waker is consumed, so its count goes.
+            unsafe { Arc::decrement_strong_count(data.cast::<PublishOnDrop>()) };
+        }
+
+        unsafe fn noop(_data: *const ()) {}
+
+        unsafe fn drop_clone(data: *const ()) {
+            // SAFETY: as in `release`; `from_raw` takes over the count.
+            let hook = unsafe { Arc::from_raw(data.cast::<PublishOnDrop>()) };
+            let slot = hook.slot.lock().take();
+            if let Some(slot) = slot {
+                hook.slots.send_replace(Some(slot));
+            }
+        }
+
+        // `Waker` is Send + Sync, so the type behind `data` must be too.
+        const _: fn() = || {
+            fn check<T: Send + Sync>() {}
+            check::<PublishOnDrop>();
+        };
+
+        // SAFETY: each vtable function keeps the strong count of the
+        // `Arc<PublishOnDrop>` in `data` balanced, and the type is Send + Sync
+        // (checked above at compile time).
+        unsafe { Waker::from_raw(raw(hook)) }
+    }
+
+    /// COAL-DUP: a slot processed between a wake and the read of the slot is
+    /// marked seen, so it does not cause a second pass at the same slot.
+    ///
+    /// Slot 32 wakes the idle runner. The test polls it once with a waker
+    /// that processes slot 33 when one of its clones is dropped. The poll
+    /// registers that waker in the shutdown arm, and then `changed()` is
+    /// ready. Tokio 1.53.3's `select!` drops the losing shutdown arm before
+    /// the handler runs, so slot 33 comes after `changed()` and before the
+    /// read. The pass reads slot 33, and its prepare answers 503, so the step
+    /// stays pending.
+    ///
+    /// When the read does not mark the value seen (`borrow()` and not
+    /// `borrow_and_update()`), the next `changed()` is ready at once for the
+    /// same slot 33, and a second pass retries the prepare. On the production
+    /// `new_multi_thread()` runtime, the slot loop can process a slot in that
+    /// gap at any time, so that mutant is not equivalent there. On
+    /// `current_thread` this test reaches the gap. Run the mutant again after
+    /// a tokio update.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_slot_published_between_the_wake_and_its_read_runs_one_pass() {
+        let prep = MockMethod::PrepareBeaconProposer;
+        let _metrics = m2_metric_lock().await;
+        let f = fixture(proposer_duties_at(ROOT_A)).await;
+        *f.failing_prepare.lock() = 2;
+        let passes = PassSlots::default();
+        let subscriber = tracing_subscriber::registry().with(passes.clone());
+        let _default = tracing::subscriber::set_default(subscriber);
+        let mut runner = LocalRunner::new(&f, f.clock.clone());
+        assert!(futures::poll!(runner.run.as_mut()).is_pending(), "the runner waits for a slot");
+
+        runner.slots.send_replace(Some(32));
+        let hook = Arc::new(PublishOnDrop {
+            slots: runner.slots.clone(),
+            slot: parking_lot::Mutex::new(Some(33)),
+        });
+        let waker = publish_on_drop_waker(Arc::clone(&hook));
+        let poll = runner.run.as_mut().poll(&mut std::task::Context::from_waker(&waker));
+        assert!(poll.is_pending(), "only shutdown ends the runner");
+        assert_eq!(*hook.slot.lock(), None, "the shutdown arm's waker clone was dropped");
+        assert_eq!(*runner.slots.borrow(), Some(33));
+
+        for _ in 0..2_000 {
+            assert!(futures::poll!(runner.run.as_mut()).is_pending(), "only shutdown ends it");
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(passes.0.lock().clone(), [33], "one pass, at the slot read after the wake");
+        assert_eq!(arrivals(&f.mock, prep), 1, "no second prepare at slot 33");
+        assert_eq!(
+            step_state(&f.runner, BoundaryStep::PrepareProposers),
+            (Some(StepOutcome::Failed), false),
+            "the prepare answered 503: still pending, so a second pass would retry it"
+        );
+
+        runner.slots.send_replace(Some(34));
+        for _ in 0..2_000 {
+            assert!(futures::poll!(runner.run.as_mut()).is_pending(), "only shutdown ends it");
+            if arrivals(&f.mock, prep) == 2 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(passes.0.lock().clone(), [33, 34], "the next slot processed runs a pass");
+        runner.shutdown.send_replace(true);
+        assert!(futures::poll!(runner.run.as_mut()).is_ready(), "shutdown ends the runner");
+    }
+
     /// Shutdown and a ready pass on the same poll of the in-flight select:
     /// shutdown wins, and the ready prepare never completes. The test stops
     /// polling `run` once the held prepare arrives, flips shutdown and lets
