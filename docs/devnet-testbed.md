@@ -298,7 +298,7 @@ Does not call `require_chain_1337` (teardown must still run). Unsets `MNEMONIC`.
 | `--epochs N` | profile default | Positive integer. Overrides `FAST_EPOCHS` / `SAFE_EPOCHS`. |
 | `--stages LIST` | `up,attach,soak,report` (teardown via trap) | Comma-separated `up\|attach\|soak\|report\|down`. Requires `--run-id`. |
 | `--run-id ID` | minted `<UTC>-<git sha>` | `[A-Za-z0-9._-]+`, no leading `.`/`-`, no `..`. Directory is `scripts/devnet/runs/<id>/`. |
-| `--keep` | off | Skip the EXIT-trap `down.sh`. |
+| `--keep` | off | Skip the EXIT-trap `down.sh`. A good run saves the container logs in `runs/<id>/logs/`. |
 | `--docker` | off | Forwarded to `attach-rvc.sh` (container on `eth-devnet-network`; see [Docker attach](#docker-attach)). |
 | `--strict` | off | Forwarded to `report.sh`. |
 | `--fail-under METRIC=VALUE` | profile / none | Repeatable; joined with commas and forwarded to `report.sh`. |

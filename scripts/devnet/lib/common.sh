@@ -1222,31 +1222,20 @@ capture_container_logs() {
         return 0
     fi
 
-    # Capture to a sibling temp first. On docker failure (container already
+    # Capture to a temp file first. On docker failure (container already
     # removed), leave any existing log alone — never overwrite a good
     # 03-chain.sh capture with "No such container" text.
-    local tmp rc=0 write_rc=0
-    tmp="${dest}.cap.${RANDOM}.$$"
-    if [[ -e "$tmp" || -L "$tmp" ]]; then
-        return 0
-    fi
-    set +e
-    "$DOCKER" logs -- "$name" >"$tmp" 2>&1
-    rc=$?
-    set -e
-    if [[ "$rc" -ne 0 ]]; then
-        rm -f -- "$tmp" || true
-        return 0
-    fi
-    set +e
-    _atomic_replace_stdin "$dest" <"$tmp"
-    write_rc=$?
-    set -e
-    rm -f -- "$tmp" || true
-    if [[ "$write_rc" -eq 2 ]]; then
-        return 0
-    fi
-    return 0
+    # noclobber creates the file with O_EXCL, which does not follow a symlink.
+    # The file loses its name at once, so a KILL leaves nothing in the directory.
+    (
+        umask 077
+        set -C
+        tmp="${dest}.cap.${RANDOM}.$$"
+        exec 3>"$tmp"
+        exec 4<"$tmp"
+        rm -f -- "$tmp"
+        "$DOCKER" logs -- "$name" >&3 2>&1 3>&- 4<&- && _atomic_replace_stdin "$dest" <&4
+    ) || true
 }
 
 # Ignore ~/.curlrc (location would turn 302 into 200). Same proto/path flags as BN GET.

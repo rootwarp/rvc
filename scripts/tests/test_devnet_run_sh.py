@@ -12,6 +12,8 @@ import re
 import shlex
 import signal
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -869,44 +871,35 @@ def _removing_docker(tmp_path: Path) -> tuple[Path, Path, Path]:
     return stub, log, live
 
 
-def _kill_pgroups_matching(marker: str) -> None:
-    """SIGKILL process groups whose cmdline contains marker (capture stubs)."""
-    try:
-        out = subprocess.check_output(
-            ["ps", "-eo", "pid=,pgid=,args="], text=True, timeout=5
-        )
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return
-    seen: set[int] = set()
-    for line in out.splitlines():
-        if marker not in line:
-            continue
-        parts = line.split(None, 2)
-        if len(parts) < 2:
-            continue
+def _kill_session(sid: int) -> None:
+    """SIGKILL each process of the session, also in its other process groups."""
+    out = subprocess.check_output(["ps", "-eo", "pid="], text=True, timeout=5)
+    for pid in map(int, out.split()):
         try:
-            pgid = int(parts[1])
-        except ValueError:
-            continue
-        if pgid <= 1 or pgid in seen:
-            continue
-        seen.add(pgid)
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+            if os.getsid(pid) == sid:
+                os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
             pass
 
 
+def test_session_cleanup_leaves_other_processes():
+    ours, other = (
+        subprocess.Popen(["sleep", "60"], start_new_session=True) for _ in range(2)
+    )
+    try:
+        _kill_session(ours.pid)
+        assert ours.wait(timeout=10) == -signal.SIGKILL
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait(timeout=10)
+
+
 def _run_session(
-    tmp_path: Path,
-    args: list[str],
-    env: dict[str, str],
-    *,
-    timeout: float,
-    docker: Path | None = None,
+    args: list[str], env: dict[str, str], *, timeout: float
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.Popen(
-        ["bash", str(RUN), *args],
+        ["bash", *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -920,13 +913,7 @@ def _run_session(
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
-        # Main session plus any capture process groups left by set -m.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if docker is not None:
-            _kill_pgroups_matching(str(docker))
+        _kill_session(proc.pid)
         if proc.poll() is None:
             proc.wait(timeout=5)
     out, err = proc.communicate(timeout=5)
@@ -935,9 +922,7 @@ def _run_session(
             f"run.sh still running after {timeout}s "
             f"(teardown did not finish)\nstderr:\n{err}\nstdout:\n{out}"
         )
-    return subprocess.CompletedProcess(
-        ["bash", str(RUN), *args], proc.returncode, out, err
-    )
+    return subprocess.CompletedProcess(["bash", *args], proc.returncode, out, err)
 
 
 def test_run_sh_report_failure_tears_down_while_log_dump_blocks(tmp_path: Path):
@@ -958,11 +943,9 @@ def test_run_sh_report_failure_tears_down_while_log_dump_blocks(tmp_path: Path):
         rvc=rvc,
     )
     proc = _run_session(
-        tmp_path,
-        ["--profile", "fast", "--run-id", "rep-fail"],
+        [str(RUN), "--profile", "fast", "--run-id", "rep-fail"],
         full,
         timeout=25,
-        docker=docker,
     )
     assert proc.returncode == 4, proc.stderr
     assert proc.stdout == ""
@@ -993,11 +976,9 @@ def test_run_sh_keep_bounds_log_dump_when_report_fails(tmp_path: Path):
         rvc=rvc,
     )
     proc = _run_session(
-        tmp_path,
-        ["--profile", "fast", "--run-id", "rep-keep", "--keep"],
+        [str(RUN), "--profile", "fast", "--run-id", "rep-keep", "--keep"],
         full,
         timeout=25,
-        docker=docker,
     )
     assert proc.returncode == 2, proc.stderr
     assert proc.stdout == ""
@@ -1007,6 +988,131 @@ def test_run_sh_keep_bounds_log_dump_when_report_fails(tmp_path: Path):
     assert "exceeded" in proc.stderr
     assert (tmp_path / "data").is_dir()
     assert_no_secret(proc)
+
+
+def _term_ignoring_docker(tmp_path: Path) -> tuple[Path, Path]:
+    """docker stub whose `logs` ignores SIGTERM. It adds its pid to a file."""
+    pid_file = tmp_path / "docker.pid"
+    stub = tmp_path / "docker"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = logs ] || exit 0\n"
+        "trap '' TERM\n"
+        f"echo $$ >> {shlex.quote(str(pid_file))}\n"
+        "sleep 300\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub, pid_file
+
+
+def _capture_env(
+    tmp_path: Path, docker: Path, timeout_s: str, fail_stage: str
+) -> dict[str, str]:
+    plant_data(tmp_path)
+    stage_dir, _ = write_stage_stubs(tmp_path)
+    return run_env(
+        tmp_path,
+        {
+            "DEVNET_FAIL_STAGE": fail_stage,
+            "DEVNET_FAIL_CODE": "2",
+            "DEVNET_LOG_DUMP_TIMEOUT_S": timeout_s,
+        },
+        docker=docker,
+        stage_dir=stage_dir,
+        rvc=write_rvc_stub(tmp_path),
+    )
+
+
+def test_run_sh_continues_after_a_log_capture_that_survives_kill():
+    """`kill` is a function that stops nothing, as for a process in a disk wait."""
+    proc = _run_session(
+        [
+            "-c",
+            f"source {shlex.quote(str(RUN))}; "
+            "capture_container_logs() { sleep 300; }; "
+            "kill() { return 0; }; _capture_logs_bounded eth-devnet-geth; echo next",
+        ],
+        {**os.environ, "DEVNET_LOG_DUMP_TIMEOUT_S": "1"},
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "did not stop" in proc.stderr
+    assert proc.stdout == "next\n"
+
+
+@pytest.mark.parametrize(
+    ("timeout_s", "fail_stage", "terminate"),
+    [("1", "report.sh", False), ("600", "report.sh", True), ("600", "", True)],
+    ids=["timeout", "exit", "good-run-exit"],
+)
+def test_run_sh_leaves_no_log_capture_that_ignores_term(
+    tmp_path: Path, timeout_s: str, fail_stage: str, terminate: bool
+):
+    docker, pid_file = _term_ignoring_docker(tmp_path)
+    proc = subprocess.Popen(
+        ["bash", str(RUN), "--profile", "fast", "--run-id", "kill", "--keep"],
+        env=_capture_env(tmp_path, docker, timeout_s, fail_stage),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert _eventually(lambda: _read_pids(pid_file) != []), "no capture started"
+        if terminate:
+            proc.terminate()
+        proc.wait(timeout=60)
+        for pid in _read_pids(pid_file):
+            assert _eventually(lambda: not _alive(pid), 10), "the capture still runs"
+        end = json.loads((tmp_path / "runs/kill/run.json").read_text(encoding="utf-8"))
+        assert end.get("verdict"), "run.json has no end"
+    finally:
+        _kill_session(proc.pid)
+        proc.wait(timeout=10)
+
+
+def _read_pids(pid_file: Path) -> list[int]:
+    """The stub creates the file before it writes the PID."""
+    if not pid_file.exists():
+        return []
+    return [int(pid) for pid in pid_file.read_text(encoding="utf-8").split()]
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _eventually(done: Callable[[], bool], limit_s: float = 60) -> bool:
+    """Poll `done`. The limit only stops a test that fails."""
+    end = time.monotonic() + limit_s
+    while not done():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_run_sh_keep_saves_the_logs_of_a_good_run(tmp_path: Path):
+    plant_data(tmp_path)
+    docker, _, _ = _removing_docker(tmp_path)
+    stage_dir, slog = write_stage_stubs(tmp_path)
+    proc = _run_session(
+        [str(RUN), "--profile", "fast", "--run-id", "good", "--keep"],
+        run_env(
+            tmp_path, docker=docker, stage_dir=stage_dir, rvc=write_rvc_stub(tmp_path)
+        ),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "down.sh" not in stage_names(slog)
+    for name in _CONTAINERS:
+        log = tmp_path / "runs" / "good" / "logs" / f"{name}.log"
+        assert log.read_text(encoding="utf-8") == f"CAPTURED {name}\n"
 
 
 def test_run_sh_captures_logs_before_teardown_on_report_failure(tmp_path: Path):
@@ -1057,11 +1163,9 @@ def test_run_sh_captures_logs_before_teardown_on_report_failure(tmp_path: Path):
         rvc=rvc,
     )
     proc = _run_session(
-        tmp_path,
-        ["--profile", "fast", "--run-id", "cap-order"],
+        [str(RUN), "--profile", "fast", "--run-id", "cap-order"],
         full,
         timeout=25,
-        docker=docker,
     )
     assert proc.returncode == 4, proc.stderr
     names = stage_names(slog)
@@ -1113,12 +1217,16 @@ def _timeout_s_via_run_sh(raw: str) -> subprocess.CompletedProcess[str]:
     [
         ("08", 8),
         ("032", 32),
+        ("0" * 30 + "8", 8),
+        # 2**63 and 2**64 + 1 overflow the arithmetic of bash.
+        ("9223372036854775808", 600),
+        ("18446744073709551617", 600),
     ],
 )
-def test_run_sh_log_dump_timeout_leading_zeros_are_decimal(
+def test_run_sh_log_dump_timeout_is_decimal_and_does_not_overflow(
     raw: str, expect: int
 ):
-    """DEVNET_LOG_DUMP_TIMEOUT_S with leading zeros is base-10, not octal."""
+    """Leading zeros are base-10, not octal."""
     proc = _timeout_s_via_run_sh(raw)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == str(expect)

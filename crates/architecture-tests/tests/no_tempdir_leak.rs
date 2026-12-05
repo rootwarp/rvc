@@ -35,12 +35,10 @@
 //! No external dependency (Phase-1 rule P6): hand-rolled scan, same style as
 //! `no_rvc_prefix.rs`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rvc_architecture_tests::{
-    ident_boundary_before, mask_comments_and_strings, mask_cooked_string, try_mask_char_literal,
-    try_mask_raw_string,
-};
+use rvc_architecture_tests::{mask_comments_and_strings, non_code_spans};
 
 /// Scanner source. Fixtures below would otherwise trip the workspace gate.
 const SCANNER_REL: &str = "crates/architecture-tests/tests/no_tempdir_leak.rs";
@@ -196,69 +194,25 @@ fn extract_functions(lines: &[&str]) -> Vec<FnSpan> {
     out
 }
 
-/// Skip one raw/cooked string or char literal starting at `i` on a single line.
-/// Returns the new index, or `None` if `i` is not such a start.
-fn skip_line_literal(bytes: &[u8], i: usize) -> Option<usize> {
-    let mut scratch = Vec::new();
-    let mut j = i;
-    if try_mask_raw_string(bytes, &mut scratch, &mut j) {
-        return Some(j);
-    }
-    if matches!(bytes.get(i), Some(b'b' | b'B'))
-        && bytes.get(i + 1) == Some(&b'"')
-        && ident_boundary_before(bytes, i)
-    {
-        mask_cooked_string(bytes, &mut scratch, &mut j);
-        return Some(j);
-    }
-    if bytes.get(i) == Some(&b'"') {
-        mask_cooked_string(bytes, &mut scratch, &mut j);
-        return Some(j);
-    }
-    if try_mask_char_literal(bytes, &mut scratch, &mut j) {
-        return Some(j);
-    }
-    None
-}
-
-/// `//` comment text on this line, ignoring `//` inside string/char literals.
-fn line_comment(line: &str) -> Option<&str> {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if let Some(next) = skip_line_literal(b, i) {
-            i = next;
-            continue;
+/// The lines with a `tempdir_persist` reason in a `//` comment, and whether the
+/// comment is the whole line.
+fn persist_reasons(src: &str) -> HashMap<usize, bool> {
+    let mut reasons = HashMap::new();
+    for (start, end) in non_code_spans(src) {
+        let text = &src[start..end];
+        let reason = text.split_once("tempdir_persist:").map_or("", |(_, reason)| reason.trim());
+        if text.starts_with("//") && !reason.is_empty() {
+            let before = &src[..start];
+            let same_line = before.rsplit('\n').next().unwrap_or(before);
+            reasons.insert(before.matches('\n').count(), same_line.trim().is_empty());
         }
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            return Some(&line[i..]);
-        }
-        i += 1;
     }
-    None
+    reasons
 }
 
-fn has_persist_reason(line: &str) -> bool {
-    let Some(comment) = line_comment(line) else {
-        return false;
-    };
-    let Some((_, rest)) = comment.split_once("tempdir_persist:") else {
-        return false;
-    };
-    !rest.trim().is_empty()
-}
-
-fn is_standalone_comment_line(line: &str) -> bool {
-    line.trim_start().starts_with("//")
-}
-
-fn annotated(lines: &[&str], idx: usize) -> bool {
-    // Trailing (or whole-line) comment on the hit line exempts only this line.
-    if has_persist_reason(lines[idx]) {
-        return true;
-    }
-    // The line above counts only when it is a standalone `//` comment line.
-    idx > 0 && is_standalone_comment_line(lines[idx - 1]) && has_persist_reason(lines[idx - 1])
+/// A trailing comment exempts only its line. A whole-line comment also exempts the next line.
+fn annotated(reasons: &HashMap<usize, bool>, idx: usize) -> bool {
+    reasons.contains_key(&idx) || (idx > 0 && reasons.get(&(idx - 1)) == Some(&true))
 }
 
 fn contains_tempdir_call(text: &str) -> bool {
@@ -299,13 +253,13 @@ fn expression_before(collapsed: &str, at: usize) -> &str {
 }
 
 fn is_ident_char(c: char) -> bool {
-    c == '_' || c.is_ascii_alphanumeric()
+    c == '_' || c.is_alphanumeric()
 }
 
 fn is_ident(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
-        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        Some(c) if c == '_' || c.is_alphabetic() => {}
         _ => return false,
     }
     chars.all(is_ident_char)
@@ -322,7 +276,7 @@ fn pattern_binds_ident(pattern: &str, ident: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        search = at + 1;
+        search = after;
     }
     false
 }
@@ -559,8 +513,7 @@ struct CollapsedScan<'a> {
     collapsed: &'a str,
     line_of: &'a [usize],
     span_start: usize,
-    original_lines: &'a [&'a str],
-    n: usize,
+    reasons: &'a HashMap<usize, bool>,
 }
 
 fn persists_tempdir_collapsed(
@@ -573,7 +526,7 @@ fn persists_tempdir_collapsed(
     while let Some((dot_at, end)) = find_dotted_call(scan.collapsed, method_name, search) {
         let local_line = scan.line_of.get(dot_at).copied().unwrap_or(0);
         let file_idx = scan.span_start + local_line;
-        if file_idx < scan.n && !annotated(scan.original_lines, file_idx) {
+        if !annotated(scan.reasons, file_idx) {
             let expr = expression_before(scan.collapsed, dot_at);
             let recv = trailing_ident(expr);
             // Named receiver → follow its binding (destructured helpers included).
@@ -597,9 +550,8 @@ fn persists_tempdir_collapsed(
 fn hits_in(rel: &str, src: &str) -> Vec<Hit> {
     let masked = mask_comments_and_strings(src);
     let masked_lines: Vec<&str> = masked.lines().collect();
-    let original_lines: Vec<&str> = src.lines().collect();
-    // Masking keeps newlines, so the two splits have the same length.
-    let n = masked_lines.len().min(original_lines.len());
+    // Masking keeps newlines, so these line numbers also fit `masked_lines`.
+    let reasons = persist_reasons(src);
     let scope_from = if is_test_path(rel) {
         0
     } else {
@@ -609,7 +561,7 @@ fn hits_in(rel: &str, src: &str) -> Vec<Hit> {
         }
     };
     let mut hits = Vec::new();
-    for span in extract_functions(&masked_lines[..n]) {
+    for span in extract_functions(&masked_lines) {
         if span.start < scope_from {
             continue;
         }
@@ -622,7 +574,7 @@ fn hits_in(rel: &str, src: &str) -> Vec<Hit> {
         }
         let (collapsed, line_of) = collapse_ws_with_lines(func_lines);
         for (idx, line) in masked_lines.iter().enumerate().take(span.end + 1).skip(span.start) {
-            if annotated(&original_lines[..n], idx) {
+            if annotated(&reasons, idx) {
                 continue;
             }
             if forgets_tempdir(&func, line) {
@@ -634,8 +586,7 @@ fn hits_in(rel: &str, src: &str) -> Vec<Hit> {
             collapsed: &collapsed,
             line_of: &line_of,
             span_start: span.start,
-            original_lines: &original_lines[..n],
-            n,
+            reasons: &reasons,
         };
         hits.extend(persists_tempdir_collapsed(&scan, "keep", ".keep()"));
         hits.extend(persists_tempdir_collapsed(&scan, "into_path", ".into_path()"));
@@ -818,6 +769,38 @@ fn detector_maps_hits_after_non_ascii_prefix() {
     "#;
     let hits = hits_in("crates/example/tests/fixture.rs", src);
     assert_eq!(hits, vec![Hit { line: 6, kind: ".keep()" }]);
+}
+
+#[test]
+fn detector_follows_a_non_ascii_identifier() {
+    let src = r#"
+        fn leak_unicode() {
+            let (箱箱, 箱) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            std::mem::forget(箱);
+            let _path = 箱箱.keep();
+        }
+    "#;
+    let hits = hits_in("crates/example/tests/fixture.rs", src);
+    let expected = [(4, "mem::forget"), (5, ".keep()")].map(|(line, kind)| Hit { line, kind });
+    assert_eq!(hits, expected);
+}
+
+#[test]
+fn detector_reads_a_reason_only_from_a_real_comment() {
+    for (open, close) in [("let _s = \"", "\";"), ("/*", "*/")] {
+        let leak = format!(
+            "fn leak() {{\nlet dir = TempDir::new().unwrap();\n{open}\n\
+             // tempdir_persist: text\n{close} std::mem::forget(dir);\n}}\n"
+        );
+        let hits = hits_in("crates/example/tests/fixture.rs", &leak);
+        assert_eq!(hits, vec![Hit { line: 5, kind: "mem::forget" }], "{leak}");
+
+        let kept = format!(
+            "fn kept() {{\nlet dir = TempDir::new().unwrap();\n{open}\n\
+             {close} std::mem::forget(dir); // tempdir_persist: a reason\n}}\n"
+        );
+        assert!(hits_in("crates/example/tests/fixture.rs", &kept).is_empty(), "{kept}");
+    }
 }
 
 #[test]

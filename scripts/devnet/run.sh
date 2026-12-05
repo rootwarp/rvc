@@ -339,7 +339,12 @@ _log_dump_timeout_s() {
             return 0
             ;;
     esac
-    limit=$((10#$raw))
+    # More than 18 digits can overflow the arithmetic.
+    raw="${raw#"${raw%%[!0]*}"}"
+    if [[ ${#raw} -gt 18 ]]; then
+        raw=600
+    fi
+    limit=$((10#${raw:-0}))
     if ((limit < 1)); then
         limit=30
     elif ((limit > 600)); then
@@ -355,33 +360,40 @@ _log_dump_timeout_s() {
 # signal docker's grandchildren (a log follower's sleep, the pipe reader).
 # SIGTERM first, short grace, then SIGKILL so stubs cannot linger.
 _CAPTURE_KILL_GRACE_S=1
-_capture_logs_bounded() {
-    local name="$1"
-    local limit pid start grace_start
-    limit="$(_log_dump_timeout_s)"
-    set -m
-    capture_container_logs "$name" &
-    pid=$!
-    set +m
-    start="$SECONDS"
-    while kill -0 "$pid" 2>/dev/null; do
+_CAPTURE_PID=""
+
+# Wait until the capture ends. 1 = it still runs after the limit (seconds).
+_capture_ended() {
+    local limit="$1" start="$SECONDS"
+    while kill -0 "$_CAPTURE_PID" 2>/dev/null; do
         if [[ $((SECONDS - start)) -ge "$limit" ]]; then
-            log_warn "log capture for ${name} exceeded ${limit}s; continuing"
-            kill -TERM -- "-${pid}" 2>/dev/null || true
-            grace_start="$SECONDS"
-            while kill -0 "$pid" 2>/dev/null; do
-                if [[ $((SECONDS - grace_start)) -ge "${_CAPTURE_KILL_GRACE_S}" ]]; then
-                    break
-                fi
-                sleep 0.05
-            done
-            kill -KILL -- "-${pid}" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            return 0
+            return 1
         fi
         sleep 0.1
     done
-    wait "$pid" 2>/dev/null || true
+}
+
+_capture_logs_bounded() {
+    local name="$1"
+    local limit
+    limit="$(_log_dump_timeout_s)"
+    set -m
+    capture_container_logs "$name" &
+    _CAPTURE_PID=$!
+    set +m
+    if ! _capture_ended "$limit"; then
+        log_warn "log capture for ${name} exceeded ${limit}s; continuing"
+        kill -TERM -- "-${_CAPTURE_PID}" 2>/dev/null || true
+        _capture_ended "$_CAPTURE_KILL_GRACE_S" || true
+        kill -KILL -- "-${_CAPTURE_PID}" 2>/dev/null || true
+    fi
+    # `wait` has no deadline, and a process in a disk wait survives KILL.
+    if _capture_ended "$_CAPTURE_KILL_GRACE_S"; then
+        wait "$_CAPTURE_PID" 2>/dev/null || true
+    else
+        log_warn "log capture for ${name} did not stop"
+    fi
+    _CAPTURE_PID=""
 }
 
 dump_stage_logs() {
@@ -755,6 +767,9 @@ _on_exit() {
     _CLEANED=1
     trap - EXIT
     record_exit "$rc"
+    if [[ -n "$_CAPTURE_PID" ]]; then
+        kill -KILL -- "-${_CAPTURE_PID}" 2>/dev/null || true
+    fi
     if [[ "$KEEP" != "1" && "${_DID_DOWN}" != "1" && -n "${RUN_DIR:-}" ]]; then
         _run_down || true
     fi
@@ -1007,6 +1022,10 @@ main() {
     fi
 
     if [[ "$EXIT_CODE" -eq 0 ]]; then
+        # A failed stage saved its logs already. The EXIT trap is still armed.
+        if [[ "$KEEP" == "1" ]]; then
+            dump_stage_logs || true
+        fi
         log_success "run ${RUN_ID} ok"
     fi
 }

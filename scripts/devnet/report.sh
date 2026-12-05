@@ -147,6 +147,11 @@ _parse_uint() {
             die_usage "${name} must be a non-negative integer (got ${raw:-<empty>})"
             ;;
     esac
+    # More than 18 digits can overflow the arithmetic and land in the limits.
+    n="${raw#"${raw%%[!0]*}"}"
+    if [[ ${#n} -gt 18 ]]; then
+        die_usage "${name} is too large (got ${raw})"
+    fi
     n=$((10#$raw))
     if [[ -n "$min" ]] && ((n < min)); then
         die_usage "${name} must be >= ${min} (got ${raw})"
@@ -183,7 +188,8 @@ _load_head_epoch() {
             | jq -r '.data.header.message.slot // empty' \
             | tr -d '[:space:]'
     )" || die_infra "failed to read BN head slot"
-    raw="$(_parse_uint "BN head slot" "$raw" 0 "$_MAX_SLOT")"
+    raw="$(_parse_uint "BN head slot" "$raw" 0 "$_MAX_SLOT")" \
+        || die_infra "the beacon node gave no valid head slot"
     spe="${SLOTS_PER_EPOCH:-32}"
     spe="$(_parse_uint "SLOTS_PER_EPOCH" "$spe" 1 "$_MAX_SLOTS_PER_EPOCH")"
     _HEAD_EPOCH=$((raw / spe))

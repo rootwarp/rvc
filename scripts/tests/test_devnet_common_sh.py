@@ -675,6 +675,64 @@ def test_capture_container_logs_preserves_existing_on_docker_failure(
     assert dest.read_text(encoding="utf-8") == "GOOD_CHAIN_CAPTURE\n"
 
 
+def test_capture_container_logs_temp_file_has_no_name(tmp_path: Path):
+    """A KILL during `docker logs` leaves no temp file in the log directory."""
+    logs = tmp_path / "run" / "logs"
+    seen = tmp_path / "seen"
+    stub = tmp_path / "docker"
+    stub.write_text(
+        f"#!/bin/sh\nls -A {shlex.quote(str(logs))} > {shlex.quote(str(seen))}\n"
+        "printf 'CAPTURED\\n'\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    proc = run_common(
+        "capture_container_logs eth-devnet-geth",
+        env={"DOCKER": str(stub), "RUN_DIR": str(tmp_path / "run")},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert seen.read_text(encoding="utf-8") == ""
+    assert (logs / "eth-devnet-geth.log").read_text(encoding="utf-8") == "CAPTURED\n"
+
+
+def test_capture_container_logs_temp_file_is_private(tmp_path: Path):
+    """The file has a name for a moment, so its mode must be 0600 at creation."""
+    seen = tmp_path / "seen"
+    stub = tmp_path / "docker"
+    stub.write_text(
+        "#!/bin/sh\npython3 -c 'import os, sys; "
+        "print(oct(os.fstat(1).st_mode & 0o777), file=sys.stderr)' "
+        f"2> {shlex.quote(str(seen))}\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    proc = run_common(
+        "umask 022; capture_container_logs eth-devnet-geth",
+        env={"DOCKER": str(stub), "RUN_DIR": str(tmp_path / "run")},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert seen.read_text(encoding="utf-8") == "0o600\n"
+
+
+def test_capture_container_logs_does_not_write_through_a_planted_symlink(
+    tmp_path: Path,
+):
+    logs = tmp_path / "run" / "logs"
+    logs.mkdir(parents=True)
+    victim = tmp_path / "victim"
+    victim.write_text("UNTOUCHED\n", encoding="utf-8")
+    dest = logs / "eth-devnet-geth.log"
+    # After `unset`, RANDOM is a normal variable, so the name is known.
+    proc = run_common(
+        f"unset RANDOM; RANDOM=7; ln -s {shlex.quote(str(victim))} "
+        f"{shlex.quote(str(dest))}.cap.7.$$; capture_container_logs eth-devnet-geth",
+        env={"DOCKER": "/bin/echo", "RUN_DIR": str(tmp_path / "run")},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert victim.read_text(encoding="utf-8") == "UNTOUCHED\n"
+    assert not dest.exists()
+
+
 def test_parse_genesis_fields_from_fixture():
     raw = (FIXTURES / "bn_genesis.json").read_text(encoding="utf-8")
     data = json.loads(raw)["data"]

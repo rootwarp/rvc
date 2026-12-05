@@ -1172,6 +1172,44 @@ def test_report_sh_epochs_28_clamps_from_bn_head_slot(tmp_path: Path):
     assert_no_secret(proc)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "{}",
+        *(
+            '{"data":{"header":{"message":{"slot":"%s"}}}}' % slot
+            for slot in ["x", "18446744073709551626", "1000000001"]
+        ),
+    ],
+)
+def test_report_sh_head_without_a_valid_slot_is_an_infra_error(
+    tmp_path: Path, body: str
+):
+    curl = tmp_path / "curl"
+    curl.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(body)}\n", encoding="utf-8")
+    curl.chmod(0o755)
+    run_dir = plant_run_dir(tmp_path, epochs=28)
+    proc, _ = run_report(
+        tmp_path,
+        ["--run-dir", str(run_dir)],
+        env={"DEVNET_HEAD_EPOCH": "", "CURL": str(curl)},
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "BN head slot" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("head", "code"), [("18446744073709551626", 2), ("0" * 30 + "29", 0)]
+)
+def test_report_sh_head_epoch_does_not_overflow(tmp_path: Path, head: str, code: int):
+    """2**64 + 10 is not epoch 10. Leading zeros do not count as digits."""
+    run_dir = plant_run_dir(tmp_path, epochs=2)
+    proc, _ = run_report(
+        tmp_path, ["--run-dir", str(run_dir)], env={"DEVNET_HEAD_EPOCH": head}
+    )
+    assert proc.returncode == code, proc.stderr
+
+
 def test_report_sh_slots_per_epoch_032_is_decimal_not_octal(tmp_path: Path):
     """Leading-zero SLOTS_PER_EPOCH must not be parsed as octal (032 → 26)."""
     curl = tmp_path / "curl"
