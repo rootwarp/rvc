@@ -16,9 +16,9 @@ use crate::error::{
 };
 use crate::lifecycle::{ConfigRemoval, ConfigTouch, DoppelgangerLifecycle, ImportKind};
 use crate::traits::{
-    DeleteKeystoreError, ImportKeystoreError, ImportRemoteKeyError, KeystoreManager, Pubkey,
-    QuiesceError, RemoteKeyManager, SlashingProtection, ValidatorConfigManager, ValidatorManager,
-    VoluntaryExitManager,
+    DeleteKeystoreError, DeleteRemoteKeyError, ImportKeystoreError, ImportRemoteKeyError,
+    KeystoreManager, Pubkey, QuiesceError, RemoteKeyManager, SlashingProtection,
+    ValidatorConfigManager, ValidatorManager, VoluntaryExitManager,
 };
 use crate::types::{
     DeleteKeystoreResult, DeleteKeystoresRequest, DeleteKeystoresResponse, DeleteRemoteKeyResult,
@@ -501,8 +501,13 @@ pub async fn import_remote_keys(
         "keymanager.import_remote_keys",
         keymanager.count = request.remote_keys.len(),
     );
-    let _guard = span.enter();
+    async move { import_remote_keys_inner(state, request).await }.instrument(span).await
+}
 
+async fn import_remote_keys_inner(
+    state: Arc<AppState>,
+    request: ImportRemoteKeysRequest,
+) -> Json<ImportRemoteKeysResponse> {
     info!(count = request.remote_keys.len(), "Importing remote keys");
 
     let mut results = Vec::with_capacity(request.remote_keys.len());
@@ -533,12 +538,28 @@ pub async fn import_remote_keys(
                     });
                     continue;
                 }
-                match state.remote_key_manager.import_remote_key(pubkey, key_import.url.clone()) {
-                    Ok(()) => {
-                        // SEC-2b: same enablement gate as local imports via
-                        // DoppelgangerLifecycle (ImportKind::Remote skips VM
-                        // registration; still starts monitoring + enable task).
-                        if let Err(e) = state.doppelganger.on_import(pubkey, ImportKind::Remote) {
+                // SEC-2b: same enablement gate as local imports via
+                // DoppelgangerLifecycle (ImportKind::Remote skips VM
+                // registration; still starts monitoring + enable task). The
+                // import and `on_import` run in one blocking task, so a client
+                // disconnect cannot skip `on_import` after the key is added.
+                let call_state = Arc::clone(&state);
+                let url = key_import.url.clone();
+                let imported = run_key_set_call(move || {
+                    call_state
+                        .remote_key_manager
+                        .import_remote_key(pubkey, url)
+                        .map(|()| call_state.doppelganger.on_import(pubkey, ImportKind::Remote))
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(ImportRemoteKeyError::Backend(format!(
+                        "remote key import task failed: {e}"
+                    )))
+                });
+                match imported {
+                    Ok(lifecycle) => {
+                        if let Err(e) = lifecycle {
                             error!(error = %e, "remote import lifecycle failed");
                             results.push(ImportRemoteKeyResult {
                                 status: ImportRemoteKeyStatus::Error,
@@ -602,8 +623,13 @@ pub async fn delete_remote_keys(
         "keymanager.delete_remote_keys",
         keymanager.count = request.pubkeys.len(),
     );
-    let _guard = span.enter();
+    async move { delete_remote_keys_inner(state, request).await }.instrument(span).await
+}
 
+async fn delete_remote_keys_inner(
+    state: Arc<AppState>,
+    request: DeleteRemoteKeysRequest,
+) -> Json<DeleteRemoteKeysResponse> {
     warn!(count = request.pubkeys.len(), "Deleting remote keys");
 
     let mut results = Vec::with_capacity(request.pubkeys.len());
@@ -611,14 +637,26 @@ pub async fn delete_remote_keys(
     for pubkey_str in &request.pubkeys {
         match parse_pubkey(pubkey_str) {
             Ok(pubkey) => {
-                let (_config, delete_result) =
-                    state.doppelganger.on_delete(&pubkey, ImportKind::Remote, || {
-                        match state.remote_key_manager.delete_remote_key(&pubkey) {
-                            Ok(true) => (ConfigTouch::Apply { keystore_present: true }, Ok(true)),
-                            Ok(false) => (ConfigTouch::Skip, Ok(false)),
-                            Err(e) => (ConfigTouch::Skip, Err(e)),
-                        }
-                    });
+                let call_state = Arc::clone(&state);
+                let delete_result = run_key_set_call(move || {
+                    let (_config, deleted) =
+                        call_state.doppelganger.on_delete(&pubkey, ImportKind::Remote, || {
+                            match call_state.remote_key_manager.delete_remote_key(&pubkey) {
+                                Ok(true) => {
+                                    (ConfigTouch::Apply { keystore_present: true }, Ok(true))
+                                }
+                                Ok(false) => (ConfigTouch::Skip, Ok(false)),
+                                Err(e) => (ConfigTouch::Skip, Err(e)),
+                            }
+                        });
+                    deleted
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(DeleteRemoteKeyError::Backend(format!(
+                        "remote key delete task failed: {e}"
+                    )))
+                });
                 match delete_result {
                     Ok(true) => {
                         warn!(
@@ -950,6 +988,18 @@ pub(crate) fn format_pubkey(pubkey: &[u8; 48]) -> String {
 /// Rate-limit window for `set_attesting_enabled`: 1 call per 60 seconds.
 const ATTESTING_RATE_LIMIT_SECS: u64 = 60;
 
+/// Run a remote-key call on the blocking pool, in the caller's span.
+///
+/// The remote adapter takes the `TrackedKeys` lock, which a keystore import
+/// holds across its secret and keystore writes. The call runs to its end when
+/// the handler is dropped.
+async fn run_key_set_call<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(call)).await
+}
+
 /// Rate-limit window for `import_keystores` (ISSUE-4.7 / L-7).
 const IMPORT_KEYSTORES_WINDOW_SECS: u64 = 60;
 /// Maximum allowed `import_keystores` calls per API token per window.
@@ -1159,7 +1209,6 @@ mod tests {
     async fn test_remote_import_surfaces_lifecycle_error() {
         use std::time::Duration;
 
-        use crate::lifecycle::arm_import_failure;
         use crate::traits::{
             DeleteRemoteKeyError, DoppelgangerMonitor, ExportedInterchange, ImportRemoteKeyError,
             RemoteKeyManager, SlashingProtection, SlashingProtectionError, ValidatorConfigManager,
@@ -1268,15 +1317,17 @@ mod tests {
             }
         }
         let vm: Arc<dyn ValidatorManager> = Arc::new(NoVm);
+        let doppelganger = Arc::new(DoppelgangerLifecycle::new(
+            Duration::ZERO,
+            Arc::new(NoMonitor),
+            Arc::clone(&vm),
+        ));
+        doppelganger.arm_import_failure();
         let state = Arc::new(AppState {
             keystore_manager: Arc::new(EmptyKeys),
             slashing_protection: Arc::new(EmptySlash),
-            validator_manager: Arc::clone(&vm),
-            doppelganger: Arc::new(DoppelgangerLifecycle::new(
-                Duration::ZERO,
-                Arc::new(NoMonitor),
-                vm,
-            )),
+            validator_manager: vm,
+            doppelganger,
             remote_key_manager: Arc::new(OkRemote),
             config_manager: Arc::new(NoConfig),
             exit_manager: None,
@@ -1285,7 +1336,6 @@ mod tests {
             last_set_attesting_enabled: Mutex::new(None),
             import_keystores_rate: Mutex::new(HashMap::new()),
         });
-        arm_import_failure();
         let mut pubkey = [0u8; 48];
         pubkey[0] = 1;
         let Json(resp) = import_remote_keys(

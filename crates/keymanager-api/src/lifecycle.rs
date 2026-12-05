@@ -145,6 +145,9 @@ pub struct DoppelgangerLifecycle {
     /// `state_lock`. Test builds only.
     #[cfg(test)]
     before_enable_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Set by [`Self::arm_import_failure`]. Test builds only.
+    #[cfg(test)]
+    fail_next_import: std::sync::atomic::AtomicBool,
 }
 
 impl DoppelgangerLifecycle {
@@ -168,6 +171,8 @@ impl DoppelgangerLifecycle {
             key_loaded: None,
             #[cfg(test)]
             before_enable_write: Mutex::new(None),
+            #[cfg(test)]
+            fail_next_import: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -288,7 +293,7 @@ impl DoppelgangerLifecycle {
     /// lock, so the key cannot go away between the check and the registration.
     pub fn on_import(self: &Arc<Self>, pubkey: Pubkey, kind: ImportKind) -> Result<(), String> {
         #[cfg(test)]
-        if FAIL_NEXT_IMPORT.with(|cell| cell.replace(false)) {
+        if self.fail_next_import.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err("injected import failure".into());
         }
         let _guard = self.lock_state();
@@ -635,17 +640,13 @@ impl DoppelgangerLifecycle {
     pub fn current_cancel_token(&self, pubkey: &Pubkey) -> Option<CancellationToken> {
         self.cancel_tokens.lock().expect("cancel_tokens poisoned").get(pubkey).cloned()
     }
-}
 
-#[cfg(test)]
-thread_local! {
-    static FAIL_NEXT_IMPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Next [`DoppelgangerLifecycle::on_import`] returns an error (tests).
-#[cfg(test)]
-pub fn arm_import_failure() {
-    FAIL_NEXT_IMPORT.with(|cell| cell.set(true));
+    /// The next [`Self::on_import`] on this lifecycle returns an error, on
+    /// any thread (tests).
+    #[cfg(test)]
+    pub fn arm_import_failure(&self) {
+        self.fail_next_import.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]

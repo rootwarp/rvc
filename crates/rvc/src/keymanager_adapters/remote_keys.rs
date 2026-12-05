@@ -109,6 +109,10 @@ impl RemoteKeyManagerAdapter {
         self.window_cancel.as_ref()
     }
 
+    pub(crate) fn warned_no_allowlist(&self) -> bool {
+        self.warned_no_allowlist.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn set_section_hook(&self, hook: SectionHook) {
         *self.section_hook.lock() = Some(hook);
     }
@@ -148,14 +152,9 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
             if !allowed.iter().any(|h| h == host) {
                 return Err(ImportRemoteKeyError::HostNotAllowed(host.to_string()));
             }
-        } else if !self.warned_no_allowlist.swap(true, Ordering::Relaxed) {
-            warn!(
-                "No remote signer host allowlist configured; all HTTP/HTTPS hosts are accepted. \
-                 Consider setting --remote-signer-allowed-hosts for production use"
-            );
         }
 
-        let _key_set = self.tracked_keys.lock();
+        let key_set = self.tracked_keys.lock();
         let mut keys = self.remote_keys.lock();
         // A pubkey in any backend, this one included, is a duplicate. The
         // keystore import makes the same check under `tracked_keys`.
@@ -182,7 +181,17 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
         self.notifier.notify();
         #[cfg(test)]
         self.run_section_hook("after_change");
+        drop(keys);
+        drop(key_set);
 
+        // Only an accepted import spends the one-time warning, so a refused
+        // import changes no state of this adapter.
+        if self.allowed_hosts.is_none() && !self.warned_no_allowlist.swap(true, Ordering::Relaxed) {
+            warn!(
+                "No remote signer host allowlist configured; all HTTP/HTTPS hosts are accepted. \
+                 Consider setting --remote-signer-allowed-hosts for production use"
+            );
+        }
         info!(pubkey = %pubkey_hex(pubkey), "Imported remote key");
         Ok(())
     }

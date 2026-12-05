@@ -181,6 +181,8 @@ On startup, only `0x<lowercase pubkey>.json` is that key's keystore. An empty, t
 
 List all remote validator keys (Web3Signer).
 
+The list has only the remote keys that were imported through this API. It does not have the keys of the gRPC remote signer (`--grpc-signer-url`) that rvc loads at startup. For such a key, `POST /eth/v1/remotekeys` returns `duplicate` and `DELETE /eth/v1/remotekeys` returns `not_found`. To change these keys, change the keys of the gRPC remote signer or its configuration.
+
 **Response:** `200 OK`
 
 ```json

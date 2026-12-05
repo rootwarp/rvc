@@ -703,3 +703,9 @@ An unknown key that contains a backtick is now named in full. Before, the name s
 - **An unknown key error names its line.** Startup gives `unknown key `<key>` in <path> at line <n>`. A reload gives `unknown key `<key>` at line <n>`. Boot reads the file two times: one time to refuse an empty file, then one time to load it. The startup error comes from the load read. Boot does not parse the first read again to make the error, so the error describes the bytes that failed to parse.
 - **Builder URL errors from the validators file and the keymanager setters do not contain the URL.** A URL can hold a credential. The error gives the list index and the reason, for example `builders[1]: malformed builder URL`. For a `[[validators]]` row, the error also names the row: `validator 0x<pubkey>: builders[1]: malformed builder URL`. The `[builder]` table of `config.toml` is not changed.
 - **Error text escapes more characters.** A key name or a parse message in an error escapes C1 controls (for example U+009B), U+2028, U+2029 and the bidi controls, as it already did for C0 controls. A stored key name is cut to 64 characters, and a parse message is cut to 256 characters.
+
+## Keymanager API: a remote key import or delete does not block a runtime thread
+
+`POST /eth/v1/remotekeys` and `DELETE /eth/v1/remotekeys` wait for the key lock on a blocking thread. Before, a remote import or delete that waited for a keystore import blocked a worker thread of the async runtime.
+
+The one-time warning about a missing `--remote-signer-allowed-hosts` list now comes at the first remote import that is accepted. A refused import does not use it.

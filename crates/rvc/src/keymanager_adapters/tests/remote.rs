@@ -192,8 +192,28 @@ fn remote_import_of_a_locally_loaded_pubkey_is_a_duplicate() {
     assert_eq!(*key_gen.borrow(), 0, "a refused import must not advance key_gen");
 }
 
+/// A refused import leaves the one-time no-allowlist warning unspent. The
+/// first accepted import spends it.
+#[test]
+fn only_an_accepted_import_spends_the_no_allowlist_warning() {
+    let (composite, pubkey_map, public) = boot_loaded_key();
+    let (adapter, _key_gen) = shared_remote_adapter(composite, pubkey_map, Arc::default());
+
+    let duplicate = adapter.import_remote_key(public.to_bytes(), REMOTE_URL.to_string());
+    let after_refusal = adapter.warned_no_allowlist();
+    adapter.import_remote_key(test_pubkey(1), REMOTE_URL.to_string()).expect("import");
+
+    assert!(matches!(duplicate, Err(ImportRemoteKeyError::Duplicate)), "got {duplicate:?}");
+    assert_eq!(
+        [after_refusal, adapter.warned_no_allowlist()],
+        [false, true],
+        "[after the refused import, after the accepted import]"
+    );
+}
+
 /// K is only in `grpc_remote`, and in the `PubkeyMap` as boot leaves it. The
-/// remote import call site refuses K and changes nothing.
+/// remote import call site refuses K and changes nothing. The remote API does
+/// not list K, and its DELETE does not find K.
 #[test]
 fn remote_import_of_a_grpc_pubkey_is_a_duplicate() {
     let composite = create_empty_composite_signer();
@@ -213,6 +233,11 @@ fn remote_import_of_a_grpc_pubkey_is_a_duplicate() {
     assert!(composite.has_grpc_remote(&pk), "K stays a gRPC remote key");
     assert_eq!(pubkey_map.read().keys().copied().collect::<Vec<_>>(), vec![pk]);
     assert_eq!(*key_gen.borrow(), 0, "a refused import must not advance key_gen");
+
+    let deleted = adapter.delete_remote_key(&pk);
+    assert!(matches!(deleted, Ok(false)), "got {deleted:?}");
+    assert!(composite.has_grpc_remote(&pk), "a remote DELETE must not remove a gRPC key");
+    assert_eq!(pubkey_map.read().keys().copied().collect::<Vec<_>>(), vec![pk]);
 }
 
 /// What the 749-2 scenario leaves behind.
@@ -292,15 +317,48 @@ async fn deleting_a_duplicate_remote_key_keeps_the_local_force_window() {
     assert!(composite.has_local_key(&pk));
 }
 
+/// A thread whose result [`Bounded::join`] waits for at most [`HANG_GUARD`].
+struct Bounded<T> {
+    result: std::sync::mpsc::Receiver<T>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn spawn_bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Bounded<T> {
+    let (tx, result) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    Bounded { result, handle }
+}
+
+impl<T> Bounded<T> {
+    /// Joins the thread and returns its result. Fails the test if the thread
+    /// does not return within [`HANG_GUARD`], and resumes its panic.
+    fn join(self, what: &str) -> T {
+        match self.result.recv_timeout(HANG_GUARD) {
+            Ok(value) => {
+                self.handle.join().expect(what);
+                value
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{what} did not return within {HANG_GUARD:?}")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match self.handle.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => unreachable!("{what} ended without a result"),
+            },
+        }
+    }
+}
+
 /// `list_remote_keys` from another thread while a writer waits on `TrackedKeys`.
 /// The timeout is only a hang guard: the waiting writer must not hold
 /// `remote_keys` (lock order `TrackedKeys` → `remote_keys`).
 fn list_while_a_writer_waits(remote: &Arc<RemoteKeyManagerAdapter>) -> Vec<(Pubkey, String)> {
-    let (tx, rx) = std::sync::mpsc::channel();
     let remote = Arc::clone(remote);
-    std::thread::spawn(move || tx.send(remote.list_remote_keys()));
-    rx.recv_timeout(std::time::Duration::from_secs(5))
-        .expect("list_remote_keys blocked: a writer waiting for TrackedKeys holds remote_keys")
+    spawn_bounded(move || remote.list_remote_keys()).join(
+        "list_remote_keys while a writer waits for TrackedKeys (it must not hold remote_keys)",
+    )
 }
 
 /// The cross-backend check runs inside the shared `TrackedKeys` section: a
@@ -322,7 +380,7 @@ fn remote_import_waits_for_the_shared_tracked_keys_lock() {
 
     let before = tracked_keys.contended();
     let guard = tracked_keys.lock();
-    let import = std::thread::spawn({
+    let import = spawn_bounded({
         let remote = Arc::clone(&remote);
         move || remote.import_remote_key(pk, REMOTE_URL.to_string())
     });
@@ -333,7 +391,7 @@ fn remote_import_waits_for_the_shared_tracked_keys_lock() {
     pubkey_map.write().insert(pk, public);
     drop(guard);
 
-    let result = import.join().expect("import thread");
+    let result = import.join("import thread");
     assert!(matches!(result, Err(ImportRemoteKeyError::Duplicate)), "got {result:?}");
     assert!(!composite.has_remote_key(&pk), "K must not enter the remote map");
     assert!(!remote.has_remote_key(&pk), "the remote URL list must not gain K");
@@ -355,7 +413,7 @@ fn remote_delete_waits_for_the_shared_tracked_keys_lock() {
 
     let before = tracked_keys.contended();
     let guard = tracked_keys.lock();
-    let delete = std::thread::spawn({
+    let delete = spawn_bounded({
         let remote = Arc::clone(&remote);
         move || remote.delete_remote_key(&pk)
     });
@@ -368,7 +426,7 @@ fn remote_delete_waits_for_the_shared_tracked_keys_lock() {
     assert!(composite.has_remote_key(&pk));
     drop(guard);
 
-    let deleted = delete.join().expect("delete thread");
+    let deleted = delete.join("delete thread");
     assert!(matches!(deleted, Ok(true)), "got {deleted:?}");
     assert!(!composite.has_remote_key(&pk));
 }
