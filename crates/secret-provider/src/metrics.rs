@@ -4,6 +4,9 @@ use prometheus::{GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts};
 
 lazy_static! {
     /// Gauge for the number of keys loaded per secret provider source.
+    /// Boot sets the count of keys that it loaded. The refresh task adds one for
+    /// each new key that its `on_new_key` callback keeps. A key that the callback
+    /// rejects, or that a shutdown leaves not offered, adds nothing.
     /// Labels: source (e.g., "gcp", "local")
     pub static ref RVC_SECRET_PROVIDER_KEYS_LOADED: GaugeVec = {
         let opts = Opts::new(

@@ -107,8 +107,9 @@ impl RefreshService {
     /// Fetch the listed keys that are not known yet and return them.
     ///
     /// The ids, pubkeys and keys that each provider's fetch gives are staged.
-    /// They are marked known, counted in `RVC_SECRET_PROVIDER_KEYS_LOADED`, and
-    /// logged only when the last provider ends. A drop of this future drops the
+    /// They are marked known and logged only when the last provider ends. Each
+    /// returned key is then counted in `RVC_SECRET_PROVIDER_KEYS_LOADED`: the
+    /// caller holds it. A drop of this future drops the
     /// stage, and each staged key zeroizes, so the next call fetches those ids
     /// again and checks them against the denylist and the listing of that call.
     /// A drop also aborts each fetch, each wait for a decrypt permit, and each
@@ -116,11 +117,19 @@ impl RefreshService {
     /// its permit until it ends. [`Self::run`] drops a refresh when
     /// `cancel_token` fires.
     pub async fn refresh(&mut self) -> Vec<SecretKey> {
-        self.refresh_keypairs().await.into_iter().map(Keypair::into_secret_key).collect()
+        self.refresh_keypairs()
+            .await
+            .into_iter()
+            .map(|(source, keypair)| {
+                count_loaded(&source);
+                keypair.into_secret_key()
+            })
+            .collect()
     }
 
-    /// [`Self::refresh`], with the pubkey that the blocking conversion derived.
-    async fn refresh_keypairs(&mut self) -> Vec<Keypair> {
+    /// [`Self::refresh`] without the count, with the name of the provider and the
+    /// pubkey that the blocking conversion derived.
+    async fn refresh_keypairs(&mut self) -> Vec<(String, Keypair)> {
         let start = Instant::now();
         let mut staged = Staged::default();
 
@@ -253,9 +262,9 @@ impl RefreshService {
     }
 
     /// Apply the stage of a refresh that has ended: cache its ids, mark its
-    /// pubkeys known, add its keys to `RVC_SECRET_PROVIDER_KEYS_LOADED`, log
-    /// each key, and return the keys.
-    fn commit(&mut self, staged: Staged) -> Vec<Keypair> {
+    /// pubkeys known, log each key, and return the keys with their provider name.
+    /// The caller counts a key in `RVC_SECRET_PROVIDER_KEYS_LOADED`.
+    fn commit(&mut self, staged: Staged) -> Vec<(String, Keypair)> {
         self.known_ids.extend(staged.ids);
         let mut keys = Vec::with_capacity(staged.keys.len());
         for (source, keypair) in staged.keys {
@@ -266,10 +275,8 @@ impl RefreshService {
                 source = %source,
                 "Discovered new key during refresh"
             );
-            // Increment (never overwrite) the boot-set source total.
-            RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[source.as_str()]).inc();
             self.known_pubkeys.insert(pubkey);
-            keys.push(keypair);
+            keys.push((source, keypair));
         }
         keys
     }
@@ -285,7 +292,8 @@ impl RefreshService {
         self.known_ids.retain(|_, cached| cached.pubkey != *pubkey);
     }
 
-    /// `on_new_key` returns `true` when the key was kept. `false` drops it from
+    /// `on_new_key` returns `true` when the key was kept. Only a kept key adds
+    /// to `RVC_SECRET_PROVIDER_KEYS_LOADED`. `false` drops it from
     /// `known_pubkeys` and from every `known_ids` entry that maps to it, so the
     /// next refresh offers it again.
     ///
@@ -316,13 +324,15 @@ impl RefreshService {
                 _ = cancel_token.cancelled() => break,
                 new_keys = self.refresh_keypairs() => new_keys,
             };
-            for keypair in new_keys {
+            for (source, keypair) in new_keys {
                 let pubkey = keypair.pubkey_bytes();
                 // After a cancel, the rest of the keys are not offered. Each one
                 // drops here and zeroizes.
-                if cancel_token.is_cancelled()
-                    || !offer_key(&on_new_key, keypair.into_secret_key()).await
-                {
+                let kept = !cancel_token.is_cancelled()
+                    && offer_key(&on_new_key, keypair.into_secret_key()).await;
+                if kept {
+                    count_loaded(&source);
+                } else {
                     self.forget_rejected_pubkey(&pubkey);
                 }
             }
@@ -389,6 +399,11 @@ fn forget_stale_ids(
 fn listed_pubkey(entry: &SecretKeyEntry) -> Option<[u8; 48]> {
     let hex_str = entry.pubkey_hex.as_deref()?;
     eth_types::canonical::pubkey_hex::parse_pubkey_hex(hex_str).ok().map(|pk| *pk.as_bytes())
+}
+
+/// Add one key of `source` to the source total that boot set. Never overwrite it.
+fn count_loaded(source: &str) {
+    RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[source]).inc();
 }
 
 /// Call `on_new_key` on the blocking pool and return its answer.
@@ -2673,6 +2688,113 @@ mod tests {
             "a key that was not offered is not known"
         );
         assert_eq!(service.known_ids.len(), 1, "the id of a key that was not offered is forgotten");
+    }
+
+    // ── #1253: KEYS_LOADED counts a key that `on_new_key` admits ─────────
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_rejected_key_is_not_counted_as_loaded() {
+        const SOURCE: &str = "gauge-rejected";
+        let interval = Duration::from_secs(30);
+        let sk = SecretKey::generate();
+        let provider = MockSecretProvider {
+            name: SOURCE.to_string(),
+            keys: vec![make_raw_key_entry("rejected-id", &sk)],
+            list_error: None,
+        };
+        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
+        let cancel = CancellationToken::new();
+        let service =
+            RefreshService::new(vec![Arc::new(provider)], HashSet::new(), interval, cancel.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(service.run(move |got| {
+            tx.try_send(pubkey_of(&got)).expect("offer channel accepts the key");
+            false
+        }));
+
+        for cycle in 1..=2 {
+            tokio::time::advance(interval).await;
+            assert_eq!(offered_pubkey(&mut rx, interval).await, pubkey_of(&sk), "cycle {cycle}");
+        }
+        cancel.cancel();
+        let service = run.await.expect("run returns after cancel");
+
+        assert!(service.known_pubkeys.is_empty(), "a rejected key is not known");
+        assert_eq!(gauge.get(), 3.0, "a key that on_new_key rejects adds nothing to KEYS_LOADED");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_key_left_not_offered_after_a_cancel_is_not_counted_as_loaded() {
+        const SOURCE: &str = "gauge-not-offered";
+        let provider = MockSecretProvider {
+            name: SOURCE.to_string(),
+            keys: vec![
+                make_raw_key_entry("a", &SecretKey::generate()),
+                make_raw_key_entry("b", &SecretKey::generate()),
+            ],
+            list_error: None,
+        };
+        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
+        let cancel = CancellationToken::new();
+        let service = RefreshService::new(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            Duration::from_secs(1),
+            cancel.clone(),
+        );
+        let offers = Arc::new(AtomicUsize::new(0));
+        let record = Arc::clone(&offers);
+        let mut run = tokio::spawn(service.run(move |_| {
+            record.fetch_add(1, Ordering::SeqCst);
+            cancel.cancel();
+            true
+        }));
+
+        let Some(service) = run_ends_without_more_input(&mut run).await else {
+            panic!("run must end after the cancel in the first offer");
+        };
+        assert_eq!(offers.load(Ordering::SeqCst), 1, "no key is offered after the cancel");
+        assert_eq!(service.known_pubkeys.len(), 1);
+        assert_eq!(gauge.get(), 4.0, "only the admitted key adds to KEYS_LOADED");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_key_admitted_after_a_rejection_is_counted_once() {
+        const SOURCE: &str = "gauge-admitted-on-retry";
+        let interval = Duration::from_secs(30);
+        let sk = SecretKey::generate();
+        let provider = MockSecretProvider {
+            name: SOURCE.to_string(),
+            keys: vec![make_raw_key_entry("retried-id", &sk)],
+            list_error: None,
+        };
+        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
+        let cancel = CancellationToken::new();
+        let service =
+            RefreshService::new(vec![Arc::new(provider)], HashSet::new(), interval, cancel.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(async move {
+            let rejected_once = AtomicBool::new(false);
+            service
+                .run(move |got| {
+                    tx.try_send(pubkey_of(&got)).expect("offer channel accepts the key");
+                    rejected_once.swap(true, Ordering::SeqCst)
+                })
+                .await
+        });
+
+        for cycle in 1..=2 {
+            tokio::time::advance(interval).await;
+            assert_eq!(offered_pubkey(&mut rx, interval).await, pubkey_of(&sk), "cycle {cycle}");
+        }
+        cancel.cancel();
+        let service = run.await.expect("run returns after cancel");
+
+        assert!(service.known_pubkeys.contains(&pubkey_of(&sk)), "the second offer is kept");
+        assert_eq!(gauge.get(), 4.0, "the key adds 1 to KEYS_LOADED when it is admitted");
     }
 
     #[tokio::test]
