@@ -79,6 +79,8 @@ http-body-util.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 secrecy.workspace = true
 serde_json.workspace = true
+# test-utils: MockSecretProvider for the key-loading tests.
+secret-provider = { workspace = true, features = ["test-utils"] }
 # test-utils: AlwaysEnabled for orchestrator unit/integration tests (SEC-2a).
 signer = { workspace = true, features = ["test-utils"] }
 # test-utils: detection-latch rendezvous hooks (FU-A2a). Not a production feature.

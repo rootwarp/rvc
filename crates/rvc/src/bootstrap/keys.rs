@@ -66,7 +66,7 @@ pub async fn load_signing_keys(
     let denylist_snapshot = denylist.snapshot();
 
     // Keystore-dir load (non-fatal on failure: continue with empty manager).
-    let mut key_manager = match builder.build_key_manager_owned_filtered(Some(&denylist_snapshot)) {
+    let key_manager = match builder.build_key_manager_owned_filtered(Some(&denylist_snapshot)) {
         Ok(km) => {
             let validator_count = km.len();
             info!(count = validator_count, "Loaded validator keys");
@@ -78,7 +78,6 @@ pub async fn load_signing_keys(
             KeyManager::new()
         }
     };
-    let validator_count = key_manager.len();
 
     // Initialize secret provider metrics eagerly so they appear in /metrics
     // output before any provider call.
@@ -87,11 +86,23 @@ pub async fn load_signing_keys(
     // Load keys from cloud secret providers (if configured), consulting denylist.
     let secret_providers: Vec<Arc<dyn SecretProvider>> =
         builder.build_secret_providers().await?.into_iter().map(Arc::from).collect();
+    add_remote_keys(config, &builder, key_manager, secret_providers, &denylist_snapshot).await
+}
+
+/// Add the keys of the secret providers and of the gRPC signer to the keystore-dir keys.
+async fn add_remote_keys(
+    config: &Config,
+    builder: &ServiceBuilder,
+    mut key_manager: KeyManager,
+    secret_providers: Vec<Arc<dyn SecretProvider>>,
+    denylist_snapshot: &HashSet<[u8; 48]>,
+) -> Result<LoadedKeys, BootstrapError> {
+    let validator_count = key_manager.len();
     if !secret_providers.is_empty() {
         let ksm = secret_provider::KeySourceManager::from_arc(secret_providers.clone())
             .with_strict(config.secret_provider.strict);
         let summary = ksm
-            .load_all_except(&mut key_manager, Some(&denylist_snapshot))
+            .load_all_except(&mut key_manager, Some(denylist_snapshot))
             .await
             .map_err(|e| crate::config::ConfigError::SecretProviderError(e.to_string()))?;
         let mut total_loaded = 0usize;
@@ -131,7 +142,7 @@ pub async fn load_signing_keys(
 
     let grpc_signer = match connected {
         Some((signer, remote_pubkeys)) => {
-            let accepted = accept_remote_pubkeys(&pubkey_map, &remote_pubkeys, &denylist_snapshot);
+            let accepted = accept_remote_pubkeys(&pubkey_map, &remote_pubkeys, denylist_snapshot);
             composite_signer.add_grpc_remote_signer(accepted, signer.clone());
             Some(signer)
         }
@@ -320,6 +331,66 @@ mod tests {
         }
     }
 
+    /// The status codes of `/health` and `/readyz` for these keys.
+    ///
+    /// All else must be ready, so that only the keys decide the codes.
+    async fn readiness(keys: &LoadedKeys) -> [u16; 2] {
+        let slashing_db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
+        // A node that was not polled yet counts as live.
+        let nodes = bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:1".into()]);
+        let health = crate::bootstrap::health::LiveHealth {
+            bn_manager: Arc::new(bn_manager::BnManager::new(nodes).unwrap()),
+            pubkey_map: Arc::clone(&keys.pubkey_map),
+            slashing_db: Arc::downgrade(&slashing_db),
+            slot_clock: Arc::new(timing::MockSlotClock::new(
+                1_606_824_023,
+                std::time::Duration::from_secs(12),
+                32,
+            )),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(metrics::serve_metrics_on(listener, health));
+
+        let health = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+        let health_code = health.status().as_u16();
+        let body: serde_json::Value =
+            serde_json::from_str(&health.text().await.unwrap()).expect("/health gives JSON");
+        assert_eq!(body["beacon_connected"], true, "{body}");
+        assert_eq!(body["slashing_db_initialized"], true, "{body}");
+        assert_eq!(body["validators_loaded"], keys.pubkey_map.read().len(), "{body}");
+
+        let readyz = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
+        [health_code, readyz.status().as_u16()]
+    }
+
+    #[tokio::test]
+    async fn test_rvc_is_ready_with_only_secret_provider_keys() {
+        let dir = TempDir::new().unwrap();
+        let config = base_config(dir.path().join("keys"), write_password_file(&dir));
+        let provider = secret_provider::MockSecretProvider {
+            name: "mock".into(),
+            keys: vec![(
+                secret_provider::SecretKeyEntry { id: "key".into(), pubkey_hex: None },
+                Ok(secret_provider::KeyMaterial::RawKey(zeroize::Zeroizing::new([1; 32]))),
+            )],
+            list_error: None,
+        };
+
+        let loaded = add_remote_keys(
+            &config,
+            &ServiceBuilder::new(config.clone()),
+            KeyManager::new(),
+            vec![Arc::new(provider)],
+            &HashSet::new(),
+        )
+        .await
+        .expect("load the provider key");
+
+        assert_eq!(loaded.validator_count, 0, "the keystore folder has no key");
+        assert_eq!(readiness(&loaded).await, [200, 200]);
+    }
+
     #[tokio::test]
     async fn test_load_signing_keys_returns_owned_composite_signer_without_try_unwrap() {
         let dir = TempDir::new().unwrap();
@@ -341,6 +412,7 @@ mod tests {
         // CompositeSigner is usable Arc without any try_unwrap in this phase.
         assert_eq!(Signer::public_keys(loaded.composite_signer.as_ref()).len(), 0);
         assert_eq!(Arc::strong_count(&loaded.composite_signer), 1);
+        assert_eq!(readiness(&loaded).await, [503, 503], "rvc without a key is not ready");
     }
 
     #[tokio::test]
@@ -698,8 +770,9 @@ mod tests {
             loaded.composite_signer.has_grpc_remote(&remote_pk),
             "remote pubkey must be registered on CompositeSigner"
         );
-        // Local keystore was empty; remote keys are not in local_pubkeys.
-        assert!(!loaded.local_pubkeys.contains(&remote_pk));
+        assert_eq!(loaded.validator_count, 0, "the keystore folder has no key");
+        assert!(loaded.local_pubkeys.is_empty(), "remote keys are not in local_pubkeys");
+        assert_eq!(readiness(&loaded).await, [200, 200], "the remote keys are enough");
 
         // SAFETY: restore env after test.
         unsafe {
