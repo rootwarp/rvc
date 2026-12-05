@@ -222,11 +222,14 @@ struct StoreState {
     ///   for a row that same document still sets.
     /// * [`ValidatorStore::reload_config`] keeps an overlay whose pubkey is
     ///   absent from the parsed file, live URL values included. For a pubkey
-    ///   the file contains, each owned field whose file value still equals
-    ///   `durable` stays URL-owned: the live value is `applied`, and the
-    ///   overlay is re-stamped with the row's new `validator_gen` so a later
-    ///   save still writes `durable`. A field the file changed becomes
-    ///   file-owned. A remote default field is kept when `[defaults]` still
+    ///   the file contains, an overlay whose generation does not equal the
+    ///   row's current `validator_gen` is dropped. Otherwise each owned field
+    ///   whose file value still equals `durable` stays URL-owned: the live
+    ///   value is `applied`, and the overlay is re-stamped with the row's new
+    ///   `validator_gen` so a later save still writes `durable`. A field the
+    ///   file changed becomes file-owned. When the file repeats a pubkey, the
+    ///   last row decides, and a row that keeps no field leaves no overlay.
+    ///   A remote default field is kept when `[defaults]` still
     ///   holds that field's `durable`, and cleared otherwise. A parse error
     ///   or a zero default fee recipient returns before any of these changes.
     /// * `set_enabled` does not take `save_lock` and does not change this
@@ -271,9 +274,13 @@ struct OwnedValue<T> {
 
 /// Proposer-config URL overlay for one pubkey.
 ///
-/// `generation` is [`StoreState::validator_gen`] when the URL last claimed a
-/// field. A delete plus re-import assigns a new generation and drops this
-/// overlay in [`StoreState::take_validator`].
+/// `generation` is the [`StoreState::validator_gen`] of the row that this
+/// overlay belongs to. A URL claim sets it. [`ValidatorStore::reload_config`]
+/// sets it again to the generation of the reloaded row when the row keeps a
+/// field. Save, release, and reload use the overlay only while it equals the
+/// row's current generation, and a claim replaces an overlay that does not.
+/// A delete plus re-import assigns a new
+/// generation and drops this overlay in [`StoreState::take_validator`].
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct UrlOwned {
@@ -1266,7 +1273,7 @@ impl ValidatorStore {
         // removing the guard makes that test fail. Refusals return above, so
         // the hook does not run when the file is rejected.
         #[cfg(test)]
-        invoke_reload_after_parse_hook();
+        invoke_reload_hook(&RELOAD_AFTER_PARSE_HOOK);
 
         // Apply-second under one write guard: defaults + validator merges are
         // visible to concurrent readers as a single atomic transition. Merge
@@ -1275,6 +1282,8 @@ impl ValidatorStore {
         let mut state = self.state.write();
         let existing_count = state.validators.len();
         apply_reloaded_file(&mut state, new_defaults, parsed_validators);
+        #[cfg(test)]
+        invoke_reload_hook(&RELOAD_AFTER_APPLY_HOOK);
         let added_count = state.validators.len().saturating_sub(existing_count);
         let total_count = state.validators.len();
         drop(state);
@@ -1387,6 +1396,8 @@ fn restore_kept_overlay(state: &mut StoreState, pubkey: [u8; 48], overlay: UrlOw
         || kept.builder_proposals.is_some();
     if any_kept {
         state.url_owned.insert(pubkey, kept);
+    } else {
+        state.url_owned.remove(&pubkey);
     }
 }
 
@@ -2121,14 +2132,17 @@ fn take_write_fault(step: TomlWriteFault) -> Result<(), ValidatorStoreError> {
 }
 
 #[cfg(test)]
+type ReloadHookSlot = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
+
+#[cfg(test)]
 thread_local! {
-    static RELOAD_AFTER_PARSE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
+    static RELOAD_AFTER_PARSE_HOOK: ReloadHookSlot = const { std::cell::RefCell::new(None) };
+    static RELOAD_AFTER_APPLY_HOOK: ReloadHookSlot = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn invoke_reload_after_parse_hook() {
-    RELOAD_AFTER_PARSE_HOOK.with(|slot| {
+fn invoke_reload_hook(hook: &'static std::thread::LocalKey<ReloadHookSlot>) {
+    hook.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
             hook();
         }
@@ -4730,6 +4744,7 @@ builder_boost_factor = 175
     fn clear_test_hooks() {
         super::DURABLE_WRITE_HOOK.with(|slot| *slot.borrow_mut() = None);
         super::RELOAD_AFTER_PARSE_HOOK.with(|slot| *slot.borrow_mut() = None);
+        super::RELOAD_AFTER_APPLY_HOOK.with(|slot| *slot.borrow_mut() = None);
         super::TOML_WRITE_FAULT.with(|cell| cell.set(None));
         super::NEXT_TOML_WRITE_FAULT.with(|cell| cell.set(None));
         super::KEEP_TOML_WRITE_FAULT.with(|cell| cell.set(false));
@@ -4743,8 +4758,9 @@ builder_boost_factor = 175
         }
     }
 
-    /// Removing the `save_lock` guard in `reload_config` makes `try_lock`
-    /// succeed and this test fail.
+    /// `reload_config` holds `save_lock` after the parse and at the apply.
+    /// Removing the guard, or dropping it between the two probes, makes
+    /// `try_lock` succeed and this test fail.
     #[test]
     fn test_reload_holds_save_lock_across_parse_and_apply() {
         let pk = test_pubkey(1);
@@ -4756,19 +4772,31 @@ builder_boost_factor = 175
         store.save_config().unwrap();
         let store = std::sync::Arc::new(store);
         let _clear = ClearHooks;
-        let hooked = std::sync::Arc::clone(&store);
-        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&held);
-        super::RELOAD_AFTER_PARSE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                flag.store(
-                    hooked.save_lock.try_lock().is_none(),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-            }));
-        });
+        let probe = |hook: &'static std::thread::LocalKey<super::ReloadHookSlot>| {
+            let hooked = std::sync::Arc::clone(&store);
+            let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = std::sync::Arc::clone(&held);
+            hook.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    flag.store(
+                        hooked.save_lock.try_lock().is_none(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+            held
+        };
+        let after_parse = probe(&super::RELOAD_AFTER_PARSE_HOOK);
+        let at_apply = probe(&super::RELOAD_AFTER_APPLY_HOOK);
         store.reload_config().unwrap();
-        assert!(held.load(std::sync::atomic::Ordering::SeqCst), "reload must hold save_lock");
+        assert!(
+            after_parse.load(std::sync::atomic::Ordering::SeqCst),
+            "reload must hold save_lock after the parse"
+        );
+        assert!(
+            at_apply.load(std::sync::atomic::Ordering::SeqCst),
+            "reload must hold save_lock at the apply"
+        );
     }
 
     #[test]
@@ -6367,6 +6395,70 @@ builder_boost_factor = 175
         store.reload_config().unwrap();
         assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(baseline));
         assert!(!store.state.read().url_owned.contains_key(&pk));
+    }
+
+    /// The last row of a repeated pubkey decides ownership. A baseline row
+    /// followed by an edited row leaves no overlay; the reverse order keeps
+    /// the field under the row's current generation.
+    #[test]
+    fn a_reload_with_a_repeated_pubkey_keeps_only_the_last_rows_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let pk = test_pubkey(1);
+        let baseline = test_fee_recipient(2);
+        let remote = test_fee_recipient(3);
+        let edited = test_fee_recipient(4);
+        let row = |fee: [u8; 20]| {
+            format!(
+                "\n[[validators]]\npubkey = \"0x{}\"\nfee_recipient = \"0x{}\"\n",
+                hex::encode(pk),
+                hex::encode(fee),
+            )
+        };
+        let claimed = || {
+            std::fs::write(
+                &path,
+                format!("{}\n{}", fee_defaults(test_fee_recipient(1)), row(baseline)),
+            )
+            .unwrap();
+            let store = ValidatorStore::load_from_config(&path).unwrap();
+            store
+                .apply_remote_proposer(
+                    &pk,
+                    ValidatorConfigUpdate {
+                        fee_recipient: Some(Some(remote)),
+                        ..ValidatorConfigUpdate::default()
+                    },
+                )
+                .unwrap();
+            store.save_config().unwrap();
+            store
+        };
+        let reloaded = |first: [u8; 20], last: [u8; 20]| {
+            let store = claimed();
+            std::fs::write(
+                &path,
+                format!("{}\n{}{}", fee_defaults(test_fee_recipient(1)), row(first), row(last)),
+            )
+            .unwrap();
+            store.reload_config().unwrap();
+            store
+        };
+
+        let store = reloaded(baseline, edited);
+        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(edited));
+        assert!(!store.state.read().url_owned.contains_key(&pk));
+        store.release_remote_proposer(&pk);
+        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(edited));
+
+        let store = reloaded(edited, baseline);
+        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(remote));
+        assert_eq!(
+            store.state.read().url_owned[&pk].generation,
+            store.validator_generation(&pk).unwrap(),
+        );
+        store.release_remote_proposer(&pk);
+        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(baseline));
     }
 
     /// An equal in-memory write drops URL ownership, so omission keeps it.
