@@ -394,7 +394,11 @@ impl GrpcPeerRequester {
                     warn!(error = %e, "peer partial sign request failed");
                 }
                 Err(e) => {
-                    warn!(error = %e, "peer task panicked");
+                    warn!(
+                        task_id = %e.id(),
+                        kind = crate::join_failure::kind(&e),
+                        "peer task did not finish"
+                    );
                 }
             }
         }

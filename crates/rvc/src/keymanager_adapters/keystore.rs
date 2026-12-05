@@ -1554,7 +1554,7 @@ impl KeystoreManager for KeystoreManagerAdapter {
             import_keystore_blocking(job)
         })
         .await
-        .map_err(|e| ImportKeystoreError::Io(format!("keystore import task failed: {e}")))?;
+        .map_err(|e| ImportKeystoreError::Io(super::task_failure("keystore import", &e)))?;
         joined
     }
 

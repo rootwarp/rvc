@@ -124,7 +124,7 @@ impl Children {
         match result {
             Ok(()) => Ok(()),
             Err(err) if err.is_panic() => {
-                error!(child = name, error = %err, "signer child task panicked");
+                error!(child = name, task_id = %err.id(), "signer child task panicked");
                 Err(ServerError::runtime(format!("{name} task panicked")))
             }
             Err(_) if aborted => Ok(()),
@@ -133,8 +133,9 @@ impl Children {
                 Ok(())
             }
             Err(err) => {
-                error!(child = name, error = %err, "signer child task failed");
-                Err(ServerError::runtime(format!("{name} task failed: {err}")))
+                let kind = crate::join_failure::kind(&err);
+                error!(child = name, task_id = %err.id(), kind, "signer child task failed");
+                Err(ServerError::runtime(format!("{name} task {kind}")))
             }
         }
     }
@@ -823,7 +824,7 @@ mod tests {
             return;
         };
         let handle = tokio::spawn(async move {
-            panic!("injected {kind} child panic");
+            panic!("injected {kind} child panic sentinel-1168-child");
         });
         let previous = match kind {
             "reloader" => children.reloader.replace(handle),
@@ -1673,6 +1674,10 @@ mod tests {
             assert!(msg.contains(child), "{child} error should name that child: {msg}");
             assert!(logs_contain("signer child task panicked"), "{child} panic must be logged");
             assert!(logs_contain(child), "{child} panic log must name that child");
+            assert!(!msg.contains("sentinel"), "{child} error has the panic payload: {msg}");
+            assert!(!format!("{err:?}").contains("sentinel"), "{child}: {err:?}");
+            assert!(!logs_contain("sentinel"), "{child} log has the panic payload");
+            assert!(logs_contain("task_id="), "{child} panic log must give the task id");
         }
     }
 

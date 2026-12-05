@@ -1426,20 +1426,33 @@ where
         body(session)
     })
     .await
-    .map_err(|e| {
-        error!(
-            pubkey = %TruncatedPubkey::new(&pubkey_hex),
-            op = op_name,
-            error = %e,
-            "sign_slashable: blocking task panicked"
-        );
-        SigningGateError::SigningFailed(format!("{op_name} task panicked: {e}"))
-    })?;
+    .map_err(|e| blocking_task_failure(op_name, &pubkey_hex, &e))?;
 
     if result.is_ok() {
         hooks_for_success.on_success(start.elapsed());
     }
     result
+}
+
+/// Map a failed blocking sign task to `SigningFailed` with its kind and task id.
+///
+/// The `Display` of a panicked `JoinError` contains the panic payload, thus
+/// the log and the error do not use the text of `err`.
+fn blocking_task_failure(
+    op_name: &str,
+    pubkey_hex: &str,
+    err: &tokio::task::JoinError,
+) -> SigningGateError {
+    let kind = if err.is_cancelled() { "cancelled" } else { "panicked" };
+    let task_id = err.id();
+    error!(
+        pubkey = %TruncatedPubkey::new(pubkey_hex),
+        op = op_name,
+        task_id = %task_id,
+        kind,
+        "sign_slashable: blocking task did not finish"
+    );
+    SigningGateError::SigningFailed(format!("{op_name} task {task_id} {kind}"))
 }
 
 #[cfg(test)]
@@ -2635,6 +2648,141 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    const PANIC_SENTINEL: &str = "sentinel-1168-payload";
+
+    struct PanicSigner;
+    #[async_trait]
+    impl Signer for PanicSigner {
+        async fn sign(
+            &self,
+            _signing_root: &Root,
+            _pubkey: &[u8; 48],
+        ) -> Result<Signature, SigningError> {
+            panic!("{PANIC_SENTINEL}")
+        }
+        fn public_keys(&self) -> Vec<[u8; 48]> {
+            vec![]
+        }
+    }
+
+    fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+        let logs = LogBuf::default();
+        let writer = logs.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish(),
+        );
+        (logs, guard)
+    }
+
+    fn log_text(logs: &LogBuf) -> String {
+        String::from_utf8(logs.0.lock().clone()).expect("utf8 log")
+    }
+
+    /// #1168: a signer that panics inside the blocking body gives an error and
+    /// an ERROR line with the kind, and no part of the panic payload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocking_task_panic_returns_and_logs_no_payload() {
+        let pubkey = SecretKey::generate().public_key();
+        let pubkey_hex = hex::encode(pubkey.to_bytes());
+        let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
+        let locks = ValidatorLockMap::new();
+        let (logs, _guard) = capture_logs();
+
+        let result = sign_slashable(SignSlashableRequest {
+            locks: &locks,
+            pubkey: &pubkey,
+            enablement: Arc::new(AlwaysEnabled),
+            signer: Arc::new(PanicSigner),
+            signing_root: [0x68; 32],
+            sign_timeout: Duration::from_secs(4),
+            policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+            hooks: Arc::new(NoopSignHooks),
+            op_name: "test_panic",
+            slashing_db: Arc::clone(&db),
+            client_cn: "test".into(),
+            gvr: GVR,
+            kind: SlashableKind::Block { slot: 68 },
+            fork_name: None,
+            #[cfg(any(test, feature = "test-utils"))]
+            pre_reserve_barrier: None,
+        })
+        .await;
+
+        let err = result.expect_err("a panicked sign fails");
+        let SigningGateError::SigningFailed(ref message) = err else {
+            panic!("expected SigningFailed, got {err:?}");
+        };
+        for output in [message.clone(), err.to_string(), format!("{err:?}")] {
+            assert!(!output.contains("sentinel"), "the error has the panic payload: {output}");
+        }
+        let text = log_text(&logs);
+        assert!(!text.contains("sentinel"), "the log has the panic payload: {text}");
+        assert!(!text.contains(&pubkey_hex), "the log has the full pubkey: {text}");
+        assert!(
+            message.starts_with("test_panic task ") && message.ends_with(" panicked"),
+            "{message}"
+        );
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("sign_slashable: blocking task did not finish"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one ERROR line: {text}");
+        assert!(
+            lines[0].contains("ERROR")
+                && lines[0].contains("kind=\"panicked\"")
+                && lines[0].contains("task_id=")
+                && lines[0].contains("op=\"test_panic\""),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panicked_join_error_maps_to_its_kind_and_task_id() {
+        let err = tokio::task::spawn_blocking(|| panic!("{PANIC_SENTINEL}"))
+            .await
+            .expect_err("the task panics");
+        let (logs, _guard) = capture_logs();
+        let pubkey_hex = "aa".repeat(48);
+
+        let mapped = blocking_task_failure("op_a", &pubkey_hex, &err);
+
+        let expected = format!("op_a task {} panicked", err.id());
+        assert!(
+            matches!(mapped, SigningGateError::SigningFailed(ref m) if *m == expected),
+            "{mapped:?}"
+        );
+        let text = log_text(&logs);
+        assert!(!text.contains("sentinel"), "{text}");
+        assert!(!text.contains(&pubkey_hex), "{text}");
+        assert!(text.contains(&format!("task_id={}", err.id())), "{text}");
+        assert!(text.contains("kind=\"panicked\""), "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_join_error_is_not_reported_as_a_panic() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.expect_err("the task is cancelled");
+        let (logs, _guard) = capture_logs();
+        let pubkey_hex = "bb".repeat(48);
+
+        let mapped = blocking_task_failure("op_b", &pubkey_hex, &err);
+
+        let expected = format!("op_b task {} cancelled", err.id());
+        assert!(
+            matches!(mapped, SigningGateError::SigningFailed(ref m) if *m == expected),
+            "{mapped:?}"
+        );
+        let text = log_text(&logs);
+        assert!(text.contains("kind=\"cancelled\""), "{text}");
+        assert!(!text.contains(&pubkey_hex), "{text}");
     }
 
     /// W4-S4b: the after-reserve refusal logs one WARN with the outcome of

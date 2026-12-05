@@ -160,6 +160,16 @@ fn slashing_err(e: slashing::SlashingError) -> Status {
     }
 }
 
+/// Status for a partial-sign blocking task that did not finish. The log and
+/// the status give the kind; the log also gives the task id. The text of
+/// `err` can contain the panic payload, thus it is not used.
+fn blocking_task_status(op: &'static str, err: &tokio::task::JoinError) -> Status {
+    let kind = crate::join_failure::kind(err);
+    // `error!`: rvc-signer's default EnvFilter is ERROR-only.
+    tracing::error!(op, task_id = %err.id(), kind, "DVT partial sign: blocking task did not finish");
+    Status::internal(format!("{op} blocking task {kind}"))
+}
+
 fn pubkey_hex(pubkey: &[u8; 48]) -> String {
     format!("0x{}", hex::encode(pubkey))
 }
@@ -323,11 +333,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             }
         })
         .await
-        .map_err(|join_err| {
-            Status::internal(format!(
-                "partial_sign_beacon_block blocking task panicked: {join_err}"
-            ))
-        })??;
+        .map_err(|join_err| blocking_task_status("partial_sign_beacon_block", &join_err))??;
 
         tracing::info!(
             pubkey = %pubkey_hex(&pubkey),
@@ -434,11 +440,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             }
         })
         .await
-        .map_err(|join_err| {
-            Status::internal(format!(
-                "partial_sign_attestation_data blocking task panicked: {join_err}"
-            ))
-        })??;
+        .map_err(|join_err| blocking_task_status("partial_sign_attestation_data", &join_err))??;
 
         tracing::info!(
             pubkey = %pubkey_hex(&pubkey),
@@ -691,11 +693,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             }
         })
         .await
-        .map_err(|join_err| {
-            Status::internal(format!(
-                "partial_sign_block_header blocking task panicked: {join_err}"
-            ))
-        })??;
+        .map_err(|join_err| blocking_task_status("partial_sign_block_header", &join_err))??;
 
         tracing::info!(
             pubkey = %pubkey_hex(&pubkey),
@@ -924,6 +922,49 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// #1168: a panicked partial-sign task gives a status and an ERROR log
+    /// with the kind, and no part of the panic payload.
+    #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
+    async fn a_panicked_blocking_task_status_has_no_payload() {
+        let err = tokio::task::spawn_blocking(|| panic!("sentinel-1168-peer-service"))
+            .await
+            .expect_err("the task panics");
+
+        let status = blocking_task_status("partial_sign_beacon_block", &err);
+
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "partial_sign_beacon_block blocking task panicked");
+        assert!(!format!("{status:?}").contains("sentinel"), "{status:?}");
+        assert!(!logs_contain("sentinel"), "the log has the panic payload");
+        let task_id = format!("task_id={}", err.id());
+        logs_assert(|lines: &[&str]| {
+            let line = lines
+                .iter()
+                .find(|l| l.contains("DVT partial sign: blocking task did not finish"))
+                .ok_or_else(|| "no blocking-task log".to_string())?;
+            if line.contains("ERROR")
+                && line.contains("kind=\"panicked\"")
+                && line.contains(&task_id)
+            {
+                Ok(())
+            } else {
+                Err(format!("expected ERROR with kind and {task_id}: {line}"))
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_blocking_task_status_says_cancelled() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.expect_err("cancelled");
+
+        let status = blocking_task_status("partial_sign_block_header", &err);
+
+        assert_eq!(status.message(), "partial_sign_block_header blocking task cancelled");
     }
 
     fn make_share(index: u64) -> ([u8; 48], ShareInfo) {
