@@ -417,10 +417,11 @@ impl SlashingDb {
     /// (e.g. [`crate::PubkeyScopedDb`]) that know the CN.
     ///
     /// # Errors
-    /// Returns `SlashingError::GenesisRootMismatch` if `gvr` does not match the
-    /// pinned metadata value.  Returns `SlashingError::SlashableBlock` (specifically
-    /// `BlockSlashingViolation::DoubleBlockProposal`) if a different signing
-    /// root has already been committed for `(pubkey, slot)`.
+    ///
+    /// - [`SlashingError::OutOfRange`]: the slot is above [`i64::MAX`].
+    /// - [`SlashingError::GenesisRootMismatch`]: `gvr` is not the pinned value.
+    /// - [`SlashingError::SlashableBlock`] or
+    ///   [`SlashingError::BelowBlockWatermark`]: the rule check refuses the block.
     ///
     /// # Trade-off: mutex held across signer call
     ///
@@ -498,10 +499,13 @@ impl SlashingDb {
     /// Per-CN audit visibility is emitted via [`crate::audit_log`] by callers.
     ///
     /// # Errors
-    /// Returns `SlashingError::GenesisRootMismatch` if `gvr` does not match the
-    /// pinned metadata value.  Returns `SlashingError::SlashableAttestation` (double
-    /// vote, surrounding, or surrounded) if the new `(source, target)` pair conflicts
-    /// with any existing attestation for `pubkey` (pubkey-scoped).
+    ///
+    /// - [`SlashingError::OutOfRange`]: an epoch is above [`i64::MAX`].
+    /// - [`SlashingError::GenesisRootMismatch`]: `gvr` is not the pinned value.
+    /// - [`SlashingError::SlashableAttestation`],
+    ///   [`SlashingError::BelowAttestationWatermark`] or
+    ///   [`SlashingError::BelowAttestationSourceWatermark`]: the rule check
+    ///   refuses the attestation, also when its source is above its target.
     pub fn stage_attestation<'db>(
         &'db self,
         pubkey_hex: &str,

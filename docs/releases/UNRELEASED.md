@@ -658,3 +658,22 @@ With a gRPC remote signer, rvc could not get an attestation selection proof, so 
 **On Electra and Fulu, rvc still makes no aggregates with a gRPC remote signer.** It cannot sign the aggregate itself over gRPC yet (#762).
 
 **Operators:** update `rvc-signer` before `rvc`. In a DVT cluster, update all nodes. With an old `rvc-signer`, the error tells you to update it. Other duties continue.
+
+## Slashing protection: look for old attestations with a source epoch above the target epoch
+
+Since v0.9.0, rvc and `rvc-signer` refuse to sign an attestation whose source epoch is above its target epoch. Before that release, the HTTP, gRPC and DVT peer paths of `rvc-signer` could record such an attestation. An interchange import can also add one. Such an old row (source S, target T) stays in the slashing database. It refuses each later attestation of the key with a source below S and a target above T, because that attestation surrounds it. This is safe, but the key cannot attest until its source epoch reaches S.
+
+Old releases could also store an epoch of `2^63` or more as a negative number. A negative source with a target of 0 or more is such a row too: its real source is above its target. The query below compares the epochs as unsigned numbers, so it finds these rows. A source of 0 or more with a negative target is not such a row.
+
+To find such rows, run this query on the slashing database of each `rvc` and `rvc-signer`:
+
+```sh
+sqlite3 -readonly <slashing-db> \
+  "SELECT pubkey, source_epoch, target_epoch FROM attestations
+   WHERE (source_epoch < 0 AND target_epoch >= 0)
+      OR (source_epoch > target_epoch AND (source_epoch < 0) = (target_epoch < 0));"
+```
+
+The query shows a wrapped epoch as a negative number. Its real value is the number plus `2^64`.
+
+**Do not delete such a row.** The key signed that attestation. If it also signs an attestation that surrounds it, the two signatures together are slashable.

@@ -57,24 +57,33 @@ jobs:
           version: "27.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # T19 / TRC-1e: crates/slashing/src/stage.rs must stay byte-identical to the
-      # A-12 pin. W4-S2 (#832) re-pinned the bytes. The pin is a blob: the
-      # redesign is one commit, and a commit cannot contain its own SHA.
-      # Do not instrument stage.rs; see plan/tracing-2026-08-06/A-12-stage-rs-repin.md.
-      - name: T19 — stage.rs byte-identical to A-12 pin
+      # T19 / TRC-1e: crates/slashing/src/stage.rs and evaluate.rs (the EIP-3076
+      # rule assembly) must stay byte-identical to the A-12 pins. The pins are
+      # blobs: a change is one commit, and a commit cannot contain its own SHA.
+      # Do not instrument these files; see plan/tracing-2026-08-06/A-12-stage-rs-repin.md.
+      - name: T19 — stage.rs and evaluate.rs byte-identical to A-12 pins
         run: |
           set -euo pipefail
-          PIN_BLOB=f0f1dc5a8890b223464c9cc85fec719158a6c44c
-          ACTUAL=$(git rev-parse "HEAD:crates/slashing/src/stage.rs")
-          if [ "$ACTUAL" != "$PIN_BLOB" ]; then
-            echo "T19 / A-12 FAILURE: crates/slashing/src/stage.rs is not byte-identical to the A-12 pin."
-            echo "A-12 pin blob: ${PIN_BLOB}"
-            echo "Actual blob: ${ACTUAL}"
+          status=0
+          while read -r FILE PIN_BLOB; do
+            ACTUAL=$(git rev-parse "HEAD:crates/slashing/src/${FILE}")
+            if [ "$ACTUAL" != "$PIN_BLOB" ]; then
+              echo "T19 / A-12 FAILURE: crates/slashing/src/${FILE} is not byte-identical to the A-12 pin."
+              echo "A-12 pin blob: ${PIN_BLOB}"
+              echo "Actual blob: ${ACTUAL}"
+              status=1
+            else
+              echo "T19: ${FILE} byte-identical to A-12 pin blob ${PIN_BLOB}"
+            fi
+          done <<'PINS'
+          stage.rs eed6f22a64736315a0816f341dba8819848795f6
+          evaluate.rs 63c81d2ffa64fb9fc025126c9a8806c16a31e7de
+          PINS
+          if [ "$status" -ne 0 ]; then
             echo "Record: plan/tracing-2026-08-06/A-12-stage-rs-repin.md"
-            echo "Tracing must not instrument stage.rs. Authorized redesigns re-pin via A-12; do not weaken this guard."
-            exit 1
+            echo "Tracing must not instrument these files. Authorized changes re-pin via A-12; do not weaken this guard."
           fi
-          echo "T19: stage.rs byte-identical to A-12 pin blob ${PIN_BLOB}"
+          exit "$status"
 
       - name: Check formatting
         run: cargo fmt --all -- --check

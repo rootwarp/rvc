@@ -1,9 +1,8 @@
 //! Pure EIP-3076 rule checks behind a history-query seam.
 //!
-//! Rule evaluation is deliberately free of `rusqlite`. Production
-//! [`stage_block`](crate::SlashingDb::stage_block) /
-//! [`stage_attestation`](crate::SlashingDb::stage_attestation) build a
-//! targeted SQL history impl (see `history` module) and translate the verdict.
+//! Rule evaluation is deliberately free of `rusqlite`. In production, only the
+//! `evaluate` module calls these checks, with a targeted SQL history impl (see
+//! `history` module). `stage_*` and group commit share it.
 //! The Vec-backed full-scan history types remain under
 //! `cfg(any(test, feature = "test-utils"))` as the old-vs-new equivalence
 //! oracle.
@@ -391,8 +390,9 @@ pub(crate) fn check_attestation(
 /// surrounded attestation pair.
 ///
 /// Gated to tests / `test-utils` so integration tests (ARCH-5h) can use the
-/// production rule engine as the oracle without a second checker that can
-/// drift.
+/// production rule checks as the oracle. The refusal of a source above its
+/// target is not one of them: it is in the `evaluate` module, so the oracles
+/// accept such a row.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn first_eip3076_history_violation(
     pubkey: &str,

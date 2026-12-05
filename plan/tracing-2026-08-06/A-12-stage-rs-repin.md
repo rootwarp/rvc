@@ -8,20 +8,22 @@ architecture phase-5 entry criterion **E3**).
 
 | Field | Value |
 |---|---|
-| **A-12 / T19 pin blob** | `f0f1dc5a8890b223464c9cc85fec719158a6c44c` |
-| **Previous blob pin** | `463ff36184a946a0eea0d4d4839a8bc04f74479c` (W4-S1a, #820) |
+| **A-12 / T19 pin blob** | `eed6f22a64736315a0816f341dba8819848795f6` |
+| **`evaluate.rs` pin blob** | `63c81d2ffa64fb9fc025126c9a8806c16a31e7de` (#927) |
+| **Previous blob pin** | `f0f1dc5a8890b223464c9cc85fec719158a6c44c` (W4-S2, #832) |
+| **Older blob pin** | `463ff36184a946a0eea0d4d4839a8bc04f74479c` (W4-S1a, #820) |
 | **Previous commit pin** | `22aa3de5bf5ed0c03ed571694dc3a5652e460613` (`22aa3de5`) |
-| **Role** | Byte baseline of `crates/slashing/src/stage.rs` after W4-S2 (#832) |
+| **Role** | Byte baseline of `crates/slashing/src/stage.rs` after #927, and of `crates/slashing/src/evaluate.rs`, the EIP-3076 rule assembly that `stage.rs` calls |
 | **Why a blob** | Each redesign is one commit. A commit cannot contain its own SHA, so T19 compares `git rev-parse HEAD:crates/slashing/src/stage.rs` to this blob. |
 | **Why not `0ae9a09`** | CD-1: `stage.rs` changed under ARCH-5e (and follow-ons). Pinning `0ae9a09` would fail on tip. |
-| **CI** | `.github/workflows/ci.yml` job `check`, step **T19 — stage.rs byte-identical to A-12 pin** |
+| **CI** | `.github/workflows/ci.yml` job `check`, step **T19 — stage.rs and evaluate.rs byte-identical to A-12 pins** |
 
 ```text
 git rev-parse HEAD:crates/slashing/src/stage.rs
 ```
 
-must equal `f0f1dc5a8890b223464c9cc85fec719158a6c44c` at every merge that retains
-the T19 guard. Failure text in CI names **A-12** and points at this file.
+must equal `eed6f22a64736315a0816f341dba8819848795f6` at every merge that retains
+the T19 guard. The same rule applies to `evaluate.rs` and its pin. Failure text in CI names **A-12** and points at this file.
 
 ## What A-12 was
 
@@ -58,14 +60,15 @@ When an authorized `stage.rs` redesign (ARCH-5e class) merges to `develop`:
 
 1. Take `git rev-parse HEAD:crates/slashing/src/stage.rs` of the commit that
    contains the new bytes.
-2. Replace the T19 `PIN_BLOB` in this file **and** in
+2. Replace the T19 pin of the file in this file **and** in
    `.github/workflows/ci.yml`.
 3. That `git rev-parse` must equal `PIN_BLOB` on tip.
 4. Tracing work must still not instrument `stage.rs`; the pin's *purpose* is
    unchanged.
 
 A commit SHA cannot name itself, so the guard compares blobs. W4-S1a is the
-redesign that moved the pin off `22aa3de5`; W4-S2 moved it off `463ff361`.
+redesign that moved the pin off `22aa3de5`; W4-S2 moved it off `463ff361`;
+#927 moved it off `f0f1dc5a`.
 
 **Previous pin** `22aa3de5bf5ed0c03ed571694dc3a5652e460613` is the tracing
 initiative-start tip (`fix(devnet): cheap k8 metrics empty-body check (#401)`).
@@ -75,7 +78,13 @@ At that commit, `stage.rs` reflected the post-ARCH-5e surface.
 `stage.rs` after W4-S1a (#820): out-of-range slots and epochs are refused
 before `pinned_gvr`, and every bind goes through `to_sql_i64`.
 
-**Current pin** `f0f1dc5a8890b223464c9cc85fec719158a6c44c` is the blob of
+**Current pin** `eed6f22a64736315a0816f341dba8819848795f6` is the blob of `stage.rs` after #927. Only the
+`# Errors` docs of `stage_block` and `stage_attestation` changed. #927 also
+pins `evaluate.rs` (`63c81d2ffa64fb9fc025126c9a8806c16a31e7de`, unchanged since W4-S2), because the rule
+assembly moved there from `stage.rs`. A change to the tests in `evaluate.rs` also
+needs a re-pin.
+
+**Previous pin** `f0f1dc5a8890b223464c9cc85fec719158a6c44c` is the blob of
 `stage.rs` after W4-S2 (#832): the two `stage_*` rule-check closures became one
 `crate::evaluate` call each (the EIP-3076 evaluator shared with group commit).
 `BEGIN IMMEDIATE`, the single `ROLLBACK` on `Err` and the guard hand-off are

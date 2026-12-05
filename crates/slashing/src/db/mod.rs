@@ -931,6 +931,51 @@ mod tests {
             _ => panic!("expected IntegrityCheckFailed"),
         }
     }
+
+    /// The rule check reads the history inside `BEGIN IMMEDIATE`. Another
+    /// process holds the write lock here and commits a conflict while the
+    /// `BEGIN` waits.
+    #[test]
+    fn test_rule_check_sees_a_row_that_another_process_commits_first() {
+        type Sign = fn(&SlashingDb) -> Result<(), SlashingError>;
+        let signs: [(&str, Sign); 4] = [
+            ("stage_block", |db| db.stage_block("0xpk", 9, None, &TEST_GVR).map(drop)),
+            ("reserve_block", |db| db.reserve_block("0xpk", 9, None, &TEST_GVR).map(drop)),
+            ("stage_attestation", |db| {
+                db.stage_attestation("0xpk", 1, 9, None, &TEST_GVR).map(drop)
+            }),
+            ("reserve_attestation", |db| {
+                db.reserve_attestation("0xpk", 1, 9, None, &TEST_GVR).map(drop)
+            }),
+        ];
+        for (name, sign) in signs {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("slashing.db");
+            let db = SlashingDb::open(&path).unwrap();
+            let other = Connection::open(&path).unwrap();
+            other
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO blocks (pubkey, slot, signing_root) VALUES ('0xpk', 9, '0xbb');
+                     INSERT INTO attestations (pubkey, source_epoch, target_epoch, signing_root)
+                     VALUES ('0xpk', 1, 9, '0xbb');",
+                )
+                .unwrap();
+            db.conn
+                .lock()
+                .busy_handler(Some(move |_| other.execute_batch("COMMIT").is_ok()))
+                .unwrap();
+
+            let err = sign(&db).expect_err(name);
+            assert!(
+                matches!(
+                    err,
+                    SlashingError::SlashableBlock(_) | SlashingError::SlashableAttestation(_)
+                ),
+                "{name}: {err:?}"
+            );
+        }
+    }
 }
 
 /// Living documentation tests for EIP-3076 edge case decisions.

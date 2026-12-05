@@ -96,13 +96,12 @@ proptest! {
 proptest! {
     #![proptest_config(config())]
 
-    // Targets stay above both sources: source > target is refused before
-    // the double-vote rule runs (W4-S2).
+    // No source is above the target: that is refused before the double-vote
+    // rule runs (W4-S2).
     #[test]
     fn proptest_no_double_votes(
-        source_a in 0u64..50_000,
-        source_b in 0u64..50_000,
-        target in 50_000u64..100_000,
+        (target, source_a, source_b) in
+            (0u64..100_000).prop_flat_map(|target| (Just(target), 0..=target, 0..=target)),
         root_a in signing_root_strategy(),
         root_b in signing_root_strategy(),
     ) {

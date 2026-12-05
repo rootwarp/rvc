@@ -27,20 +27,25 @@
 //!
 //! W4-S2 adds two scans with their own synthetic self-tests:
 //!
-//! - 658-AC1: `stage.rs` and `group_commit.rs` make no production
-//!   `check_block(` / `check_attestation(` call; `evaluate.rs` makes exactly
-//!   one of each. The three files are named, not taken from the owner
-//!   exclusion, so `rules.rs` (definitions and `test-utils` oracles) stays out.
+//! - 658-AC1: in `crates/slashing/src`, production code names `check_block` and
+//!   `check_attestation` only in `evaluate.rs`. `rules.rs` (definitions and
+//!   `test-utils` oracles) stays out.
 //! - 660-AC1b: every `StagedRow` / `stage_then_sign` / `finish_timeout` /
 //!   `finish_ambiguous_error` / `retain_staged_row` item in
 //!   `crates/signer/src/{core,lib}.rs` carries the exact
 //!   `#[cfg(any(test, feature = "test-utils"))]` (or sits in a `#[cfg(test)]`
-//!   region), and no `#[deprecated` / `allow(deprecated)` remains.
+//!   item), and no attribute names `deprecated`.
 //!
-//! Hand-rolled walk, same idiom as `raw_spawn.rs` / `env_allowlist.rs`.
+//! These two scans parse the source with `syn`. The others are a hand-rolled
+//! walk, same idiom as `raw_spawn.rs` / `env_allowlist.rs`.
 //! No test name matches `.*(tree_hash|signing_root|_root)$` (A-5.10).
 
 use std::path::{Path, PathBuf};
+
+use syn::buffer::{Cursor, TokenBuffer};
+use syn::ext::IdentExt;
+use syn::visit::{self, Visit};
+use syn::{parse_quote, Attribute, ForeignItem, Ident, ImplItem, Item, Meta, TraitItem, UseTree};
 
 const THIS_GATE: &str = "crates/architecture-tests/tests/stage_api_scope.rs";
 
@@ -585,116 +590,169 @@ fn test_scan_visited_a_plausible_number_of_files() {
     );
 }
 
-// ── W4-S2 / 658-AC1: one EIP-3076 evaluator ───────────────────────────────────
+// ── W4-S2: scans of the parsed source ─────────────────────────────────────────
 
-const EVALUATOR: &str = "crates/slashing/src/evaluate.rs";
-const EVALUATOR_CALLERS: &[&str] =
-    &["crates/slashing/src/stage.rs", "crates/slashing/src/group_commit.rs"];
-const RULE_FNS: &[&str] = &["check_block", "check_attestation"];
+fn has_cfg(attrs: &[Attribute], cfg: &Meta) -> bool {
+    attrs.iter().any(|attr| attr.meta == *cfg)
+}
 
-/// Production `name(` calls: not a definition, not a longer identifier
-/// ending in `name`, not a comment, not inside a `#[cfg(test)]` region.
-fn find_production_rule_calls(rel: &str, src: &str, name: &str) -> Vec<StageHit> {
-    let needle = format!("{name}(");
-    let mut out = Vec::new();
-    for (i, line) in src.lines().enumerate() {
-        if is_comment_only_line(line) {
-            continue;
-        }
-        let code = code_portion(line);
-        let calls = code
-            .match_indices(&needle)
-            .filter(|(at, _)| {
-                let before = &code[..*at];
-                let joins_ident =
-                    before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
-                !joins_ident && !before.trim_end().ends_with("fn")
-            })
-            .count();
-        if calls == 0 || is_test_region(rel, src, i + 1) {
-            continue;
-        }
-        for _ in 0..calls {
-            out.push(StageHit {
-                rel_path: rel.to_string(),
-                line: (i + 1) as u32,
-                text: line.trim().to_string(),
-            });
+fn cfg_test() -> Meta {
+    parse_quote!(cfg(test))
+}
+
+fn cfg_test_utils() -> Meta {
+    parse_quote!(cfg(any(test, feature = "test-utils")))
+}
+
+/// An item kind that is not listed has no attributes here, so it is production.
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn token_count(tokens: &TokenBuffer, name: &str) -> usize {
+    count_in_tokens(tokens.begin(), name)
+}
+
+fn count_in_tokens(mut cursor: Cursor<'_>, name: &str) -> usize {
+    let mut count = 0;
+    while !cursor.eof() {
+        if let Some((inner, _, _, next)) = cursor.any_group() {
+            count += count_in_tokens(inner, name);
+            cursor = next;
+        } else if let Some((ident, next)) = cursor.ident() {
+            count += usize::from(ident.unraw() == name);
+            cursor = next;
+        } else if let Some((_, next)) = cursor.token_tree() {
+            cursor = next;
+        } else {
+            break;
         }
     }
-    out
+    count
+}
+
+fn parse(rel: &str, src: &str) -> syn::File {
+    syn::parse_file(src).unwrap_or_else(|e| panic!("parse {rel}: {e}"))
+}
+
+// ── W4-S2 / 658-AC1: one EIP-3076 evaluator ───────────────────────────────────
+
+const SLASHING_SRC: &str = "crates/slashing/src";
+const EVALUATOR: &str = "crates/slashing/src/evaluate.rs";
+const RULES: &str = "crates/slashing/src/rules.rs";
+const RULE_FNS: &[&str] = &["check_block", "check_attestation"];
+
+/// Counts each `name` ident outside `#[cfg(test)]`, also in a `use` and a macro.
+/// An alias must name the fn one time, so it counts too.
+struct NameCount<'a> {
+    name: &'a str,
+    count: usize,
+}
+
+impl<'ast> Visit<'ast> for NameCount<'_> {
+    fn visit_item(&mut self, node: &'ast Item) {
+        if !has_cfg(item_attrs(node), &cfg_test()) {
+            visit::visit_item(self, node);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if !has_cfg(&node.attrs, &cfg_test()) {
+            visit::visit_impl_item_fn(self, node);
+        }
+    }
+
+    fn visit_ident(&mut self, node: &'ast Ident) {
+        self.count += usize::from(node.unraw() == self.name);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.count += token_count(&TokenBuffer::new2(node.tokens.clone()), self.name);
+        visit::visit_macro(self, node);
+    }
+}
+
+fn production_mentions(rel: &str, src: &str, name: &str) -> usize {
+    let file = parse(rel, src);
+    if has_cfg(&file.attrs, &cfg_test()) {
+        return 0;
+    }
+    let mut names = NameCount { name, count: 0 };
+    names.visit_file(&file);
+    names.count
 }
 
 #[test]
 fn test_eip3076_rules_are_evaluated_in_one_place() {
     let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rs(&root.join(SLASHING_SRC), &mut files);
     let mut problems = Vec::new();
-    for rel in EVALUATOR_CALLERS {
-        let src = std::fs::read_to_string(root.join(rel))
-            .unwrap_or_else(|e| panic!("{rel} must exist and be readable: {e}"));
+    let mut evaluator_seen = false;
+    for file in &files {
+        let rel = rel_path(&root, file);
+        if rel == RULES {
+            continue;
+        }
+        // The evaluator has one import and one call of each rule fn.
+        let expected = if rel == EVALUATOR { 2 } else { 0 };
+        evaluator_seen |= rel == EVALUATOR;
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         for name in RULE_FNS {
-            let hits = find_production_rule_calls(rel, &src, name);
-            if !hits.is_empty() {
-                problems.push(format!(
-                    "{rel}: {} production `{name}(` call(s), expected 0 (route through \
-                     {EVALUATOR}):\n  {}",
-                    hits.len(),
-                    format_hits(&hits)
-                ));
+            let found = production_mentions(&rel, &src, name);
+            if found != expected {
+                problems.push(format!("{rel}: `{name}` {found} time(s), expected {expected}"));
             }
         }
     }
-    match std::fs::read_to_string(root.join(EVALUATOR)) {
-        Ok(src) => {
-            for name in RULE_FNS {
-                let hits = find_production_rule_calls(EVALUATOR, &src, name);
-                if hits.len() != 1 {
-                    problems.push(format!(
-                        "{EVALUATOR}: {} production `{name}(` call(s), expected exactly 1:\n  {}",
-                        hits.len(),
-                        format_hits(&hits)
-                    ));
-                }
-            }
-        }
-        Err(e) => problems.push(format!("{EVALUATOR} must exist and be readable: {e}")),
-    }
+    assert!(evaluator_seen, "{EVALUATOR} must exist");
     assert!(
         problems.is_empty(),
-        "658-AC1: the EIP-3076 rule assembly must live in one place.\n{}",
+        "658-AC1: only {EVALUATOR} uses the EIP-3076 rule fns.\n{}",
         problems.join("\n")
     );
 }
 
 #[test]
 fn test_rule_call_scanner_reports_a_synthetic_second_assembly() {
-    let rel = "crates/slashing/src/stage.rs";
-    let src = r#"
-use crate::rules::{check_attestation, check_block};
-
-pub(crate) fn check_block(pubkey: &str) {}
-
-fn stage() {
-    // let outcome = check_block(pubkey, &history, &watermarks, &candidate, strict);
-    let outcome = check_block(pubkey, &history, &watermarks, &candidate, strict)?;
-    let other = precheck_block(pubkey);
-}
-
-#[cfg(test)]
-mod tests {
-    fn t() {
-        check_attestation(pk, &history, &watermarks, &candidate, false);
+    let mentions =
+        |src: &str| production_mentions("crates/slashing/src/scoped.rs", src, "check_block");
+    for second_assembly in [
+        "fn f() { check_block(pk, &h, &w, &c, strict); }",
+        "use crate::rules::check_block as validate; fn f() { validate(pk); }",
+        "use crate::rules; fn f() { rules::r#check_block(pk); }",
+        "fn f() -> u8 { 2\n* check_block(pk) }",
+        "fn f() { assert!(check_block(pk).is_ok()); }",
+        "/*\n#[cfg(test)]\n*/\nfn f() { check_block(pk); }",
+        "#[cfg(any(test, feature = \"test-utils\"))]\nfn f() { check_block(pk); }",
+    ] {
+        assert_eq!(mentions(second_assembly), 1, "{second_assembly}");
     }
-}
-"#;
-    let hits = find_production_rule_calls(rel, src, "check_block");
-    assert_eq!(hits.len(), 1, "one production check_block( call expected; got {hits:?}");
-    assert_eq!(hits[0].line, 8);
-    assert!(hits[0].text.starts_with("let outcome = check_block("));
-    assert!(
-        find_production_rule_calls(rel, src, "check_attestation").is_empty(),
-        "a call inside #[cfg(test)] must not count"
-    );
+    for allowed in [
+        "// check_block(pk)\n/* check_block(pk) */\nfn f() { precheck_block(\"check_block(\"); }",
+        "#[cfg(test)]\nmod tests { use super::check_block; fn t() { check_block(pk); } }",
+        "impl S { #[cfg(test)] fn t() { check_block(pk); } }",
+        "#![cfg(test)]\nfn t() { check_block(pk); }",
+    ] {
+        assert_eq!(mentions(allowed), 0, "{allowed}");
+    }
 }
 
 // ── W4-S2 / 660-AC1b: the staged sign path is test-only ───────────────────────
@@ -707,82 +765,131 @@ const STAGED_PATH_ITEMS: &[&str] = &[
     "finish_ambiguous_error",
     "retain_staged_row",
 ];
-const TEST_UTILS_CFG: &str = r#"#[cfg(any(test, feature = "test-utils"))]"#;
-const DEPRECATION_NEEDLES: &[&str] = &["#[deprecated", "allow(deprecated)", "expect(deprecated)"];
 
-fn strip_visibility(code: &str) -> &str {
-    let t = code.trim_start();
-    for vis in ["pub(crate) ", "pub(super) ", "pub "] {
-        if let Some(rest) = t.strip_prefix(vis) {
-            return rest.trim_start();
-        }
+/// The names that a `use` imports, before an `as`.
+fn imported_names(tree: &UseTree, out: &mut Vec<String>) {
+    match tree {
+        UseTree::Path(path) => imported_names(&path.tree, out),
+        UseTree::Name(name) => out.push(name.ident.unraw().to_string()),
+        UseTree::Rename(rename) => out.push(rename.ident.unraw().to_string()),
+        UseTree::Group(group) => group.items.iter().for_each(|tree| imported_names(tree, out)),
+        UseTree::Glob(_) => {}
     }
-    t
-}
-
-/// The `name` this line declares: `fn name`, `trait name`, `impl .. name for`,
-/// or a `use` of `name`.
-fn declared_staged_item(code: &str) -> Option<&'static str> {
-    let item = strip_visibility(code);
-    STAGED_PATH_ITEMS.iter().copied().find(|name| {
-        let after = |prefix: &str| {
-            item.strip_prefix(prefix)
-                .and_then(|rest| rest.strip_prefix(*name))
-                .is_some_and(|rest| rest.starts_with(['(', '<', ' ', '{', ':', ';']))
-        };
-        after("fn ")
-            || after("trait ")
-            || (item.starts_with("impl") && item.contains(&format!(" {name} for ")))
-            || (item.starts_with("use ") && item.contains(&format!("::{name};")))
-    })
-}
-
-/// Attribute and doc lines directly above line `idx` (0-based).
-fn attrs_above<'a>(lines: &[&'a str], idx: usize) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    for line in lines[..idx].iter().rev() {
-        let t = line.trim();
-        if t.starts_with("//") {
-            continue;
-        }
-        if t.is_empty() || t.ends_with(['{', '}', ';']) {
-            break;
-        }
-        out.push(t);
-    }
-    out
 }
 
 #[derive(Debug, Default)]
 struct StagedPathScan {
-    found: Vec<&'static str>,
-    ungated: Vec<StageHit>,
-    deprecations: Vec<StageHit>,
+    in_test_item: bool,
+    found: Vec<String>,
+    ungated: Vec<String>,
+    deprecations: usize,
 }
 
-fn scan_staged_path(rel: &str, src: &str, scan: &mut StagedPathScan) {
-    let lines: Vec<&str> = src.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if is_comment_only_line(line) {
-            continue;
+impl StagedPathScan {
+    fn item(&mut self, names: Vec<String>, attrs: &[Attribute], walk: impl FnOnce(&mut Self)) {
+        let outer = self.in_test_item;
+        self.in_test_item |= has_cfg(attrs, &cfg_test()) || has_cfg(attrs, &cfg_test_utils());
+        for name in names.into_iter().filter(|n| STAGED_PATH_ITEMS.contains(&n.as_str())) {
+            if !self.in_test_item {
+                self.ungated.push(name.clone());
+            }
+            self.found.push(name);
         }
-        let code = code_portion(line);
-        let hit = || StageHit {
-            rel_path: rel.to_string(),
-            line: (i + 1) as u32,
-            text: line.trim().into(),
+        walk(self);
+        self.in_test_item = outer;
+    }
+}
+
+fn names(idents: impl IntoIterator<Item = Ident>) -> Vec<String> {
+    idents.into_iter().map(|ident| ident.unraw().to_string()).collect()
+}
+
+/// The names that an item declares. A trait `impl` names its trait.
+fn item_names(item: &Item) -> Vec<String> {
+    match item {
+        Item::Const(i) => names([i.ident.clone()]),
+        Item::Enum(i) => names([i.ident.clone()]),
+        Item::ExternCrate(i) => {
+            names(std::iter::once(i.ident.clone()).chain(i.rename.iter().map(|(_, id)| id.clone())))
+        }
+        Item::Fn(i) => names([i.sig.ident.clone()]),
+        Item::Impl(i) => names(
+            i.trait_
+                .iter()
+                .filter_map(|(_, path, _)| path.segments.last())
+                .map(|s| s.ident.clone()),
+        ),
+        Item::Macro(i) => names(i.ident.clone()),
+        Item::Mod(i) => names([i.ident.clone()]),
+        Item::Static(i) => names([i.ident.clone()]),
+        Item::Struct(i) => names([i.ident.clone()]),
+        Item::Trait(i) => names([i.ident.clone()]),
+        Item::TraitAlias(i) => names([i.ident.clone()]),
+        Item::Type(i) => names([i.ident.clone()]),
+        Item::Union(i) => names([i.ident.clone()]),
+        Item::Use(i) => {
+            let mut out = Vec::new();
+            imported_names(&i.tree, &mut out);
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl<'ast> Visit<'ast> for StagedPathScan {
+    fn visit_item(&mut self, node: &'ast Item) {
+        self.item(item_names(node), item_attrs(node), |scan| visit::visit_item(scan, node));
+    }
+
+    fn visit_trait_item(&mut self, node: &'ast TraitItem) {
+        let (names, attrs): (Vec<String>, &[Attribute]) = match node {
+            TraitItem::Const(i) => (names([i.ident.clone()]), &i.attrs),
+            TraitItem::Fn(i) => (names([i.sig.ident.clone()]), &i.attrs),
+            TraitItem::Type(i) => (names([i.ident.clone()]), &i.attrs),
+            TraitItem::Macro(i) => (Vec::new(), &i.attrs),
+            _ => (Vec::new(), &[]),
         };
-        if DEPRECATION_NEEDLES.iter().any(|n| code.contains(n)) {
-            scan.deprecations.push(hit());
-        }
-        let Some(name) = declared_staged_item(code) else {
-            continue;
+        self.item(names, attrs, |scan| visit::visit_trait_item(scan, node));
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast ImplItem) {
+        let (names, attrs): (Vec<String>, &[Attribute]) = match node {
+            ImplItem::Const(i) => (names([i.ident.clone()]), &i.attrs),
+            ImplItem::Fn(i) => (names([i.sig.ident.clone()]), &i.attrs),
+            ImplItem::Type(i) => (names([i.ident.clone()]), &i.attrs),
+            ImplItem::Macro(i) => (Vec::new(), &i.attrs),
+            _ => (Vec::new(), &[]),
         };
-        scan.found.push(name);
-        let gated = attrs_above(&lines, i).contains(&TEST_UTILS_CFG);
-        if !gated && !is_test_region(rel, src, i + 1) {
-            scan.ungated.push(hit());
-        }
+        self.item(names, attrs, |scan| visit::visit_impl_item(scan, node));
+    }
+
+    fn visit_foreign_item(&mut self, node: &'ast ForeignItem) {
+        let (names, attrs): (Vec<String>, &[Attribute]) = match node {
+            ForeignItem::Fn(i) => (names([i.sig.ident.clone()]), &i.attrs),
+            ForeignItem::Static(i) => (names([i.ident.clone()]), &i.attrs),
+            ForeignItem::Type(i) => (names([i.ident.clone()]), &i.attrs),
+            ForeignItem::Macro(i) => (Vec::new(), &i.attrs),
+            _ => (Vec::new(), &[]),
+        };
+        self.item(names, attrs, |scan| visit::visit_foreign_item(scan, node));
+    }
+
+    /// A macro can emit a staged item, so each staged name in its tokens counts.
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let tokens = TokenBuffer::new2(node.tokens.clone());
+        let names = STAGED_PATH_ITEMS
+            .iter()
+            .flat_map(|name| std::iter::repeat_n(name.to_string(), token_count(&tokens, name)))
+            .collect();
+        self.deprecations += token_count(&tokens, "deprecated");
+        self.item(names, &[], |scan| visit::visit_macro(scan, node));
+    }
+
+    fn visit_attribute(&mut self, node: &'ast Attribute) {
+        let in_list = node.meta.require_list().is_ok_and(|list| {
+            token_count(&TokenBuffer::new2(list.tokens.clone()), "deprecated") > 0
+        });
+        self.deprecations += usize::from(in_list || node.path().is_ident("deprecated"));
     }
 }
 
@@ -793,65 +900,81 @@ fn test_staged_row_path_is_test_only_and_not_deprecated() {
     for rel in STAGED_PATH_FILES {
         let src = std::fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("{rel} must exist and be readable: {e}"));
-        scan_staged_path(rel, &src, &mut scan);
+        scan.visit_file(&parse(rel, &src));
     }
     for name in STAGED_PATH_ITEMS {
         assert!(
-            scan.found.contains(name),
+            scan.found.iter().any(|found| found == name),
             "non-vacuity: no `{name}` item in {STAGED_PATH_FILES:?}; the scan no longer sees it"
         );
     }
     assert!(
-        scan.ungated.is_empty() && scan.deprecations.is_empty(),
-        "660-AC1b: the staged sign path must compile only under {TEST_UTILS_CFG} and carry no \
-         deprecation.\nUngated items ({}):\n  {}\nDeprecation attributes ({}):\n  {}",
-        scan.ungated.len(),
-        format_hits(&scan.ungated),
-        scan.deprecations.len(),
-        format_hits(&scan.deprecations)
+        scan.ungated.is_empty() && scan.deprecations == 0,
+        "660-AC1b: the staged sign path must compile only for tests (`test-utils`) and carry no \
+         deprecation: {scan:?}"
     );
 }
 
 #[test]
 fn test_staged_path_scanner_reports_a_synthetic_ungated_item() {
-    let rel = "crates/signer/src/core.rs";
-    let src = r#"
-#[cfg(any(test, feature = "test-utils"))]
-pub use core::StagedRow;
-
-impl SlashableSignSession {
-    /// Ungated.
-    #[deprecated(
-        note = "superseded"
-    )]
-    pub fn stage_then_sign<S, F>(mut self, stage: F) {}
-
-    #[cfg(any(test, feature = "test-utils"))]
-    fn finish_timeout<S: StagedRow>(self) {}
-
-    #[cfg(feature = "test-utils")]
-    fn finish_ambiguous_error<S: StagedRow>(self) {}
-}
-
-#[cfg(test)]
-mod tests {
-    fn retain_staged_row() {}
-}
-"#;
-    let mut scan = StagedPathScan::default();
-    scan_staged_path(rel, src, &mut scan);
-    assert_eq!(
-        scan.found,
-        [
-            "StagedRow",
-            "stage_then_sign",
-            "finish_timeout",
-            "finish_ambiguous_error",
-            "retain_staged_row"
-        ]
-    );
-    let ungated: Vec<u32> = scan.ungated.iter().map(|h| h.line).collect();
-    assert_eq!(ungated, [10, 16], "the ungated and the inexact cfg item must be reported");
-    assert_eq!(scan.deprecations.len(), 1, "#[deprecated must be reported; got {scan:?}");
-    assert_eq!(scan.deprecations[0].line, 7);
+    let scan = |src: &str| {
+        let mut scan = StagedPathScan::default();
+        scan.visit_file(&parse("crates/signer/src/core.rs", src));
+        scan
+    };
+    for ungated in [
+        "pub use core::StagedRow;",
+        "pub use core::{Other, StagedRow};",
+        "pub use core::StagedRow as Row;",
+        "pub(in crate::core) trait StagedRow {}",
+        "impl<S: Send> StagedRow for (S, u8) {}",
+        "impl S { pub(in crate::core) fn stage_then_sign(self) {} }",
+        "/*\n#[cfg(any(test, feature = \"test-utils\"))]\n*/\nfn finish_timeout() {}",
+        "#[cfg(feature = \"test-utils\")]\nfn finish_ambiguous_error() {}",
+        "pub struct StagedRow;",
+        "pub enum StagedRow {}",
+        "pub union StagedRow { a: u8 }",
+        "pub type StagedRow = u8;",
+        "pub const stage_then_sign: u8 = 0;",
+        "pub static finish_timeout: u8 = 0;",
+        "pub mod retain_staged_row {}",
+        "pub extern crate core as StagedRow;",
+        "pub trait Sign { fn stage_then_sign(&self) {} }",
+        "pub trait Sign { type StagedRow; }",
+        "pub trait Sign { const finish_timeout: u8; }",
+        "impl Sign for S { type StagedRow = u8; }",
+        "impl Sign for S { const finish_timeout: u8 = 0; }",
+        "extern \"C\" { fn retain_staged_row(); }",
+        "macro_rules! m { () => { pub struct StagedRow; }; }",
+        "m! { pub fn finish_timeout() {} }",
+        "fn f() { m!(stage_then_sign); }",
+        "impl S { m! { fn finish_ambiguous_error() {} } }",
+        "pub trait Sign { m! { fn stage_then_sign() {} } }",
+    ] {
+        assert_eq!(scan(ungated).ungated.len(), 1, "{ungated}");
+    }
+    for gated in [
+        "#[cfg(any(test, feature = \"test-utils\"))]\npub use core::{Other, StagedRow};",
+        "impl S { #[cfg(any(test, feature = \"test-utils\"))] fn stage_then_sign(self) {} }",
+        "#[cfg(test)]\nmod tests { fn retain_staged_row() {} }",
+        "#[cfg(any(test, feature = \"test-utils\"))]\npub struct StagedRow;",
+        "#[cfg(test)]\npub type StagedRow = u8;",
+        "pub trait Sign { #[cfg(test)] fn stage_then_sign(&self) {} }",
+        "#[cfg(test)]\nmacro_rules! m { () => { fn finish_timeout() {} }; }",
+        "#[cfg(test)]\nfn f() { m!(stage_then_sign); }",
+    ] {
+        let scan = scan(gated);
+        assert_eq!((scan.found.len(), scan.ungated.len()), (1, 0), "{gated}");
+    }
+    for deprecation in [
+        "#[deprecated]\nfn f() {}",
+        "#[deprecated(note = \"superseded\")]\nfn f() {}",
+        "#[allow(dead_code, deprecated)]\nfn f() {}",
+        "#![expect(deprecated)]",
+        "pub trait Sign { #[deprecated] fn f(&self) {} }",
+        "m! { #[allow(deprecated)] fn f() {} }",
+    ] {
+        assert_eq!(scan(deprecation).deprecations, 1, "{deprecation}");
+    }
+    assert_eq!(scan("/// deprecated\nfn f() {}").deprecations, 0);
 }
