@@ -28,4 +28,6 @@ serde_json.workspace = true
 # Production dependency lines do not enable this feature.
 signer = { workspace = true, features = ["test-utils"] }
 slashing.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+# `test-util` is not part of tokio's `full` feature.
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
+tracing-test.workspace = true

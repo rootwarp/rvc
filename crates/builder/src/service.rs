@@ -148,6 +148,9 @@ pub struct BuilderService {
     builder_pref_cache: tokio::sync::RwLock<HashMap<BuilderPrefCacheKey, CachedBuilderPref>>,
     registration_batch_size: usize,
     registration_batch_delay_ms: u64,
+    /// The number of registration rounds started. Its lock lets one
+    /// [`Self::submit_epoch_registrations`] round run at a time.
+    registration_rounds: tokio::sync::Mutex<u64>,
 }
 
 impl BuilderService {
@@ -181,6 +184,7 @@ impl BuilderService {
             builder_pref_cache: tokio::sync::RwLock::new(HashMap::new()),
             registration_batch_size,
             registration_batch_delay_ms,
+            registration_rounds: tokio::sync::Mutex::new(0),
         }
     }
 
@@ -216,10 +220,19 @@ impl BuilderService {
     /// entry or its fee recipient or gas limit changed, so a re-send keeps its
     /// signed timestamp. Each signature is cached before any send; a changed
     /// key whose re-sign fails loses its old entry. Every cached builder key is
-    /// then sent in the configured batches, and every batch is tried. Gloas
-    /// does not stop the registration: the beacon node can take the fee
-    /// recipient from it (#1053). The runner's BuilderRegistration step calls
-    /// it in each epoch.
+    /// then sent in the configured batches, in pubkey order, and every batch
+    /// is tried. The sends do not write the cache. Each round starts at the
+    /// batch after the first batch of the round before, so a step timeout
+    /// that cuts the tail of each round does not stop the same keys each
+    /// time. Gloas does not stop the registration: the beacon node can take
+    /// the fee recipient from it (#1053). The runner's BuilderRegistration
+    /// step calls it in each epoch.
+    ///
+    /// One round runs at a time. A second call waits until the first round
+    /// ends or is dropped, and that wait is part of the caller's timeout.
+    /// The round reads the builder keys and their fee recipients and gas
+    /// limits once, at its start. A key that leaves the builder set during
+    /// the round is still sent in that round, and the next round evicts it.
     ///
     /// # Errors
     ///
@@ -230,6 +243,9 @@ impl BuilderService {
     ///   and the system clock reads before 1970.
     #[tracing::instrument(name = "builder.register", skip_all, fields(builder.batch_size, epoch = epoch))]
     pub async fn submit_epoch_registrations(&self, epoch: u64) -> Result<(), BuilderServiceError> {
+        let mut rounds = self.registration_rounds.lock().await;
+        let round = *rounds;
+        *rounds = round.wrapping_add(1);
         let builder_keys = self.builder_keys();
 
         let to_sign: Vec<([u8; 48], [u8; 20], u64)> = {
@@ -279,7 +295,7 @@ impl BuilderService {
                 .map(|c| c.signed.clone())
                 .collect()
         };
-        let report = self.send_batches(&registrations).await;
+        let report = self.send_batches(&registrations, round).await;
 
         if report.failed > 0 {
             return Err(BuilderServiceError::RegistrationBatchesFailed {
@@ -312,13 +328,20 @@ impl BuilderService {
         ))
     }
 
-    /// Enabled keys with `builder_proposals`.
+    /// Enabled keys with `builder_proposals`, sorted by pubkey bytes.
+    ///
+    /// The store gives its keys in map order, and a key that is added or
+    /// removed can change that order. The sort keeps the batch order of
+    /// the other keys the same from one round to the next.
     fn builder_keys(&self) -> Vec<[u8; 48]> {
-        self.validator_store
+        let mut keys: Vec<[u8; 48]> = self
+            .validator_store
             .list_enabled_pubkeys()
             .into_iter()
             .filter(|pk| self.validator_store.is_builder_enabled(pk))
-            .collect()
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 
     /// Sign `registration`; `None` (an invalid pubkey or a signer error) is logged.
@@ -363,9 +386,14 @@ impl BuilderService {
 
     /// POST `registrations` in the configured batches, trying every batch.
     ///
-    /// Each accepted batch is cached as soon as it lands, so a round cut by a
-    /// caller's timeout keeps the batches it sent.
-    async fn send_batches(&self, registrations: &[SignedValidatorRegistration]) -> BatchReport {
+    /// The first batch is `round` modulo the batch count; the order of the
+    /// others follows from it. The cache is not written: each sent
+    /// registration is already cached.
+    async fn send_batches(
+        &self,
+        registrations: &[SignedValidatorRegistration],
+        round: u64,
+    ) -> BatchReport {
         if registrations.is_empty() {
             return BatchReport { failed: 0, total: 0 };
         }
@@ -381,9 +409,11 @@ impl BuilderService {
 
         let mut successful = 0;
         let mut batch_failures = 0;
-        let chunks: Vec<&[SignedValidatorRegistration]> =
+        let mut chunks: Vec<&[SignedValidatorRegistration]> =
             registrations.chunks(effective_batch_size).collect();
         let num_batches = chunks.len();
+        let first_batch = round % num_batches as u64;
+        chunks.rotate_left(usize::try_from(first_batch).expect("less than the batch count"));
 
         debug!(
             total_count = total_count,
@@ -409,10 +439,6 @@ impl BuilderService {
                         "registration batch sent"
                     );
                     successful += chunk.len();
-                    let mut cache = self.cache.write().await;
-                    for reg in chunk {
-                        cache.insert(reg.message.pubkey, CachedRegistration::new(reg.clone()));
-                    }
                 }
                 Err(e) => {
                     batch_failures += 1;
@@ -984,6 +1010,13 @@ mod tests {
         /// This field supplies the admission for `beacon_admission`. With
         /// `None`, `beacon_admission` returns `BeaconAdmission::unbound`.
         admission: Option<signer::BeaconAdmission>,
+        /// Each `register_validators` call waits this long before it records
+        /// the call, so a call cut by a timeout is not recorded.
+        register_latency: Duration,
+        /// Each recorded `register_validators` call then takes one permit.
+        register_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// The time of each recorded `register_validators` call.
+        register_stamps: Mutex<Vec<tokio::time::Instant>>,
     }
 
     impl MockBn {
@@ -999,7 +1032,20 @@ mod tests {
                 fail_register_on_calls: Vec::new(),
                 indexed_fail_on: Mutex::new(None),
                 admission: None,
+                register_latency: Duration::ZERO,
+                register_gate: None,
+                register_stamps: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_register_latency(mut self, latency: Duration) -> Self {
+            self.register_latency = latency;
+            self
+        }
+
+        fn with_register_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+            self.register_gate = Some(gate);
+            self
         }
 
         /// This method sets the admission that `beacon_admission` returns.
@@ -1046,13 +1092,21 @@ mod tests {
             &self,
             registrations: &[SignedValidatorRegistration],
         ) -> Result<(), BeaconError> {
-            let call_idx = self.register_calls.lock().len();
+            if !self.register_latency.is_zero() {
+                tokio::time::sleep(self.register_latency).await;
+            }
+            let call_idx = {
+                let mut calls = self.register_calls.lock();
+                calls.push(registrations.to_vec());
+                calls.len() - 1
+            };
+            self.register_stamps.lock().push(tokio::time::Instant::now());
+            if let Some(gate) = &self.register_gate {
+                gate.acquire().await.expect("the gate stays open").forget();
+            }
             if self.fail_register || self.fail_register_on_calls.contains(&call_idx) {
-                // Still record the call so we can count it
-                self.register_calls.lock().push(registrations.to_vec());
                 return Err(BeaconError::HttpError("mock register failure".into()));
             }
-            self.register_calls.lock().push(registrations.to_vec());
             Ok(())
         }
 
@@ -1096,6 +1150,8 @@ mod tests {
         /// Fixed valid BLS signature for wire-boundary assertions.
         sig: crypto::Signature,
         auth_sk: Option<crypto::SecretKey>,
+        /// Signs each builder registration over its full message.
+        registration_sk: crypto::SecretKey,
     }
 
     impl MockSigner {
@@ -1107,6 +1163,7 @@ mod tests {
                 sign_calls: Mutex::new(Vec::new()),
                 sig: crypto::SecretKey::generate().sign(b"mock-builder-reg"),
                 auth_sk: None,
+                registration_sk: crypto::SecretKey::generate(),
             }
         }
 
@@ -1145,13 +1202,31 @@ mod tests {
         fn signature_bytes(&self) -> Vec<u8> {
             self.sig.to_bytes().to_vec()
         }
+
+        /// The signature that this signer gives for `registration`. Each
+        /// message field goes into the signed bytes, so the signature binds
+        /// the key and the message.
+        fn registration_signature(&self, registration: &ValidatorRegistrationV1) -> Vec<u8> {
+            self.sign_registration_message(registration).to_bytes().to_vec()
+        }
+
+        fn sign_registration_message(
+            &self,
+            registration: &ValidatorRegistrationV1,
+        ) -> crypto::Signature {
+            let mut message = registration.pubkey.to_vec();
+            message.extend_from_slice(&registration.fee_recipient);
+            message.extend_from_slice(&registration.gas_limit.to_le_bytes());
+            message.extend_from_slice(&registration.timestamp.to_le_bytes());
+            self.registration_sk.sign(&message)
+        }
     }
 
     #[async_trait]
     impl RegistrationSigner for MockSigner {
         async fn sign_builder_registration(
             &self,
-            _registration: &ValidatorRegistrationV1,
+            registration: &ValidatorRegistrationV1,
             pubkey: &PublicKey,
             _fork_version: [u8; 4],
         ) -> Result<crypto::Signature, SignerError> {
@@ -1159,7 +1234,7 @@ mod tests {
                 return Err(SignerError::KeyNotFound("mock sign failure".into()));
             }
             self.sign_calls.lock().push(pubkey.to_bytes());
-            Ok(self.sig.clone())
+            Ok(self.sign_registration_message(registration))
         }
 
         async fn sign_proposer_preferences(
@@ -1334,7 +1409,7 @@ mod tests {
         assert_eq!(calls[0][0].message.pubkey, pk1);
         assert_eq!(calls[0][0].message.fee_recipient, fr);
         assert_eq!(calls[0][0].message.gas_limit, 35_000_000);
-        assert_eq!(calls[0][0].signature, signer.signature_bytes());
+        assert_eq!(calls[0][0].signature, signer.registration_signature(&calls[0][0].message));
 
         let sign_calls = signer.sign_calls.lock();
         assert_eq!(sign_calls.len(), 1);
@@ -1976,6 +2051,241 @@ mod tests {
         assert_eq!(sent_keys(&calls[2]), key_set(&pks));
     }
 
+    // --- Overlapping rounds, signature binding, and batch order (#964) ---
+
+    /// Lets each other future of a paused-time test run until it waits.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    fn fee_update(fee_recipient: [u8; 20]) -> validator_store::ValidatorConfigUpdate {
+        validator_store::ValidatorConfigUpdate {
+            fee_recipient: Some(Some(fee_recipient)),
+            ..Default::default()
+        }
+    }
+
+    /// The mock signer signs each full registration message. The rounds must
+    /// give these results:
+    ///
+    /// - Each sent registration carries the signature over its own message.
+    /// - Each key has a different signature.
+    /// - A re-send is byte-identical.
+    /// - A fee change gives a new signature only for that key.
+    #[tokio::test]
+    async fn test_sent_signature_binds_the_registration_message() {
+        let (pks, store) = builder_keys_store(3);
+        let bn = Arc::new(MockBn::new());
+        let signer = Arc::new(MockSigner::new());
+        let service = build_service_with_batching(signer.clone(), bn.clone(), store.clone(), 0, 0);
+
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+        update(&store, &pks[0], fee_update(test_fee_recipient(0xcd)));
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+
+        let calls = bn.register_calls.lock();
+        assert_eq!(calls.len(), 3);
+        for sent in calls.iter().flatten() {
+            assert_eq!(
+                sent.signature,
+                signer.registration_signature(&sent.message),
+                "each registration carries the signature over its own message"
+            );
+        }
+        let first = by_key(&calls[0]);
+        let signatures: HashSet<&Vec<u8>> = first.values().map(|r| &r.signature).collect();
+        assert_eq!(signatures.len(), pks.len(), "each key has a different signature");
+        assert_eq!(by_key(&calls[1]), first, "the re-send is byte-identical");
+        let third = by_key(&calls[2]);
+        assert_ne!(third[&pks[0]].signature, first[&pks[0]].signature);
+        assert_eq!(third[&pks[1]], first[&pks[1]]);
+        assert_eq!(third[&pks[2]], first[&pks[2]]);
+    }
+
+    /// The cache is cleared while the round waits inside its POST. The ACK
+    /// must not put the sent registrations back, so the next round signs
+    /// each key again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_ack_after_a_clear_does_not_cache_the_sent_registrations() {
+        let (pks, store) = builder_keys_store(2);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let bn = Arc::new(MockBn::new().with_register_gate(gate.clone()));
+        let signer = Arc::new(MockSigner::new());
+        let service = build_service_with_batching(signer.clone(), bn.clone(), store, 0, 0);
+
+        let (round, ()) =
+            tokio::join!(service.submit_epoch_registrations(PRE_GLOAS_EPOCH), async {
+                settle().await;
+                assert_eq!(bn.register_calls.lock().len(), 1, "the round waits inside its POST");
+                service.clear_cached_registrations().await;
+                gate.add_permits(1);
+            });
+        round.unwrap();
+        assert!(cached_keys(&service).await.is_empty(), "the ACK must not undo the clear");
+
+        gate.add_permits(1);
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+        for pk in &pks {
+            assert_eq!(signatures_for(&signer, pk), 2, "the next round signs each key again");
+        }
+    }
+
+    /// The fee changes while the first round waits inside its POST, and a
+    /// second round starts. The rounds must give these results:
+    ///
+    /// - The second round signs and sends nothing until the first ends.
+    /// - The second round then sends the new fee.
+    /// - The cache keeps the registration with the new fee.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_overlapping_rounds_run_one_at_a_time() {
+        let (pks, store) = builder_keys_store(1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let bn = Arc::new(MockBn::new().with_register_gate(gate.clone()));
+        let signer = Arc::new(MockSigner::new());
+        let service = build_service_with_batching(signer.clone(), bn.clone(), store.clone(), 0, 0);
+        let new_fee = test_fee_recipient(0xcd);
+
+        let (first, second) =
+            tokio::join!(service.submit_epoch_registrations(PRE_GLOAS_EPOCH), async {
+                settle().await;
+                update(&store, &pks[0], fee_update(new_fee));
+                let (second, ()) =
+                    tokio::join!(service.submit_epoch_registrations(PRE_GLOAS_EPOCH), async {
+                        settle().await;
+                        assert_eq!(
+                            signer.sign_calls.lock().len(),
+                            1,
+                            "the second round must not sign before the first ends"
+                        );
+                        assert_eq!(bn.register_calls.lock().len(), 1);
+                        gate.add_permits(2);
+                    });
+                second
+            });
+        first.unwrap();
+        second.unwrap();
+
+        let sent = bn.register_calls.lock().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0][0].message.fee_recipient, test_fee_recipient(0xab));
+        assert_eq!(sent[1][0].message.fee_recipient, new_fee);
+        assert_eq!(service.cache.read().await[&pks[0]].signed, sent[1][0]);
+    }
+
+    /// The keys in their send order: by pubkey bytes, with the first batch
+    /// of `round` first. Each batch holds one key.
+    fn rotated_send_order(pks: &[[u8; 48]], round: usize) -> Vec<[u8; 48]> {
+        let mut order = pks.to_vec();
+        order.sort_unstable();
+        let first = round % order.len();
+        order.rotate_left(first);
+        order
+    }
+
+    /// Each round starts one batch later than the round before, and the
+    /// fourth round starts at the first batch again. The beacon node takes
+    /// 4 s for each POST, so only the first 2 of the 3 batches of a round
+    /// land in the 10 s step timeout.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_rounds_rotate_the_first_batch_so_a_cut_tail_lands_later() {
+        let (pks, store) = builder_keys_store(3);
+        let bn = Arc::new(MockBn::new().with_register_latency(Duration::from_secs(4)));
+        let service =
+            build_service_with_batching(Arc::new(MockSigner::new()), bn.clone(), store, 1, 0);
+        assert_eq!(service.registration_step_timeout(), Duration::from_secs(10));
+
+        for round in 0..4 {
+            let cut = tokio::time::timeout(
+                service.registration_step_timeout(),
+                service.submit_epoch_registrations(PRE_GLOAS_EPOCH),
+            )
+            .await;
+            assert!(cut.is_err(), "round {round}: the step timeout cuts the third batch");
+        }
+
+        let calls = bn.register_calls.lock();
+        assert_eq!(calls.len(), 8, "2 batches land in each round");
+        for (round, landed) in calls.chunks(2).enumerate() {
+            let landed: Vec<[u8; 48]> = landed.iter().map(|call| call[0].message.pubkey).collect();
+            assert_eq!(
+                landed,
+                rotated_send_order(&pks, round)[..2],
+                "round {round} starts at batch {}",
+                round % pks.len()
+            );
+        }
+    }
+
+    /// A key is added between two rounds. Each round sends the keys in
+    /// pubkey order, with its own first batch first, so the new key does not
+    /// change the order of the other keys.
+    #[tokio::test]
+    async fn test_rounds_send_the_keys_in_pubkey_order_after_a_key_is_added() {
+        let (mut pks, store) = builder_keys_store(4);
+        let bn = Arc::new(MockBn::new());
+        let service = build_service_with_batching(
+            Arc::new(MockSigner::new()),
+            bn.clone(),
+            store.clone(),
+            1,
+            0,
+        );
+
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+        let added = gen_pubkey_bytes();
+        let mut config = ValidatorConfig::new(added);
+        config.builder_proposals = true;
+        store.add_validator(config).unwrap();
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+
+        let sent: Vec<[u8; 48]> =
+            bn.register_calls.lock().iter().map(|call| call[0].message.pubkey).collect();
+        assert_eq!(sent[..4], rotated_send_order(&pks, 0), "round 0 starts at batch 0");
+        pks.push(added);
+        assert_eq!(sent[4..], rotated_send_order(&pks, 1), "round 1 starts at batch 1");
+    }
+
+    /// The first batch goes out at once. Each later batch goes out one
+    /// delay after the batch before it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_first_batch_goes_out_without_a_delay() {
+        let (_pks, store) = builder_keys_store(3);
+        let bn = Arc::new(MockBn::new());
+        let service =
+            build_service_with_batching(Arc::new(MockSigner::new()), bn.clone(), store, 1, 10);
+
+        let start = tokio::time::Instant::now();
+        service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await.unwrap();
+
+        let offsets: Vec<Duration> =
+            bn.register_stamps.lock().iter().map(|at| *at - start).collect();
+        assert_eq!(
+            offsets,
+            vec![Duration::ZERO, Duration::from_millis(10), Duration::from_millis(20)]
+        );
+    }
+
+    /// The summary log counts the registrations of the accepted batches:
+    /// 5 keys in batches of 2, and the second batch fails.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_batch_summary_log_counts_the_accepted_registrations() {
+        let (_pks, store) = builder_keys_store(5);
+        let bn = Arc::new(MockBn::new().with_register_error_on_calls(vec![1]));
+        let service = build_service_with_batching(Arc::new(MockSigner::new()), bn, store, 2, 0);
+
+        let result = service.submit_epoch_registrations(PRE_GLOAS_EPOCH).await;
+
+        assert!(matches!(
+            result,
+            Err(BuilderServiceError::RegistrationBatchesFailed { failed: 1, total: 3 })
+        ));
+        assert!(logs_contain("registration batching complete"));
+        assert!(logs_contain("successful=3"));
+        assert!(logs_contain("batch_failures=1"));
+    }
+
     /// A key disabled or deleted (not in `list_enabled_pubkeys`) is evicted and not sent.
     #[tokio::test]
     async fn test_disabled_key_is_evicted() {
@@ -2238,7 +2548,7 @@ mod tests {
             (fee_recipient, 36_000_000),
             "The registration must carry the key's fee recipient and gas limit."
         );
-        assert_eq!(signed.signature, signer.signature_bytes());
+        assert_eq!(signed.signature, signer.registration_signature(&signed.message));
         let expected = ProposerPreparation {
             validator_index: "1".to_string(),
             fee_recipient: format!("0x{}", hex::encode(fee_recipient)),

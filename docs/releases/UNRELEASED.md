@@ -41,6 +41,7 @@ The error message names the missing hard-link support.
 - From the next epoch, the service removes a key whose `builder_proposals` flag is off. The relay keeps its registration of that key. When the flag returns to true, the service signs the key again.
 - The runner retries a failed registration at the next slot of the same epoch, with no new signature. One registration round has a time budget of 10 s, plus one `validator_registration_batch_delay` for each batch after the first.
 - Each epoch sends one registration POST for each batch of `validator_registration_batch_size` keys.
+- Each registration round, retries included, starts one batch later than the round before (#964). Thus a round that reaches its time budget does not leave out the same keys each time.
 - The runner also makes the proposer preferences broadcast (Gloas-1 and later), one time per epoch, with no random delay. One preferences attempt has a time budget of 10 s.
 
 *Changed by #1007 (W4-E6b1): the proposer preferences step no longer makes one attempt per epoch. An attempt that fails or reaches its 10 s budget runs again at the next processed slot, until the beacon node accepts both broadcasts.*
