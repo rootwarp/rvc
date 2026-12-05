@@ -282,6 +282,177 @@ fn voluntary_exit_violations(files: &BTreeMap<String, FileScan>) -> Vec<String> 
     out.into_iter().collect()
 }
 
+/// Every `file: fn` whose production code names `SigningDuty::VoluntaryExit`.
+fn exit_sites(files: &BTreeMap<String, FileScan>) -> Vec<String> {
+    files
+        .iter()
+        .flat_map(|(file, scan)| {
+            scan.duties
+                .iter()
+                .filter(|(_, duties)| duties.contains(EXIT))
+                .map(move |(function, _)| format!("{file}: {function}"))
+        })
+        .collect()
+}
+
+/// True when a type names `SigningDuty` anywhere, for example `Option<&SigningDuty>`.
+fn names_duty_enum(ty: &syn::Type) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_ident(&mut self, ident: &'ast Ident) {
+            self.0 |= ident.unraw() == DUTY_ENUM;
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_type(ty);
+    finder.0
+}
+
+/// Production `pub` fns, the fns of a `pub` trait, and trait-impl methods (of
+/// any trait) that take a `SigningDuty`.
+#[derive(Default)]
+struct PubDutyParams {
+    owners: Vec<(String, bool)>,
+    found: Vec<String>,
+}
+
+impl PubDutyParams {
+    fn check(&mut self, public: bool, sig: &syn::Signature) {
+        let takes_duty = sig.inputs.iter().any(|arg| match arg {
+            syn::FnArg::Typed(typed) => names_duty_enum(&typed.ty),
+            syn::FnArg::Receiver(_) => false,
+        });
+        if public && takes_duty {
+            let name = match self.owners.last() {
+                Some((owner, _)) => format!("{owner}::{}", sig.ident),
+                None => sig.ident.to_string(),
+            };
+            self.found.push(name);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for PubDutyParams {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !is_test_only(&node.attrs) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if is_test_only(&node.attrs) {
+            return;
+        }
+        let owner = match node.self_ty.as_ref() {
+            syn::Type::Path(ty) => ty.path.segments.last().map(|s| s.ident.to_string()),
+            _ => None,
+        };
+        // A trait-impl method is as public as the trait, which may be another crate's.
+        let trait_impl = node.trait_.is_some();
+        self.owners.push((owner.unwrap_or_else(|| "<impl>".to_string()), trait_impl));
+        visit::visit_item_impl(self, node);
+        self.owners.pop();
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        if !is_test_only(&node.attrs) {
+            let public = matches!(node.vis, syn::Visibility::Public(_));
+            self.owners.push((node.ident.to_string(), public));
+            visit::visit_item_trait(self, node);
+            self.owners.pop();
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if !is_test_only(&node.attrs) {
+            self.check(matches!(node.vis, syn::Visibility::Public(_)), &node.sig);
+            visit::visit_item_fn(self, node);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if !is_test_only(&node.attrs) {
+            let trait_impl = self.owners.last().is_some_and(|(_, trait_impl)| *trait_impl);
+            self.check(trait_impl || matches!(node.vis, syn::Visibility::Public(_)), &node.sig);
+            visit::visit_impl_item_fn(self, node);
+        }
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        if !is_test_only(&node.attrs) {
+            let public = self.owners.last().is_some_and(|(_, public)| *public);
+            self.check(public, &node.sig);
+            visit::visit_trait_item_fn(self, node);
+        }
+    }
+}
+
+fn pub_fns_taking_duty(src: &str) -> Vec<String> {
+    let file = syn::parse_file(src).unwrap_or_else(|e| panic!("parse: {e}"));
+    let mut visitor = PubDutyParams::default();
+    visitor.visit_file(&file);
+    visitor.found
+}
+
+fn visibility_of(vis: &syn::Visibility) -> String {
+    match vis {
+        syn::Visibility::Public(_) => "pub".to_string(),
+        syn::Visibility::Restricted(restricted) => {
+            let path: Vec<String> =
+                restricted.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            format!("pub({})", path.join("::"))
+        }
+        syn::Visibility::Inherited => "private".to_string(),
+    }
+}
+
+/// Visibility of each top-level fn, by name. A name declared twice keeps both.
+fn top_level_fn_visibility(src: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let file = syn::parse_file(src).unwrap_or_else(|e| panic!("parse: {e}"));
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in &file.items {
+        if let syn::Item::Fn(item) = item {
+            out.entry(item.sig.ident.to_string()).or_default().insert(visibility_of(&item.vis));
+        }
+    }
+    out
+}
+
+/// Every name a `pub use` re-exports, in any module of the file: the last
+/// segment, or the source name of an `as` rename, or `*`.
+fn pub_use_names(src: &str) -> BTreeSet<String> {
+    fn leaves(tree: &UseTree, out: &mut BTreeSet<String>) {
+        match tree {
+            UseTree::Path(path) => leaves(&path.tree, out),
+            UseTree::Name(name) => {
+                out.insert(name.ident.unraw().to_string());
+            }
+            UseTree::Rename(rename) => {
+                out.insert(rename.ident.unraw().to_string());
+            }
+            UseTree::Glob(_) => {
+                out.insert("*".to_string());
+            }
+            UseTree::Group(group) => group.items.iter().for_each(|item| leaves(item, out)),
+        }
+    }
+    struct PubUses(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for PubUses {
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            if matches!(node.vis, syn::Visibility::Public(_)) {
+                leaves(&node.tree, &mut self.0);
+            }
+        }
+    }
+    let file = syn::parse_file(src).unwrap_or_else(|e| panic!("parse: {e}"));
+    let mut visitor = PubUses(BTreeSet::new());
+    visitor.visit_file(&file);
+    visitor.0
+}
+
+/// Core fns that only the two signer surfaces may call.
+const CRATE_ONLY_CORE_FNS: [&str; 2] = ["sign_nonslashable_core", "sign_nonslashable_core_paused"];
+
 fn signer_src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../signer/src")
 }
@@ -298,8 +469,8 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Duty map of every `.rs` file under `root`, keyed by `/`-separated relative path.
-fn scan_tree(root: &Path) -> BTreeMap<String, FileScan> {
+/// Source of every `.rs` file under `root`, keyed by `/`-separated relative path.
+fn scan_tree_sources(root: &Path) -> BTreeMap<String, String> {
     let mut paths = Vec::new();
     collect_rs(root, &mut paths);
     paths
@@ -310,9 +481,14 @@ fn scan_tree(root: &Path) -> BTreeMap<String, FileScan> {
             let relative = path.strip_prefix(root).expect("under root");
             let key =
                 relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>();
-            (key.join("/"), scan_source(&src))
+            (key.join("/"), src)
         })
         .collect()
+}
+
+/// Duty map of every `.rs` file under `root`, keyed by `/`-separated relative path.
+fn scan_tree(root: &Path) -> BTreeMap<String, FileScan> {
+    scan_tree_sources(root).into_iter().map(|(file, src)| (file, scan_source(&src))).collect()
 }
 
 fn files_of(sources: &[(&str, &str)]) -> BTreeMap<String, FileScan> {
@@ -401,17 +577,8 @@ fn test_only_sign_voluntary_exit_names_the_voluntary_exit_duty() {
         Vec::<String>::new(),
         "only sign_voluntary_exit may name SigningDuty::VoluntaryExit"
     );
-    let exit_sites: Vec<String> = files
-        .iter()
-        .flat_map(|(file, scan)| {
-            scan.duties
-                .iter()
-                .filter(|(_, duties)| duties.contains(EXIT))
-                .map(move |(function, _)| format!("{file}: {function}"))
-        })
-        .collect();
     assert_eq!(
-        exit_sites,
+        exit_sites(&files),
         ["gate.rs: SigningGate::sign_voluntary_exit", "lib.rs: SignerService::sign_voluntary_exit"],
         "exactly one production fn per signer surface names VoluntaryExit"
     );
@@ -688,6 +855,203 @@ mod alt {
         [
             "gate.rs: SigningGate::sign_voluntary_exit#2",
             "lib.rs: SignerService::sign_voluntary_exit#2"
+        ]
+    );
+}
+
+#[test]
+fn fixture_test_only_impl_method_and_trait_are_ignored() {
+    let src = r#"
+#[cfg(test)]
+impl SignerService {
+    fn exit_in_test_impl() -> SigningDuty { SigningDuty::VoluntaryExit }
+}
+impl SignerService {
+    #[cfg(test)]
+    fn exit_in_test_method() -> SigningDuty { SigningDuty::VoluntaryExit }
+    fn sign_block() -> SigningDuty { SigningDuty::Block }
+}
+#[cfg(test)]
+trait TestOnly {
+    fn exit_in_test_trait() -> SigningDuty { SigningDuty::VoluntaryExit }
+}
+trait Mixed {
+    #[cfg(test)]
+    fn exit_in_test_trait_method() -> SigningDuty { SigningDuty::VoluntaryExit }
+    fn sign_randao_reveal() -> SigningDuty { SigningDuty::RandaoReveal }
+}
+"#;
+    assert_eq!(
+        duty_map_of(src),
+        map_of(&[
+            ("Mixed::sign_randao_reveal", &["RandaoReveal"]),
+            ("SignerService::sign_block", &["Block"]),
+        ])
+    );
+    assert_eq!(voluntary_exit_violations(&files_of(&[("lib.rs", src)])), Vec::<String>::new());
+}
+
+#[test]
+fn fixture_name_that_only_ends_in_sign_voluntary_exit_is_reported() {
+    let src = r#"
+fn xsign_voluntary_exit() -> SigningDuty { SigningDuty::VoluntaryExit }
+impl SigningGate {
+    fn presign_voluntary_exit(&self) -> SigningDuty { SigningDuty::VoluntaryExit }
+}
+"#;
+    assert_eq!(
+        voluntary_exit_violations(&files_of(&[("core.rs", src)])),
+        ["core.rs: SigningGate::presign_voluntary_exit", "core.rs: xsign_voluntary_exit"]
+    );
+}
+
+#[test]
+fn fixture_third_sign_voluntary_exit_is_an_extra_exit_site() {
+    let lib = r#"
+impl ValidatorSigner for SignerService {
+    async fn sign_voluntary_exit(&self) { self.admit(SigningDuty::VoluntaryExit).await }
+}
+"#;
+    let gate = r#"
+impl SigningGate {
+    pub async fn sign_voluntary_exit(&self) { self.sign(SigningDuty::VoluntaryExit).await }
+}
+"#;
+    let core = r#"
+struct ExitShim;
+impl ExitShim {
+    fn sign_voluntary_exit(&self) -> SigningDuty { SigningDuty::VoluntaryExit }
+}
+"#;
+    let files = files_of(&[("lib.rs", lib), ("gate.rs", gate), ("core.rs", core)]);
+    assert_eq!(voluntary_exit_violations(&files), Vec::<String>::new());
+    assert_eq!(
+        exit_sites(&files),
+        [
+            "core.rs: ExitShim::sign_voluntary_exit",
+            "gate.rs: SigningGate::sign_voluntary_exit",
+            "lib.rs: SignerService::sign_voluntary_exit",
+        ]
+    );
+}
+
+#[test]
+fn test_no_pub_signer_fn_takes_a_signing_duty() {
+    let files = scan_tree_sources(&signer_src());
+    let found: Vec<String> = files
+        .iter()
+        .flat_map(|(file, src)| {
+            pub_fns_taking_duty(src).into_iter().map(move |f| format!("{file}: {f}"))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "a pub fn that takes a SigningDuty lets a caller outside crates/signer/src pick the duty"
+    );
+}
+
+#[test]
+fn fixture_pub_fn_taking_a_signing_duty_is_reported() {
+    let src = r#"
+pub fn free(duty: SigningDuty) {}
+pub(crate) fn crate_only(duty: SigningDuty) {}
+fn private(duty: SigningDuty) {}
+pub fn by_ref(duty: Option<&doppelganger::SigningDuty>) {}
+pub fn no_duty(slot: u64) {}
+impl SignerService {
+    pub async fn admit(&self, duty: SigningDuty) {}
+    pub(crate) async fn admit_crate(&self, duty: SigningDuty) {}
+    fn admit_private(&self, duty: SigningDuty) {}
+}
+impl external::DutySink for SignerService {
+    fn sign_for(&self, duty: SigningDuty) {}
+    fn no_duty(&self, slot: u64) {}
+}
+#[cfg(test)]
+impl external::DutySink for SigningGate {
+    fn sign_for(&self, duty: SigningDuty) {}
+}
+pub trait Open {
+    fn by_trait(&self, duty: SigningDuty);
+}
+trait Closed {
+    fn hidden(&self, duty: SigningDuty);
+}
+#[cfg(test)]
+pub fn test_only(duty: SigningDuty) {}
+"#;
+    assert_eq!(
+        pub_fns_taking_duty(src),
+        ["free", "by_ref", "SignerService::admit", "SignerService::sign_for", "Open::by_trait"]
+    );
+}
+
+#[test]
+fn test_sign_nonslashable_core_stays_crate_private() {
+    let files = scan_tree_sources(&signer_src());
+    let core = top_level_fn_visibility(&files["core.rs"]);
+    for name in CRATE_ONLY_CORE_FNS {
+        let expected: BTreeSet<String> = ["pub(crate)".to_string()].into();
+        assert_eq!(core.get(name), Some(&expected), "core.rs: {name} must be pub(crate)");
+    }
+    assert_eq!(core_re_exports(&files), Vec::<String>::new());
+}
+
+/// Each `pub use` that re-exports a crate-only core fn, or any `pub use` glob:
+/// a glob re-exports a core fn as soon as the fn turns `pub`.
+fn core_re_exports(files: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (file, src) in files {
+        let exported = pub_use_names(src);
+        for name in CRATE_ONLY_CORE_FNS.iter().chain(&["*"]) {
+            if exported.contains(*name) {
+                out.push(format!("{file}: pub use re-exports {name}"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn fixture_pub_core_fn_and_its_re_export_are_seen() {
+    let core = r#"
+pub async fn sign_nonslashable_core() {}
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) async fn sign_nonslashable_core_paused() {}
+fn helper() {}
+"#;
+    let vis = top_level_fn_visibility(core);
+    assert_eq!(vis["sign_nonslashable_core"], ["pub".to_string()].into());
+    assert_eq!(vis["sign_nonslashable_core_paused"], ["pub(crate)".to_string()].into());
+    assert_eq!(vis["helper"], ["private".to_string()].into());
+
+    let lib = r#"
+pub use core::{sign_slashable, sign_nonslashable_core as core_sign};
+pub(crate) use core::sign_nonslashable_core_paused;
+mod inner { pub use crate::core::*; }
+"#;
+    assert_eq!(
+        pub_use_names(lib),
+        ["*", "sign_nonslashable_core", "sign_slashable"].map(String::from).into()
+    );
+}
+
+#[test]
+fn fixture_glob_or_named_core_re_export_is_reported() {
+    let files: BTreeMap<String, String> = [
+        ("lib.rs", "pub use core::{sign_slashable, SlashableKind};\npub use core::*;"),
+        ("gate.rs", "pub(crate) use crate::core::*;\nuse crate::core::sign_nonslashable_core;"),
+        ("service_util/mod.rs", "pub use crate::core::sign_nonslashable_core_paused as paused;"),
+    ]
+    .into_iter()
+    .map(|(file, src)| (file.to_string(), src.to_string()))
+    .collect();
+    assert_eq!(
+        core_re_exports(&files),
+        [
+            "lib.rs: pub use re-exports *",
+            "service_util/mod.rs: pub use re-exports sign_nonslashable_core_paused",
         ]
     );
 }

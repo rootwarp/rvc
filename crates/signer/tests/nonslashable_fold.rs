@@ -3,6 +3,8 @@
 //! `SigningGate` and `SignerService` must differ only in policy inputs, not in a
 //! duplicated timeout constant or a second copy of the non-slashable sign path.
 //! These source-text assertions are the workspace grep gate the PRD names.
+//! The delegation and `timeout(sign)` checks parse the source with `syn`, so
+//! they are in `crates/architecture-tests/tests/nonslashable_delegation.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -23,10 +25,6 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-fn production_text(source: &str) -> &str {
-    source.split("#[cfg(test)]").next().unwrap_or(source)
 }
 
 /// `rg -c 'const DEFAULT_SIGN_TIMEOUT' crates/signer/src` must return 1.
@@ -51,39 +49,5 @@ fn test_one_default_sign_timeout_declaration() {
         1,
         "ARCH-P1-6: expected exactly one `const DEFAULT_SIGN_TIMEOUT` in crates/signer/src; found:\n{}",
         hits.join("\n")
-    );
-}
-
-/// Both facades delegate; the timeout+sign match lives only in `core.rs`.
-#[test]
-fn test_nonslashable_entry_points_delegate_to_core() {
-    let src = signer_src_dir();
-    let core = std::fs::read_to_string(src.join("core.rs")).expect("read core.rs");
-    let gate = std::fs::read_to_string(src.join("gate.rs")).expect("read gate.rs");
-    let lib = std::fs::read_to_string(src.join("lib.rs")).expect("read lib.rs");
-
-    assert!(
-        production_text(&core).contains("async fn sign_nonslashable_core"),
-        "ARCH-5c: sign_nonslashable_core must be defined in crates/signer/src/core.rs"
-    );
-
-    let gate_prod = production_text(&gate);
-    let lib_prod = production_text(&lib);
-    assert!(
-        gate_prod.contains("sign_nonslashable_core"),
-        "SigningGate must delegate the non-slashable flow to sign_nonslashable_core"
-    );
-    assert!(
-        lib_prod.contains("sign_nonslashable_core"),
-        "SignerService must delegate the non-slashable flow to sign_nonslashable_core"
-    );
-
-    assert!(
-        !gate_prod.contains("tokio::time::timeout("),
-        "SigningGate must not own a second timeout(sign) implementation"
-    );
-    assert!(
-        !lib_prod.contains("tokio::time::timeout("),
-        "SignerService must not own a second timeout(sign) implementation"
     );
 }

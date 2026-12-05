@@ -504,6 +504,14 @@ fn test_selection_dispatch_and_docs_stay_split() {
 
 fn preceding<'a>(src: &'a str, marker: &str) -> &'a str {
     let at = src.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
-    let start = at.saturating_sub(500);
+    let start = src.ceil_char_boundary(at.saturating_sub(500));
     &src[start..at]
+}
+
+#[test]
+fn test_preceding_stops_on_a_char_boundary() {
+    // 500 bytes before the marker is the middle of a 3-byte char.
+    let src = format!("{}MARK", "€".repeat(200));
+    let doc = preceding(&src, "MARK");
+    assert_eq!(doc, "€".repeat(166));
 }

@@ -561,7 +561,7 @@ async fn non_quiesced_pubkeys_are_unaffected() {
     let result = sign_block(&signer, &allowed).await;
     assert!(
         !matches!(result, Err(signer::SignerError::BlockedByDoppelganger)),
-        "non-quiesced pubkey must pass ensure_signing_enabled, got {result:?}"
+        "non-quiesced pubkey must pass ensure_duty_enabled, got {result:?}"
     );
 }
 

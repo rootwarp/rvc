@@ -388,7 +388,30 @@ mod tests {
                 "{op_name} is the sync-committee selection proof"
             );
         }
-        assert!(rejection_sign_type::ALL.contains(&rejection_sign_type::AGGREGATION_SLOT));
+    }
+
+    #[test]
+    fn test_rejection_sign_type_label_set_is_pinned() {
+        assert_eq!(
+            rejection_sign_type::ALL,
+            [
+                "unknown",
+                "beacon_block",
+                "attestation_data",
+                "randao_reveal",
+                "aggregation_slot",
+                "aggregate_and_proof",
+                "sync_committee_message",
+                "sync_aggregator_selection_data",
+                "contribution_and_proof",
+                "builder_registration",
+                "voluntary_exit",
+                "payload_attestation",
+                "proposer_preferences",
+                "builder_request_auth",
+                "execution_payload_envelope",
+            ]
+        );
     }
 
     #[test]
