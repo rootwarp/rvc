@@ -235,6 +235,7 @@ mod delete_quiesce;
 mod denylist;
 mod exit;
 mod export_floor;
+mod grpc_delete;
 mod import_budget;
 mod import_window;
 mod keystore;

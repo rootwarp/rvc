@@ -735,7 +735,7 @@ The one-time warning about a missing `--remote-signer-allowed-hosts` list now co
 - DELETE also removes a `0x<pubkey>.json.partial` file that an interrupted import left. This file holds the encrypted key.
 - DELETE logs a warning with the name of each sidecar or staged file of the key that it cannot remove. Before, it ignored such a failure without a log line.
 - A DELETE with no valid pubkey (for example `{"pubkeys": []}`) does not wait for the free slot window, and an import that holds the window does not make it fail with `503`.
-- `docs/keymanager-api.md` now says that the refusal of a remote key applies only to keys that `POST /eth/v1/remotekeys` added. A key of the gRPC remote signer is not refused.
+- `docs/keymanager-api.md` now says which remote keys DELETE refuses. For a key of the gRPC remote signer, see "Keymanager API: DELETE /eth/v1/keystores refuses a key of the gRPC remote signer" below.
 
 ## Metrics: a counter for duties that the signer refused
 
@@ -764,3 +764,9 @@ The new counter `rvc_signer_refusals_total` counts each sign that the VC signer 
 ## Config file: a refused `[builder]` URL is not in the error
 
 A refused URL in the `builders` list of the `[builder]` table of `config.toml` is no longer in the startup error (#1183). A URL can hold a credential, for example `https://user:password@relay`. The error gives the list index and the reason, for example `builder.builders: builders[1]: malformed builder URL (from default)`. The reasons are the same as for the validators file: `builder URL exceeds 2048 bytes`, `malformed builder URL`, and `builder URL must start with http:// or https://`. The rules that rvc uses to accept a URL did not change.
+
+## Keymanager API: DELETE /eth/v1/keystores refuses a key of the gRPC remote signer
+
+- `DELETE /eth/v1/keystores` refuses a key that the gRPC remote signer (`--grpc-signer-url`) holds. This includes a key that is also in the keystore directory: rvc signs such a key through the gRPC signer. The status is `error` and the message is `held by the gRPC remote signer; remove it from the remote signer configuration`. The response has no slashing-protection entry for the key. DELETE does not disable the key, remove a file, change the validators file, or write the denylist (#1233).
+- Before, DELETE exported the history of such a key, wrote the key to the denylist, removed the key's row from the validators file, and returned `deleted` (when it removed a row or a local keystore), `not_active` or `not_found`. For a key that was also in the keystore directory, it also removed the local keystore. The gRPC signer still held the key. The gRPC signer has no call that removes a key, so rvc cannot stop the signer from using it. To remove the key, remove it from the gRPC remote signer or its configuration.
+- A key that an earlier DELETE put on the denylist stays there, and rvc does not load it from the gRPC signer. To load it again, stop rvc, remove the line of the key from `.rvc.deleted_keys`, and start rvc. If the key had a row in the validators file, that DELETE removed the row. Put the row back before you start rvc, or the key uses the default `fee_recipient`, `gas_limit` and `graffiti`.

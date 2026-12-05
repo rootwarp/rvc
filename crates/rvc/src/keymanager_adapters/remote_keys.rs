@@ -134,6 +134,10 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
         self.remote_keys.lock().iter().any(|(pk, _)| pk == pubkey)
     }
 
+    fn has_grpc_remote_key(&self, pubkey: &Pubkey) -> bool {
+        self.composite_signer.has_grpc_remote(pubkey)
+    }
+
     fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError> {
         let parsed =
             url::Url::parse(&url).map_err(|e| ImportRemoteKeyError::InvalidUrl(e.to_string()))?;

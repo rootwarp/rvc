@@ -306,7 +306,9 @@ async fn delete_keystores_inner(
     // releasing that lock. Only that set is disabled and drained. The export
     // also includes parsed keys that are neither loaded nor remote-registered
     // after the drain. A key admitted afterwards must not be removed.
-    // `begin_delete_export` must not count again.
+    // `begin_delete_export` must not count again. A key of the gRPC remote
+    // signer is never a member, also when it is a local key too: the signer
+    // signs it through the gRPC signer, so it is refused untouched (#1233).
     //
     // Each call that can wait for the `TrackedKeys` lock runs on the blocking
     // pool: an import holds that lock across its file writes and fsyncs.
@@ -314,7 +316,11 @@ async fn delete_keystores_inner(
         request.pubkeys.iter().map(|s| parse_pubkey(s)).collect();
     let candidates: Vec<Pubkey> = parsed.iter().filter_map(|r| r.as_ref().ok().copied()).collect();
     let call_state = Arc::clone(&state);
-    let call_candidates = candidates.clone();
+    let call_candidates: Vec<Pubkey> = candidates
+        .iter()
+        .filter(|pubkey| !state.remote_key_manager.has_grpc_remote_key(pubkey))
+        .copied()
+        .collect();
     // The guard is made in the task, right after the count is taken, so a
     // dropped handler or a panic in `begin_delete_export` cannot lose the count.
     let export_guard = run_key_set_call(move || {
@@ -419,9 +425,9 @@ async fn delete_exported_keystores(
     //
     // The set is the membership snapshot plus every parsed, deduped pubkey
     // that is still neither loaded nor remote-registered. A key admitted
-    // during the drain is loaded, so it is left out. A remote-only key is
-    // left out. An empty set still calls the adapter so the response carries
-    // the node's genesis validators root.
+    // during the drain is loaded, so it is left out. A remote-only key and a
+    // key of the gRPC remote signer are left out. An empty set still calls
+    // the adapter so the response carries the node's genesis validators root.
     //
     // KM-1 (ADR-008): all-or-nothing over that set. If export_interchange
     // returns Err, abort the entire DELETE with HTTP 500 BEFORE touching any
@@ -433,7 +439,9 @@ async fn delete_exported_keystores(
         if !seen.insert(*pubkey) {
             continue;
         }
-        if state.keystore_manager.has_key(pubkey) || state.remote_key_manager.has_remote_key(pubkey)
+        if state.keystore_manager.has_key(pubkey)
+            || state.remote_key_manager.has_remote_key(pubkey)
+            || state.remote_key_manager.has_grpc_remote_key(pubkey)
         {
             continue;
         }
@@ -453,6 +461,23 @@ async fn delete_exported_keystores(
         let pubkey_hex = &request.pubkeys[i];
         match parse_result {
             Ok(pubkey) => {
+                // The gRPC remote signer has no call that removes a key, so
+                // this DELETE cannot stop it from signing (#1233). The signer
+                // signs through the gRPC signer also when a local copy
+                // exists. Refused with no export entry, no disable and no
+                // denylist write.
+                if state.remote_key_manager.has_grpc_remote_key(pubkey) {
+                    warn!(
+                        pubkey = %TruncatedPubkey::new(pubkey_hex),
+                        status = "error",
+                        "refusing a gRPC remote signer key on keystores DELETE"
+                    );
+                    results.push(DeleteKeystoreResult {
+                        status: DeleteStatus::Error,
+                        message: DeleteKeystoreError::GrpcRemoteKey.to_string(),
+                    });
+                    continue;
+                }
                 // Admitted after the membership snapshot: not in the export.
                 // Do not call `delete_keystore` (it would remove the key).
                 // The adapter also refuses if this check loses the race.
@@ -524,6 +549,7 @@ async fn delete_exported_keystores(
                             // task belongs to that import.
                             Err(
                                 e @ (DeleteKeystoreError::RemoteKey
+                                | DeleteKeystoreError::GrpcRemoteKey
                                 | DeleteKeystoreError::NotInThisExport),
                             ) => (ConfigTouch::Refused, Err(e)),
                             Err(e) => (ConfigTouch::Skip, Err(e)),
@@ -564,6 +590,13 @@ async fn delete_exported_keystores(
                                 pubkey = %TruncatedPubkey::new(pubkey_hex),
                                 status = "error",
                                 "refusing a remote-only key on keystores DELETE"
+                            );
+                        }
+                        if matches!(e, DeleteKeystoreError::GrpcRemoteKey) {
+                            warn!(
+                                pubkey = %TruncatedPubkey::new(pubkey_hex),
+                                status = "error",
+                                "refusing a gRPC remote signer key on keystores DELETE"
                             );
                         }
                         if matches!(e, DeleteKeystoreError::NotInThisExport) {

@@ -572,9 +572,10 @@ components:
         genesis validators root. Unreadable files and symlinks that DELETE
         does not follow are left in place and count as no matching
         keystore. `error` includes a pubkey that is only a remote key added
-        through `POST /eth/v1/remotekeys` (a key of the gRPC remote signer is
-        not refused), and a validators-file update that failed after the
-        keystore was removed.
+        through `POST /eth/v1/remotekeys`, a key of the gRPC remote signer
+        (also when it is a local key too), and a validators-file update that
+        failed after the keystore was removed. A refused remote or gRPC key
+        has no export entry and no denylist write.
 
     DeleteKeystoreResult:
       type: object

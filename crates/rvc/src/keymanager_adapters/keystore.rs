@@ -1793,6 +1793,11 @@ impl KeystoreManagerAdapter {
         // Serialize with import via the same lock so concurrent import/delete
         // cannot race. Registry membership is the real local signing set.
         let mut keys = self.tracked_keys.lock();
+        // The signer signs a gRPC key through the gRPC signer, also when a
+        // local copy exists, and that signer cannot remove a key (#1233).
+        if self.composite_signer.has_grpc_remote(pubkey) {
+            return Err(DeleteKeystoreError::GrpcRemoteKey);
+        }
         if members.is_some_and(|members| !members.contains(pubkey))
             && self.composite_signer.has_local_key(pubkey)
         {

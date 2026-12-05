@@ -41,6 +41,11 @@ pub enum DeleteKeystoreError {
     /// The key is not a local key. Nothing was changed.
     #[error("registered as a remote key; delete it through /eth/v1/remotekeys")]
     RemoteKey,
+    /// The gRPC remote signer holds the key. The signer has no call that
+    /// removes a key, so rvc cannot stop the signer from using it. Nothing
+    /// was changed.
+    #[error("held by the gRPC remote signer; remove it from the remote signer configuration")]
+    GrpcRemoteKey,
     /// The key was loaded after the snapshot of this DELETE, so the export of
     /// this DELETE does not have its history. Nothing was changed.
     #[error("not in the slashing-protection export; not deleted")]
@@ -318,6 +323,15 @@ pub enum DeleteRemoteKeyError {
 pub trait RemoteKeyManager: Send + Sync {
     fn list_remote_keys(&self) -> Vec<(Pubkey, String)>;
     fn has_remote_key(&self, pubkey: &Pubkey) -> bool;
+    /// Whether the gRPC remote signer holds `pubkey`.
+    ///
+    /// Such a key is not a remote key of this API, and `DELETE
+    /// /eth/v1/keystores` refuses it. The default is `false`, for an
+    /// implementor without a gRPC remote signer.
+    fn has_grpc_remote_key(&self, pubkey: &Pubkey) -> bool {
+        let _ = pubkey;
+        false
+    }
     fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError>;
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError>;
 }
