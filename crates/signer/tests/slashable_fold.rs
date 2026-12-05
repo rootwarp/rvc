@@ -18,7 +18,11 @@ use crypto::{
     SigningCtx, SigningError,
 };
 use eth_types::{AttestationData, Checkpoint, ForkSchedule, Root, SLOTS_PER_EPOCH};
-use rvc_signer::metrics::{rejection_reason, rejection_sign_type, RVC_SIGNER_REJECTIONS_TOTAL};
+use rvc_signer::metrics::{
+    attestation_sign_status, rejection_reason, rejection_sign_type, tx_hold_kind,
+    RVC_SIGNER_ATTESTATION_SIGNS_TOTAL, RVC_SIGNER_REJECTIONS_TOTAL,
+    RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS,
+};
 use rvc_signer::{
     BackendKind, BeaconBlockHeaderFields, PreReserveBarrier, SignerError, SignerService,
     SigningEnablement, SigningGate, ValidatorLockMap, ValidatorSigner,
@@ -194,6 +198,7 @@ where
 /// `"local-vc"` on the VC path (RED if the fold unifies the CN).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_gate_and_service_produce_identical_slashing_rows_for_the_same_duty() {
+    let _metrics = SIGN_METRICS.read().await;
     let audit_cns = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry()
         .with(LevelFilter::INFO)
@@ -261,46 +266,113 @@ async fn test_gate_and_service_produce_identical_slashing_rows_for_the_same_duty
 ///
 /// Line numbers are kept, so [`count_lines_containing`] still reports real
 /// lines. Unlike [`production_text`], production code after an early
-/// `#[cfg(test)]` module is kept (`lib.rs` has two before `mod tests`). An item
-/// ends on its first line when that line ends in `;` or `}`, otherwise at the
-/// next line at the attribute's indent that starts with `}` or ends with `);`
-/// (rustfmt layout).
+/// `#[cfg(test)]` module is kept (`lib.rs` has two before `mod tests`).
+///
+/// The item starts after the attribute, on the same line or the next ones. It
+/// ends on the first line that ends in `;`, `,` or `}` with its brackets
+/// balanced, or before a line that closes an enclosing bracket. Brackets in
+/// `//` comments and in string and char literals do not count. Raw strings and
+/// block comments are not parsed.
 fn production_code(source: &str) -> String {
-    let mut out = Vec::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut next = 0;
+    while let Some(&line) = lines.get(next) {
+        next += 1;
         let trimmed = line.trim_start();
-        if trimmed != "#[cfg(test)]" {
+        let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") else {
             out.push(if trimmed.starts_with("//") { "" } else { line });
             continue;
-        }
+        };
         out.push("");
-        let indent = line.len() - trimmed.len();
-        let mut header = true;
-        for item_line in lines.by_ref() {
+        let mut item = TestItem::default();
+        if item.read(rest) != ItemLine::Inside {
+            continue;
+        }
+        while let Some(&item_line) = lines.get(next) {
+            match item.read(item_line) {
+                ItemLine::After => break,
+                ItemLine::Inside => {}
+                ItemLine::Last => {
+                    out.push("");
+                    next += 1;
+                    break;
+                }
+            }
             out.push("");
-            let item = item_line.trim_start();
-            if header && (item.starts_with("#[") || item.starts_with("///")) {
-                continue;
-            }
-            let one_line = header && (item.ends_with(';') || item.ends_with('}'));
-            let at_indent = item_line.len() - item.len() == indent;
-            if one_line || (at_indent && (item.starts_with('}') || item.ends_with(");"))) {
-                break;
-            }
-            header = false;
+            next += 1;
         }
     }
     out.join("\n")
 }
 
-/// W4-S3a (660-AC1a): `SignerService` builds its slashable request in one
+/// Where one line is relative to the end of a `#[cfg(test)]` item.
+#[derive(Debug, PartialEq)]
+enum ItemLine {
+    Inside,
+    Last,
+    /// Closes a bracket the item did not open, so the item ended before it.
+    After,
+}
+
+/// Bracket depth of a `#[cfg(test)]` item, read line by line.
+#[derive(Default)]
+struct TestItem {
+    depth: usize,
+    in_string: bool,
+}
+
+impl TestItem {
+    fn read(&mut self, line: &str) -> ItemLine {
+        let chars: Vec<char> = line.chars().collect();
+        let mut last = None;
+        let mut at = 0;
+        while let Some(&c) = chars.get(at) {
+            at += 1;
+            if self.in_string {
+                match c {
+                    '\\' => at += 1,
+                    '"' => self.in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match (c, chars.get(at), chars.get(at + 1)) {
+                ('/', Some('/'), _) => break,
+                ('"', _, _) => self.in_string = true,
+                ('\'', Some('\\'), _) => {
+                    let tail = chars.get(at + 2..).unwrap_or_default();
+                    at += tail.iter().position(|&q| q == '\'').map_or(0, |end| end + 3);
+                }
+                ('\'', Some(_), Some('\'')) => at += 2,
+                ('(' | '[' | '{', _, _) => self.depth += 1,
+                (')' | ']' | '}', _, _) => match self.depth.checked_sub(1) {
+                    Some(depth) => self.depth = depth,
+                    None => return ItemLine::After,
+                },
+                _ => {}
+            }
+            if !c.is_whitespace() {
+                last = Some(c);
+            }
+        }
+        match last {
+            Some(';' | ',' | '}') if self.depth == 0 && !self.in_string => ItemLine::Last,
+            _ => ItemLine::Inside,
+        }
+    }
+}
+
+/// W4-S3a (660-AC1a): production `lib.rs` builds its slashable request in one
 /// place and classifies the backend in one place.
+///
+/// The scan matches exact text in `lib.rs` only. A turbofish, an alias, a
+/// macro or another file is not seen.
 #[test]
 fn test_one_vc_slashable_request_and_one_backend_classifier() {
     let lib = std::fs::read_to_string(signer_src_dir().join("lib.rs")).expect("read lib.rs");
     let prod = production_code(&lib);
-    let off: Vec<String> = ["SignSlashableRequest {", "has_remote_key("]
+    let off: Vec<String> = ["SignSlashableRequest {", "has_remote_key(", "has_local_key("]
         .into_iter()
         .map(|needle| (needle, count_lines_containing(&prod, needle)))
         .filter(|(_, hits)| hits.len() != 1)
@@ -314,7 +386,7 @@ fn test_one_vc_slashable_request_and_one_backend_classifier() {
 }
 
 /// The scanner sees production code after an early `#[cfg(test)]` module and
-/// skips test items and comments, so the gate above cannot pass vacuously.
+/// after each test item, and skips test items and comments.
 #[test]
 fn test_production_code_skips_only_cfg_test_items_and_comments() {
     let fixture = "\
@@ -350,16 +422,69 @@ fn d(
 #[cfg(test)]
 fn e() { has_remote_key(pk) }
 fn f() { sign(SignSlashableRequest { z }) }
+
+#[cfg(test)] // a probe; has_remote_key( { \"
+fn g_probe() -> bool { has_remote_key(pk) }
+fn g() { composite.has_remote_key(pk) }
+
+#[cfg(test)]
+const PROBES: &'static [&'static str] = &[
+    \"has_remote_key(\",
+];
+fn h() { composite.has_remote_key(pk) }
+
+struct Service {
+    #[cfg(test)]
+    barrier: Option<Barrier>,
+    signer: SignSlashableRequest { v },
+}
+
+fn i() {
+    #[cfg(test)]
+    let probe = ( // ) }
+        has_remote_key(pk),
+        \"\\\"{ ( [\",
+        '\"',
+        '{',
+        '\\\"',
+    );
+    #[cfg(test)]
+    let more = has_remote_key(pk)
+        .then(|| x);
+    sign(SignSlashableRequest { w });
+    run(async {
+        #[cfg(test)]
+        probe(has_remote_key(pk))
+    })
+    .then(|| composite.has_remote_key(pk));
+}
+#[cfg(test)] fn k() { has_remote_key(pk) }
+fn j<'a>() { composite.has_remote_key(pk) }
+fn m() {
+    #[cfg(test)] probe(has_remote_key(pk)) }
+fn n() { composite.has_remote_key(pk) }
 ";
     let prod = production_code(fixture);
-    assert_eq!(prod.lines().count(), fixture.lines().count(), "line numbers must be kept");
+    assert_eq!(prod.split('\n').count(), fixture.lines().count(), "line numbers must be kept");
     assert_eq!(
         count_lines_containing(&prod, "SignSlashableRequest {"),
-        ["2: sign(SignSlashableRequest { x });", "32: fn f() { sign(SignSlashableRequest { z }) }"]
+        [
+            "2: sign(SignSlashableRequest { x });",
+            "32: fn f() { sign(SignSlashableRequest { z }) }",
+            "47: signer: SignSlashableRequest { v },",
+            "62: sign(SignSlashableRequest { w });",
+        ]
     );
     assert_eq!(
         count_lines_containing(&prod, "has_remote_key("),
-        ["19: composite.has_remote_key(pk);"]
+        [
+            "19: composite.has_remote_key(pk);",
+            "36: fn g() { composite.has_remote_key(pk) }",
+            "42: fn h() { composite.has_remote_key(pk) }",
+            "67: .then(|| composite.has_remote_key(pk));",
+            "70: fn j<'a>() { composite.has_remote_key(pk) }",
+            "73: fn n() { composite.has_remote_key(pk) }",
+        ]
     );
     assert_eq!(
         count_lines_containing(production_text(fixture), "SignSlashableRequest {").len(),
@@ -609,9 +734,11 @@ fn rejections(sign_type: &'static str, version: &'static str) -> u64 {
 ///
 /// Green on the pre-fold facades; it pins them so the shared helper cannot
 /// drift. Rejection deltas are exact: nextest runs each test in its own
-/// process, and no other test in this binary records a rejection.
+/// process, and no other test in this binary records a rejection with the
+/// same labels.
 #[tokio::test]
 async fn test_vc_slashable_spans_record_op_name_and_outcome() {
+    let _metrics = SIGN_METRICS.read().await;
     let result_of = |observed: &Observed| observed.span.get("slashing_result").cloned();
     for facade in [Facade::Attestation, Facade::Block, Facade::BlockHeader] {
         let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
@@ -688,7 +815,82 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
     }
 }
 
-// ── W4-S3a: the shared classifier feeds a policy resolved under the lock ────
+/// Every test in this binary that signs holds this lock: for write when it
+/// reads exact deltas of the shared sign metrics, for read otherwise. Plain
+/// `cargo test` runs the tests of a binary in one process, so the metrics are
+/// shared.
+static SIGN_METRICS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// `[attestation tx holds, block tx holds, attestation signs]` recorded by the
+/// slashable hooks.
+fn hook_counts() -> [u64; 3] {
+    let tx_holds = |kind| {
+        RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS.with_label_values(&[kind]).get_sample_count()
+    };
+    [
+        tx_holds(tx_hold_kind::ATTESTATION),
+        tx_holds(tx_hold_kind::BLOCK),
+        RVC_SIGNER_ATTESTATION_SIGNS_TOTAL
+            .with_label_values(&[attestation_sign_status::SUCCESS])
+            .get(),
+    ]
+}
+
+/// Each slashable `ValidatorSigner` method passes its own hooks. A block
+/// header records a block tx hold and no attestation sign.
+///
+/// The deltas are exact under nextest and under `cargo test`: this test holds
+/// [`SIGN_METRICS`] for write, so no other sign runs in this process.
+#[tokio::test]
+async fn test_vc_slashable_facades_record_their_own_hooks() {
+    let _metrics = SIGN_METRICS.write().await;
+    for (facade, expected) in [
+        (Facade::Attestation, [1, 0, 1]),
+        (Facade::Block, [0, 1, 0]),
+        (Facade::BlockHeader, [0, 1, 0]),
+    ] {
+        let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
+        let service = SignerService::new(composite, common::open_db())
+            .with_enablement(common::always_allowed());
+        let before = hook_counts();
+        let (result, _) = facade.sign(&service, &pubkey, ELECTRA, 0, 1).await;
+        assert!(result.is_ok(), "{facade:?}: {result:?}");
+        let delta: Vec<u64> = hook_counts().iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(
+            delta, expected,
+            "{facade:?}: [attestation tx holds, block tx holds, attestation signs]"
+        );
+    }
+}
+
+/// The `version` label of an attestation comes from its target epoch. The slot
+/// and the source are in the Electra epoch before the Fulu target.
+#[tokio::test]
+async fn test_vc_attestation_fork_label_follows_the_target_epoch() {
+    let _metrics = SIGN_METRICS.read().await;
+    let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
+    let service = SignerService::new(composite, common::open_db())
+        .with_enablement(common::always_allowed())
+        .with_sign_backend(Arc::new(GloasRejectingSigner));
+    let data = AttestationData {
+        slot: (FULU - 1) * SLOTS_PER_EPOCH,
+        index: 0,
+        beacon_block_root: [0x01; 32],
+        source: Checkpoint { epoch: FULU - 1, root: [0x11; 32] },
+        target: Checkpoint { epoch: FULU, root: [0x22; 32] },
+    };
+    let before = rejections(rejection_sign_type::ATTESTATION_DATA, "fulu");
+    let result =
+        service.sign_attestation(&data, &pubkey, &fork_boundary_schedule(), &FACADE_GVR).await;
+    assert!(matches!(result, Err(SignerError::SigningFailed(_))), "{result:?}");
+    assert_eq!(
+        rejections(rejection_sign_type::ATTESTATION_DATA, "fulu") - before,
+        1,
+        "one rejection labelled with the fork of the target epoch"
+    );
+}
+
+// ── W4-S3a: the shared classifier feeds the policy at sign time ─────────────
 
 fn register_http_remote(composite: &CompositeSigner, pk: [u8; 48]) {
     let remote = remote_signer_client::RemoteSigner::new_for_tests(
@@ -721,8 +923,16 @@ fn retained_blocks(db: &SlashingDb, pubkey: &PublicKey) -> usize {
 /// appears under the lock, or later while the reserve is in its transaction,
 /// upgrades the policy to retain. The backend fails ambiguously, so discard
 /// would reconcile the reserved row and retain keeps it.
+///
+/// A policy resolved only before BLS also passes. Remotes are never removed,
+/// so the under-lock resolve is not observable on its own today. If a removal
+/// API is added, add a case for a dual-registered key that removes the remote
+/// after the under-lock resolve, while the reserve is parked in
+/// `block_next_eval`, and expects the row retained. (The pre-reserve barrier
+/// runs before that resolve, so a removal there makes both resolves discard.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_vc_backend_policy_resolves_under_the_lock_and_again_before_bls() {
+async fn test_vc_backend_policy_retains_for_a_remote_seen_before_bls() {
+    let _metrics = SIGN_METRICS.read().await;
     let schedule = make_fork_schedule();
     const GVR: Root = [0x7a; 32];
     let open = |composite: &Arc<CompositeSigner>, db: &Arc<SlashingDb>| {
