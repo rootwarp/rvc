@@ -8,7 +8,9 @@
 //! crypto = { workspace = true, features = ["test-utils"] }
 //! ```
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use eth_types::{ForkSchedule, Root};
 
@@ -127,4 +129,91 @@ pub fn create_test_keystore(
     std::fs::write(&path, keystore.to_json().expect("serialize test keystore"))
         .expect("write test keystore");
     TestKeystore { path, secret_key, keystore }
+}
+
+/// A `#[global_allocator]` for a test binary that counts each heap block that
+/// still holds a canary when it is freed or reallocated.
+///
+/// A [`zeroize::Zeroizing`] buffer is cleared before it is freed, so a read
+/// that keeps a secret only in such buffers frees no block that holds the
+/// secret. Install it in a test binary with one test, because the counters
+/// are process-global:
+///
+/// ```ignore
+/// #[global_allocator]
+/// static GLOBAL: crypto::test_utils::CanaryScan = crypto::test_utils::CanaryScan;
+/// ```
+pub struct CanaryScan;
+
+static CANARY_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+/// Zero when the scan is not armed.
+static CANARY_LEN: AtomicUsize = AtomicUsize::new(0);
+static CANARY_COPIES: AtomicUsize = AtomicUsize::new(0);
+
+impl CanaryScan {
+    /// # Safety
+    ///
+    /// `ptr` must point to a live heap block of `len` bytes.
+    #[allow(unsafe_code)]
+    unsafe fn count_if_holds_canary(ptr: *const u8, len: usize) {
+        let canary_len = CANARY_LEN.load(Ordering::SeqCst);
+        if canary_len == 0 || len < canary_len {
+            return;
+        }
+        // SAFETY: `arm_canary` stores a `&'static [u8]` of `canary_len` bytes.
+        let canary =
+            unsafe { std::slice::from_raw_parts(CANARY_PTR.load(Ordering::SeqCst), canary_len) };
+        // Volatile, so that the compiler cannot assume the bytes of a block
+        // that is about to be freed.
+        let holds = (0..=len - canary_len).any(|start| {
+            canary.iter().enumerate().all(|(i, &b)| {
+                // SAFETY: `start + i < len`, inside the live block.
+                unsafe { std::ptr::read_volatile(ptr.add(start + i)) == b }
+            })
+        });
+        if holds {
+            CANARY_COPIES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+// SAFETY: each method forwards to `System` with the same arguments. The scan
+// only reads a block before `System` frees or moves it.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CanaryScan {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe {
+            Self::count_if_holds_canary(ptr, layout.size());
+            System.dealloc(ptr, layout);
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe {
+            Self::count_if_holds_canary(ptr, layout.size());
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+}
+
+/// Runs `run` with the [`CanaryScan`] armed for `canary`, and returns the
+/// number of heap blocks that held `canary` when they were freed or
+/// reallocated. The count is zero if the binary does not install
+/// [`CanaryScan`].
+pub fn canary_copies_freed_by(canary: &'static [u8], run: impl FnOnce()) -> usize {
+    assert!(!canary.is_empty(), "the canary must not be empty");
+    CANARY_COPIES.store(0, Ordering::SeqCst);
+    CANARY_PTR.store(canary.as_ptr().cast_mut(), Ordering::SeqCst);
+    CANARY_LEN.store(canary.len(), Ordering::SeqCst);
+    run();
+    CANARY_LEN.store(0, Ordering::SeqCst);
+    CANARY_COPIES.load(Ordering::SeqCst)
 }

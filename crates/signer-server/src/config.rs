@@ -746,9 +746,16 @@ pub fn load_serve_password(
             "password source is required: set --password-file or [signer].password_file".into()
         );
     };
-    let content = std::fs::read_to_string(file)
-        .map_err(|e| format!("failed to read password file {}: {}", file.display(), e))?;
-    Ok(Zeroizing::new(content.trim_end_matches('\n').to_string()))
+    read_password_file(file)
+        .map_err(|e| format!("failed to read password file {}: {}", file.display(), e).into())
+}
+
+/// Reads a signer password file and removes its trailing `\n` characters.
+///
+/// The password is kept only in [`Zeroizing`] buffers, see
+/// [`crypto::read_password_file`].
+pub fn read_password_file(path: &Path) -> std::io::Result<Zeroizing<String>> {
+    crypto::read_password_file(path, |text| text.trim_end_matches('\n'))
 }
 
 #[cfg(test)]
@@ -1323,6 +1330,36 @@ dry_run = true
         let password = load_serve_password(&resolved).unwrap();
         // Trailing newline is trimmed (same behavior as pre-RF1-10).
         assert_eq!(password.as_str(), "s3cret");
+    }
+
+    #[test]
+    fn test_read_password_file_removes_only_trailing_newlines() {
+        let mut f = NamedTempFile::new().unwrap();
+        f.write_all(b" s3cret\r\n\n").unwrap();
+
+        let password = read_password_file(f.path()).unwrap();
+
+        assert_eq!(password.as_str(), " s3cret\r");
+    }
+
+    #[test]
+    fn test_unreadable_password_file_error_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-password");
+        let cli = ServeArgs {
+            keystore_dir: Some(PathBuf::from("/ks")),
+            password_file: Some(path.clone()),
+            ..empty_cli()
+        };
+        let resolved = merge_with_cli(SignerConfig::default(), &cli).unwrap();
+
+        let err = load_serve_password(&resolved).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with(&format!("failed to read password file {}: ", path.display())),
+            "got: {err}"
+        );
     }
 
     #[test]
