@@ -44,12 +44,18 @@ pub fn resolve_password(password_file: Option<&Path>) -> Result<Zeroizing<String
 /// Resolves an existing keystore's password from a file or one interactive
 /// prompt. No minimum length applies: EIP-2335 sets none for decryption.
 pub fn resolve_existing_password(password_file: Option<&Path>) -> Result<Zeroizing<String>> {
+    existing_password_from(password_file, || {
+        rpassword::prompt_password_stderr("Enter keystore password: ")
+    })
+}
+
+fn existing_password_from(
+    password_file: Option<&Path>,
+    prompt: impl FnOnce() -> std::io::Result<String>,
+) -> Result<Zeroizing<String>> {
     match password_file {
         Some(path) => read_password_text(path),
-        None => Ok(Zeroizing::new(
-            rpassword::prompt_password_stderr("Enter keystore password: ")
-                .context("Failed to read password")?,
-        )),
+        None => Ok(Zeroizing::new(prompt().context("Failed to read password")?)),
     }
 }
 
@@ -75,7 +81,7 @@ pub fn validate_password(password: &str) -> Result<()> {
     let processed_len = crypto::process_password(password).len();
     if processed_len < MIN_PASSWORD_LENGTH {
         bail!(
-            "Password too short after EIP-2335 processing: minimum {} characters, got {}",
+            "Password too short after EIP-2335 processing: minimum {} bytes, got {}",
             MIN_PASSWORD_LENGTH,
             processed_len
         );
@@ -155,7 +161,7 @@ mod tests {
     #[test]
     fn test_validate_password_error_message() {
         let err = validate_password("short").unwrap_err();
-        assert!(err.to_string().contains("minimum 8 characters"));
+        assert!(err.to_string().contains("minimum 8 bytes"));
         assert!(err.to_string().contains("got 5"));
     }
 
@@ -166,7 +172,7 @@ mod tests {
         let err = validate_password(password).expect_err("5 bytes after processing");
         assert_eq!(
             err.to_string(),
-            "Password too short after EIP-2335 processing: minimum 8 characters, got 5"
+            "Password too short after EIP-2335 processing: minimum 8 bytes, got 5"
         );
         let fullwidth = "\u{FF50}\u{FF41}\u{FF53}\u{FF53}";
         assert_eq!(fullwidth.len(), 12);
@@ -333,6 +339,24 @@ mod tests {
 
         let result = resolve_password(Some(&path));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_existing_password_from_the_prompt_has_no_minimum() {
+        let password = existing_password_from(None, || Ok("abc".to_string()))
+            .expect("an existing password has no minimum");
+        assert_eq!(*password, "abc");
+    }
+
+    #[test]
+    fn an_existing_password_file_is_read_without_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("password.txt");
+        std::fs::write(&path, "abc\r\n").unwrap();
+
+        let password =
+            existing_password_from(Some(&path), || panic!("the prompt must not run")).unwrap();
+        assert_eq!(*password, "abc");
     }
 
     #[test]

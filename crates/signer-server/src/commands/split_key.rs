@@ -158,6 +158,11 @@ fn validate_args(args: &SplitKeyArgs) -> Result<(), SplitKeyError> {
             args.threshold, args.shares
         )));
     }
+    if crypto::process_password(&args.output_password).is_empty() {
+        return Err(SplitKeyError::Validation(
+            "output password is empty after EIP-2335 processing".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -209,6 +214,49 @@ mod tests {
         };
         let err = validate_args(&args).unwrap_err();
         assert!(matches!(err, SplitKeyError::Validation(_)));
+    }
+
+    #[test]
+    fn an_output_password_empty_after_processing_is_refused_before_the_split() {
+        let tmp = TempDir::new().unwrap();
+        let output_dir = tmp.path().join("shares");
+        for (label, output_password) in [
+            ("empty", ""),
+            ("LF", "\n"),
+            ("CR LF TAB", "\r\n\t"),
+            ("C0 SOH", "\u{1}"),
+            ("DEL", "\u{7f}"),
+            ("C1 PAD", "\u{80}"),
+        ] {
+            let args = SplitKeyArgs {
+                keystore: tmp.path().join("missing.json"),
+                password: Zeroizing::new("pw".to_string()),
+                threshold: 2,
+                shares: 3,
+                output_dir: output_dir.clone(),
+                output_password: Zeroizing::new(output_password.to_string()),
+            };
+            let err = execute(args).expect_err(label);
+            assert_eq!(
+                err.to_string(),
+                "validation error: output password is empty after EIP-2335 processing",
+                "{label}"
+            );
+        }
+        assert!(!output_dir.exists());
+    }
+
+    #[test]
+    fn an_output_password_of_one_space_is_accepted() {
+        let args = SplitKeyArgs {
+            keystore: PathBuf::from("/tmp/ks.json"),
+            password: Zeroizing::new("pw".to_string()),
+            threshold: 2,
+            shares: 3,
+            output_dir: PathBuf::from("/tmp/out"),
+            output_password: Zeroizing::new(" ".to_string()),
+        };
+        validate_args(&args).expect("a space is not empty after EIP-2335 processing");
     }
 
     #[test]

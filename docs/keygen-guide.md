@@ -22,7 +22,7 @@ rvc-keygen new-mnemonic \
   --withdrawal-address 0xYOUR_EXECUTION_ADDRESS
 ```
 
-You will be prompted to create a keystore password (minimum 8 characters after EIP-2335 processing, see [Keystore passwords](#keystore-passwords); entered twice for confirmation). The tool then:
+You will be prompted to create a keystore password (minimum 8 bytes after EIP-2335 processing, see [Keystore passwords](#keystore-passwords); entered twice for confirmation). The tool then:
 
 1. Generates a 24-word BIP-39 mnemonic and displays it
 2. Derives the signing key at path `m/12381/3600/0/0/0`
@@ -99,9 +99,26 @@ rm /tmp/pw.txt
 
 ### Keystore passwords
 
-rvc processes every keystore password as EIP-2335 requires before key derivation: NFKD normalisation, then removal of the C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F) control characters. So `pass` and `pass\r\n` open the same keystore, as do a precomposed and a decomposed `é`, and keystores from other EIP-2335 tools open with the password as typed. The 8-character minimum applies to the processed password and counts UTF-8 bytes. A password that is empty after processing cannot encrypt a keystore. No command accepts a password that is not valid UTF-8.
+rvc processes every keystore password as EIP-2335 requires before key derivation: NFKD normalisation, then removal of the C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F) control characters. So `pass` and `pass\r\n` open the same keystore, as do a precomposed and a decomposed `é`, and keystores from other EIP-2335 tools open with the password as typed, after the source of the password removes the characters that the list below gives. The 8-byte minimum of `new-mnemonic` and `existing-mnemonic` applies to the processed password. A non-ASCII character can be more than one byte, so a password of fewer than 8 characters can pass: `ééé` is 9 bytes after processing. `exit` applies no minimum, so it opens a keystore that another tool wrote with a shorter password. A password that is empty after processing cannot encrypt a keystore. No command accepts a password that is not valid UTF-8.
 
-A keystore that an earlier rvc wrote with a password that processing changes (a non-ASCII or control character) still opens: when the processed password fails, rvc tries the unprocessed bytes once and, if they open it, logs a warning naming the keystore (truncated pubkey, or uuid) and asking you to re-encrypt it with the same password. If that password is empty after processing, or below the minimum, choose a new password and update the password source of rvc. Each open through the unprocessed bytes costs two key derivations, and so does a wrong password that processing changes.
+Before processing, each password source removes these characters:
+
+- `rvc --password-file` (also for `rvc voluntary-exit` and `rvc prepare-exit`) and the `<id>-password` secret of the GCP secret provider: the whitespace at the start and at the end, for example a space, a tab or U+00A0.
+- `rvc-keygen --password-file`: the LF characters at the end, then the CR characters at the end. The prompt removes nothing.
+- `rvc-signer --password-file` and `--output-password-file`: the LF characters at the end. `--password` and `--output-password` remove nothing.
+- The Keymanager API import and its secret files in `.rvc.keymanager-secrets`: nothing.
+
+Processing removes the control characters, so a CR, an LF or a tab at the end makes no difference. A space or a U+00A0 at the start or at the end does: one source removes it and another keeps it. Do not start or end a password with whitespace.
+
+A keystore that an earlier rvc wrote with a password that processing changes (a non-ASCII or control character) still opens: when the processed password fails the checksum, rvc tries the unprocessed bytes once and, if they open it, logs a warning naming the keystore (truncated pubkey, or uuid) and asking you to re-encrypt it with the same password. If that password is empty after processing, or below the minimum, choose a new password and update the password source of rvc. Each open through the unprocessed bytes costs two key derivations, also at each start of rvc, and so does a wrong password that processing changes.
+
+rvc has no command that re-encrypts a keystore. If you have the mnemonic, write the keystore again:
+
+1. Run `rvc-keygen existing-mnemonic` with the mnemonic, the same `--mnemonic-passphrase` if you used one, `--start-index` set to the index `i` of the keystore's `path` `m/12381/3600/i/0/0`, `--num-validators 1`, and the same password. Use an empty `--output-dir`.
+2. Make sure that the `pubkey` of the new keystore is the `pubkey` of the old keystore.
+3. Stop rvc, replace the old keystore file with the new one, and start rvc. The warning does not occur again.
+
+Without the mnemonic, or for a DVT key share, keep the keystore. It opens, but costs two key derivations at each start.
 
 ### PBKDF2 encryption
 
@@ -251,7 +268,7 @@ curl -X POST http://localhost:7500/eth/v1/keystores \
 - All keystore files are written with `0600` permissions (owner read/write only)
 - Mnemonic input uses `rpassword` (no terminal echo)
 - Secret keys and seeds are wrapped in `Zeroizing<>` and cleared from memory on drop
-- Keystore password must be at least 8 characters after EIP-2335 processing (NFKD, control characters removed; counted in UTF-8 bytes)
+- Keystore password must be at least 8 UTF-8 bytes after EIP-2335 processing (NFKD, control characters removed)
 - Scrypt (default) uses n=262144, r=8, p=1 for strong brute-force resistance
 - The mnemonic is displayed **once** -- store it offline in a secure location
 

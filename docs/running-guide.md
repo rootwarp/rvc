@@ -345,6 +345,9 @@ graffiti was set at the claim (setter ownership is deferred to W4-C4).
 
 One entry per line. Comments (`#`) and blank lines are ignored, and a leading
 `0x` prefix on a pubkey is stripped automatically.
+rvc removes the whitespace at the start and at the end of each password. Do not
+start or end a password with a space. See "Keystore passwords" in
+`docs/keygen-guide.md`.
 
 ```
 # Comments start with #

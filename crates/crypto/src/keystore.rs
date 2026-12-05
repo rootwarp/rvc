@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use zeroize::Zeroizing;
 
-use super::bls::SecretKey;
+use super::bls::{SecretKey, PUBLIC_KEY_BYTES_LEN};
 use super::error::KeystoreError;
 
 type Aes128Ctr = ctr::Ctr64BE<aes::Aes128>;
@@ -238,6 +238,18 @@ pub fn kdf_working_set_bytes(keystore: &Keystore) -> u64 {
 /// [`Keystore::encrypt`] and [`Keystore::decrypt`] apply it themselves, so
 /// callers pass the password as typed.
 ///
+/// Processing is not idempotent in general: a removed control code can leave
+/// combining marks out of canonical order (`a U+0315 LF U+0300` gives
+/// `a U+0315 U+0300`, and a second pass gives `a U+0300 U+0315`). A password
+/// that is already NFKD-normalised and has no C0, DEL or C1 control code, such
+/// as the EIP-2335 test vector's, is a fixed point.
+///
+/// The result is sized up front and never reallocates. Its derived `Debug`
+/// prints the password, so do not format it with `{:?}`. NFKD runs twice, to
+/// size and to fill. On each pass, `unicode-normalization` keeps pending code
+/// points in an internal buffer that moves to the heap after four (U+FDFA
+/// decomposes to 18) and is not zeroized.
+///
 /// # Examples
 ///
 /// ```
@@ -308,18 +320,28 @@ impl Keystore {
         match self.decrypt_with(processed.as_bytes()) {
             Err(KeystoreError::ChecksumMismatch) if processed.as_bytes() != password => {
                 let secret_key = self.decrypt_with(password)?;
-                let keystore = match &self.pubkey {
-                    Some(pubkey) => TruncatedPubkey::new(pubkey).to_string(),
-                    None => self.uuid.to_string(),
-                };
                 warn!(
-                    keystore = %keystore,
+                    keystore = %self.log_name(),
                     "Keystore opened with its unprocessed password bytes, not the EIP-2335 \
                      processed password; re-encrypt this keystore with the same password"
                 );
                 Ok(secret_key)
             }
             result => result,
+        }
+    }
+
+    /// The keystore's `pubkey` field, truncated, when it is 96 hex characters
+    /// with an optional `0x`; otherwise its `uuid`. The field is not validated
+    /// before decryption, so no other value of it reaches a log line.
+    fn log_name(&self) -> String {
+        let is_pubkey_hex = |field: &str| {
+            let hex = field.strip_prefix("0x").unwrap_or(field);
+            hex.len() == 2 * PUBLIC_KEY_BYTES_LEN && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        match &self.pubkey {
+            Some(pubkey) if is_pubkey_hex(pubkey) => TruncatedPubkey::new(pubkey).to_string(),
+            _ => self.uuid.to_string(),
         }
     }
 
@@ -2187,6 +2209,16 @@ mod tests {
         assert_eq!(process_password(RAW_BYTES_PASSWORD).as_str(), RAW_BYTES_PASSWORD_NFKD);
         assert_eq!(process_password("a\u{315}\n\u{300}").as_str(), "a\u{315}\u{300}");
         assert_eq!(process_password("pass\r\n").capacity(), 4);
+        assert_eq!(
+            process_password(std::str::from_utf8(EIP2335_PASSWORD).expect("UTF-8")).as_bytes(),
+            EIP2335_PASSWORD
+        );
+        let once = process_password("a\u{315}\n\u{300}");
+        assert_eq!(process_password(&once).as_str(), "a\u{300}\u{315}");
+        for (label, kept) in [("ZWSP", "a\u{200B}b"), ("LSEP", "a\u{2028}b"), ("BOM", "a\u{FEFF}b")]
+        {
+            assert_eq!(process_password(kept).as_str(), kept, "{label}");
+        }
 
         let printable_ascii: String = (' '..='~').collect();
         assert_eq!(process_password(&printable_ascii).as_str(), printable_ascii);
@@ -2233,6 +2265,7 @@ mod tests {
     }
 
     #[test]
+    #[tracing_test::traced_test]
     fn a_pass_keystore_opens_with_control_and_normalisation_variants() {
         let secret = eip2335_secret();
         let pass = cheap_keystore(&secret, b"pass");
@@ -2247,6 +2280,7 @@ mod tests {
         let decomposed = cheap_keystore(&secret, "cafe\u{301}".as_bytes());
         let opened = decomposed.decrypt("caf\u{e9}".as_bytes()).expect("precomposed opens");
         assert_eq!(opened.to_bytes(), secret.to_bytes());
+        logs_assert(no_reencrypt_warn);
     }
 
     #[test]
@@ -2271,6 +2305,49 @@ mod tests {
     }
 
     #[test]
+    #[tracing_test::traced_test]
+    fn a_raw_bytes_keystore_with_a_forged_pubkey_names_its_uuid_in_the_warn() {
+        let mut keystore = Keystore::from_json(RAW_BYTES_PASSWORD_KEYSTORE).expect("fixture");
+        keystore.pubkey = Some("\nFORGED".to_string());
+        keystore.decrypt(RAW_BYTES_PASSWORD.as_bytes()).expect("fallback opens");
+        logs_assert(|lines| one_reencrypt_warn_naming(lines, RAW_BYTES_PASSWORD_UUID));
+        assert!(!logs_contain("FORGED"));
+    }
+
+    #[test]
+    fn the_warn_names_the_pubkey_only_when_it_is_96_hex_characters() {
+        let mut keystore = Keystore::from_json(RAW_BYTES_PASSWORD_KEYSTORE).expect("fixture");
+        let pubkey = keystore.pubkey.clone().expect("fixture pubkey");
+        assert_eq!(pubkey.len(), 96);
+        let cases = [
+            ("bare", pubkey.clone(), EIP2335_PUBKEY_TRUNCATED),
+            ("0x prefix", format!("0x{pubkey}"), EIP2335_PUBKEY_TRUNCATED),
+            ("95 hex", pubkey[1..].to_string(), RAW_BYTES_PASSWORD_UUID),
+            ("97 hex", format!("{pubkey}0"), RAW_BYTES_PASSWORD_UUID),
+            ("double 0x", format!("0x0x{pubkey}"), RAW_BYTES_PASSWORD_UUID),
+            ("not hex", format!("{}g", &pubkey[1..]), RAW_BYTES_PASSWORD_UUID),
+            ("short", "abcd".to_string(), RAW_BYTES_PASSWORD_UUID),
+        ];
+        for (label, field, expected) in cases {
+            keystore.pubkey = Some(field);
+            assert_eq!(keystore.log_name(), expected, "{label}");
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_raw_retry_error_after_its_checksum_passes_is_returned_without_warn() {
+        let mut keystore = Keystore::from_json(RAW_BYTES_PASSWORD_KEYSTORE).expect("fixture");
+        keystore.crypto.cipher.params.iv = "00".to_string();
+        let result = keystore.decrypt(RAW_BYTES_PASSWORD.as_bytes());
+        assert!(
+            matches!(result, Err(KeystoreError::InvalidIvLength { expected: IV_LEN, actual: 1 })),
+            "{result:?}"
+        );
+        logs_assert(no_reencrypt_warn);
+    }
+
+    #[test]
     fn encrypt_rejects_non_utf8_and_empty_after_processing() {
         let secret = eip2335_secret();
         for (label, password, reason) in [
@@ -2290,6 +2367,18 @@ mod tests {
 
         let pass = cheap_keystore(&secret, b"pass");
         assert!(matches!(pass.decrypt(b"wrong"), Err(KeystoreError::ChecksumMismatch)));
+
+        let space = Keystore::encrypt(
+            &secret,
+            b" ",
+            "m/12381/3600/0/0/0",
+            EncryptionKdf::scrypt_cheap_for_tests(),
+        )
+        .expect("encrypt accepts a password of one space");
+        assert_eq!(
+            space.decrypt(b" ").expect("a space is a password").to_bytes(),
+            secret.to_bytes()
+        );
     }
 
     #[test]
