@@ -214,8 +214,8 @@ the signed exit to the beacon node after `--confirm`.
 
 - `--network` defaults to `mainnet`.
 - The command refuses when the beacon node's genesis validators root does not match the local root.
-- On a named network it refuses when the beacon node's Capella fork version does not match the preset. Custom networks are not checked against a preset.
-- It refuses an explicit `--epoch` before the Capella fork epoch, and every explicit epoch when Capella is unscheduled (`u64::MAX`).
+- On a named network it refuses when the beacon node's Capella epoch or fork version does not match the preset. Custom networks are not checked against a preset.
+- It refuses an explicit `--epoch` before the Capella fork epoch, and every explicit epoch when Capella is unscheduled (`u64::MAX`). On a named network it also refuses when the local clock is before Capella.
 
 ## Configuration File
 

@@ -140,7 +140,7 @@ Two-source Gloas schedule reconciliation (D12) is a separate fail-closed gate wi
 | CLI / config knob | `crates/rvc-config/src/sections/safety.rs` | 79–84 | `--allow-unsupported-fork`. Testnets / experimental forks only. |
 | Fail-closed integration test | `bin/rvc/tests/integration_test.rs` | 584 | Head `0xdeadbeef` → exit 13. |
 | `StartupError::ForkScheduleMismatch` | `crates/rvc/src/startup.rs` | 45–46, 67–80 | Names `rvc-config` and `/eth/v1/config/spec` plus both epoch and version values. |
-| Two-source Gloas apply (no opt-out) | `crates/rvc/src/bootstrap/services.rs` | 157–163 | After `build_fork_schedule`, before SEC-9. Not routed through `apply_fork_compatibility_result`. |
+| Two-source Gloas apply (no opt-out) | `crates/rvc/src/bootstrap/services.rs` | 157–163 | After `build_agreed_fork_schedule`, before SEC-9. Not routed through `apply_fork_compatibility_result`. |
 
 ---
 

@@ -84,7 +84,12 @@ impl VoluntaryExitManager for VoluntaryExitManagerAdapter {
         // A clock-derived epoch is not checked: a pre-Capella devnet can still exit.
         if let Some(explicit) = epoch {
             let capella_fork_epoch = self.fork_schedule.capella_fork_epoch;
-            if capella_fork_epoch == u64::MAX || explicit < capella_fork_epoch {
+            if capella_fork_epoch == u64::MAX {
+                return Err(ApiError::BadRequest(format!(
+                    "Capella is not scheduled on this chain, so it accepts no exit for epoch {explicit}"
+                )));
+            }
+            if explicit < capella_fork_epoch {
                 return Err(ApiError::BadRequest(format!(
                     "exit epoch {explicit} is before the Capella fork epoch {capella_fork_epoch}"
                 )));

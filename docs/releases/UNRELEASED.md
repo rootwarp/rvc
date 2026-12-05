@@ -549,6 +549,10 @@ When a beacon node moves to a different chain, the log now names the genesis fie
 
 If an import of a remote key finished during `DELETE /eth/v1/keystores` for the same key, the DELETE could put the remote key on the deletion denylist and stop its enable task. Now the DELETE refuses such a key, as it does for each other remote key.
 
+## Voluntary exit: the beacon node cannot change the fork version of a named network
+
+`rvc voluntary-exit` and `rvc prepare-exit` now also compare the Capella epoch of the beacon node with the preset of the network (#902). Before, a beacon node with a later epoch could get an exit that the chain refuses. On a named network, the commands also refuse if the local clock is before Capella. Custom networks do not change.
+
 ## Sync committee: messages sign the new block when the beacon node answers 404 after its head event
 
 Lighthouse can answer 404 for the root of a new block for a few milliseconds after it sends the head event of that block. rvc then signed the parent block, and the message did not count for the head. On a local test chain, less than half of the sync committee messages were included. Now rvc retries the lookup for up to 300 ms after the first 404. Skipped slots do not change (#1107).

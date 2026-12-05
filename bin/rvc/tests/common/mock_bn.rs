@@ -171,7 +171,7 @@ impl MockBn {
     }
 
     async fn received(&self) -> Vec<wiremock::Request> {
-        self.server.received_requests().await.unwrap_or_default()
+        self.server.received_requests().await.expect("request recording is on")
     }
 
     async fn mount_endpoints(&self) {

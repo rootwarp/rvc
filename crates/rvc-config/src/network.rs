@@ -54,6 +54,11 @@ impl Network {
         self.preset().map(|p| p.capella_fork_version)
     }
 
+    /// Capella fork epoch for named networks. `Custom` has none.
+    pub fn capella_fork_epoch(&self) -> Option<Epoch> {
+        self.preset().map(|p| p.capella_fork_epoch)
+    }
+
     /// Epoch and version of each fork from Phase0 to Fulu. `Custom` has none.
     pub fn forks(&self) -> Option<[(ForkName, Epoch, Version); 7]> {
         self.preset().map(NetworkPreset::forks)

@@ -2,14 +2,17 @@
 //!
 //! Before the confirm gate, keystore decrypt, or slashing DB open, the path
 //! checks the beacon node's genesis validators root and, on a named network,
-//! its Capella fork version. An explicit epoch before Capella is refused.
+//! its Capella fork. An exit on a named network thus always has the Capella
+//! version of the preset. An explicit epoch before Capella is refused.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use beacon::{BeaconClient, BeaconClientConfig};
 use crypto::KeyManager;
+use eth_types::canonical::gvr_hex::parse_gvr_hex;
 use eth_types::{SignedVoluntaryExit, VoluntaryExit, SLOTS_PER_EPOCH};
 use rvc::config::{Config, ServiceBuilder};
 use signer::{SignerService, ValidatorSigner};
@@ -91,11 +94,11 @@ pub fn require_exit_confirm(
 
 /// Epoch from genesis and the beacon node's slot duration.
 ///
-/// Reads `/eth/v1/config/spec`. A missing, zero, or conflicting duration is an
-/// error. The 12 s constant is not a fallback. `now_unix_secs` is the clock;
+/// `spec` is the body of `/eth/v1/config/spec`. A missing, zero, or conflicting
+/// duration is an error. The 12 s constant is not a fallback. `now_unix_secs` is the clock;
 /// production passes [`system_now_unix_secs`] and only from the no-`--epoch` branch.
-async fn default_exit_epoch(
-    beacon_client: &BeaconClient,
+fn default_exit_epoch(
+    spec: &HashMap<String, serde_json::Value>,
     genesis_time: u64,
     network: rvc::config::Network,
     now_unix_secs: u64,
@@ -103,13 +106,9 @@ async fn default_exit_epoch(
     // One beacon URL. The daemon cross-checks every configured BN at startup;
     // this path still fail-closes on the bound, a key conflict, SLOTS_PER_EPOCH,
     // a named-network duration preset, and a named-network genesis preset.
-    let spec = beacon_client
-        .get_config_spec()
-        .await
-        .context("Failed to read slot duration from beacon node spec")?;
-    let slot_duration_ms = beacon::parse_slot_duration_ms(&spec.data)
+    let slot_duration_ms = beacon::parse_slot_duration_ms(spec)
         .map_err(|e| anyhow::anyhow!("failed to parse slot duration from beacon node spec: {e}"))?;
-    let slots_per_epoch = beacon::parse_slots_per_epoch(&spec.data).map_err(|e| {
+    let slots_per_epoch = beacon::parse_slots_per_epoch(spec).map_err(|e| {
         anyhow::anyhow!("failed to parse SLOTS_PER_EPOCH from beacon node spec: {e}")
     })?;
     let expected_slots = network.slots_per_epoch();
@@ -179,10 +178,13 @@ pub(crate) enum ExitPreflightError {
         "genesis validators root mismatch: local {local} != beacon {beacon} (root source: {root_source}; pass --network or --genesis-validators-root)"
     )]
     GenesisValidatorsRootMismatch { local: String, beacon: String, root_source: String },
-    /// Named-network Capella fork version does not match the beacon node.
-    #[error("Capella fork version mismatch for {network}: preset {preset} != beacon {beacon}")]
-    CapellaForkVersionMismatch { network: rvc::config::Network, preset: String, beacon: String },
-    /// Explicit exit epoch is before Capella, or Capella is unscheduled (`u64::MAX`).
+    /// Named-network Capella epoch or fork version does not match the beacon node.
+    #[error("Capella fork mismatch for {network}: preset {preset} != beacon {beacon}")]
+    CapellaForkMismatch { network: rvc::config::Network, preset: String, beacon: String },
+    /// The beacon node of a custom network has no Capella epoch (`u64::MAX`).
+    #[error("Capella is not scheduled on this chain, so it accepts no exit for epoch {epoch}")]
+    CapellaNotScheduled { epoch: u64 },
+    /// The exit epoch is before Capella.
     #[error(
         "exit epoch {epoch} is before the Capella fork epoch {capella_fork_epoch}; EIP-7044 exits are valid from Capella onward"
     )]
@@ -193,8 +195,19 @@ fn root_hex(root: &eth_types::Root) -> String {
     format!("0x{}", hex::encode(root))
 }
 
-fn version_hex(version: &[u8; 4]) -> String {
-    format!("0x{}", hex::encode(version))
+fn fork_text(epoch: u64, version: [u8; 4]) -> String {
+    format!("0x{} at epoch {epoch}", hex::encode(version))
+}
+
+/// Root of a beacon node for an error. Text that is not a root is quoted, and cut if it is long.
+fn beacon_root_text(text: &str) -> String {
+    if let Ok(root) = parse_gvr_hex(text) {
+        return root_hex(&root);
+    }
+    match text.char_indices().nth(80) {
+        Some((end, _)) => format!("{:?} (cut)", &text[..end]),
+        None => format!("{text:?}"),
+    }
 }
 
 /// Where the local genesis validators root came from.
@@ -257,11 +270,11 @@ async fn build_signed_exit_at(
         BeaconClient::new(beacon_config).context("Failed to create beacon client")?;
     let genesis =
         beacon_client.get_genesis().await.context("Failed to get genesis info from beacon node")?;
-    let local_root_hex = root_hex(&local_root);
-    if !beacon::hex_ids_equal(&local_root_hex, &genesis.data.genesis_validators_root) {
+    let beacon_root = &genesis.data.genesis_validators_root;
+    if !parse_gvr_hex(beacon_root).is_ok_and(|root| root == local_root) {
         return Err(ExitPreflightError::GenesisValidatorsRootMismatch {
-            local: local_root_hex,
-            beacon: genesis.data.genesis_validators_root,
+            local: root_hex(&local_root),
+            beacon: beacon_root_text(beacon_root),
             root_source,
         }
         .into());
@@ -287,45 +300,47 @@ async fn build_signed_exit_at(
 
     info!(validator_index, pubkey = %pubkey_with_prefix, "Resolved validator index");
 
-    // 5. Explicit epoch, or the clock plus the genesis time already fetched.
-    // The spec read stays inside `default_exit_epoch`, which runs only here.
-    let epoch = match args.epoch {
-        Some(epoch) => epoch,
-        None => {
-            let genesis_time: u64 =
-                genesis.data.genesis_time.parse().context("Failed to parse genesis time")?;
-            default_exit_epoch(&beacon_client, genesis_time, network, now()?).await?
-        }
-    };
-
-    // 6. Fork schedule, then the named-network Capella version check.
-    // Custom keeps the beacon node's version.
-    let fork_schedule = builder
-        .build_fork_schedule(&beacon_client)
+    // 5. One spec read for the fork schedule and the default epoch. A custom
+    // network keeps the Capella fork of the beacon node.
+    let spec = beacon_client
+        .get_config_spec()
         .await
-        .context("Failed to fetch fork schedule")?;
-    if let Some(preset) = network.capella_fork_version() {
-        if fork_schedule.capella_fork_version != preset {
-            return Err(ExitPreflightError::CapellaForkVersionMismatch {
+        .context("Failed to read the spec of the beacon node")?;
+    let fork_schedule = beacon::parse_fork_schedule(&spec.data)
+        .context("Failed to parse the fork schedule of the beacon node")?;
+    let capella_fork_epoch = fork_schedule.capella_fork_epoch;
+    if let (Some(epoch), Some(version)) =
+        (network.capella_fork_epoch(), network.capella_fork_version())
+    {
+        if (capella_fork_epoch, fork_schedule.capella_fork_version) != (epoch, version) {
+            return Err(ExitPreflightError::CapellaForkMismatch {
                 network,
-                preset: version_hex(&preset),
-                beacon: version_hex(&fork_schedule.capella_fork_version),
+                preset: fork_text(epoch, version),
+                beacon: fork_text(capella_fork_epoch, fork_schedule.capella_fork_version),
             }
             .into());
         }
     }
 
-    // 7. Explicit epochs before Capella are refused. Unscheduled Capella
-    // (`u64::MAX`) refuses every explicit epoch, including `u64::MAX`.
-    // A clock-derived epoch is not checked.
-    if let Some(explicit) = args.epoch {
-        let capella_fork_epoch = fork_schedule.capella_fork_epoch;
-        if capella_fork_epoch == u64::MAX || explicit < capella_fork_epoch {
-            return Err(ExitPreflightError::PreCapellaEpoch {
-                epoch: explicit,
-                capella_fork_epoch,
-            }
-            .into());
+    // 6. Explicit epoch, or the clock plus the genesis time already fetched.
+    let epoch = match args.epoch {
+        Some(epoch) => epoch,
+        None => {
+            let genesis_time: u64 =
+                genesis.data.genesis_time.parse().context("Failed to parse genesis time")?;
+            default_exit_epoch(&spec.data, genesis_time, network, now()?)?
+        }
+    };
+
+    // 7. An epoch before Capella is refused, because the beacon node sets the
+    // fork version that signs it. Only a clock-derived epoch on a custom network
+    // is not checked: a pre-Capella devnet can still exit.
+    if args.epoch.is_some() || !matches!(network, rvc::config::Network::Custom) {
+        if capella_fork_epoch == u64::MAX {
+            return Err(ExitPreflightError::CapellaNotScheduled { epoch }.into());
+        }
+        if epoch < capella_fork_epoch {
+            return Err(ExitPreflightError::PreCapellaEpoch { epoch, capella_fork_epoch }.into());
         }
     }
 
@@ -461,35 +476,8 @@ mod tests {
         assert!(err.to_string().contains("outside"), "{err}");
     }
 
-    async fn mock_client(
-        spec: serde_json::Value,
-        genesis_time: u64,
-    ) -> (BeaconClient, wiremock::MockServer) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/beacon/genesis"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "genesis_time": genesis_time.to_string(),
-                    "genesis_validators_root": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "genesis_fork_version": "0x00000000"
-                }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/config/spec"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": spec })),
-            )
-            .mount(&server)
-            .await;
-        let client = BeaconClient::new(beacon::BeaconClientConfig::new(server.uri()))
-            .expect("beacon client");
-        (client, server)
+    fn spec(value: serde_json::Value) -> HashMap<String, serde_json::Value> {
+        serde_json::from_value(value).expect("spec")
     }
 
     /// Fixed genesis. The clock sits in the middle of epoch 10 at 6 s slots
@@ -497,89 +485,59 @@ mod tests {
     const GENESIS: u64 = 1_700_000_000;
     const EPOCH_TEN_AT_SIX_SECONDS: u64 = GENESIS + 10 * 192 + 96;
 
-    #[tokio::test]
-    async fn test_cli_default_exit_epoch_uses_bn_slot_duration() {
-        let (client, _server) = mock_client(
-            serde_json::json!({ "SLOT_DURATION_MS": "6000", "SLOTS_PER_EPOCH": "32" }),
-            GENESIS,
-        )
-        .await;
+    #[test]
+    fn test_cli_default_exit_epoch_uses_bn_slot_duration() {
+        let spec = spec(serde_json::json!({ "SLOT_DURATION_MS": "6000", "SLOTS_PER_EPOCH": "32" }));
         let epoch = default_exit_epoch(
-            &client,
+            &spec,
             GENESIS,
             rvc::config::Network::Custom,
             EPOCH_TEN_AT_SIX_SECONDS,
         )
-        .await
         .expect("epoch");
         assert_eq!(epoch, 10);
     }
 
-    #[tokio::test]
-    async fn test_cli_default_exit_epoch_fails_when_spec_has_no_duration() {
-        let (client, _server) =
-            mock_client(serde_json::json!({ "SLOTS_PER_EPOCH": "32" }), 1).await;
-        let err = default_exit_epoch(&client, 1, rvc::config::Network::Mainnet, 0)
-            .await
-            .map(drop)
+    #[test]
+    fn test_cli_default_exit_epoch_fails_when_spec_has_no_duration() {
+        let spec = spec(serde_json::json!({ "SLOTS_PER_EPOCH": "32" }));
+        let err = default_exit_epoch(&spec, 1, rvc::config::Network::Mainnet, 0)
             .expect_err("missing duration");
         let msg = err.to_string();
         assert!(msg.contains("SLOT_DURATION_MS") || msg.contains("SECONDS_PER_SLOT"), "{msg}");
     }
 
-    #[tokio::test]
-    async fn test_cli_default_exit_epoch_fails_when_spec_keys_conflict() {
-        let (client, _server) = mock_client(
-            serde_json::json!({ "SLOT_DURATION_MS": "6000", "SECONDS_PER_SLOT": "12" }),
-            1,
-        )
-        .await;
-        let err = default_exit_epoch(&client, 1, rvc::config::Network::Custom, 0)
-            .await
-            .map(drop)
-            .expect_err("conflict");
+    #[test]
+    fn test_cli_default_exit_epoch_fails_when_spec_keys_conflict() {
+        let spec =
+            spec(serde_json::json!({ "SLOT_DURATION_MS": "6000", "SECONDS_PER_SLOT": "12" }));
+        let err =
+            default_exit_epoch(&spec, 1, rvc::config::Network::Custom, 0).expect_err("conflict");
         assert!(err.to_string().contains("conflicting"), "{err}");
     }
 
-    #[tokio::test]
-    async fn test_cli_default_exit_epoch_rejects_huge_duration() {
-        let (client, _server) = mock_client(
-            serde_json::json!({ "SLOT_DURATION_MS": "86400000", "SLOTS_PER_EPOCH": "32" }),
-            1,
-        )
-        .await;
-        let err = default_exit_epoch(&client, 1, rvc::config::Network::Custom, 0)
-            .await
-            .map(drop)
-            .expect_err("huge");
+    #[test]
+    fn test_cli_default_exit_epoch_rejects_huge_duration() {
+        let spec =
+            spec(serde_json::json!({ "SLOT_DURATION_MS": "86400000", "SLOTS_PER_EPOCH": "32" }));
+        let err = default_exit_epoch(&spec, 1, rvc::config::Network::Custom, 0).expect_err("huge");
         assert!(err.to_string().contains("outside"), "{err}");
     }
 
-    #[tokio::test]
-    async fn test_cli_named_network_rejects_non_preset_duration() {
-        let (client, _server) = mock_client(
-            serde_json::json!({ "SLOT_DURATION_MS": "6000", "SLOTS_PER_EPOCH": "32" }),
-            1,
-        )
-        .await;
-        let err = default_exit_epoch(&client, 1, rvc::config::Network::Mainnet, 0)
-            .await
-            .map(drop)
-            .expect_err("preset");
+    #[test]
+    fn test_cli_named_network_rejects_non_preset_duration() {
+        let spec = spec(serde_json::json!({ "SLOT_DURATION_MS": "6000", "SLOTS_PER_EPOCH": "32" }));
+        let err =
+            default_exit_epoch(&spec, 1, rvc::config::Network::Mainnet, 0).expect_err("preset");
         assert!(err.to_string().contains("preset"), "{err}");
     }
 
-    #[tokio::test]
-    async fn test_cli_named_network_rejects_genesis_time_that_is_not_the_preset() {
-        let (client, _server) = mock_client(
-            serde_json::json!({ "SLOT_DURATION_MS": "12000", "SLOTS_PER_EPOCH": "32" }),
-            1,
-        )
-        .await;
-        let err = default_exit_epoch(&client, 1, rvc::config::Network::Mainnet, 0)
-            .await
-            .map(drop)
-            .expect_err("genesis");
+    #[test]
+    fn test_cli_named_network_rejects_genesis_time_that_is_not_the_preset() {
+        let spec =
+            spec(serde_json::json!({ "SLOT_DURATION_MS": "12000", "SLOTS_PER_EPOCH": "32" }));
+        let err =
+            default_exit_epoch(&spec, 1, rvc::config::Network::Mainnet, 0).expect_err("genesis");
         assert!(err.to_string().contains("genesis_time"), "{err}");
         assert!(err.to_string().contains("preset"), "{err}");
     }
@@ -593,8 +551,12 @@ mod tests {
         anyhow::bail!("clock must not be read")
     }
 
-    fn clock_after_mainnet_genesis() -> anyhow::Result<u64> {
-        Ok(eth_types::NetworkPreset::MAINNET.genesis_time + 10 * 384 + 96)
+    fn clock_before_mainnet_capella() -> anyhow::Result<u64> {
+        Ok(eth_types::NetworkPreset::MAINNET.genesis_time + MAINNET_CAPELLA_EPOCH * 384 - 1)
+    }
+
+    fn clock_after_mainnet_capella() -> anyhow::Result<u64> {
+        Ok(eth_types::NetworkPreset::MAINNET.genesis_time + MAINNET_CAPELLA_EPOCH * 384)
     }
 
     fn clock_at_epoch_ten() -> anyhow::Result<u64> {
@@ -653,6 +615,7 @@ mod tests {
         }
     }
 
+    // kat_exempt: checks which domain signs; signing_root_kat.rs pins the primitives
     fn assert_exit_domain(
         built: &BuiltSignedExit,
         pubkey: &crypto::PublicKey,
@@ -825,17 +788,12 @@ mod tests {
         assert!(!text.contains("Failed to sign"), "{text}");
     }
 
-    #[tokio::test]
-    async fn test_cli_rejects_slots_per_epoch_that_is_not_the_preset() {
-        let (client, _server) = mock_client(
-            serde_json::json!({ "SLOT_DURATION_MS": "12000", "SLOTS_PER_EPOCH": "16" }),
-            1,
-        )
-        .await;
-        let err = default_exit_epoch(&client, 1, rvc::config::Network::Mainnet, 0)
-            .await
-            .map(drop)
-            .expect_err("slots");
+    #[test]
+    fn test_cli_rejects_slots_per_epoch_that_is_not_the_preset() {
+        let spec =
+            spec(serde_json::json!({ "SLOT_DURATION_MS": "12000", "SLOTS_PER_EPOCH": "16" }));
+        let err =
+            default_exit_epoch(&spec, 1, rvc::config::Network::Mainnet, 0).expect_err("slots");
         assert!(err.to_string().contains("SLOTS_PER_EPOCH"), "{err}");
     }
 
@@ -937,12 +895,88 @@ mod tests {
         bn.mount_validator(&fixture.pubkey_hex, "42").await;
         let built = build_signed_exit_at(
             exit_args(&fixture, bn.uri(), None, Some("mainnet"), None, Some(true)),
-            clock_after_mainnet_genesis,
+            clock_after_mainnet_capella,
         )
         .await
         .expect("default epoch signs");
         assert_eq!(bn.requests_to("/eth/v1/beacon/genesis").await, 1);
-        assert!(built.epoch > 0, "clock is after mainnet genesis");
+        assert_eq!(bn.requests_to("/eth/v1/config/spec").await, 1, "the checked values are used");
+        assert_eq!(built.epoch, MAINNET_CAPELLA_EPOCH);
+        assert_exit_domain(
+            &built,
+            &fixture.pubkey,
+            eth_types::NetworkPreset::MAINNET.capella_fork_version,
+            eth_types::NetworkPreset::MAINNET.genesis_validators_root,
+        );
+    }
+
+    /// With a later Capella epoch, the exit would have the Bellatrix version of the
+    /// beacon node. An earlier one would let an exit before Capella through.
+    #[tokio::test]
+    async fn a_beacon_node_cannot_move_capella_on_a_named_network() {
+        let fixture = exit_fixture();
+        for capella in [0, MAINNET_CAPELLA_EPOCH + 1, u64::MAX] {
+            let bn = super::mock_bn::MockBn::builder()
+                .with_spec_value("CAPELLA_FORK_EPOCH", capella.to_string())
+                .start()
+                .await;
+            bn.mount_validator(&fixture.pubkey_hex, "42").await;
+            for epoch in [None, Some(MAINNET_CAPELLA_EPOCH - 1), Some(FUTURE_ELECTRA_EPOCH)] {
+                let args = exit_args(&fixture, bn.uri(), epoch, None, None, Some(true));
+                let err = build_signed_exit_at(args, clock_after_mainnet_capella)
+                    .await
+                    .map(drop)
+                    .expect_err("the preset decides");
+                assert!(
+                    matches!(
+                        err.downcast_ref::<ExitPreflightError>(),
+                        Some(ExitPreflightError::CapellaForkMismatch { .. })
+                    ),
+                    "Capella {capella}, exit {epoch:?}: {err}"
+                );
+            }
+        }
+    }
+
+    /// The beacon node also sets the fork versions before Capella.
+    #[tokio::test]
+    async fn a_clock_before_capella_signs_no_exit_on_a_named_network() {
+        let fixture = exit_fixture();
+        let bn = super::mock_bn::MockBn::start().await;
+        bn.mount_validator(&fixture.pubkey_hex, "42").await;
+        let args = exit_args(&fixture, bn.uri(), None, Some("mainnet"), None, Some(true));
+        let err = build_signed_exit_at(args, clock_before_mainnet_capella)
+            .await
+            .map(drop)
+            .expect_err("epoch 194047 is before Capella");
+        assert!(
+            matches!(
+                err.downcast_ref::<ExitPreflightError>(),
+                Some(ExitPreflightError::PreCapellaEpoch { epoch: 194_047, .. })
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_false_beacon_root_gives_a_short_error_of_one_line() {
+        let fixture = exit_fixture();
+        let mainnet = super::mock_bn::MAINNET_GVR;
+        for (root, shown) in [
+            (format!("{mainnet}\nforged"), format!(r#"!= beacon "{mainnet}\nforged" ("#)),
+            (format!("{mainnet} "), format!(r#"!= beacon "{mainnet} " ("#)),
+            (format!("{mainnet}{}", " ".repeat(100_000)), r#" " (cut) ("#.to_string()),
+            ("\u{1b}".repeat(100_000), r#"\u{1b}" (cut) ("#.to_string()),
+        ] {
+            let bn =
+                super::mock_bn::MockBn::builder().with_genesis_validators_root(root).start().await;
+            let epoch = Some(FUTURE_ELECTRA_EPOCH);
+            let args = exit_args(&fixture, bn.uri(), epoch, Some("mainnet"), None, Some(true));
+            let err = build_signed_exit(args).await.map(drop).expect_err("not the mainnet root");
+            let text = err.to_string();
+            assert!(text.contains(&shown), "{text}");
+            assert!(text.len() < 1_000 && !text.contains(char::is_control), "{}", text.len());
+        }
     }
 
     #[tokio::test]
@@ -1279,9 +1313,12 @@ mod tests {
             .await
             .map(drop)
             .expect_err("unscheduled Capella refuses every explicit epoch");
-            let text = err.to_string();
-            assert!(text.contains(&epoch.to_string()), "{text}");
-            assert!(text.contains(&u64::MAX.to_string()), "{text}");
+            match err.downcast_ref::<ExitPreflightError>() {
+                Some(ExitPreflightError::CapellaNotScheduled { epoch: refused }) => {
+                    assert_eq!(*refused, epoch);
+                }
+                other => panic!("expected CapellaNotScheduled, got {other:?}: {err}"),
+            }
         }
     }
 
@@ -1334,12 +1371,12 @@ mod tests {
         .map(drop)
         .expect_err("typed Capella mismatch");
         match err.downcast_ref::<ExitPreflightError>() {
-            Some(ExitPreflightError::CapellaForkVersionMismatch { network, preset, beacon }) => {
+            Some(ExitPreflightError::CapellaForkMismatch { network, preset, beacon }) => {
                 assert_eq!(*network, rvc::config::Network::Mainnet);
-                assert_eq!(preset, "0x03000000");
-                assert_eq!(beacon, "0x03000001");
+                assert_eq!(preset, "0x03000000 at epoch 194048");
+                assert_eq!(beacon, "0x03000001 at epoch 194048");
             }
-            other => panic!("expected CapellaForkVersionMismatch, got {other:?}: {err}"),
+            other => panic!("expected CapellaForkMismatch, got {other:?}: {err}"),
         }
 
         let bn = super::mock_bn::MockBn::start().await;

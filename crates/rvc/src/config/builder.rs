@@ -1228,17 +1228,6 @@ impl ServiceBuilder {
         Ok(root)
     }
 
-    /// Fork schedule from one beacon node. The offline exit CLI uses this.
-    pub async fn build_fork_schedule(
-        &self,
-        beacon: &dyn BeaconNodeClient,
-    ) -> Result<Arc<ForkSchedule>, ConfigError> {
-        info!("Fetching fork schedule from beacon node");
-        let schedule = beacon.get_fork_schedule().await?;
-        log_fork_schedule(&schedule);
-        Ok(Arc::new(schedule))
-    }
-
     /// Fork schedule that the beacon nodes agreed at boot.
     ///
     /// This is the value that BN admission compares against, so rvc signs
