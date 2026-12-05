@@ -30,6 +30,8 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 proptest.workspace = true
+# The scan for `as i64` casts reads the tokens. `span-locations` gives the line.
+proc-macro2 = { version = "=1.0.106", features = ["span-locations"] }
 rusqlite = { workspace = true, features = ["bundled"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }

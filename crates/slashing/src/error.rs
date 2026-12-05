@@ -128,7 +128,8 @@ pub enum SlashingError {
     ///
     /// Never returned as `Err` from `reconcile_unsigned` — that method returns
     /// [`crate::ReconcileOutcome::Failed`] so a caller cannot `?` a compensation
-    /// failure off a signing path.
+    /// failure off a signing path. `Failed` can also hold another error, for
+    /// example [`Self::OutOfRange`].
     #[error("slashing-protection compensating delete failed (row retained): {0}")]
     ReconcileFailed(String),
 

@@ -77,6 +77,8 @@ At that commit, `stage.rs` reflected the post-ARCH-5e surface.
 **Previous blob pin** `463ff36184a946a0eea0d4d4839a8bc04f74479c` is the blob of
 `stage.rs` after W4-S1a (#820): out-of-range slots and epochs are refused
 before `pinned_gvr`, and every bind goes through `to_sql_i64`.
+On 2026-10-30, #900 (for #820) changed the file and the pin in one pull request.
+`rootwarp` merged it.
 
 **Current pin** `eed6f22a64736315a0816f341dba8819848795f6` is the blob of `stage.rs` after #927. Only the
 `# Errors` docs of `stage_block` and `stage_attestation` changed. #927 also

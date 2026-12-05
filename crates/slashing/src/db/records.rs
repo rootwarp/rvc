@@ -69,6 +69,8 @@ impl SlashingDb {
     ) -> Result<(), SlashingError> {
         let pubkey = normalize_pubkey(pubkey)?;
         let gvr_hex = Self::root_to_hex(gvr);
+        let source_epoch = to_sql_i64(source_epoch, "source_epoch")?;
+        let target_epoch = to_sql_i64(target_epoch, "target_epoch")?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO attestations \
@@ -77,13 +79,7 @@ impl SlashingDb {
              WHERE NOT EXISTS (
                  SELECT 1 FROM attestations WHERE pubkey = ?1 AND target_epoch = ?3
              )",
-            (
-                pubkey.as_ref(),
-                to_sql_i64(source_epoch, "source_epoch")?,
-                to_sql_i64(target_epoch, "target_epoch")?,
-                &signing_root,
-                &gvr_hex,
-            ),
+            (pubkey.as_ref(), source_epoch, target_epoch, &signing_root, &gvr_hex),
         )?;
         Ok(())
     }
@@ -240,6 +236,7 @@ impl SlashingDb {
     ) -> Result<(), SlashingError> {
         let pubkey = normalize_pubkey(pubkey)?;
         let gvr_hex = Self::root_to_hex(gvr);
+        let slot = to_sql_i64(slot, "slot")?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO blocks (client_cn, pubkey, slot, signing_root, genesis_validators_root)
@@ -247,7 +244,7 @@ impl SlashingDb {
              WHERE NOT EXISTS (
                  SELECT 1 FROM blocks WHERE pubkey = ?1 AND slot = ?2
              )",
-            (pubkey.as_ref(), to_sql_i64(slot, "slot")?, &signing_root, &gvr_hex),
+            (pubkey.as_ref(), slot, &signing_root, &gvr_hex),
         )?;
         Ok(())
     }

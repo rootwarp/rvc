@@ -4608,6 +4608,7 @@ dependencies = [
  "hex",
  "libc",
  "parking_lot",
+ "proc-macro2",
  "proptest",
  "rusqlite",
  "rvc-eth-types",

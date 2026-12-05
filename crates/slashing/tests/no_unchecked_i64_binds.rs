@@ -1,10 +1,12 @@
 //! Source lock: every slot and epoch bind goes through `to_sql_i64`.
 //!
 //! Scans `crates/slashing/src/**/*.rs`, including `#[cfg(test)]` modules, and
-//! rejects an `as i64` cast in code. Comments are ignored.
+//! rejects an `as i64` cast in code. Comments and strings are ignored.
 
 use std::fs;
 use std::path::Path;
+
+use proc_macro2::{TokenStream, TokenTree};
 
 #[test]
 fn no_as_i64_cast_remains_in_slashing_src() {
@@ -34,49 +36,45 @@ fn walk(dir: &Path, hits: &mut Vec<String>) {
 
 fn scan(path: &Path, hits: &mut Vec<String>) {
     let text = fs::read_to_string(path).expect("read source");
-    let code = strip_comments(&text);
-    for (idx, line) in code.lines().enumerate() {
-        if line.contains("as i64") {
-            hits.push(format!("{}:{}: {line}", path.display(), idx + 1));
+    for line in i64_cast_lines(&text) {
+        hits.push(format!("{}:{line}", path.display()));
+    }
+}
+
+/// Lines with an `as i64` cast. The Rust lexer drops comments and keeps a
+/// string as one token, so neither can hide or fake a cast.
+fn i64_cast_lines(src: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    collect(src.parse().expect("Rust source"), &mut lines);
+    lines
+}
+
+fn collect(tokens: TokenStream, lines: &mut Vec<usize>) {
+    let mut after_as = false;
+    for token in tokens {
+        let ident = match &token {
+            TokenTree::Ident(ident) => ident.to_string(),
+            _ => String::new(),
+        };
+        if after_as && ident == "i64" {
+            lines.push(token.span().start().line);
+        }
+        after_as = ident == "as";
+        if let TokenTree::Group(group) = token {
+            collect(group.stream(), lines);
         }
     }
 }
 
-/// Drop `//` and `/* */` comments. Strings are left intact; a cast inside a
-/// string would still be reported.
-fn strip_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '/' {
-            match chars.peek().copied() {
-                Some('/') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\n' {
-                            out.push('\n');
-                            break;
-                        }
-                    }
-                }
-                Some('*') => {
-                    chars.next();
-                    let mut prev = '\0';
-                    for next in chars.by_ref() {
-                        if prev == '*' && next == '/' {
-                            break;
-                        }
-                        if next == '\n' {
-                            out.push('\n');
-                        }
-                        prev = next;
-                    }
-                }
-                _ => out.push(ch),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+#[test]
+fn scan_finds_a_cast_next_to_comments_and_strings() {
+    let src = r#"
+fn f(x: u64) -> i64 {
+    let _ = "//"; let _ = x as /* c */ i64;
+    let _ = "x as i64"; // x as i64
+    g(x as
+        i64)
+}
+"#;
+    assert_eq!(i64_cast_lines(src), [3, 6]);
 }

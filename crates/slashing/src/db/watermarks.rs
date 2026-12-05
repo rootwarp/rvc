@@ -160,6 +160,7 @@ impl SlashingDb {
     /// Watermarks can only be raised, never lowered. Setting the same value is idempotent.
     pub fn set_block_watermark(&self, pubkey: &str, slot: Slot) -> Result<(), SlashingError> {
         let pubkey = normalize_pubkey(pubkey)?;
+        to_sql_i64(slot, "slot")?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         raise_watermark(&tx, pubkey.as_ref(), WatermarkKind::Block, slot)?;
@@ -200,6 +201,8 @@ impl SlashingDb {
         target_epoch: Epoch,
     ) -> Result<(), SlashingError> {
         let pubkey = normalize_pubkey(pubkey)?;
+        to_sql_i64(source_epoch, "source_epoch")?;
+        to_sql_i64(target_epoch, "target_epoch")?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         raise_watermark(&tx, pubkey.as_ref(), WatermarkKind::AttestationSource, source_epoch)?;
@@ -664,6 +667,45 @@ mod tests {
         let (source, target) = db.get_attestation_watermark(pk).unwrap().unwrap();
         assert_eq!(source, 1_u64 << 63);
         assert_eq!(target, 12);
+    }
+
+    /// The test holds the connection lock, so a call that needs it cannot answer.
+    /// Each call has one value above the limit, and the answer names its field.
+    #[test]
+    fn values_above_the_limit_are_refused_before_the_lock() {
+        let db = std::sync::Arc::new(open());
+        let pk = "0x1234";
+        db.set_attestation_watermark(pk, 3, 4).expect("watermark");
+        let (sender, answers) = std::sync::mpsc::channel();
+        let guard = db.conn.lock();
+        let worker = std::sync::Arc::clone(&db);
+        std::thread::spawn(move || {
+            let (big, gvr) = (1_u64 << 63, [0u8; 32]);
+            let answer = |result: Result<(), SlashingError>| {
+                let field = match result {
+                    Err(SlashingError::OutOfRange { field, .. }) => Some(field),
+                    _ => None,
+                };
+                let _ = sender.send(field);
+            };
+            answer(worker.set_block_watermark(pk, big));
+            answer(worker.set_attestation_watermark(pk, big, 6));
+            answer(worker.set_attestation_watermark(pk, 6, big));
+            answer(worker.seed_block(pk, big, None, &gvr));
+            answer(worker.seed_attestation(pk, big, 6, None, &gvr));
+            answer(worker.seed_attestation(pk, 1, big, None, &gvr));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let answers: Vec<_> = (0..6)
+            .map(|_| {
+                answers.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            })
+            .collect();
+        drop(guard);
+        let refused =
+            ["slot", "source_epoch", "target_epoch", "slot", "source_epoch", "target_epoch"];
+        assert_eq!(answers, refused.map(|field| Ok(Some(field))));
+        assert_eq!(db.get_attestation_watermark(pk).expect("read"), Some((3, 4)));
     }
 
     /// A wrapped source watermark stays, also when a row below `T*` makes prune

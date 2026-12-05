@@ -265,15 +265,14 @@ async fn an_out_of_range_interchange_is_a_400_naming_the_field() {
     let started = Instant::now();
     let import = adapter.import_interchange(&json);
     tokio::pin!(import);
-    let polled = tokio::select! {
-        biased;
-        result = import.as_mut() => result,
-        _ = tokio::task::yield_now() => {
-            panic!("first poll must be Ready(Err(InvalidInterchange)), not a window wait")
-        }
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(import.as_mut(), cx))
+    })
+    .await;
+    let std::task::Poll::Ready(Err(err)) = first_poll else {
+        panic!("the first poll must refuse the file, got {first_poll:?}");
     };
     assert_eq!(Instant::now(), started, "an out-of-range interchange must not wait for the window");
-    let err = polled.expect_err("out of range");
     let SlashingProtectionError::InvalidInterchange(msg) = &err else {
         panic!("expected InvalidInterchange, got {err:?}");
     };

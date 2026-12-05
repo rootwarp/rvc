@@ -150,6 +150,12 @@ the working directory, the same as `./slashing.sqlite`.
 
 *Changed by #1020 (W4-D3b): the shutdown drain writes the fallback marker in each round, not only when the keystore write fails.*
 
+### Slashing protection: rvc refuses a slot or an epoch above `i64::MAX`
+
+rvc does not sign for a slot or an epoch above `i64::MAX`. An interchange file with such a value gets HTTP 400 before the import waits for its window.
+
+Old releases stored such a value as a negative number (`2^63` became `i64::MIN`). rvc does not change these rows, and reads them back as the large value. A row with such a target or block slot, and such a block watermark, still refuse later signatures. In v0.9.0, a row with only such a source does not refuse an attestation that surrounds it. The section "an old row with a source epoch above the limit" below has the fix.
+
 ### Liveness loop starts after the last fallible boot step, with SIGINT/SIGTERM handlers installed first
 
 **Doppelganger: the liveness loop starts after the last boot step that can fail.** The liveness loop now starts after the last boot step, and the `SIGINT` and `SIGTERM` handlers are installed just before it starts. Before this change, the loop started in boot step 6. A later boot error (the remaining services, the keymanager API, the background tasks or the epoch-boundary runner) returned without the shutdown drain. A detection that the loop had latched was then not written, and the next start gave the detected key a fresh window. A `SIGINT` or `SIGTERM` that came after the loop started and before the drain listened had the default action and stopped the process without the drain. Now no boot step can fail after the loop starts, and both signals go to the drain. Before handler installation, the operating system stops the process when it receives either signal. The loop cannot set the latch during those boot steps. If the process cannot install the handlers, boot stops with exit 1 before the loop starts. If boot fails after it starts its tasks, it stops those tasks before it returns the error. With doppelganger detection on, the startup probe of the HTTP remote signer does not sign with a loaded key. The probe then reports each Gloas sign type as unknown.

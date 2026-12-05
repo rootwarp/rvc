@@ -280,6 +280,14 @@ WHERE NOT EXISTS ( \
 SELECT 1 FROM blocks WHERE pubkey = ?1 AND slot = ?2 \
 )";
 
+fn parse_in_range(text: &str, field: &'static str) -> Result<u64, SlashingError> {
+    let value = text
+        .parse()
+        .map_err(|_| SlashingError::InvalidInterchangeFormat(format!("invalid {field}: {text}")))?;
+    to_sql_i64(value, field)?;
+    Ok(value)
+}
+
 /// Parse pubkeys and numeric fields before `import` takes `conn`.
 ///
 /// A malformed `source_epoch`, `target_epoch`, or `slot` returns `Err` here.
@@ -299,20 +307,8 @@ fn parse_interchange(
         let mut max_slot: Option<Slot> = None;
 
         for attestation in &validator.signed_attestations {
-            let source_epoch: Epoch = attestation.source_epoch.parse().map_err(|_| {
-                SlashingError::InvalidInterchangeFormat(format!(
-                    "invalid source_epoch: {}",
-                    attestation.source_epoch
-                ))
-            })?;
-            to_sql_i64(source_epoch, "source_epoch")?;
-            let target_epoch: Epoch = attestation.target_epoch.parse().map_err(|_| {
-                SlashingError::InvalidInterchangeFormat(format!(
-                    "invalid target_epoch: {}",
-                    attestation.target_epoch
-                ))
-            })?;
-            to_sql_i64(target_epoch, "target_epoch")?;
+            let source_epoch = parse_in_range(&attestation.source_epoch, "source_epoch")?;
+            let target_epoch = parse_in_range(&attestation.target_epoch, "target_epoch")?;
             max_source = Some(max_source.map_or(source_epoch, |current| current.max(source_epoch)));
             max_target = Some(max_target.map_or(target_epoch, |current| current.max(target_epoch)));
             attestations.push(ParsedAttestation {
@@ -323,10 +319,7 @@ fn parse_interchange(
         }
 
         for block in &validator.signed_blocks {
-            let slot: Slot = block.slot.parse().map_err(|_| {
-                SlashingError::InvalidInterchangeFormat(format!("invalid slot: {}", block.slot))
-            })?;
-            to_sql_i64(slot, "slot")?;
+            let slot = parse_in_range(&block.slot, "slot")?;
             max_slot = Some(max_slot.map_or(slot, |current| current.max(slot)));
             blocks.push(ParsedBlock { slot, signing_root: &block.signing_root });
         }
@@ -621,13 +614,22 @@ impl SlashingDb {
 
     /// Range check for every slot and epoch in `interchange`, with no connection lock.
     ///
-    /// Same parse as [`Self::import`]. A value above `i64::MAX` is
+    /// Same checks as [`Self::import`], in the same order. A value above `i64::MAX` is
     /// [`SlashingError::OutOfRange`]. Callers that admit an import into a slot
     /// window run this before admission so a rejected file does not wait.
     pub fn validate_interchange_ranges(
         interchange: &InterchangeFormat,
     ) -> Result<(), SlashingError> {
-        parse_interchange(interchange).map(|_| ())
+        for validator in &interchange.data {
+            for attestation in &validator.signed_attestations {
+                parse_in_range(&attestation.source_epoch, "source_epoch")?;
+                parse_in_range(&attestation.target_epoch, "target_epoch")?;
+            }
+            for block in &validator.signed_blocks {
+                parse_in_range(&block.slot, "slot")?;
+            }
+        }
+        Ok(())
     }
 
     #[tracing::instrument(name = "slashing.db.import", skip_all)]

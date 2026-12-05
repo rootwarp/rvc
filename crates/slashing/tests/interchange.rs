@@ -1168,6 +1168,30 @@ fn insert_legacy_watermark(
     .expect("legacy watermark");
 }
 
+/// The range scan without a lock gives the error that `import` gives.
+#[test]
+fn validate_interchange_ranges_refuses_what_import_refuses() {
+    let _guard = IMPORT_TIMING_METRIC.lock().unwrap_or_else(|poison| poison.into_inner());
+    let big = (1_u64 << 63).to_string();
+    let block = |slot: &str| InterchangeBlock { slot: slot.to_string(), signing_root: None };
+    let mut second_record = interchange(vec![att("1", "2", None)], vec![]);
+    second_record.data.push(interchange(vec![], vec![block(&big)]).data.remove(0));
+    for file in [
+        interchange(vec![att("x", &big, None)], vec![]),
+        interchange(vec![att(&big, "x", None)], vec![]),
+        interchange(vec![att("1", &big, None)], vec![block("x")]),
+        interchange(vec![att("1", "2", None)], vec![block(&big)]),
+        second_record,
+    ] {
+        let scanned = SlashingDb::validate_interchange_ranges(&file).expect_err("refused");
+        let db = SlashingDb::open_in_memory().expect("open");
+        let imported = db.import(&file, &chain_gvr()).expect_err("refused");
+        assert_eq!(scanned.to_string(), imported.to_string());
+    }
+    let good = interchange(vec![att("1", "2", None)], vec![block(&i64::MAX.to_string())]);
+    SlashingDb::validate_interchange_ranges(&good).expect("in range");
+}
+
 #[test]
 fn export_pubkeys_returns_only_the_requested_key() {
     let gvr = chain_gvr();

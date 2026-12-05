@@ -703,20 +703,22 @@ fn stage_block_rejects_a_slot_at_2_pow_63() {
 #[test]
 fn stage_and_grouped_reserve_check_bounds_before_any_lock() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let stage = std::fs::read_to_string(root.join("stage.rs")).expect("stage.rs");
+    let stage = code_text(&root.join("stage.rs"));
     assert_call_before(
         slice_until(&stage, "pub fn stage_block", "pub fn stage_attestation"),
-        "to_sql_i64(",
+        "to_sql_i64(slot,",
         "pinned_gvr()?",
         "stage_block",
     );
-    assert_call_before(
-        slice_until(&stage, "pub fn stage_attestation", "pub fn reserve_block"),
-        "to_sql_i64(",
-        "pinned_gvr()?",
-        "stage_attestation",
-    );
-    let grouped = std::fs::read_to_string(root.join("group_commit.rs")).expect("group_commit.rs");
+    for check in ["to_sql_i64(source_epoch,", "to_sql_i64(target_epoch,"] {
+        assert_call_before(
+            slice_until(&stage, "pub fn stage_attestation", "pub fn reserve_block"),
+            check,
+            "pinned_gvr()?",
+            "stage_attestation",
+        );
+    }
+    let grouped = code_text(&root.join("group_commit.rs"));
     for (start, end) in [
         ("fn reserve_block_grouped", "fn reserve_attestation_grouped"),
         ("fn reserve_attestation_grouped", "pub fn enqueue_and_abandon_block"),
@@ -729,6 +731,66 @@ fn stage_and_grouped_reserve_check_bounds_before_any_lock() {
             "check_gvr_before_lock(",
             start,
         );
+    }
+}
+
+/// The source with each comment blanked out. The other text keeps its place.
+fn code_text(path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(path).expect("source");
+    without_comments(&text)
+}
+
+/// The Rust lexer drops `//` and `/* */` comments. It turns a doc comment into
+/// a `#[doc]` attribute, which this function also drops.
+fn without_comments(src: &str) -> String {
+    let mut code = vec![b' '; src.len()];
+    keep_code(src, src.parse().expect("Rust source"), &mut code);
+    String::from_utf8(code).expect("token ranges end on char boundaries")
+}
+
+fn keep_code(src: &str, tokens: proc_macro2::TokenStream, code: &mut [u8]) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let is_doc = |at: usize| match tokens.get(at) {
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket => {
+            matches!(group.stream().into_iter().next(), Some(TokenTree::Ident(id)) if id == "doc")
+        }
+        _ => false,
+    };
+    for (at, token) in tokens.iter().enumerate() {
+        let doc_punct = match token {
+            TokenTree::Punct(punct) if punct.as_char() == '#' => is_doc(at + 1) || is_doc(at + 2),
+            TokenTree::Punct(punct) if punct.as_char() == '!' => is_doc(at + 1),
+            _ => false,
+        };
+        if doc_punct || is_doc(at) {
+            continue;
+        }
+        match token {
+            TokenTree::Group(group) => {
+                copy_range(src, group.span_open().byte_range(), code);
+                keep_code(src, group.stream(), code);
+                copy_range(src, group.span_close().byte_range(), code);
+            }
+            other => copy_range(src, other.span().byte_range(), code),
+        }
+    }
+}
+
+fn copy_range(src: &str, range: std::ops::Range<usize>, code: &mut [u8]) {
+    code[range.clone()].copy_from_slice(&src.as_bytes()[range]);
+}
+
+#[test]
+fn without_comments_blanks_line_block_and_doc_comments() {
+    let src = "//! inner\n/// outer\nfn f() { g(1); // h(2)\n /* k(3) */ m(\"// n\"); }\n";
+    let code = without_comments(src);
+    assert_eq!(code.len(), src.len());
+    for kept in ["fn f() { g(1);", "m(\"// n\");", "}"] {
+        assert!(code.contains(kept), "{kept} must stay in {code:?}");
+    }
+    for dropped in ["inner", "outer", "h(2)", "k(3)"] {
+        assert!(!code.contains(dropped), "{dropped} must go from {code:?}");
     }
 }
 
