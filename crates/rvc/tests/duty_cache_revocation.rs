@@ -1,14 +1,13 @@
 //! Cached duties from a revoked beacon node are not served.
 //!
-//! The tracker is built as `bootstrap/services.rs` builds it: on the real
-//! `BnManager`, through `DutyTracker::new_with_source` and the production
-//! index source.
+//! Every test builds its tracker through [`production_tracker`], as
+//! `bootstrap/services.rs` builds it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bn_manager::{BeaconNodeClient, BnManager, BnManagerConfig, DutiesProvider};
-use crypto::SecretKey;
+use crypto::{PublicKey, SecretKey};
 use duty_tracker::DutyTracker;
 use eth_types::ForkSchedule;
 use parking_lot::RwLock;
@@ -49,6 +48,20 @@ async fn attester_bn(dependent_root: &str, pubkey_hex: &str) -> MockServer {
     server
 }
 
+/// The tracker as `bootstrap/services.rs` builds it: on the real `BnManager`,
+/// through `DutyTracker::new_with_source`, the production index source and a
+/// pinned fork schedule (it routes proposer duties v1/v2).
+fn production_tracker(bn_manager: &Arc<BnManager>, pubkey: PublicKey) -> DutyTracker {
+    let pubkey_bytes = pubkey.to_bytes();
+    let mut registry = PubkeyIndexRegistry::new();
+    registry.insert(pubkey_bytes, VALIDATOR_INDEX.to_string());
+    let pubkey_map: PubkeyMap = Arc::new(RwLock::new(HashMap::from([(pubkey_bytes, pubkey)])));
+    let index_source =
+        Arc::new(PubkeyIndexSource { registry: Arc::new(RwLock::new(registry)), pubkey_map });
+    DutyTracker::new_with_source(Arc::clone(bn_manager) as Arc<dyn DutiesProvider>, index_source)
+        .with_fork_schedule(ForkSchedule::unscheduled_gloas())
+}
+
 async fn attester_hits(server: &MockServer) -> usize {
     let requests: Vec<Request> = server.received_requests().await.expect("requests");
     requests.iter().filter(|request| request.url.path() == attester_path()).count()
@@ -57,23 +70,13 @@ async fn attester_hits(server: &MockServer) -> usize {
 #[tokio::test]
 async fn attester_duties_cached_from_before_a_revocation_are_not_served() {
     let pubkey = SecretKey::generate().public_key();
-    let pubkey_bytes = pubkey.to_bytes();
-    let pubkey_hex = pubkey_bytes_to_0x(&pubkey_bytes);
+    let pubkey_hex = pubkey_bytes_to_0x(&pubkey.to_bytes());
     let first = attester_bn(FIRST_ROOT, &pubkey_hex).await;
     let second = attester_bn(SECOND_ROOT, &pubkey_hex).await;
     let bn_manager = Arc::new(
         BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager"),
     );
-
-    let mut registry = PubkeyIndexRegistry::new();
-    registry.insert(pubkey_bytes, VALIDATOR_INDEX.to_string());
-    let pubkey_map: PubkeyMap = Arc::new(RwLock::new(HashMap::from([(pubkey_bytes, pubkey)])));
-    let index_source =
-        Arc::new(PubkeyIndexSource { registry: Arc::new(RwLock::new(registry)), pubkey_map });
-    let tracker = DutyTracker::new_with_source(
-        Arc::clone(&bn_manager) as Arc<dyn DutiesProvider>,
-        index_source,
-    );
+    let tracker = production_tracker(&bn_manager, pubkey);
 
     tracker.fetch_duties_for_epoch(EPOCH).await.expect("fetch from the first node");
     assert_eq!(tracker.get_duties_for_slot(SLOT).await.len(), 1);
@@ -116,9 +119,7 @@ async fn proposer_bn(dependent_root: &str, pubkey_hex: &str) -> MockServer {
     server
 }
 
-/// Two proposer BNs behind one `BnManager`, and a tracker built on it as
-/// `bootstrap/services.rs` builds it (fork schedule included: it routes
-/// proposer duties v1/v2).
+/// Two proposer BNs behind one `BnManager`, and a [`production_tracker`] on it.
 struct ProposerBns {
     first: MockServer,
     second: MockServer,
@@ -129,24 +130,13 @@ struct ProposerBns {
 impl ProposerBns {
     async fn start() -> Self {
         let pubkey = SecretKey::generate().public_key();
-        let pubkey_bytes = pubkey.to_bytes();
-        let pubkey_hex = pubkey_bytes_to_0x(&pubkey_bytes);
+        let pubkey_hex = pubkey_bytes_to_0x(&pubkey.to_bytes());
         let first = proposer_bn(FIRST_ROOT, &pubkey_hex).await;
         let second = proposer_bn(SECOND_ROOT, &pubkey_hex).await;
         let bn_manager = Arc::new(
             BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager"),
         );
-
-        let mut registry = PubkeyIndexRegistry::new();
-        registry.insert(pubkey_bytes, VALIDATOR_INDEX.to_string());
-        let pubkey_map: PubkeyMap = Arc::new(RwLock::new(HashMap::from([(pubkey_bytes, pubkey)])));
-        let index_source =
-            Arc::new(PubkeyIndexSource { registry: Arc::new(RwLock::new(registry)), pubkey_map });
-        let tracker = DutyTracker::new_with_source(
-            Arc::clone(&bn_manager) as Arc<dyn DutiesProvider>,
-            index_source,
-        )
-        .with_fork_schedule(ForkSchedule::unscheduled_gloas());
+        let tracker = production_tracker(&bn_manager, pubkey);
         Self { first, second, bn_manager, tracker }
     }
 
@@ -267,24 +257,13 @@ async fn ptc_and_sync_hits(server: &MockServer) -> (usize, usize) {
 #[tokio::test]
 async fn ptc_and_sync_duties_cached_before_a_revocation_are_not_served() {
     let pubkey = SecretKey::generate().public_key();
-    let pubkey_bytes = pubkey.to_bytes();
-    let pubkey_hex = pubkey_bytes_to_0x(&pubkey_bytes);
+    let pubkey_hex = pubkey_bytes_to_0x(&pubkey.to_bytes());
     let first = ptc_and_sync_bn(FIRST_ROOT, &pubkey_hex).await;
     let second = ptc_and_sync_bn(SECOND_ROOT, &pubkey_hex).await;
     let bn_manager = Arc::new(
         BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager"),
     );
-
-    let mut registry = PubkeyIndexRegistry::new();
-    registry.insert(pubkey_bytes, VALIDATOR_INDEX.to_string());
-    let pubkey_map: PubkeyMap = Arc::new(RwLock::new(HashMap::from([(pubkey_bytes, pubkey)])));
-    let index_source =
-        Arc::new(PubkeyIndexSource { registry: Arc::new(RwLock::new(registry)), pubkey_map });
-    let tracker = DutyTracker::new_with_source(
-        Arc::clone(&bn_manager) as Arc<dyn DutiesProvider>,
-        index_source,
-    )
-    .with_fork_schedule(ForkSchedule::unscheduled_gloas());
+    let tracker = production_tracker(&bn_manager, pubkey);
 
     tracker.fetch_ptc_duties_for_epoch(EPOCH).await.expect("PTC duties from the first node");
     tracker.fetch_sync_committee_duties(EPOCH).await.expect("sync duties from the first node");

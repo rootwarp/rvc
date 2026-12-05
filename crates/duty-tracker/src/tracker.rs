@@ -227,13 +227,35 @@ impl ValidatorIndexSource for StaticIndexSource {
     }
 }
 
-/// Revocation generation captured before a duty request is sent, and before
-/// the index snapshot the request carries.
-///
-/// Only [`DutyTracker::fetch_stamp`] creates one, so an entry can only carry
-/// a generation sampled before its request.
-#[derive(Debug, Clone, Copy)]
-struct FetchStamp(Option<u64>);
+mod stamp {
+    use super::DutyTracker;
+
+    /// The tracker's revocation generation, captured once.
+    ///
+    /// The field is private to this module: [`DutyTracker::fetch_stamp`] is
+    /// the only constructor, so a stamp always holds the generation its
+    /// tracker had at capture time. Each production writer calls it before its
+    /// BN request and before the index snapshot the request carries. The
+    /// test-only `cache_proposer_duties` sends no request: it captures the
+    /// stamp inside its write guard.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct FetchStamp(Option<u64>);
+
+    impl FetchStamp {
+        pub(super) fn generation(self) -> Option<u64> {
+            self.0
+        }
+    }
+
+    impl DutyTracker {
+        /// Capture the generation. A writer calls this before its BN request.
+        pub(super) fn fetch_stamp(&self) -> FetchStamp {
+            FetchStamp(self.generation_now())
+        }
+    }
+}
+
+use stamp::FetchStamp;
 
 /// An entry is served only under the generation it was stamped with.
 fn visible(stamp: Option<u64>, now: Option<u64>) -> bool {
@@ -290,10 +312,10 @@ fn insert_proposer(
     duties: &[ProposerDuty],
     stamp: FetchStamp,
 ) -> bool {
-    let root_changed =
-        servable(cache, epoch, stamp.0).is_some_and(|c| c.dependent_root != dependent_root);
+    let root_changed = servable(cache, epoch, stamp.generation())
+        .is_some_and(|c| c.dependent_root != dependent_root);
     let (mut entry, _rejected) = ProposerEpochDutyCache::from_response(dependent_root, duties);
-    entry.fetched_gen = stamp.0;
+    entry.fetched_gen = stamp.generation();
     cache.insert(epoch, entry);
     root_changed
 }
@@ -447,11 +469,6 @@ impl DutyTracker {
         self.revocation.as_ref().map(|generation| generation.load(Ordering::Acquire))
     }
 
-    /// Capture the generation. A writer calls this before its BN request.
-    fn fetch_stamp(&self) -> FetchStamp {
-        FetchStamp(self.generation_now())
-    }
-
     /// Insert `entry` stamped with `stamp`, the only attester insert path.
     ///
     /// The generation is re-loaded under the write guard. If it moved since
@@ -464,12 +481,12 @@ impl DutyTracker {
         mut entry: EpochDutyCache,
         stamp: FetchStamp,
     ) -> Result<(), DutyTrackerError> {
-        if !visible(stamp.0, self.generation_now()) {
+        if !visible(stamp.generation(), self.generation_now()) {
             return Err(DutyTrackerError::RevokedDuringFetch { epoch });
         }
         #[cfg(test)]
         hooks::fire(&hooks::BEFORE_INSERT);
-        entry.fetched_gen = stamp.0;
+        entry.fetched_gen = stamp.generation();
         cache.insert(epoch, entry);
         Ok(())
     }
@@ -490,7 +507,7 @@ impl DutyTracker {
         let mut cache = self.proposer_cache.write().await;
         #[cfg(test)]
         hooks::fire(&hooks::AFTER_WRITE_LOCK);
-        if !visible(stamp.0, self.generation_now()) {
+        if !visible(stamp.generation(), self.generation_now()) {
             return Err(DutyTrackerError::RevokedDuringFetch { epoch });
         }
         #[cfg(test)]
@@ -510,12 +527,12 @@ impl DutyTracker {
         mut entry: PtcEpochDutyCache,
         stamp: FetchStamp,
     ) -> Result<(), DutyTrackerError> {
-        if !visible(stamp.0, self.generation_now()) {
+        if !visible(stamp.generation(), self.generation_now()) {
             return Err(DutyTrackerError::RevokedDuringFetch { epoch });
         }
         #[cfg(test)]
         hooks::fire(&hooks::BEFORE_INSERT);
-        entry.fetched_gen = stamp.0;
+        entry.fetched_gen = stamp.generation();
         cache.insert(epoch, entry);
         Ok(())
     }
@@ -533,12 +550,12 @@ impl DutyTracker {
         mut entry: SyncPeriodDutyCache,
         stamp: FetchStamp,
     ) -> Result<(), DutyTrackerError> {
-        if !visible(stamp.0, self.generation_now()) {
+        if !visible(stamp.generation(), self.generation_now()) {
             return Err(DutyTrackerError::RevokedDuringFetch { epoch });
         }
         #[cfg(test)]
         hooks::fire(&hooks::BEFORE_INSERT);
-        entry.fetched_gen = stamp.0;
+        entry.fetched_gen = stamp.generation();
         cache.insert(Self::sync_committee_period(epoch), entry);
         Ok(())
     }
@@ -640,7 +657,7 @@ impl DutyTracker {
         // Acquire write lock and compare-and-swap atomically. An entry that is
         // stale under the stamp counts as absent.
         let mut cache = self.cache.write().await;
-        let cached = servable(&cache, epoch, stamp.0);
+        let cached = servable(&cache, epoch, stamp.generation());
         let same_snapshot = cached
             .is_some_and(|c| c.dependent_root == response.dependent_root && c.indices == indices);
         if same_snapshot {
@@ -994,7 +1011,7 @@ impl DutyTracker {
         // Compare against the entry visible now, under the write guard: the
         // read above may be outdated by another writer.
         let mut cache = self.ptc_cache.write().await;
-        let cached = servable(&cache, epoch, stamp.0);
+        let cached = servable(&cache, epoch, stamp.generation());
         let same_snapshot = cached
             .is_some_and(|c| c.dependent_root == response.dependent_root && c.indices == indices);
         if same_snapshot {
@@ -3320,6 +3337,36 @@ mod tests {
         generation.fetch_add(1, Ordering::Release);
     }
 
+    /// The stored attester entry for `STAMP_EPOCH`, stale or not: root and stamp.
+    async fn attester_entry(tracker: &DutyTracker) -> Option<(String, Option<u64>)> {
+        let cache = tracker.cache.read().await;
+        cache.get(&STAMP_EPOCH).map(|entry| (entry.dependent_root.clone(), entry.fetched_gen))
+    }
+
+    async fn assert_no_attester_reader_hits(tracker: &DutyTracker, context: &str) {
+        for reader in Reader::ALL {
+            assert!(!reader.hits(tracker).await, "{context}: {reader:?} served the entry");
+        }
+    }
+
+    /// The two BN-backed attester writers.
+    #[derive(Debug, Clone, Copy)]
+    enum AttesterWriter {
+        Fetch,
+        Refresh,
+    }
+
+    impl AttesterWriter {
+        async fn write(self, tracker: &DutyTracker) -> Result<(), DutyTrackerError> {
+            match self {
+                Self::Fetch => tracker.fetch_duties_for_epoch(STAMP_EPOCH).await.map(|_| ()),
+                Self::Refresh => {
+                    tracker.check_and_refetch_if_root_changed(STAMP_EPOCH).await.map(|_| ())
+                }
+            }
+        }
+    }
+
     /// A hook that bumps `generation` the first time it runs.
     fn bump_once(generation: &Arc<AtomicU64>) -> impl FnMut() + 'static {
         let generation = Arc::clone(generation);
@@ -3396,6 +3443,7 @@ mod tests {
             matches!(result, Err(DutyTrackerError::RevokedDuringFetch { epoch: STAMP_EPOCH })),
             "an answer fetched across a bump must be discarded, got {result:?}"
         );
+        assert_eq!(attester_entry(&tracker).await, None, "nothing is stored");
         assert!(!tracker.is_epoch_cached(STAMP_EPOCH).await);
         assert!(tracker.get_duties_for_slot(STAMP_SLOT).await.is_empty());
     }
@@ -3425,14 +3473,84 @@ mod tests {
             matches!(result, Err(DutyTrackerError::RevokedDuringFetch { epoch: STAMP_EPOCH })),
             "a refresh answer fetched across a bump must be discarded, got {result:?}"
         );
+        assert_eq!(attester_entry(&tracker).await, entry("0xroot_a", 0), "root B is not stored");
         assert_eq!(tracker.get_cached_dependent_root(STAMP_EPOCH).await, None);
         assert!(tracker.get_duties_for_slot(STAMP_SLOT).await.is_empty());
+    }
+
+    /// The answer has the cached root, so the refresh compare finds the entry
+    /// visible under its pre-request stamp and returns without a re-check.
+    /// The entry keeps that stamp, so it stays unservable after the bump.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn held_same_root_attester_refresh_revoked_before_release_does_not_restamp() {
+        let mock = mock_attester_queue(vec![stamp_response(1, "0xroot_a"); 2])
+            .with_method_delay(MockMethod::GetAttesterDuties, HOLD);
+        let (mock, tracker, generation) = stamped(mock);
+        let seeded_gen = generation.load(Ordering::Acquire);
+        tracker.fetch_duties_for_epoch(STAMP_EPOCH).await.expect("seed root A");
+        assert_eq!(attester_entry(&tracker).await, entry("0xroot_a", seeded_gen));
+
+        let refresh = tokio::spawn({
+            let tracker = Arc::clone(&tracker);
+            async move { tracker.check_and_refetch_if_root_changed(STAMP_EPOCH).await }
+        });
+        wait_for_arrivals(&mock, MockMethod::GetAttesterDuties, 2).await;
+        bump(&generation);
+        tokio::time::advance(HOLD).await;
+
+        let result = refresh.await.expect("refresh task");
+        assert!(
+            matches!(result, Ok(false)),
+            "a same-root refresh must report no root change, got {result:?}"
+        );
+        assert_eq!(
+            attester_entry(&tracker).await,
+            entry("0xroot_a", seeded_gen),
+            "a same-root answer fetched across a bump must not restamp the entry"
+        );
+        assert_no_attester_reader_hits(&tracker, "same-root refresh held across a bump").await;
+    }
+
+    /// The writer has its BN answer and waits for the attester write guard
+    /// when the generation moves: the re-check under that guard refuses the
+    /// answer.
+    #[tokio::test]
+    async fn bump_while_an_attester_writer_waits_for_its_write_guard_is_discarded() {
+        for (writer, seeded, requests) in
+            [(AttesterWriter::Fetch, None, 1), (AttesterWriter::Refresh, entry("0xroot_a", 0), 2)]
+        {
+            let mock = mock_attester_queue(vec![
+                stamp_response(1, "0xroot_a"),
+                stamp_response(2, "0xroot_b"),
+            ]);
+            let (mock, tracker, generation) = stamped(mock);
+            if seeded.is_some() {
+                tracker.fetch_duties_for_epoch(STAMP_EPOCH).await.expect("seed root A");
+            }
+            let answered = || mock.get_attester_duties_calls().len() == requests;
+            let guard = tracker.cache.write().await;
+
+            let mut write = Box::pin(writer.write(&tracker));
+            poll_until(&mut write, answered, &format!("{writer:?}")).await;
+            bump(&generation);
+            drop(guard);
+
+            let result = write.await;
+            assert!(
+                is_revoked_during_fetch(&result),
+                "{writer:?}: the re-check runs under the write guard it waited for, got {result:?}"
+            );
+            assert_eq!(attester_entry(&tracker).await, seeded, "{writer:?}: nothing new stored");
+            assert_no_attester_reader_hits(&tracker, &format!("{writer:?}")).await;
+        }
     }
 
     #[tokio::test]
     async fn reorg_refresh_replaces_a_stale_entry_with_an_unchanged_root() {
         // kat_exempt: cache freshness only; the root is an opaque BN dependent_root string
-        let (_mock, tracker, generation) = stamped(mock_attester(stamp_response(1, "0xroot_a")));
+        let mock =
+            mock_attester_queue(vec![stamp_response(1, "0xroot_a"), stamp_response(2, "0xroot_a")]);
+        let (_mock, tracker, generation) = stamped(mock);
         tracker.fetch_duties_for_epoch(STAMP_EPOCH).await.expect("seed");
         bump(&generation);
         assert!(!tracker.is_epoch_cached(STAMP_EPOCH).await, "the entry is stale after a bump");
@@ -3442,9 +3560,14 @@ mod tests {
 
         assert!(changed, "a stale entry counts as absent, so the refresh reports a change");
         assert!(tracker.is_epoch_cached(STAMP_EPOCH).await, "the entry is re-stamped");
-        assert_eq!(
-            tracker.get_cached_dependent_root(STAMP_EPOCH).await.as_deref(),
-            Some("0xroot_a")
+        assert_eq!(attester_entry(&tracker).await, entry("0xroot_a", 1));
+        assert!(
+            tracker.get_duty(STAMP_SLOT, 2, 1234).await.is_ok(),
+            "the refresh answer's duty is served"
+        );
+        assert!(
+            tracker.get_duty(STAMP_SLOT, 1, 1234).await.is_err(),
+            "the stale entry's duties are replaced, not kept under the new stamp"
         );
     }
 
@@ -4511,7 +4634,8 @@ mod tests {
     /// `Self::admit_ptc(`, a fn pointer) sends a BN request, and every `fn`
     /// that sends one assigns `fetch_stamp()` before its first `self.beacon.`,
     /// or takes a `FetchStamp` its caller captured. A `fn` that takes an index
-    /// snapshot and calls `fetch_stamp()` calls it before the snapshot.
+    /// snapshot and calls `fetch_stamp` in any form (`self.fetch_stamp()`,
+    /// `Self::fetch_stamp(self)`) calls it before the snapshot.
     fn unstamped_writes(code: &str) -> Vec<String> {
         let mut offenders = Vec::new();
         for item in fn_items(code) {
@@ -4536,7 +4660,7 @@ mod tests {
             {
                 offenders.push(format!("{}: no fetch_stamp() before its first request", item.name));
             }
-            let stamp_at = item.body.find("self.fetch_stamp()");
+            let stamp_at = item.body.find("fetch_stamp(");
             let snapshot_at = item.body.find("self.index_source.indices()");
             if let (Some(stamp_at), Some(snapshot_at)) = (stamp_at, snapshot_at) {
                 if snapshot_at < stamp_at {
@@ -4657,6 +4781,7 @@ mod tests {
             async fn snapshot_first(&self) { let i = self.index_source.indices(); let s = self.fetch_stamp(); let e = self.beacon.x(&i).await; let mut c = self.m.write().await; self.admit_ptc(&mut c, e, s); }
             async fn snapshot_then_inline(&self) { let i = self.index_source.indices(); self.stamped_by_caller_for(&i, self.fetch_stamp()).await; }
             async fn stamp_then_snapshot(&self) { let s = self.fetch_stamp(); let i = self.index_source.indices(); self.stamped_by_caller_for(&i, s).await; }
+            async fn snapshot_then_ufcs(&self) { let i = self.index_source.indices(); self.stamped_by_caller_for(&i, Self::fetch_stamp(self)).await; }
         ";
         assert_eq!(
             unstamped_writes(fixture),
@@ -4672,8 +4797,43 @@ mod tests {
                 "admit_attester: insert helper takes no FetchStamp",
                 "snapshot_first: index snapshot before fetch_stamp()",
                 "snapshot_then_inline: index snapshot before fetch_stamp()",
+                "snapshot_then_ufcs: index snapshot before fetch_stamp()",
             ]
         );
+    }
+
+    #[test]
+    fn a_fetch_stamp_holds_only_the_trackers_own_generation() {
+        let code = production_code();
+        let start = code.find("mod stamp {").expect("the stamp module");
+        let mut depth = 0;
+        let end = code[start..]
+            .char_indices()
+            .find_map(|(offset, c)| {
+                depth += i32::from(c == '{') - i32::from(c == '}');
+                (c == '}' && depth == 0).then_some(start + offset + 1)
+            })
+            .expect("the stamp module closes");
+        let module = compact(&code[start..end]);
+        let names: Vec<&str> = fn_items(&code[start..end]).iter().map(|item| item.name).collect();
+
+        assert!(
+            module.contains("pub(super)structFetchStamp(Option<u64>);"),
+            "the field stays private to the stamp module"
+        );
+        assert_eq!(names, ["generation", "fetch_stamp"], "no other fn in the stamp module");
+        assert!(
+            module.contains("fnfetch_stamp(&self)->FetchStamp{FetchStamp(self.generation_now())}"),
+            "the only constructor loads the tracker's own generation"
+        );
+        assert_eq!(
+            compact(&code).matches("FetchStamp(").count(),
+            2,
+            "only the declaration and fetch_stamp name the tuple"
+        );
+        for forged in ["Self(", "Self{0:", "FetchStamp{0:", "Default"] {
+            assert!(!module.contains(forged), "the stamp module builds no stamp through {forged}");
+        }
     }
 
     fn key_set(keys: &[&str]) -> BTreeSet<String> {
