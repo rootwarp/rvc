@@ -315,6 +315,26 @@ The items below give the correct text for parts of the v0.9.0 release notes that
 
    That is true only for `FULU_FORK_EPOCH` and `GLOAS_FORK_EPOCH`. If a node schedules the fork but has no `*_FORK_VERSION` key, startup fails. At a later re-check, the missing version alone does not revoke the node.
 
+11. **#924: the GCP secrets of another fleet.** The title of this v0.9.0 section is not correct:
+
+   > GCP secret provider: a strict, case-sensitive starts-with prefix, so another fleet's secrets in a shared project are never loaded
+
+   rvc loads the secrets of another fleet if their ids start with your prefix. With an empty prefix, it reads every secret of the project as a key. Only ids that end with `-password` are not keys. Give each fleet a prefix that is not the start of the prefix of another fleet.
+
+12. **#924: the epoch of a voluntary exit.** Section: "Exit CLI: check the BN's GVR and Capella version, refuse pre-Capella epochs, write the BLS change as an array". This v0.9.0 text is not exact:
+
+   > The keymanager `POST /eth/v1/validator/{pubkey}/voluntary_exit` returns 400 when the explicit epoch is before Capella, or when Capella is unscheduled.
+
+   Both cases apply only to a request with an `epoch`. Without it, rvc uses the epoch of the local clock and does not check it.
+
+   The section also permits `--network custom` with `--genesis-validators-root`. That skips the Capella check, so use the name of the network if it has one.
+
+13. **#924: a keystore DELETE that fails.** Section: "Keymanager DELETE: `not_active` for a key with history, the real GVR, and on-disk cleanup for an unloaded key". This v0.9.0 text is not complete:
+
+   > If an import holds the window past the wait bound, the DELETE returns HTTP 503 with `Retry-After` and removes nothing.
+
+   The DELETE removes no key, but the loaded keys of the request stay disabled. This is also true for two other answers: HTTP 500 if the signing drain or the export fails, and HTTP 503 without `Retry-After` if the export starts too late. `docs/keymanager-api.md` says what to do next.
+
 ## W4.4 migration: changes and steps for operators
 
 These changes can stop a start, refuse a command, or change a log line or a metric that a script reads. Each item names the section above that describes it. The code of items 1 to 7 is already in v0.9.0. Their sections are under "Shipped in v0.9.0 without a release note".

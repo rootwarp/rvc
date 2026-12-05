@@ -150,7 +150,17 @@ Delete one or more local keystores. Slashing protection is exported before delet
 | `not_found` | No matching keystore was found in the directory, and there is no slashing history. Skipped files (unreadable, or a symlink resolving outside the directory) are left in place. The interchange still carries an empty record for the key under the node's real genesis validators root. |
 | `error` | Deletion failed, or the pubkey is registered only as a remote key (`error`). A remote-only key is refused with no denylist write, no enable-token cancel, and no export entry; delete it through `DELETE /eth/v1/remotekeys`. A loaded key stays in the signing registry until secret removal, the keystore-directory fsync, and the denylist write all succeed, so the DELETE can be retried. The denylist may already contain the pubkey when import-secret removal or the keystore-directory fsync failed. If the keystore-directory fsync failed, the persisted import password stays until a retry of the DELETE succeeds. A failure to remove the keystore JSON returns before the denylist write. |
 
-Slashing protection is exported per requested key before anything is removed. The export set is the loaded members plus every other parsed pubkey that, after the signing drain, is neither loaded nor registered as a remote key. The export is admitted in the free slot window. When an import holds that window past the wait bound, DELETE returns HTTP 503 with a `Retry-After` header and removes nothing. Every response, including an all-`not_found` body and an empty pubkey list, carries the node's genesis validators root. A key that is not loaded but still has a readable keystore file inside the directory is removed by the pubkey inside that file. A file that cannot be read, or a symlink that resolves outside the directory, is left in place and counts as no matching keystore. rvc logs a warning with the name of each such file. The denylist entry stops the key after a restart.
+Slashing protection is exported per requested key before anything is removed. The export set is the loaded members plus every other parsed pubkey that, after the signing drain, is neither loaded nor registered as a remote key. The export is admitted in the free slot window. Every response, including an all-`not_found` body and an empty pubkey list, carries the node's genesis validators root. A key that is not loaded but still has a readable keystore file inside the directory is removed by the pubkey inside that file. A file that cannot be read, or a symlink that resolves outside the directory, is left in place and counts as no matching keystore. rvc logs a warning with the name of each such file. The denylist entry stops the key after a restart.
+
+These errors stop the DELETE before it removes a key:
+
+| Response | Cause |
+|----------|-------|
+| `503` with `Retry-After` | An import holds the free slot window for too long. |
+| `503` without `Retry-After` | The export could not start in its free slot window. |
+| `500` | The signing drain timed out, or the export failed. |
+
+**The loaded keys of the request stay disabled after such an error.** To delete them, send the DELETE again. To use a key again instead, stop rvc, set `enabled = true` for the key in the validators file, and start rvc.
 
 If rvc cannot import the exported history of a requested key, DELETE returns HTTP 500 and removes nothing. The message names the key and the reason. An old release can have stored such a history, with an epoch or a slot of `2^63` or more. Each loaded key of the request stays in place and stays disabled, and a retry gives the same result. Then:
 
@@ -417,7 +427,7 @@ Sign a voluntary exit message for a validator. Returns the signed exit without s
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `epoch` | Uint64 (string) | No | Epoch for the exit. If omitted, the current epoch is auto-detected from the beacon node. |
+| `epoch` | Uint64 (string) | No | Epoch for the exit. If omitted, rvc uses the current epoch of the local clock and does not compare it with Capella. |
 
 **Examples:**
 
@@ -443,7 +453,7 @@ POST /eth/v1/validator/0x93247f.../voluntary_exit?epoch=300000
 All numeric fields (`epoch`, `validator_index`) are string-encoded per spec. The `signature` is `0x`-prefixed hex (96 bytes).
 
 **Errors:**
-- `400` — invalid pubkey or non-numeric epoch query param
+- `400` — invalid pubkey, non-numeric `epoch`, or an `epoch` before the Capella fork. If Capella is not scheduled, each `epoch` gives `400`
 - `404` — validator not found locally or on the beacon node
 - `500` — beacon node unreachable, signing failure, or voluntary exit not configured
 

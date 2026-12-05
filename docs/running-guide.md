@@ -214,7 +214,7 @@ the signed exit to the beacon node after `--confirm`.
 
 - `--network` defaults to `mainnet`.
 - The command refuses when the beacon node's genesis validators root does not match the local root.
-- On a named network it refuses when the beacon node's Capella epoch or fork version does not match the preset. Custom networks are not checked against a preset.
+- On a named network it refuses when the beacon node's Capella epoch or fork version does not match the preset. Custom networks are not checked against a preset, so use the name of the network if it has one.
 - It refuses an explicit `--epoch` before the Capella fork epoch, and every explicit epoch when Capella is unscheduled (`u64::MAX`). On a named network it also refuses when the local clock is before Capella.
 
 ## Configuration File
@@ -802,7 +802,8 @@ rvc start -c config.toml \
 ```
 
 The GCP secret id must start with the configured prefix (case-sensitive); a
-secret whose id only contains the prefix is not loaded.
+secret whose id only contains the prefix is not loaded. A secret whose id ends
+with `-password` is not a key: it is the password of a keystore secret.
 
 If two fleets share a project, do not let the prefix of one fleet start with the
 prefix of the other fleet. For example, `validator-key-` also loads the secrets
