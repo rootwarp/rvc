@@ -2901,6 +2901,75 @@ mod tests {
         assert_eq!(step_state(&f.runner, PrepareProposers), (Some(StepOutcome::Done), true));
     }
 
+    /// Records the `epoch` of each epoch-boundary summary.
+    #[derive(Clone, Default)]
+    struct Summaries(Arc<parking_lot::Mutex<Vec<u64>>>);
+
+    #[derive(Default)]
+    struct SummaryLine {
+        summary: bool,
+        epoch: Option<u64>,
+    }
+
+    impl tracing::field::Visit for SummaryLine {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "epoch" {
+                self.epoch = Some(value);
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.summary = format!("{value:?}") == "Epoch boundary summary";
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Summaries {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut line = SummaryLine::default();
+            event.record(&mut line);
+            if line.summary {
+                self.0.lock().extend(line.epoch);
+            }
+        }
+    }
+
+    /// A first pass cut at the epoch's end still logs the epoch's summary,
+    /// once. The slot-32 pass parks in ReorgCheck's attester request, and
+    /// slot 64 is processed meanwhile. When ReorgCheck's bound ends the
+    /// hold, pass 32 starts no further step and logs epoch 1's summary.
+    /// Then epoch 2's first pass parks in ReorgCheck, before its summary.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_first_pass_cut_at_the_epoch_end_still_logs_its_summary() {
+        let att = MockMethod::GetAttesterDuties;
+        let _metrics = m2_metric_lock().await;
+        let held = proposer_duties_at(ROOT_A).with_method_delay(att, HOLD);
+        let f = fixture_seeded(held, SecretKey::generate(), false, &[]).await;
+        let summaries = Summaries::default();
+        let subscriber = tracing_subscriber::registry().with(summaries.clone());
+        let _default = tracing::subscriber::set_default(subscriber);
+        let logged = || summaries.0.lock().clone();
+        let runner = spawn_runner(&f);
+
+        runner.slots.send_replace(Some(32));
+        await_arrivals(&f.mock, att, 1).await;
+        assert!(logged().is_empty(), "pass 32 is held in ReorgCheck");
+        runner.slots.send_replace(Some(64));
+        tokio::time::advance(f.runner.timeouts.duty_fetch).await;
+        await_arrivals(&f.mock, att, 2).await;
+
+        let epoch = f.runner.progress.lock().as_ref().map(|progress| progress.epoch);
+        assert_eq!(epoch, Some(2), "epoch 2's first pass is held in ReorgCheck");
+        assert_eq!(arrivals(&f.mock, MockMethod::PrepareBeaconProposer), 0, "pass 32 was cut");
+        assert_eq!(logged(), [1], "the cut pass 32 logs epoch 1's summary, once");
+        shut_down_within_budget(runner, "epoch 2's ReorgCheck in flight").await;
+    }
+
     /// Records the `slot` of each `epoch.boundary` pass span opened.
     #[derive(Clone, Default)]
     struct PassSlots(Arc<parking_lot::Mutex<Vec<Slot>>>);
