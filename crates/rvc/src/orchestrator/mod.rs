@@ -20,6 +20,8 @@ pub(crate) mod sync_committee;
 pub(crate) mod utils;
 pub mod validation;
 
+#[cfg(test)]
+pub(crate) use coordinator::tests::m2_metric_lock;
 pub use coordinator::{
     AttestationOutcome, AttestationResult, DutyOrchestrator, OrchestratorConfig, OrchestratorDeps,
     OrchestratorHandle, PubkeyMap, COLD_PROPOSER_FETCH_DEADLINE, DEFAULT_PRE_PROPOSAL_DEADLINE,

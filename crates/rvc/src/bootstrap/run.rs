@@ -1493,6 +1493,8 @@ mod tests {
         };
 
         const HOLD: Duration = Duration::from_secs(3_600);
+        // The slot loop writes the process-wide fork gauges.
+        let _metrics = crate::orchestrator::m2_metric_lock().await;
         let mock = Arc::new(
             MockBeaconNodeClient::new()
                 .with_prepare_beacon_proposer(|_| Ok(()))
@@ -1575,7 +1577,12 @@ mod tests {
         for task in ["duty_orchestrator", epoch_boundary::TASK_NAME] {
             assert!(outcome.joined.contains(&task), "{task} joins: {:?}", outcome.joined);
         }
-        assert!(mock.prepare_beacon_proposer_calls().is_empty(), "the held prepares were dropped");
+        // The mock records a prepare only when its hold ends, so wait past it.
+        tokio::time::sleep(2 * HOLD).await;
+        assert!(
+            mock.prepare_beacon_proposer_calls().is_empty(),
+            "the held prepare must be dropped, not finish after the drain"
+        );
     }
 
     /// ARCH-2i / NFR-3: pin EXIT_* numeric values so a silent renumber fails CI.

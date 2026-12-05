@@ -2517,6 +2517,63 @@ mod tests {
         drop(orchestrator);
     }
 
+    /// `shutdown_requested` resolves on a `true` value, also when the
+    /// receiver saw that value before the wait.
+    #[test]
+    fn shutdown_requested_resolves_on_a_true_value_seen_or_not() {
+        use futures::FutureExt;
+
+        let (_tx, mut rx) = watch::channel(true);
+        assert!(
+            shutdown_requested(&mut rx).now_or_never().is_some(),
+            "an initial true must resolve the wait at once"
+        );
+        assert!(
+            shutdown_requested(&mut rx).now_or_never().is_some(),
+            "a true that the receiver saw must resolve the next wait at once"
+        );
+    }
+
+    /// A suspended `shutdown_requested` wait stays pending after a `false`
+    /// write, and resolves on the next `true` write or on a lost sender.
+    #[test]
+    fn shutdown_requested_ignores_a_false_write() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (tx, mut rx) = watch::channel(false);
+        let mut wait = std::pin::pin!(shutdown_requested(&mut rx));
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "a false value must not resolve the wait"
+        );
+        tx.send(false).expect("receiver alive");
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "a false write while the wait is suspended must not resolve it"
+        );
+        tx.send(true).expect("receiver alive");
+        assert_eq!(
+            wait.as_mut().poll(&mut cx),
+            Poll::Ready(()),
+            "a true write must resolve the wait"
+        );
+
+        let (tx, mut rx) = watch::channel(false);
+        let mut wait = std::pin::pin!(shutdown_requested(&mut rx));
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "a false value must not resolve the wait"
+        );
+        drop(tx);
+        assert_eq!(
+            wait.as_mut().poll(&mut cx),
+            Poll::Ready(()),
+            "a lost sender must resolve the wait"
+        );
+    }
+
     /// The runner fetches into the orchestrator's own tracker, the one the
     /// slot loop and the subscription step read, under the configured
     /// `duty_fetch` bound rather than the default.
