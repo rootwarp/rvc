@@ -747,3 +747,16 @@ The new counter `rvc_signer_refusals_total` counts each sign that the VC signer 
 - `rvc_attestations_total` does not change. `success` and `failed` count beacon node outcomes only. A `refused` status there would add to the K4 liveness check of `scripts/devnet/report.sh`, which adds all statuses together.
 - To find refused attestations, use `increase(rvc_signer_refusals_total{duty="attestation"}[5m]) > 0`.
 - `rvc-signer` does not write this family.
+
+## Slashing protection: one process for each slashing database, a second process is refused
+
+`rvc`, `rvc-signer` and each `rvc` command that opens the slashing database take an exclusive lock on `<db file>.lock` when they open it (#1235). Before this change, two processes could use one slashing database. The compensating delete of one process could then remove a reserved row that the other process still needed for protection.
+
+- A second process on the same database stops with `slashing protection database at <path> is in use: another process holds <db file>.lock` (`SlashingError::DatabaseInUse`). It does not read or write the database. This applies to a second `rvc` or `rvc-signer`, and also to `rvc slashing prune` and `rvc voluntary-exit` / `rvc prepare-exit` against the database of a running `rvc`. Stop the other process first. To sign an exit while `rvc` runs, use `POST /eth/v1/validator/{pubkey}/voluntary_exit` of the keymanager API.
+- `<db file>` is the canonical path of the database file. A relative path, a symlink to the database or to its directory, and a symlink to a database that does not exist yet all get the same lock.
+- A hard link is a second path to the same database with its own lock file. Thus the open is refused with `SlashingError::HardLinked` when the database file, its `-wal` or its `-shm` has more than one link (Unix). A hard-link backup of a live database directory (for example `cp -al` or rsnapshot) also makes a second link. Remove the other link, and back up with a copy.
+- A path that starts with `file:` (a SQLite URI) is refused. Give the file path. A path that is not a regular file, for example a directory, is refused with a clear error.
+- The kernel releases the lock when the process stops, also after a crash or `SIGKILL`. A restart needs no manual step. Do not delete the `.lock` file. `--disable-keystore-locking` does not disable this lock.
+- A second `rvc` on the same database now stops at this lock with exit status 1, before the keystore lock (exit status 14).
+- The lock is advisory and works between processes on one host. On a network filesystem it possibly does not see a holder on a different host. Keep the database on a local volume.
+- In one process, all handles of one database share the lock.

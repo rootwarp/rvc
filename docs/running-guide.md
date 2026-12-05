@@ -553,6 +553,31 @@ Risk (same-key-two-places):
 - Prefer moving the DB to a WAL-capable local volume instead of using the
   escape hatch in production.
 
+### One slashing DB, one process
+
+`rvc`, `rvc-signer` and each `rvc` command that opens the slashing DB (for
+example `rvc slashing prune` and `rvc voluntary-exit`) take an exclusive lock
+on `<db file>.lock` when they open it. `<db file>` is the canonical path of
+the DB file, so a relative path, a symlink to the DB or to its directory, and a
+symlink to a DB that does not exist yet all get the same lock. When another
+process holds the DB, the open fails with "slashing protection database at ...
+is in use", and the process does not read or write the DB. Stop the other
+process first. To sign an exit while `rvc` runs, use
+`POST /eth/v1/validator/{pubkey}/voluntary_exit` of the keymanager API.
+
+A hard link is a second path to the same DB with its own lock file. Thus the
+open is refused when the DB file, its `-wal` or its `-shm` has more than one
+link. A hard-link backup (for example `cp -al` or rsnapshot) of a live DB
+directory also makes a second link: remove it, and back up with a copy. A
+SQLite `file:` URI is refused: give the file path.
+
+The kernel releases the lock when the process stops, also after a crash or
+`SIGKILL`, so a restart does not need a manual step. Do not delete the
+`.lock` file. The `--disable-keystore-locking` flag does not disable this
+lock. The lock is advisory. On a network filesystem it possibly does not see a
+holder on a different host, which is one more reason to keep the DB on a
+local volume.
+
 ### `keystore_path` / `slashing_db_path` must travel together
 
 These two paths are **independently settable** in config and CLI:

@@ -7,8 +7,17 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::file_lock::DbFileLock;
 use super::SlashingDb;
 use crate::error::SlashingError;
+
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    /// Test-only: runs once in the next open on this thread, after the lock
+    /// and before the first file operation.
+    static OPEN_AFTER_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// SQLite main-database file magic (`"SQLite format 3\0"`).
 ///
@@ -47,7 +56,25 @@ impl SlashingDb {
     /// startup (the VC builder) must gate that path on an explicit opt-in.
     pub fn open_with_create_info<P: AsRef<Path>>(path: P) -> Result<(Self, bool), SlashingError> {
         let path = path.as_ref();
-        let created_fresh = Self::preflight_path(path)?;
+        // SQLite can read a `file:` name as a URI and open a different file
+        // than the one that the lock covers (#1235).
+        if Self::is_sqlite_uri(path) {
+            return Err(SlashingError::InspectFailed {
+                path: path.display().to_string(),
+                message: "a SQLite `file:` URI is not accepted; give the file path".to_owned(),
+            });
+        }
+        // Before the preflight and before SQLite: a refused open reads and
+        // writes nothing (#1235).
+        let file_lock = DbFileLock::acquire(path)?;
+        // From here every file operation uses the file that the lock covers.
+        // `path` stays for messages and for `Self::path`.
+        let db_file = file_lock.db_file().to_path_buf();
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(hook) = OPEN_AFTER_LOCK_HOOK.with(std::cell::RefCell::take) {
+            hook();
+        }
+        let created_fresh = Self::preflight_path(path, &db_file)?;
 
         // Existing files: open without CREATE so we never silently re-create.
         // Missing files: CREATE is required (caller already opted in, or this
@@ -56,22 +83,19 @@ impl SlashingDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI
         } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
-        let conn = Connection::open_with_flags(path, flags)?;
+        let conn = Connection::open_with_flags(&db_file, flags)?;
 
         Self::configure_pragmas(&conn)?;
 
         // Set restrictive file permissions (owner-only read/write) on the
         // main DB file before any data is written.
         #[cfg(unix)]
-        Self::chmod_main_file(path)?;
+        Self::chmod_main_file(&db_file)?;
 
-        let db = Self::from_connection(conn, Some(path.to_path_buf()));
+        let db = Self::from_connection(conn, Some(path.to_path_buf()), Some(file_lock));
 
         // `migrate()` creates tables if they don't exist (v2-native CREATE TABLE).
         // Then `migrate_to_v2` checks if the existing schema is v1 and upgrades.
@@ -79,7 +103,7 @@ impl SlashingDb {
         // set schema_version=2 without needing a backup (tables are fresh/empty).
         // Finally `migrate_to_v3` re-keys indices from CN-scoped to pubkey-scoped.
         db.migrate()?;
-        db.migrate_to_v2(path)?;
+        db.migrate_to_v2(&db_file)?;
         db.migrate_to_v3()?;
         {
             let conn = db.conn.lock();
@@ -102,7 +126,7 @@ impl SlashingDb {
         // WAL Mode".  This chmod is best-effort: missing sidecars (e.g. on
         // a pre-WAL fallback) and chmod errors are warn-logged, not fatal.
         #[cfg(unix)]
-        Self::chmod_sidecars(path);
+        Self::chmod_sidecars(&db_file);
 
         if created_fresh {
             tracing::info!(
@@ -115,17 +139,34 @@ impl SlashingDb {
         Ok((db, created_fresh))
     }
 
-    /// SEC-3: inspect `path` before SQLite open.
+    /// Test-only: run `hook` once in the next open on this thread, after the
+    /// lock and before the first file operation.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_open_after_lock_hook_for_test(hook: impl FnOnce() + 'static) {
+        OPEN_AFTER_LOCK_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// True when `path` starts with `file:` (any case), the SQLite URI prefix.
+    fn is_sqlite_uri(path: &Path) -> bool {
+        path.as_os_str()
+            .as_encoded_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+    }
+
+    /// SEC-3: inspect `file` (the locked file of `path`) before SQLite open.
+    /// Errors name `path`.
     ///
-    /// Returns `true` if the path is missing (caller will create). Returns
+    /// Returns `true` if the file is missing (caller will create). Returns
     /// `false` if a non-empty SQLite-header file is present. Rejects 0-byte
     /// and corrupt-header files as [`SlashingError::CorruptOrEmpty`].
-    fn preflight_path(path: &Path) -> Result<bool, SlashingError> {
-        if !path.exists() {
+    fn preflight_path(path: &Path, file: &Path) -> Result<bool, SlashingError> {
+        if !file.exists() {
             return Ok(true);
         }
 
-        let meta = std::fs::metadata(path).map_err(|e| SlashingError::InspectFailed {
+        let meta = std::fs::metadata(file).map_err(|e| SlashingError::InspectFailed {
             path: path.display().to_string(),
             message: e.to_string(),
         })?;
@@ -137,7 +178,7 @@ impl SlashingDb {
             });
         }
 
-        let mut file = std::fs::File::open(path).map_err(|e| SlashingError::InspectFailed {
+        let mut file = std::fs::File::open(file).map_err(|e| SlashingError::InspectFailed {
             path: path.display().to_string(),
             message: e.to_string(),
         })?;
@@ -260,7 +301,7 @@ impl SlashingDb {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn open_with_conn_for_testing(conn: Connection) -> Result<Self, SlashingError> {
         Self::configure_pragmas(&conn)?;
-        let db = Self::from_connection(conn, None);
+        let db = Self::from_connection(conn, None, None);
         db.migrate()?;
         {
             let mut conn = db.conn.lock();
@@ -281,7 +322,7 @@ impl SlashingDb {
     /// Creates the full v3 schema directly (no backup needed — there is no file).
     pub fn open_in_memory() -> Result<Self, SlashingError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self::from_connection(conn, None);
+        let db = Self::from_connection(conn, None, None);
         // Create tables (v2-native layout).
         db.migrate()?;
         // Set schema_version = 2 (CN-keyed indices are created transiently here
