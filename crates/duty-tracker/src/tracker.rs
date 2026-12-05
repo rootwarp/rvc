@@ -1024,8 +1024,9 @@ impl DutyTracker {
             .await
             .map_err(DutyTrackerError::BeaconError)?;
 
-        // Compare against the entry visible now, under the write guard: the
-        // read above may be outdated by another writer.
+        // Compare against the entry visible under the request stamp, read
+        // under the write guard: the read above may be outdated by another
+        // writer.
         let mut cache = self.ptc_cache.write().await;
         let cached = servable(&cache, epoch, stamp.generation());
         let same_snapshot = cached
@@ -4589,6 +4590,7 @@ mod tests {
     struct FnItem<'a> {
         name: &'a str,
         public: bool,
+        raw_signature: &'a str,
         signature: String,
         body: String,
     }
@@ -4627,6 +4629,7 @@ mod tests {
             items.push(FnItem {
                 name: &rest[..name_len],
                 public: line.split_whitespace().any(|word| word.starts_with("pub")),
+                raw_signature: &code[start..body_start],
                 signature: compact(&code[start..body_start]),
                 body: compact(&code[body_start..body_end]),
             });
@@ -4641,13 +4644,24 @@ mod tests {
     /// A read is `.read().await`, or a call to a guard helper: a `fn` returning
     /// `RwLockReadGuard`, which leaves the check to its caller. A check is
     /// `visible(`, or a call to a `fn` whose body calls `visible(`.
+    ///
+    /// The scan is lexical and not complete. It does not see:
+    /// - a guard helper called through a fn pointer or an alias
+    ///   (`let h = Self::ptc_read; h(self)`), or inside a macro;
+    /// - a stored guard future moved to another binding (`let g = f;`), or a
+    ///   shadowed binding with the same name: the first `name.await` counts;
+    /// - which guard a check reads: a check of another guard, or of no guard,
+    ///   in the same section counts;
+    /// - control flow: a check in a branch that does not run counts;
+    /// - text in `/* */` comments or string literals.
+    ///
+    /// A guard future that is not awaited at once and is not bound by `let`
+    /// (`join(self.ptc_read(), x).await`) fails closed: it is an offender.
     fn unchecked_reads(code: &str) -> Vec<String> {
         let items = fn_items(code);
         let is_guard_helper = |item: &FnItem<'_>| item.signature.contains("->RwLockReadGuard<");
-        let mut reads = vec![".read().await".to_string()];
-        reads.extend(
-            items.iter().filter(|i| is_guard_helper(i)).map(|i| format!(".{}().await", i.name)),
-        );
+        let helpers: Vec<&str> =
+            items.iter().filter(|i| is_guard_helper(i)).map(|i| i.name).collect();
         let mut checks = vec!["visible(".to_string()];
         checks.extend(
             items.iter().filter(|i| i.body.contains("visible(")).map(|i| format!("{}(", i.name)),
@@ -4655,12 +4669,7 @@ mod tests {
 
         let mut offenders = Vec::new();
         for item in items.iter().filter(|item| !is_guard_helper(item)) {
-            let mut at: Vec<usize> = reads
-                .iter()
-                .flat_map(|read| item.body.match_indices(read.as_str()).map(|(i, m)| i + m.len()))
-                .collect();
-            at.sort_unstable();
-            for end in at {
+            for end in read_ends(&item.body, &helpers) {
                 let section = item.body[end..].split(".await").next().unwrap_or_default();
                 if !checks.iter().any(|check| section.contains(check.as_str())) {
                     offenders.push(item.name.to_string());
@@ -4670,9 +4679,98 @@ mod tests {
         offenders
     }
 
+    /// Where each read in `body` ends, in source order: after `.read().await`,
+    /// or after a call to one of `helpers` in any form (`self.h()`,
+    /// `self.h(epoch)`, `Self::h(self)`, `h(&m)`) and the `.await` that takes
+    /// the guard. For `let f = self.h(); ... f.await` that is `f.await`, so
+    /// only a check after it counts. A future that is not awaited at once and
+    /// not bound by `let` ends at the end of `body`.
+    fn read_ends(body: &str, helpers: &[&str]) -> Vec<usize> {
+        let await_len = ".await".len();
+        let mut ends: Vec<usize> =
+            body.match_indices(".read().await").map(|(i, m)| i + m.len()).collect();
+        for helper in helpers {
+            for (at, call) in body.match_indices(&format!("{helper}(")) {
+                if body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let end = call_end(body, at + call.len() - 1);
+                ends.push(if body[end..].starts_with(".await") {
+                    end + await_len
+                } else {
+                    bound_await_end(body, at, end)
+                });
+            }
+        }
+        ends.sort_unstable();
+        ends
+    }
+
+    /// The index after the `)` that closes the `(` at `open`, or the end of
+    /// `body` if it is not closed.
+    fn call_end(body: &str, open: usize) -> usize {
+        let mut depth = 0;
+        for (offset, c) in body[open..].char_indices() {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            if depth == 0 {
+                return open + offset + 1;
+            }
+        }
+        body.len()
+    }
+
+    /// For a call at `at..end` bound by `let f =` or `let mut f =`, the index
+    /// after the first `f.await` from `end`; else the end of `body`.
+    fn bound_await_end(body: &str, at: usize, end: usize) -> usize {
+        let before = &body[..at];
+        let receiver = ["self.", "Self::"]
+            .iter()
+            .find_map(|receiver| before.strip_suffix(receiver))
+            .unwrap_or(before);
+        let Some(bound) = receiver.strip_suffix('=') else {
+            return body.len();
+        };
+        let start = bound.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1);
+        let Some(name) = bound[start..].strip_prefix("let") else {
+            return body.len();
+        };
+        [Some(name), name.strip_prefix("mut")]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| {
+                let awaited = format!("{name}.await");
+                body[end..]
+                    .match_indices(&awaited)
+                    .find(|(i, _)| {
+                        !body[..end + i].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                    .map(|(i, m)| end + i + m.len())
+            })
+            .min()
+            .unwrap_or(body.len())
+    }
+
     /// The only `admit_*` helpers: with `insert_proposer`, the only cache inserters.
     const ADMIT_HELPERS: [&str; 4] =
         ["admit_attester", "admit_proposer", "admit_ptc", "admit_sync"];
+
+    /// Whether `signature` has a parameter typed `&mut` or `&'a mut`.
+    fn takes_mut_param(signature: &str) -> bool {
+        signature.match_indices(':').any(|(at, _)| {
+            let Some(after) = signature[at + 1..].trim_start().strip_prefix('&') else {
+                return false;
+            };
+            let mut after = after.trim_start();
+            if let Some(lifetime) = after.strip_prefix('\'') {
+                let len = lifetime.find(|c: char| !c.is_alphanumeric() && c != '_');
+                after = lifetime[len.unwrap_or(lifetime.len())..].trim_start();
+            }
+            after
+                .strip_prefix("mut")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    }
 
     /// The `fn`s in `code` that break the insert rule, with the reason.
     ///
@@ -4683,17 +4781,57 @@ mod tests {
     /// A `fn` that names an admit helper in any form (`self.admit_ptc(`,
     /// `Self::admit_ptc(`, a fn pointer) sends a BN request, and every `fn`
     /// that sends one assigns `fetch_stamp()` before its first `self.beacon.`,
-    /// or takes a `FetchStamp` its caller captured. A `fn` that takes an index
+    /// or takes a `FetchStamp` its caller captured. Each admit follows its own
+    /// request with no `fetch_stamp` capture between them or in the admit's
+    /// own arguments, so a stamp taken after one request cannot admit its
+    /// answer even when an earlier capture comes before the first request. A
+    /// capture in an argument before a request in a later argument is
+    /// evaluated first, so it passes. A `fn` that takes an index
     /// snapshot and calls `fetch_stamp` in any form (`self.fetch_stamp()`,
     /// `Self::fetch_stamp(self)`) calls it before the snapshot.
+    ///
+    /// An extracted inserter cannot hide an insert: a `fn` with a `&mut` or
+    /// `&'a mut` parameter other than `&mut self` (a map, a guard,
+    /// `impl DerefMut`) inserts (`.insert(`, `.extend(`, `.entry(`) only if it
+    /// is an insert helper. Only the insert helpers stamp an entry: elsewhere `fetched_gen`
+    /// is not assigned, set in a struct literal to anything but `None`, or
+    /// changed through a method (`.replace(`).
+    ///
+    /// The scan is lexical and not complete. It does not see:
+    /// - a field shorthand (`E { fetched_gen }`) or a `&mut` borrow of
+    ///   `fetched_gen`;
+    /// - an insert through a method with another name, or a `&mut` map in a
+    ///   closure parameter or a struct field;
+    /// - a BN request that does not start with `self.beacon.` (an alias such
+    ///   as `let b = &self.beacon;`, or a helper that sends it);
+    /// - an admit helper called through a fn pointer: only the text up to its
+    ///   name is checked;
+    /// - control flow: it reads source order, so a request in a loop that
+    ///   one capture before the loop covers, or a capture in a branch that
+    ///   does not run, passes;
+    /// - which stamp an admit takes: any capture before the request counts;
+    /// - macros, `/* */` comments and string literals.
     fn unstamped_writes(code: &str) -> Vec<String> {
         let mut offenders = Vec::new();
         for item in fn_items(code) {
-            let holds_guard =
-                item.signature.contains("RwLockWriteGuard") || item.body.contains(".write().await");
+            let holds_map = item.signature.contains("RwLockWriteGuard")
+                || takes_mut_param(item.raw_signature)
+                || item.body.contains(".write().await");
+            let inserts = [".insert(", ".extend(", ".entry("].iter().any(|m| item.body.contains(m));
             let inserter = ADMIT_HELPERS.contains(&item.name) || item.name == "insert_proposer";
-            if holds_guard && item.body.contains(".insert(") && !inserter {
+            if holds_map && inserts && !inserter {
                 offenders.push(format!("{}: inserts outside the admit_* helpers", item.name));
+            }
+            let stamps = item.body.match_indices("fetched_gen").any(|(at, field)| {
+                let rest = &item.body[at + field.len()..];
+                (rest.starts_with('=') && !rest.starts_with("=="))
+                    || (rest.starts_with(':')
+                        && !(rest.starts_with(":None,") || rest.starts_with(":None}")))
+                    || rest.starts_with('.')
+            });
+            if stamps && !inserter {
+                offenders
+                    .push(format!("{}: stamps an entry outside the insert helpers", item.name));
             }
             let proposer_admitters = ["admit_proposer", "cache_proposer_duties"];
             if item.body.contains("insert_proposer(") && !proposer_admitters.contains(&item.name) {
@@ -4709,6 +4847,26 @@ mod tests {
                 && !stamped_by_caller
             {
                 offenders.push(format!("{}: no fetch_stamp() before its first request", item.name));
+            }
+            let late_stamp = ADMIT_HELPERS
+                .iter()
+                .flat_map(|helper| item.body.match_indices(helper))
+                .any(|(admit_at, helper)| {
+                    let name_end = admit_at + helper.len();
+                    let end = if item.body[name_end..].starts_with('(') {
+                        call_end(&item.body, name_end)
+                    } else {
+                        name_end
+                    };
+                    let call = &item.body[..end];
+                    call.rfind("self.beacon.")
+                        .is_some_and(|request_at| call[request_at..].contains("fetch_stamp("))
+                });
+            if late_stamp {
+                offenders.push(format!(
+                    "{}: admits under a fetch_stamp() taken after its request",
+                    item.name
+                ));
             }
             let stamp_at = item.body.find("fetch_stamp(");
             let snapshot_at = item.body.find("self.index_source.indices()");
@@ -4767,8 +4925,36 @@ mod tests {
             async fn skipped(&self) -> bool { let m = self.map.read().await; m.is_empty() }
             async fn late(&self) -> bool { let m = self.guard().await; self.x().await; check(1) }
             async fn twice(&self) { let a = self.guard().await; check(a.len()); self.guard().await; }
+            async fn guard_at(&self, epoch: u64) -> RwLockReadGuard<'_, Map> { self.map.read().await }
+            async fn arg_checked(&self) -> bool { let m = self.guard_at(f(1)).await; check(m.len()) }
+            async fn arg_skipped(&self) -> bool { let m = self.guard_at(1).await; m.is_empty() }
+            async fn ufcs_checked(&self) -> bool { let m = Self::guard_at(self, 1).await; check(1) }
+            async fn ufcs_skipped(&self) -> bool { let m = Self::guard_at(self, 1).await; m.is_empty() }
+            async fn ufcs_bare(&self) -> bool { let m = Self::guard(self).await; m.is_empty() }
+            async fn deferred(&self) -> bool { let f = self.guard_at(1); let m = f.await; check(1) }
+            async fn deferred_early(&self) -> bool { let f = self.guard_at(1); check(1); let m = f.await; m.is_empty() }
+            async fn free_guard(m: &RwLock<Map>) -> RwLockReadGuard<'_, Map> { m.read().await }
+            async fn free_checked(&self) -> bool { let m = free_guard(&self.map).await; check(m.len()) }
+            async fn free_skipped(&self) -> bool { let m = free_guard(&self.map).await; m.is_empty() }
+            async fn deferred_other_check(&self) -> bool { let f = self.guard_at(1); let a = self.guard().await; check(a.len()); let m = f.await; m.is_empty() }
+            async fn deferred_mut(&self) -> bool { let mut f = self.guard_at(1); let m = f.await; check(1) }
+            async fn deferred_unbound(&self) -> bool { let m = join(self.guard_at(1), x).await; check(1) }
         ";
-        assert_eq!(unchecked_reads(fixture), ["skipped", "late", "twice"]);
+        assert_eq!(
+            unchecked_reads(fixture),
+            [
+                "skipped",
+                "late",
+                "twice",
+                "arg_skipped",
+                "ufcs_skipped",
+                "ufcs_bare",
+                "deferred_early",
+                "free_skipped",
+                "deferred_other_check",
+                "deferred_unbound"
+            ]
+        );
     }
 
     #[test]
@@ -4832,12 +5018,35 @@ mod tests {
             async fn snapshot_then_inline(&self) { let i = self.index_source.indices(); self.stamped_by_caller_for(&i, self.fetch_stamp()).await; }
             async fn stamp_then_snapshot(&self) { let s = self.fetch_stamp(); let i = self.index_source.indices(); self.stamped_by_caller_for(&i, s).await; }
             async fn snapshot_then_ufcs(&self) { let i = self.index_source.indices(); self.stamped_by_caller_for(&i, Self::fetch_stamp(self)).await; }
+            fn store_ptc(c: &mut HashMap<u64, E>, e: E) { c.insert(1, e); }
+            async fn store_setter(&self, mut e: E) { let mut c = self.m.write().await; e.fetched_gen = self.generation_now(); store_ptc(&mut c, e); }
+            fn extend_ptc(c: &mut HashMap<u64, E>, e: Vec<(u64, E)>) { c.extend(e); }
+            fn entry_ptc(c: &mut impl DerefMut<Target = Map>, e: E) { c.entry(1).or_insert(e); }
+            async fn entry_bypass(&self, e: E) { self.m.write().await.entry(1).or_insert(e); }
+            async fn restamp(&self) { let mut c = self.m.write().await; if let Some(e) = c.get_mut(&1) { e.fetched_gen = self.generation_now(); } }
+            fn build(&self) -> E { E { d: 1, fetched_gen: self.generation_now() } }
+            fn fresh() -> E { E { d: 1, fetched_gen: None } }
+            fn insert(&mut self, k: u64, d: D) { self.duties.insert(k, d); self.duties.entry(k); }
+            fn compare(e: &E, now: Option<u64>) -> bool { e.fetched_gen == now }
+            fn record(e: D, rejected: &mut Vec<D>) { rejected.push(e); }
+            fn swap_stamp(e: &mut E) { e.fetched_gen.replace(1); }
+            fn store_lt<'a>(c: &'a mut HashMap<u64, E>, e: E) { c.insert(1, e); }
+            fn store_anon(c: &'_ mut HashMap<u64, E>, e: E) { c.insert(1, e); }
+            fn shared_lt<'a>(c: &'a mutable::Map, e: E) -> bool { c.insert(1, e) }
+            fn build_or(&self) -> E { E { d: 1, fetched_gen: None.or(self.generation_now()) } }
+            async fn two_paths(&self) { let s = self.fetch_stamp(); if self.cold().await { let s = self.fetch_stamp(); let e = self.beacon.x().await; self.admit_ptc(e, s).await; return; } let e = self.beacon.y().await; self.admit_ptc(e, s).await; }
+            async fn moved_cold_stamp(&self) { let s = self.fetch_stamp(); if self.cold().await { let e = self.beacon.x().await; let s = self.fetch_stamp(); self.admit_ptc(e, s).await; return; } let e = self.beacon.y().await; self.admit_ptc(e, s).await; }
+            async fn caller_then_late(&self, s: FetchStamp) { let e = self.beacon.x().await; let s = Self::fetch_stamp(self); self.admit_ptc(e, s).await; }
+            async fn inline_late(&self) { let s = self.fetch_stamp(); let e = self.beacon.x().await; let mut c = self.m.write().await; self.admit_ptc(&mut c, e, self.fetch_stamp()); }
+            async fn inline_caller(&self, s: FetchStamp) { let e = self.beacon.x().await; self.admit_ptc(e, Self::fetch_stamp(self)).await; }
+            async fn inline_first(&self) { let s = self.fetch_stamp(); self.admit_ptc(self.fetch_stamp(), self.beacon.x().await).await; }
         ";
         assert_eq!(
             unstamped_writes(fixture),
             [
                 "bypass: inserts outside the admit_* helpers",
                 "late: no fetch_stamp() before its first request",
+                "late: admits under a fetch_stamp() taken after its request",
                 "setter: admits an answer it did not request",
                 "ufcs_setter: admits an answer it did not request",
                 "admit_unrequested: inserts outside the admit_* helpers",
@@ -4848,6 +5057,21 @@ mod tests {
                 "snapshot_first: index snapshot before fetch_stamp()",
                 "snapshot_then_inline: index snapshot before fetch_stamp()",
                 "snapshot_then_ufcs: index snapshot before fetch_stamp()",
+                "store_ptc: inserts outside the admit_* helpers",
+                "store_setter: stamps an entry outside the insert helpers",
+                "extend_ptc: inserts outside the admit_* helpers",
+                "entry_ptc: inserts outside the admit_* helpers",
+                "entry_bypass: inserts outside the admit_* helpers",
+                "restamp: stamps an entry outside the insert helpers",
+                "build: stamps an entry outside the insert helpers",
+                "swap_stamp: stamps an entry outside the insert helpers",
+                "store_lt: inserts outside the admit_* helpers",
+                "store_anon: inserts outside the admit_* helpers",
+                "build_or: stamps an entry outside the insert helpers",
+                "moved_cold_stamp: admits under a fetch_stamp() taken after its request",
+                "caller_then_late: admits under a fetch_stamp() taken after its request",
+                "inline_late: admits under a fetch_stamp() taken after its request",
+                "inline_caller: admits under a fetch_stamp() taken after its request",
             ]
         );
     }

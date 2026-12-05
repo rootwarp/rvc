@@ -455,8 +455,13 @@ impl DutyManagementService {
             // Same Gloas gate as fetch_epoch_duties: uncached pre-Gloas would
             // otherwise POST duties/ptc and surface BN 500s as ERROR.
             if ForkName::from_epoch(epoch, &self.config.fork_schedule) >= ForkName::Gloas {
-                let ptc_cached = self.duty_tracker.is_ptc_epoch_cached(epoch).await;
                 let old_ptc_root = self.duty_tracker.get_cached_ptc_dependent_root(epoch).await;
+                #[cfg(test)]
+                BEFORE_PTC_REFRESH.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                        hook();
+                    }
+                });
                 match utils::timed(
                     "ptc_reorg_check",
                     self.config.timeouts.duty_fetch,
@@ -464,15 +469,21 @@ impl DutyManagementService {
                 )
                 .await
                 {
-                    TimedOutcome::Ok(true) if ptc_cached => {
+                    // A revocation after the old-root read also gives Ok(true):
+                    // only a change of root is a reorg.
+                    TimedOutcome::Ok(true) if old_ptc_root.is_some() => {
                         let new_root = self.duty_tracker.get_cached_ptc_dependent_root(epoch).await;
-                        warn!(
-                            epoch,
-                            old_head = ?old_ptc_root,
-                            new_head = ?new_root,
-                            "Reorg detected: PTC duties refetched"
-                        );
-                        RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["ptc"]).inc();
+                        if new_root == old_ptc_root {
+                            debug!(epoch, head = ?new_root, "PTC duties refilled with the sampled root");
+                        } else {
+                            warn!(
+                                epoch,
+                                old_head = ?old_ptc_root,
+                                new_head = ?new_root,
+                                "Reorg detected: PTC duties refetched"
+                            );
+                            RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["ptc"]).inc();
+                        }
                     }
                     TimedOutcome::Ok(true) => {
                         debug!(epoch, "PTC duties fetched (was uncached)");
@@ -1024,6 +1035,15 @@ fn reach_proposer_reorg_point(epoch: u64, point: ProposerReorgPoint) {
             hook(epoch, point);
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [`DutyManagementService::check_reorg_at_epoch_boundary`] after
+    /// the read of the old PTC root, before the PTC refresh, when a test sets
+    /// it on this thread.
+    static BEFORE_PTC_REFRESH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1852,6 +1872,80 @@ mod tests {
         *answer.lock() = Ok(empty_dependent_root_response());
         service.fetch_epoch_duties(gloas_epoch).await;
         assert!(service.duty_tracker.is_ptc_epoch_cached(gloas_epoch).await);
+    }
+
+    /// A PTC refresh returns `Ok(true)` for a root change, and also for a
+    /// refill of an entry that a revocation made stale after the caller read
+    /// the old root. Only a change of root is a reorg (#985).
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_ptc_refill_after_a_revocation_is_not_a_reorg() {
+        let gloas_epoch = 100u64;
+        let reorgs = || RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["ptc"]).get();
+        for (case, seeded, revoked, refill_root, want) in [
+            ("uncached", false, false, "0xroot_a", 0),
+            ("revoked, same root", true, true, "0xroot_a", 0),
+            ("revoked, new root", true, true, "0xroot_b", 1),
+            ("not revoked, new root", true, false, "0xroot_b", 1),
+        ] {
+            let answers = std::sync::atomic::AtomicUsize::new(usize::from(!seeded));
+            let mock = Arc::new(
+                bn_manager::MockBeaconNodeClient::new()
+                    .with_get_attester_duties(|_e, _i| Ok(empty_dependent_root_response()))
+                    .with_get_proposer_duties(|_e| Ok(empty_dependent_root_response()))
+                    .with_post_ptc_duties(move |_e, _i| {
+                        let first = answers.fetch_add(1, Ordering::SeqCst) == 0;
+                        let root = if first { "0xroot_a" } else { refill_root };
+                        Ok(beacon::DependentRootResponse {
+                            dependent_root: root.into(),
+                            execution_optimistic: false,
+                            data: Vec::new(),
+                        })
+                    }),
+            );
+            let generation = mock.track_admission();
+            let service =
+                build_service_with_mock(mock.clone(), make_config_with_gloas(gloas_epoch));
+            if seeded {
+                service.duty_tracker.fetch_ptc_duties_for_epoch(gloas_epoch).await.expect(case);
+            }
+            let bump = Arc::clone(&generation);
+            BEFORE_PTC_REFRESH.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if revoked {
+                        bump.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            });
+            let before = reorgs();
+
+            service.check_reorg_at_epoch_boundary(gloas_epoch - 1, &AtomicBool::default()).await;
+            BEFORE_PTC_REFRESH.with(|hook| hook.borrow_mut().take());
+
+            assert_eq!(reorgs() - before, want, "{case}: PTC reorgs counted");
+            assert_eq!(
+                generation.load(Ordering::SeqCst),
+                u64::from(revoked),
+                "{case}: revocations"
+            );
+            let requests = mock.post_ptc_duties_calls().len();
+            assert_eq!(requests, 1 + usize::from(seeded), "{case}: the refresh asked the BN");
+            assert_eq!(
+                service.duty_tracker.get_cached_ptc_dependent_root(gloas_epoch).await.as_deref(),
+                Some(refill_root),
+                "{case}: the refresh answer is cached"
+            );
+        }
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .filter(|l| l.contains("Reorg detected: PTC duties refetched"))
+                .count()
+            {
+                2 => Ok(()),
+                n => Err(format!("want one PTC reorg WARN for each root change, got {n}")),
+            }
+        });
     }
 
     /// Reorg checks must not POST duties/ptc for pre-Gloas epochs either.
