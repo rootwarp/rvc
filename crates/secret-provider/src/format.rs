@@ -46,10 +46,9 @@ pub fn parse_secret_data(data: &[u8]) -> Result<SecretDataFormat, SecretProvider
     let trimmed = text.trim();
     let hex_str = trimmed.strip_prefix("0x").unwrap_or(trimmed);
 
-    let mut raw = hex::decode(hex_str).map_err(|e| {
-        SecretProviderError::InvalidKeyMaterial(format!(
-            "data is neither valid JSON nor valid hex: {e}"
-        ))
+    // The hex error contains one character of the secret, so it is dropped.
+    let mut raw = hex::decode(hex_str).map_err(|_| {
+        SecretProviderError::InvalidKeyMaterial("data is neither valid JSON nor valid hex".into())
     })?;
 
     if raw.len() != 32 {
@@ -129,6 +128,16 @@ mod tests {
         let data = b"hello world this is not hex or json";
         let err = parse_secret_data(data).unwrap_err();
         assert!(err.to_string().contains("neither valid JSON nor valid hex"), "got: {err}");
+    }
+
+    #[test]
+    fn test_hex_error_has_no_character_of_the_secret() {
+        let secret = format!("{}@", "a".repeat(63));
+        let err = parse_secret_data(secret.as_bytes()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid key material: data is neither valid JSON nor valid hex"
+        );
     }
 
     #[test]

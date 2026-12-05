@@ -155,7 +155,7 @@ All three TLS flags are required when `--grpc-signer-url` is set.
 |------|---------|-------------|
 | `--secret-provider <NAME>` | none | Secret provider to use for loading validator keys (e.g., `gcp`) |
 | `--gcp-project-id <ID>` | none | GCP project ID (required when `--secret-provider` includes `gcp`) |
-| `--gcp-secret-prefix <PREFIX>` | `validator-key-` | Case-sensitive prefix the GCP secret id must start with; ids whose suffix is not a pubkey load with one warning |
+| `--gcp-secret-prefix <PREFIX>` | `validator-key-` | Case-sensitive prefix the GCP secret id must start with; ids whose suffix is not a pubkey load with one warning. An empty prefix reads every secret of the project as a key |
 | `--secret-refresh-interval <SECS>` | `0` | Interval in seconds to refresh keys from secret providers (0 = disabled) |
 
 #### Tracing Options (OpenTelemetry)
@@ -792,6 +792,14 @@ rvc start -c config.toml \
 
 The GCP secret id must start with the configured prefix (case-sensitive); a
 secret whose id only contains the prefix is not loaded.
+
+If two fleets share a project, do not let the prefix of one fleet start with the
+prefix of the other fleet. For example, `validator-key-` also loads the secrets
+of `validator-key-b-`, and then two fleets sign with the same keys.
+
+An empty prefix reads every secret of the project as a key, and rvc logs a
+warning at startup. rvc does not start with a prefix that no GCP secret id can
+have, for example a prefix with a space.
 
 ### With OpenTelemetry Tracing
 

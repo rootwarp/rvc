@@ -1024,6 +1024,17 @@ impl Config {
                 }
                 _ => {}
             }
+
+            // An empty prefix is allowed: it selects every secret of the project.
+            let prefix = &self.secret_provider.gcp.secret_prefix;
+            let in_secret_id = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            if prefix.len() > 255 || !prefix.chars().all(in_secret_id) {
+                return Err(ConfigError::SecretProviderError(
+                    "gcp_secret_prefix matches no GCP secret: use at most 255 characters, and \
+                     only letters, digits, `-` and `_`"
+                        .to_string(),
+                ));
+            }
         }
 
         self.effective_genesis_time()?;
@@ -4665,6 +4676,34 @@ secret_prefix = "val-key-"
         };
         let result = config.validate();
         assert!(result.is_err(), "whitespace-only gcp_project_id should fail validation");
+    }
+
+    #[test]
+    fn test_validate_refuses_a_gcp_prefix_that_no_secret_id_can_have() {
+        let validate = |provider: &str, prefix: &str| {
+            let config = Config {
+                secret_provider: SecretProviderConfig {
+                    providers: vec![provider.to_string()],
+                    gcp: GcpSecretConfig {
+                        project_id: Some("my-project".to_string()),
+                        secret_prefix: prefix.to_string(),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.validate()
+        };
+
+        let too_long = "a".repeat(256);
+        for prefix in ["", "validator-key-", "Fleet_2-", &too_long[1..]] {
+            assert!(validate("gcp", prefix).is_ok(), "{prefix:?} can match a secret id");
+        }
+        for prefix in [" ", " vk-", "vk- ", "a.b", "kéy-", too_long.as_str()] {
+            let err = validate("gcp", prefix).expect_err(prefix);
+            assert!(err.to_string().contains("gcp_secret_prefix"), "{err}");
+        }
+        assert!(validate("other", " ").is_ok(), "the prefix has no use without the gcp provider");
     }
 
     #[test]

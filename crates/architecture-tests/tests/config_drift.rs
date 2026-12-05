@@ -165,7 +165,6 @@ const UNVALIDATED: &[(&str, &str)] = &[
     ("safety.disable_attesting", "no field-name check in Config::validate"),
     ("safety.doppelganger_detection", "no field-name check in Config::validate"),
     ("safety.slashed_validators_action", "no field-name check in Config::validate"),
-    ("secret_provider.gcp.secret_prefix", "no field-name check in Config::validate"),
     ("secret_provider.refresh_interval", "no field-name check in Config::validate"),
     ("secret_provider.strict", "no field-name check in Config::validate"),
     ("server.metrics_address", "no field-name check in Config::validate"),

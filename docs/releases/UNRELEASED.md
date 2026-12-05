@@ -571,3 +571,11 @@ allow_fee_recipients = ["0x..."]
 - The default is to refuse all of them. Set `allow_fee_recipients` if you use external builders or, after Gloas, proposer preferences.
 - Turn `allow_voluntary_exits` on only for the time of an exit. The node logs each request of a peer for an exit.
 - A retry of the same block or attestation through another node of the cluster now gets a signature. Before, the slashing database could refuse it.
+
+## GCP secrets: the prefix is checked at startup
+
+- rvc does not start with a `--gcp-secret-prefix` that no GCP secret id can have, for example a prefix with a space. Before, rvc started and loaded no GCP key.
+- An empty prefix still reads every secret of the project as a key. rvc now logs a warning at startup.
+- rvc logs a warning at startup if a secret provider lists no key.
+- rvc logs a warning if the id of a secret names a different pubkey than its key.
+- The error for a secret that is not valid hex no longer contains a character of the secret.

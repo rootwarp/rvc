@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crypto::{KeyManager, Keystore, SecretKey};
+use eth_types::canonical::pubkey_hex::parse_pubkey_hex;
 use observability::logging::TruncatedPubkey;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{info, info_span, warn, Instrument};
@@ -197,7 +198,7 @@ pub async fn fetch_provider_keys(
     for entry in entries {
         // Early skip when list_keys already provides the pubkey.
         if let (Some(ref deny), Some(ref hex_str)) = (&is_denied, &entry.pubkey_hex) {
-            if let Ok(pk) = eth_types::canonical::pubkey_hex::parse_pubkey_hex(hex_str) {
+            if let Ok(pk) = parse_pubkey_hex(hex_str) {
                 let arr = *pk.as_bytes();
                 if deny(&arr) {
                     let pubkey_hex = format!("0x{}", hex::encode(arr));
@@ -247,6 +248,14 @@ pub async fn fetch_provider_keys(
         );
     }
 
+    let listed_pubkeys: HashMap<&str, [u8; 48]> = entries
+        .iter()
+        .filter_map(|entry| {
+            let pubkey = parse_pubkey_hex(entry.pubkey_hex.as_deref()?).ok()?;
+            Some((entry.id.as_str(), *pubkey.as_bytes()))
+        })
+        .collect();
+
     while let Some(join_result) = join_set.join_next().await {
         let (entry_id, outcome) = match join_result {
             Ok(pair) => pair,
@@ -259,6 +268,13 @@ pub async fn fetch_provider_keys(
         match outcome {
             FetchOutcome::Converted(Ok(secret_key)) => {
                 let pubkey_bytes = secret_key.public_key().to_bytes();
+                if listed_pubkeys.get(entry_id.as_str()).is_some_and(|pk| *pk != pubkey_bytes) {
+                    warn!(
+                        key_id = %entry_id,
+                        source = %provider_name,
+                        "The secret id names a different pubkey than its key; correct the id"
+                    );
+                }
                 if is_denied.as_ref().is_some_and(|deny| deny(&pubkey_bytes)) {
                     let pubkey_hex = format!("0x{}", hex::encode(pubkey_bytes));
                     info!(
@@ -533,6 +549,12 @@ impl KeySourceManager {
                 }
             };
             list_span.record("keys.count", entries.len());
+            if entries.is_empty() {
+                warn!(
+                    provider = %provider_name,
+                    "The secret provider lists no key; check its project and prefix"
+                );
+            }
 
             let fetch = fetch_provider_keys(
                 Arc::clone(provider),

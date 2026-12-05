@@ -26,7 +26,7 @@ pub struct GcpSecretProvider {
     client: SecretManagerService,
     project_id: String,
     prefix: String,
-    /// Secret ids already warned because the suffix is not a pubkey.
+    /// Listed secret ids already warned because the suffix is not a pubkey.
     ///
     /// This lock guards only that set. It is never held across an await. A
     /// poisoned lock is recovered with `into_inner` so a panicked holder cannot
@@ -41,12 +41,22 @@ impl GcpSecretProvider {
             .await
             .map_err(|e| SecretProviderError::Auth(format!("failed to create GCP client: {e}")))?;
 
-        Ok(Self {
+        Ok(Self::from_client(client, config))
+    }
+
+    fn from_client(client: SecretManagerService, config: GcpSecretProviderConfig) -> Self {
+        if config.prefix.is_empty() {
+            warn!(
+                project_id = %config.project_id,
+                "The GCP secret prefix is empty; rvc reads every secret of the project as a key"
+            );
+        }
+        Self {
             client,
             project_id: config.project_id,
             prefix: config.prefix,
             opaque_warned: Mutex::new(HashSet::new()),
-        })
+        }
     }
 
     fn parent(&self) -> String {
@@ -101,12 +111,15 @@ impl GcpSecretProvider {
     }
 
     /// Warn once per id whose suffix is not a pubkey. The lock is dropped before
-    /// logging so a subscriber cannot deadlock on it.
+    /// logging so a subscriber cannot deadlock on it. An id that is no longer
+    /// listed is forgotten, so the set does not grow without a limit.
     fn note_opaque_ids(&self, entries: &[SecretKeyEntry]) {
+        let listed: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
         let mut fresh = Vec::new();
         {
             let mut seen =
                 self.opaque_warned.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            seen.retain(|id| listed.contains(id.as_str()));
             for entry in entries {
                 if entry.pubkey_hex.is_none() && first_sighting(&mut seen, &entry.id) {
                     fresh.push(entry.id.clone());
@@ -117,7 +130,7 @@ impl GcpSecretProvider {
             warn!(
                 secret_id = %id,
                 prefix = %self.prefix,
-                "GCP secret id suffix is not a pubkey; the secret still loads"
+                "GCP secret id suffix is not a pubkey; rvc still tries to load the secret"
             );
         }
     }
@@ -344,36 +357,6 @@ mod tests {
         assert_eq!(config.prefix, "bls-key-");
     }
 
-    #[test]
-    fn test_secret_version_name_format() {
-        // We can't construct GcpSecretProvider without a real client,
-        // but we can test the format helper logic directly.
-        let project_id = "my-project";
-        let secret_id = "validator-key-abc";
-        let expected = "projects/my-project/secrets/validator-key-abc/versions/latest";
-        let result = format!("projects/{project_id}/secrets/{secret_id}/versions/latest");
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn test_parent_format() {
-        let project_id = "my-project";
-        let result = format!("projects/{project_id}");
-        assert_eq!(result, "projects/my-project");
-    }
-
-    #[test]
-    fn test_password_secret_skipped_in_name_check() {
-        let id = "validator-key-abc-password";
-        assert!(id.ends_with("-password"));
-    }
-
-    #[test]
-    fn test_non_password_secret_not_skipped() {
-        let id = "validator-key-abc";
-        assert!(!id.ends_with("-password"));
-    }
-
     /// One listed page: secrets, then the `next_page_token` returned with that page.
     type ScriptedPage = (Vec<(String, Vec<u8>)>, String);
 
@@ -520,12 +503,13 @@ mod tests {
     }
 
     fn fake_gcp_provider(stub: FakeGcp, project_id: &str, prefix: &str) -> GcpSecretProvider {
-        GcpSecretProvider {
-            client: SecretManagerService::from_stub(stub),
-            project_id: project_id.to_string(),
-            prefix: prefix.to_string(),
-            opaque_warned: Mutex::new(HashSet::new()),
-        }
+        GcpSecretProvider::from_client(
+            SecretManagerService::from_stub(stub),
+            GcpSecretProviderConfig {
+                project_id: project_id.to_string(),
+                prefix: prefix.to_string(),
+            },
+        )
     }
 
     #[allow(clippy::disallowed_methods)] // test payload is the key's own bytes; never logged
@@ -546,6 +530,7 @@ mod tests {
 
     #[derive(Debug)]
     struct WarnEvent {
+        level: tracing::Level,
         fields: Vec<(String, String)>,
     }
 
@@ -575,12 +560,73 @@ mod tests {
         ) {
             let mut visitor = WarnVisitor { fields: Vec::new() };
             event.record(&mut visitor);
-            self.events.lock().expect("warn log").push(WarnEvent { fields: visitor.fields });
+            self.events
+                .lock()
+                .expect("warn log")
+                .push(WarnEvent { level: *event.metadata().level(), fields: visitor.fields });
         }
     }
 
     fn field_value<'a>(event: &'a WarnEvent, name: &str) -> Option<&'a str> {
         event.fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.trim_matches('"'))
+    }
+
+    /// Records each event of this thread until the guard drops.
+    fn capture_events() -> (Arc<Mutex<Vec<WarnEvent>>>, tracing::subscriber::DefaultGuard) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let layer = WarnCapture { events: Arc::clone(&events) };
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        tracing::callsite::rebuild_interest_cache();
+        (events, guard)
+    }
+
+    /// The number of warnings that contain `text` in the message.
+    fn warnings(events: &Mutex<Vec<WarnEvent>>, text: &str) -> usize {
+        let events = events.lock().expect("warn log");
+        events
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .filter(|event| field_value(event, "message").is_some_and(|m| m.contains(text)))
+            .count()
+    }
+
+    #[test]
+    fn only_an_empty_prefix_warns_at_startup() {
+        for (prefix, expected) in [("", 1), (PREFIX, 0)] {
+            let (events, _guard) = capture_events();
+            let (stub, _state) = FakeGcp::single_page(PROJECT, Vec::new());
+            let _provider = fake_gcp_provider(stub, PROJECT, prefix);
+            assert_eq!(warnings(&events, "prefix is empty"), expected, "prefix {prefix:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prefix_without_a_secret_warns_at_boot() {
+        let sk = SecretKey::generate();
+        for (id, expected) in [("validator-kye-1", 1), ("validator-key-1", 0)] {
+            let (stub, _state) =
+                FakeGcp::single_page(PROJECT, vec![(id.to_string(), raw_hex_payload(&sk))]);
+            let provider = fake_gcp_provider(stub, PROJECT, PREFIX);
+            let (events, _guard) = capture_events();
+            let mut km = KeyManager::new();
+            KeySourceManager::new(vec![Box::new(provider)]).load_all(&mut km).await.expect("load");
+            assert_eq!(warnings(&events, "lists no key"), expected, "{id}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_opaque_id_that_is_no_longer_listed_is_forgotten() {
+        let secrets = ["7", "8"].map(|n| (format!("{PREFIX}{n}"), b"00".to_vec())).to_vec();
+        let (stub, _state) = FakeGcp::single_page(PROJECT, secrets);
+        let provider = fake_gcp_provider(stub, PROJECT, PREFIX);
+        let entries = provider.list_keys().await.expect("list");
+        assert_eq!(provider.opaque_warned.lock().expect("warned ids").len(), 2);
+
+        provider.note_opaque_ids(&entries[..1]);
+        assert_eq!(
+            *provider.opaque_warned.lock().expect("warned ids"),
+            HashSet::from([entries[0].id.clone()])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -720,10 +766,11 @@ mod tests {
             .filter(|event| field_value(event, "secret_id") == Some(id.as_str()))
             .collect();
         assert_eq!(naming_id.len(), 1, "warn once, got {captured:?}");
+        assert_eq!(naming_id[0].level, tracing::Level::WARN);
         assert_eq!(field_value(naming_id[0], "prefix"), Some(PREFIX));
         assert_eq!(
             field_value(naming_id[0], "message"),
-            Some("GCP secret id suffix is not a pubkey; the secret still loads")
+            Some("GCP secret id suffix is not a pubkey; rvc still tries to load the secret")
         );
         let payload = String::from_utf8(raw_hex_payload(&sk)).expect("hex is utf-8");
         assert!(
@@ -759,6 +806,13 @@ mod tests {
             },
             Kept { prefix: PREFIX.to_string(), id: PREFIX.to_string(), pubkey_hex: None },
             Kept { prefix: PREFIX.to_string(), id: format!("{PREFIX}7"), pubkey_hex: None },
+            // The prefix of another fleet that starts with this prefix.
+            Kept { prefix: PREFIX.to_string(), id: format!("{PREFIX}b-{lower}"), pubkey_hex: None },
+            Kept {
+                prefix: format!(" {PREFIX}"),
+                id: format!(" {PREFIX}{lower}"),
+                pubkey_hex: Some(lower.clone()),
+            },
             Kept {
                 prefix: String::new(),
                 id: format!("old-validator-key-{lower}"),
@@ -789,6 +843,10 @@ mod tests {
             (PREFIX, format!("Validator-Key-{lower}")),
             (PREFIX, format!("{PREFIX}{lower}-password")),
             (PREFIX, format!("x{PREFIX}{lower}")),
+            (PREFIX, format!("validator-key{lower}")),
+            (PREFIX, format!("validator-keys-{lower}")),
+            (" validator-key-", format!("{PREFIX}{lower}")),
+            ("validator-key- ", format!("{PREFIX}{lower}")),
             ("", "companion-password".to_string()),
             ("pre\"fix-", format!("prefix-{lower}")),
             ("a:b *", format!("xa:b *{lower}")),
@@ -895,10 +953,12 @@ mod tests {
         let id = PREFIX.to_string();
         let (stub, state) = FakeGcp::single_page(PROJECT, vec![(id.clone(), raw_hex_payload(&sk))]);
         let provider = fake_gcp_provider(stub, PROJECT, PREFIX);
+        let (events, _guard) = capture_events();
         let entries = provider.list_keys().await.expect("list");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, id);
         assert!(entries[0].pubkey_hex.is_none());
+        assert_eq!(warnings(&events, "suffix is not a pubkey"), 1);
 
         let ksm = KeySourceManager::new(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
@@ -914,18 +974,21 @@ mod tests {
     async fn mismatched_suffix_cannot_bypass_post_fetch_denylist() {
         let sk_denied = SecretKey::generate();
         let sk_decoy = SecretKey::generate();
+        let sk_typo = SecretKey::generate();
         let sk_ok = SecretKey::generate();
         let pk_denied = sk_denied.public_key().to_bytes();
         let pk_decoy = sk_decoy.public_key().to_bytes();
         let pk_ok = sk_ok.public_key().to_bytes();
         let decoy_hex = pubkey_hex_of(&sk_decoy);
         let id_mismatch = format!("{PREFIX}{decoy_hex}");
+        let id_typo = format!("{PREFIX}{}", pubkey_hex_of(&SecretKey::generate()));
         let id_ok = format!("{PREFIX}{}", pubkey_hex_of(&sk_ok));
 
         let (stub, state) = FakeGcp::single_page(
             PROJECT,
             vec![
                 (id_mismatch.clone(), raw_hex_payload(&sk_denied)),
+                (id_typo.clone(), raw_hex_payload(&sk_typo)),
                 (id_ok.clone(), raw_hex_payload(&sk_ok)),
             ],
         );
@@ -938,17 +1001,37 @@ mod tests {
         denylist.insert(pk_denied);
         let ksm = KeySourceManager::new(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
+        let (events, _guard) = capture_events();
         let summary = ksm.load_all_except(&mut km, Some(&denylist)).await.expect("load");
+        let mut warned: Vec<String> = events
+            .lock()
+            .expect("warn log")
+            .iter()
+            .filter(|event| {
+                field_value(event, "message")
+                    .is_some_and(|m| m.contains("names a different pubkey"))
+            })
+            .filter_map(|event| field_value(event, "key_id").map(str::to_string))
+            .collect();
+        warned.sort();
+        let mut mismatched = [id_mismatch.clone(), id_typo.clone()];
+        mismatched.sort();
+        assert_eq!(warned, mismatched);
+        assert_eq!(warnings(&events, "names a different pubkey"), 2);
         assert!(!km.contains(&pk_denied), "denylisted key material must not load");
         assert!(!km.contains(&pk_decoy), "the suffix pubkey is not the loaded key");
+        assert!(
+            km.contains(&sk_typo.public_key().to_bytes()),
+            "a wrong suffix does not skip a key"
+        );
         assert!(km.contains(&pk_ok));
-        assert_eq!(summary.per_provider[0].loaded, 1);
+        assert_eq!(summary.per_provider[0].loaded, 2);
         assert_eq!(summary.per_provider[0].skipped, 1);
         let accessed: HashSet<_> =
             state.accessed.lock().expect("access log").iter().cloned().collect();
         assert_eq!(
             accessed,
-            HashSet::from([version_name(PROJECT, &id_mismatch), version_name(PROJECT, &id_ok)])
+            HashSet::from([&id_mismatch, &id_typo, &id_ok].map(|id| version_name(PROJECT, id)))
         );
     }
 
