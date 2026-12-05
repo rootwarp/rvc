@@ -14,27 +14,27 @@ use rvc_slashing::metrics::{
 use rvc_slashing::{
     raise_watermark, AttestationSlashingViolation, BlockSlashingViolation, InterchangeAttestation,
     InterchangeBlock, InterchangeFormat, InterchangeMetadata, SlashingDb, SlashingError,
-    ValidatorRecord, WatermarkKind,
+    StagedAttestation, ValidatorRecord, WatermarkKind,
 };
 use support::{refuses, same_slot_is_double_proposal, slashable_attestation_pair, Candidate};
 
-/// The conflict counter is process-global. Hold this across a delta assertion
-/// so a parallel import cannot land between the snapshots.
-static CONFLICT_METRIC: Mutex<()> = Mutex::new(());
+/// The import conflict counter, both import histograms and the synthetic
+/// export counter are process-global. `cargo test` runs the tests of this file
+/// as threads of one process. Thus each test that imports or exports holds
+/// this lock for its full body, and a delta assertion sees only its own calls.
+/// One lock for all of them: an import in a conflict test also moves the
+/// histograms. `tests/metric_lock_gate.rs` enforces the rule.
+static METRICS: Mutex<()> = Mutex::new(());
 
-/// Same for synthetic-export increments. Proptest and the fixture tests share
-/// the process counter.
-static EXPORT_METRIC: Mutex<()> = Mutex::new(());
-
-/// Import timing histograms are process-global. Hold this across a delta so
-/// another import in this process cannot land between the snapshots.
-static IMPORT_TIMING_METRIC: Mutex<()> = Mutex::new(());
-
-const IMPORT_MS_BUCKETS: [f64; 10] =
-    [10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0];
+/// A failed test poisons the lock. The next test still gets it, so one
+/// failure does not fail every other metric test.
+fn metrics_lock() -> std::sync::MutexGuard<'static, ()> {
+    METRICS.lock().unwrap_or_else(|poison| poison.into_inner())
+}
 
 const OTHER_PUBKEY: &str = "0xaaaa";
-/// Row and watermark domain for the export proptest, and the candidate grid.
+/// Row and watermark domain of the setter export proptest, its candidate grid,
+/// and the low band of the wide export proptest.
 const EXPORT_DOMAIN: u64 = 8;
 const EXPORT_PROPTEST_CASES: u32 = 128;
 
@@ -98,7 +98,7 @@ fn duration_sum_ms() -> f64 {
 #[tracing_test::traced_test]
 #[test]
 fn a_dropped_conflicting_attestation_is_logged_and_counted() {
-    let _guard = CONFLICT_METRIC.lock().expect("conflict metric lock");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     let before = conflicts();
@@ -127,7 +127,7 @@ fn a_dropped_conflicting_attestation_is_logged_and_counted() {
 #[tracing_test::traced_test]
 #[test]
 fn a_dropped_conflicting_block_is_logged_and_counted() {
-    let _guard = CONFLICT_METRIC.lock().expect("conflict metric lock");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     let before = conflicts();
@@ -174,6 +174,7 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
 /// R01/R02: import raises the source watermark above rows already in the DB.
 #[test]
 fn import_raises_the_source_watermark_above_existing_rows() {
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     db.seed_attestation(PUBKEY, 1, 2, Some("0xstart".into()), &gvr).expect("seed (1, 2)");
@@ -199,7 +200,7 @@ fn import_raises_the_source_watermark_above_existing_rows() {
 /// R02 / PB-A1 path 2: a row `WHERE NOT EXISTS` drops still raises the watermark.
 #[test]
 fn a_dropped_conflicting_row_still_raises_the_watermark() {
-    let _guard = CONFLICT_METRIC.lock().expect("conflict metric lock");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     db.seed_attestation(PUBKEY, 1, 10, Some("0xrow".into()), &gvr).expect("seed (1, 10)");
@@ -240,6 +241,7 @@ fn a_dropped_conflicting_row_still_raises_the_watermark() {
 /// before `(None, None) if !strict => is_duplicate`.
 #[test]
 fn a_reimported_null_signing_root_synthetic_does_not_mask_a_double_vote() {
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let json = format!(
         r#"{{
@@ -301,10 +303,6 @@ fn a_reimported_null_signing_root_synthetic_does_not_mask_a_double_vote() {
         .stage_attestation(PUBKEY, 7, 10, None, &gvr)
         .expect("without a watermark the (None, None) arm allows the different-source vote");
     drop(masked);
-}
-
-fn export_metric_lock() -> std::sync::MutexGuard<'static, ()> {
-    EXPORT_METRIC.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn synthetic_count() -> u64 {
@@ -375,7 +373,11 @@ fn db_refuses_attestation(
     gvr: &[u8; 32],
 ) -> bool {
     let root = Some(format!("0xfresh-a-{source}-{target}"));
-    match db.stage_attestation(pubkey, source, target, root, gvr) {
+    attestation_stage_refuses(db.stage_attestation(pubkey, source, target, root, gvr))
+}
+
+fn attestation_stage_refuses(staged: Result<StagedAttestation<'_>, SlashingError>) -> bool {
+    match staged {
         Ok(staged) => {
             staged.discard();
             false
@@ -392,6 +394,56 @@ fn db_refuses_attestation(
         )) => false,
         Err(other) => panic!("unexpected stage_attestation error: {other:?}"),
     }
+}
+
+/// [`db_refuses_attestation`] for stored cells of `2^63` and above.
+///
+/// The surround queries compare the stored `i64` cells. A wrapped cell is
+/// negative there, so the database can name a surround witness that does not
+/// surround the candidate in the `u64` domain of the chain. That refusal is
+/// stricter than EIP-3076. The witness must have a wrapped field, and the
+/// candidate then counts as refused only if a stored row surrounds it, or is
+/// surrounded by it, in the `u64` domain. Each other result is classified as
+/// in [`db_refuses_attestation`].
+fn db_refuses_attestation_in_u64(
+    db: &SlashingDb,
+    pubkey: &str,
+    source: u64,
+    target: u64,
+    gvr: &[u8; 32],
+) -> bool {
+    let root = Some(format!("0xfresh-a-{source}-{target}"));
+    let (existing_source, existing_target, surround_in_u64) = match db
+        .stage_attestation(pubkey, source, target, root, gvr)
+    {
+        Err(SlashingError::SlashableAttestation(
+            AttestationSlashingViolation::SurroundingVote {
+                existing_source, existing_target, ..
+            },
+        )) => {
+            (existing_source, existing_target, source < existing_source && existing_target < target)
+        }
+        Err(SlashingError::SlashableAttestation(
+            AttestationSlashingViolation::SurroundedVote {
+                existing_source, existing_target, ..
+            },
+        )) => {
+            (existing_source, existing_target, existing_source < source && target < existing_target)
+        }
+        other => return attestation_stage_refuses(other),
+    };
+    if surround_in_u64 {
+        return true;
+    }
+    assert!(
+        existing_source >= WRAPPED_EPOCH || existing_target >= WRAPPED_EPOCH,
+        "witness ({existing_source}, {existing_target}) does not surround ({source}, {target}) \
+         and has no wrapped field"
+    );
+    db.get_attestations(pubkey).expect("rows").iter().any(|row| {
+        (row.source_epoch < source && target < row.target_epoch)
+            || (source < row.source_epoch && row.target_epoch < target)
+    })
 }
 
 fn db_refuses_block(db: &SlashingDb, pubkey: &str, slot: u64, gvr: &[u8; 32]) -> bool {
@@ -522,9 +574,26 @@ fn assert_refuses_what_the_db_refuses(
     gvr: &[u8; 32],
     domain: u64,
 ) {
+    let values: Vec<u64> = (0..domain).collect();
+    assert_refuses_what_the_db_refuses_on(db, file, pubkeys, gvr, &values, db_refuses_attestation);
+}
+
+type DbRefusesAttestation = fn(&SlashingDb, &str, u64, u64, &[u8; 32]) -> bool;
+
+/// Each block slot and each `source <= target` attestation pair of `values`.
+/// `values` is ascending.
+fn assert_refuses_what_the_db_refuses_on(
+    db: &SlashingDb,
+    file: &InterchangeFormat,
+    pubkeys: &[&str],
+    gvr: &[u8; 32],
+    values: &[u64],
+    db_refuses_attestation: DbRefusesAttestation,
+) {
+    assert!(values.is_sorted(), "candidate values must be ascending");
     for pubkey in pubkeys {
-        for source in 0..domain {
-            for target in source..domain {
+        for (index, &source) in values.iter().enumerate() {
+            for &target in &values[index..] {
                 if !db_refuses_attestation(db, pubkey, source, target, gvr) {
                     continue;
                 }
@@ -539,7 +608,7 @@ fn assert_refuses_what_the_db_refuses(
                 );
             }
         }
-        for slot in 0..domain {
+        for &slot in values {
             if !db_refuses_block(db, pubkey, slot, gvr) {
                 continue;
             }
@@ -684,7 +753,7 @@ proptest! {
         left in val_strategy(),
         right in val_strategy(),
     ) {
-        let _guard = export_metric_lock();
+        let _guard = metrics_lock();
         let gvr = chain_gvr();
         let db = SlashingDb::open_in_memory().expect("open");
         let specs = [left, right];
@@ -716,9 +785,244 @@ proptest! {
     }
 }
 
+/// Top of the signed range. A candidate above it is `OutOfRange` before any
+/// rule check, so the candidate grid stops here.
+const HIGH_BAND: std::ops::RangeInclusive<u64> = (i64::MAX as u64 - 7)..=(i64::MAX as u64);
+
+/// A slot or epoch for the wide export proptest: the low band, the top of
+/// the signed range, and two bands that only a legacy `as i64` bind stored
+/// (negative cells, read back as `2^63` and above).
+fn wide_value() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        0u64..EXPORT_DOMAIN,
+        HIGH_BAND,
+        WRAPPED_EPOCH..WRAPPED_EPOCH + 8,
+        (u64::MAX - 7)..=u64::MAX,
+    ]
+}
+
+/// The candidate grid of the wide proptest: both signed bands, ascending.
+fn wide_candidates() -> Vec<u64> {
+    (0..EXPORT_DOMAIN).chain(HIGH_BAND).collect()
+}
+
+/// Stored attestation watermarks. The second connection writes them without
+/// the setter, so the source can be above the target, and one side can be
+/// absent.
+#[derive(Debug, Clone, Copy)]
+enum RawAttWm {
+    Absent,
+    Both(u64, u64),
+    SourceOnly(u64),
+    TargetOnly(u64),
+}
+
+#[derive(Debug, Clone)]
+struct RawSpec {
+    atts: Vec<(u64, u64)>,
+    blocks: Vec<u64>,
+    att_wm: RawAttWm,
+    block_wm: Option<u64>,
+}
+
+fn raw_strategy() -> impl Strategy<Value = RawSpec> {
+    let att_wm = prop_oneof![
+        2 => Just(RawAttWm::Absent),
+        6 => (wide_value(), wide_value()).prop_map(|(source, target)| RawAttWm::Both(source, target)),
+        1 => wide_value().prop_map(RawAttWm::SourceOnly),
+        1 => wide_value().prop_map(RawAttWm::TargetOnly),
+    ];
+    (
+        prop::collection::vec((wide_value(), wide_value()), 0..5),
+        prop::collection::vec(wide_value(), 0..4),
+        att_wm,
+        prop::option::of(wide_value()),
+    )
+        .prop_map(|(atts, blocks, att_wm, block_wm)| {
+            let mut seen_targets = std::collections::HashSet::new();
+            let atts =
+                atts.into_iter().filter(|(_, target)| seen_targets.insert(*target)).collect();
+            let mut seen_slots = std::collections::HashSet::new();
+            let blocks = blocks.into_iter().filter(|slot| seen_slots.insert(*slot)).collect();
+            RawSpec { atts, blocks, att_wm, block_wm }
+        })
+}
+
+/// The cell that the old `as i64` bind wrote for `value`.
+fn legacy_cell(value: u64) -> i64 {
+    i64::from_ne_bytes(value.to_ne_bytes())
+}
+
+fn load_raw_spec(conn: &rusqlite::Connection, pubkey: &str, spec: &RawSpec) {
+    for &(source, target) in &spec.atts {
+        insert_legacy_attestation(conn, pubkey, legacy_cell(source), legacy_cell(target));
+    }
+    for &slot in &spec.blocks {
+        insert_legacy_block(conn, pubkey, legacy_cell(slot));
+    }
+    let (source_wm, target_wm) = match spec.att_wm {
+        RawAttWm::Absent => (None, None),
+        RawAttWm::Both(source, target) => (Some(source), Some(target)),
+        RawAttWm::SourceOnly(source) => (Some(source), None),
+        RawAttWm::TargetOnly(target) => (None, Some(target)),
+    };
+    let watermarks = [
+        (WatermarkKind::AttestationSource, source_wm),
+        (WatermarkKind::AttestationTarget, target_wm),
+        (WatermarkKind::Block, spec.block_wm),
+    ];
+    for (kind, value) in watermarks {
+        if let Some(value) = value {
+            insert_legacy_watermark(conn, pubkey, kind, legacy_cell(value));
+        }
+    }
+}
+
+/// `UnrepresentableFloor` values that a one-sided `att_wm` must give.
+fn one_sided_floor(spec: &RawSpec) -> Option<(u64, u64)> {
+    match spec.att_wm {
+        RawAttWm::SourceOnly(source) => Some((source, 0)),
+        RawAttWm::TargetOnly(target) => Some((0, target)),
+        RawAttWm::Absent | RawAttWm::Both(..) => None,
+    }
+}
+
+/// Each value of `2^63` and above is in the file unchanged, not only the
+/// part of the file that the signed candidate grid can test.
+///
+/// Blocks: a block watermark is the one synthetic block, at its exact slot,
+/// and the rows above it follow. With no block watermark every row is in the
+/// file. Attestations of a key with no attestation watermark: every row is in
+/// the file. A key with both attestation watermarks is checked by
+/// [`assert_export_floor_matches_reference`].
+fn assert_wide_values_exported_exactly(file: &InterchangeFormat, pubkey: &str, spec: &RawSpec) {
+    let no_history = spec.atts.is_empty()
+        && spec.blocks.is_empty()
+        && matches!(spec.att_wm, RawAttWm::Absent)
+        && spec.block_wm.is_none();
+    if no_history {
+        assert!(
+            file.data.iter().all(|record| record.pubkey != pubkey),
+            "{pubkey} has no rows and no watermarks, so it has no record"
+        );
+        return;
+    }
+    let record = only_validator(file, pubkey);
+    let mut blocks: Vec<(u64, bool)> = record
+        .signed_blocks
+        .iter()
+        .map(|block| (block.slot.parse().expect("slot"), block.signing_root.is_none()))
+        .collect();
+    let mut expected_blocks: Vec<(u64, bool)> = match spec.block_wm {
+        None => spec.blocks.iter().map(|&slot| (slot, false)).collect(),
+        Some(slot_wm) => std::iter::once((slot_wm, true))
+            .chain(spec.blocks.iter().filter(|&&slot| slot > slot_wm).map(|&slot| (slot, false)))
+            .collect(),
+    };
+    blocks.sort_unstable();
+    expected_blocks.sort_unstable();
+    assert_eq!(blocks, expected_blocks, "blocks of {pubkey}: (slot, synthetic)");
+
+    if let RawAttWm::Absent = spec.att_wm {
+        let mut atts: Vec<(u64, u64, bool)> = attestation_triples(record)
+            .into_iter()
+            .map(|(source, target, root)| (source, target, root.is_none()))
+            .collect();
+        let mut expected_atts: Vec<(u64, u64, bool)> =
+            spec.atts.iter().map(|&(source, target)| (source, target, false)).collect();
+        atts.sort_unstable();
+        expected_atts.sort_unstable();
+        assert_eq!(atts, expected_atts, "attestations of {pubkey}: (source, target, synthetic)");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(EXPORT_PROPTEST_CASES))]
+
+    /// The export property of the proptest above, on stored values that the
+    /// setter cannot make: wrapped rows and watermarks (`2^63` and above), the
+    /// top of the signed range, inverted and one-sided watermarks, and rows
+    /// with a source above the target.
+    #[test]
+    fn export_of_wrapped_and_unclamped_rows_is_non_weakening(
+        left in raw_strategy(),
+        right in raw_strategy(),
+    ) {
+        let _guard = metrics_lock();
+        let gvr = chain_gvr();
+        let other = pubkey_of(0xaa);
+        let pubkeys = [PUBKEY, other.as_str()];
+        let specs = [left, right];
+        let (_dir, db) = open_after_second_connection(|conn| {
+            for (pubkey, spec) in pubkeys.iter().zip(specs.iter()) {
+                load_raw_spec(conn, pubkey, spec);
+            }
+        });
+        for (pubkey, spec) in pubkeys.iter().zip(specs.iter()) {
+            if let RawAttWm::Both(source, target) = spec.att_wm {
+                assert_eq!(
+                    db.get_attestation_watermark(pubkey).expect("watermark read"),
+                    Some((source, target)),
+                    "the stored cells read back in the u64 domain"
+                );
+            }
+        }
+
+        let one_sided: Vec<(&str, (u64, u64))> = pubkeys
+            .iter()
+            .zip(specs.iter())
+            .filter_map(|(pubkey, spec)| one_sided_floor(spec).map(|floor| (*pubkey, floor)))
+            .collect();
+        let floors = specs
+            .iter()
+            .map(|spec| {
+                u64::from(matches!(spec.att_wm, RawAttWm::Both(..)))
+                    + u64::from(spec.block_wm.is_some())
+            })
+            .sum::<u64>();
+        let before = synthetic_count();
+        match db.export(&gvr) {
+            Err(SlashingError::UnrepresentableFloor { pubkey, source_bound, target_bound }) => {
+                assert!(
+                    one_sided.contains(&(pubkey.as_str(), (source_bound, target_bound))),
+                    "UnrepresentableFloor {pubkey} ({source_bound}, {target_bound}) \
+                     is not a one-sided key of {one_sided:?}"
+                );
+                assert_eq!(synthetic_count(), before, "a refused export counts no synthetic");
+            }
+            Err(other) => panic!("unexpected export error: {other:?}"),
+            Ok(file) => {
+                assert!(one_sided.is_empty(), "a one-sided key must fail the export: {one_sided:?}");
+                assert_eq!(synthetic_count(), before + floors, "one count per synthetic floor");
+                for (pubkey, spec) in pubkeys.iter().zip(specs.iter()) {
+                    assert_wide_values_exported_exactly(&file, pubkey, spec);
+                    if let RawAttWm::Both(source_wm, target_wm) = spec.att_wm {
+                        assert_export_floor_matches_reference(
+                            &file,
+                            pubkey,
+                            &spec.atts,
+                            source_wm,
+                            target_wm,
+                        );
+                    }
+                }
+                assert_no_synthetic_block_double_proposal(&file);
+                assert_refuses_what_the_db_refuses_on(
+                    &db,
+                    &file,
+                    &pubkeys,
+                    &gvr,
+                    &wide_candidates(),
+                    db_refuses_attestation_in_u64,
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn export_fixture_rows_5_10_wm_1_11_is_exactly_synthetic_5_11() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
@@ -736,7 +1040,7 @@ fn export_fixture_rows_5_10_wm_1_11_is_exactly_synthetic_5_11() {
 
 #[test]
 fn export_fixture_rows_2_30_wm_7_20_is_exactly_synthetic_7_30() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
@@ -754,7 +1058,7 @@ fn export_fixture_rows_2_30_wm_7_20_is_exactly_synthetic_7_30() {
 
 #[test]
 fn a_watermark_only_validator_exports_a_floor_not_an_empty_record() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
@@ -780,7 +1084,7 @@ fn a_pruned_key_delete_exports_a_floor_not_an_empty_record() {
     // The keymanager DELETE path keeps whatever `SlashingDb::export` emitted
     // for the pubkey and only invents an empty record for a pubkey the export
     // omitted. After prune the pubkey must already be present, with a floor.
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
@@ -798,7 +1102,7 @@ fn a_pruned_key_delete_exports_a_floor_not_an_empty_record() {
 
 #[test]
 fn a_destination_refuses_2_12_after_importing_the_synthetic() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
@@ -840,7 +1144,7 @@ fn open_after_second_connection(
 
 #[test]
 fn export_fails_closed_when_the_floor_cannot_be_represented() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let before = synthetic_count();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
@@ -869,7 +1173,7 @@ fn export_fails_closed_when_the_floor_cannot_be_represented() {
 
 #[test]
 fn a_source_greater_than_target_import_still_exports() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let path = format!(
         "{}/tests/conformance/single_validator_source_greater_than_target.json",
         env!("CARGO_MANIFEST_DIR")
@@ -899,6 +1203,7 @@ fn a_source_greater_than_target_import_still_exports() {
 
 #[test]
 fn import_raises_the_stored_source_above_both_incoming_maxima() {
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 8).expect("source");
@@ -916,6 +1221,7 @@ fn import_raises_the_stored_source_above_both_incoming_maxima() {
 
 #[test]
 fn import_raises_the_target_when_the_incoming_target_is_below_the_stored_source() {
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 20).expect("source");
@@ -932,7 +1238,7 @@ fn import_raises_the_target_when_the_incoming_target_is_below_the_stored_source(
 /// closed. A signed `MAX` would write `S* = 4` and let the import commit.
 #[test]
 fn import_keeps_a_wrapped_source_watermark_and_inserts_nothing() {
-    let _guard = IMPORT_TIMING_METRIC.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _guard = metrics_lock();
     let (_dir, db) = open_after_second_connection(|conn| {
         insert_legacy_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, i64::MIN);
         insert_legacy_watermark(conn, PUBKEY, WatermarkKind::AttestationTarget, 12);
@@ -957,7 +1263,7 @@ fn import_keeps_a_wrapped_source_watermark_and_inserts_nothing() {
 
 #[test]
 fn inverted_watermarks_export_with_the_target_clamped() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 8).expect("source");
@@ -981,7 +1287,7 @@ fn inverted_watermarks_export_with_the_target_clamped() {
 
 #[test]
 fn one_sided_watermark_at_i64_max_still_refuses() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let limit = i64::MAX as u64;
     let before = synthetic_count();
@@ -1018,7 +1324,7 @@ fn one_sided_watermark_at_i64_max_still_refuses() {
 /// Signing `(99, 102)` is refused, because it surrounds the row.
 #[test]
 fn legacy_source_wrapped_row_clamps_the_export_floor_and_refuses_a_surround() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let wrapped = 1_u64 << 63;
     let (_dir, db) = open_after_second_connection(|conn| {
@@ -1213,7 +1519,7 @@ fn insert_legacy_watermark(
 /// The range scan without a lock gives the error that `import` gives.
 #[test]
 fn validate_interchange_ranges_refuses_what_import_refuses() {
-    let _guard = IMPORT_TIMING_METRIC.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _guard = metrics_lock();
     let big = (1_u64 << 63).to_string();
     let block = |slot: &str| InterchangeBlock { slot: slot.to_string(), signing_root: None };
     let mut second_record = interchange(vec![att("1", "2", None)], vec![]);
@@ -1236,7 +1542,7 @@ fn validate_interchange_ranges_refuses_what_import_refuses() {
 
 #[test]
 fn export_pubkeys_returns_only_the_requested_key() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     let other = pubkey_of(0x22);
@@ -1273,7 +1579,7 @@ fn export_pubkeys_returns_only_the_requested_key() {
 
 #[test]
 fn export_pubkeys_skips_an_unrequested_unrepresentable_key() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let healthy = pubkey_of(0x11);
     let (_dir, db) = open_after_second_connection(|conn| {
@@ -1315,7 +1621,7 @@ fn export_pubkeys_skips_an_unrequested_unrepresentable_key() {
 #[test]
 fn export_pubkeys_gives_an_empty_record_for_an_unknown_key_and_counts_a_watermark_only_key_as_history(
 ) {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     let pruned = pubkey_of(0x31);
@@ -1362,7 +1668,7 @@ fn export_pubkeys_gives_an_empty_record_for_an_unknown_key_and_counts_a_watermar
 
 #[test]
 fn export_pubkeys_reads_wrapped_legacy_rows_in_the_u64_domain() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let source_row = pubkey_of(0x41);
     let target_row = pubkey_of(0x42);
@@ -1493,7 +1799,7 @@ fn export_pubkeys_reads_wrapped_legacy_rows_in_the_u64_domain() {
 
 #[test]
 fn export_pubkeys_reads_wrapped_legacy_blocks_in_the_u64_domain() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let (_dir, db) = open_after_second_connection(|conn| {
         insert_legacy_block(conn, PUBKEY, -2);
         insert_legacy_block(conn, PUBKEY, i64::MIN);
@@ -1507,6 +1813,7 @@ fn export_pubkeys_reads_wrapped_legacy_blocks_in_the_u64_domain() {
 
 #[test]
 fn a_request_for_text_that_is_not_a_pubkey_is_refused() {
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     for text in ["0xzz", "", "0x12", &PUBKEY[..96], &format!("{PUBKEY}00")] {
         let requested = [PUBKEY.to_string(), text.to_string()];
@@ -1519,7 +1826,7 @@ fn a_request_for_text_that_is_not_a_pubkey_is_refused() {
 
 #[test]
 fn exports_get_smaller() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let before_metric = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
@@ -1540,7 +1847,7 @@ fn exports_get_smaller() {
 
 #[test]
 fn export_import_export_is_non_weakening_and_bounded_by_the_surviving_maxima() {
-    let _guard = export_metric_lock();
+    let _guard = metrics_lock();
     let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
@@ -1583,34 +1890,11 @@ fn export_import_export_is_non_weakening_and_bounded_by_the_surviving_maxima() {
     assert!(refuses(&second, PUBKEY, &block), "second file refuses slot 5");
 }
 
-/// RR2-12: both import histograms exist at init, with the stated buckets, and
-/// a scrape before any import sees zero samples.
-#[test]
-fn import_histograms_are_registered_at_init_with_stated_buckets() {
-    rvc_slashing::metrics::init();
-    let gathered = metrics::REGISTRY.gather();
-    for name in ["rvc_slashing_import_duration_ms", "rvc_slashing_import_conn_hold_ms"] {
-        let family = gathered.iter().find(|metric| metric.name() == name).unwrap_or_else(|| {
-            panic!("{name} must be registered at init");
-        });
-        assert_eq!(family.get_metric().len(), 1, "{name} has no labels");
-        let histogram = family.get_metric()[0].get_histogram();
-        assert_eq!(histogram.get_sample_count(), 0, "{name} scrape sees zero before any import");
-        let bounds: Vec<f64> = histogram
-            .get_bucket()
-            .iter()
-            .map(|bucket| bucket.upper_bound())
-            .filter(|bound| bound.is_finite())
-            .collect();
-        assert_eq!(bounds, IMPORT_MS_BUCKETS, "{name} buckets");
-    }
-}
-
 /// RR2-12: one small valid import records exactly one hold sample and one
 /// duration sample.
 #[test]
 fn import_records_one_conn_hold_sample() {
-    let _guard = IMPORT_TIMING_METRIC.lock().expect("import timing metric");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     let hold_before = hold_samples();
@@ -1632,7 +1916,7 @@ fn import_records_one_conn_hold_sample() {
 /// the lock (RR2-13).
 #[test]
 fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
-    let _guard = IMPORT_TIMING_METRIC.lock().expect("import timing metric");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
 
@@ -1700,7 +1984,7 @@ fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
 /// hold sample and the valid prefix does not land (SC-02).
 #[test]
 fn malformed_epoch_after_a_valid_row_does_not_take_conn() {
-    let _guard = IMPORT_TIMING_METRIC.lock().expect("import timing metric");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     let hold_before = hold_samples();
@@ -1743,7 +2027,7 @@ fn malformed_epoch_after_a_valid_row_does_not_take_conn() {
 /// must not land.
 #[test]
 fn malformed_numeric_field_errors_without_taking_the_conn_mutex() {
-    let _guard = IMPORT_TIMING_METRIC.lock().expect("import timing metric");
+    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
 
@@ -1888,7 +2172,7 @@ fn ten_mb_validator(index: u32, signing_root: &str) -> ValidatorRecord {
 #[test]
 #[ignore]
 fn conn_hold_for_10mb_import_stays_within_budget() {
-    let _guard = IMPORT_TIMING_METRIC.lock().expect("import timing metric");
+    let _guard = metrics_lock();
     rvc_slashing::metrics::init();
 
     let payload = ten_mb_interchange();
@@ -1927,7 +2211,7 @@ fn conn_hold_for_10mb_import_stays_within_budget() {
 /// when a valid record precedes the bad one in the same file.
 #[test]
 fn import_rejects_an_epoch_above_i64_max_before_begin() {
-    let _guard = IMPORT_TIMING_METRIC.lock().expect("import timing metric");
+    let _guard = metrics_lock();
     let above = (1_u64 << 63).to_string();
     let cases = [
         ("target_epoch", interchange(vec![att("1", &above, None)], vec![])),

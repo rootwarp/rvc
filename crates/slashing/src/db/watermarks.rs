@@ -428,6 +428,14 @@ impl SlashingDb {
     }
 }
 
+/// `RVC_SLASHING_PRUNE_SOURCE_BOUND_RAISED_TOTAL` is process-global, and
+/// `cargo test` runs these unit tests as threads of one process. Each test
+/// that prunes holds this lock, so the delta assertions of
+/// `prune_source_bound_counter_increments_only_when_raised` see only their own
+/// prunes. `tests/metric_lock_gate.rs` enforces the rule.
+#[cfg(test)]
+pub(crate) static PRUNE_SOURCE_METRIC_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +590,7 @@ mod tests {
     /// `T*` before the DELETE would remove that row.
     #[test]
     fn prune_keeps_the_source_watermark_at_or_below_the_target() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let gvr = [0u8; 32];
@@ -612,6 +621,7 @@ mod tests {
     /// The attestation DELETE still sees no target row, so the history row stays.
     #[test]
     fn prune_raises_a_missing_target_watermark_to_the_source() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let gvr = [0u8; 32];
@@ -637,6 +647,7 @@ mod tests {
     /// prune transaction, so the block DELETE rolls back.
     #[test]
     fn prune_rolls_back_deletes_when_the_target_raise_is_out_of_range() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0xabc";
         let gvr = [0u8; 32];
@@ -712,6 +723,7 @@ mod tests {
     /// raise `S*`. A signed `MAX` would write `S* = 5` and let the prune commit.
     #[test]
     fn prune_keeps_a_wrapped_source_over_a_pruneable_row() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let gvr = [0u8; 32];
@@ -744,6 +756,7 @@ mod tests {
     /// Wrapped rows do not change the source watermark that prune writes.
     #[test]
     fn prune_keeps_wrapped_rows() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let only_wrapped = "0x5678";
@@ -811,6 +824,7 @@ mod tests {
     /// delete the row, and the reserve would be accepted.
     #[test]
     fn prune_keeps_a_wrapped_target_and_still_refuses_a_surround() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let wrapped = 1_u64 << 63;
         let gvr = [0u8; 32];
         let gvr_hex = SlashingDb::root_to_hex(&gvr);
@@ -911,15 +925,10 @@ mod db_api_tests {
     use super::*;
     use crate::db::SlashingDb;
     use eth_types::Root;
-    use parking_lot::Mutex;
     use proptest::prelude::*;
     use tempfile::tempdir;
 
     const TEST_GVR: Root = [0u8; 32];
-
-    /// Serializes prunes that bump `RVC_SLASHING_PRUNE_SOURCE_BOUND_RAISED_TOTAL`
-    /// so the "increments only when raised" deltas are not racy under nextest.
-    static PRUNE_SOURCE_METRIC_LOCK: Mutex<()> = Mutex::new(());
 
     /// Below `history.rs` (10_000 / 2_000). Each case opens a DB and stages candidates.
     const PRUNE_PROPTEST_CASES: u32 = 256;
@@ -1311,6 +1320,7 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_below_watermarks_deletes_correct_records() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // Insert blocks: 100, 200, 300, 400, 500
@@ -1347,6 +1357,7 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_without_watermarks_fails() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // Insert some records but no watermarks
@@ -1367,6 +1378,7 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_multiple_validators() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // Validator 1: blocks at 100, 200; watermark at 200
@@ -1390,6 +1402,7 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_nothing_to_prune() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // All records are at or above watermark
@@ -1406,6 +1419,7 @@ mod db_api_tests {
 
     #[test]
     fn test_count_below_watermarks_matches_prune_without_deleting() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         for slot in [100u64, 200, 300, 400, 500] {
@@ -1429,6 +1443,7 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_below_watermarks_increments_metric() {
+        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
         db.seed_block("0x1234", 100, None, &TEST_GVR).expect("record");
         db.seed_block("0x1234", 200, None, &TEST_GVR).expect("record");
