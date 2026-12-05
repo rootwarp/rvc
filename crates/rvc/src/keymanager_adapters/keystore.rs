@@ -1576,6 +1576,10 @@ impl KeystoreManager for KeystoreManagerAdapter {
             }
         }
         if !self.composite_signer.has_local_key(pubkey) {
+            // A remote import holds the same lock, so it cannot land after this check.
+            if self.composite_signer.has_remote_key(pubkey) {
+                return Err(DeleteKeystoreError::RemoteKey);
+            }
             // Already absent from the signer. Same on-disk order as a loaded
             // key. `Ok(true)` means a keystore file was unlinked. A leftover
             // secret alone is `Ok(false)`. A failed secret removal does not

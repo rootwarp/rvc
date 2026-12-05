@@ -203,7 +203,12 @@ pub fn map_import_keystore_item_error(err: ImportKeystoreError) -> String {
 
 /// Map a keystore-delete per-item error to a client-safe message.
 pub fn map_delete_keystore_item_error(err: &DeleteKeystoreError) -> String {
-    map_backend_to_item_message(&err.to_string(), "keystore delete failed")
+    match err {
+        DeleteKeystoreError::RemoteKey => err.to_string(),
+        DeleteKeystoreError::Io(_) => {
+            map_backend_to_item_message(&err.to_string(), "keystore delete failed")
+        }
+    }
 }
 
 /// Map a remote-key import per-item error by variant.

@@ -534,6 +534,10 @@ On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs
 
 When a beacon node moves to a different chain, the log now names the genesis field that differs. Before, it could name the fork schedule and tell the operator to restart rvc.
 
+## Keymanager API: a keystore DELETE does not damage a remote key that is imported at the same time
+
+If an import of a remote key finished during `DELETE /eth/v1/keystores` for the same key, the DELETE could put the remote key on the deletion denylist and stop its enable task. Now the DELETE refuses such a key, as it does for each other remote key.
+
 ## Sync committee: messages sign the new block when the beacon node answers 404 after its head event
 
 Lighthouse can answer 404 for the root of a new block for a few milliseconds after it sends the head event of that block. rvc then signed the parent block, and the message did not count for the head. On a local test chain, less than half of the sync committee messages were included. Now rvc retries the lookup for up to 300 ms after the first 404. Skipped slots do not change (#1107).

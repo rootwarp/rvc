@@ -1,14 +1,20 @@
-//! #1090: a DELETE between the end of an import and `on_import`.
+//! Races between a DELETE and an import, with the production adapters behind the
+//! real router.
 //!
-//! The production adapters sit behind the real router. [`Paused`] holds the
-//! import after its adapter call returned, so `tracked_keys` is free, and before
-//! the handler calls `on_import`.
+//! #1090: a DELETE between the end of an import and `on_import`. [`Paused`] holds
+//! the import after its adapter call returned, so `tracked_keys` is free, and
+//! before the handler calls `on_import`.
+//!
+//! #1157: a remote import between the remote check of a keystore DELETE and the
+//! delete. [`ImportAfterCheck`] runs the import.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
 use doppelganger::ForwardWindowStatus;
 use http_body_util::BodyExt;
+use keymanager_api::lifecycle::ImportKind;
 use keymanager_api::traits::{DeleteKeystoreError, DeleteRemoteKeyError};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -94,11 +100,93 @@ impl RemoteKeyManager for Paused<Arc<RemoteKeyManagerAdapter>> {
     }
 }
 
+/// Imports the key directly after the second `has_remote_key` answer. The first
+/// answer selects the keys to export, and the second one is the check before the
+/// delete.
+struct ImportAfterCheck {
+    inner: Arc<RemoteKeyManagerAdapter>,
+    answers: AtomicUsize,
+    lifecycle: OnceLock<Arc<keymanager_api::DoppelgangerLifecycle>>,
+}
+
+impl RemoteKeyManager for ImportAfterCheck {
+    fn list_remote_keys(&self) -> Vec<(Pubkey, String)> {
+        self.inner.list_remote_keys()
+    }
+
+    fn has_remote_key(&self, pubkey: &Pubkey) -> bool {
+        let answer = self.inner.has_remote_key(pubkey);
+        if self.answers.fetch_add(1, Ordering::SeqCst) == 1 {
+            assert!(!answer, "the key is not a remote key at the check");
+            self.import_remote_key(*pubkey, "https://1.1.1.1".into()).expect("import");
+            let lifecycle = self.lifecycle.get().expect("the test sets the lifecycle");
+            lifecycle.on_import(*pubkey, ImportKind::Remote).expect("on_import");
+        }
+        answer
+    }
+
+    fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError> {
+        self.inner.import_remote_key(pubkey, url)
+    }
+
+    fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
+        self.inner.delete_remote_key(pubkey)
+    }
+}
+
+fn server(
+    store: &Arc<ValidatorStore>,
+    machine: &Arc<ForwardWindowMachine>,
+    keystore_manager: Arc<dyn KeystoreManager>,
+    remote_key_manager: Arc<dyn RemoteKeyManager>,
+) -> keymanager_api::KeymanagerServer {
+    let epoch: Arc<dyn Fn() -> Epoch + Send + Sync> = Arc::new(|| 5);
+    keymanager_api::KeymanagerServer::new(
+        keymanager_api::KeymanagerDeps {
+            keystore_manager,
+            slashing_protection: Arc::new(SlashingProtectionAdapter::new_in_free_window(
+                Arc::new(SlashingDb::open_in_memory().unwrap()),
+                [0x11; 32],
+            )),
+            validator_manager: Arc::new(ValidatorManagerAdapter::new(Arc::clone(store))),
+            doppelganger_monitor: Arc::new(ForwardWindowMonitor::new(Arc::clone(machine), epoch)),
+            remote_key_manager,
+            config_manager: Arc::new(ValidatorConfigManagerAdapter::new(Arc::clone(store))),
+            exit_manager: None,
+            signing_quiesce: None,
+        },
+        keymanager_api::KeymanagerSettings {
+            token: token(),
+            doppelganger_window: Duration::from_secs(768),
+            ..Default::default()
+        },
+    )
+}
+
+fn token() -> String {
+    "deadbeef".repeat(8)
+}
+
+/// The status of the first key in the response.
+async fn send(router: axum::Router, method: &'static str, uri: &'static str, body: Value) -> Value {
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Authorization", format!("Bearer {}", token()))
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+    body["data"][0].take()
+}
+
 /// What is left of the key after the DELETE and the import both answered.
 #[derive(Debug, PartialEq, Eq)]
 struct Leftover {
-    import_status: String,
-    delete_status: String,
+    import_status: Value,
+    delete_status: Value,
     loaded: bool,
     validator_row: bool,
     enable_task: bool,
@@ -115,65 +203,24 @@ async fn delete_before_on_import(uri: &'static str, import: Value, delete: Value
     let pk = public.to_bytes();
     let (keystores, keystore_imported, keystore_resume) = Paused::new(fixture.keystore);
     let (remotes, remote_imported, remote_resume) = Paused::new(Arc::clone(&fixture.remote));
-    let epoch: Arc<dyn Fn() -> Epoch + Send + Sync> = Arc::new(|| 5);
-    let token = "deadbeef".repeat(8);
-    let server = keymanager_api::KeymanagerServer::new(
-        keymanager_api::KeymanagerDeps {
-            keystore_manager: keystores,
-            slashing_protection: Arc::new(SlashingProtectionAdapter::new_in_free_window(
-                Arc::new(SlashingDb::open_in_memory().unwrap()),
-                [0x11; 32],
-            )),
-            validator_manager: Arc::new(ValidatorManagerAdapter::new(Arc::clone(&fixture.store))),
-            doppelganger_monitor: Arc::new(ForwardWindowMonitor::new(
-                Arc::clone(&fixture.machine),
-                epoch,
-            )),
-            remote_key_manager: remotes,
-            config_manager: Arc::new(ValidatorConfigManagerAdapter::new(Arc::clone(
-                &fixture.store,
-            ))),
-            exit_manager: None,
-            signing_quiesce: None,
-        },
-        keymanager_api::KeymanagerSettings {
-            token: token.clone(),
-            doppelganger_window: Duration::from_secs(768),
-            ..Default::default()
-        },
-    );
-    let send = move |router: axum::Router, method: &'static str, body: Value| {
-        let request = axum::http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .body(axum::body::Body::from(body.to_string()))
-            .unwrap();
-        async move {
-            let response = router.oneshot(request).await.unwrap();
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            body["data"][0]["status"].as_str().unwrap_or_default().to_string()
-        }
-    };
+    let server = server(&fixture.store, &fixture.machine, keystores, remotes);
 
     let (imported, resume) = if uri.ends_with("remotekeys") {
         (remote_imported, remote_resume)
     } else {
         (keystore_imported, keystore_resume)
     };
-    let import = tokio::spawn(send(server.router(), "POST", import));
+    let import = tokio::spawn(send(server.router(), "POST", uri, import));
     tokio::task::spawn_blocking(move || imported.recv_timeout(HANG_GUARD))
         .await
         .unwrap()
         .expect("the import pauses before on_import");
-    let delete_status = send(server.router(), "DELETE", delete).await;
+    let deleted = send(server.router(), "DELETE", uri, delete).await;
     resume.send(()).unwrap();
 
     Leftover {
-        import_status: import.await.unwrap(),
-        delete_status,
+        import_status: import.await.unwrap()["status"].clone(),
+        delete_status: deleted["status"].clone(),
         loaded: fixture.composite.has_any_backend(&pk),
         validator_row: fixture.store.get_config(&pk).is_some(),
         enable_task: server.doppelganger_lifecycle().current_cancel_token(&pk).is_some(),
@@ -221,4 +268,49 @@ async fn delete_before_on_import_leaves_nothing_of_a_remote_key() {
     )
     .await;
     assert_eq!(leftover, nothing_left());
+}
+
+#[tokio::test]
+async fn keystore_delete_keeps_a_remote_key_that_is_imported_after_its_check() {
+    let fixture = remote_and_keystore_fixture();
+    let public = SecretKey::generate().public_key();
+    let pk = public.to_bytes();
+    let remotes = Arc::new(ImportAfterCheck {
+        inner: Arc::clone(&fixture.remote),
+        answers: AtomicUsize::new(0),
+        lifecycle: OnceLock::new(),
+    });
+    let server = server(
+        &fixture.store,
+        &fixture.machine,
+        Arc::new(fixture.keystore),
+        Arc::clone(&remotes) as Arc<dyn RemoteKeyManager>,
+    );
+    let lifecycle = server.doppelganger_lifecycle();
+    assert!(remotes.lifecycle.set(Arc::clone(&lifecycle)).is_ok());
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber =
+        tracing_subscriber::fmt().with_writer(Arc::new(log.reopen().unwrap())).finish();
+    let delete = json!({ "pubkeys": [pubkey_hex(pk)] });
+    let result = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        send(server.router(), "DELETE", "/eth/v1/keystores", delete).await
+    };
+
+    assert!(fixture.composite.has_remote_key(&pk), "the import ran, and the key stays");
+    assert_eq!(
+        result,
+        json!({
+            "status": "error",
+            "message": "registered as a remote key; delete it through /eth/v1/remotekeys",
+        })
+    );
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logs.contains("refusing a remote-only key on keystores DELETE"), "{logs}");
+    let denylist = crate::deletion_denylist::DeletionDenylist::load(fixture.keystore_dir.path());
+    assert!(!denylist.expect("denylist").contains(&pk), "the key is not on the denylist");
+    let task = lifecycle.current_cancel_token(&pk).expect("the enable task stays");
+    assert!(!task.is_cancelled());
+    assert_ne!(fixture.machine.status(&public), ForwardWindowStatus::Unmonitored);
 }

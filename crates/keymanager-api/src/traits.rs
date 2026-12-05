@@ -38,6 +38,9 @@ pub enum ImportKeystoreError {
 pub enum DeleteKeystoreError {
     #[error("I/O error: {0}")]
     Io(String),
+    /// The key is not a local key. Nothing was changed.
+    #[error("registered as a remote key; delete it through /eth/v1/remotekeys")]
+    RemoteKey,
 }
 
 /// Manages BLS keystores: decryption, import, removal, and file operations.

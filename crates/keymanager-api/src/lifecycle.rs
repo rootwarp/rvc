@@ -58,6 +58,8 @@ pub enum ConfigTouch {
     Apply { keystore_present: bool },
     /// Keystore delete failed. Leave the validators row alone.
     Skip,
+    /// The key is a remote key. Change nothing, and keep its enable task.
+    Refused,
 }
 
 /// Result of the validators-file half of a delete.
@@ -325,7 +327,9 @@ impl DoppelgangerLifecycle {
     /// `remove_op` must return `(removed, value)` where `removed` is true when
     /// the key was actually deleted (so monitoring / validator registration can
     /// be torn down).  Token cancel is **unconditional** (Finding 3) so a
-    /// NotFound / error path cannot leave a stale enable task alive.
+    /// NotFound / error path cannot leave a stale enable task alive. The only
+    /// exception is [`ConfigTouch::Refused`]: the task belongs to another key
+    /// backend.
     ///
     /// On `removed == true`:
     /// - Local: [`ValidatorManager::remove_validator`]
@@ -341,11 +345,13 @@ impl DoppelgangerLifecycle {
         let _guard = self.lock_state();
         let (touch, value) = remove_op();
 
-        // KM-2 Finding 3: cancel any live token unconditionally.
-        self.cancel_enable_token(pubkey);
+        // KM-2 Finding 3: cancel any live token on every other path.
+        if touch != ConfigTouch::Refused {
+            self.cancel_enable_token(pubkey);
+        }
 
         let config = match touch {
-            ConfigTouch::Skip => ConfigRemoval::NotAttempted,
+            ConfigTouch::Skip | ConfigTouch::Refused => ConfigRemoval::NotAttempted,
             ConfigTouch::Apply { .. } => {
                 let removal = if kind == ImportKind::Local {
                     match self.validator_manager.remove_validator(pubkey) {
@@ -1616,7 +1622,8 @@ mod tests {
     }
 
     /// KM-2 Finding 3: `on_delete` cancels and removes the enable token on
-    /// every path: either touch, either kind, every validators-file result.
+    /// every path except [`ConfigTouch::Refused`]: either kind, every
+    /// validators-file result.
     #[tokio::test]
     async fn on_delete_cancels_the_enable_token_on_every_path() {
         let present = ConfigTouch::Apply { keystore_present: true };
@@ -1651,6 +1658,31 @@ mod tests {
             assert!(token.is_cancelled(), "{kind:?} {touch:?} {config:?}: token cancelled");
             assert!(life.current_cancel_token(&pk).is_none(), "{kind:?} {touch:?}: token removed");
         }
+    }
+
+    /// The key belongs to another backend: its row, its enable task and its
+    /// window stay.
+    #[tokio::test]
+    async fn on_delete_changes_nothing_when_the_delete_is_refused() {
+        let monitor = Arc::new(PendingSetMonitor::new());
+        let validators = Arc::new(SpyValidatorManager::new());
+        let life = Arc::new(DoppelgangerLifecycle::new(
+            Duration::from_secs(3600),
+            Arc::clone(&monitor) as Arc<dyn DoppelgangerMonitor>,
+            Arc::clone(&validators) as Arc<dyn ValidatorManager>,
+        ));
+        let pk = test_pubkey(17);
+        validators.add_validator(pk, false).expect("row");
+        life.on_import(pk, ImportKind::Remote).expect("import");
+        let token = life.current_cancel_token(&pk).expect("the enable task is armed");
+
+        let (config, ()) = life.on_delete(&pk, ImportKind::Local, || (ConfigTouch::Refused, ()));
+
+        assert_eq!(config, ConfigRemoval::NotAttempted);
+        assert!(validators.is_tracked(&pk), "the row stays");
+        assert!(!monitor.is_doppelganger_safe(&pk), "the window stays");
+        assert!(!token.is_cancelled());
+        assert!(life.current_cancel_token(&pk).is_some(), "the enable task stays");
     }
 
     fn stored_hold(until: u64) -> Arc<dyn ValidatorManager> {

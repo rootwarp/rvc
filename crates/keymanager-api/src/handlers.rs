@@ -16,8 +16,8 @@ use crate::error::{
 };
 use crate::lifecycle::{ConfigRemoval, ConfigTouch, DoppelgangerLifecycle, ImportKind};
 use crate::traits::{
-    ImportKeystoreError, ImportRemoteKeyError, KeystoreManager, Pubkey, QuiesceError,
-    RemoteKeyManager, SlashingProtection, ValidatorConfigManager, ValidatorManager,
+    DeleteKeystoreError, ImportKeystoreError, ImportRemoteKeyError, KeystoreManager, Pubkey,
+    QuiesceError, RemoteKeyManager, SlashingProtection, ValidatorConfigManager, ValidatorManager,
     VoluntaryExitManager,
 };
 use crate::types::{
@@ -368,8 +368,7 @@ async fn delete_keystores_inner(
                     );
                     results.push(DeleteKeystoreResult {
                         status: DeleteStatus::Error,
-                        message: "registered as a remote key; delete it through /eth/v1/remotekeys"
-                            .into(),
+                        message: DeleteKeystoreError::RemoteKey.to_string(),
                     });
                     continue;
                 }
@@ -403,6 +402,10 @@ async fn delete_keystores_inner(
                             Ok(present) => {
                                 (ConfigTouch::Apply { keystore_present: present }, Ok(present))
                             }
+                            // A remote import finished after the live remote check.
+                            Err(e @ DeleteKeystoreError::RemoteKey) => {
+                                (ConfigTouch::Refused, Err(e))
+                            }
                             Err(e) => (ConfigTouch::Skip, Err(e)),
                         }
                     });
@@ -428,6 +431,13 @@ async fn delete_keystores_inner(
                         results.push(DeleteKeystoreResult { status, message });
                     }
                     Err(e) => {
+                        if matches!(e, DeleteKeystoreError::RemoteKey) {
+                            warn!(
+                                pubkey = %TruncatedPubkey::new(pubkey_hex),
+                                status = "error",
+                                "refusing a remote-only key on keystores DELETE"
+                            );
+                        }
                         // M-8: central mapper sanitizes Backend-class payloads.
                         let message = map_delete_keystore_item_error(&e);
                         results.push(DeleteKeystoreResult { status: DeleteStatus::Error, message });
