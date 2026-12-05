@@ -467,13 +467,48 @@ async fn a_dropped_keystore_delete_ends_its_count_off_the_async_worker() {
     assert_eq!(*h.keystores.keys.lock(), [test_pubkey(1)], "a keystore was deleted");
 }
 
+/// `fmt` output buffer for a thread-local subscriber.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuf {
+    /// Capture the `fmt` log of this thread until the guard drops.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish(),
+        );
+        (logs, guard)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().clone()).expect("utf8 log")
+    }
+}
+
 /// A panic in the blocking task is an error item with no detail, and the
-/// in-flight DELETE count still drops.
-#[tokio::test]
+/// in-flight DELETE count still drops. The server log gives the kind of the
+/// failed task, and no part of the panic payload (#1168).
+#[tokio::test(flavor = "current_thread")]
 async fn a_panicked_keystore_delete_is_an_error_item() {
+    let (logs, _log_guard) = LogBuf::capture();
     let h = Harness::new(Setup { panic_on_delete: true, ..Setup::waiting_in(Wait::Nothing) });
 
     let Json(response) = h.delete().await.expect("delete handler").expect("delete response");
+    let text = logs.text();
+    assert!(!text.contains("injected keystore delete panic"), "{text}");
+    assert!(text.contains("keystore delete task") && text.contains(" panicked"), "{text}");
 
     assert_eq!(response.data.len(), 1);
     assert_eq!(response.data[0].status, DeleteStatus::Error);
@@ -505,12 +540,22 @@ async fn a_dropped_keystore_delete_ends_its_count_after_the_gate_close() {
 }
 
 /// A panic in `begin_delete_export` fails the DELETE, and the in-flight count
-/// that `membership_for_delete` took still ends.
-#[tokio::test]
+/// that `membership_for_delete` took still ends. The log gives the kind of the
+/// failed task, and no part of the panic payload (#1168).
+#[tokio::test(flavor = "current_thread")]
 async fn a_panicked_begin_delete_export_still_ends_the_count() {
+    let (logs, _log_guard) = LogBuf::capture();
     let h = Harness::new(Setup { panic_on_begin: true, ..Setup::waiting_in(Wait::Nothing) });
 
     let result = h.delete().await.expect("delete handler");
+    let text = logs.text();
+    assert!(!text.contains("injected begin_delete_export panic"), "{text}");
+    assert!(
+        text.lines().any(|l| l.contains("keystore delete membership task did not finish")
+            && l.contains("kind=\"panicked\"")
+            && l.contains("task_id=")),
+        "{text}"
+    );
 
     let Err(ApiError::Internal(message)) = result else {
         panic!("expected an internal error, got {result:?}");

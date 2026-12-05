@@ -17,6 +17,7 @@ pub(crate) mod grpc_common;
 pub mod grpc_tls;
 pub mod http_api;
 pub mod insecure_startup;
+pub(crate) mod join_failure;
 pub mod metrics;
 pub mod reload;
 pub mod server;

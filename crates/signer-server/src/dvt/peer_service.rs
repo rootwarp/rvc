@@ -160,6 +160,16 @@ fn slashing_err(e: slashing::SlashingError) -> Status {
     }
 }
 
+/// Status for a partial-sign blocking task that did not finish. The log and
+/// the status give the kind; the log also gives the task id. The text of
+/// `err` can contain the panic payload, thus it is not used.
+fn blocking_task_status(op: &'static str, err: &tokio::task::JoinError) -> Status {
+    let kind = crate::join_failure::kind(err);
+    // `error!`: rvc-signer's default EnvFilter is ERROR-only.
+    tracing::error!(op, task_id = %err.id(), kind, "DVT partial sign: blocking task did not finish");
+    Status::internal(format!("{op} blocking task {kind}"))
+}
+
 fn pubkey_hex(pubkey: &[u8; 48]) -> String {
     format!("0x{}", hex::encode(pubkey))
 }
@@ -168,6 +178,8 @@ fn pubkey_hex(pubkey: &[u8; 48]) -> String {
 #[allow(clippy::result_large_err)]
 fn partial_sign_with_share(signing_root: &[u8; 32], share: &ShareInfo) -> Result<[u8; 96], Status> {
     const BLS_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    #[cfg(test)]
+    tests::maybe_panic_in_partial_sign(&share.aggregate_pubkey);
     let sk = blst::min_pk::SecretKey::from_bytes(&*share.scalar_bytes)
         .map_err(|_| Status::internal("invalid share scalar bytes"))?;
     let sig = sk.sign(signing_root, BLS_DST, &[]);
@@ -323,11 +335,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             }
         })
         .await
-        .map_err(|join_err| {
-            Status::internal(format!(
-                "partial_sign_beacon_block blocking task panicked: {join_err}"
-            ))
-        })??;
+        .map_err(|join_err| blocking_task_status("partial_sign_beacon_block", &join_err))??;
 
         tracing::info!(
             pubkey = %pubkey_hex(&pubkey),
@@ -434,11 +442,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             }
         })
         .await
-        .map_err(|join_err| {
-            Status::internal(format!(
-                "partial_sign_attestation_data blocking task panicked: {join_err}"
-            ))
-        })??;
+        .map_err(|join_err| blocking_task_status("partial_sign_attestation_data", &join_err))??;
 
         tracing::info!(
             pubkey = %pubkey_hex(&pubkey),
@@ -691,11 +695,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             }
         })
         .await
-        .map_err(|join_err| {
-            Status::internal(format!(
-                "partial_sign_block_header blocking task panicked: {join_err}"
-            ))
-        })??;
+        .map_err(|join_err| blocking_task_status("partial_sign_block_header", &join_err))??;
 
         tracing::info!(
             pubkey = %pubkey_hex(&pubkey),
@@ -924,6 +924,123 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Aggregate pubkeys whose partial sign panics. Each test uses a new key.
+    static PANIC_IN_PARTIAL_SIGN: std::sync::Mutex<Vec<[u8; 48]>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn maybe_panic_in_partial_sign(aggregate_pubkey: &[u8; 48]) {
+        let armed = PANIC_IN_PARTIAL_SIGN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(aggregate_pubkey);
+        if armed {
+            panic!("injected partial sign panic sentinel-1168-peer-service");
+        }
+    }
+
+    /// A service with one share whose partial sign panics.
+    fn panicking_service() -> ([u8; 48], PeerSignerServiceImpl) {
+        let (pk, share) = make_share(1);
+        PANIC_IN_PARTIAL_SIGN.lock().unwrap_or_else(|e| e.into_inner()).push(pk);
+        let svc =
+            make_service(vec![(pk, share)], make_allow_list(vec![("unknown", 1)]), Some(make_db()));
+        (pk, svc)
+    }
+
+    /// #1168: a panic in the blocking task of each of the three handlers that
+    /// use one gives an `Internal` status with the kind, and no part of the
+    /// panic payload in the status or the log.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_panic_in_each_blocking_handler_returns_and_logs_no_payload() {
+        let (pk, svc) = panicking_service();
+        let block = svc
+            .partial_sign_beacon_block(Request::new(PartialSignBeaconBlockRequest {
+                requester_index: 1,
+                pubkey: pk.to_vec(),
+                fork_info: Some(sample_fork_info()),
+                block_ssz: sample_block_ssz(42),
+                fork_id: 4,
+            }))
+            .await;
+        let (pk, svc) = panicking_service();
+        let attestation = svc
+            .partial_sign_attestation_data(Request::new(PartialSignAttestationDataRequest {
+                requester_index: 1,
+                pubkey: pk.to_vec(),
+                fork_info: Some(sample_fork_info()),
+                data: Some(sample_attestation_data_proto()),
+                fork_id: 4,
+            }))
+            .await;
+        let (pk, svc) = panicking_service();
+        let header = svc
+            .partial_sign_block_header(Request::new(PartialSignBlockHeaderRequest {
+                requester_index: 1,
+                pubkey: pk.to_vec(),
+                fork_info: Some(sample_fork_info()),
+                header: Some(sample_header(77)),
+                fork_id: 7,
+            }))
+            .await;
+
+        for (op, result) in [
+            ("partial_sign_beacon_block", block.map(|_| ())),
+            ("partial_sign_attestation_data", attestation.map(|_| ())),
+            ("partial_sign_block_header", header.map(|_| ())),
+        ] {
+            let status = result.expect_err("the handler fails");
+            assert!(!format!("{status:?}").contains("sentinel"), "{op}: {status:?}");
+            assert_eq!(status.code(), tonic::Code::Internal, "{op}");
+            assert_eq!(status.message(), format!("{op} blocking task panicked"));
+        }
+        assert!(!logs_contain("sentinel"), "the log has the panic payload");
+        assert!(logs_contain("DVT partial sign: blocking task did not finish"));
+    }
+
+    /// #1168: a panicked partial-sign task gives a status and an ERROR log
+    /// with the kind, and no part of the panic payload.
+    #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
+    async fn a_panicked_blocking_task_status_has_no_payload() {
+        let err = tokio::task::spawn_blocking(|| panic!("sentinel-1168-peer-service"))
+            .await
+            .expect_err("the task panics");
+
+        let status = blocking_task_status("partial_sign_beacon_block", &err);
+
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "partial_sign_beacon_block blocking task panicked");
+        assert!(!format!("{status:?}").contains("sentinel"), "{status:?}");
+        assert!(!logs_contain("sentinel"), "the log has the panic payload");
+        let task_id = format!("task_id={}", err.id());
+        logs_assert(|lines: &[&str]| {
+            let line = lines
+                .iter()
+                .find(|l| l.contains("DVT partial sign: blocking task did not finish"))
+                .ok_or_else(|| "no blocking-task log".to_string())?;
+            if line.contains("ERROR")
+                && line.contains("kind=\"panicked\"")
+                && line.contains(&task_id)
+            {
+                Ok(())
+            } else {
+                Err(format!("expected ERROR with kind and {task_id}: {line}"))
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_blocking_task_status_says_cancelled() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.expect_err("cancelled");
+
+        let status = blocking_task_status("partial_sign_block_header", &err);
+
+        assert_eq!(status.message(), "partial_sign_block_header blocking task cancelled");
     }
 
     fn make_share(index: u64) -> ([u8; 48], ShareInfo) {

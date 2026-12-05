@@ -1629,7 +1629,7 @@ fn write_path(
     #[cfg(test)]
     if let Some(faults) = dir_faults(keystore_dir) {
         if faults.write_panics {
-            panic!("The test injects a panic in the write of {path:?}.");
+            panic!("The test injects a panic in the write of {path:?}. sentinel-1168-write");
         }
         if let Some((gated, gate)) = &faults.path_gate {
             if *gated == path {
@@ -1824,9 +1824,12 @@ impl DetectionPersister {
         }
         match joined {
             Ok(Ok(result)) => result.map_err(PersistError::Io),
-            Ok(Err(join)) => Err(PersistError::Io(io::Error::other(format!(
-                "the blocking write of {path:?} stopped: {join}"
-            )))),
+            Ok(Err(join)) => {
+                Err(PersistError::Io(io::Error::other(crate::join_failure::task_failure(
+                    &format!("the blocking write of {path:?}"),
+                    &join,
+                ))))
+            }
             Err(_elapsed) => Err(PersistError::TimedOut),
         }
     }
@@ -6757,7 +6760,7 @@ mod tests {
         closed.shutdown_timeout(Duration::ZERO);
         let dropped = handle.block_on(persister.persist(&marker));
         assert!(
-            matches!(&dropped.record, Err(PersistError::Io(err)) if err.to_string().contains("stopped"))
+            stopped_as(&dropped.record, PersistPath::Record, "cancelled")
                 && inspect_record(dir.path()) == RecordInspect::Clear
                 && !persister.in_flight(PersistPath::Record),
             "The pool of a shut-down runtime must drop the closure before it writes, and free the \
@@ -6881,6 +6884,18 @@ mod tests {
         });
     }
 
+    /// `result` is the `Io` failure `"the blocking write of <path> task <id> <kind>"`.
+    fn stopped_as(result: &Result<(), PersistError>, path: PersistPath, kind: &str) -> bool {
+        let Err(PersistError::Io(err)) = result else {
+            return false;
+        };
+        let text = err.to_string();
+        let Some(rest) = text.strip_prefix(&format!("the blocking write of {path:?} task ")) else {
+            return false;
+        };
+        rest.split_once(' ').is_some_and(|(id, tail)| id.parse::<u64>().is_ok() && tail == kind)
+    }
+
     #[test]
     fn a_queued_write_that_tokio_discards_frees_its_path() {
         let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
@@ -6898,7 +6913,7 @@ mod tests {
             drop(full_pool);
             let report = round.await;
             assert!(
-                matches!(&report.record, Err(PersistError::Io(err)) if err.to_string().contains("stopped"))
+                stopped_as(&report.record, PersistPath::Record, "cancelled")
                     && inspect_record(dir.path()) == RecordInspect::Clear
                     && !persister.in_flight(PersistPath::Record),
                 "Tokio must drop the queued closure before it writes, and free the path. The \
@@ -6975,7 +6990,10 @@ mod tests {
         );
     }
 
+    /// #1168: the failure and its log give the kind of the stopped write, and
+    /// no part of the panic payload.
     #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
     async fn a_panicked_write_is_an_io_failure_and_frees_its_path() {
         let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
         preallocate_detection_record(dir.path()).expect("The test must pre-allocate the record.");
@@ -6986,11 +7004,16 @@ mod tests {
         let guard = arm_dir_faults(dir.path(), faults);
         let panicked = persister.persist(&marker).await;
         drop(guard);
-        let stopped = |result: &Result<(), PersistError>| matches!(result, Err(PersistError::Io(err)) if err.to_string().contains("stopped"));
         assert!(
-            stopped(&panicked.record) && stopped(&panicked.keystore_marker) && !panicked.durable(),
+            stopped_as(&panicked.record, PersistPath::Record, "panicked")
+                && stopped_as(&panicked.keystore_marker, PersistPath::KeystoreMarker, "panicked")
+                && !panicked.durable(),
             "A panicked write must be an Io failure. The report is {panicked:?}."
         );
+        assert!(!format!("{panicked:?}").contains("sentinel"), "{panicked:?}");
+        log_persist_report(&panicked, "test");
+        assert!(logs_contain("failed to persist the doppelganger detection"));
+        assert!(!logs_contain("sentinel"), "The log must not have the panic payload.");
         let next = persister.persist(&marker).await;
         assert!(
             next.record.is_ok() && next.keystore_marker.is_ok(),

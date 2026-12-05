@@ -402,7 +402,11 @@ impl DvtSigner {
                     }
                     Err(e) => {
                         peers_failed += 1;
-                        tracing::warn!(error = %e, "Peer partial task panicked");
+                        tracing::warn!(
+                            task_id = %e.id(),
+                            kind = crate::join_failure::kind(&e),
+                            "Peer partial task did not finish"
+                        );
                     }
                 }
             }
@@ -647,6 +651,22 @@ mod tests {
             }
         }
 
+        /// Mock whose request task panics with a marker payload.
+        struct PanickingPeerRequester;
+
+        #[async_trait]
+        impl PeerRequester for PanickingPeerRequester {
+            async fn request_partial(
+                &self,
+                _peer_addr: &str,
+                _duty: &PartialSignDuty,
+                _pubkey: &[u8; 48],
+                _requester_index: u64,
+            ) -> Result<PeerPartial, PeerRequestError> {
+                panic!("sentinel-1168-peer-partial")
+            }
+        }
+
         fn partial_sign(scalar_bytes: &[u8; 32], message: &[u8]) -> [u8; 96] {
             let sk = blst::min_pk::SecretKey::from_bytes(scalar_bytes).unwrap();
             let sig = sk.sign(message, BLS_DST, &[]);
@@ -868,6 +888,35 @@ mod tests {
             let err = result.unwrap_err();
             assert!(matches!(err, SigningBackendError::SigningFailed(_)));
             assert!(err.to_string().contains("insufficient partials"));
+        }
+
+        /// #1168: a peer task that panics is logged with its kind and task id,
+        /// and no part of the panic payload reaches the log or the error.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn a_panicked_peer_task_logs_its_kind_and_no_payload() {
+            let sk = crypto::SecretKey::generate();
+            let pk = sk.public_key().to_bytes();
+            let shares = split_key(&sk, 3, 5);
+            let own_idx = shares[0].0;
+            let signer = DvtSigner::new(
+                vec![make_share_info(own_idx, shares[0].1, pk, 3, 5)],
+                own_idx,
+                vec!["peer1:5000".to_string()],
+                Some(Arc::new(PanickingPeerRequester)),
+                Duration::from_secs(5),
+            );
+
+            let err = signer
+                .sign_with_duty(&[12u8; 32], &pk, &dummy_duty())
+                .await
+                .expect_err("one partial of three is not enough");
+
+            assert!(!err.to_string().contains("sentinel"), "{err}");
+            assert!(!logs_contain("sentinel"), "the log has the panic payload");
+            assert!(logs_contain("Peer partial task did not finish"));
+            assert!(logs_contain("kind=\"panicked\""));
+            assert!(logs_contain("task_id="));
         }
 
         #[tokio::test]

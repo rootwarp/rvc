@@ -15,6 +15,7 @@ pub mod detection_marker;
 #[cfg(unix)]
 pub(crate) mod dir_handle;
 pub mod index_resolver;
+pub(crate) mod join_failure;
 pub mod key_admission;
 pub mod keymanager_adapters;
 pub mod liveness_loop;

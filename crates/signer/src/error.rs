@@ -93,7 +93,9 @@ pub enum SigningGateError {
         source: SlashingError,
     },
 
-    /// The BLS signing backend failed, timed out, or the blocking task panicked.
+    /// The BLS signing backend failed, timed out, or the blocking task panicked
+    /// or was cancelled. For a failed task, the text gives the kind and the task
+    /// id, and not the panic payload.
     ///
     /// # Reserved-row fate (do not assume discard)
     ///
