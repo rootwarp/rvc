@@ -351,7 +351,7 @@ impl PublishPolicy<beacon::SubmitAttestationResult> {
 
 /// Return the first complete `Ok`, treating every `Ok` as complete.
 ///
-/// Test helper. Production passes [`PublishPolicy`] to [`first_ok_with`].
+/// Test helper. Production calls [`first_ok_bounded`].
 #[cfg(test)]
 pub(crate) async fn first_ok<T: Clone + Send + 'static>(
     op_name: &str,
@@ -374,14 +374,11 @@ pub(crate) async fn first_ok<T: Clone + Send + 'static>(
     .await
 }
 
-/// Return the first complete `Ok`. Later attempts keep running on the drain.
+/// [`first_ok_bounded`] without an in-flight gate.
 ///
-/// [`PublishPolicy::any_ok`] treats every `Ok` as complete. [`PublishPolicy::attestation`]
-/// does not: a 400 partial failure waits until a full acceptance or every
-/// attempt finishes (each one ends at `budget`, or at the HTTP client timeout
-/// when no budget is set). The best partial is returned when nothing completes.
-/// Every BN failing returns the error from the highest index. An empty attempt
-/// list is [`BeaconError::NoEligibleBn`].
+/// Test helper. Production calls [`first_ok_bounded`] with the gate of the
+/// manager.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn first_ok_with<T: Clone + Send + 'static>(
     op_name: &str,
     role: &str,
@@ -404,10 +401,18 @@ pub(crate) async fn first_ok_with<T: Clone + Send + 'static>(
     .await
 }
 
-/// [`first_ok_with`] with a per-endpoint in-flight gate.
+/// Return the first complete `Ok`. Later attempts keep running on the drain.
 ///
-/// An empty gate does not wait. A gate with no entry for an endpoint does
-/// not wait. The HTTP future is not polled until the permit is held.
+/// [`PublishPolicy::any_ok`] treats every `Ok` as complete. [`PublishPolicy::attestation`]
+/// does not: a 400 partial failure waits until a full acceptance or every
+/// attempt finishes (each one ends at `budget`, or at the HTTP client timeout
+/// when no budget is set). The best partial is returned when nothing completes.
+/// Every BN failing returns the error from the highest index. An empty attempt
+/// list is [`BeaconError::NoEligibleBn`].
+///
+/// `inflight` is a per-endpoint gate. An empty gate does not wait. A gate
+/// with no entry for an endpoint does not wait. The HTTP future is not polled
+/// until the permit is held.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn first_ok_bounded<T: Clone + Send + 'static>(
     op_name: &str,

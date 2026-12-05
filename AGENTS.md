@@ -13,7 +13,10 @@ Guidance for coding agents (Cursor, Claude Code, Codex) working in rvc. `CLAUDE.
 
 ## Before opening the PR
 - `cargo fmt --all -- --check`
-- `cargo clippy --all-targets --all-features -- -D warnings`
+- The three clippy commands of the CI `check` job, as `ci.yml` gives them. Without `--workspace`, clippy checks only the `default-members`, with a different feature set. `scripts/tests/test_agents_clippy_parity.py` keeps this list the same as `ci.yml`.
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`
+  - `cargo clippy --locked --workspace --all-features --all-targets -- -D warnings`
+  - `cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings`
 - `cargo nextest run --workspace --all-features` (or `-p` for touched crates plus dependents)
 - `python3 scripts/gitleaks_strict_config.py --out-dir target/gitleaks` writes the strict configs that CI scans with. `useDefault` alone merges default allowlist entries that hide real secrets, so do not scan with `.gitleaks.toml` directly.
 - `gitleaks detect --no-git --source . --config target/gitleaks/gitleaks.toml --ignore-gitleaks-allow --redact --no-banner --exit-code 1`
