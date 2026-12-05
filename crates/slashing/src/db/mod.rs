@@ -31,6 +31,7 @@
 //! leniency gate, GVR cache, integrity check, and `check_and_record_*` rules
 //! delegation.
 
+mod file_lock;
 mod interchange;
 mod migrations;
 mod open;
@@ -127,10 +128,18 @@ pub struct SlashingDb {
     /// Skip this many in-txn eval stalls before honouring `eval_gate`.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) eval_skip: AtomicU32,
+    /// The lock of the database file against other processes, held for the
+    /// life of this handle (#1235). `None` for a database without a file.
+    /// The last field, so it drops after `conn` closes.
+    _file_lock: Option<file_lock::DbFileLock>,
 }
 
 impl SlashingDb {
-    pub(crate) fn from_connection(conn: Connection, path: Option<PathBuf>) -> Self {
+    pub(crate) fn from_connection(
+        conn: Connection,
+        path: Option<PathBuf>,
+        file_lock: Option<file_lock::DbFileLock>,
+    ) -> Self {
         Self {
             conn: Mutex::new(conn),
             path,
@@ -148,6 +157,7 @@ impl SlashingDb {
             eval_gate: Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             eval_skip: AtomicU32::new(0),
+            _file_lock: file_lock,
         }
     }
 }
