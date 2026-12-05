@@ -202,3 +202,54 @@ async fn test_double_vote_rejected_through_full_pipeline() {
         "Only the first attestation should be submitted; double vote must not be propagated"
     );
 }
+
+/// #1236: a refusal in the signer is not a beacon node outcome. It adds one
+/// `rvc_signer_refusals_total{duty="attestation", reason="slashing_protection"}`
+/// and leaves `rvc_attestations_total{success}` and `{failed}` unchanged.
+#[tokio::test]
+async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcome() {
+    use crate::metrics::{attestation_status, RVC_ATTESTATIONS_TOTAL};
+    use signer::metrics::{refusal_reason, RVC_SIGNER_REFUSALS_TOTAL};
+
+    let mock_server = wiremock::MockServer::start().await;
+    let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
+    let (slot_1, slot_2) = (192u64, 193u64);
+
+    let (orchestrator, _handle, pubkey_hex, capturing, clock) =
+        build_slashing_integration_orchestrator(&mock_server.uri(), slot_1, slashing_db).await;
+    mount_multi_slot_duties(&mock_server, &[slot_1, slot_2], &pubkey_hex).await;
+    mount_attestation_data_with_epochs(&mock_server, slot_1, 5, 6).await;
+    mount_attestation_data_with_epochs(&mock_server, slot_2, 4, 6).await;
+    orchestrator.duty_tracker.fetch_duties_for_epoch(slot_1 / SLOTS_PER_EPOCH).await.unwrap();
+
+    let outcomes = || {
+        [attestation_status::SUCCESS, attestation_status::FAILED]
+            .map(|status| RVC_ATTESTATIONS_TOTAL.with_label_values(&[status]).get())
+    };
+    let refused = || {
+        RVC_SIGNER_REFUSALS_TOTAL
+            .with_label_values(&["attestation", refusal_reason::SLASHING_PROTECTION])
+            .get()
+    };
+
+    let before_first = outcomes();
+    let published = orchestrator.process_slot(slot_1).await.unwrap();
+    assert!(published[0].outcome.is_published(), "slot 1: {:?}", published[0].outcome);
+    assert_eq!(
+        outcomes()[0],
+        before_first[0] + 1,
+        "the published attestation must count as a beacon node success"
+    );
+
+    let (before_outcomes, before_refused) = (outcomes(), refused());
+    clock.set_slot(slot_2);
+    let refusal = orchestrator.process_slot(slot_2).await.unwrap();
+    assert!(
+        matches!(&refusal[0].outcome, AttestationOutcome::Failed(m) if m.contains("slashing protection")),
+        "slot 2 must be refused by slashing protection: {:?}",
+        refusal[0].outcome
+    );
+    assert_eq!(capturing.captured().len(), 1, "the refused attestation must not be submitted");
+    assert_eq!(refused(), before_refused + 1, "one refusal in the signer");
+    assert_eq!(outcomes(), before_outcomes, "no beacon node success or failure");
+}

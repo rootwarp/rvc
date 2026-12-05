@@ -27,7 +27,8 @@ pub use beacon::endpoint_label;
 /// does **not** increment this series. Examples are a sign error, an
 /// attestation-data fetch error, a submit timeout and a transport error. Slot
 /// accounting shows those failures (`AttestationOutcome::Failed`, slot summary
-/// logs). The signer counts its signs in `rvc_signer_attestation_signs_total`.
+/// logs). The signer counts its signs in `rvc_signer_attestation_signs_total`,
+/// and each refused sign in `rvc_signer_refusals_total{duty="attestation"}`.
 ///
 /// `skipped` counts missed slots. `DutyOrchestrator::run_attestation_phase`
 /// writes it.

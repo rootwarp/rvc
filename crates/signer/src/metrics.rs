@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use crypto::SigningError;
+use doppelganger::SigningDuty;
 use eth_types::ForkName;
 use metrics::{define_histogram_vec, define_int_counter_vec, HistogramVec, IntCounterVec};
 
@@ -12,6 +13,25 @@ pub use metrics::definitions::{slashing_result, tx_hold_kind};
 pub mod attestation_sign_status {
     pub const SUCCESS: &str = "success";
     pub const BLOCKED: &str = "blocked";
+}
+
+/// `reason` label values for [`RVC_SIGNER_REFUSALS_TOTAL`]: one for each
+/// refusal variant of [`crate::SignerError`].
+pub mod refusal_reason {
+    /// `BlockedByDoppelganger`: the doppelganger enablement gate or the
+    /// validator store gate refused the key.
+    pub const DOPPELGANGER: &str = "doppelganger";
+    /// `BeaconAdmissionRevoked`: the beacon node admission of the duty moved.
+    pub const ADMISSION_REVOKED: &str = "admission_revoked";
+    /// `SlashingBlocked`: slashing protection refused the sign, or the
+    /// slashing database failed at the check.
+    pub const SLASHING_PROTECTION: &str = "slashing_protection";
+    /// `EnvelopeSlotAlreadySigned`: the per-slot envelope guard refused a
+    /// second envelope sign for the slot.
+    pub const ENVELOPE_SLOT_SIGNED: &str = "envelope_slot_signed";
+
+    pub const ALL: &[&str] =
+        &[DOPPELGANGER, ADMISSION_REVOKED, SLASHING_PROTECTION, ENVELOPE_SLOT_SIGNED];
 }
 
 /// Bounded `reason` (and fallback `version` / `sign_type`) labels for
@@ -65,13 +85,30 @@ pub mod rejection_sign_type {
 /// Labels: `status` ([`attestation_sign_status`]). `success` counts a signed
 /// attestation. `blocked` counts a sign that slashing protection refused, or
 /// that failed on a slashing database error. A timeout or a signer error adds
-/// nothing. The beacon node outcomes are in `rvc_attestations_total`, which
-/// the signer does not write.
+/// nothing. [`RVC_SIGNER_REFUSALS_TOTAL`] counts each refusal, also a
+/// doppelganger or admission refusal. The beacon node outcomes are in
+/// `rvc_attestations_total`, which the signer does not write.
 pub static RVC_SIGNER_ATTESTATION_SIGNS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     define_int_counter_vec(
         "rvc_signer_attestation_signs_total",
         "Attestation signs by result (success, or blocked by slashing protection)",
         &["status"],
+    )
+});
+
+/// Duties that the VC signer refused, by duty and reason.
+///
+/// Labels: `duty` ([`SigningDuty::as_str`]) and `reason` ([`refusal_reason`]). One
+/// increment for each sign call of `SignerService` that returns a refusal. A
+/// refusal is not a beacon node outcome, so `rvc_attestations_total` does not
+/// count a refused attestation. `rvc-signer` does not write this family.
+/// [`init`] creates each child at 0.
+pub static RVC_SIGNER_REFUSALS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    define_int_counter_vec(
+        "rvc_signer_refusals_total",
+        "Duties that the VC signer refused (doppelganger, admission revoked, slashing protection, \
+         or envelope slot already signed)",
+        &["duty", "reason"],
     )
 });
 
@@ -141,8 +178,39 @@ pub fn init() {
     LazyLock::force(&RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS);
     LazyLock::force(&RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS);
     LazyLock::force(&RVC_SIGNER_REJECTIONS_TOTAL);
+    LazyLock::force(&RVC_SIGNER_REFUSALS_TOTAL);
     // DSR-2.4: force-register S7 `blocked` zero child (same pattern as PTC / envelope_late).
     let _ = RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::BLOCKED]);
+    for duty in SigningDuty::ALL {
+        for reason in refusal_reason::ALL {
+            let _ = RVC_SIGNER_REFUSALS_TOTAL.with_label_values(&[duty.as_str(), reason]);
+        }
+    }
+}
+
+/// `reason` label of [`RVC_SIGNER_REFUSALS_TOTAL`] for `err`, or `None` when
+/// `err` is not a refusal. The match names each variant, so a new variant
+/// does not compile until it is classified.
+#[must_use]
+pub(crate) fn refusal_reason_label(err: &crate::SignerError) -> Option<&'static str> {
+    use crate::SignerError;
+    match err {
+        SignerError::BlockedByDoppelganger => Some(refusal_reason::DOPPELGANGER),
+        SignerError::BeaconAdmissionRevoked => Some(refusal_reason::ADMISSION_REVOKED),
+        SignerError::SlashingBlocked(_) => Some(refusal_reason::SLASHING_PROTECTION),
+        SignerError::EnvelopeSlotAlreadySigned { .. } => Some(refusal_reason::ENVELOPE_SLOT_SIGNED),
+        SignerError::KeyNotFound(_)
+        | SignerError::CommitFailed { .. }
+        | SignerError::SigningFailed(_)
+        | SignerError::UnsupportedDuty { .. } => None,
+    }
+}
+
+/// Increment [`RVC_SIGNER_REFUSALS_TOTAL`] when `err` is a refusal of `duty`.
+pub(crate) fn record_refusal(duty: SigningDuty, err: &crate::SignerError) {
+    if let Some(reason) = refusal_reason_label(err) {
+        RVC_SIGNER_REFUSALS_TOTAL.with_label_values(&[duty.as_str(), reason]).inc();
+    }
 }
 
 /// `version` label: [`ForkName::as_ref`] or [`rejection_reason::UNKNOWN`].
@@ -294,6 +362,70 @@ mod tests {
             results.contains(slashing_result::BLOCKED),
             "blocked child must be force-registered at init, got {results:?}"
         );
+    }
+
+    #[test]
+    fn test_refusal_reason_label_set_is_pinned() {
+        assert_eq!(
+            refusal_reason::ALL,
+            ["doppelganger", "admission_revoked", "slashing_protection", "envelope_slot_signed"]
+        );
+    }
+
+    /// One row for each `SignerError` variant.
+    #[test]
+    fn test_each_signer_error_variant_has_its_refusal_reason() {
+        use crate::SignerError;
+        let db_error = || slashing::SlashingError::MigrationFailed("locked".into());
+        let cases = [
+            (SignerError::KeyNotFound("0xab".into()), None),
+            (SignerError::SlashingBlocked(db_error()), Some(refusal_reason::SLASHING_PROTECTION)),
+            (SignerError::CommitFailed { signing_root: [0; 32], source: db_error() }, None),
+            (SignerError::SigningFailed("signer timed out".into()), None),
+            (SignerError::BlockedByDoppelganger, Some(refusal_reason::DOPPELGANGER)),
+            (SignerError::BeaconAdmissionRevoked, Some(refusal_reason::ADMISSION_REVOKED)),
+            (SignerError::UnsupportedDuty { duty: "payload_attestation" }, None),
+            (
+                SignerError::EnvelopeSlotAlreadySigned { slot: 64 },
+                Some(refusal_reason::ENVELOPE_SLOT_SIGNED),
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(refusal_reason_label(&err), expected, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn test_init_creates_each_refusal_child_and_no_other() {
+        init();
+        let gathered = metrics::REGISTRY.gather();
+        let family = gathered
+            .iter()
+            .find(|m| m.name() == "rvc_signer_refusals_total")
+            .expect("rvc_signer_refusals_total must be gatherable after init");
+        let children: std::collections::BTreeSet<(String, String)> = family
+            .get_metric()
+            .iter()
+            .map(|metric| {
+                let label = |name: &str| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .find(|l| l.name() == name)
+                        .map(|l| l.value().to_string())
+                        .expect("each child has both labels")
+                };
+                (label("duty"), label("reason"))
+            })
+            .collect();
+        let expected: std::collections::BTreeSet<(String, String)> = SigningDuty::ALL
+            .iter()
+            .flat_map(|d| {
+                refusal_reason::ALL.iter().map(|r| (d.as_str().to_string(), r.to_string()))
+            })
+            .collect();
+        assert_eq!(expected.len(), 16 * 4);
+        assert_eq!(children, expected);
     }
 
     #[test]

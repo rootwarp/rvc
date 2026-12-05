@@ -163,6 +163,11 @@
 //! signer no longer writes `rvc_attestations_total`. Dashboards that watch
 //! blocked attestation signs in `rvc_attestations_total{status="failed"}` must
 //! use the new family.
+//! #1236 adds `rvc_signer_refusals_total` (family delta +1): one increment
+//! for each sign that the VC signer refused, labeled by `duty` and by `reason`
+//! (`doppelganger`, `admission_revoked`, `slashing_protection`,
+//! `envelope_slot_signed`). Each child is
+//! created at 0. A refused attestation is not in `rvc_attestations_total`.
 //! #1107 adds `rvc_slot_context_head_fallback_total` (family delta +1): slots
 //! whose sync committee duties use the parent root. `reason="head_event"`
 //! counts slots that had a head event, so an operator can alert on it.
@@ -257,6 +262,7 @@ const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_ptc_duties_total", // operator-facing: PTC duty outcomes (issue 7.6 / 8.2)
     "rvc_signer_attestation_signs_total", // operator-facing: signed and slashing-blocked attestation signs; not beacon node outcomes (#670)
     "rvc_signer_capability",
+    "rvc_signer_refusals_total", // operator-facing: VC signer refusals by duty and reason; not beacon node outcomes (#1236)
     "rvc_signer_rejections_total", // operator-facing: fail-closed type/version (issue 8.4)
     "rvc_signer_slashing_tx_hold_duration_ms",
     "rvc_signing_duration_seconds",
@@ -383,7 +389,7 @@ fn expected_metric_names_is_sorted_and_unique() {
         sorted.as_slice(),
         "EXPECTED_METRIC_NAMES must be sorted and unique (edit-only list)"
     );
-    assert_eq!(EXPECTED_METRIC_NAMES.len(), 75, "#1107 adds rvc_slot_context_head_fallback_total");
+    assert_eq!(EXPECTED_METRIC_NAMES.len(), 76, "#1236 adds rvc_signer_refusals_total");
 }
 
 #[test]

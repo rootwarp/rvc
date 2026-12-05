@@ -79,6 +79,51 @@ pub enum SigningDuty {
     VoluntaryExit,
 }
 
+impl SigningDuty {
+    /// Every variant, in declaration order.
+    pub const ALL: [Self; 16] = [
+        Self::Attestation,
+        Self::Block,
+        Self::RandaoReveal,
+        Self::SyncCommitteeMessage,
+        Self::SelectionProof,
+        Self::AggregateAndProof,
+        Self::ElectraAggregateAndProof,
+        Self::AggregateAndProofRoot,
+        Self::SyncCommitteeSelectionProof,
+        Self::ContributionAndProof,
+        Self::PayloadAttestation,
+        Self::ProposerPreferences,
+        Self::BuilderRegistration,
+        Self::BuilderRequestAuth,
+        Self::ExecutionPayloadEnvelope,
+        Self::VoluntaryExit,
+    ];
+
+    /// Bounded snake_case name, for example `"attestation"`. A metric label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attestation => "attestation",
+            Self::Block => "block",
+            Self::RandaoReveal => "randao_reveal",
+            Self::SyncCommitteeMessage => "sync_committee_message",
+            Self::SelectionProof => "selection_proof",
+            Self::AggregateAndProof => "aggregate_and_proof",
+            Self::ElectraAggregateAndProof => "electra_aggregate_and_proof",
+            Self::AggregateAndProofRoot => "aggregate_and_proof_root",
+            Self::SyncCommitteeSelectionProof => "sync_committee_selection_proof",
+            Self::ContributionAndProof => "contribution_and_proof",
+            Self::PayloadAttestation => "payload_attestation",
+            Self::ProposerPreferences => "proposer_preferences",
+            Self::BuilderRegistration => "builder_registration",
+            Self::BuilderRequestAuth => "builder_request_auth",
+            Self::ExecutionPayloadEnvelope => "execution_payload_envelope",
+            Self::VoluntaryExit => "voluntary_exit",
+        }
+    }
+}
+
 /// `true` except [`SigningDuty::VoluntaryExit`].
 ///
 /// The signed exit is the epoch and the validator index, so that duty does not
@@ -168,5 +213,88 @@ impl SigningEnablement for DoppelgangerDisabledByOperator {
 
     fn blocked_by_doppelganger(&self, _pubkey: &crypto::PublicKey) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SigningDuty;
+
+    /// The match has no wildcard, so a new variant must get an index here.
+    fn index(duty: SigningDuty) -> usize {
+        match duty {
+            SigningDuty::Attestation => 0,
+            SigningDuty::Block => 1,
+            SigningDuty::RandaoReveal => 2,
+            SigningDuty::SyncCommitteeMessage => 3,
+            SigningDuty::SelectionProof => 4,
+            SigningDuty::AggregateAndProof => 5,
+            SigningDuty::ElectraAggregateAndProof => 6,
+            SigningDuty::AggregateAndProofRoot => 7,
+            SigningDuty::SyncCommitteeSelectionProof => 8,
+            SigningDuty::ContributionAndProof => 9,
+            SigningDuty::PayloadAttestation => 10,
+            SigningDuty::ProposerPreferences => 11,
+            SigningDuty::BuilderRegistration => 12,
+            SigningDuty::BuilderRequestAuth => 13,
+            SigningDuty::ExecutionPayloadEnvelope => 14,
+            SigningDuty::VoluntaryExit => 15,
+        }
+    }
+
+    #[test]
+    fn test_all_holds_each_variant_once_in_declaration_order() {
+        for (position, duty) in SigningDuty::ALL.iter().enumerate() {
+            assert_eq!(index(*duty), position, "{duty:?}");
+        }
+    }
+
+    /// Variant names of `pub enum SigningDuty`, read from this file.
+    fn declared_variants() -> Vec<&'static str> {
+        let src = include_str!("enablement.rs");
+        let body = src
+            .split_once("pub enum SigningDuty {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(body, _)| body)
+            .expect("enablement.rs declares pub enum SigningDuty");
+        body.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
+            .map(|line| line.trim_end_matches(','))
+            .collect()
+    }
+
+    /// `index` makes each variant compile only with a position. This test
+    /// makes `ALL` hold one entry for each declared variant.
+    #[test]
+    fn test_all_has_one_entry_for_each_declared_variant() {
+        let declared = declared_variants();
+        let listed: Vec<String> = SigningDuty::ALL.iter().map(|d| format!("{d:?}")).collect();
+        assert_eq!(listed, declared, "SigningDuty::ALL must list each variant of the enum");
+    }
+
+    #[test]
+    fn test_as_str_names_are_pinned() {
+        assert_eq!(
+            SigningDuty::ALL.map(SigningDuty::as_str),
+            [
+                "attestation",
+                "block",
+                "randao_reveal",
+                "sync_committee_message",
+                "selection_proof",
+                "aggregate_and_proof",
+                "electra_aggregate_and_proof",
+                "aggregate_and_proof_root",
+                "sync_committee_selection_proof",
+                "contribution_and_proof",
+                "payload_attestation",
+                "proposer_preferences",
+                "builder_registration",
+                "builder_request_auth",
+                "execution_payload_envelope",
+                "voluntary_exit",
+            ]
+        );
     }
 }

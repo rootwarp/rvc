@@ -1092,7 +1092,7 @@ impl SlashableKind {
         }
     }
 
-    fn signing_duty(self) -> doppelganger::SigningDuty {
+    pub(crate) fn signing_duty(self) -> doppelganger::SigningDuty {
         match self {
             Self::Block { .. } => doppelganger::SigningDuty::Block,
             Self::Attestation { .. } => doppelganger::SigningDuty::Attestation,

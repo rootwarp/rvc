@@ -736,3 +736,14 @@ The one-time warning about a missing `--remote-signer-allowed-hosts` list now co
 - DELETE logs a warning with the name of each sidecar or staged file of the key that it cannot remove. Before, it ignored such a failure without a log line.
 - A DELETE with no valid pubkey (for example `{"pubkeys": []}`) does not wait for the free slot window, and an import that holds the window does not make it fail with `503`.
 - `docs/keymanager-api.md` now says that the refusal of a remote key applies only to keys that `POST /eth/v1/remotekeys` added. A key of the gRPC remote signer is not refused.
+
+## Metrics: a counter for duties that the signer refused
+
+The new counter `rvc_signer_refusals_total` counts each sign that the VC signer refused (#1236). Before this change, a doppelganger refusal or an admission refusal was in no metric. An attestation refusal was also not in `rvc_attestations_total`.
+
+- Labels: `duty` is one of 16 values, one for each signing duty (for example `attestation`, `block`, `randao_reveal`). `reason` is `doppelganger`, `admission_revoked`, `slashing_protection` or `envelope_slot_signed`. rvc creates the 64 children at 0 at startup.
+- `envelope_slot_signed` counts a second self-build envelope sign for one slot, which the per-slot envelope guard refuses.
+- `doppelganger` also counts a key that the validator store disabled. `slashing_protection` also counts a slashing database error at the check, which `rvc_signer_attestation_signs_total{status="blocked"}` counts too.
+- `rvc_attestations_total` does not change. `success` and `failed` count beacon node outcomes only. A `refused` status there would add to the K4 liveness check of `scripts/devnet/report.sh`, which adds all statuses together.
+- To find refused attestations, use `increase(rvc_signer_refusals_total{duty="attestation"}[5m]) > 0`.
+- `rvc-signer` does not write this family.

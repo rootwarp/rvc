@@ -1129,7 +1129,11 @@ impl SignerService {
         }
         #[cfg(not(any(test, feature = "test-utils")))]
         std::future::ready(()).await;
-        self.ensure_duty_enabled(pubkey, duty)
+        let result = self.ensure_duty_enabled(pubkey, duty);
+        if let Err(err) = &result {
+            crate::metrics::record_refusal(duty, err);
+        }
+        result
     }
 
     /// Raw-root [`Self::sign_backend`] for local/HTTP keys; typed adapter for gRPC.
@@ -1243,7 +1247,9 @@ impl SignerService {
                         "blocked",
                     );
                 }
-                Err(Self::map_gate_error(e, &req.pubkey_hex))
+                let err = Self::map_gate_error(e, &req.pubkey_hex);
+                crate::metrics::record_refusal(req.kind.signing_duty(), &err);
+                Err(err)
             }
         }
     }
@@ -1406,6 +1412,9 @@ impl SignerService {
                 Err(e.into())
             }
         };
+        if let Err(err) = &result {
+            crate::metrics::record_refusal(duty, err);
+        }
         (result, dropped)
     }
 
@@ -1867,7 +1876,11 @@ impl ValidatorSigner for SignerService {
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
 
-        let mut guard = EnvelopeSlotGuard::reserve(&self.envelope_slots, pubkey.to_bytes(), slot)?;
+        let reserved = EnvelopeSlotGuard::reserve(&self.envelope_slots, pubkey.to_bytes(), slot);
+        if let Err(err) = &reserved {
+            crate::metrics::record_refusal(SigningDuty::ExecutionPayloadEnvelope, err);
+        }
+        let mut guard = reserved?;
         let (result, dropped) = self
             .sign_nonslashable_reporting(
                 pubkey,
