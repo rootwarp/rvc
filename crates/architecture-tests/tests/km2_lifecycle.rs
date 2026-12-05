@@ -19,7 +19,7 @@
 //! 2. [`MUST_OVERRIDE_CANCEL`] impls textually declare `fn cancel_monitoring`.
 //! 3. The trait still declares **both** `fn stop_monitoring` and
 //!    `fn cancel_monitoring` — the collapse detector ADR-015 names.
-//! 4. `DoppelgangerLifecycle::on_delete` still calls `cancel_monitoring`
+//! 4. `DoppelgangerLifecycle::finish_delete` still calls `cancel_monitoring`
 //!    paired with `remove_validator` (HTTP handlers must still go through it).
 //! 5. ARCH-7b: the GVR-blind slashing-history reader identifier is gone from
 //!    `crates/` and `bin/` (`no_legacy_slashing_history_reader_symbol`).
@@ -120,7 +120,7 @@ const TRAIT_PATH: &str = "crates/keymanager-api/src/traits.rs";
 const TRAIT_NAME: &str = "DoppelgangerMonitor";
 
 const DELETE_HANDLER_PATH: &str = "crates/keymanager-api/src/lifecycle.rs";
-const DELETE_HANDLER_FN: &str = "on_delete";
+const DELETE_HANDLER_FN: &str = "finish_delete";
 const DELETE_HTTP_PATH: &str = "crates/keymanager-api/src/handlers.rs";
 
 /// Floor so a silent empty walk cannot go green. Seeded at ARCH-7c

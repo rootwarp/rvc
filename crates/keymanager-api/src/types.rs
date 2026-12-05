@@ -243,7 +243,7 @@ pub enum DeleteStatus {
     NotFound,
     /// The delete did not finish, or the pubkey is only a remote key.
     ///
-    /// A remote-only pubkey is refused before `on_delete`: nothing is
+    /// A remote-only pubkey is refused before `finish_delete`: nothing is
     /// denylisted, no enable token is cancelled, and the key is not exported.
     /// Delete it through `DELETE /eth/v1/remotekeys`. A partial failure is
     /// `error`, never `deleted`.

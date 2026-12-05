@@ -6,20 +6,29 @@
 //! task alive that later flips `enabled = true` (or clears monitoring) on a key
 //! that is inside a fresh doppelganger window.  That invariant is enforced only
 //! inside this type — handlers call [`DoppelgangerLifecycle::on_import`] /
-//! [`DoppelgangerLifecycle::on_delete`] and do not touch cancel tokens or the
+//! [`DoppelgangerLifecycle::finish_delete`] and do not touch cancel tokens or the
 //! state lock directly.
 //!
 //! # Lock-ordering invariant
 //!
-//! `state_lock` is the OUTERMOST doppelganger-state lock.  The paths below
-//! follow: acquire `state_lock` first, then (if needed) `cancel_tokens` — never
-//! the reverse — to avoid deadlock.
+//! `state_lock` is the outermost doppelganger-state lock. Inside it, take
+//! `cancel_tokens` only after `state_lock`, never the reverse.
+//!
+//! The key-set lock of the key backends (`TrackedKeys` in the VC) comes before
+//! `state_lock`. A DELETE holds the key-set lock and then takes `state_lock`.
+//! No path takes the key-set lock while it holds `state_lock`. Thus a DELETE
+//! that waits for the key-set lock, or that unlinks and fsyncs a keystore,
+//! does not hold `state_lock`, and the other callers of `state_lock` do not
+//! wait for an import's file writes.
 //!
 //! - `cancel_tokens` is ALWAYS taken while holding `state_lock` on any path that
 //!   mutates doppelganger state.
 //! - `state_lock` is NEVER held across an `.await`; every guarded section is
 //!   synchronous (the spawned enable task acquires it AFTER its `sleep_until`
 //!   future resolves).
+//! - Code that runs under `state_lock` (the [`KeyLoaded`] check, the
+//!   [`ValidatorManager`] and [`DoppelgangerMonitor`] calls) must not take the
+//!   key-set lock.
 //!
 //! The protected paths take the locks in that order:
 //! - **import** (`Self::on_import`): holds the lock across the [`KeyLoaded`]
@@ -32,9 +41,13 @@
 //! - **disable** (`Self::disable_for_delete`): holds `state_lock` across
 //!   cancel-token remove/cancel, then `set_validator_enabled(false)`. The token
 //!   is cancelled even when the write fails. No `.await`.
-//! - **delete** (`Self::on_delete`): holds the lock across the caller's remove
-//!   operation + unconditional cancel-token remove/cancel, and on success across
-//!   `remove_validator` (Local) + `cancel_monitoring` (PRD §KM-2 (b)+(Finding 3)).
+//! - **delete** (`Self::finish_delete`): the key backend removes the key under
+//!   its key-set lock and, with that lock still held, calls `finish_delete`.
+//!   `finish_delete` holds `state_lock` across the unconditional cancel-token
+//!   remove/cancel, and on success across `remove_validator` (Local) +
+//!   `cancel_monitoring` (PRD §KM-2 (b)+(Finding 3)). An import changes the
+//!   key set only under the key-set lock, so it cannot land between the
+//!   removal and the teardown.
 //! - **spawned enable task** (timer branch): acquires the lock after
 //!   `sleep_until` resolves, re-checks `is_cancelled()` under the lock before
 //!   enabling, then holds it across `set_validator_enabled` (Local) +
@@ -51,7 +64,7 @@ use tracing::{error, info};
 
 use crate::traits::{DoppelgangerMonitor, Pubkey, QuiesceError, SigningQuiesce, ValidatorManager};
 
-/// Whether [`DoppelgangerLifecycle::on_delete`] should update the validators file.
+/// Whether [`DoppelgangerLifecycle::finish_delete`] should update the validators file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigTouch {
     /// Keystore delete succeeded, or the keystore was already gone. Drop the row.
@@ -245,7 +258,7 @@ impl DoppelgangerLifecycle {
     /// The enable task is the path that would set `enabled` back to true.
     /// Cancelling it here, before the drain, means a failed delete is not
     /// undone by a window that elapses during export. Does not remove the
-    /// validator; [`Self::on_delete`] still owns removal.
+    /// validator; [`Self::finish_delete`] still owns removal.
     pub fn disable_for_delete(&self, pubkey: &Pubkey) -> Result<(), String> {
         let _guard = self.lock_state();
         // Cancel first. A failed write must not leave the enable task able to
@@ -306,8 +319,11 @@ impl DoppelgangerLifecycle {
     /// that and only join the monitor + cancel-token path.
     ///
     /// A DELETE can remove the key after the import and before this call. The
-    /// call then does nothing. [`Self::on_delete`] removes a key under the same
-    /// lock, so the key cannot go away between the check and the registration.
+    /// call then does nothing. A DELETE removes the key under the key-set lock,
+    /// not under this lock, so the key can also go away after the check. That
+    /// DELETE still holds the key-set lock and then runs
+    /// [`Self::finish_delete`], which waits for this lock and tears down what
+    /// this call registered.
     pub fn on_import(self: &Arc<Self>, pubkey: Pubkey, kind: ImportKind) -> Result<(), String> {
         #[cfg(test)]
         if self.fail_next_import.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -344,35 +360,36 @@ impl DoppelgangerLifecycle {
         Ok(())
     }
 
-    /// Run `remove_op` under the KM-2 state lock, then cancel any enable task.
+    /// Tear down the doppelganger state of a key that a DELETE removed.
     ///
-    /// `remove_op` must return `(removed, value)` where `removed` is true when
-    /// the key was actually deleted (so monitoring / validator registration can
-    /// be torn down).  Token cancel is **unconditional** (Finding 3) so a
-    /// NotFound / error path cannot leave a stale enable task alive. The only
-    /// exception is [`ConfigTouch::Refused`]: the task belongs to another key
-    /// backend.
+    /// The key backend calls this after its removal, with its key-set lock
+    /// still held, and passes the [`ConfigTouch`] of that removal. This takes
+    /// the KM-2 state lock. Thus the removal and the teardown are one step for
+    /// an import, and the DELETE does not hold `state_lock` while it waits for
+    /// the key-set lock or removes the keystore files.
     ///
-    /// On `removed == true`:
+    /// The token cancel is **unconditional** (Finding 3), so a NotFound or an
+    /// error path cannot leave a stale enable task alive. The only exception
+    /// is [`ConfigTouch::Refused`]: the task belongs to another key backend.
+    ///
+    /// On [`ConfigTouch::Apply`]:
     /// - Local: [`ValidatorManager::remove_validator`]
-    /// - both kinds: [`DoppelgangerMonitor::cancel_monitoring`]. The monitor may
-    ///   skip it while another key backend holds the key, such as a re-import
-    ///   that landed after `remove_op` released the key-set lock.
-    pub fn on_delete<T>(
+    /// - both kinds: [`DoppelgangerMonitor::cancel_monitoring`]. The monitor
+    ///   skips it while another key backend holds the key.
+    pub fn finish_delete(
         &self,
         pubkey: &Pubkey,
         kind: ImportKind,
-        remove_op: impl FnOnce() -> (ConfigTouch, T),
-    ) -> (ConfigRemoval, T) {
+        touch: ConfigTouch,
+    ) -> ConfigRemoval {
         let _guard = self.lock_state();
-        let (touch, value) = remove_op();
 
         // KM-2 Finding 3: cancel any live token on every other path.
         if touch != ConfigTouch::Refused {
             self.cancel_enable_token(pubkey);
         }
 
-        let config = match touch {
+        match touch {
             ConfigTouch::Skip | ConfigTouch::Refused => ConfigRemoval::NotAttempted,
             ConfigTouch::Apply { .. } => {
                 let removal = if kind == ImportKind::Local {
@@ -391,9 +408,7 @@ impl DoppelgangerLifecycle {
                 }
                 removal
             }
-        };
-
-        (config, value)
+        }
     }
 
     async fn run_enable_task(
@@ -830,10 +845,11 @@ mod tests {
         assert!(vm.is_tracked(&pk));
         assert!(!gate.is_doppelganger_safe(&pk));
 
-        let (config, removed) = life.on_delete(&pk, ImportKind::Local, || {
-            (ConfigTouch::Apply { keystore_present: true }, true)
-        });
-        assert!(removed);
+        let config = life.finish_delete(
+            &pk,
+            ImportKind::Local,
+            ConfigTouch::Apply { keystore_present: true },
+        );
         assert!(matches!(config, ConfigRemoval::Removed));
         assert!(t1.is_cancelled(), "delete during window cancels the enable task");
         assert!(life.current_cancel_token(&pk).is_none());
@@ -854,9 +870,11 @@ mod tests {
         // then displace before the task is polled (Finding 1+2).
         tokio::time::advance(window + Duration::from_secs(1)).await;
 
-        let _ = life.on_delete(&pk, ImportKind::Local, || {
-            (ConfigTouch::Apply { keystore_present: true }, ())
-        });
+        let _ = life.finish_delete(
+            &pk,
+            ImportKind::Local,
+            ConfigTouch::Apply { keystore_present: true },
+        );
         life.on_import(pk, ImportKind::Local).expect("import");
 
         tokio::task::yield_now().await;
@@ -919,9 +937,11 @@ mod tests {
         life.on_import(pk, ImportKind::Local).expect("import");
         assert!(vm.is_tracked(&pk));
         // Keystore delete returned not-found. The handler still asks to drop the row.
-        let (config, ()) = life.on_delete(&pk, ImportKind::Local, || {
-            (ConfigTouch::Apply { keystore_present: false }, ())
-        });
+        let config = life.finish_delete(
+            &pk,
+            ImportKind::Local,
+            ConfigTouch::Apply { keystore_present: false },
+        );
         assert!(matches!(config, ConfigRemoval::Removed));
         assert!(
             !vm.is_tracked(&pk),
@@ -1846,7 +1866,7 @@ mod tests {
             }
             let rollbacks = vm.writes.lock().unwrap().iter().filter(|&&w| !w).count();
             assert_eq!(rollbacks, 1, "fail_from {fail_from}: one rollback write per attempt");
-            life.on_delete(&pk, ImportKind::Local, || (ConfigTouch::Skip, ()));
+            life.finish_delete(&pk, ImportKind::Local, ConfigTouch::Skip);
             let at_delete = vm.writes.lock().unwrap().len();
             tokio::time::sleep(Duration::from_secs(2)).await;
             for _ in 0..10 {
@@ -1900,7 +1920,7 @@ mod tests {
         }
         assert!(!vm.is_enabled(&pk), "the hold must not end before its stored deadline");
         assert!(!gate.is_doppelganger_safe(&pk), "the key stays monitored");
-        life.on_delete(&pk, ImportKind::Local, || (ConfigTouch::Skip, ()));
+        life.finish_delete(&pk, ImportKind::Local, ConfigTouch::Skip);
         assert!(token.is_cancelled(), "a delete cancels the far-off enable task");
     }
 
@@ -1921,11 +1941,11 @@ mod tests {
         }
     }
 
-    /// KM-2 Finding 3: `on_delete` cancels and removes the enable token on
+    /// KM-2 Finding 3: `finish_delete` cancels and removes the enable token on
     /// every path except [`ConfigTouch::Refused`]: either kind, every
     /// validators-file result.
     #[tokio::test]
-    async fn on_delete_cancels_the_enable_token_on_every_path() {
+    async fn finish_delete_cancels_the_enable_token_on_every_path() {
         let present = ConfigTouch::Apply { keystore_present: true };
         let gone = ConfigTouch::Apply { keystore_present: false };
         let write_failed = "validators file write failed".to_string();
@@ -1952,7 +1972,7 @@ mod tests {
             life.on_import(pk, kind).expect("import");
             let token = life.current_cancel_token(&pk).expect("the enable task is armed");
 
-            let (config, ()) = life.on_delete(&pk, kind, || (touch, ()));
+            let config = life.finish_delete(&pk, kind, touch);
 
             assert_eq!(config, expected, "{kind:?} {touch:?}");
             assert!(token.is_cancelled(), "{kind:?} {touch:?} {config:?}: token cancelled");
@@ -1963,7 +1983,7 @@ mod tests {
     /// The key belongs to another backend: its row, its enable task and its
     /// window stay.
     #[tokio::test]
-    async fn on_delete_changes_nothing_when_the_delete_is_refused() {
+    async fn finish_delete_changes_nothing_when_the_delete_is_refused() {
         let monitor = Arc::new(PendingSetMonitor::new());
         let validators = Arc::new(SpyValidatorManager::new());
         let life = Arc::new(DoppelgangerLifecycle::new(
@@ -1976,7 +1996,7 @@ mod tests {
         life.on_import(pk, ImportKind::Remote).expect("import");
         let token = life.current_cancel_token(&pk).expect("the enable task is armed");
 
-        let (config, ()) = life.on_delete(&pk, ImportKind::Local, || (ConfigTouch::Refused, ()));
+        let config = life.finish_delete(&pk, ImportKind::Local, ConfigTouch::Refused);
 
         assert_eq!(config, ConfigRemoval::NotAttempted);
         assert!(validators.is_tracked(&pk), "the row stays");

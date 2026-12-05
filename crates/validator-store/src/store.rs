@@ -751,10 +751,10 @@ impl ValidatorStore {
     /// Persist `enabled = false` and do not run the disable listener.
     ///
     /// The bool is whether the listener still has to run. It is false when
-    /// `pubkey` is absent. A caller that holds `tracked_keys` must not call
-    /// [`Self::run_disable_listener`] until that lock is released: the listener
-    /// takes the doppelganger `state_lock`, and DELETE takes `state_lock` before
-    /// `tracked_keys`.
+    /// `pubkey` is absent. A caller that holds `tracked_keys` calls
+    /// [`Self::run_disable_listener`] after that lock is released: the listener
+    /// takes the doppelganger `state_lock`, and the key set must not be held
+    /// while it waits for that lock.
     pub fn persist_signing_disable(
         &self,
         pubkey: &[u8; 48],

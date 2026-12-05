@@ -994,10 +994,11 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-/// The tombstone disable listener must not take `state_lock` while import holds `tracked_keys`.
+/// A tombstone import rollback and a DELETE that waits for `tracked_keys` both finish.
 ///
-/// DELETE takes `state_lock` and then `tracked_keys`. A listener that runs under
-/// `tracked_keys` deadlocks with that DELETE. The timeout is the failure mode.
+/// DELETE takes `tracked_keys` and then `state_lock`. The import's disable
+/// listener takes `state_lock` after the import drops `tracked_keys`. The
+/// timeout is the failure mode.
 #[test]
 fn tombstone_disable_does_not_deadlock_with_delete() {
     use std::os::unix::fs::PermissionsExt;
@@ -1060,22 +1061,21 @@ fn tombstone_disable_does_not_deadlock_with_delete() {
     assert!(life.current_cancel_token(&pk).is_some(), "the real enable token must be armed");
 
     let (import_at_rollback_tx, import_at_rollback_rx) = mpsc::channel::<()>();
-    let (delete_holds_state_lock_tx, delete_holds_state_lock_rx) = mpsc::channel::<()>();
-    let delete_holds_state_lock_rx =
-        Arc::new(std::sync::Mutex::new(Some(delete_holds_state_lock_rx)));
+    let (delete_started_tx, delete_started_rx) = mpsc::channel::<()>();
+    let delete_started_rx = Arc::new(std::sync::Mutex::new(Some(delete_started_rx)));
     let locked_dir = keystore_dir.path().to_path_buf();
     adapter.set_before_discard_hook(Arc::new(move || {
         let mut perms = std::fs::metadata(&locked_dir).unwrap().permissions();
         perms.set_mode(0o555);
         std::fs::set_permissions(&locked_dir, perms).unwrap();
         import_at_rollback_tx.send(()).expect("import reached rollback");
-        delete_holds_state_lock_rx
+        delete_started_rx
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .expect("delete signal")
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("DELETE did not take state_lock");
+            .expect("DELETE did not start");
     }));
     let _restore_perms = RestoreDirPerms(keystore_dir.path().to_path_buf());
 
@@ -1104,24 +1104,25 @@ fn tombstone_disable_does_not_deadlock_with_delete() {
             let _ = delete_done_tx.send(Err("import never reached the tombstone rollback".into()));
             return;
         }
-        let _ = delete_life.on_delete(&pk, ImportKind::Local, || {
-            delete_holds_state_lock_tx.send(()).expect("signal state_lock");
-            match delete_adapter.delete_keystore(&pk) {
-                Ok(present) => (ConfigTouch::Apply { keystore_present: present }, Ok(())),
-                Err(e) => (ConfigTouch::Skip, Err(e.to_string())),
-            }
+        delete_started_tx.send(()).expect("signal the DELETE start");
+        let _ = delete_adapter.delete_exported_keystore_then(&pk, &[pk], &mut |result| {
+            let touch = match result {
+                Ok(present) => ConfigTouch::Apply { keystore_present: *present },
+                Err(_) => ConfigTouch::Skip,
+            };
+            delete_life.finish_delete(&pk, ImportKind::Local, touch);
         });
         let _ = delete_done_tx.send(Ok(()));
     });
 
     let budget = std::time::Duration::from_secs(5);
     let started = Instant::now();
-    let import_result = import_done_rx.recv_timeout(budget).unwrap_or_else(|_| {
-        panic!("deadlock: tombstone import held tracked_keys while DELETE held state_lock")
-    });
+    let import_result = import_done_rx
+        .recv_timeout(budget)
+        .unwrap_or_else(|_| panic!("deadlock: tombstone import and DELETE wait for each other"));
     let delete_result =
         delete_done_rx.recv_timeout(budget.saturating_sub(started.elapsed())).unwrap_or_else(
-            |_| panic!("deadlock: DELETE held state_lock while the import held tracked_keys"),
+            |_| panic!("deadlock: DELETE did not finish after the import released tracked_keys"),
         );
 
     assert!(import_result.is_err(), "the unlink failure must still fail the import");

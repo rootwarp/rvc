@@ -902,12 +902,12 @@ async fn deleted_key_index_leaves_the_effective_set_via_the_intersection() {
     harness.assert_index_in_next_requests(&key.index).await;
 
     let lifecycle = Arc::clone(&harness.lifecycle);
-    let (config, deleted) = lifecycle.on_delete(&key.bytes, ImportKind::Local, || {
-        match harness.keystores.delete_keystore(&key.bytes) {
-            Ok(present) => (ConfigTouch::Apply { keystore_present: present }, Ok(present)),
-            Err(e) => (ConfigTouch::Skip, Err(e)),
-        }
-    });
+    let deleted = harness.keystores.delete_keystore(&key.bytes);
+    let touch = match &deleted {
+        Ok(present) => ConfigTouch::Apply { keystore_present: *present },
+        Err(_) => ConfigTouch::Skip,
+    };
+    let config = lifecycle.finish_delete(&key.bytes, ImportKind::Local, touch);
     assert!(matches!(deleted, Ok(true)), "keymanager delete must remove the key, got {deleted:?}");
     assert!(
         matches!(config, ConfigRemoval::Removed | ConfigRemoval::Absent),

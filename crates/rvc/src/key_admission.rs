@@ -373,7 +373,8 @@ impl KeyAdmissionService {
     /// Returns whether the disable listener still has to run.
     ///
     /// The listener takes the doppelganger `state_lock`. Callers holding
-    /// `tracked_keys` must drop that lock before [`Self::run_disable_listener`].
+    /// `tracked_keys` drop that lock before [`Self::run_disable_listener`], so
+    /// the key set is not held while the listener waits for `state_lock`.
     pub(crate) fn finish_keystore_rollback(
         &self,
         pubkey: &[u8; 48],

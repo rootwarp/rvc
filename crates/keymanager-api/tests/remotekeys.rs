@@ -548,7 +548,7 @@ fn lifecycle_with_window(app: &TestApp, window: std::time::Duration) -> Doppelga
 /// nothing.
 async fn after_state_lock(doppelganger: Arc<DoppelgangerLifecycle>) {
     tokio::task::spawn_blocking(move || {
-        doppelganger.on_delete(&test_pubkey(99), ImportKind::Remote, || (ConfigTouch::Skip, ()))
+        doppelganger.finish_delete(&test_pubkey(99), ImportKind::Remote, ConfigTouch::Skip)
     })
     .await
     .expect("state_lock wait");
@@ -604,7 +604,7 @@ async fn remote_import_waits_off_the_async_worker() {
     assert_eq!(gate.releases(), [true], "the import held the only async worker");
 }
 
-/// The same for a remote DELETE, which waits inside `on_delete`.
+/// The same for a remote DELETE, which waits for the key-set lock of its adapter.
 #[tokio::test(flavor = "current_thread")]
 async fn remote_delete_waits_off_the_async_worker() {
     let app = TestApp::new();

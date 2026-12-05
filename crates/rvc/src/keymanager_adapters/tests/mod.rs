@@ -108,7 +108,7 @@ struct RemoteAndKeystore {
     admissions: Arc<crate::key_admission::KeyAdmissionService>,
     keystore: KeystoreManagerAdapter,
     remote: Arc<RemoteKeyManagerAdapter>,
-    /// Runs once in the late DELETE cancel, right after its backing check.
+    /// Runs once in the DELETE teardown's cancel, right after its backing check.
     after_backing_check: AfterBackingCheck,
     lifecycle: Arc<keymanager_api::DoppelgangerLifecycle>,
     pubkey_map: PubkeyMap,
@@ -171,7 +171,6 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
     let backing = Arc::clone(&composite);
     let hook = Arc::clone(&after_backing_check);
     let monitor = Arc::new(ForwardWindowMonitor::new(Arc::clone(&machine), epoch).with_backing(
-        Arc::clone(&tracked_keys),
         Arc::new(move |pk| {
             let held = backing.has_any_backend(pk);
             let taken = hook.lock().take();

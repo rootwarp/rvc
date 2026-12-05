@@ -161,6 +161,8 @@ struct Harness {
     store: Arc<ValidatorStore>,
     state: Arc<AppState>,
     machine: Option<Arc<ForwardWindowMachine>>,
+    /// The lifecycle's monitor when `doppelganger` is on.
+    window_monitor: Option<Arc<ForwardWindowMonitor>>,
     clock: Option<Arc<MonotonicEpochClock>>,
     denylist: Arc<DeletionDenylist>,
     fork: ForkSchedule,
@@ -314,13 +316,15 @@ fn build(opts: Build) -> Harness {
             .with_keystore_membership(Arc::clone(&adapter.tracked_keys), composite),
     );
 
-    let monitor: Arc<dyn DoppelgangerMonitor> = if let Some(machine) = &machine {
+    let window_monitor = machine.as_ref().map(|machine| {
         let clock = Arc::clone(clock.as_ref().expect("clock"));
         let epoch_provider: Arc<dyn Fn() -> Epoch + Send + Sync> =
             Arc::new(move || clock.current_epoch());
         Arc::new(ForwardWindowMonitor::new(Arc::clone(machine), epoch_provider))
-    } else {
-        Arc::new(DoppelgangerDisabledMonitor::new())
+    });
+    let monitor: Arc<dyn DoppelgangerMonitor> = match &window_monitor {
+        Some(monitor) => Arc::clone(monitor) as _,
+        None => Arc::new(DoppelgangerDisabledMonitor::new()),
     };
     let vm = Arc::new(ValidatorManagerAdapter::new(Arc::clone(&store)));
     let vm_dyn: Arc<dyn ValidatorManager> = vm;
@@ -371,6 +375,7 @@ fn build(opts: Build) -> Harness {
         store,
         state,
         machine,
+        window_monitor,
         clock,
         denylist,
         fork: ForkSchedule::unscheduled_gloas(),
@@ -820,8 +825,8 @@ async fn overlapping_deletes_reject_import_during_the_second_export() {
     assert!(h.gate.is_signing_enabled(&h.public));
 }
 
-/// After the keystore removal drops `tracked_keys`, and before `on_delete`
-/// calls `cancel_monitoring`, the forward window is already `Unmonitored`.
+/// When the DELETE drops `tracked_keys`, its teardown has already moved the
+/// forward window to `Unmonitored`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_cancels_doppelganger_before_unlocking_tracked_keys() {
     let h = build(Build {
@@ -934,14 +939,186 @@ async fn keystore_delete_quiesce_gate_waits_for_tracked_keys_off_the_worker() {
     .await;
 }
 
-/// Held after the quiesce gate close: the keystore removal in `on_delete`
-/// waits.
+/// Held after the quiesce gate close: the keystore removal waits.
 #[tokio::test(flavor = "current_thread")]
 async fn keystore_delete_removal_waits_for_tracked_keys_off_the_worker() {
     assert_delete_waits_for_tracked_keys_off_the_worker(|h, hold| {
         h.quiesce.set_after_insert_hook(hold);
     })
     .await;
+}
+
+// --- A DELETE holds no state_lock while it waits for tracked_keys or unlinks (#1187) ---
+
+/// Two `state_lock` users on a tokio worker, for a key that is not loaded:
+/// `on_import`, as the import handler calls it, and
+/// `cancel_enable_on_disable`, the store disable listener that the slashing
+/// monitor's disable runs. Sends on `done` when both returned.
+fn spawn_state_lock_users(
+    runtime: &tokio::runtime::Handle,
+    life: Arc<DoppelgangerLifecycle>,
+    done: std::sync::mpsc::Sender<()>,
+) -> tokio::task::JoinHandle<()> {
+    runtime.spawn(async move {
+        let other = SecretKey::generate().public_key().to_bytes();
+        life.on_import(other, keymanager_api::ImportKind::Remote).expect("on_import");
+        life.cancel_enable_on_disable(&other);
+        let _ = done.send(());
+    })
+}
+
+/// Holds `keys` on a new thread until `done` gets a message, at most 5 s. The
+/// thread returns whether `done` got the message first.
+fn hold_tracked_keys_until(
+    keys: Arc<crate::quiesce::TrackedKeys>,
+    done: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<bool> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _keys = keys.lock();
+        held_tx.send(()).expect("the test holds the receiver");
+        done.recv_timeout(Duration::from_secs(5)).is_ok()
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).expect("the holder took tracked_keys");
+    thread
+}
+
+/// An import holds `tracked_keys` across its file writes and fsyncs. A
+/// keystore DELETE that waits for `tracked_keys` must not hold `state_lock`,
+/// so `state_lock` users on the only worker finish while the lock is held.
+#[tokio::test(flavor = "current_thread")]
+async fn state_lock_users_do_not_wait_for_a_delete_that_waits_for_tracked_keys() {
+    let h = build(Build {
+        doppelganger: true,
+        drain: Duration::from_secs(2),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = import_one(&h.state, &h.json, None).await;
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+
+    let keys = Arc::clone(&h.adapter.tracked_keys);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let holder = Arc::new(Mutex::new(None));
+    let done_rx = Mutex::new(Some(done_rx));
+    h.quiesce.set_after_insert_hook(Arc::new({
+        let (keys, holder) = (Arc::clone(&keys), Arc::clone(&holder));
+        move || {
+            if let Some(done) = done_rx.lock().expect("done slot").take() {
+                *holder.lock().expect("holder slot") =
+                    Some(hold_tracked_keys_until(Arc::clone(&keys), done));
+            }
+        }
+    }));
+    let before = keys.contended();
+    let state = Arc::clone(&h.state);
+    let pk = h.pk;
+    let delete = tokio::spawn(async move { delete_one(&state, &pk).await });
+    wait_contended(Arc::clone(&keys), before).await;
+
+    let runtime = tokio::runtime::Handle::current();
+    spawn_state_lock_users(&runtime, Arc::clone(&h.state.doppelganger), done_tx)
+        .await
+        .expect("state_lock users");
+
+    let holder = holder.lock().expect("holder slot").take().expect("tracked_keys held");
+    let done_first = tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
+        .await
+        .expect("holder join");
+    assert!(done_first, "a state_lock user waited for a DELETE that waits for tracked_keys");
+    let deleted = delete.await.expect("delete join").expect("delete");
+    assert_eq!(deleted.data[0].status, DeleteStatus::Deleted, "{deleted:?}");
+    assert!(!h.adapter.has_key(&h.pk));
+}
+
+/// The keystore unlink and the directory fsyncs of a DELETE run under
+/// `tracked_keys` only: `state_lock` users on the worker finish meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn state_lock_users_do_not_wait_for_the_keystore_unlink_of_a_delete() {
+    let h = build(Build {
+        doppelganger: true,
+        drain: Duration::from_secs(2),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = import_one(&h.state, &h.json, None).await;
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+
+    let done_first = Arc::new(Mutex::new(None));
+    let runtime = tokio::runtime::Handle::current();
+    h.adapter.set_before_delete_files_hook(Arc::new({
+        let (life, done_first) = (Arc::clone(&h.state.doppelganger), Arc::clone(&done_first));
+        move || {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            spawn_state_lock_users(&runtime, Arc::clone(&life), done_tx);
+            let done = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            done_first.lock().expect("done slot").get_or_insert(done);
+        }
+    }));
+
+    let deleted = delete_one(&h.state, &h.pk).await.expect("delete");
+
+    assert_eq!(deleted.data[0].status, DeleteStatus::Deleted, "{deleted:?}");
+    assert_eq!(
+        *done_first.lock().expect("done slot"),
+        Some(true),
+        "a state_lock user waited for the keystore unlink of a DELETE"
+    );
+}
+
+/// The teardown of a keystore DELETE (`finish_delete`) runs before the adapter
+/// releases `tracked_keys`. An import of the key that starts in the teardown
+/// waits for it, so it cannot land between the removal and the teardown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_that_starts_in_the_delete_teardown_waits_for_it() {
+    use std::sync::atomic::AtomicBool;
+
+    let h = build(Build {
+        doppelganger: true,
+        drain: Duration::from_secs(2),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = import_one(&h.state, &h.json, None).await;
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+
+    let returned_in_teardown = Arc::new(Mutex::new(None));
+    let import = Arc::new(Mutex::new(None));
+    h.window_monitor.as_ref().expect("doppelganger on").pause_once_before_cancel({
+        let keys = Arc::clone(&h.adapter.tracked_keys);
+        let (adapter, json) = (Arc::clone(&h.adapter), h.json.clone());
+        let (returned_in_teardown, import) =
+            (Arc::clone(&returned_in_teardown), Arc::clone(&import));
+        move || {
+            let before = keys.contended();
+            let returned = Arc::new(AtomicBool::new(false));
+            let thread = std::thread::spawn({
+                let returned = Arc::clone(&returned);
+                move || {
+                    let result = super::block_on(adapter.import_keystore(&json, PASSWORD));
+                    returned.store(true, Ordering::SeqCst);
+                    result
+                }
+            });
+            super::wait_until_blocked_or_returned(&keys, before, &returned);
+            *returned_in_teardown.lock().expect("slot") = Some(returned.load(Ordering::SeqCst));
+            *import.lock().expect("slot") = Some(thread);
+        }
+    });
+
+    let deleted = delete_one(&h.state, &h.pk).await.expect("delete");
+    let thread = import.lock().expect("slot").take().expect("the teardown ran its cancel");
+    // `DeleteInProgress` or `Ok`, by when it gets `tracked_keys` after the DELETE.
+    let _ = tokio::task::spawn_blocking(move || thread.join().expect("import thread"))
+        .await
+        .expect("import join");
+
+    assert_eq!(deleted.data[0].status, DeleteStatus::Deleted, "{deleted:?}");
+    assert_eq!(
+        *returned_in_teardown.lock().expect("slot"),
+        Some(false),
+        "an import ran inside the DELETE teardown"
+    );
 }
 
 /// Forwards to the keystore adapter. At the start of each
@@ -984,6 +1161,15 @@ impl KeystoreManager for EndObserver {
         members: &[Pubkey],
     ) -> Result<bool, keymanager_api::traits::DeleteKeystoreError> {
         self.inner.delete_exported_keystore(pubkey, members)
+    }
+
+    fn delete_exported_keystore_then(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+        teardown: &mut dyn FnMut(&Result<bool, keymanager_api::traits::DeleteKeystoreError>),
+    ) -> Result<bool, keymanager_api::traits::DeleteKeystoreError> {
+        self.inner.delete_exported_keystore_then(pubkey, members, teardown)
     }
 
     fn membership_for_delete(&self, candidates: &[Pubkey]) -> Vec<Pubkey> {

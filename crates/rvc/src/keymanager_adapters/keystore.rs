@@ -71,6 +71,9 @@ pub struct KeystoreManagerAdapter {
     after_readmit: TestHookSlot,
     #[cfg(test)]
     after_delete_unlock: TestHookSlot,
+    /// Runs in a DELETE under `tracked_keys`, before the keystore unlink.
+    #[cfg(test)]
+    before_delete_files: TestHookSlot,
     /// Runs after `membership_for_delete` drops `tracked_keys`, before it returns.
     /// The delete task is paused here, so the key is still present and the lock is free.
     #[cfg(test)]
@@ -162,6 +165,8 @@ impl KeystoreManagerAdapter {
             after_readmit: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_delete_unlock: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_delete_files: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_membership_scan: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -255,6 +260,11 @@ impl KeystoreManagerAdapter {
     #[cfg(test)]
     pub(crate) fn set_after_delete_unlock_hook(&self, hook: TestHook) {
         *self.after_delete_unlock.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_delete_files_hook(&self, hook: TestHook) {
+        *self.before_delete_files.lock() = Some(hook);
     }
 
     #[cfg(test)]
@@ -894,7 +904,8 @@ fn discard_renamed_keystore(keystore_dir: &Path, pubkey: &Pubkey) -> bool {
 /// file of this import) is emptied.
 ///
 /// Returns whether the disable listener still has to run. That listener takes
-/// `state_lock`, so the caller must drop `tracked_keys` before running it.
+/// `state_lock`, so the caller drops `tracked_keys` before running it: the key
+/// set is not held while the listener waits for `state_lock`.
 fn rollback_failed_keystore(
     admissions: &crate::key_admission::KeyAdmissionService,
     keystore_dir: &Path,
@@ -1435,8 +1446,9 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
     let doppelganger_hold_until = (doppelganger_window_secs > 0)
         .then_some(hold_unix.saturating_add(doppelganger_window_secs));
     let mut preinserted = false;
-    // The tombstone persist must not run the disable listener while `keys` is
-    // held. DELETE takes `state_lock` and then this same `tracked_keys` lock.
+    // The tombstone persist does not run the disable listener while `keys` is
+    // held: the listener waits for `state_lock`, and a DELETE that waits for
+    // `keys` must not wait for that too.
     let notify_disable = std::cell::Cell::new(false);
     let publish_keystore = |preinserted: bool| {
         let rollback = |renamed: bool, err: ImportKeystoreError| {
@@ -1771,7 +1783,7 @@ impl KeystoreManager for KeystoreManagerAdapter {
     }
 
     fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
-        self.delete(pubkey, None)
+        self.delete(pubkey, None, &mut |_| {})
     }
 
     fn delete_exported_keystore(
@@ -1779,20 +1791,54 @@ impl KeystoreManager for KeystoreManagerAdapter {
         pubkey: &Pubkey,
         members: &[Pubkey],
     ) -> Result<bool, DeleteKeystoreError> {
-        self.delete(pubkey, Some(members))
+        self.delete(pubkey, Some(members), &mut |_| {})
+    }
+
+    fn delete_exported_keystore_then(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+        teardown: &mut dyn FnMut(&Result<bool, DeleteKeystoreError>),
+    ) -> Result<bool, DeleteKeystoreError> {
+        self.delete(pubkey, Some(members), teardown)
     }
 }
 
 impl KeystoreManagerAdapter {
+    /// Remove the key, then run `teardown` with the result, all under `tracked_keys`.
+    ///
     /// With `members`, a loaded key outside that snapshot is refused.
+    ///
+    /// Lock order: `tracked_keys`, then the `state_lock` that `teardown` can
+    /// take. The unlink and the fsyncs run before `teardown`, so `state_lock`
+    /// is not held across them. No `state_lock` holder takes `tracked_keys`.
     fn delete(
         &self,
         pubkey: &Pubkey,
         members: Option<&[Pubkey]>,
+        teardown: &mut dyn FnMut(&Result<bool, DeleteKeystoreError>),
     ) -> Result<bool, DeleteKeystoreError> {
         // Serialize with import via the same lock so concurrent import/delete
         // cannot race. Registry membership is the real local signing set.
         let mut keys = self.tracked_keys.lock();
+        let result = self.delete_locked(&mut keys, pubkey, members);
+        // Still under `tracked_keys`: an import cannot land between the
+        // removal and the teardown.
+        teardown(&result);
+        drop(keys);
+        #[cfg(test)]
+        run_hook(&self.after_delete_unlock);
+        result
+    }
+
+    fn delete_locked(
+        &self,
+        keys: &mut Vec<Pubkey>,
+        pubkey: &Pubkey,
+        members: Option<&[Pubkey]>,
+    ) -> Result<bool, DeleteKeystoreError> {
+        #[cfg(test)]
+        run_hook(&self.before_delete_files);
         // The signer signs a gRPC key through the gRPC signer, also when a
         // local copy exists, and that signer cannot remove a key (#1233).
         if self.composite_signer.has_grpc_remote(pubkey) {
@@ -1851,12 +1897,9 @@ impl KeystoreManagerAdapter {
         // could re-insert the map entry and then be erased by our late remove.
         self.notifier.remove_and_notify(pubkey);
         // Machine mutex only, while `tracked_keys` is still held: the same
-        // order as `register_for_import` inside `admit`. `on_delete` still
-        // calls `cancel_monitoring` after this returns.
+        // order as `register_for_import` inside `admit`. The teardown still
+        // calls `cancel_monitoring` under the same `tracked_keys` hold.
         self.admissions.cancel_forward_window(pubkey);
-        drop(keys);
-        #[cfg(test)]
-        run_hook(&self.after_delete_unlock);
 
         // After a positive membership check under this lock, `!removed` is an
         // inconsistency (or an external concurrent remover). Disk side effects

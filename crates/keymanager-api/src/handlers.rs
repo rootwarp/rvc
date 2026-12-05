@@ -490,7 +490,7 @@ async fn delete_exported_keystores(
                     continue;
                 }
                 // Live remote check. A key that is remote and not loaded is
-                // refused before `on_delete`, including the second entry of
+                // refused before `finish_delete`, including the second entry of
                 // `[K, K]` after the local half of a local-and-remote key was
                 // removed. The membership snapshot would still contain K and
                 // would miss that entry.
@@ -528,33 +528,31 @@ async fn delete_exported_keystores(
                     });
                     continue;
                 }
-                // KM-2 (b)+(Finding 3): keystore removal + token cancel (+
-                // remove_validator / cancel_monitoring on success) are one
-                // critical section inside DoppelgangerLifecycle::on_delete.
-                // The adapter waits for the `TrackedKeys` lock, so the section
-                // runs on the blocking pool. It runs to its end when the
-                // handler is dropped.
+                // KM-2 (b)+(Finding 3): the adapter removes the keystore under
+                // its `TrackedKeys` lock and, with that lock still held, runs
+                // the token cancel (+ remove_validator / cancel_monitoring on
+                // success) in `finish_delete`. An import cannot land between
+                // the two. The adapter waits for `TrackedKeys` and unlinks and
+                // fsyncs before `finish_delete` takes `state_lock`. It runs on
+                // the blocking pool, to its end when the handler is dropped.
                 let call_state = Arc::clone(state);
                 let call_guard = export_guard.count();
                 let key = *pubkey;
                 let (config, delete_result) = run_key_set_call(move || {
                     let members = &call_guard.members;
-                    call_state.doppelganger.on_delete(&key, ImportKind::Local, || {
-                        match call_state.keystore_manager.delete_exported_keystore(&key, members) {
-                            // Absent keystore still drops a leftover config row.
-                            Ok(present) => {
-                                (ConfigTouch::Apply { keystore_present: present }, Ok(present))
-                            }
-                            // An import finished after the checks. The enable
-                            // task belongs to that import.
-                            Err(
-                                e @ (DeleteKeystoreError::RemoteKey
-                                | DeleteKeystoreError::GrpcRemoteKey
-                                | DeleteKeystoreError::NotInThisExport),
-                            ) => (ConfigTouch::Refused, Err(e)),
-                            Err(e) => (ConfigTouch::Skip, Err(e)),
-                        }
-                    })
+                    let mut config = ConfigRemoval::NotAttempted;
+                    let deleted = call_state.keystore_manager.delete_exported_keystore_then(
+                        &key,
+                        members,
+                        &mut |result| {
+                            config = call_state.doppelganger.finish_delete(
+                                &key,
+                                ImportKind::Local,
+                                keystore_delete_touch(result),
+                            );
+                        },
+                    );
+                    (config, deleted)
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -791,19 +789,19 @@ async fn delete_remote_keys_inner(
     for pubkey_str in &request.pubkeys {
         match parse_pubkey(pubkey_str) {
             Ok(pubkey) => {
+                // The adapter runs `finish_delete` under its `TrackedKeys`
+                // lock, so an import cannot land between the removal and the
+                // teardown. It waits for `TrackedKeys` before `finish_delete`
+                // takes `state_lock`.
                 let call_state = Arc::clone(&state);
                 let delete_result = run_key_set_call(move || {
-                    let (_config, deleted) =
-                        call_state.doppelganger.on_delete(&pubkey, ImportKind::Remote, || {
-                            match call_state.remote_key_manager.delete_remote_key(&pubkey) {
-                                Ok(true) => {
-                                    (ConfigTouch::Apply { keystore_present: true }, Ok(true))
-                                }
-                                Ok(false) => (ConfigTouch::Skip, Ok(false)),
-                                Err(e) => (ConfigTouch::Skip, Err(e)),
-                            }
-                        });
-                    deleted
+                    call_state.remote_key_manager.delete_remote_key_then(&pubkey, &mut |result| {
+                        let touch = match result {
+                            Ok(true) => ConfigTouch::Apply { keystore_present: true },
+                            Ok(false) | Err(_) => ConfigTouch::Skip,
+                        };
+                        call_state.doppelganger.finish_delete(&pubkey, ImportKind::Remote, touch);
+                    })
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -1139,6 +1137,22 @@ pub(crate) fn format_pubkey(pubkey: &[u8; 48]) -> String {
 
 /// Rate-limit window for `set_attesting_enabled`: 1 call per 60 seconds.
 const ATTESTING_RATE_LIMIT_SECS: u64 = 60;
+
+/// The [`ConfigTouch`] of a keystore removal.
+fn keystore_delete_touch(result: &Result<bool, DeleteKeystoreError>) -> ConfigTouch {
+    match result {
+        // Absent keystore still drops a leftover config row.
+        Ok(present) => ConfigTouch::Apply { keystore_present: *present },
+        // An import finished after the checks. The enable task belongs to
+        // that import.
+        Err(
+            DeleteKeystoreError::RemoteKey
+            | DeleteKeystoreError::GrpcRemoteKey
+            | DeleteKeystoreError::NotInThisExport,
+        ) => ConfigTouch::Refused,
+        Err(_) => ConfigTouch::Skip,
+    }
+}
 
 /// Run a key-set call on the blocking pool, in the caller's span.
 ///

@@ -746,7 +746,10 @@ async fn delete_of_a_remote_only_key_is_an_error_and_touches_nothing() {
     let still = doppelganger.current_cancel_token(&remote_pk).expect("token stays");
     assert!(!still.is_cancelled());
     assert!(monitor.monitored.lock().contains(&remote_pk), "cancel_monitoring is not called");
-    assert!(vm.removes.lock().expect("removes").is_empty(), "on_delete is not called");
+    assert!(
+        vm.removes.lock().expect("removes").is_empty(),
+        "finish_delete does not remove the row"
+    );
     assert!(quiesce.calls.lock().expect("quiesce").is_empty());
     assert_eq!(slash.exported.lock().expect("export").as_slice(), &[Vec::<Pubkey>::new()]);
     assert!(
@@ -902,7 +905,10 @@ async fn harper_probe_c1_key_excluded_from_export_is_not_deleted() {
     assert!(disk.deletes.lock().expect("deletes").is_empty(), "delete_keystore is not called");
     assert!(disk.denylist.lock().expect("denylist").is_empty(), "no denylist write");
     assert_eq!(listed_names(dir.path()), before, "files stay in place");
-    assert!(vm.removes.lock().expect("removes").is_empty(), "on_delete is not called");
+    assert!(
+        vm.removes.lock().expect("removes").is_empty(),
+        "finish_delete does not remove the row"
+    );
     assert!(!remote.has_remote_key(&key), "the concurrent remote delete already dropped it");
     assert!(
         !resp.slashing_protection.contains(&hex_pk(31)),

@@ -10,7 +10,6 @@ use observability::logging::TruncatedPubkey;
 use tracing::{info, warn};
 
 use super::notifier::pubkey_hex;
-use crate::quiesce::TrackedKeys;
 
 /// Scan `keystore_dir` for import-meta sidecars and re-arm the doppelganger
 /// `gate` for any key whose import timestamp is recent enough that the
@@ -145,12 +144,6 @@ impl DoppelgangerMonitor for DoppelgangerDisabledMonitor {
 /// `true` while some key backend holds the pubkey.
 pub type BackingPredicate = Arc<dyn Fn(&Pubkey) -> bool + Send + Sync>;
 
-/// The key-set lock and the predicate a late DELETE cancel checks under it.
-struct Backing {
-    key_set: Arc<TrackedKeys>,
-    held: BackingPredicate,
-}
-
 /// [`DoppelgangerMonitor`] that registers keymanager-imported keys with a
 /// production [`ForwardWindowMachine`] (SEC-2b).
 ///
@@ -168,7 +161,7 @@ pub struct ForwardWindowMonitor {
     /// [`doppelganger::MonotonicEpochClock`] shared with boot registration).
     epoch_provider: Arc<dyn Fn() -> Epoch + Send + Sync>,
     /// `None`: `cancel_monitoring` always cancels.
-    backing: Option<Backing>,
+    backing: Option<BackingPredicate>,
     #[cfg(test)]
     before_cancel: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -196,17 +189,16 @@ impl ForwardWindowMonitor {
     }
 
     /// Skip `cancel_monitoring` while `backing` reports that a key backend
-    /// holds the pubkey.
+    /// holds the pubkey, such as a local key that a remote DELETE leaves.
     ///
-    /// A DELETE cancels after the key-set lock is released. By then a
-    /// re-import may hold the key again, inside a fresh window.
-    /// `cancel_monitoring` holds `key_set` across the check and the cancel,
-    /// so an admission that holds `key_set` registers before the check or
-    /// after the cancel. Pass the [`TrackedKeys`] that the key admissions
-    /// hold.
+    /// A DELETE calls `cancel_monitoring` from its teardown, which the key
+    /// adapter runs while it holds the `TrackedKeys` that the key admissions
+    /// hold. Thus an admission registers before the check or after the cancel.
+    /// `cancel_monitoring` does not take that lock: it runs under `state_lock`,
+    /// and no `state_lock` holder may wait for `TrackedKeys`.
     #[must_use]
-    pub fn with_backing(mut self, key_set: Arc<TrackedKeys>, backing: BackingPredicate) -> Self {
-        self.backing = Some(Backing { key_set, held: backing });
+    pub fn with_backing(mut self, backing: BackingPredicate) -> Self {
+        self.backing = Some(backing);
         self
     }
 
@@ -264,10 +256,9 @@ impl DoppelgangerMonitor for ForwardWindowMonitor {
     }
 
     fn cancel_monitoring(&self, pubkey: &Pubkey) {
-        // Lock order: the KM-2 state lock (held by `on_delete`), the key set,
-        // then the machine, as in an admission.
-        let _key_set = self.backing.as_ref().map(|backing| backing.key_set.lock());
-        if self.backing.as_ref().is_some_and(|backing| (backing.held)(pubkey)) {
+        // The DELETE teardown holds the key set, then the KM-2 state lock.
+        // The machine comes last, as in an admission.
+        if self.backing.as_ref().is_some_and(|held| held(pubkey)) {
             info!(
                 pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
                 "ForwardWindowMonitor: cancel skipped; a key backend still holds this key"

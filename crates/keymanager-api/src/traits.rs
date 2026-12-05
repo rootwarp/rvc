@@ -82,6 +82,24 @@ pub trait KeystoreManager: Send + Sync {
         self.delete_keystore(pubkey)
     }
 
+    /// [`Self::delete_exported_keystore`], then `teardown` with its result.
+    ///
+    /// The VC adapter runs `teardown` before it releases the lock of
+    /// [`Self::import_keystore`], so an import cannot land between the removal
+    /// and the teardown. `teardown` can take the doppelganger `state_lock`, so
+    /// no caller of `state_lock` may wait for that lock. The default has no
+    /// lock.
+    fn delete_exported_keystore_then(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+        teardown: &mut dyn FnMut(&Result<bool, DeleteKeystoreError>),
+    ) -> Result<bool, DeleteKeystoreError> {
+        let result = self.delete_exported_keystore(pubkey, members);
+        teardown(&result);
+        result
+    }
+
     /// Which of `candidates` are members, decided under the same lock as
     /// [`Self::import_keystore`] and [`Self::delete_keystore`] when the
     /// implementor has one.
@@ -334,6 +352,22 @@ pub trait RemoteKeyManager: Send + Sync {
     }
     fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError>;
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError>;
+
+    /// [`Self::delete_remote_key`], then `teardown` with its result.
+    ///
+    /// The VC adapter runs `teardown` before it releases the key-set lock that
+    /// imports hold, so an import cannot land between the removal and the
+    /// teardown. `teardown` can take the doppelganger `state_lock`, so no
+    /// caller of `state_lock` may wait for that lock. The default has no lock.
+    fn delete_remote_key_then(
+        &self,
+        pubkey: &Pubkey,
+        teardown: &mut dyn FnMut(&Result<bool, DeleteRemoteKeyError>),
+    ) -> Result<bool, DeleteRemoteKeyError> {
+        let result = self.delete_remote_key(pubkey);
+        teardown(&result);
+        result
+    }
 }
 
 /// Manages per-validator configuration: fee recipient, gas limit, and graffiti.

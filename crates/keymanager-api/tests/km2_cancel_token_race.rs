@@ -7,7 +7,7 @@
 //!
 //! Criteria:
 //!   (a) every import insert cancels the displaced token;
-//!   (b) delete's remove_op AND token-removal/cancel are one critical section;
+//!   (b) delete's removal AND token-removal/cancel are one step for an import;
 //!   (c) the window-elapsed branch prunes its OWN cancel-token entry;
 //!   (d) concurrent delete+re-import leaves no stale enable task (HTTP e2e).
 
@@ -365,9 +365,11 @@ async fn km2_stale_timer_cannot_enable_after_displacement() {
 
     tokio::time::advance(window + Duration::from_secs(1)).await;
 
-    let _ = life.on_delete(&pubkey, ImportKind::Local, || {
-        (ConfigTouch::Apply { keystore_present: true }, ())
-    });
+    let _ = life.finish_delete(
+        &pubkey,
+        ImportKind::Local,
+        ConfigTouch::Apply { keystore_present: true },
+    );
     life.on_import(pubkey, ImportKind::Local).expect("import");
     assert!(!vm.is_enabled(&pubkey));
     assert!(!monitor.is_doppelganger_safe(&pubkey));

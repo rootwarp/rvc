@@ -255,7 +255,6 @@ struct AfterDuplicateDelete {
 /// cancels K's window or drops K from the duty map.
 #[tokio::test(start_paused = true)]
 async fn deleting_a_duplicate_remote_key_keeps_the_local_force_window() {
-    use keymanager_api::lifecycle::ConfigTouch;
     use keymanager_api::{DoppelgangerLifecycle, ImportKind};
 
     let data_dir = TempDir::new().unwrap();
@@ -289,13 +288,7 @@ async fn deleting_a_duplicate_remote_key_keeps_the_local_force_window() {
     if imported.is_ok() {
         lifecycle.on_import(pk, ImportKind::Remote).expect("on_import");
     }
-    // `handlers::delete_remote_keys`' `remove_op` mapping.
-    let (_, deleted) =
-        lifecycle.on_delete(&pk, ImportKind::Remote, || match remote.delete_remote_key(&pk) {
-            Ok(true) => (ConfigTouch::Apply { keystore_present: true }, Ok(true)),
-            Ok(false) => (ConfigTouch::Skip, Ok(false)),
-            Err(e) => (ConfigTouch::Skip, Err(e)),
-        });
+    let deleted = remote_delete(&lifecycle, &remote, &pk);
 
     assert_eq!(
         AfterDuplicateDelete {
@@ -459,35 +452,54 @@ fn finish_window(machine: &ForwardWindowMachine, public: &crypto::PublicKey) {
     assert_eq!(machine.status(public), ForwardWindowStatus::Safe);
 }
 
-/// `handlers::delete_remote_keys`' `remove_op`.
-fn remote_delete_op(
+/// The `ConfigTouch` of `handlers::delete_remote_keys` for a remote removal.
+fn remote_delete_touch(result: &Result<bool, DeleteRemoteKeyError>) -> ConfigTouch {
+    match result {
+        Ok(true) => ConfigTouch::Apply { keystore_present: true },
+        Ok(false) | Err(_) => ConfigTouch::Skip,
+    }
+}
+
+/// `handlers::delete_remote_keys`: the removal, then `finish_delete` under
+/// the adapter's `TrackedKeys`. `before_teardown` runs between the two.
+fn remote_delete_parked(
+    lifecycle: &keymanager_api::DoppelgangerLifecycle,
     remote: &RemoteKeyManagerAdapter,
     pk: &Pubkey,
-) -> (ConfigTouch, Result<bool, DeleteRemoteKeyError>) {
-    match remote.delete_remote_key(pk) {
-        Ok(true) => (ConfigTouch::Apply { keystore_present: true }, Ok(true)),
-        Ok(false) => (ConfigTouch::Skip, Ok(false)),
-        Err(e) => (ConfigTouch::Skip, Err(e)),
-    }
+    before_teardown: impl Fn(),
+) -> Result<bool, DeleteRemoteKeyError> {
+    remote.delete_remote_key_then(pk, &mut |result| {
+        before_teardown();
+        lifecycle.finish_delete(pk, ImportKind::Remote, remote_delete_touch(result));
+    })
+}
+
+/// [`remote_delete_parked`] with no park.
+fn remote_delete(
+    lifecycle: &keymanager_api::DoppelgangerLifecycle,
+    remote: &RemoteKeyManagerAdapter,
+    pk: &Pubkey,
+) -> Result<bool, DeleteRemoteKeyError> {
+    remote_delete_parked(lifecycle, remote, pk, || {})
 }
 
 /// What a remote DELETE racing a keystore import of the same key leaves.
 #[derive(Debug, PartialEq)]
 struct AfterRacingImport {
+    /// The import returned while the DELETE was parked before its teardown.
+    import_returned_in_the_gap: bool,
     import_ok: bool,
     delete_ok: bool,
-    /// Read while the DELETE is parked between its removal and `cancel_monitoring`.
-    window_after_import: ForwardWindowStatus,
-    /// Read after the DELETE's late `cancel_monitoring`.
-    window_after_delete: ForwardWindowStatus,
+    /// Read after the DELETE's teardown and the import.
+    window: ForwardWindowStatus,
     local: bool,
     sidecar_exists: bool,
 }
 
-/// 628-2: remote-only K has finished its window. A remote DELETE of K parks
-/// where the handler's `remove_op` returns, after the adapter removed K and
-/// before `on_delete`'s `cancel_monitoring`. A keystore import of K runs in
-/// that gap. K must get a fresh window, and the late cancel must not drop it.
+/// 628-2, #1187: remote-only K has finished its window. A remote DELETE of K
+/// parks after the adapter removed K and before `finish_delete`. A keystore
+/// import of K starts there. The DELETE still holds `TrackedKeys`, so the
+/// import waits for the teardown. K then gets a fresh window and keeps it.
 #[test]
 fn remote_delete_racing_local_import_keeps_the_new_window_and_sidecar() {
     let f = remote_and_keystore_fixture();
@@ -505,41 +517,43 @@ fn remote_delete_racing_local_import_keeps_the_new_window_and_sidecar() {
     import_remote_only(&f, pk);
     finish_window(&f.machine, &public);
 
-    let (removed_tx, removed_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let delete = std::thread::spawn({
-        let lifecycle = Arc::clone(&f.lifecycle);
-        let remote = Arc::clone(&f.remote);
-        move || {
-            let (_, deleted) = lifecycle.on_delete(&pk, ImportKind::Remote, || {
-                let op = remote_delete_op(&remote, &pk);
-                removed_tx.send(()).expect("test thread alive");
-                release_rx.recv_timeout(HANG_GUARD).expect("DELETE released");
-                op
-            });
-            deleted
-        }
+    let keystore = Arc::new(f.keystore);
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let import = parking_lot::Mutex::new(None);
+    let returned_in_the_gap = std::cell::Cell::new(None);
+    let deleted = remote_delete_parked(&f.lifecycle, &f.remote, &pk, || {
+        let before = f.tracked_keys.contended();
+        let thread = std::thread::spawn({
+            let (keystore, returned, json) =
+                (Arc::clone(&keystore), Arc::clone(&returned), json.clone());
+            move || {
+                let imported = block_on(keystore.import_keystore(&json, PASSWORD));
+                returned.store(true, std::sync::atomic::Ordering::SeqCst);
+                imported
+            }
+        });
+        wait_until_blocked_or_returned(&f.tracked_keys, before, &returned);
+        // Read while the DELETE still holds `TrackedKeys`.
+        returned_in_the_gap.set(Some(returned.load(std::sync::atomic::Ordering::SeqCst)));
+        *import.lock() = Some(thread);
     });
-    removed_rx.recv_timeout(HANG_GUARD).expect("DELETE parked after its removal");
-    let imported = block_on(f.keystore.import_keystore(&json, PASSWORD));
-    let window_after_import = f.machine.status(&public);
-    release_tx.send(()).expect("DELETE thread alive");
-    let deleted = delete.join().expect("DELETE thread");
+    let returned_in_the_gap = returned_in_the_gap.get().expect("the DELETE parked");
+    let imported = import.lock().take().expect("the DELETE parked").join().expect("import");
 
     assert_eq!(
         AfterRacingImport {
+            import_returned_in_the_gap: returned_in_the_gap,
             import_ok: imported.is_ok(),
             delete_ok: matches!(deleted, Ok(true)),
-            window_after_import,
-            window_after_delete: f.machine.status(&public),
+            window: f.machine.status(&public),
             local: f.composite.has_local_key(&pk),
             sidecar_exists: import_meta_path(f.keystore_dir.path(), &pk).exists(),
         },
         AfterRacingImport {
+            import_returned_in_the_gap: false,
             import_ok: true,
             delete_ok: true,
-            window_after_import: ForwardWindowStatus::Pending,
-            window_after_delete: ForwardWindowStatus::Pending,
+            window: ForwardWindowStatus::Pending,
             local: true,
             sidecar_exists: true,
         },
@@ -558,8 +572,7 @@ fn remote_delete_of_a_remote_only_key_cancels_its_window() {
     assert_eq!(f.machine.status(&public), ForwardWindowStatus::Pending);
     assert!(f.pubkey_map.read().contains_key(&pk));
 
-    let (_, deleted) =
-        f.lifecycle.on_delete(&pk, ImportKind::Remote, || remote_delete_op(&f.remote, &pk));
+    let deleted = remote_delete(&f.lifecycle, &f.remote, &pk);
 
     assert!(matches!(deleted, Ok(true)), "got {deleted:?}");
     assert_eq!(f.machine.status(&public), ForwardWindowStatus::Unmonitored);
@@ -624,8 +637,7 @@ fn remote_delete_keeps_the_window_of_a_key_another_backend_holds() {
             f.composite.add_local_key(secret);
         }
 
-        let (_, deleted) =
-            f.lifecycle.on_delete(&pk, ImportKind::Remote, || remote_delete_op(&f.remote, &pk));
+        let deleted = remote_delete(&f.lifecycle, &f.remote, &pk);
 
         assert!(matches!(deleted, Ok(true)), "got {deleted:?}");
         assert!(!f.composite.has_remote_key(&pk));
@@ -655,8 +667,7 @@ fn remote_delete_of_a_key_it_does_not_hold_changes_no_window() {
     for public in [&unheld, &local] {
         let pk = public.to_bytes();
         f.machine.register_for_import(public, 5);
-        let (_, deleted) =
-            f.lifecycle.on_delete(&pk, ImportKind::Remote, || remote_delete_op(&f.remote, &pk));
+        let deleted = remote_delete(&f.lifecycle, &f.remote, &pk);
         assert!(matches!(deleted, Ok(false)), "got {deleted:?}");
         seen.push(f.machine.status(public));
     }
@@ -803,8 +814,7 @@ fn refresh_admit_racing_a_remote_delete_starts_a_fresh_window() {
         }
     }));
 
-    let (_, deleted) =
-        f.lifecycle.on_delete(&pk, ImportKind::Remote, || remote_delete_op(&f.remote, &pk));
+    let deleted = remote_delete(&f.lifecycle, &f.remote, &pk);
     let _ = release_tx.send(());
     let refreshed = refresh.lock().take().expect("the hook started the refresh");
     let refreshed = refreshed.join().expect("refresh thread");
@@ -829,7 +839,7 @@ fn refresh_admit_racing_a_remote_delete_starts_a_fresh_window() {
 }
 
 /// What a remote DELETE leaves when a secret-provider admit of the same key
-/// lands between the late cancel's backing check and its cancel.
+/// starts between the teardown's backing check and its cancel.
 #[derive(Debug, PartialEq)]
 struct AfterRefreshInsideLateCancel {
     delete_ok: bool,
@@ -838,11 +848,11 @@ struct AfterRefreshInsideLateCancel {
     window: ForwardWindowStatus,
 }
 
-/// #1202: the remote DELETE has released `TrackedKeys`, and `on_delete`'s
-/// `cancel_monitoring` found no backend that holds K. A secret-provider admit
-/// of K starts before the cancel. The admit must wait for the check and the
-/// cancel to finish as one step, so its registration lands last and K stays
-/// `Pending`, not `Unmonitored`.
+/// #1202, #1187: the remote DELETE's `cancel_monitoring` found no backend that
+/// holds K. A secret-provider admit of K starts before the cancel. The DELETE
+/// runs its teardown under `TrackedKeys`, so the admit waits for the check
+/// and the cancel to finish as one step. Its registration lands last and K
+/// stays `Pending`, not `Unmonitored`.
 #[test]
 fn refresh_admit_inside_the_late_cancel_keeps_the_admitted_key_pending() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -875,9 +885,8 @@ fn refresh_admit_inside_the_late_cancel_keeps_the_admitted_key_pending() {
         }
     }));
 
-    let (_, deleted) =
-        f.lifecycle.on_delete(&pk, ImportKind::Remote, || remote_delete_op(&f.remote, &pk));
-    let refreshed = refresh.lock().take().expect("the late cancel ran its hook");
+    let deleted = remote_delete(&f.lifecycle, &f.remote, &pk);
+    let refreshed = refresh.lock().take().expect("the teardown ran its hook");
     let refreshed = refreshed.join().expect("refresh thread");
 
     assert_eq!(

@@ -126,14 +126,14 @@ pub enum SpawnKeymanagerApiError {
 /// both branches of the forward-window vs opt-out monitor selection.
 ///
 /// The forward-window monitor skips a DELETE's cancel while `composite` still
-/// holds the key in any backend. It checks and cancels under `key_set`.
+/// holds the key in any backend. The DELETE runs that check and the cancel
+/// under the key adapters' `TrackedKeys`.
 fn select_and_rearm_doppelganger_monitor(
     keystore_path: &Path,
     doppelganger_window: Duration,
     forward_window_machine: Option<Arc<ForwardWindowMachine>>,
     epoch_clock: Arc<MonotonicEpochClock>,
     composite: Arc<CompositeSigner>,
-    key_set: Arc<crate::quiesce::TrackedKeys>,
 ) -> (Arc<dyn DoppelgangerMonitor>, DoppelgangerMonitorKind) {
     let (monitor, kind): (Arc<dyn DoppelgangerMonitor>, DoppelgangerMonitorKind) =
         if let Some(machine) = forward_window_machine {
@@ -142,7 +142,7 @@ fn select_and_rearm_doppelganger_monitor(
                 Arc::new(move || clock.current_epoch());
             let mon = Arc::new(
                 ForwardWindowMonitor::new(machine, epoch_provider)
-                    .with_backing(key_set, Arc::new(move |pk| composite.has_any_backend(pk))),
+                    .with_backing(Arc::new(move |pk| composite.has_any_backend(pk))),
             );
             (mon, DoppelgangerMonitorKind::ForwardWindow)
         } else {
@@ -264,7 +264,6 @@ pub fn build_keymanager_api(
         deps.forward_window_machine,
         deps.epoch_clock,
         Arc::clone(&km_composite),
-        Arc::clone(&deps.tracked_keys),
     );
 
     let remote_key_mgr = Arc::new(

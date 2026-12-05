@@ -75,6 +75,15 @@ impl KeystoreManager for Paused<KeystoreManagerAdapter> {
         self.inner.delete_exported_keystore(pubkey, members)
     }
 
+    fn delete_exported_keystore_then(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+        teardown: &mut dyn FnMut(&Result<bool, DeleteKeystoreError>),
+    ) -> Result<bool, DeleteKeystoreError> {
+        self.inner.delete_exported_keystore_then(pubkey, members, teardown)
+    }
+
     fn membership_for_delete(&self, candidates: &[Pubkey]) -> Vec<Pubkey> {
         self.inner.membership_for_delete(candidates)
     }
@@ -105,6 +114,14 @@ impl RemoteKeyManager for Paused<Arc<RemoteKeyManagerAdapter>> {
 
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
         self.inner.delete_remote_key(pubkey)
+    }
+
+    fn delete_remote_key_then(
+        &self,
+        pubkey: &Pubkey,
+        teardown: &mut dyn FnMut(&Result<bool, DeleteRemoteKeyError>),
+    ) -> Result<bool, DeleteRemoteKeyError> {
+        self.inner.delete_remote_key_then(pubkey, teardown)
     }
 }
 
@@ -145,6 +162,14 @@ impl RemoteKeyManager for ImportAfterCheck {
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
         self.inner.delete_remote_key(pubkey)
     }
+
+    fn delete_remote_key_then(
+        &self,
+        pubkey: &Pubkey,
+        teardown: &mut dyn FnMut(&Result<bool, DeleteRemoteKeyError>),
+    ) -> Result<bool, DeleteRemoteKeyError> {
+        self.inner.delete_remote_key_then(pubkey, teardown)
+    }
 }
 
 fn server(
@@ -153,7 +178,16 @@ fn server(
     keystore_manager: Arc<dyn KeystoreManager>,
     remote_key_manager: Arc<dyn RemoteKeyManager>,
 ) -> keymanager_api::KeymanagerServer {
-    let epoch: Arc<dyn Fn() -> Epoch + Send + Sync> = Arc::new(|| 5);
+    let monitor = Arc::new(ForwardWindowMonitor::new(Arc::clone(machine), Arc::new(|| 5)));
+    server_with_monitor(store, monitor, keystore_manager, remote_key_manager)
+}
+
+fn server_with_monitor(
+    store: &Arc<ValidatorStore>,
+    monitor: Arc<ForwardWindowMonitor>,
+    keystore_manager: Arc<dyn KeystoreManager>,
+    remote_key_manager: Arc<dyn RemoteKeyManager>,
+) -> keymanager_api::KeymanagerServer {
     keymanager_api::KeymanagerServer::new(
         keymanager_api::KeymanagerDeps {
             keystore_manager,
@@ -162,7 +196,7 @@ fn server(
                 [0x11; 32],
             )),
             validator_manager: Arc::new(ValidatorManagerAdapter::new(Arc::clone(store))),
-            doppelganger_monitor: Arc::new(ForwardWindowMonitor::new(Arc::clone(machine), epoch)),
+            doppelganger_monitor: monitor,
             remote_key_manager,
             config_manager: Arc::new(ValidatorConfigManagerAdapter::new(Arc::clone(store))),
             exit_manager: None,
@@ -368,4 +402,109 @@ async fn keystore_delete_keeps_a_key_and_its_enable_task_when_only_another_delet
     let task = lifecycle.current_cancel_token(&pk).expect("the enable task stays");
     assert!(!task.is_cancelled(), "the enable task is not cancelled");
     assert_ne!(fixture.machine.status(&public), ForwardWindowStatus::Unmonitored);
+}
+
+/// #1187: an import holds `TrackedKeys` across its file writes and fsyncs. A
+/// remote DELETE that waits for `TrackedKeys` must not hold `state_lock`, so
+/// `state_lock` users on a tokio worker finish while the lock is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_lock_users_do_not_wait_for_a_remote_delete_that_waits_for_tracked_keys() {
+    let fixture = remote_and_keystore_fixture();
+    let pk = SecretKey::generate().public_key().to_bytes();
+    fixture
+        .remote
+        .import_remote_key(pk, "https://signer.example.com".into())
+        .expect("remote import");
+    let tracked_keys = Arc::clone(&fixture.tracked_keys);
+    let server = server(
+        &fixture.store,
+        &fixture.machine,
+        Arc::new(fixture.keystore),
+        Arc::clone(&fixture.remote) as Arc<dyn RemoteKeyManager>,
+    );
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let tracked_keys = Arc::clone(&tracked_keys);
+        move || {
+            let _keys = tracked_keys.lock();
+            held_tx.send(()).expect("the test holds the receiver");
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        }
+    });
+    held_rx.recv_timeout(HANG_GUARD).expect("the holder took TrackedKeys");
+    let before = tracked_keys.contended();
+    let delete = json!({ "pubkeys": [pubkey_hex(pk)] });
+    let deleted = tokio::spawn(send(server.router(), "DELETE", "/eth/v1/remotekeys", delete));
+    tokio::task::spawn_blocking({
+        let tracked_keys = Arc::clone(&tracked_keys);
+        move || tracked_keys.wait_until_contended(before)
+    })
+    .await
+    .expect("the DELETE waits for TrackedKeys");
+
+    let lifecycle = server.doppelganger_lifecycle();
+    tokio::spawn(async move {
+        let other = SecretKey::generate().public_key().to_bytes();
+        lifecycle.on_import(other, ImportKind::Remote).expect("on_import");
+        lifecycle.cancel_enable_on_disable(&other);
+        let _ = done_tx.send(());
+    })
+    .await
+    .expect("state_lock users");
+    let done_first = tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
+        .await
+        .expect("holder join");
+
+    assert!(done_first, "a state_lock user waited for a DELETE that waits for TrackedKeys");
+    assert_eq!(deleted.await.expect("delete join")["status"], "deleted");
+    assert!(!fixture.composite.has_remote_key(&pk));
+}
+
+/// #1187: the remote DELETE handler runs its teardown before the adapter
+/// releases `TrackedKeys`. A key-set writer that starts in the teardown's
+/// `cancel_monitoring` waits for it, so an import cannot land between the
+/// removal and the teardown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_set_writer_that_starts_in_the_remote_delete_teardown_waits_for_it() {
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = remote_and_keystore_fixture();
+    let pk = SecretKey::generate().public_key().to_bytes();
+    fixture.remote.import_remote_key(pk, "https://signer.example.com".into()).expect("import");
+    let monitor = Arc::new(ForwardWindowMonitor::new(Arc::clone(&fixture.machine), Arc::new(|| 5)));
+    let returned_in_teardown = Arc::new(parking_lot::Mutex::new(None));
+    monitor.pause_once_before_cancel({
+        let tracked_keys = Arc::clone(&fixture.tracked_keys);
+        let returned_in_teardown = Arc::clone(&returned_in_teardown);
+        move || {
+            let before = tracked_keys.contended();
+            let returned = Arc::new(AtomicBool::new(false));
+            let writer = std::thread::spawn({
+                let (tracked_keys, returned) = (Arc::clone(&tracked_keys), Arc::clone(&returned));
+                move || {
+                    drop(tracked_keys.lock());
+                    returned.store(true, Ordering::SeqCst);
+                }
+            });
+            wait_until_blocked_or_returned(&tracked_keys, before, &returned);
+            *returned_in_teardown.lock() = Some((returned.load(Ordering::SeqCst), writer));
+        }
+    });
+    let server = server_with_monitor(
+        &fixture.store,
+        monitor,
+        Arc::new(fixture.keystore),
+        Arc::clone(&fixture.remote) as Arc<dyn RemoteKeyManager>,
+    );
+
+    let delete = json!({ "pubkeys": [pubkey_hex(pk)] });
+    let deleted = send(server.router(), "DELETE", "/eth/v1/remotekeys", delete).await;
+
+    assert_eq!(deleted["status"], "deleted");
+    let (returned, writer) =
+        returned_in_teardown.lock().take().expect("the teardown ran its cancel");
+    writer.join().expect("writer thread");
+    assert!(!returned, "a key-set writer ran inside the remote DELETE teardown");
 }

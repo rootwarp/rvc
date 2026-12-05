@@ -403,7 +403,7 @@ async fn test_spawn_keymanager_api_returns_a_joinable_handle() {
     );
 }
 
-/// The monitor `build_keymanager_api` returns skips a late cancel while a key
+/// The monitor `build_keymanager_api` returns skips a DELETE cancel while a key
 /// backend holds the key, and cancels once none does.
 #[test]
 fn built_monitor_skips_cancel_while_a_backend_holds_the_key() {
@@ -451,10 +451,11 @@ fn built_monitor_skips_cancel_while_a_backend_holds_the_key() {
     );
 }
 
-/// The built monitor's late DELETE cancel waits for `deps.tracked_keys`, the
-/// lock a secret-provider admit holds, before its backing check.
+/// #1187: the built monitor's cancel does not take `deps.tracked_keys`. It
+/// runs under `state_lock` in a DELETE teardown that already holds that lock,
+/// and no `state_lock` holder may wait for `TrackedKeys`.
 #[test]
-fn built_monitor_cancels_under_deps_tracked_keys() {
+fn built_monitor_cancel_does_not_wait_for_deps_tracked_keys() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let dir = TempDir::new().unwrap();
@@ -485,7 +486,7 @@ fn built_monitor_cancels_under_deps_tracked_keys() {
     drop(key_set);
     cancel.join().expect("cancel thread");
 
-    assert!(!returned_under_lock, "the late cancel ran while deps.tracked_keys was held");
+    assert!(returned_under_lock, "the cancel waited for deps.tracked_keys");
     assert_eq!(machine.status(&public), doppelganger::ForwardWindowStatus::Unmonitored);
 }
 

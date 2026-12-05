@@ -307,7 +307,7 @@ impl Harness {
     async fn after_state_lock(&self) {
         let doppelganger = Arc::clone(&self.state.doppelganger);
         tokio::task::spawn_blocking(move || {
-            doppelganger.on_delete(&test_pubkey(99), ImportKind::Local, || (ConfigTouch::Skip, ()))
+            doppelganger.finish_delete(&test_pubkey(99), ImportKind::Local, ConfigTouch::Skip)
         })
         .await
         .expect("state_lock wait");
@@ -423,11 +423,11 @@ async fn keystore_delete_result_and_export_are_unchanged() {
     );
 }
 
-/// A client disconnect drops the handler while the delete waits. `on_delete`
-/// runs to its end in the blocking task, and the in-flight DELETE count drops
+/// A client disconnect drops the handler while the delete waits. The delete
+/// and its `finish_delete` run to their end in the blocking task, and the in-flight DELETE count drops
 /// only after it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_dropped_keystore_delete_still_finishes_on_delete() {
+async fn a_dropped_keystore_delete_still_finishes_its_teardown() {
     let h = Harness::new(Setup::waiting_in(Wait::Delete));
 
     let delete = h.delete();

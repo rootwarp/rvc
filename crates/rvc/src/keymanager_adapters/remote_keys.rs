@@ -23,15 +23,18 @@ use super::notifier::{pubkey_hex, KeyChangeNotifier};
 ///
 /// # Lock order
 ///
-/// `state_lock` (DELETE only) → [`TrackedKeys`] → `remote_keys` → one of the
-/// composite maps, the forward-window machine or `PubkeyMap`, each taken
-/// alone. The keystore adapter's DELETE uses the same order. Import and
-/// delete hold `tracked_keys` for the whole section, so the cross-backend
-/// duplicate check and the insert cannot interleave with a keystore import or
-/// a secret-provider admit, and a DELETE's window cancel cannot land after a
-/// re-import's fresh window. DELETE cancels the window before the key leaves
-/// `PubkeyMap`, so an admit that sees the key gone registers after that
-/// cancel.
+/// [`TrackedKeys`] → `remote_keys` → one of the composite maps, the
+/// forward-window machine or `PubkeyMap`, each taken alone. A DELETE releases
+/// `remote_keys` and then, still under [`TrackedKeys`], runs its teardown,
+/// which takes the doppelganger `state_lock`. An import's `on_import` reads
+/// `remote_keys` under `state_lock`, so `remote_keys` is never held while
+/// `state_lock` is taken. The keystore adapter's DELETE uses the same order.
+/// Import and delete hold `tracked_keys` for the whole section, so the
+/// cross-backend duplicate check and the insert cannot interleave with a
+/// keystore import or a secret-provider admit, and a DELETE's window cancel
+/// cannot land after a re-import's fresh window. DELETE cancels the window
+/// before the key leaves `PubkeyMap`, so an admit that sees the key gone
+/// registers after that cancel.
 pub struct RemoteKeyManagerAdapter {
     composite_signer: Arc<CompositeSigner>,
     /// Keymanager-imported remote keys and their URLs. Changed only while
@@ -201,7 +204,32 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
     }
 
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
-        let _key_set = self.tracked_keys.lock();
+        self.delete_remote_key_then(pubkey, &mut |_| {})
+    }
+
+    /// Remove the key, then run `teardown` with the result, under `tracked_keys`.
+    ///
+    /// `remote_keys` is released before `teardown`. See the lock order of
+    /// [`RemoteKeyManagerAdapter`].
+    fn delete_remote_key_then(
+        &self,
+        pubkey: &Pubkey,
+        teardown: &mut dyn FnMut(&Result<bool, DeleteRemoteKeyError>),
+    ) -> Result<bool, DeleteRemoteKeyError> {
+        let key_set = self.tracked_keys.lock();
+        let result = self.delete_under_key_set(pubkey);
+        // Still under `tracked_keys`: an import cannot land between the
+        // removal and the teardown.
+        teardown(&result);
+        drop(key_set);
+        result
+    }
+}
+
+impl RemoteKeyManagerAdapter {
+    /// The removal of [`RemoteKeyManager::delete_remote_key_then`]. The caller
+    /// holds `tracked_keys`.
+    fn delete_under_key_set(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
         let mut keys = self.remote_keys.lock();
         if let Some(pos) = keys.iter().position(|(pk, _)| pk == pubkey) {
             #[cfg(test)]
