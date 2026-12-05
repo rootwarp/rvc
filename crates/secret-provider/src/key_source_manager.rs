@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crypto::{KeyManager, Keystore, KeystoreError, SecretKey};
+use crypto::{KeyManager, Keypair, Keystore, KeystoreError, SecretKey};
 use eth_types::canonical::pubkey_hex::parse_pubkey_hex;
 use observability::logging::TruncatedPubkey;
 use tokio::sync::OwnedSemaphorePermit;
@@ -40,6 +40,7 @@ pub(crate) trait DecryptProbe: Send + Sync {
     fn fetch_queued(&self, _delta: isize) {}
     fn queued(&self, _delta: isize) {}
     fn before_convert(&self) {}
+    fn before_derive(&self) {}
 }
 
 /// A semaphore size in `1..=Semaphore::MAX_PERMITS`. `Semaphore::new` panics above that limit.
@@ -138,8 +139,9 @@ pub struct ProviderFetchResult {
     /// Successfully converted keys that passed the post-fetch denylist check.
     ///
     /// The `String` is the provider secret id. Callers that do not cache ids
-    /// ignore it. The vec does not include denylisted or failed ids.
-    pub keys: Vec<(String, SecretKey)>,
+    /// ignore it. The vec does not include denylisted or failed ids. Each pubkey
+    /// was derived on the blocking pool, so callers do not derive it again.
+    pub keys: Vec<(String, Keypair)>,
     /// Ids the post-fetch denylist check skipped, with the pubkey only.
     ///
     /// No [`SecretKey`], keystore JSON, or password is retained. List-time hex
@@ -148,9 +150,9 @@ pub struct ProviderFetchResult {
 }
 
 enum FetchOutcome {
-    /// `convert_key_material` finished on a blocking thread, or no decrypt permit
-    /// was available for it.
-    Converted(Result<SecretKey, SecretProviderError>),
+    /// `convert_key_material` and the pubkey derivation finished on a blocking
+    /// thread, or no decrypt permit was available for them.
+    Converted(Result<Keypair, SecretProviderError>),
     Error(SecretProviderError),
     Timeout,
     /// `spawn_blocking` panicked or was cancelled. Same skip path as a `JoinSet` panic.
@@ -181,7 +183,8 @@ pub fn record_list_keys_failure(provider_name: &str, err: &SecretProviderError, 
 /// `list_keys` so list latency is included).
 /// `concurrency` caps in-flight `fetch_key` tasks (minimum 1).
 /// `decrypt_limiter` caps conversions. The fetch permit is dropped before that
-/// wait, and `convert_key_material` runs inside `spawn_blocking`.
+/// wait, and `convert_key_material` and the pubkey derivation run inside
+/// `spawn_blocking`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_provider_keys(
     provider: Arc<dyn SecretProvider>,
@@ -273,8 +276,8 @@ pub(crate) async fn fetch_provider_keys(
         };
 
         match outcome {
-            FetchOutcome::Converted(Ok(secret_key)) => {
-                let pubkey_bytes = secret_key.public_key().to_bytes();
+            FetchOutcome::Converted(Ok(keypair)) => {
+                let pubkey_bytes = keypair.pubkey_bytes();
                 if listed_pubkeys.get(entry_id.as_str()).is_some_and(|pk| *pk != pubkey_bytes) {
                     warn!(
                         key_id = %entry_id,
@@ -290,12 +293,12 @@ pub(crate) async fn fetch_provider_keys(
                         "Skipping denylisted secret-provider key"
                     );
                     skipped += 1;
-                    // Pubkey only. `secret_key` drops here and zeroizes.
+                    // Pubkey only. `keypair` drops here and zeroizes.
                     denied.push((entry_id, pubkey_bytes));
                     continue;
                 }
                 loaded += 1;
-                keys.push((entry_id, secret_key));
+                keys.push((entry_id, keypair));
             }
             FetchOutcome::Converted(Err(e)) => {
                 warn!(
@@ -387,7 +390,8 @@ fn record_task_failure(
     errors.push(format!("task {task_id} {kind}"));
 }
 
-/// Acquire a decrypt permit, then run [`convert_key_material`] on the blocking pool.
+/// Acquire a decrypt permit, then run [`convert_key_material`] and derive the
+/// pubkey on the blocking pool.
 ///
 /// The permit is moved into the closure (`let _permit = permit`) and drops when
 /// the body returns or unwinds. The fetch permit is already gone. The closure
@@ -422,7 +426,12 @@ async fn convert_with_decrypt_permit(
             if let Some(probe) = probe.as_ref() {
                 probe.before_convert();
             }
-            convert_key_material(&id, material)
+            let converted = convert_key_material(&id, material);
+            #[cfg(test)]
+            if let (Ok(_), Some(probe)) = (&converted, probe.as_ref()) {
+                probe.before_derive();
+            }
+            converted.map(Keypair::from_secret_key)
         })
     })
     .await;
@@ -592,14 +601,14 @@ impl KeySourceManager {
             )
             .await;
 
-            for (_id, secret_key) in fetch.keys {
-                let pubkey_hex = format!("0x{}", hex::encode(secret_key.public_key().to_bytes()));
+            for (_id, keypair) in fetch.keys {
+                let pubkey_hex = format!("0x{}", hex::encode(keypair.pubkey_bytes()));
                 info!(
                     pubkey = %TruncatedPubkey::new(&pubkey_hex),
                     source = %provider_name,
                     "New key discovered"
                 );
-                key_manager.insert(secret_key);
+                key_manager.insert_keypair(keypair);
             }
 
             summary.per_provider.push(ProviderSummary {
@@ -2375,5 +2384,264 @@ mod tests {
             .map(|event| event.span.clone())
             .collect();
         assert_eq!(probe_spans, [fetch_span], "the caller's capture sees the blocking thread");
+    }
+
+    /// Parks each pubkey derivation that runs off the runtime thread until the
+    /// gate opens. A derivation on the runtime thread is recorded and not parked,
+    /// so a derivation moved back onto the runtime lets the load finish first.
+    struct DeriveProbe {
+        runtime_thread: ThreadId,
+        parked: tokio::sync::watch::Sender<usize>,
+        gate: Arc<(StdMutex<bool>, Condvar)>,
+        threads: Arc<StdMutex<Vec<ThreadId>>>,
+    }
+
+    impl DecryptProbe for DeriveProbe {
+        fn before_derive(&self) {
+            let thread = std::thread::current().id();
+            self.threads.lock().unwrap_or_else(|err| err.into_inner()).push(thread);
+            if thread == self.runtime_thread {
+                return;
+            }
+            self.parked.send_modify(|parked| *parked += 1);
+            let (lock, cv) = &*self.gate;
+            let mut open = lock.lock().unwrap_or_else(|err| err.into_inner());
+            while !*open {
+                open = cv.wait(open).unwrap_or_else(|err| err.into_inner());
+            }
+        }
+    }
+
+    struct DeriveHarness {
+        probe: Arc<DeriveProbe>,
+        parked: tokio::sync::watch::Receiver<usize>,
+        guard: GateGuard,
+        threads: Arc<StdMutex<Vec<ThreadId>>>,
+    }
+
+    fn derive_harness() -> DeriveHarness {
+        let (tx, parked) = tokio::sync::watch::channel(0);
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        let threads = Arc::new(StdMutex::new(Vec::new()));
+        let probe = Arc::new(DeriveProbe {
+            runtime_thread: std::thread::current().id(),
+            parked: tx,
+            gate: Arc::clone(&gate),
+            threads: Arc::clone(&threads),
+        });
+        DeriveHarness { probe, parked, guard: GateGuard { gate }, threads }
+    }
+
+    /// Wait until `work` parks a pubkey derivation off the runtime, then show
+    /// that a sibling task still runs. Opens the gate and returns the output.
+    async fn sibling_runs_during_derivation<F: std::future::Future>(
+        work: F,
+        mut parked: tokio::sync::watch::Receiver<usize>,
+        guard: GateGuard,
+    ) -> F::Output {
+        tokio::pin!(work);
+        tokio::select! {
+            _ = parked.wait_for(|parked| *parked >= 1) => {}
+            _ = work.as_mut() => panic!("the work ended before a pubkey derivation parked off the runtime"),
+        }
+        let progressed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&progressed);
+        tokio::spawn(async move { flag.store(true, Ordering::SeqCst) })
+            .await
+            .expect("sibling joins");
+        assert!(progressed.load(Ordering::SeqCst), "a sibling task runs during the derivation");
+        assert_eq!(*parked.borrow(), 1, "the derivation is still parked");
+        drop(guard);
+        work.await
+    }
+
+    fn assert_derived_off_runtime(threads: &StdMutex<Vec<ThreadId>>, runtime: ThreadId) {
+        let threads = threads.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(threads.len(), 1, "one derivation for one key");
+        assert_ne!(threads[0], runtime, "the pubkey is derived off the runtime thread");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn load_all_derives_the_pubkey_off_the_runtime() {
+        let runtime_thread = std::thread::current().id();
+        let DeriveHarness { probe, parked, guard, threads } = derive_harness();
+        let sk = SecretKey::generate();
+        let pk = sk.public_key().to_bytes();
+        let ksm = cap_manager("slow-derive", vec![make_raw_key_entry("only", &sk)])
+            .with_decrypt_probe(probe);
+        let mut km = KeyManager::new();
+
+        let load = sibling_runs_during_derivation(ksm.load_all(&mut km), parked, guard);
+        let summary = tokio::time::timeout(CAP_HANG, load)
+            .await
+            .unwrap_or_else(|_| panic!("derive harness hang guard"))
+            .expect("load");
+
+        assert_eq!(summary.per_provider[0].loaded, 1);
+        assert_eq!(km.len(), 1);
+        assert!(km.contains(&pk));
+        assert_derived_off_runtime(&threads, runtime_thread);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_derives_the_pubkey_off_the_runtime() {
+        let runtime_thread = std::thread::current().id();
+        let DeriveHarness { probe, parked, guard, threads } = derive_harness();
+        let sk = SecretKey::generate();
+        let pk = sk.public_key().to_bytes();
+        let provider: Arc<dyn SecretProvider> = Arc::new(MockSecretProvider {
+            name: "slow-derive-refresh".to_string(),
+            keys: vec![make_raw_key_entry("only", &sk)],
+            list_error: None,
+        });
+        let mut service = crate::RefreshService::new(
+            vec![provider],
+            HashSet::new(),
+            Duration::from_secs(60),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .with_decrypt_limiter(DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(probe));
+
+        let refresh = sibling_runs_during_derivation(service.refresh(), parked, guard);
+        let new_keys = tokio::time::timeout(CAP_HANG, refresh)
+            .await
+            .unwrap_or_else(|_| panic!("derive harness hang guard"));
+
+        assert_eq!(new_keys.len(), 1);
+        assert_eq!(new_keys[0].public_key().to_bytes(), pk);
+        assert_derived_off_runtime(&threads, runtime_thread);
+    }
+
+    /// The non-test code of `file`, without comment lines.
+    fn production_code(file: &str, test_start: &str) -> Vec<&'static str> {
+        let source: &'static str = match file {
+            "key_source_manager.rs" => include_str!("key_source_manager.rs"),
+            "refresh.rs" => include_str!("refresh.rs"),
+            other => panic!("unknown source {other}"),
+        };
+        let (production, _tests) = source.split_once(test_start).expect("test module marker");
+        production.lines().filter(|line| !line.trim_start().starts_with("//")).collect()
+    }
+
+    #[test]
+    fn the_pipeline_derives_each_pubkey_once_in_the_blocking_conversion() {
+        let ksm = production_code(
+            "key_source_manager.rs",
+            "#[cfg(any(test, feature = \"test-utils\"))]\npub mod mock",
+        );
+        let refresh = production_code("refresh.rs", "#[cfg(test)]\nmod tests");
+        let all: Vec<&str> = ksm.iter().chain(refresh.iter()).copied().collect();
+
+        let rederive: Vec<&&str> = all
+            .iter()
+            .filter(|line| line.contains(".public_key()") || line.contains("key_manager.insert("))
+            .collect();
+        assert!(rederive.is_empty(), "async code derives a pubkey again: {rederive:?}");
+
+        let derive: Vec<&&str> =
+            all.iter().filter(|line| line.contains("Keypair::from_secret_key")).collect();
+        assert_eq!(derive.len(), 1, "one derivation site: {derive:?}");
+        if let Err(reason) = derivation_inside_blocking_call(&ksm.join("\n")) {
+            panic!("the pubkey is not derived inside the spawn_blocking closure: {reason}");
+        }
+    }
+
+    const DERIVE: &str = "Keypair::from_secret_key";
+
+    /// The byte range of the argument of the one `spawn_blocking(` call in
+    /// `code`, from its `(` to the matching `)`. Parentheses in string literals
+    /// do not count. A method chained after the call, for example a `.map`
+    /// after its `.await`, is outside the range.
+    fn blocking_call_argument(code: &str) -> Result<std::ops::Range<usize>, String> {
+        const CALL: &str = "spawn_blocking(";
+        let calls: Vec<usize> = code.match_indices(CALL).map(|(at, _)| at).collect();
+        let [call] = calls[..] else {
+            return Err(format!("expected one {CALL} call, found {}", calls.len()));
+        };
+        let open = call + CALL.len();
+        let mut depth = 1usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in code[open..].char_indices() {
+            if in_string {
+                match (escaped, ch) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(open..open + offset);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(format!("no closing parenthesis for {CALL}"))
+    }
+
+    /// `Ok` when `code` derives a pubkey at exactly one place, and that place is
+    /// in the argument of its `spawn_blocking` call.
+    fn derivation_inside_blocking_call(code: &str) -> Result<(), String> {
+        let sites: Vec<usize> = code.match_indices(DERIVE).map(|(at, _)| at).collect();
+        let [site] = sites[..] else {
+            return Err(format!("expected one {DERIVE}, found {}", sites.len()));
+        };
+        let argument = blocking_call_argument(code)?;
+        if argument.contains(&site) {
+            Ok(())
+        } else {
+            Err(format!("{DERIVE} at byte {site} is outside the closure at {argument:?}"))
+        }
+    }
+
+    #[test]
+    fn the_derivation_guard_rejects_a_derivation_after_the_blocking_call() {
+        let inside = r#"
+            let joined = tokio::task::spawn_blocking(move || {
+                tracing::info!("a ) in a string");
+                let converted = convert_key_material(&id, material);
+                converted.map(Keypair::from_secret_key)
+            })
+            .await;
+            let summary = load.await;
+        "#;
+        assert_eq!(derivation_inside_blocking_call(inside), Ok(()));
+
+        let chained_after_await = r#"
+            let joined = tokio::task::spawn_blocking(move || {
+                convert_key_material(&id, material)
+            })
+            .await
+            .map(|result| result.map(Keypair::from_secret_key));
+            let summary = load.await;
+        "#;
+        assert!(derivation_inside_blocking_call(chained_after_await).is_err());
+
+        let expression_closure_then_match = r#"
+            let joined =
+                tokio::task::spawn_blocking(move || convert_key_material(&id, material)).await;
+            match joined {
+                Ok(result) => FetchOutcome::Converted(result.map(Keypair::from_secret_key)),
+                Err(err) => FetchOutcome::TaskPanic(err),
+            }
+        "#;
+        assert!(derivation_inside_blocking_call(expression_closure_then_match).is_err());
+
+        let derived_twice = r#"
+            let joined = tokio::task::spawn_blocking(move || {
+                convert_key_material(&id, material).map(Keypair::from_secret_key)
+            })
+            .await
+            .map(|result| result.map(|kp| Keypair::from_secret_key(kp.into_secret_key())));
+        "#;
+        assert!(derivation_inside_blocking_call(derived_twice).is_err());
     }
 }

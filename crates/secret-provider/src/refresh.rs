@@ -13,7 +13,7 @@ use crate::key_source_manager::{
 use crate::metrics::RVC_SECRET_PROVIDER_KEYS_LOADED;
 use crate::SecretKeyEntry;
 use crate::SecretProvider;
-use crypto::SecretKey;
+use crypto::{Keypair, SecretKey};
 
 /// Predicate: return `true` if a pubkey must not be loaded (Keymanager DELETE denylist).
 pub type DenylistCheck = Arc<dyn Fn(&[u8; 48]) -> bool + Send + Sync>;
@@ -111,6 +111,11 @@ impl RefreshService {
     /// earlier providers' marks, and their keys are not returned. [`Self::run`]
     /// never drops a refresh before it ends.
     pub async fn refresh(&mut self) -> Vec<SecretKey> {
+        self.refresh_keypairs().await.into_iter().map(Keypair::into_secret_key).collect()
+    }
+
+    /// [`Self::refresh`], with the pubkey that the blocking conversion derived.
+    async fn refresh_keypairs(&mut self) -> Vec<Keypair> {
         let start = Instant::now();
         let mut new_keys = Vec::new();
 
@@ -183,10 +188,10 @@ impl RefreshService {
             };
 
             let mut admitted_this_provider = 0usize;
-            for (id, sk) in fetch.keys {
-                let pubkey = sk.public_key().to_bytes();
+            for (id, keypair) in fetch.keys {
+                let pubkey = keypair.pubkey_bytes();
                 // Cache before the known-pubkey drop so an opaque id whose key is
-                // already loaded is not fetched again. `sk` still drops (and zeroizes)
+                // already loaded is not fetched again. `keypair` still drops (and zeroizes)
                 // on the continue below. Denylist was applied inside fetch_provider_keys.
                 let entry = cached_id(&id, pubkey);
                 self.known_ids.insert((slot, id), entry);
@@ -202,7 +207,7 @@ impl RefreshService {
                 );
 
                 self.known_pubkeys.insert(pubkey);
-                new_keys.push(sk);
+                new_keys.push(keypair);
                 admitted_this_provider += 1;
             }
             for (id, pubkey) in fetch.denied {
@@ -276,10 +281,10 @@ impl RefreshService {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(self.interval) => {
-                    let new_keys = self.refresh().await;
-                    for sk in new_keys {
-                        let pubkey = sk.public_key().to_bytes();
-                        if !offer_key(&on_new_key, sk).await {
+                    let new_keys = self.refresh_keypairs().await;
+                    for keypair in new_keys {
+                        let pubkey = keypair.pubkey_bytes();
+                        if !offer_key(&on_new_key, keypair.into_secret_key()).await {
                             self.forget_rejected_pubkey(&pubkey);
                         }
                     }

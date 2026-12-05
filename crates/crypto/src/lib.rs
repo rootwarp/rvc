@@ -47,7 +47,7 @@ pub mod typed_signer;
 mod voluntary_exit_signing;
 
 pub use bls::{
-    PublicKey, SecretKey, Signature, PUBLIC_KEY_BYTES_LEN, SECRET_KEY_BYTES_LEN,
+    Keypair, PublicKey, SecretKey, Signature, PUBLIC_KEY_BYTES_LEN, SECRET_KEY_BYTES_LEN,
     SIGNATURE_BYTES_LEN,
 };
 pub use composite_signer::CompositeSigner;

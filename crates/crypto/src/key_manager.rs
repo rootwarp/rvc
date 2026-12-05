@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{debug, info, warn};
 
-use super::bls::{PublicKey, SecretKey, PUBLIC_KEY_BYTES_LEN};
+use super::bls::{Keypair, PublicKey, SecretKey, PUBLIC_KEY_BYTES_LEN};
 use super::error::{KeyManagerError, KeystoreError};
 use super::keystore::Keystore;
 use observability::logging::TruncatedPubkey;
@@ -454,12 +454,18 @@ impl KeyManager {
     /// at runtime. If a key with the same public key already exists, it is overwritten
     /// and a warning is logged.
     pub fn insert(&mut self, secret_key: SecretKey) {
-        let pubkey = secret_key.public_key();
-        let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
-        if self.keys.contains_key(&pubkey.to_bytes()) {
+        self.insert_keypair(Keypair::from_secret_key(secret_key));
+    }
+
+    /// Inserts a key whose public key is already derived, so this call does no
+    /// scalar multiplication. Same overwrite rule as [`Self::insert`].
+    pub fn insert_keypair(&mut self, keypair: Keypair) {
+        let pubkey = keypair.pubkey_bytes();
+        if self.keys.contains_key(&pubkey) {
+            let pubkey_hex = format!("0x{}", hex::encode(pubkey));
             warn!(pubkey = %TruncatedPubkey::new(&pubkey_hex), "Inserting key with duplicate public key, overwriting");
         }
-        self.keys.insert(pubkey.to_bytes(), secret_key);
+        self.keys.insert(pubkey, keypair.into_secret_key());
     }
 
     /// Removes a secret key by public key bytes.
@@ -945,6 +951,36 @@ mod tests {
         manager.insert(sk_clone);
 
         // Should still be 1 (overwrite, not append)
+        assert_eq!(manager.len(), 1);
+        assert!(manager.get_secret_key(&pubkey).is_some());
+    }
+
+    #[test]
+    fn test_insert_keypair_indexes_by_the_derived_pubkey() {
+        let mut manager = KeyManager::new();
+        let sk = SecretKey::generate();
+        let pubkey = sk.public_key();
+        let sk_bytes = sk.to_bytes();
+
+        manager.insert_keypair(Keypair::from_secret_key(sk));
+
+        assert_eq!(manager.len(), 1);
+        assert!(manager.contains(&pubkey.to_bytes()));
+        let stored = manager.get_secret_key(&pubkey).expect("stored under its pubkey");
+        assert_eq!(stored.to_bytes(), sk_bytes);
+    }
+
+    #[test]
+    fn test_insert_keypair_overwrites_a_duplicate_pubkey() {
+        let mut manager = KeyManager::new();
+        let sk = SecretKey::generate();
+        let pubkey = sk.public_key();
+        let sk_bytes = sk.to_bytes();
+        manager.insert(sk);
+
+        let again = SecretKey::from_bytes(&sk_bytes).expect("valid bytes");
+        manager.insert_keypair(Keypair::from_secret_key(again));
+
         assert_eq!(manager.len(), 1);
         assert!(manager.get_secret_key(&pubkey).is_some());
     }

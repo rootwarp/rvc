@@ -103,6 +103,53 @@ impl fmt::Debug for SecretKey {
     }
 }
 
+/// A [`SecretKey`] and the compressed bytes of its public key.
+///
+/// [`Self::from_secret_key`] derives the public key, so the two always match.
+/// Derive it where blocking work is allowed, and give the pair to async code
+/// that must not do the scalar multiplication.
+///
+/// # Examples
+///
+/// ```
+/// use rvc_crypto::{Keypair, SecretKey};
+///
+/// let sk = SecretKey::generate();
+/// let pubkey = sk.public_key().to_bytes();
+/// let keypair = Keypair::from_secret_key(sk);
+/// assert_eq!(keypair.pubkey_bytes(), pubkey);
+/// ```
+pub struct Keypair {
+    secret_key: SecretKey,
+    pubkey: [u8; PUBLIC_KEY_BYTES_LEN],
+}
+
+impl Keypair {
+    /// Derive the public key of `secret_key`. This does one scalar multiplication.
+    pub fn from_secret_key(secret_key: SecretKey) -> Self {
+        let pubkey = secret_key.public_key().to_bytes();
+        Self { secret_key, pubkey }
+    }
+
+    pub fn pubkey_bytes(&self) -> [u8; PUBLIC_KEY_BYTES_LEN] {
+        self.pubkey
+    }
+
+    pub fn secret_key(&self) -> &SecretKey {
+        &self.secret_key
+    }
+
+    pub fn into_secret_key(self) -> SecretKey {
+        self.secret_key
+    }
+}
+
+impl fmt::Debug for Keypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Keypair({:?}, 0x{})", self.secret_key, hex::encode(self.pubkey))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature(BlstSignature);
 
@@ -183,6 +230,35 @@ mod tests {
         let sk1 = SecretKey::generate();
         let sk2 = SecretKey::generate();
         assert_ne!(sk1.to_bytes(), sk2.to_bytes());
+    }
+
+    /// EIP-2335 test vector: the secret and the pubkey of its keystore examples.
+    const EIP2335_SECRET_HEX: &str =
+        "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+    const EIP2335_PUBKEY_HEX: &str =
+        "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07";
+
+    #[test]
+    fn test_keypair_carries_the_known_pubkey_of_its_secret() {
+        let secret = hex::decode(EIP2335_SECRET_HEX).expect("hex");
+        let sk = SecretKey::from_bytes(&secret).expect("valid secret");
+        let keypair = Keypair::from_secret_key(sk);
+
+        assert_eq!(hex::encode(keypair.pubkey_bytes()), EIP2335_PUBKEY_HEX);
+        assert_eq!(keypair.secret_key().public_key().to_bytes(), keypair.pubkey_bytes());
+        let sk = keypair.into_secret_key();
+        assert_eq!(hex::encode(sk.to_bytes()), EIP2335_SECRET_HEX);
+    }
+
+    #[test]
+    fn test_keypair_debug_redacts_the_secret() {
+        let secret = hex::decode(EIP2335_SECRET_HEX).expect("hex");
+        let keypair = Keypair::from_secret_key(SecretKey::from_bytes(&secret).expect("valid"));
+        let debug = format!("{keypair:?}");
+
+        assert!(!debug.contains(EIP2335_SECRET_HEX));
+        assert!(debug.contains("REDACTED"));
+        assert!(debug.contains(EIP2335_PUBKEY_HEX));
     }
 
     #[test]
