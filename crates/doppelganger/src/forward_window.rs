@@ -42,6 +42,22 @@ fn path_blocks_skip(path: &std::path::Path) -> bool {
     !matches!(marker_file::read_marker_file(path), MarkerFile::Absent)
 }
 
+/// Directory that holds `path`. A bare file name is in `.`.
+fn parent_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
+}
+
+/// Open the directory that holds `path` and fsync it.
+fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let dir = std::fs::File::open(parent_dir(path))?;
+    #[cfg(test)]
+    let dir = tests::DIR_HANDLE_SWAP.with(std::cell::RefCell::take).unwrap_or(dir);
+    dir.sync_all()
+}
+
 /// Any `is_live = true` for a pubkey wins. Order does not matter.
 fn or_fold_samples(samples: &[ValidatorLivenessData]) -> HashMap<&str, bool> {
     let mut response: HashMap<&str, bool> = HashMap::with_capacity(samples.len());
@@ -70,7 +86,8 @@ struct MachineStates {
     detected_latch: bool,
     /// Set with the latch. `register` does not Safe-skip while this is set.
     window_skip_blocked: bool,
-    /// Pubkeys registered while the force-window file was present.
+    /// Pubkeys that [`ForwardWindowMachine::register`] charged to the
+    /// force-window file.
     ///
     /// The file is one record for that whole set. A cancel drops a key from
     /// the set. The file is removed only when a window completes while the set
@@ -105,8 +122,8 @@ pub struct ForwardWindowMachine {
     /// Detection-marker path. Absent is the only status that allows a skip.
     /// A symlink, a directory, or an unreadable path blocks the skip.
     marker_path: Option<PathBuf>,
-    /// One-shot file from `clear-detection`. Blocks skip until a key finishes
-    /// a full window, then this process deletes it.
+    /// One-shot file from `clear-detection`. Blocks skip while it is present.
+    /// See [`Self::with_force_window_path`] for when this process deletes it.
     force_window_path: Option<PathBuf>,
     /// Set only after a detection write and its fsync returned `Ok` in this
     /// process. A rename also requires the directory fsync. Never inferred
@@ -243,9 +260,22 @@ impl ForwardWindowMachine {
     }
 
     /// Remember the one-shot force-window file. `register` will not skip while
-    /// it is present. The file is deleted only when a window completes, no key
-    /// registered while it was present is still in its window, and the latch
-    /// is clear. [`Self::cancel`] never deletes it.
+    /// it is present.
+    ///
+    /// [`Self::register`] charges each key that it registers while the file is
+    /// present. [`Self::register_for_import`] charges no key. The file is
+    /// deleted only when all of these are true:
+    /// - a window completes;
+    /// - at least one key was charged to the file;
+    /// - every key charged to it finished its window or was cancelled;
+    /// - the latch is clear.
+    ///
+    /// Any completed window counts, also the window of an uncharged import.
+    /// Thus, after a cancel empties the charged set, an import can complete
+    /// the window that deletes the file while another import is still
+    /// `Pending`. A completed window is longer than the restart-skip recency
+    /// bound, so the history of that import from before the clear cannot
+    /// cause a skip at the next boot. [`Self::cancel`] never deletes the file.
     pub fn with_force_window_path(mut self, path: PathBuf) -> Self {
         self.force_window_path = Some(path);
         self
@@ -271,16 +301,25 @@ impl ForwardWindowMachine {
     /// empty, and the latch is clear. [`Self::cancel`] never calls it.
     ///
     /// A failed delete leaves the file, so the next boot still withholds skip.
+    /// A failed sync of the directory after the delete is logged. A crash can
+    /// then bring the file back, which costs one more forced window.
+    ///
+    /// The caller decides under the states lock and calls this after it
+    /// releases the lock. Only boot registers charged keys, so no `register`
+    /// can run between the decision and the delete.
     fn consume_force_window(&self) {
         let Some(path) = &self.force_window_path else {
             return;
         };
         match std::fs::remove_file(path) {
             Ok(()) => {
-                if let Some(parent) = path.parent() {
-                    if let Ok(dir) = std::fs::File::open(parent) {
-                        let _ = dir.sync_all();
-                    }
+                if let Err(err) = sync_parent_dir(path) {
+                    tracing::warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "failed to sync the directory of the doppelganger force-window file; \
+                         a crash can restore the file and force one more window"
+                    );
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -332,6 +371,14 @@ impl ForwardWindowMachine {
     /// transitions straight to `Safe` without waiting for the full window.
     /// A stale attestation (outside the window) does NOT trigger the skip.
     /// Uses [`crate::should_skip_restart_monitoring`].
+    ///
+    /// # Boot only
+    ///
+    /// Call this only at boot, before the liveness loop starts. It reads the
+    /// marker and force-window paths before it takes the states lock, and a
+    /// completed window deletes the force-window file after it releases that
+    /// lock. A `register` that runs concurrently with a tick can act on a
+    /// stale read. Keys added after boot use [`Self::register_for_import`].
     pub fn register(&self, pubkey: &crypto::PublicKey, current_epoch: Epoch) {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let force_blocks = self.force_window_path.as_deref().is_some_and(path_blocks_skip);
@@ -407,6 +454,9 @@ impl ForwardWindowMachine {
     /// does not count and does not detect.
     ///
     /// Idempotent: existing non-`Unmonitored` state is left unchanged.
+    ///
+    /// The key is not charged to the force-window file. See
+    /// [`Self::with_force_window_path`].
     pub fn register_for_import(&self, pubkey: &crypto::PublicKey, current_epoch: Epoch) {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let mut states = self.states.lock();
@@ -756,7 +806,9 @@ impl ForwardWindowMachine {
     /// does not open a new window (FU-A2a).
     ///
     /// The key also leaves the force-window set, but a cancel never releases the
-    /// forced window: the file stays until a window completes.
+    /// forced window. The file stays until a window completes while the forced
+    /// set is empty and the latch is clear. While the latch is set, the file
+    /// stays for the life of the process.
     pub fn cancel(&self, pubkey: &crypto::PublicKey) {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let mut states = self.states.lock();
@@ -837,6 +889,13 @@ impl SigningEnablement for ForwardWindowMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The next [`sync_parent_dir`] on this thread fsyncs this handle in
+        /// place of the directory that it opened.
+        pub(super) static DIR_HANDLE_SWAP: std::cell::RefCell<Option<std::fs::File>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     #[test]
     fn observe_liveness_is_gated_to_test_utils() {
@@ -1670,6 +1729,150 @@ mod tests {
         assert_eq!(machine.status(&key), ForwardWindowStatus::Detected);
         assert!(path.exists(), "a detected key does not consume the force file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two closed not-live ticks that finish a key registered at epoch 100.
+    fn finish_on_production_ticks(machine: &ForwardWindowMachine, key: &crypto::PublicKey) {
+        for current in [101, 102] {
+            let _ = machine.apply_liveness_tick(
+                &not_live_tick(key, current),
+                current,
+                crate::CLOSED_EPOCH_SLOT,
+            );
+        }
+        assert_eq!(machine.status(key), ForwardWindowStatus::Safe);
+    }
+
+    /// A cancel keeps the charge of the file. A forced sibling that finishes
+    /// later consumes it.
+    #[test]
+    fn a_forced_sibling_that_survives_a_cancel_consumes_the_file_when_it_finishes() {
+        let (dir, path) = force_paths();
+        let machine = force_machine(path.clone());
+        let deleted = pubkey();
+        let survivor = pubkey();
+        machine.register(&deleted, 100);
+        machine.register(&survivor, 100);
+        machine.cancel(&deleted);
+        finish_on_production_ticks(&machine, &survivor);
+        assert!(!path.exists(), "the window of the forced survivor consumes the force file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After the only forced key is cancelled, the next completed window
+    /// consumes the file, also when an uncharged import completes it.
+    #[test]
+    fn an_import_window_after_the_only_forced_key_is_cancelled_consumes_the_file() {
+        let (dir, path) = force_paths();
+        let machine = force_machine(path.clone());
+        let deleted = pubkey();
+        machine.register(&deleted, 100);
+        machine.cancel(&deleted);
+        let imported = pubkey();
+        machine.register_for_import(&imported, 99);
+        finish_on_production_ticks(&machine, &imported);
+        assert!(!path.exists(), "a completed window after the cancel consumes the force file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The production tick path: the first forced key to finish keeps the file
+    /// while a forced sibling is still in its window.
+    #[test]
+    fn a_production_tick_that_finishes_one_forced_key_keeps_the_file_for_its_sibling() {
+        let (dir, path) = force_paths();
+        let machine = force_machine(path.clone());
+        let first = pubkey();
+        let second = pubkey();
+        machine.register(&first, 100);
+        machine.register(&second, 100);
+        finish_on_production_ticks(&machine, &first);
+        assert_eq!(machine.status(&second), ForwardWindowStatus::Pending);
+        assert!(path.exists(), "a forced sibling still in its window keeps the force file");
+        assert_a_fresh_boot_does_not_skip(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delete that fails for a reason other than `NotFound` is logged, and
+    /// the entry stays, so the next boot still does not skip.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_failed_force_window_delete_is_logged_and_keeps_the_entry() {
+        let (dir, file) = force_paths();
+        std::fs::remove_file(&file).expect("remove the file");
+        std::fs::create_dir(&file).expect("a directory at the force path");
+        let machine = force_machine(file.clone());
+        let key = pubkey();
+        machine.register(&key, 100);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Pending);
+        finish_on_production_ticks(&machine, &key);
+        assert!(file.is_dir(), "a failed delete keeps the entry");
+        assert!(logs_contain("failed to remove the doppelganger force-window file"));
+        assert_a_fresh_boot_does_not_skip(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed open of the directory after the delete is logged. The delete
+    /// itself stands.
+    #[cfg(unix)]
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_failed_directory_open_after_the_force_window_delete_is_logged() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = force_paths();
+        let machine = force_machine(path.clone());
+        let key = pubkey();
+        machine.register(&key, 100);
+        // Write and search only: the delete works, the open of the directory fails.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+        let unreadable = std::fs::File::open(&dir).is_err();
+        if unreadable {
+            finish_on_production_ticks(&machine, &key);
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        if !unreadable {
+            eprintln!("skipped: this user can open a directory with mode 0300");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(!path.exists(), "the delete stands");
+        assert!(logs_contain("failed to sync the directory of the doppelganger force-window file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The directory opens, and its fsync fails: the error is logged and the
+    /// delete stands. A pipe opens, but its fsync fails.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_failed_directory_fsync_after_the_force_window_delete_is_logged() {
+        let (dir, path) = force_paths();
+        let machine = force_machine(path.clone());
+        let key = pubkey();
+        machine.register(&key, 100);
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let unsyncable = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+        let fsync_error = unsyncable.sync_all().expect_err("the fsync of a pipe must fail");
+        DIR_HANDLE_SWAP.with(|swap| swap.replace(Some(unsyncable)));
+        finish_on_production_ticks(&machine, &key);
+        assert!(
+            DIR_HANDLE_SWAP.with(|swap| swap.borrow().is_none()),
+            "the delete opened the directory"
+        );
+        assert!(!path.exists(), "the delete stands");
+        assert!(logs_contain("failed to sync the directory of the doppelganger force-window file"));
+        assert!(
+            logs_contain(&fsync_error.to_string()),
+            "the fsync error is logged, not an open error: {fsync_error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bare file name is in the current directory, as in `detection_marker`.
+    #[test]
+    fn the_directory_of_a_bare_force_window_name_is_the_current_directory() {
+        let bare = std::path::Path::new(".rvc.doppelganger_force_window");
+        assert_eq!(parent_dir(bare), std::path::Path::new("."));
+        assert_eq!(parent_dir(std::path::Path::new("/data/force")), std::path::Path::new("/data"));
+        sync_parent_dir(bare).expect("the current directory opens and syncs");
     }
 
     #[test]

@@ -237,6 +237,9 @@ impl DoppelgangerMonitor for ForwardWindowMonitor {
     }
 
     fn cancel_monitoring(&self, pubkey: &Pubkey) {
+        // The backing check and the cancel are not one step under the
+        // tracked-keys lock. An admission between them can leave the new key
+        // `Unmonitored` (fail-closed). Tracked in #1202.
         if self.backing.as_ref().is_some_and(|held| held(pubkey)) {
             info!(
                 pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),

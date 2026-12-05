@@ -55,8 +55,16 @@ use serde::{Deserialize, Serialize};
 pub const MARKER_FILENAME: &str = ".rvc.doppelganger_detected";
 
 /// One-shot file written by `clear-detection`. The next boot does not
-/// restart-skip while it is present. The machine deletes it only after every
-/// key registered while it was present has finished a full forward window.
+/// restart-skip while it is present.
+///
+/// Boot charges each key that it registers while the file is present, except
+/// a key with an unfinished import. That key is not charged: it runs its own
+/// full window, and its import sidecar stays until it is `Safe`, so the next
+/// boot also gives it a full window. The machine deletes the file when a
+/// forward window completes, at least one key was charged, every charged key
+/// finished its window or was deleted, and no detection occurred. Thus a
+/// charged key that finishes can delete the file while an unfinished import
+/// is still `Pending`. A boot that charges no key keeps the file.
 pub const FORCE_WINDOW_FILENAME: &str = ".rvc.doppelganger_force_window";
 
 const MARKER_VERSION: u32 = 1;
