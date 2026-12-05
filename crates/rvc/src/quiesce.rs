@@ -263,22 +263,33 @@ impl SigningQuiesceAdapter {
     /// it returns, so a later drain does not block an import. readmit can clear only an entry
     /// that was inserted before its own critical section.
     fn close_gate(&self, pubkey: &Pubkey) -> bool {
-        let _guard = self.tracked_keys.lock();
-        let present = match &self.membership {
-            Some(composite) => composite.has_local_key(pubkey),
-            None => true,
-        };
-        if present {
-            self.registry.insert(pubkey);
-        }
-        present
+        close_gate(&self.tracked_keys, self.membership.as_deref(), &self.registry, pubkey)
+    }
+
+    /// [`Self::close_gate`] on the blocking pool, so the wait for
+    /// `tracked_keys` does not hold an async worker. The gate closes also when
+    /// the caller is dropped during the wait. A panic in the task is resumed.
+    async fn close_gate_off_worker(&self, pubkey: &Pubkey) -> bool {
+        let tracked_keys = Arc::clone(&self.tracked_keys);
+        let membership = self.membership.clone();
+        let registry = Arc::clone(&self.registry);
+        let pubkey = *pubkey;
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| close_gate(&tracked_keys, membership.as_deref(), &registry, &pubkey))
+        })
+        .await
+        .unwrap_or_else(|e| match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(e) => panic!("quiesce gate task failed: {e}"),
+        })
     }
 }
 
-#[async_trait]
-impl SigningQuiesce for SigningQuiesceAdapter {
-    async fn quiesce(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
-        let inserted = self.close_gate(pubkey);
+impl SigningQuiesceAdapter {
+    /// Count an insert and run the test hook. Test builds only.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn after_close(&self, inserted: bool) {
         #[cfg(test)]
         if inserted {
             self.inserts.fetch_add(1, Ordering::SeqCst);
@@ -289,6 +300,40 @@ impl SigningQuiesce for SigningQuiesceAdapter {
         }
         #[cfg(not(test))]
         let _ = inserted;
+    }
+}
+
+fn close_gate(
+    tracked_keys: &TrackedKeys,
+    membership: Option<&CompositeSigner>,
+    registry: &QuiesceRegistry,
+    pubkey: &Pubkey,
+) -> bool {
+    let _guard = tracked_keys.lock();
+    let present = match membership {
+        Some(composite) => composite.has_local_key(pubkey),
+        None => true,
+    };
+    if present {
+        registry.insert(pubkey);
+    }
+    present
+}
+
+#[async_trait]
+impl SigningQuiesce for SigningQuiesceAdapter {
+    async fn quiesce(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
+        let inserted = self.close_gate_off_worker(pubkey).await;
+        self.after_close(inserted);
+        self.drain(pubkey, timeout).await
+    }
+
+    fn close(&self, pubkey: &Pubkey) {
+        let inserted = self.close_gate(pubkey);
+        self.after_close(inserted);
+    }
+
+    async fn drain(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
         let started = Instant::now();
         let drained = self.signer.drain_pubkey(pubkey, timeout).await;
         let waited = started.elapsed();
@@ -300,10 +345,6 @@ impl SigningQuiesce for SigningQuiesceAdapter {
         } else {
             Err(QuiesceError::DrainTimedOut { waited })
         }
-    }
-
-    fn close(&self, pubkey: &Pubkey) {
-        self.close_gate(pubkey);
     }
 }
 
@@ -598,4 +639,22 @@ fn quiescing_enablement_forwards_voluntary_exit_only() {
         QuiescingEnablement::new(Arc::new(doppelganger::DoppelgangerDisabledByOperator), registry);
     assert!(exit_only.voluntary_exit_only());
     assert!(!every_duty.voluntary_exit_only());
+}
+
+/// DELETE closes the gate in a blocking task that holds its in-flight count,
+/// then drains. The drain must not close the gate again: a drain that runs
+/// after that DELETE ended could quiesce a re-imported key.
+#[cfg(test)]
+#[tokio::test]
+async fn drain_does_not_close_the_gate() {
+    let signer = Arc::new(signer_for(Arc::new(doppelganger::DoppelgangerDisabledByOperator)));
+    let registry = Arc::new(QuiesceRegistry::new());
+    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer));
+    let pk = [0xceu8; 48];
+
+    adapter.drain(&pk, Duration::from_secs(5)).await.expect("no signature holds the lock");
+    assert!(!registry.contains(&pk), "the drain closed the gate");
+
+    adapter.close(&pk);
+    assert!(registry.contains(&pk), "close did not close the gate");
 }

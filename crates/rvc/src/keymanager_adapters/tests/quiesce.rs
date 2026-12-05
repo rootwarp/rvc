@@ -858,3 +858,211 @@ async fn delete_cancels_doppelganger_before_unlocking_tracked_keys() {
     let deleted = delete_task.await.expect("delete join").expect("delete");
     assert_eq!(deleted.data[0].status, DeleteStatus::Deleted, "{deleted:?}");
 }
+
+// --- Keystore DELETE waits for tracked_keys off the async worker (#1225) ---
+
+/// The thread that holds `tracked_keys` and the sender that releases it.
+type Holder = (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>);
+
+/// Holds `keys` on a new thread until the test releases it. The thread
+/// returns whether the release came within 5 s.
+fn hold_tracked_keys(keys: Arc<crate::quiesce::TrackedKeys>) -> Holder {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let _keys = keys.lock();
+        held_tx.send(()).expect("the test holds the receiver");
+        release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).expect("the holder took tracked_keys");
+    (release_tx, thread)
+}
+
+/// On a one-worker runtime, a DELETE waits for the real `tracked_keys`, which
+/// `arm` makes a thread take at one point of the DELETE. The test task still
+/// runs and releases the lock.
+async fn assert_delete_waits_for_tracked_keys_off_the_worker(
+    arm: impl FnOnce(&Harness, Arc<dyn Fn() + Send + Sync>),
+) {
+    let h = build(Build {
+        doppelganger: true,
+        drain: Duration::from_secs(2),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = import_one(&h.state, &h.json, None).await;
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+
+    let keys = Arc::clone(&h.adapter.tracked_keys);
+    let held: Arc<Mutex<Option<Holder>>> = Arc::new(Mutex::new(None));
+    let hook_keys = Arc::clone(&keys);
+    let hook_held = Arc::clone(&held);
+    let hold: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut slot = hook_held.lock().expect("holder slot");
+        if slot.is_none() {
+            *slot = Some(hold_tracked_keys(Arc::clone(&hook_keys)));
+        }
+    });
+    let before = keys.contended();
+    arm(&h, hold);
+    let state = Arc::clone(&h.state);
+    let pk = h.pk;
+    let delete = tokio::spawn(async move { delete_one(&state, &pk).await });
+    wait_contended(keys, before).await;
+
+    let (release, holder) = held.lock().expect("holder slot").take().expect("tracked_keys held");
+    let _ = release.send(());
+    let released = holder.join().expect("holder thread");
+    assert!(released, "the DELETE waited for tracked_keys on the only async worker");
+    let deleted = delete.await.expect("delete join").expect("delete");
+    assert_eq!(deleted.data[0].status, DeleteStatus::Deleted, "{deleted:?}");
+    assert!(!h.adapter.has_key(&h.pk));
+}
+
+/// Held before the DELETE starts: the membership snapshot waits.
+#[tokio::test(flavor = "current_thread")]
+async fn keystore_delete_membership_waits_for_tracked_keys_off_the_worker() {
+    assert_delete_waits_for_tracked_keys_off_the_worker(|_, hold| hold()).await;
+}
+
+/// Held after the membership snapshot: the quiesce gate close waits.
+#[tokio::test(flavor = "current_thread")]
+async fn keystore_delete_quiesce_gate_waits_for_tracked_keys_off_the_worker() {
+    assert_delete_waits_for_tracked_keys_off_the_worker(|h, hold| {
+        h.adapter.set_after_membership_scan_hook(hold);
+    })
+    .await;
+}
+
+/// Held after the quiesce gate close: the keystore removal in `on_delete`
+/// waits.
+#[tokio::test(flavor = "current_thread")]
+async fn keystore_delete_removal_waits_for_tracked_keys_off_the_worker() {
+    assert_delete_waits_for_tracked_keys_off_the_worker(|h, hold| {
+        h.quiesce.set_after_insert_hook(hold);
+    })
+    .await;
+}
+
+/// Forwards to the keystore adapter. At the start of each
+/// `end_delete_export`, sends whether the quiesce registry holds `pk`.
+struct EndObserver {
+    inner: Arc<KeystoreManagerAdapter>,
+    registry: Arc<QuiesceRegistry>,
+    pk: Pubkey,
+    seen: Mutex<std::sync::mpsc::Sender<bool>>,
+}
+
+#[async_trait]
+impl KeystoreManager for EndObserver {
+    fn list_keys(&self) -> Vec<Pubkey> {
+        self.inner.list_keys()
+    }
+
+    fn has_key(&self, pubkey: &Pubkey) -> bool {
+        self.inner.has_key(pubkey)
+    }
+
+    async fn import_keystore(
+        &self,
+        keystore_json: &str,
+        password: &str,
+    ) -> Result<Pubkey, keymanager_api::traits::ImportKeystoreError> {
+        self.inner.import_keystore(keystore_json, password).await
+    }
+
+    fn delete_keystore(
+        &self,
+        pubkey: &Pubkey,
+    ) -> Result<bool, keymanager_api::traits::DeleteKeystoreError> {
+        self.inner.delete_keystore(pubkey)
+    }
+
+    fn delete_exported_keystore(
+        &self,
+        pubkey: &Pubkey,
+        members: &[Pubkey],
+    ) -> Result<bool, keymanager_api::traits::DeleteKeystoreError> {
+        self.inner.delete_exported_keystore(pubkey, members)
+    }
+
+    fn membership_for_delete(&self, candidates: &[Pubkey]) -> Vec<Pubkey> {
+        self.inner.membership_for_delete(candidates)
+    }
+
+    fn begin_delete_export(&self, members: &[Pubkey]) {
+        self.inner.begin_delete_export(members);
+    }
+
+    fn end_delete_export(&self, members: &[Pubkey]) {
+        let _ = self.seen.lock().expect("seen").send(self.registry.contains(&self.pk));
+        self.inner.end_delete_export(members);
+    }
+}
+
+/// A client disconnect drops the DELETE while its signing-gate close waits
+/// for `tracked_keys`. The in-flight count must not end before that close:
+/// else a later DELETE and re-import of the key can finish first, and the late
+/// close then quiesces the re-imported key until a restart.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_delete_ends_its_count_only_after_its_gate_close() {
+    let h = build(Build {
+        doppelganger: false,
+        drain: Duration::from_secs(2),
+        park: false,
+        stall_second_export: false,
+    });
+    let imported = import_one(&h.state, &h.json, None).await;
+    assert_eq!(imported.data[0].status, ImportStatus::Imported);
+    assert!(!h.registry.contains(&h.pk));
+
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let observer = Arc::new(EndObserver {
+        inner: Arc::clone(&h.adapter),
+        registry: Arc::clone(&h.registry),
+        pk: h.pk,
+        seen: Mutex::new(seen_tx),
+    });
+    let state = Arc::new(AppState {
+        keystore_manager: observer,
+        slashing_protection: Arc::clone(&h.state.slashing_protection),
+        doppelganger: Arc::clone(&h.state.doppelganger),
+        validator_manager: Arc::clone(&h.state.validator_manager),
+        remote_key_manager: Arc::clone(&h.state.remote_key_manager),
+        config_manager: Arc::clone(&h.state.config_manager),
+        exit_manager: None,
+        allow_insecure_remote_signer: false,
+        attesting_enabled: Arc::clone(&h.state.attesting_enabled),
+        last_set_attesting_enabled: Mutex::new(None),
+        import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+    });
+
+    // Held after the membership scan: the gate close is the next wait.
+    let keys = Arc::clone(&h.adapter.tracked_keys);
+    let held: Arc<Mutex<Option<Holder>>> = Arc::new(Mutex::new(None));
+    let hook_keys = Arc::clone(&keys);
+    let hook_held = Arc::clone(&held);
+    h.adapter.set_after_membership_scan_hook(Arc::new(move || {
+        *hook_held.lock().expect("holder slot") = Some(hold_tracked_keys(Arc::clone(&hook_keys)));
+    }));
+    let before = keys.contended();
+    let pk = h.pk;
+    let delete = tokio::spawn(async move { delete_one(&state, &pk).await });
+    wait_contended(keys, before).await;
+    assert!(!h.registry.contains(&h.pk), "the gate closed while tracked_keys was held");
+
+    delete.abort();
+    assert!(delete.await.expect_err("the handler was aborted").is_cancelled());
+    let (release, holder) = held.lock().expect("holder slot").take().expect("tracked_keys held");
+    release.send(()).expect("the holder waits");
+    assert!(holder.join().expect("holder thread"));
+
+    let closed_before_end = tokio::task::spawn_blocking(move || {
+        seen_rx.recv_timeout(Duration::from_secs(5)).expect("end_delete_export ran")
+    })
+    .await
+    .expect("end wait");
+    assert!(closed_before_end, "the in-flight count ended before the signing-gate close");
+    assert!(h.registry.contains(&h.pk));
+    assert!(h.adapter.has_key(&h.pk), "the aborted DELETE removed the keystore");
+}

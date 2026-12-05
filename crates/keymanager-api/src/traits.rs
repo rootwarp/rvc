@@ -399,9 +399,22 @@ pub trait SigningQuiesce: Send + Sync {
     /// Close the under-lock gate for `pubkey` and return immediately.
     ///
     /// This is the gate step of [`Self::quiesce`]. It does not wait for the slashable
-    /// per-pubkey lock. DELETE calls it when a disable was not persisted, before it returns
-    /// its error. Only the re-admission that ends a quiesce opens the gate again.
+    /// per-pubkey lock. DELETE calls it for each member on the blocking pool, before
+    /// [`Self::drain`], and also when a disable was not persisted, before it returns its
+    /// error. Only the re-admission that ends a quiesce opens the gate again.
     fn close(&self, pubkey: &Pubkey);
+
+    /// The drain step of [`Self::quiesce`], after [`Self::close`].
+    ///
+    /// Waits up to `timeout` for the slashable per-pubkey lock. `Ok` and
+    /// [`QuiesceError::DrainTimedOut`] mean the same as for [`Self::quiesce`].
+    ///
+    /// Default: [`Self::quiesce`], which closes the gate again. An implementor
+    /// whose gate close can wait for a lock overrides this, so that a drain
+    /// does not close the gate after the DELETE that closed it ended.
+    async fn drain(&self, pubkey: &Pubkey, timeout: Duration) -> Result<(), QuiesceError> {
+        self.quiesce(pubkey, timeout).await
+    }
 }
 
 #[cfg(test)]

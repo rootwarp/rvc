@@ -220,16 +220,61 @@ pub async fn import_keystores(
     .await
 }
 
-/// Drops the in-flight count taken by [`KeystoreManager::membership_for_delete`]
-/// for this request's pubkeys on every exit, including a drain timeout.
-struct DeleteExportGuard {
+/// The in-flight count taken by [`KeystoreManager::membership_for_delete`]
+/// for the pubkeys of one DELETE request.
+///
+/// The last drop calls [`KeystoreManager::end_delete_export`] on the thread
+/// that drops it. That call takes the `TrackedKeys` lock, so only the
+/// blocking pool drops the last clone.
+struct DeleteExportCount {
     keys: Arc<dyn KeystoreManager>,
     members: Vec<Pubkey>,
 }
 
-impl Drop for DeleteExportGuard {
+impl Drop for DeleteExportCount {
     fn drop(&mut self) {
         self.keys.end_delete_export(&self.members);
+    }
+}
+
+/// The handler's handle on a [`DeleteExportCount`].
+///
+/// [`Self::end`] drops the count on the blocking pool before the handler
+/// returns. A drop without `end` (the handler is dropped at an await) gives
+/// the count to the blocking pool. Each blocking task of the DELETE holds a
+/// clone, so the count ends after the last task ends.
+struct DeleteExportGuard(Option<Arc<DeleteExportCount>>);
+
+impl DeleteExportGuard {
+    fn new(keys: Arc<dyn KeystoreManager>, members: Vec<Pubkey>) -> Self {
+        Self(Some(Arc::new(DeleteExportCount { keys, members })))
+    }
+
+    fn count(&self) -> Arc<DeleteExportCount> {
+        Arc::clone(self.0.as_ref().expect("the count lives until end"))
+    }
+
+    fn members(&self) -> &[Pubkey] {
+        &self.0.as_ref().expect("the count lives until end").members
+    }
+
+    async fn end(mut self) {
+        let count = self.0.take();
+        if let Err(e) = run_key_set_call(move || drop(count)).await {
+            error!(error = %e, "keystore delete export end task failed");
+        }
+    }
+}
+
+impl Drop for DeleteExportGuard {
+    fn drop(&mut self) {
+        let Some(count) = self.0.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(count));
+            }
+            Err(_) => drop(count),
+        }
     }
 }
 
@@ -258,38 +303,92 @@ async fn delete_keystores_inner(
     // also includes parsed keys that are neither loaded nor remote-registered
     // after the drain. A key admitted afterwards must not be removed.
     // `begin_delete_export` must not count again.
+    //
+    // Each call that can wait for the `TrackedKeys` lock runs on the blocking
+    // pool: an import holds that lock across its file writes and fsyncs.
     let parsed: Vec<Result<Pubkey, String>> =
         request.pubkeys.iter().map(|s| parse_pubkey(s)).collect();
     let candidates: Vec<Pubkey> = parsed.iter().filter_map(|r| r.as_ref().ok().copied()).collect();
-    let existing_keys = state.keystore_manager.membership_for_delete(&candidates);
-    state.keystore_manager.begin_delete_export(&existing_keys);
-    let _export_guard = DeleteExportGuard {
-        keys: Arc::clone(&state.keystore_manager),
-        members: existing_keys.clone(),
-    };
+    let call_state = Arc::clone(&state);
+    let call_candidates = candidates.clone();
+    // The guard is made in the task, right after the count is taken, so a
+    // dropped handler or a panic in `begin_delete_export` cannot lose the count.
+    let export_guard = run_key_set_call(move || {
+        let keys = &call_state.keystore_manager;
+        let members = keys.membership_for_delete(&call_candidates);
+        let guard = DeleteExportGuard::new(Arc::clone(keys), members);
+        keys.begin_delete_export(guard.members());
+        guard
+    })
+    .await
+    .map_err(|e| {
+        error!(error = %e, "keystore delete membership task failed");
+        ApiError::Internal("keystore delete failed; no keystores deleted".into())
+    })?;
 
-    // Disable, then drain, then export, then delete. Disable goes through
-    // `ValidatorManager::set_validator_enabled` (the keymanager entry), which
-    // also cancels a pending enable task so a failed delete cannot be turned
-    // back on. `quiesce` `Ok` means the slashable lock was free and the
-    // under-lock gate is closed — not that non-slashable duties are idle. A
-    // drain timeout aborts before export: nothing is migrated and nothing is
-    // deleted.
-    for (at, pubkey) in existing_keys.iter().enumerate() {
-        if let Err(e) = state.doppelganger.disable_for_delete(pubkey) {
-            error!(error = %e, "failed to persist validator disable before delete");
-            // Each key up to this one is disabled in memory. The signer must refuse these keys too.
-            for disabled in &existing_keys[..=at] {
-                state.doppelganger.close_signing_for_delete(disabled);
+    let result =
+        delete_exported_keystores(&state, &request, &parsed, &candidates, &export_guard).await;
+    export_guard.end().await;
+    result
+}
+
+/// The part of `DELETE /eth/v1/keystores` after the membership snapshot.
+async fn delete_exported_keystores(
+    state: &Arc<AppState>,
+    request: &DeleteKeystoresRequest,
+    parsed: &[Result<Pubkey, String>],
+    candidates: &[Pubkey],
+    export_guard: &DeleteExportGuard,
+) -> Result<Json<DeleteKeystoresResponse>, ApiError> {
+    let existing_keys = export_guard.members();
+
+    // Disable, then close the signing gate, then drain, then export, then
+    // delete. Disable goes through `ValidatorManager::set_validator_enabled`
+    // (the keymanager entry), which also cancels a pending enable task so a
+    // failed delete cannot be turned back on. The gate close takes the
+    // `TrackedKeys` lock, so it runs in the blocking task that holds the
+    // count: the count cannot end before a close, and a late close cannot
+    // quiesce a key that a later DELETE and re-import admitted. Drain `Ok`
+    // means the slashable lock was free and the under-lock gate is closed —
+    // not that non-slashable duties are idle. A drain timeout aborts before
+    // export: nothing is migrated and nothing is deleted.
+    let call_state = Arc::clone(state);
+    let count = export_guard.count();
+    let disabled = run_key_set_call(move || {
+        let members = &count.members;
+        for (at, pubkey) in members.iter().enumerate() {
+            if let Err(e) = call_state.doppelganger.disable_for_delete(pubkey) {
+                error!(error = %e, "failed to persist validator disable before delete");
+                // Each key up to this one is disabled in memory. The signer must refuse these keys too.
+                for disabled in &members[..=at] {
+                    call_state.doppelganger.close_signing_for_delete(disabled);
+                }
+                return false;
             }
+        }
+        for pubkey in members {
+            call_state.doppelganger.close_signing_for_delete(pubkey);
+        }
+        true
+    })
+    .await;
+    match disabled {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ApiError::Internal(
+                "validator disable was not persisted; no keystores deleted".into(),
+            ));
+        }
+        Err(e) => {
+            error!(error = %e, "validator disable task failed before delete");
             return Err(ApiError::Internal(
                 "validator disable was not persisted; no keystores deleted".into(),
             ));
         }
     }
     let mut timed_out: Vec<Pubkey> = Vec::new();
-    for pubkey in &existing_keys {
-        match state.doppelganger.quiesce_for_delete(pubkey).await {
+    for pubkey in existing_keys {
+        match state.doppelganger.drain_for_delete(pubkey).await {
             Ok(()) => {}
             Err(err) => match err {
                 QuiesceError::DrainTimedOut { .. } => {
@@ -316,9 +415,9 @@ async fn delete_keystores_inner(
     // returns Err, abort the entire DELETE with HTTP 500 BEFORE touching any
     // keystore. An unrelated key that cannot be represented does not fail
     // this export. A requested key that cannot be represented does.
-    let mut export_keys = existing_keys.clone();
+    let mut export_keys = existing_keys.to_vec();
     let mut seen: HashSet<Pubkey> = existing_keys.iter().copied().collect();
-    for pubkey in &candidates {
+    for pubkey in candidates {
         if !seen.insert(*pubkey) {
             continue;
         }
@@ -395,12 +494,16 @@ async fn delete_keystores_inner(
                 // KM-2 (b)+(Finding 3): keystore removal + token cancel (+
                 // remove_validator / cancel_monitoring on success) are one
                 // critical section inside DoppelgangerLifecycle::on_delete.
-                let (config, delete_result) =
-                    state.doppelganger.on_delete(pubkey, ImportKind::Local, || {
-                        match state
-                            .keystore_manager
-                            .delete_exported_keystore(pubkey, &existing_keys)
-                        {
+                // The adapter waits for the `TrackedKeys` lock, so the section
+                // runs on the blocking pool. It runs to its end when the
+                // handler is dropped.
+                let call_state = Arc::clone(state);
+                let call_guard = export_guard.count();
+                let key = *pubkey;
+                let (config, delete_result) = run_key_set_call(move || {
+                    let members = &call_guard.members;
+                    call_state.doppelganger.on_delete(&key, ImportKind::Local, || {
+                        match call_state.keystore_manager.delete_exported_keystore(&key, members) {
                             // Absent keystore still drops a leftover config row.
                             Ok(present) => {
                                 (ConfigTouch::Apply { keystore_present: present }, Ok(present))
@@ -413,7 +516,15 @@ async fn delete_keystores_inner(
                             ) => (ConfigTouch::Refused, Err(e)),
                             Err(e) => (ConfigTouch::Skip, Err(e)),
                         }
-                    });
+                    })
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        ConfigRemoval::NotAttempted,
+                        Err(DeleteKeystoreError::Io(format!("keystore delete task failed: {e}"))),
+                    )
+                });
 
                 match delete_result {
                     Ok(present) => {
@@ -988,11 +1099,11 @@ pub(crate) fn format_pubkey(pubkey: &[u8; 48]) -> String {
 /// Rate-limit window for `set_attesting_enabled`: 1 call per 60 seconds.
 const ATTESTING_RATE_LIMIT_SECS: u64 = 60;
 
-/// Run a remote-key call on the blocking pool, in the caller's span.
+/// Run a key-set call on the blocking pool, in the caller's span.
 ///
-/// The remote adapter takes the `TrackedKeys` lock, which a keystore import
-/// holds across its secret and keystore writes. The call runs to its end when
-/// the handler is dropped.
+/// The keystore and remote adapters take the `TrackedKeys` lock, which a
+/// keystore import holds across its secret and keystore writes. The call runs
+/// to its end when the handler is dropped.
 async fn run_key_set_call<T: Send + 'static>(
     call: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {

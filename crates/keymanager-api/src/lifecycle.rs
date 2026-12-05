@@ -205,7 +205,7 @@ impl DoppelgangerLifecycle {
         }
     }
 
-    /// Replace the no-op drain. `timeout` bounds [`Self::quiesce_for_delete`].
+    /// Replace the no-op drain. `timeout` bounds [`Self::drain_for_delete`].
     #[must_use]
     pub fn with_signing_quiesce(
         mut self,
@@ -256,19 +256,21 @@ impl DoppelgangerLifecycle {
         Ok(())
     }
 
-    /// Quiesce `pubkey` and wait up to the configured drain timeout.
+    /// Wait up to the configured drain timeout for the slashable lock of `pubkey`.
     ///
-    /// `Ok` means the slashable lock was free and the under-lock gate is
-    /// closed. It does not mean non-slashable duties are idle. `Err` is only
+    /// Call [`Self::close_signing_for_delete`] first. `Ok` means the slashable
+    /// lock was free and the under-lock gate is closed. It does not mean
+    /// non-slashable duties are idle. `Err` is only
     /// [`QuiesceError::DrainTimedOut`]; the key stays quiesced either way.
-    pub async fn quiesce_for_delete(&self, pubkey: &Pubkey) -> Result<(), QuiesceError> {
-        self.signing_quiesce.quiesce(pubkey, self.quiesce_timeout).await
+    pub async fn drain_for_delete(&self, pubkey: &Pubkey) -> Result<(), QuiesceError> {
+        self.signing_quiesce.drain(pubkey, self.quiesce_timeout).await
     }
 
     /// Close the signer gate for `pubkey` and do not wait for a drain.
     ///
-    /// DELETE calls this when a disable was not persisted. The key is disabled in memory, and
-    /// the signer must refuse it too. See [`SigningQuiesce::close`].
+    /// DELETE calls this for each member before [`Self::drain_for_delete`], and
+    /// when a disable was not persisted. The gate close can wait for a lock, so
+    /// DELETE calls it on the blocking pool. See [`SigningQuiesce::close`].
     pub fn close_signing_for_delete(&self, pubkey: &Pubkey) {
         self.signing_quiesce.close(pubkey);
     }
