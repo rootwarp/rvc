@@ -240,9 +240,27 @@ async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
-/// One boundary step. Declaration order is run order.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum BoundaryStep {
+/// Declares [`BoundaryStep`] and [`BoundaryStep::ALL`] from one list, so
+/// each step is in `ALL` at its declaration position.
+macro_rules! boundary_steps {
+    ($($step:ident,)+) => {
+        /// One boundary step. Declaration order is run order.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub(crate) enum BoundaryStep {
+            $($step,)+
+        }
+
+        impl BoundaryStep {
+            const COUNT: usize = [$(stringify!($step)),+].len();
+
+            /// Each step, in run order. The type names no `Self`, metavariable
+            /// or macro call, so the fork-hazard alias gate can read it.
+            const ALL: [BoundaryStep; BoundaryStep::COUNT] = [$(Self::$step),+];
+        }
+    };
+}
+
+boundary_steps! {
     BreakerReset,
     ReorgCheck,
     DutyFetch,
@@ -254,17 +272,6 @@ pub(crate) enum BoundaryStep {
 }
 
 impl BoundaryStep {
-    const ALL: [Self; 8] = [
-        Self::BreakerReset,
-        Self::ReorgCheck,
-        Self::DutyFetch,
-        Self::PrepareProposers,
-        Self::CommitteeSubscriptions,
-        Self::SyncCommitteeSubscriptions,
-        Self::BuilderRegistration,
-        Self::ProposerPreferences,
-    ];
-
     /// Reads duties from the cache, so DutyFetch runs before it.
     fn needs_duties(self) -> bool {
         matches!(
@@ -1555,6 +1562,94 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// `ALL` is the run order. It must contain each step one time, in the
+    /// declaration order and in the order of the "Step order" list.
+    #[test]
+    fn boundary_step_all_lists_every_step_in_declaration_order() {
+        assert_eq!(
+            BoundaryStep::ALL.as_slice(),
+            [
+                BoundaryStep::BreakerReset,
+                BoundaryStep::ReorgCheck,
+                BoundaryStep::DutyFetch,
+                BoundaryStep::PrepareProposers,
+                BoundaryStep::CommitteeSubscriptions,
+                BoundaryStep::SyncCommitteeSubscriptions,
+                BoundaryStep::BuilderRegistration,
+                BoundaryStep::ProposerPreferences,
+            ]
+            .as_slice(),
+        );
+        for (position, step) in BoundaryStep::ALL.into_iter().enumerate() {
+            assert_eq!(step as usize, position, "{step:?} must be at its declaration position");
+        }
+    }
+
+    /// The production code of `source`, with no comments and no whitespace.
+    /// A CRLF checkout gives the same text as an LF checkout.
+    fn compact_production(source: &str) -> String {
+        let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+        production
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .flat_map(str::split_whitespace)
+            .collect()
+    }
+
+    /// The faults in `source` that let a step stay out of `ALL`. These are
+    /// the conditions:
+    /// - The `boundary_steps` macro declares `enum BoundaryStep` from `$step`.
+    /// - The macro builds `COUNT` and `ALL` from `$step`.
+    /// - The production code has one `enum BoundaryStep` and one `const ALL:`.
+    /// - The steps are given to `boundary_steps!`.
+    fn all_guard_faults(source: &str) -> Vec<&'static str> {
+        let code = compact_production(source);
+        let macro_body = code
+            .split("macro_rules!boundary_steps{")
+            .nth(1)
+            .and_then(|rest| rest.split("boundary_steps!{").next())
+            .unwrap_or_default();
+        let checks = [
+            (
+                macro_body.contains("pub(crate)enumBoundaryStep{$($step,)+}"),
+                "the macro must declare enum BoundaryStep from $step",
+            ),
+            (
+                macro_body.contains("constCOUNT:usize=[$(stringify!($step)),+].len();"),
+                "the macro must count $step",
+            ),
+            (
+                macro_body
+                    .contains("constALL:[BoundaryStep;BoundaryStep::COUNT]=[$(Self::$step),+];"),
+                "the macro must build ALL from $step",
+            ),
+            (code.matches("enumBoundaryStep").count() == 1, "one enum BoundaryStep"),
+            (code.matches("constALL:").count() == 1, "one const ALL"),
+            (code.contains("boundary_steps!{BreakerReset,"), "the steps must use boundary_steps!"),
+        ];
+        checks.into_iter().filter(|(ok, _)| !ok).map(|(_, fault)| fault).collect()
+    }
+
+    /// A step must not be able to stay out of `ALL`: the macro that declares
+    /// the enum also builds `ALL` from the same list.
+    #[test]
+    fn boundary_step_all_is_written_by_the_declaring_macro() {
+        let source = include_str!("epoch_boundary.rs");
+        assert_eq!(all_guard_faults(source), Vec::<&str>::new(), "LF source");
+        let crlf = source.replace('\n', "\r\n");
+        assert_eq!(all_guard_faults(&crlf), Vec::<&str>::new(), "CRLF source");
+
+        let hand_list = source.replacen(
+            "[$(Self::$step),+];",
+            "[Self::BreakerReset, Self::ReorgCheck, Self::DutyFetch, Self::PrepareProposers, \
+             Self::CommitteeSubscriptions, Self::SyncCommitteeSubscriptions, \
+             Self::BuilderRegistration, Self::ProposerPreferences];",
+            1,
+        );
+        assert_ne!(hand_list, source, "the hand-list case must change the macro");
+        assert_eq!(all_guard_faults(&hand_list), ["the macro must build ALL from $step"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -107,7 +107,6 @@ pub const ALL: &[&str] = &[
     "orchestrator.check_reorg",
     "orchestrator.fetch_epoch_duties",
     "orchestrator.maybe_propose_block",
-    "orchestrator.on_epoch_boundary",
     "orchestrator.prepare_proposers",
     "orchestrator.process_slot",
     "orchestrator.produce_aggregations",
@@ -221,6 +220,13 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ALL, sorted.as_slice(), "span_names::ALL must be sorted and unique");
+    }
+
+    /// The epoch-boundary runner replaced `orchestrator.on_epoch_boundary`,
+    /// and no code opens that span.
+    #[test]
+    fn retired_on_epoch_boundary_name_is_not_registered() {
+        assert!(!contains("orchestrator.on_epoch_boundary"));
     }
 
     #[test]
