@@ -10721,7 +10721,6 @@ mod tests {
         );
     }
 
-    const G7_EPSILON: Duration = Duration::from_millis(50);
     const ATTESTER_DUTIES_BODY: &str =
         r#"{"dependent_root":"0xabc","execution_optimistic":false,"data":[]}"#;
 
@@ -10743,43 +10742,145 @@ mod tests {
         AttemptFloorGuard { previous: TEST_ATTEMPT_FLOOR.with(|slot| slot.replace(Some(floor))) }
     }
 
-    fn assert_within_budget(elapsed: Duration, budget: Duration) {
-        assert!(
-            ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget) > G7_EPSILON * 3,
-            "FLOOR ({ATTEMPT_TIMEOUT_FLOOR:?}) - budget ({budget:?}) must be several times ε ({G7_EPSILON:?})"
-        );
-        assert!(
-            elapsed <= budget + G7_EPSILON,
-            "elapsed {elapsed:?} exceeded budget+ε ({:?}); an uncapped floor is {:?}",
-            budget + G7_EPSILON,
-            ATTEMPT_TIMEOUT_FLOOR
-        );
-    }
-
-    async fn mount_attester_duties(server: &wiremock::MockServer, delay: Duration) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, ResponseTemplate};
-        Mock::given(method("POST"))
-            .and(path("/eth/v1/validator/duties/attester/1"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string(ATTESTER_DUTIES_BODY).set_delay(delay),
-            )
-            .mount(server)
-            .await;
-    }
-
     fn attester_manager(endpoints: Vec<String>, budget: Duration) -> BnManager {
         BnManager::new(BnManagerConfig::new(endpoints)).unwrap().with_operation_timeouts(
             OperationTimeouts { duty_fetch: budget, ..OperationTimeouts::default() },
         )
     }
 
+    /// One step of the paused clock. A paused timer can end one tick late,
+    /// because tokio rounds a deadline up to the next millisecond.
+    const G7_TICK: Duration = Duration::from_millis(1);
+
+    /// Real-time bound of a wait for loopback progress. It is a hang guard:
+    /// no test step waits for this time to pass.
+    const G7_WAIT: Duration = Duration::from_secs(10);
+
+    /// Poll `call` and yield, without a clock move, until `done()` or until
+    /// `call` ends. `call` is polled once before each check. `Some` is the
+    /// output of an ended call. Fails after [`G7_WAIT`] of real time.
+    async fn poll_without_clock<T>(
+        call: &mut (impl Future<Output = T> + Unpin),
+        waiting_for: &str,
+        done: impl Fn() -> bool,
+    ) -> Option<T> {
+        let guard = std::time::Instant::now() + G7_WAIT;
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut *call => return Some(output),
+                _ = tokio::task::yield_now() => {}
+            }
+            if done() {
+                return None;
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "no progress in {G7_WAIT:?} of real time, waiting for {waiting_for}"
+            );
+        }
+    }
+
+    /// True when each attempt that started has reached its stub. The first
+    /// attempt starts with the call, and one more starts after each BN records
+    /// an error. A tracker that is locked is not settled.
+    fn attempts_reached_stubs(
+        manager: &BnManager,
+        hits: &[&std::sync::atomic::AtomicUsize],
+    ) -> bool {
+        let read = std::pin::pin!(manager.health_trackers().read());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(trackers) = read.poll(&mut cx) else {
+            return false;
+        };
+        let failed = trackers.iter().filter(|tracker| tracker.error_rate() > 0.0).count();
+        started_attempts_reached(failed, hits)
+    }
+
+    /// True when the stubs with a request are at least the started attempts:
+    /// the first one, plus one after each of `failed` BNs. A stub counts once,
+    /// so a second request to BN 0 does not stand in for BN 1.
+    fn started_attempts_reached(failed: usize, hits: &[&std::sync::atomic::AtomicUsize]) -> bool {
+        let started = (failed + 1).min(hits.len());
+        let reached =
+            hits.iter().filter(|hit| hit.load(std::sync::atomic::Ordering::SeqCst) >= 1).count();
+        reached >= started
+    }
+
+    #[test]
+    fn started_attempts_reached_counts_each_stub_once() {
+        use std::sync::atomic::AtomicUsize;
+        let hits = |bn0: usize, bn1: usize| [AtomicUsize::new(bn0), AtomicUsize::new(bn1)];
+        let reached = |failed: usize, [bn0, bn1]: [AtomicUsize; 2]| {
+            started_attempts_reached(failed, &[&bn0, &bn1])
+        };
+
+        assert!(!reached(0, hits(0, 0)), "the first attempt has not reached BN 0");
+        assert!(reached(0, hits(1, 0)), "the first attempt reached BN 0");
+        assert!(!reached(1, hits(1, 0)), "the second attempt has not reached BN 1");
+        assert!(!reached(1, hits(2, 0)), "a second request to BN 0 is not BN 1's attempt");
+        assert!(reached(1, hits(1, 1)), "both attempts reached their stubs");
+        assert!(reached(2, hits(1, 1)), "no third attempt starts with two BNs");
+    }
+
+    /// Move the paused clock one tick at a time until `stop()` or until `call`
+    /// ends. Before each tick, wait until each started attempt has reached its
+    /// stub, so a slow loopback cannot spend the budget. `Some` is the output
+    /// of an ended call. Fails when `call` is still pending at `limit`.
+    async fn tick_until<T>(
+        call: &mut (impl Future<Output = T> + Unpin),
+        manager: &BnManager,
+        hits: &[&std::sync::atomic::AtomicUsize],
+        start: tokio::time::Instant,
+        limit: Duration,
+        stop: impl Fn() -> bool,
+    ) -> Option<T> {
+        loop {
+            let settled = || attempts_reached_stubs(manager, hits);
+            if let Some(output) =
+                poll_without_clock(call, "each started attempt to reach its stub", settled).await
+            {
+                return Some(output);
+            }
+            if stop() {
+                return None;
+            }
+            assert!(
+                start.elapsed() < limit,
+                "call still pending at {:?}, limit {limit:?}; an uncapped floor is {ATTEMPT_TIMEOUT_FLOOR:?}",
+                start.elapsed()
+            );
+            tokio::time::advance(G7_TICK).await;
+        }
+    }
+
+    /// The two-BN split: the first attempt ends at `budget / 2`, or one tick
+    /// later.
+    fn assert_split_switch(switched_at: Duration, budget: Duration) {
+        let split = budget / 2;
+        assert!(
+            (split..=split + G7_TICK).contains(&switched_at),
+            "BN 1 got the request at {switched_at:?}, not at the split {split:?} (+{G7_TICK:?})"
+        );
+    }
+
+    /// The call ends at the deadline, or one tick later: not earlier.
+    fn assert_ends_at_deadline(elapsed: Duration, budget: Duration) {
+        assert!(
+            (budget..=budget + G7_TICK).contains(&elapsed),
+            "the call ended at {elapsed:?}, not at the deadline {budget:?} (+{G7_TICK:?})"
+        );
+    }
+
     /// Primary hangs, secondary answers. The primary's health drops and the
-    /// secondary is actually contacted. Real elapsed time, budget below the
-    /// production floor, test floor small enough that the split still reaches BN-2.
+    /// secondary is actually contacted when the primary's split ends. The clock
+    /// is paused, and only the test moves it, so a stalled runner cannot spend
+    /// the budget (#1190). The test floor is small enough that the split still
+    /// reaches BN-2.
     #[tokio::test(flavor = "current_thread")]
     async fn g7a_primary_hung_secondary_serves_and_primary_is_demoted() {
-        use wiremock::MockServer;
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
 
         let budget = Duration::from_millis(60);
         let test_floor = Duration::from_millis(8);
@@ -10788,22 +10889,37 @@ mod tests {
         assert!(hang > budget);
         let _floor = set_attempt_floor_for_test(test_floor);
 
-        let primary = MockServer::start().await;
-        let secondary = MockServer::start().await;
-        mount_attester_duties(&primary, hang).await;
-        mount_attester_duties(&secondary, Duration::ZERO).await;
-        let manager = attester_manager(vec![primary.uri(), secondary.uri()], budget);
+        let body = ATTESTER_DUTIES_BODY.to_string();
+        let (primary, primary_hits) = paused_produce_server(200, body.clone(), hang).await;
+        let (secondary, secondary_hits) = paused_produce_server(200, body, Duration::ZERO).await;
+        let manager = attester_manager(vec![primary, secondary], budget);
+        let hits = [&*primary_hits, &*secondary_hits];
+        let primary_reached = || primary_hits.load(Ordering::SeqCst) >= 1;
+        let secondary_reached = || secondary_hits.load(Ordering::SeqCst) >= 1;
 
-        let started = std::time::Instant::now();
-        let duties =
-            manager.get_attester_duties(1, &["1".to_string()]).await.expect("secondary must serve");
-        let elapsed = started.elapsed();
+        let start = tokio::time::Instant::now();
+        let indices = ["1".to_string()];
+        let call = manager.get_attester_duties(1, &indices);
+        tokio::pin!(call);
+
+        let early = poll_without_clock(&mut call, "the primary request", primary_reached).await;
+        assert!(early.is_none(), "call ended before the primary had the request: {early:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(!secondary_reached(), "secondary contacted before the primary slice ended");
+
+        let ended = tick_until(&mut call, &manager, &hits, start, budget, secondary_reached).await;
+        let switched_at = start.elapsed();
+        let outcome = match ended {
+            Some(outcome) => outcome,
+            None => poll_without_clock(&mut call, "the secondary answer", || false)
+                .await
+                .expect("an ended call has an output"),
+        };
+        let duties = outcome.expect("secondary must serve");
         assert!(duties.data.is_empty());
-        assert_within_budget(elapsed, budget);
-        assert!(
-            !secondary.received_requests().await.unwrap().is_empty(),
-            "at least one request must reach the secondary"
-        );
+        assert!(secondary_reached(), "at least one request must reach the secondary");
+        assert_split_switch(switched_at, budget);
+        assert_eq!(start.elapsed(), switched_at, "the secondary must answer with no clock move");
 
         let trackers = manager.health_trackers().read().await;
         assert!(trackers[0].error_rate() > 0.0, "hung primary must record an error");
@@ -10816,32 +10932,47 @@ mod tests {
         );
     }
 
-    /// Every hung BN is attempted and records an error, and the call still
-    /// ends by the absolute deadline rather than the production floor.
+    /// Every hung BN is attempted and records an error. BN 1 starts at the
+    /// split, and the call ends at the absolute deadline: not earlier, and not
+    /// at the production floor. The clock is paused, so a stalled runner adds
+    /// no elapsed time (#1190).
     #[tokio::test(flavor = "current_thread")]
     async fn g7b_all_bns_hung_returns_operation_timeout_and_every_tracker_records_an_error() {
-        use wiremock::MockServer;
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
 
         let budget = Duration::from_millis(60);
         let test_floor = Duration::from_millis(8);
         let hang = Duration::from_millis(400);
         assert!(test_floor < budget / 2);
+        assert!(hang > budget);
         let _floor = set_attempt_floor_for_test(test_floor);
 
-        let bn1 = MockServer::start().await;
-        let bn2 = MockServer::start().await;
-        mount_attester_duties(&bn1, hang).await;
-        mount_attester_duties(&bn2, hang).await;
-        let manager = attester_manager(vec![bn1.uri(), bn2.uri()], budget);
+        let body = ATTESTER_DUTIES_BODY.to_string();
+        let (bn1, bn1_hits) = paused_produce_server(200, body.clone(), hang).await;
+        let (bn2, bn2_hits) = paused_produce_server(200, body, hang).await;
+        let manager = attester_manager(vec![bn1, bn2], budget);
+        let hits = [&*bn1_hits, &*bn2_hits];
+        let bn2_reached = || bn2_hits.load(Ordering::SeqCst) >= 1;
 
-        let started = std::time::Instant::now();
-        let err = manager.get_attester_duties(1, &["1".to_string()]).await.unwrap_err();
-        let elapsed = started.elapsed();
+        let start = tokio::time::Instant::now();
+        let indices = ["1".to_string()];
+        let call = manager.get_attester_duties(1, &indices);
+        tokio::pin!(call);
+
+        let early = tick_until(&mut call, &manager, &hits, start, budget, bn2_reached).await;
+        assert!(early.is_none(), "call ended before BN 1 had the request: {early:?}");
+        assert_split_switch(start.elapsed(), budget);
+        let err = tick_until(&mut call, &manager, &hits, start, budget + G7_TICK, || false)
+            .await
+            .expect("the call ends by the limit")
+            .unwrap_err();
         assert!(
             matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == "get_attester_duties"),
             "{err:?}"
         );
-        assert_within_budget(elapsed, budget);
+        assert_ends_at_deadline(start.elapsed(), budget);
+        assert!(bn1_hits.load(Ordering::SeqCst) >= 1, "BN 0 must receive the request");
 
         let trackers = manager.health_trackers().read().await;
         assert_eq!(trackers.len(), 2);
@@ -10851,28 +10982,39 @@ mod tests {
     }
 
     /// One hung BN is bounded by the caller's budget, not the production floor,
-    /// and that single error drops it below the healthy threshold.
+    /// and it keeps the full budget. That single error drops it below the
+    /// healthy threshold. The clock is paused, so a stalled runner adds no
+    /// elapsed time (#1190).
     #[tokio::test(flavor = "current_thread")]
     async fn g7c_single_bn_hung_drops_its_tier() {
-        use wiremock::MockServer;
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
 
         let budget = Duration::from_millis(40);
         let hang = Duration::from_millis(400);
         assert!(hang > ATTEMPT_TIMEOUT_FLOOR, "hang must outlast an uncapped floor");
+        assert!(budget + G7_TICK < ATTEMPT_TIMEOUT_FLOOR, "an uncapped floor must pass the limit");
 
-        let bn = MockServer::start().await;
-        mount_attester_duties(&bn, hang).await;
-        let manager = attester_manager(vec![bn.uri()], budget);
+        let (bn, bn_hits) =
+            paused_produce_server(200, ATTESTER_DUTIES_BODY.to_string(), hang).await;
+        let manager = attester_manager(vec![bn], budget);
         assert!(manager.health_trackers().read().await[0].is_healthy());
+        let hits = [&*bn_hits];
 
-        let started = std::time::Instant::now();
-        let err = manager.get_attester_duties(1, &["1".to_string()]).await.unwrap_err();
-        let elapsed = started.elapsed();
+        let start = tokio::time::Instant::now();
+        let indices = ["1".to_string()];
+        let call = manager.get_attester_duties(1, &indices);
+        tokio::pin!(call);
+        let err = tick_until(&mut call, &manager, &hits, start, budget + G7_TICK, || false)
+            .await
+            .expect("the call ends by the limit")
+            .unwrap_err();
         assert!(
             matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == "get_attester_duties"),
             "{err:?}"
         );
-        assert_within_budget(elapsed, budget);
+        assert_ends_at_deadline(start.elapsed(), budget);
+        assert!(bn_hits.load(Ordering::SeqCst) >= 1, "the BN must receive the request");
 
         let trackers = manager.health_trackers().read().await;
         assert!(trackers[0].error_rate() > 0.0, "the hung BN must record an error");
