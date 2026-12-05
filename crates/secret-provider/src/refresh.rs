@@ -106,10 +106,15 @@ impl RefreshService {
 
     /// Fetch the listed keys that are not known yet and return them.
     ///
-    /// Each provider's ids and pubkeys are marked known when that provider's
-    /// fetch ends. A drop of this future during a later provider keeps the
-    /// earlier providers' marks, and their keys are not returned. [`Self::run`]
-    /// never drops a refresh before it ends.
+    /// The ids, pubkeys and keys that each provider's fetch gives are staged.
+    /// They are marked known, counted in `RVC_SECRET_PROVIDER_KEYS_LOADED`, and
+    /// logged only when the last provider ends. A drop of this future drops the
+    /// stage, and each staged key zeroizes, so the next call fetches those ids
+    /// again and checks them against the denylist and the listing of that call.
+    /// A drop also aborts each fetch, each wait for a decrypt permit, and each
+    /// wait for a decrypt on the blocking pool. A decrypt that has started keeps
+    /// its permit until it ends. [`Self::run`] drops a refresh when
+    /// `cancel_token` fires.
     pub async fn refresh(&mut self) -> Vec<SecretKey> {
         self.refresh_keypairs().await.into_iter().map(Keypair::into_secret_key).collect()
     }
@@ -117,7 +122,7 @@ impl RefreshService {
     /// [`Self::refresh`], with the pubkey that the blocking conversion derived.
     async fn refresh_keypairs(&mut self) -> Vec<Keypair> {
         let start = Instant::now();
-        let mut new_keys = Vec::new();
+        let mut staged = Staged::default();
 
         for (slot, provider) in self.providers.iter().enumerate() {
             info!(
@@ -150,8 +155,10 @@ impl RefreshService {
             // fetched again. The denylist check itself stays inside fetch_provider_keys
             // (hex precheck + post-fetch public_key check) for anything we do fetch.
             let listed_count = entries.len();
-            let to_fetch: Vec<_> =
-                entries.into_iter().filter(|entry| self.should_fetch(slot, entry)).collect();
+            let to_fetch: Vec<_> = entries
+                .into_iter()
+                .filter(|entry| self.should_fetch(slot, entry, &staged.pubkeys))
+                .collect();
             let skipped = listed_count - to_fetch.len();
             if skipped > 0 {
                 debug!(
@@ -187,42 +194,26 @@ impl RefreshService {
                 listed: listed_at_fetch.get(id).copied().flatten(),
             };
 
-            let mut admitted_this_provider = 0usize;
             for (id, keypair) in fetch.keys {
                 let pubkey = keypair.pubkey_bytes();
-                // Cache before the known-pubkey drop so an opaque id whose key is
-                // already loaded is not fetched again. `keypair` still drops (and zeroizes)
-                // on the continue below. Denylist was applied inside fetch_provider_keys.
+                // Stage the id before the known-pubkey drop so an opaque id whose key
+                // is already loaded is not fetched again. `keypair` still drops (and
+                // zeroizes) on the continue below. Denylist was applied inside
+                // fetch_provider_keys.
                 let entry = cached_id(&id, pubkey);
-                self.known_ids.insert((slot, id), entry);
-                if self.known_pubkeys.contains(&pubkey) {
+                staged.ids.push(((slot, id), entry));
+                if self.known_pubkeys.contains(&pubkey) || !staged.pubkeys.insert(pubkey) {
                     continue;
                 }
-
-                let pubkey_hex = format!("0x{}", hex::encode(pubkey));
-                info!(
-                    pubkey = %TruncatedPubkey::new(&pubkey_hex),
-                    source = %provider_name,
-                    "Discovered new key during refresh"
-                );
-
-                self.known_pubkeys.insert(pubkey);
-                new_keys.push(keypair);
-                admitted_this_provider += 1;
+                staged.keys.push((provider_name.clone(), keypair));
             }
             for (id, pubkey) in fetch.denied {
                 let entry = cached_id(&id, pubkey);
-                self.known_ids.insert((slot, id), entry);
-            }
-
-            // Increment (never overwrite) the boot-set source total by newly admitted keys.
-            if admitted_this_provider > 0 {
-                RVC_SECRET_PROVIDER_KEYS_LOADED
-                    .with_label_values(&[provider_name.as_str()])
-                    .add(admitted_this_provider as f64);
+                staged.ids.push(((slot, id), entry));
             }
         }
 
+        let new_keys = self.commit(staged);
         let total = self.known_pubkeys.len();
         let new_count = new_keys.len();
         let duration_ms = start.elapsed().as_millis();
@@ -242,22 +233,53 @@ impl RefreshService {
     /// denylisted on this call. A cache hit whose pubkey is neither is fetched
     /// again, which is how a cleared denylist entry is loaded. A rejected key
     /// is removed from the map, so the next cycle is a cache miss.
-    fn should_fetch(&self, slot: usize, entry: &SecretKeyEntry) -> bool {
+    ///
+    /// `staged` holds the pubkeys that this refresh has found so far. They
+    /// count as loaded, so a later provider does not fetch the same key.
+    fn should_fetch(
+        &self,
+        slot: usize,
+        entry: &SecretKeyEntry,
+        staged: &HashSet<[u8; 48]>,
+    ) -> bool {
+        let loaded =
+            |pubkey: &[u8; 48]| self.known_pubkeys.contains(pubkey) || staged.contains(pubkey);
         if let Some(pubkey) = self.cached_pubkey(slot, &entry.id) {
-            if self.known_pubkeys.contains(&pubkey)
-                || self.is_denied.as_ref().is_some_and(|deny| deny(&pubkey))
-            {
+            if loaded(&pubkey) || self.is_denied.as_ref().is_some_and(|deny| deny(&pubkey)) {
                 return false;
             }
         }
-        !listed_pubkey(entry).is_some_and(|pk| self.known_pubkeys.contains(&pk))
+        !listed_pubkey(entry).is_some_and(|pk| loaded(&pk))
+    }
+
+    /// Apply the stage of a refresh that has ended: cache its ids, mark its
+    /// pubkeys known, add its keys to `RVC_SECRET_PROVIDER_KEYS_LOADED`, log
+    /// each key, and return the keys.
+    fn commit(&mut self, staged: Staged) -> Vec<Keypair> {
+        self.known_ids.extend(staged.ids);
+        let mut keys = Vec::with_capacity(staged.keys.len());
+        for (source, keypair) in staged.keys {
+            let pubkey = keypair.pubkey_bytes();
+            let pubkey_hex = format!("0x{}", hex::encode(pubkey));
+            info!(
+                pubkey = %TruncatedPubkey::new(&pubkey_hex),
+                source = %source,
+                "Discovered new key during refresh"
+            );
+            // Increment (never overwrite) the boot-set source total.
+            RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[source.as_str()]).inc();
+            self.known_pubkeys.insert(pubkey);
+            keys.push(keypair);
+        }
+        keys
     }
 
     fn cached_pubkey(&self, slot: usize, id: &str) -> Option<[u8; 48]> {
         self.known_ids.get(&(slot, id.to_owned())).map(|cached| cached.pubkey)
     }
 
-    /// Drop a rejected key from both sets so the next cycle offers it again.
+    /// Drop a key that was rejected or not offered from both sets, so the next
+    /// cycle offers it again.
     fn forget_rejected_pubkey(&mut self, pubkey: &[u8; 48]) {
         self.known_pubkeys.remove(pubkey);
         self.known_ids.retain(|_, cached| cached.pubkey != *pubkey);
@@ -272,28 +294,53 @@ impl RefreshService {
     /// started: that call ends on its own thread. A panic in `on_new_key`
     /// panics this future.
     ///
-    /// Returns the service after `cancel_token` fires.
+    /// Returns the service after `cancel_token` fires. A cancel during a
+    /// refresh drops that refresh (see [`Self::refresh`]), so the return does
+    /// not wait for a provider or a decrypt. A cancel during the offers stops
+    /// them after the current call. A key that is not offered is forgotten
+    /// like a rejected key.
     pub async fn run<F>(mut self, on_new_key: F) -> Self
     where
         F: Fn(SecretKey) -> bool + Send + Sync + 'static,
     {
         let on_new_key = Arc::new(on_new_key);
+        let cancel_token = self.cancel_token.clone();
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(self.interval) => {
-                    let new_keys = self.refresh_keypairs().await;
-                    for keypair in new_keys {
-                        let pubkey = keypair.pubkey_bytes();
-                        if !offer_key(&on_new_key, keypair.into_secret_key()).await {
-                            self.forget_rejected_pubkey(&pubkey);
-                        }
-                    }
+                biased;
+                _ = cancel_token.cancelled() => break,
+                _ = tokio::time::sleep(self.interval) => {}
+            }
+            let new_keys = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                new_keys = self.refresh_keypairs() => new_keys,
+            };
+            for keypair in new_keys {
+                let pubkey = keypair.pubkey_bytes();
+                // After a cancel, the rest of the keys are not offered. Each one
+                // drops here and zeroizes.
+                if cancel_token.is_cancelled()
+                    || !offer_key(&on_new_key, keypair.into_secret_key()).await
+                {
+                    self.forget_rejected_pubkey(&pubkey);
                 }
-                _ = self.cancel_token.cancelled() => break,
             }
         }
         self
     }
+}
+
+/// What one refresh has found. [`RefreshService::commit`] applies it when the
+/// refresh ends. A dropped refresh drops it, and each staged key zeroizes.
+#[derive(Default)]
+struct Staged {
+    /// Each id that a fetch resolved, with its cache entry.
+    ids: Vec<((usize, String), CachedId)>,
+    /// The pubkeys of `keys`, so a second id or provider adds no key twice.
+    pubkeys: HashSet<[u8; 48]>,
+    /// The keys that are not known yet, with the name of their provider.
+    keys: Vec<(String, Keypair)>,
 }
 
 /// A resolved id: the pubkey of the key that the fetch returned, and the last
@@ -579,7 +626,7 @@ mod tests {
         assert_eq!(new_keys.len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_run_calls_callback_for_new_keys() {
         let sk = SecretKey::generate();
         let expected_pubkey = sk.public_key().to_bytes();
@@ -624,7 +671,7 @@ mod tests {
     }
 
     /// A callback that rejects the key must not keep it in `known_pubkeys`.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_rejected_callback_is_offered_again() {
         let sk = SecretKey::generate();
         let provider = MockSecretProvider {
@@ -2298,5 +2345,369 @@ mod tests {
         .await
         .expect("permits return after the blocking body finishes");
         assert_eq!(observed.available_permits(), DEFAULT_DECRYPT_CONCURRENCY);
+    }
+
+    // ── #1166: a cancel ends `run` during a refresh ───────────────────────
+
+    /// Counts the tasks that wait for a decrypt permit.
+    struct QueueProbe(tokio::sync::watch::Sender<isize>);
+
+    impl DecryptProbe for QueueProbe {
+        fn queued(&self, delta: isize) {
+            self.0.send_modify(|queued| *queued += delta);
+        }
+    }
+
+    /// Run `service` on a spawned task and record each pubkey it offers.
+    fn spawn_run(
+        service: RefreshService,
+        offered: Arc<Mutex<Vec<[u8; 48]>>>,
+    ) -> tokio::task::JoinHandle<RefreshService> {
+        tokio::spawn(service.run(move |sk| {
+            offered.lock().push(pubkey_of(&sk));
+            true
+        }))
+    }
+
+    /// The service that `run` returns, or `None` if `run` cannot end without
+    /// more input. Use it only on a `current_thread` runtime with a paused
+    /// clock. There the clock moves only when no task can run, and Tokio holds
+    /// it while a `spawn_blocking` task is in flight (`BlockingSchedule`
+    /// inhibits auto-advance on a `current_thread` runtime, not on a
+    /// multi-thread runtime). So the sleep ends only when `run` waits for
+    /// input that does not come.
+    async fn run_ends_without_more_input(
+        run: &mut tokio::task::JoinHandle<RefreshService>,
+    ) -> Option<RefreshService> {
+        tokio::select! {
+            biased;
+            joined = run => Some(joined.expect("run does not panic")),
+            _ = tokio::time::sleep(Duration::from_secs(24 * 3600)) => None,
+        }
+    }
+
+    fn pubkeys(keys: &[SecretKey]) -> HashSet<[u8; 48]> {
+        keys.iter().map(pubkey_of).collect()
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancel_ends_run_while_a_refresh_waits_for_a_decrypt_permit() {
+        let (tx, mut queued) = tokio::sync::watch::channel(0isize);
+        let limiter =
+            DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(Arc::new(QueueProbe(tx)));
+        let observed = limiter.clone();
+        let mut held = Vec::with_capacity(DEFAULT_DECRYPT_CONCURRENCY);
+        for _ in 0..DEFAULT_DECRYPT_CONCURRENCY {
+            held.push(observed.acquire().await.expect("pool is open"));
+        }
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let provider = MockSecretProvider {
+            name: "cancel-in-permit-wait".to_string(),
+            keys: vec![make_raw_key_entry("a", &sk_a), make_raw_key_entry("b", &sk_b)],
+            list_error: None,
+        };
+        let cancel = CancellationToken::new();
+        let service = RefreshService::new(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            Duration::from_secs(1),
+            cancel.clone(),
+        )
+        .with_decrypt_limiter(limiter);
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let mut run = spawn_run(service, Arc::clone(&offered));
+
+        queued.wait_for(|queued| *queued >= 2).await.expect("probe sender lives");
+        cancel.cancel();
+        let Some(mut service) = run_ends_without_more_input(&mut run).await else {
+            panic!("run must end while the refresh waits for a decrypt permit");
+        };
+
+        assert!(offered.lock().is_empty(), "no key is offered after the cancel");
+        assert!(service.known_pubkeys.is_empty(), "no key is marked known without a return");
+        drop(held);
+        let next = service.refresh().await;
+        assert_eq!(pubkeys(&next), HashSet::from([pubkey_of(&sk_a), pubkey_of(&sk_b)]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancel_ends_run_while_a_decrypt_runs_and_the_permit_stays_held() {
+        let runtime_thread = std::thread::current().id();
+        let (tx, mut arrived) = tokio::sync::watch::channel(0usize);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let probe = Arc::new(ParkProbe { arrived: tx, gate: Arc::clone(&gate), runtime_thread });
+        let limiter =
+            DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(Arc::clone(&probe) as _);
+        let observed = limiter.clone();
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let provider = MockSecretProvider {
+            name: "cancel-in-conversion".to_string(),
+            keys: vec![make_raw_key_entry("a", &sk_a), make_raw_key_entry("b", &sk_b)],
+            list_error: None,
+        };
+        let cancel = CancellationToken::new();
+        let service = RefreshService::new(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            Duration::from_millis(1),
+            cancel.clone(),
+        )
+        .with_decrypt_limiter(limiter);
+        let guard = RefreshGate { gate: Arc::clone(&gate) };
+        let probe_handles = Arc::strong_count(&probe);
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let run = spawn_run(service, Arc::clone(&offered));
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            arrived.wait_for(|count| *count >= DEFAULT_DECRYPT_CONCURRENCY),
+        )
+        .await
+        .expect("decrypt park hang guard")
+        .expect("probe sender lives");
+        cancel.cancel();
+        let service = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("run must end while a decrypt runs")
+            .expect("run does not panic");
+
+        // A reaped per-entry task drops its limiter clone. Each parked blocking
+        // body keeps its own probe clone until the gate opens.
+        let reaped = probe_handles + DEFAULT_DECRYPT_CONCURRENCY;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while Arc::strong_count(&probe) != reaped {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the aborted per-entry tasks are reaped");
+
+        {
+            let (lock, _) = &*gate;
+            assert!(!*lock.lock().unwrap_or_else(|err| err.into_inner()), "the decrypts still run");
+        }
+        assert_eq!(
+            observed.available_permits(),
+            0,
+            "each blocking body keeps its decrypt permit after the cancel"
+        );
+        assert!(offered.lock().is_empty());
+        assert!(service.known_pubkeys.is_empty());
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut held = Vec::with_capacity(DEFAULT_DECRYPT_CONCURRENCY);
+            for _ in 0..DEFAULT_DECRYPT_CONCURRENCY {
+                held.push(observed.acquire().await.expect("pool stays open"));
+            }
+        })
+        .await
+        .expect("permits return after the blocking bodies end");
+    }
+
+    /// A provider whose first `list_keys` never ends. Later listings are empty.
+    struct ListParksOnce {
+        first: AtomicBool,
+        arrived: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait]
+    impl SecretProvider for ListParksOnce {
+        fn name(&self) -> &str {
+            "list-parks-once"
+        }
+
+        async fn list_keys(&self) -> Result<Vec<SecretKeyEntry>, SecretProviderError> {
+            if self.first.swap(false, Ordering::SeqCst) {
+                self.arrived.send_replace(true);
+                std::future::pending::<()>().await;
+            }
+            Ok(Vec::new())
+        }
+
+        async fn fetch_key(&self, _id: &str) -> Result<KeyMaterial, SecretProviderError> {
+            Err(SecretProviderError::Provider("nothing is listed".to_string()))
+        }
+    }
+
+    /// Run `[earlier, ListParksOnce]`, cancel while the later provider lists
+    /// its keys, and return the service that `run` returns.
+    async fn cancel_during_the_later_provider(
+        earlier: Arc<dyn SecretProvider>,
+        deny: Option<DenylistCheck>,
+    ) -> RefreshService {
+        let (tx, mut arrived) = tokio::sync::watch::channel(false);
+        let later = ListParksOnce { first: AtomicBool::new(true), arrived: tx };
+        let cancel = CancellationToken::new();
+        let service = RefreshService::with_denylist(
+            vec![earlier, Arc::new(later)],
+            HashSet::new(),
+            deny,
+            Duration::from_secs(1),
+            cancel.clone(),
+        );
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let mut run = spawn_run(service, Arc::clone(&offered));
+
+        arrived.wait_for(|arrived| *arrived).await.expect("probe sender lives");
+        cancel.cancel();
+        let Some(service) = run_ends_without_more_input(&mut run).await else {
+            panic!("run must end while a later provider lists its keys");
+        };
+        assert!(offered.lock().is_empty(), "no key is offered after the cancel");
+        assert!(service.known_pubkeys.is_empty(), "a cancelled refresh marks no pubkey known");
+        assert!(service.known_ids.is_empty(), "a cancelled refresh caches no id");
+        service
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancel_in_a_later_provider_commits_nothing_and_the_next_refresh_fetches_again() {
+        let sk = SecretKey::generate();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let earlier = counting_raw("earlier", "earlier-id", &sk, Arc::clone(&fetches));
+
+        let mut service = cancel_during_the_later_provider(Arc::new(earlier), None).await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        let next = service.refresh().await;
+        assert_eq!(pubkeys(&next), HashSet::from([pubkey_of(&sk)]), "the next refresh loads it");
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "the next refresh fetches the id again");
+        assert!(service.refresh().await.is_empty(), "a key is returned once");
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "the committed id is cached");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_key_denylisted_after_a_cancelled_refresh_is_not_returned() {
+        let sk = SecretKey::generate();
+        let pk = pubkey_of(&sk);
+        let earlier = MockSecretProvider {
+            name: "deny-after-cancel".to_string(),
+            keys: vec![make_raw_key_entry("earlier-id", &sk)],
+            list_error: None,
+        };
+        let denied = Arc::new(Mutex::new(HashSet::<[u8; 48]>::new()));
+        let deny_set = Arc::clone(&denied);
+        let deny: DenylistCheck =
+            Arc::new(move |pubkey: &[u8; 48]| deny_set.lock().contains(pubkey));
+
+        let mut service = cancel_during_the_later_provider(Arc::new(earlier), Some(deny)).await;
+        denied.lock().insert(pk);
+
+        assert!(service.refresh().await.is_empty(), "a denylisted key is not returned");
+        assert!(!service.known_pubkeys.contains(&pk));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_key_deleted_from_its_provider_after_a_cancelled_refresh_is_not_returned() {
+        let sk = SecretKey::generate();
+        let entries = Arc::new(Mutex::new(vec![ListedRaw {
+            id: "earlier-id".to_string(),
+            bytes: Zeroizing::new(sk.to_bytes()),
+        }]));
+        let earlier = MutableOpaqueList {
+            entries: Arc::clone(&entries),
+            fetches: Arc::new(AtomicUsize::new(0)),
+            fetched_ids: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut service = cancel_during_the_later_provider(Arc::new(earlier), None).await;
+        entries.lock().clear();
+
+        assert!(service.refresh().await.is_empty(), "a deleted key is not returned");
+        assert!(!service.known_pubkeys.contains(&pubkey_of(&sk)));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancelled_refresh_does_not_count_its_keys_as_loaded() {
+        const SOURCE: &str = "gauge-after-cancel";
+        let sk = SecretKey::generate();
+        let earlier = MockSecretProvider {
+            name: SOURCE.to_string(),
+            keys: vec![make_raw_key_entry("earlier-id", &sk)],
+            list_error: None,
+        };
+        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
+
+        let mut service = cancel_during_the_later_provider(Arc::new(earlier), None).await;
+        assert_eq!(gauge.get(), 3.0, "a cancelled refresh adds nothing to KEYS_LOADED");
+
+        assert_eq!(service.refresh().await.len(), 1);
+        assert_eq!(gauge.get(), 4.0, "a refresh that ends adds its key");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancel_during_the_offers_stops_them_and_forgets_the_rest() {
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let provider = MockSecretProvider {
+            name: "cancel-in-offers".to_string(),
+            keys: vec![make_raw_key_entry("a", &sk_a), make_raw_key_entry("b", &sk_b)],
+            list_error: None,
+        };
+        let cancel = CancellationToken::new();
+        let service = RefreshService::new(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            Duration::from_secs(1),
+            cancel.clone(),
+        );
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&offered);
+        let mut run = tokio::spawn(service.run(move |sk| {
+            record.lock().push(pubkey_of(&sk));
+            cancel.cancel();
+            true
+        }));
+
+        let Some(service) = run_ends_without_more_input(&mut run).await else {
+            panic!("run must end after the cancel in the first offer");
+        };
+        let offered = offered.lock().clone();
+        assert_eq!(offered.len(), 1, "no key is offered after the cancel");
+        assert_eq!(
+            service.known_pubkeys,
+            HashSet::from([offered[0]]),
+            "a key that was not offered is not known"
+        );
+        assert_eq!(service.known_ids.len(), 1, "the id of a key that was not offered is forgotten");
+    }
+
+    #[tokio::test]
+    async fn a_key_staged_by_an_earlier_provider_is_not_fetched_or_returned_again() {
+        let sk = SecretKey::generate();
+        let counted = |name: &str, entry, fetches: &Arc<AtomicUsize>| -> Arc<dyn SecretProvider> {
+            Arc::new(CountingProvider {
+                inner: MockSecretProvider {
+                    name: name.to_string(),
+                    keys: vec![entry],
+                    list_error: None,
+                },
+                fetches: Arc::clone(fetches),
+            })
+        };
+        let opaque_fetches = Arc::new(AtomicUsize::new(0));
+        let listed_fetches = Arc::new(AtomicUsize::new(0));
+        let again_fetches = Arc::new(AtomicUsize::new(0));
+        let providers = vec![
+            counted("opaque", make_raw_key_entry("k", &sk), &opaque_fetches),
+            counted("listed", make_raw_key_entry_with_pubkey("k", &sk), &listed_fetches),
+            counted("opaque-again", make_raw_key_entry("k", &sk), &again_fetches),
+        ];
+        let mut service = fresh_service(providers, HashSet::new(), None);
+
+        let keys = service.refresh().await;
+
+        assert_eq!(keys.len(), 1, "one key for one pubkey");
+        assert_eq!(opaque_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            listed_fetches.load(Ordering::SeqCst),
+            0,
+            "a listed staged pubkey is not fetched"
+        );
+        assert_eq!(again_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(service.cached_pubkey(2, "k"), Some(pubkey_of(&sk)), "its id is still cached");
     }
 }
