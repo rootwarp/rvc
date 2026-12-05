@@ -508,6 +508,10 @@ rvc-signer and the Web3Signer client decoded a block body as Electra, and then a
 
 The validator client does the same check before it signs a block with a local key or a gRPC key. If the body does not have the layout of the active fork, rvc does not sign the block and does not write a slashing protection record (#1086).
 
+## Keymanager API: DELETE removes each keystore file that rvc can load
+
+DELETE left some unusual keystore files in the directory, for example a file with deep JSON in an unknown field. The key did not load again, because it was on the deletion denylist. Now DELETE removes these files. It also logs a warning for a file that it cannot read.
+
 ## Keymanager: a key that is deleted at the end of its import stays deleted
 
 If a DELETE removed a key just after its import finished, rvc could start the doppelganger window of the deleted key. A deleted keystore then also got a validator row again. If the key signed on a second client, rvc could report a false doppelganger detection and stop with exit 12. Now rvc starts the window only if the key is still loaded. This applies to keystores and to remote keys.

@@ -2254,6 +2254,27 @@ fn delete_not_loaded_key_removes_its_keystore_and_reports_deleted() {
 }
 
 #[test]
+fn delete_removes_each_copy_of_a_keystore_also_with_a_prefixed_pubkey() {
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let pk = SecretKey::generate().public_key().to_bytes();
+    let copies = [("bare", ""), ("lower", "0x"), ("upper", "0X")].map(|(name, prefix)| {
+        let path = keystore_dir.path().join(format!("{name}.json"));
+        std::fs::write(&path, format!(r#"{{"pubkey":"{prefix}{}"}}"#, hex::encode(pk))).unwrap();
+        path
+    });
+    // A list of pubkeys is not a keystore.
+    let list = keystore_dir.path().join("pubkeys.json");
+    std::fs::write(&list, format!(r#"["{}"]"#, hex::encode(pk))).unwrap();
+
+    assert!(adapter.delete_keystore(&pk).expect("delete"));
+    for path in copies {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    assert!(list.exists());
+}
+
+#[test]
 fn delete_not_loaded_key_leaves_last_byte_first_byte_and_description_neighbours() {
     let keystore_dir = TempDir::new().unwrap();
     let (adapter, composite, _validators) = validators_backed_adapter(keystore_dir.path());
@@ -3051,6 +3072,63 @@ impl FailedImport {
         let toml = self.validators_dir.path().join("validators.toml");
         restart(self.keystore_dir.path(), &toml, [self.pk(), self.healthy]).await
     }
+}
+
+/// Boot loads both files, so DELETE must find them. The denylist stops a copy that comes back.
+#[tokio::test]
+async fn delete_removes_each_form_of_keystore_that_boot_loads() {
+    for form in ["deep", "array"] {
+        let import = FailedImport::new();
+        let json = encrypt_json(&import.sk, "testpass");
+        let document = if form == "deep" {
+            let deep = "[".repeat(200) + &"]".repeat(200);
+            json.replacen('{', &format!(r#"{{"extra":{deep},"#), 1)
+        } else {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let fields = ["crypto", "description", "pubkey", "path", "uuid", "version"];
+            serde_json::Value::from(fields.map(|field| v[field].clone()).to_vec()).to_string()
+        };
+        std::fs::write(import.json(), &document).unwrap();
+        assert_eq!(import.restart().await.expect("boot"), [Some(true), Some(true)], "{form}");
+
+        assert!(import.adapter.delete_keystore(&import.pk()).expect("delete"), "{form}");
+        assert!(!import.json().exists(), "{form}");
+
+        std::fs::write(import.json(), &document).unwrap();
+        assert_eq!(import.restart().await.expect("boot"), [None, Some(true)], "{form}");
+    }
+}
+
+/// The file can be good again at the next start. The denylist then stops the key.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn delete_logs_an_unreadable_keystore_and_the_key_stays_deleted() {
+    let import = FailedImport::new();
+    std::fs::write(import.json(), [0xff]).unwrap();
+    let dangling = import.keystore_dir.path().join("dangling.json");
+    std::os::unix::fs::symlink("no-such-file", &dangling).unwrap();
+
+    assert!(!import.adapter.delete_keystore(&import.pk()).expect("delete"));
+    assert!(import.json().exists());
+    assert!(logs_contain("DELETE cannot read a keystore file and leaves it in place"));
+    assert!(logs_contain(&format!("{}.json", pubkey_hex(import.pk()))));
+    assert!(logs_contain("dangling.json"));
+
+    std::fs::remove_file(&dangling).unwrap();
+    std::fs::write(import.json(), encrypt_json(&import.sk, "testpass")).unwrap();
+    assert_eq!(import.restart().await.expect("boot"), [None, Some(true)]);
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn delete_skips_a_directory_with_the_name_of_a_keystore() {
+    let import = FailedImport::new();
+    let directory = import.keystore_dir.path().join("x.json");
+    std::fs::create_dir(&directory).unwrap();
+
+    import.adapter.delete_keystore(&import.pk()).expect("delete");
+    assert!(directory.is_dir());
+    assert!(!logs_contain("DELETE cannot read a keystore file"));
 }
 
 /// The keystore file, the denylist entry and the disabled row all fail.

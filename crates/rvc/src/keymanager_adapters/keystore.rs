@@ -992,7 +992,10 @@ fn remove_matching_keystore_files(
 
         let canonical_file = match path.canonicalize() {
             Ok(path) => path,
-            Err(_) => continue,
+            Err(e) => {
+                warn_unreadable_keystore(pubkey, &name, &e);
+                continue;
+            }
         };
         if !canonical_file.starts_with(&canonical_dir) {
             warn!(
@@ -1001,10 +1004,17 @@ fn remove_matching_keystore_files(
             );
             continue;
         }
+        // Boot also skips a path that is not a file.
+        if !canonical_file.is_file() {
+            continue;
+        }
 
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
-            Err(_) => continue,
+            Err(e) => {
+                warn_unreadable_keystore(pubkey, &name, &e);
+                continue;
+            }
         };
         if parsed_keystore_pubkey(&content) != Some(*pubkey) {
             continue;
@@ -1028,14 +1038,33 @@ fn remove_matching_keystore_files(
     Ok(removed)
 }
 
+/// The file can belong to any key. The denylist stops `pubkey` after a restart.
+fn warn_unreadable_keystore(pubkey: &Pubkey, name: &str, error: &std::io::Error) {
+    warn!(
+        pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+        file = ?name,
+        error = %error,
+        "DELETE cannot read a keystore file and leaves it in place"
+    );
+}
+
 /// Decode the EIP-2335 `pubkey` field to 48 bytes.
+///
+/// Boot reads the file as a [`Keystore`], so this does it first: DELETE must
+/// find each file that boot can load. `serde_json::Value` refuses some of them,
+/// for example a file with deep JSON in an unknown field.
 ///
 /// Accepts a bare hex string or a `0x` / `0X` prefix. Any other length or
 /// non-hex text is not a match.
 fn parsed_keystore_pubkey(content: &str) -> Option<Pubkey> {
-    let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-    let pk_str = value.get("pubkey")?.as_str()?;
-    let bare = pk_str.strip_prefix("0x").or_else(|| pk_str.strip_prefix("0X")).unwrap_or(pk_str);
+    let pk_str = match Keystore::from_json(content) {
+        Ok(keystore) => keystore.pubkey?,
+        Err(_) => {
+            let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
+            value.get("pubkey")?.as_str()?.to_string()
+        }
+    };
+    let bare = pk_str.strip_prefix("0x").or_else(|| pk_str.strip_prefix("0X")).unwrap_or(&pk_str);
     if bare.len() != std::mem::size_of::<Pubkey>() * 2 {
         return None;
     }
