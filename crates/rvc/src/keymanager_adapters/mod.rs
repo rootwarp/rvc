@@ -18,6 +18,14 @@ mod voluntary_exit;
 #[cfg(test)]
 mod tests;
 
+/// `"<what> task <id> <kind>"` for a blocking task that did not finish, where
+/// the kind is `cancelled` or `panicked`. The text of `err` can contain the
+/// panic payload, thus it is not used.
+fn task_failure(what: &str, err: &tokio::task::JoinError) -> String {
+    let kind = if err.is_cancelled() { "cancelled" } else { "panicked" };
+    format!("{what} task {} {kind}", err.id())
+}
+
 pub use config::ValidatorConfigManagerAdapter;
 pub use doppelganger::{scan_and_rearm_gate, DoppelgangerDisabledMonitor, ForwardWindowMonitor};
 pub use keystore::KeystoreManagerAdapter;

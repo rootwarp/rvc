@@ -3268,3 +3268,22 @@ async fn failed_import_empties_its_keystore_when_the_unlink_is_not_synced() {
     assert!(!import.json().exists());
     assert_eq!(std::fs::metadata(&kept).unwrap().len(), 0);
 }
+
+/// #1168: a panic in the blocking import is an error with the kind and the
+/// task id, and no part of the panic payload.
+#[test]
+fn a_panicked_import_task_returns_its_kind_and_no_payload() {
+    let password = "import-only-testpass";
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let sk = SecretKey::generate();
+    adapter.set_during_blocking_hook(Arc::new(|| panic!("sentinel-1168-import")));
+
+    let err = block_on(adapter.import_keystore(&encrypt_json(&sk, password), password))
+        .expect_err("the import task panics");
+
+    let msg = err.to_string();
+    assert!(!msg.contains("sentinel") && !format!("{err:?}").contains("sentinel"), "{err:?}");
+    assert!(msg.contains("keystore import task ") && msg.ends_with(" panicked"), "{msg}");
+    assert!(!adapter.has_key(&sk.public_key().to_bytes()));
+}

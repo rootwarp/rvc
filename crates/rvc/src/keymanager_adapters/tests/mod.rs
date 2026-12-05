@@ -244,3 +244,23 @@ mod quiesce;
 mod remote;
 mod server;
 mod spawn;
+
+mod task_failure_tests {
+    use super::super::task_failure;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn task_failure_gives_the_kind_and_id_of_a_panic_and_no_payload() {
+        let err = tokio::task::spawn_blocking(|| panic!("sentinel-1168"))
+            .await
+            .expect_err("the task panics");
+        assert_eq!(task_failure("x", &err), format!("x task {} panicked", err.id()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn task_failure_tells_a_cancel_from_a_panic() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.expect_err("cancelled");
+        assert_eq!(task_failure("x", &err), format!("x task {} cancelled", err.id()));
+    }
+}

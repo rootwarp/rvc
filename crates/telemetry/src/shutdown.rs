@@ -21,7 +21,11 @@ pub async fn shutdown_tracing(guard: TracingGuard) {
     match result {
         Ok(Ok(Ok(()))) => tracing::info!("OpenTelemetry traces flushed"),
         Ok(Ok(Err(e))) => tracing::warn!(error = %e, "OpenTelemetry shutdown error"),
-        Ok(Err(e)) => tracing::warn!(error = %e, "OpenTelemetry shutdown task panicked"),
+        Ok(Err(e)) => {
+            // The text of `e` can contain the panic payload.
+            let kind = if e.is_cancelled() { "cancelled" } else { "panicked" };
+            tracing::warn!(task_id = %e.id(), kind, "OpenTelemetry shutdown task did not finish");
+        }
         Err(_) => tracing::warn!("OpenTelemetry shutdown timed out after 5s"),
     }
 }

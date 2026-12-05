@@ -254,7 +254,7 @@ fn millis(duration: std::time::Duration) -> u64 {
 }
 
 fn export_task_error(err: tokio::task::JoinError) -> SlashingProtectionError {
-    SlashingProtectionError::Backend(format!("interchange export task failed: {err}"))
+    SlashingProtectionError::Backend(super::task_failure("interchange export", &err))
 }
 
 #[cfg(test)]
@@ -323,7 +323,7 @@ impl SlashingProtection for SlashingProtectionAdapter {
         })
         .await
         .map_err(|e| {
-            SlashingProtectionError::Backend(format!("interchange import task failed: {e}"))
+            SlashingProtectionError::Backend(super::task_failure("interchange import", &e))
         })?;
         joined
     }

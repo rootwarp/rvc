@@ -261,7 +261,11 @@ impl DeleteExportGuard {
     async fn end(mut self) {
         let count = self.0.take();
         if let Err(e) = run_key_set_call(move || drop(count)).await {
-            error!(error = %e, "keystore delete export end task failed");
+            error!(
+                task_id = %e.id(),
+                kind = join_kind(&e),
+                "keystore delete export end task did not finish"
+            );
         }
     }
 }
@@ -322,7 +326,11 @@ async fn delete_keystores_inner(
     })
     .await
     .map_err(|e| {
-        error!(error = %e, "keystore delete membership task failed");
+        error!(
+            task_id = %e.id(),
+            kind = join_kind(&e),
+            "keystore delete membership task did not finish"
+        );
         ApiError::Internal("keystore delete failed; no keystores deleted".into())
     })?;
 
@@ -380,7 +388,11 @@ async fn delete_exported_keystores(
             ));
         }
         Err(e) => {
-            error!(error = %e, "validator disable task failed before delete");
+            error!(
+                task_id = %e.id(),
+                kind = join_kind(&e),
+                "validator disable task did not finish before delete"
+            );
             return Err(ApiError::Internal(
                 "validator disable was not persisted; no keystores deleted".into(),
             ));
@@ -522,7 +534,7 @@ async fn delete_exported_keystores(
                 .unwrap_or_else(|e| {
                     (
                         ConfigRemoval::NotAttempted,
-                        Err(DeleteKeystoreError::Io(format!("keystore delete task failed: {e}"))),
+                        Err(DeleteKeystoreError::Io(task_failure("keystore delete", &e))),
                     )
                 });
 
@@ -664,9 +676,7 @@ async fn import_remote_keys_inner(
                 })
                 .await
                 .unwrap_or_else(|e| {
-                    Err(ImportRemoteKeyError::Backend(format!(
-                        "remote key import task failed: {e}"
-                    )))
+                    Err(ImportRemoteKeyError::Backend(task_failure("remote key import", &e)))
                 });
                 match imported {
                     Ok(lifecycle) => {
@@ -764,9 +774,7 @@ async fn delete_remote_keys_inner(
                 })
                 .await
                 .unwrap_or_else(|e| {
-                    Err(DeleteRemoteKeyError::Backend(format!(
-                        "remote key delete task failed: {e}"
-                    )))
+                    Err(DeleteRemoteKeyError::Backend(task_failure("remote key delete", &e)))
                 });
                 match delete_result {
                     Ok(true) => {
@@ -1111,6 +1119,22 @@ async fn run_key_set_call<T: Send + 'static>(
     tokio::task::spawn_blocking(move || span.in_scope(call)).await
 }
 
+/// `"<what> task <id> <kind>"` for a blocking task that did not finish, where
+/// the kind is `cancelled` or `panicked`. The text of `err` can contain the
+/// panic payload, thus it is not used.
+fn task_failure(what: &str, err: &tokio::task::JoinError) -> String {
+    format!("{what} task {} {}", err.id(), join_kind(err))
+}
+
+/// `"cancelled"` for a cancelled task, otherwise `"panicked"`.
+fn join_kind(err: &tokio::task::JoinError) -> &'static str {
+    if err.is_cancelled() {
+        "cancelled"
+    } else {
+        "panicked"
+    }
+}
+
 /// Rate-limit window for `import_keystores` (ISSUE-4.7 / L-7).
 const IMPORT_KEYSTORES_WINDOW_SECS: u64 = 60;
 /// Maximum allowed `import_keystores` calls per API token per window.
@@ -1226,6 +1250,22 @@ pub async fn set_attesting_enabled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn task_failure_gives_the_kind_and_id_of_a_panic_and_no_payload() {
+        let err = tokio::task::spawn_blocking(|| panic!("sentinel-1168"))
+            .await
+            .expect_err("the task panics");
+        assert_eq!(task_failure("x", &err), format!("x task {} panicked", err.id()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn task_failure_tells_a_cancel_from_a_panic() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.expect_err("cancelled");
+        assert_eq!(task_failure("x", &err), format!("x task {} cancelled", err.id()));
+    }
 
     // --- parse_eth_address tests ---
 
