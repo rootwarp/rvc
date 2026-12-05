@@ -76,8 +76,13 @@ pub(crate) struct Phase2SignerPermits {
 
 impl Phase2SignerPermits {
     /// `permits` is [`DispatchLimits::concurrency`].
+    ///
+    /// `permits` below 1 is raised to 1, and `permits` above
+    /// `Semaphore::MAX_PERMITS` is lowered to that limit: `Semaphore::new`
+    /// panics above it. `Config::validate` refuses a concurrency above 512.
     pub(crate) fn new(permits: usize) -> Self {
-        Self { inner: std::sync::Arc::new(tokio::sync::Semaphore::new(permits.max(1))) }
+        let permits = permits.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        Self { inner: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)) }
     }
 
     /// Wait until `deadline` for one permit.
@@ -258,6 +263,18 @@ mod tests {
         assert!(DispatchLimits::validated(0, 2).is_err());
         assert!(DispatchLimits::validated(32, 0).is_err());
         assert!(DispatchLimits::validated(0, 0).is_err());
+    }
+
+    #[test]
+    fn phase2_signer_permits_clamp_to_semaphore_range() {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        for (requested, expected) in
+            [(0, 1), (1, 1), (512, 512), (max, max), (max + 1, max), (usize::MAX, max)]
+        {
+            let built = std::panic::catch_unwind(move || Phase2SignerPermits::new(requested));
+            let permits = built.unwrap_or_else(|_| panic!("requested {requested} must not panic"));
+            assert_eq!(permits.inner.available_permits(), expected, "requested {requested}");
+        }
     }
 
     /// The permit becomes free in the same poll that the deadline is due.
