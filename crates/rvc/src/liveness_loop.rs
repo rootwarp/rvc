@@ -5970,12 +5970,44 @@ mod tests {
         }
     }
 
-    /// Wait until the fallback write of `persister` has its result, then move
-    /// paused time by the persist timeout. Paused time cannot move before:
-    /// the parked keystore writes stop the auto-advance.
-    async fn advance_after_fallback(persister: &crate::detection_marker::DetectionPersister) {
+    /// Wait until the fallback write of `persister` has its result and the
+    /// record and keystore-marker writes wait in `gate`, then assert it. The
+    /// three writes run on separate blocking threads, thus the fallback result
+    /// does not show that the keystore writes are in the gate.
+    ///
+    /// The wait stops when the watchdog of `gate` fires. The assertion then
+    /// shows the last counts read before the watchdog released the writes.
+    async fn wait_for_gated_keystore_writes(
+        persister: &crate::detection_marker::DetectionPersister,
+        gate: &crate::detection_marker::FsyncGate,
+    ) {
         use crate::detection_marker::PersistPath;
-        wait_until(|| persister.finished(PersistPath::FallbackMarker) == 1).await;
+        let mut seen = (0, 0);
+        wait_until(|| {
+            let counts = (persister.finished(PersistPath::FallbackMarker), gate.blocked());
+            if gate.watchdog_fired() {
+                return true;
+            }
+            seen = counts;
+            seen == (1, 2)
+        })
+        .await;
+        assert_eq!(
+            (seen, gate.watchdog_fired()),
+            ((1, 2), false),
+            "Before paused time moves, the fallback write must return and the two keystore writes \
+             must wait in the gate. The counts are the last ones read before the watchdog fired."
+        );
+    }
+
+    /// Wait for [`wait_for_gated_keystore_writes`], then move paused time by
+    /// the persist timeout. Paused time cannot move before: the parked
+    /// keystore writes stop the auto-advance.
+    async fn advance_after_fallback(
+        persister: &crate::detection_marker::DetectionPersister,
+        gate: &crate::detection_marker::FsyncGate,
+    ) {
+        wait_for_gated_keystore_writes(persister, gate).await;
         tokio::time::advance(crate::detection_marker::DETECTION_PERSIST_TIMEOUT).await;
     }
 
@@ -6012,7 +6044,8 @@ mod tests {
     /// drain writes the three paths off the runtime. The test requires these
     /// results:
     ///
-    /// - The fallback write returns before paused time moves.
+    /// - The fallback write returns, and the two keystore writes wait in the
+    ///   gate, before paused time moves.
     /// - 1 ns before the persist timeout, the drain still waits. At the
     ///   timeout, it returns exit 12.
     /// - The owned fallback marker holds the latched key.
@@ -6043,7 +6076,7 @@ mod tests {
             )
             .await
         });
-        wait_until(|| hung.persister.finished(PersistPath::FallbackMarker) == 1).await;
+        wait_for_gated_keystore_writes(&hung.persister, &gate).await;
         let deadline = Duration::from_secs(5);
         tokio::time::advance(deadline - Duration::from_nanos(1)).await;
         for _ in 0..8 {
@@ -6098,8 +6131,9 @@ mod tests {
     /// W4-D3d2: each fsync in the keystore directory hangs while the running
     /// loop writes the detection. The loop must write the fallback off the
     /// runtime and request exit 12 one time, with the fallback marker present
-    /// and the durable flag set at the request. The keystore writes must still
-    /// wait in the gate, and the watchdog must not fire.
+    /// and the durable flag set at the request. The two keystore writes must
+    /// wait in the gate before paused time moves and still at the request, and
+    /// the watchdog must not fire.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn running_loop_reaches_the_fallback_while_the_keystore_hangs() {
         let root =
@@ -6116,7 +6150,7 @@ mod tests {
                 requests: std::sync::Mutex::default(),
             },
         );
-        advance_after_fallback(&hung.persister).await;
+        advance_after_fallback(&hung.persister, &gate).await;
         let requests =
             || live.exits.requests.lock().expect("The test must read the requests.").len();
         wait_until(|| requests() == 1).await;
@@ -6833,6 +6867,7 @@ mod tests {
         let holds = crate::detection_marker::FsyncGate::without_watchdog();
         let hung = hung_keystore_fixture(&root, &child_key(0).public_key(), Arc::clone(&fsyncs));
         let res = crate::startup::block_on_then_shutdown(runtime, async {
+            let _open_on_panic = OpenGatesOnPanic([Arc::clone(&fsyncs), Arc::clone(&holds)]);
             let _sign = park_slashable_sign(&hung.fallback.slashing_db_path, &holds);
             let (adapter, _stores) =
                 import_adapter(&root.join("import"), &root.join("validators.toml"), None);
@@ -6850,7 +6885,7 @@ mod tests {
                 drain_inputs(executor, shutdown_rx, token, Some(detection)),
                 std::future::ready(()),
             );
-            tokio::join!(drain, advance_after_fallback(&hung.persister)).0 .1
+            tokio::join!(drain, advance_after_fallback(&hung.persister, &fsyncs)).0 .1
         });
         println!(
             "detection-exit-child: blocked_fsyncs={} blocked_holds={}",
@@ -6859,6 +6894,19 @@ mod tests {
         );
         std::io::Write::flush(&mut std::io::stdout()).expect("The child must flush stdout.");
         std::process::exit(res.err().map_or(0, |err| err.named_exit_code().unwrap_or(1)));
+    }
+
+    /// Opens each gate when the thread unwinds from a panic. A panic in the
+    /// future of `block_on` drops this guard before the runtime drops, thus
+    /// `Runtime::drop` does not wait for the parked blocking threads.
+    struct OpenGatesOnPanic<const N: usize>([Arc<crate::detection_marker::FsyncGate>; N]);
+
+    impl<const N: usize> Drop for OpenGatesOnPanic<N> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.iter().for_each(|gate| gate.open());
+            }
+        }
     }
 
     /// Kills and reaps the child process on drop, also when an assertion
