@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::response::IntoResponse;
 use http_body_util::BodyExt;
-use keymanager_api::error::map_slashing_protection_error;
+use keymanager_api::error::{map_slashing_export_error, map_slashing_protection_error};
 use keymanager_api::handlers::AppState;
 use keymanager_api::traits::{SlashingProtection, SlashingProtectionError};
 use keymanager_api::types::{DeleteKeystoresResponse, DeleteStatus};
@@ -410,6 +410,22 @@ fn unavailable_response(err: ApiError, retry_after_secs: Option<u64>) -> axum::r
     ApiError::Unavailable { message, retry_after_secs: got }.into_response()
 }
 
+/// The `message` of a JSON error body.
+async fn response_message(response: axum::response::Response) -> String {
+    let body = response.into_body().collect().await.expect("body").to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    json["message"].as_str().expect("message").to_owned()
+}
+
+/// A DELETE 503 names the export and says that nothing was deleted. It does
+/// not call the export an import, and it does not ask to split a payload.
+fn assert_delete_wording(message: &str) {
+    assert!(message.contains("slashing protection export"), "{message}");
+    assert!(message.contains("no keystores deleted"), "{message}");
+    assert!(!message.contains("import"), "{message}");
+    assert!(!message.contains("split the payload"), "{message}");
+}
+
 /// Blocks inside a `cfg(test)` hook until the test sends on the returned sender.
 fn parking_hook(
 ) -> (Arc<dyn Fn() + Send + Sync>, tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>)
@@ -654,8 +670,125 @@ async fn delete_export_behind_a_held_gate_is_503_and_deletes_nothing() {
     assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     let retry_after = response.headers().get("Retry-After").expect("Retry-After");
     assert_eq!(retry_after.to_str().expect("header"), "24");
+    let message = response_message(response).await;
+    assert_delete_wording(&message);
+    assert!(message.contains("retry after 24s"), "{message}");
     rig.assert_nothing_removed();
     drop(holder);
+}
+
+/// An export admitted at once, inside the free window, waited 0 ms. It writes
+/// no "deferred" line.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn delete_export_admitted_at_once_logs_no_deferral() {
+    let rig = DeleteRig::open(8_000, true);
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(DeferralLog {
+        logs: Arc::clone(&logs),
+        message: "keymanager delete export deferred",
+    });
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let started = Instant::now();
+    let body = rig.delete(vec![rig.hex_key.clone()]).await.expect("delete inside the window");
+    assert_eq!(started.elapsed(), Duration::ZERO, "admitted without a wait");
+    assert_eq!(body.data[0].status, DeleteStatus::Deleted);
+    assert!(logs.lock().expect("deferral log").is_empty(), "no deferral line for a 0 ms wait");
+}
+
+/// A 1 s slot has no free window. The cap then does not shorten the estimate
+/// to 0: `admit_capped` admits and refuses the same as `admit`, before
+/// genesis and in a slot.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn capped_export_with_no_free_window_is_admitted_like_an_import() {
+    let one_second = Duration::from_secs(1);
+
+    let early = Arc::new(MockSlotClock::new(GENESIS, one_second, 32));
+    early.set_current_time(GENESIS - 30);
+    let early = ImportWindowGate::new(early as Arc<dyn SlotClock>);
+    let capped = early.admit_capped(1).await.expect("the hold ends before genesis");
+    let capped_hold = capped.estimated_hold;
+    drop(capped);
+    let uncapped = early.admit(1).await.expect("the import hold ends before genesis");
+    assert_eq!(capped_hold, uncapped.estimated_hold, "a zero window is not a zero hold");
+    drop(uncapped);
+
+    let late = Arc::new(MockSlotClock::new(GENESIS, one_second, 32));
+    late.set_current_time_ms(GENESIS * 1000 - 5);
+    let late = ImportWindowGate::new(late as Arc<dyn SlotClock>);
+    let capped = late.admit_capped(1).await.expect_err("the hold crosses genesis");
+    assert!(matches!(capped, ImportDeferralError::NoFreeWindow { .. }), "{capped}");
+    let uncapped = late.admit(1).await.expect_err("the import hold crosses genesis");
+    assert!(matches!(uncapped, ImportDeferralError::NoFreeWindow { .. }), "{uncapped}");
+
+    let (_clock, in_slot) = gate_at(0, one_second);
+    let capped = in_slot.admit_capped(1).await.expect_err("no window in the slot");
+    let uncapped = in_slot.admit(1).await.expect_err("no window in the slot for an import");
+    let (
+        ImportDeferralError::NoFreeWindow { estimated_hold_ms: capped_hold, window_ms },
+        ImportDeferralError::NoFreeWindow { estimated_hold_ms: uncapped_hold, .. },
+    ) = (&capped, &uncapped)
+    else {
+        panic!("expected NoFreeWindow twice, got {capped} and {uncapped}");
+    };
+    assert!(window_ms.is_zero(), "{capped}");
+    assert!(!capped_hold.is_zero(), "the in-slot estimate is not capped to 0: {capped}");
+    assert_eq!(
+        capped_hold, uncapped_hold,
+        "in a slot too, the capped estimate is the row estimate"
+    );
+}
+
+/// A slot with no free window refuses the export at admission. The 503 names
+/// the export and says that a retry does not succeed. It does not ask for a
+/// retry or for a smaller payload.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn delete_export_with_no_free_window_says_a_retry_does_not_succeed() {
+    let (_clock, gate) = gate_at(0, Duration::from_secs(1));
+    let gvr = export_floor::chain_gvr();
+    let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
+    let adapter = SlashingProtectionAdapter::new(db, gvr, gate);
+    let err = adapter.export_interchange(&[test_pubkey(1)]).await.expect_err("no window");
+    assert!(matches!(err, SlashingProtectionError::NoFreeWindow(_)), "{err:?}");
+    let message =
+        response_message(unavailable_response(map_slashing_export_error(err), None)).await;
+    assert_delete_wording(&message);
+    assert!(message.contains("window 0 ms"), "{message}");
+    assert!(message.ends_with("a retry does not succeed"), "{message}");
+    assert!(!message.contains("send the request again"), "{message}");
+}
+
+/// An export admitted before genesis has a zero window, because no slot has
+/// started. A late start there is a missed fit, not a slot with no window:
+/// the 503 asks for the same request again.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn late_start_after_a_pre_genesis_admission_asks_for_a_retry() {
+    let clock = Arc::new(MockSlotClock::new(GENESIS, Duration::from_secs(12), 32));
+    clock.set_current_time(GENESIS - 30);
+    let gate = Arc::new(ImportWindowGate::new(clock as Arc<dyn SlotClock>));
+    let gvr = export_floor::chain_gvr();
+    let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
+    let adapter = SlashingProtectionAdapter::new(db, gvr, gate);
+    let (hook, entered_rx, release_tx) = parking_hook();
+    adapter.set_before_export_fit(Some(hook));
+    let keys = [test_pubkey(1)];
+    let export = adapter.export_interchange(&keys);
+    tokio::pin!(export);
+    let _release = ReleaseOnDrop(Some(release_tx));
+    tokio::select! {
+        biased;
+        entered = entered_rx => entered.expect("fit hook entered"),
+        result = export.as_mut() => panic!("export finished before the fit re-check: {result:?}"),
+    }
+    tokio::time::advance(Duration::from_secs(31)).await;
+    drop(_release);
+    let err = export.await.expect_err("the start is past genesis");
+    let message =
+        response_message(unavailable_response(map_slashing_export_error(err), None)).await;
+    assert_delete_wording(&message);
+    assert!(message.contains("window 0 ms"), "{message}");
+    assert!(message.ends_with("send the request again"), "{message}");
+    assert!(!message.contains("a retry does not succeed"), "{message}");
 }
 
 /// A 503 from the import-window gate covers a request that also names a key
@@ -1056,6 +1189,10 @@ async fn ensure_still_fits_failing_after_admission_aborts_and_removes_nothing() 
     let response = unavailable_response(err, None);
     assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().get("Retry-After").is_none());
+    let message = response_message(response).await;
+    assert_delete_wording(&message);
+    assert!(message.contains("NoFreeWindow"), "{message}");
+    assert!(message.contains("send the request again"), "{message}");
     rig.assert_nothing_removed();
     assert!(!rig.gate.admission_in_progress());
 }

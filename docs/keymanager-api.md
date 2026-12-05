@@ -157,7 +157,7 @@ These errors stop the DELETE before it removes a key:
 | Response | Cause |
 |----------|-------|
 | `503` with `Retry-After` | An import holds the free slot window for too long. |
-| `503` without `Retry-After` | The export could not start in its free slot window. |
+| `503` without `Retry-After` | The export could not start in its free slot window. If the message says `send the request again`, the export started after its window closed, and the same request can succeed. If the message says `a retry does not succeed`, the slot timing leaves no free window, and each retry gets the same answer. |
 | `500` | The signing drain timed out, or the export failed. |
 
 **The loaded keys of the request stay disabled after such an error.** To delete them, send the DELETE again. To use a key again instead, stop rvc, set `enabled = true` for the key in the validators file, and start rvc.

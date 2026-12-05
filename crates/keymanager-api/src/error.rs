@@ -152,12 +152,14 @@ pub fn map_slashing_export_error(err: SlashingProtectionError) -> ApiError {
         SlashingProtectionError::InvalidInterchange(msg) => {
             ApiError::BadRequest(format!("invalid interchange: {msg}"))
         }
-        SlashingProtectionError::NoFreeWindow(msg) => {
-            ApiError::Unavailable { message: msg, retry_after_secs: None }
-        }
+        SlashingProtectionError::NoFreeWindow(msg) => ApiError::Unavailable {
+            message: format!("slashing protection export failed; no keystores deleted: {msg}"),
+            retry_after_secs: None,
+        },
         SlashingProtectionError::ImportQueueFull { retry_after_secs } => ApiError::Unavailable {
             message: format!(
-                "interchange import queue exceeded the wait bound; retry after {retry_after_secs}s"
+                "the slashing protection export waited too long for the interchange window; no \
+                 keystores deleted; retry after {retry_after_secs}s"
             ),
             retry_after_secs: Some(retry_after_secs),
         },
@@ -409,6 +411,42 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let msg = json["message"].as_str().unwrap_or("");
         assert!(msg.contains("retry"), "msg={msg}");
+    }
+
+    /// The DELETE 503 bodies name the export and say that no keystore was
+    /// deleted. They do not call the DELETE an import or ask to split it.
+    /// The retry advice of a `NoFreeWindow` comes from the adapter unchanged.
+    #[tokio::test]
+    async fn test_delete_export_deferrals_name_the_export() {
+        let late = "NoFreeWindow: the export did not start inside its free window (estimated \
+                    hold 7301 ms, window 7301 ms); send the request again";
+        let no_window = "NoFreeWindow: the slot timing leaves no free window for the export \
+                         (estimated hold 39.592153 ms, window 0 ms); a retry does not succeed";
+        let cases = [
+            (SlashingProtectionError::NoFreeWindow(late.into()), None, late.to_owned()),
+            (SlashingProtectionError::NoFreeWindow(no_window.into()), None, no_window.to_owned()),
+            (
+                SlashingProtectionError::ImportQueueFull { retry_after_secs: 24 },
+                Some("24"),
+                "; no keystores deleted; retry after 24s".to_owned(),
+            ),
+        ];
+        for (err, retry_after, suffix) in cases {
+            let response = map_slashing_export_error(err).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers().get("Retry-After").and_then(|v| v.to_str().ok()),
+                retry_after
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let msg = json["message"].as_str().unwrap_or("");
+            assert!(msg.contains("slashing protection export"), "msg={msg}");
+            assert!(msg.contains("no keystores deleted"), "msg={msg}");
+            assert!(msg.ends_with(&suffix), "msg={msg}");
+            assert!(!msg.contains("import"), "msg={msg}");
+            assert!(!msg.contains("split the payload"), "msg={msg}");
+        }
     }
 
     #[test]

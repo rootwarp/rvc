@@ -30,8 +30,17 @@
 //! cap is applied before the saturated-estimate refusal and uses slot 0's
 //! window. [`ImportWindowGate::admit`] does not cap. A capped hold that fills
 //! the window may start until that window closes, so a `spawn_blocking` delay
-//! does not turn the export into a permanent refusal. The read can overrun
-//! the close once.
+//! does not turn the export into a permanent refusal.
+//!
+//! The overrun is not bounded by the window. The latest start is the close
+//! itself, so a capped read can run past the close by its whole duration:
+//! `estimated_hold(rows)` uncapped when the estimate holds, which can be
+//! longer than one window. The overrun uses the block reserve and then the
+//! next slot. It occurs at most once for each DELETE.
+//!
+//! A slot with a zero free window has no cap. [`ImportWindowGate::admit_capped`]
+//! then keeps the row estimate and admits and refuses the same as
+//! [`ImportWindowGate::admit`].
 //!
 //! # Time after admission
 //!
@@ -290,6 +299,11 @@ pub(crate) struct MilliSeconds {
 impl MilliSeconds {
     fn from_duration(duration: Duration) -> Self {
         Self { nanos: duration.as_nanos() }
+    }
+
+    /// `true` for a zero length, for example a slot with no free window.
+    pub(crate) fn is_zero(self) -> bool {
+        self.nanos == 0
     }
 
     #[cfg(test)]
@@ -666,10 +680,14 @@ enum EstimateCap {
 
 /// `min(raw, window)` when `cap` is [`EstimateCap::Capped`].
 ///
-/// The bool is true only when the cap actually shortened the estimate.
+/// The bool is true only when the cap actually shortened the estimate. A zero
+/// window is no free window, not a zero hold: the estimate stays `raw`, so a
+/// capped export is admitted and refused the same as an import, before
+/// genesis and in a slot.
 fn apply_cap(raw: Duration, window: Duration, cap: EstimateCap) -> (Duration, bool) {
     match cap {
         EstimateCap::Uncapped => (raw, false),
+        EstimateCap::Capped if window.is_zero() => (raw, false),
         EstimateCap::Capped => {
             let estimate = raw.min(window);
             (estimate, estimate < raw)
@@ -683,7 +701,8 @@ fn apply_cap(raw: Duration, window: Duration, cap: EstimateCap) -> (Duration, bo
 /// and the ordinary latest start is `close - estimate`. Adding the estimate
 /// puts `latest_start` at the close, so a blocking thread that starts later
 /// in that window still passes [`ImportAdmission::ensure_still_fits`]. The
-/// read may then run past the close. Uncapped admissions are unchanged.
+/// read may then run past the close by its whole duration (see the module
+/// docs). Uncapped admissions are unchanged.
 fn widen_capped_start(
     latest_start: tokio::time::Instant,
     estimate: Duration,
@@ -808,7 +827,7 @@ fn latest_start_in_fit(
         if start_at >= close {
             continue;
         }
-        if hold_fits(start_at, close, estimate, reduced) {
+        if hold_fits(start_at, close, estimate, reduced)? {
             return close.checked_sub(estimate);
         }
     }
@@ -834,7 +853,7 @@ fn earliest_start(
         if start_at >= close {
             continue;
         }
-        if hold_fits(start_at, close, estimate, reduced) {
+        if hold_fits(start_at, close, estimate, reduced)? {
             return Some(start_at);
         }
     }
@@ -844,17 +863,20 @@ fn earliest_start(
 /// Whether `start_at` may begin a hold that was estimated at `estimate`.
 ///
 /// A reduced estimate fills the window, so the start only has to fall inside
-/// it. The caller has already rejected `start_at >= close`.
+/// it. The caller has already rejected `start_at >= close`. `None` is an
+/// uncapped hold whose end overflows `Instant`: the callers stop there and
+/// refuse. They do not try the next slot. Import admission refuses
+/// `estimate > window` before it looks for a start, so this does not occur.
 fn hold_fits(
     start_at: tokio::time::Instant,
     close: tokio::time::Instant,
     estimate: Duration,
     reduced: bool,
-) -> bool {
+) -> Option<bool> {
     if reduced {
-        return start_at < close;
+        return Some(start_at < close);
     }
-    start_at.checked_add(estimate).is_some_and(|end| end <= close)
+    start_at.checked_add(estimate).map(|end| end <= close)
 }
 
 /// Earliest instant at or after `now` whose hold fits slot 0 or slot 1.
@@ -902,7 +924,7 @@ fn pre_genesis_fit(
         if start_at >= close {
             continue;
         }
-        if hold_fits(start_at, close, estimate, reduced) {
+        if hold_fits(start_at, close, estimate, reduced)? {
             return Some((start_at, close.checked_sub(estimate)?));
         }
     }
@@ -1697,5 +1719,17 @@ mod tests {
             truncated_with, truncated_without,
             "PRE_LOCK_SPREAD and the 1 ms allowance must survive millisecond truncation"
         );
+    }
+
+    /// An uncapped hold whose end overflows `Instant` is no answer, not a
+    /// miss. A miss would make the callers try the next slot.
+    #[tokio::test(start_paused = true)]
+    async fn hold_end_overflow_is_not_a_miss() {
+        let start = Instant::now();
+        let close = start + Duration::from_secs(1);
+        assert_eq!(super::hold_fits(start, close, Duration::MAX, false), None);
+        assert_eq!(super::hold_fits(start, close, Duration::from_secs(2), false), Some(false));
+        assert_eq!(super::hold_fits(start, close, Duration::from_secs(1), false), Some(true));
+        assert_eq!(super::hold_fits(start, close, Duration::MAX, true), Some(true));
     }
 }

@@ -222,25 +222,30 @@ fn requested_pubkeys(pubkeys: &[String]) -> Result<Vec<String>, SlashingError> {
     Ok(requested)
 }
 
+/// Most pubkeys that one `COUNT(*)` statement binds.
+///
+/// 999 is the SQLite variable limit before 3.32. The bundled build allows
+/// 32,766, so each chunk is far below it. A 10 MiB DELETE body holds about
+/// 32,700 keys.
+const COUNT_CHUNK: usize = 999;
+
 /// `COUNT(*)` for `pubkeys` in one history table.
 ///
-/// `pubkeys` is non-empty. Placeholders are bound, not interpolated.
+/// `pubkeys` is deduped by the caller. Each chunk of [`COUNT_CHUNK`] keys is
+/// one statement on the same `conn`, and the chunk counts are added with
+/// saturating arithmetic. Placeholders are bound, not interpolated.
 fn count_rows_for_pubkeys(
     conn: &rusqlite::Connection,
     table: HistoryTable,
     pubkeys: &[String],
 ) -> Result<usize, SlashingError> {
-    let mut placeholders = String::new();
-    for index in 0..pubkeys.len() {
-        if index > 0 {
-            placeholders.push(',');
-        }
-        placeholders.push('?');
-    }
-    let sql = format!("SELECT COUNT(*) FROM {} WHERE pubkey IN ({placeholders})", table.name());
-    let count: i64 =
-        conn.query_row(&sql, rusqlite::params_from_iter(pubkeys.iter()), |row| row.get(0))?;
-    usize_from_sql_count(count)
+    pubkeys.chunks(COUNT_CHUNK).try_fold(0usize, |total, chunk| {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT COUNT(*) FROM {} WHERE pubkey IN ({placeholders})", table.name());
+        let count: i64 =
+            conn.query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |row| row.get(0))?;
+        Ok(total.saturating_add(usize_from_sql_count(count)?))
+    })
 }
 
 /// A `COUNT(*)` is never negative. A negative value is a broken driver, not

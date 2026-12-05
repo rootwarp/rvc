@@ -125,16 +125,21 @@ pub enum SlashingProtectionError {
     /// Internal/backend failure. Detail is never echoed to HTTP clients.
     #[error("{0}")]
     Backend(String),
-    /// The estimated interchange hold fits no free slot window.
+    /// The interchange hold did not fit a free slot window.
     ///
     /// The string is the gate's named `NoFreeWindow` message. It is safe to
-    /// surface. Retrying the same payload does not succeed; split it.
+    /// surface. For an import, the same payload does not fit again; split
+    /// it. For a DELETE export, a retry helps only when the free window is
+    /// longer than zero: the read started after the window closed, and the
+    /// same request can succeed. When the slot timing leaves no free window,
+    /// every retry is refused. The message says which case applies.
     ///
     /// Additive: architecture §3 did not list this variant. No existing
     /// variant changed.
     #[error("{0}")]
     NoFreeWindow(String),
-    /// The single-flight import queue exceeded its slot bound.
+    /// The wait for the single-flight interchange window exceeded its slot
+    /// bound. An import and a DELETE export wait on the same window.
     ///
     /// Retryable. `retry_after_secs` is that bound. Additive, same as
     /// [`Self::NoFreeWindow`].

@@ -1123,6 +1123,48 @@ fn history_row_count_counts_only_the_requested_keys() {
     assert_eq!(db.history_row_count(std::slice::from_ref(&wrapped)).expect("wrapped"), 2);
 }
 
+/// More distinct keys than the bundled SQLite variable limit (32,766).
+const KEYS_PAST_THE_VARIABLE_LIMIT: usize = 40_000;
+
+fn distinct_pubkey(index: usize) -> String {
+    format!("0x{index:096x}")
+}
+
+/// A request with more keys than one statement can bind is still counted.
+/// The keys with rows are the first and the last, so a count that reads only
+/// one part of the request is short.
+#[test]
+fn history_row_count_counts_a_request_past_the_sqlite_variable_limit() {
+    let gvr = chain_gvr();
+    let db = SlashingDb::open_in_memory().expect("db");
+    let requested: Vec<String> = (0..KEYS_PAST_THE_VARIABLE_LIMIT).map(distinct_pubkey).collect();
+    let first = requested.first().expect("first key").clone();
+    let last = requested.last().expect("last key").clone();
+    db.seed_attestation(&first, 1, 2, None, &gvr).expect("first attestation");
+    db.seed_block(&first, 3, None, &gvr).expect("first block");
+    db.seed_attestation(&last, 4, 5, None, &gvr).expect("last attestation");
+
+    let count = db.history_row_count(&requested);
+    assert_eq!(count.ok(), Some(3), "two rows of the first key and one row of the last key");
+}
+
+/// A key that the request names many times is counted once, also when its
+/// copies are more than one statement can bind.
+#[test]
+fn history_row_count_counts_a_repeated_key_once() {
+    let gvr = chain_gvr();
+    let db = SlashingDb::open_in_memory().expect("db");
+    let key = pubkey_of(0x66);
+    db.seed_attestation(&key, 1, 2, None, &gvr).expect("attestation");
+    db.seed_block(&key, 3, None, &gvr).expect("block");
+    let requested: Vec<String> = (0..KEYS_PAST_THE_VARIABLE_LIMIT)
+        .map(|index| if index % 2 == 0 { key.clone() } else { key.to_uppercase() })
+        .collect();
+
+    let count = db.history_row_count(&requested);
+    assert_eq!(count.ok(), Some(2), "one key with one attestation and one block");
+}
+
 /// A query failure is not an empty history. Treating it as `0` would admit a
 /// DELETE as if the key had no rows.
 #[test]

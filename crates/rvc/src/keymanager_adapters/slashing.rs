@@ -203,6 +203,45 @@ fn map_deferral(err: ImportDeferralError) -> SlashingProtectionError {
     }
 }
 
+/// [`map_deferral`] for a refused DELETE export admission.
+///
+/// A capped export fits every free window that is longer than zero, so
+/// admission refuses it only when the slot timing leaves no free window. A
+/// retry gets the same refusal, and the message says so. It never asks for a
+/// smaller payload.
+fn map_export_admission_deferral(err: ImportDeferralError) -> SlashingProtectionError {
+    match err {
+        ImportDeferralError::NoFreeWindow { estimated_hold_ms, window_ms }
+            if window_ms.is_zero() =>
+        {
+            SlashingProtectionError::NoFreeWindow(format!(
+                "NoFreeWindow: the slot timing leaves no free window for the export \
+                 (estimated hold {estimated_hold_ms} ms, window {window_ms} ms); a retry does \
+                 not succeed"
+            ))
+        }
+        late @ ImportDeferralError::NoFreeWindow { .. } => map_export_late_start(late),
+        other => map_deferral(other),
+    }
+}
+
+/// [`map_deferral`] for a failed fit re-check of an admitted DELETE export.
+///
+/// Admission found a fit, and the blocking thread started after the latest
+/// start. This includes an admission before genesis, whose window is zero
+/// because no slot has started. The same request can succeed.
+fn map_export_late_start(err: ImportDeferralError) -> SlashingProtectionError {
+    match err {
+        ImportDeferralError::NoFreeWindow { estimated_hold_ms, window_ms } => {
+            SlashingProtectionError::NoFreeWindow(format!(
+                "NoFreeWindow: the export did not start inside its free window (estimated hold \
+                 {estimated_hold_ms} ms, window {window_ms} ms); send the request again"
+            ))
+        }
+        other => map_deferral(other),
+    }
+}
+
 fn history_rows(interchange: &slashing::InterchangeFormat) -> usize {
     interchange.data.iter().fold(0usize, |rows, record| {
         rows.saturating_add(record.signed_attestations.len())
@@ -309,6 +348,18 @@ impl SlashingProtection for SlashingProtectionAdapter {
     /// when the caller has gone. A count error, a [`tokio::task::JoinError`],
     /// or a late fit check fails the export and removes nothing.
     ///
+    /// # What the gate does not cover
+    ///
+    /// * The count is not gated. It can run inside the attestation reserve,
+    ///   and it holds `conn` while it counts the rows of the requested keys.
+    ///   Rows committed after the count are not in the estimate. The
+    ///   cap to one free window bounds the effect.
+    /// * The guard covers the read only. After it drops and before the handler
+    ///   removes the keystores, an import can commit rows for a requested key.
+    ///   Those rows stay in the local database and are not in the returned
+    ///   interchange. The keys are disabled, so this client does not sign
+    ///   with them.
+    ///
     /// # Completeness (KM-1(a))
     ///
     /// Every requested pubkey is represented. A key with neither rows nor
@@ -321,7 +372,6 @@ impl SlashingProtection for SlashingProtectionAdapter {
         let requested: Vec<String> = pubkeys.iter().map(pubkey_hex).collect();
         let count_keys = requested.clone();
         let db = Arc::clone(&self.slashing_db);
-        let handle = tokio::runtime::Handle::current();
         #[cfg(test)]
         let during_row_count = self.during_row_count.lock().expect("during_row_count").clone();
         #[cfg(test)]
@@ -330,7 +380,6 @@ impl SlashingProtection for SlashingProtectionAdapter {
         // dropped before this await completes. The gate is awaited next,
         // with no `conn` held.
         let rows = tokio::task::spawn_blocking(move || {
-            let _ctx = handle.enter();
             #[cfg(test)]
             run_test_hook(&during_row_count);
             #[cfg(test)]
@@ -350,7 +399,8 @@ impl SlashingProtection for SlashingProtectionAdapter {
             let hook = self.before_export_admit.lock().expect("before_export_admit").clone();
             run_test_hook(&hook);
         }
-        let admission = self.gate.admit_capped(rows).await.map_err(map_deferral)?;
+        let admission =
+            self.gate.admit_capped(rows).await.map_err(map_export_admission_deferral)?;
         #[cfg(test)]
         {
             let hook = self.after_export_admitted.lock().expect("after_export_admitted").clone();
@@ -386,7 +436,7 @@ impl SlashingProtection for SlashingProtectionAdapter {
             let result = (|| {
                 #[cfg(test)]
                 run_test_hook(&before_export_fit);
-                admission.ensure_still_fits().map_err(map_deferral)?;
+                admission.ensure_still_fits().map_err(map_export_late_start)?;
                 #[cfg(test)]
                 run_test_hook(&during_export);
                 let (interchange, with_history) =
