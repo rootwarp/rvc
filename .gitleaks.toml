@@ -32,8 +32,21 @@
 # tree, not retired paths: bin/rvc/src/commands/voluntary_exit.rs,
 # crates/beacon/src/client.rs, crates/eth-types/src/duties.rs, and
 # crates/grpc-signer/src/client.rs. That text is not in the current files.
-# crates/duty-tracker/src/tracker.rs is a current file and its allowlisted
-# text is in that file.
+# The crates/rvc/src/background_tasks/config_url.rs entry is for history
+# findings too. Its identifiers are still in the current file, but no
+# current line has the shape that the rule captures.
+# crates/duty-tracker/src/tracker.rs and ARCHITECTURE.md are
+# current files and their allowlisted text is in them. ARCHITECTURE.md is
+# generated (generate-architecture-md), so its text changes only with the
+# generator or the crate graph.
+#
+# The ARCHITECTURE.md and config_url.rs entries match nothing under the
+# pinned gitleaks 8.21.2: it drops a generic-api-key secret that has no digit.
+# Gitleaks 8.24.0 removed that check. These entries keep a scan with a later
+# release clean, and they are ready for a bump of the pin. With 8.21.2 the
+# line-shift canary cannot show that they are needed, so it counts them as
+# not checked. It still requires that a fresh token at each of their paths is
+# a finding. With 8.24.0 or later it checks them as it checks every entry.
 # A line move does not retune an entry whose captured text stays the same.
 # Gitleaks reads the working tree in 10000-byte chunks with no overlap, so an
 # insertion that pushes some other value across a chunk boundary changes the
@@ -100,6 +113,16 @@ paths = [
 ]
 regexes = [
   '''^0x97f1d3a731\.\.\.db22c6bb$''',
+]
+
+[[rules.allowlists]]
+description = "Mermaid node ID of the rvc-observability crate in the generated dependency graph, not a secret"
+condition = "AND"
+paths = [
+  '''^ARCHITECTURE\.md$''',
+]
+regexes = [
+  '''^RVC_OBSERVABILITY$''',
 ]
 
 [[rules.allowlists]]
@@ -248,6 +271,17 @@ paths = [
 ]
 regexes = [
   '''^0x1234567890abcdef$''',
+]
+
+[[rules.allowlists]]
+description = "Rust identifiers (a const name and a local variable) in history, not secrets"
+condition = "AND"
+paths = [
+  '''^crates/rvc/src/background_tasks/config_url\.rs$''',
+]
+regexes = [
+  '''^DEFAULT_PUBKEY$''',
+  '''^child_keys_are_pubkeys$''',
 ]
 
 [[rules.allowlists]]

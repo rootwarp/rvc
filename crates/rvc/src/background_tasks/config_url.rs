@@ -160,7 +160,7 @@ pub struct ValidatorConfigUpdate {
 impl ValidatorConfigUpdate {
     /// Returns `true` when this entry is the `default_config` sentinel (`"default"`).
     pub fn is_default_entry(&self) -> bool {
-        self.pubkey == DEFAULT_PUBKEY
+        self.pubkey.as_str() == DEFAULT_PUBKEY
     }
 
     /// Map a per-validator entry to store types.
@@ -451,8 +451,9 @@ impl<'de> Visitor<'de> for DuplicateJsonVisitor {
                 };
                 return Err(de::Error::custom(msg));
             }
-            let child_keys_are_pubkeys = !self.keys_are_pubkeys && key == "proposer_config";
-            map.next_value_seed(DuplicateJsonVisitor { keys_are_pubkeys: child_keys_are_pubkeys })?;
+            map.next_value_seed(DuplicateJsonVisitor {
+                keys_are_pubkeys: !self.keys_are_pubkeys && key == "proposer_config",
+            })?;
         }
         Ok(())
     }

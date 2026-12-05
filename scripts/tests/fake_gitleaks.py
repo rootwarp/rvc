@@ -4,7 +4,9 @@ It finds ``api_key = "<value>"`` and PEM blocks, and applies the global and
 rule allowlists, the no-git chunking, and the ``git log -p -U0`` reading of
 8.21.2. When git writes to stderr, it reports ``failed to scan Git
 repository`` and still exits 0, as 8.21.2 does. ``FAKE_GITLEAKS_CRASH=1``
-makes it exit 2.
+makes it exit 2. Like 8.21.2, it drops a ``generic-*`` secret without a
+digit. ``gitleaks version`` prints ``$FAKE_GITLEAKS_VERSION`` (default
+8.21.2); the scan rules do not change with it.
 """
 
 from __future__ import annotations
@@ -106,6 +108,8 @@ def _findings(config: dict, fragments: list[tuple[str, str]]) -> list[dict]:
         if any(re.search(rx, rel) for rx in paths):
             continue
         for rule_id, secret, line in _hits(fragment):
+            if rule_id.startswith("generic") and not any(char.isdigit() for char in secret):
+                continue
             target = _regex_target(config.get("allowlist", {}), secret, line)
             if any(re.search(rx, target) for rx in regexes):
                 continue
@@ -167,6 +171,9 @@ def main(args: list[str]) -> int:
     if os.environ.get("FAKE_GITLEAKS_CRASH") == "1":
         print("fatal: fake crash", file=sys.stderr)
         return 2
+    if args == ["version"]:
+        print(os.environ.get("FAKE_GITLEAKS_VERSION", "8.21.2"))
+        return 0
     if args[:1] != ["detect"] or _option(args, "--source") != ".":
         print(f"fake gitleaks: unsupported arguments {args}", file=sys.stderr)
         return 2

@@ -19,6 +19,7 @@ Guidance for coding agents (Cursor, Claude Code, Codex) working in rvc. `CLAUDE.
   - `cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings`
   - `cargo clippy --locked --workspace --lib --bins -- -D warnings` builds no dev-dependencies, so `test-utils` and `test-fixtures` stay off. It finds a helper that only test-gated code calls, and a binary that calls a `test-utils` item.
 - `cargo nextest run --workspace --all-features` (or `-p` for touched crates plus dependents)
+- Use gitleaks 8.21.2, the release that `scripts/install_gitleaks.sh` installs in CI. The strict configs hold its rules, but the local binary runs them. Release 8.24.0 and later report a `generic-api-key` secret without a digit, so they show findings that CI does not. `gitleaks_strict_config.py` writes a warning when `$GITLEAKS_BIN` (default `gitleaks`) is a different release. Give the 8.21.2 binary to the range scan with `GITLEAKS_BIN`.
 - `python3 scripts/gitleaks_strict_config.py --out-dir target/gitleaks` writes the strict configs that CI scans with. `useDefault` alone merges default allowlist entries that hide real secrets, so do not scan with `.gitleaks.toml` directly.
 - `gitleaks detect --no-git --source . --config target/gitleaks/gitleaks.toml --ignore-gitleaks-allow --redact --no-banner --exit-code 1`
 - History scan: `./scripts/gitleaks_range_scan.sh "$PWD/target/gitleaks/gitleaks.toml" --history`. Run it in a full clone, not a shallow or `blob:none` clone. CI runs it weekly in `secret-history-scan.yml`.

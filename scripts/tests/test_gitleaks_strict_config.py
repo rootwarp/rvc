@@ -18,6 +18,7 @@ from conftest import load_script
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPT = ROOT / "scripts" / "install_gitleaks.sh"
+AGENTS = ROOT / "AGENTS.md"
 
 MINI_DEFAULT = """title = "gitleaks config"
 
@@ -191,3 +192,111 @@ def test_require_strict_config_accepts_only_a_copy_that_extends_by_path(gsc, tmp
     for config in (ROOT / ".gitleaks.toml", tmp_path / "absent.toml", broken):
         with pytest.raises(SystemExit, match="RVC_GITLEAKS_CONFIG"):
             gsc.require_strict_config(config)
+
+
+def test_agents_md_names_only_the_pinned_gitleaks_release(gsc):
+    text = AGENTS.read_text(encoding="utf-8")
+    assert f"gitleaks {gsc.GITLEAKS_VERSION}" in text
+    named = set(re.findall(r"gitleaks v?(\d+\.\d+\.\d+)", text))
+    assert named == {gsc.GITLEAKS_VERSION}
+
+
+@pytest.mark.parametrize("reported", ["8.21.2", "8.21.2\n", "v8.21.2"])
+def test_version_warning_is_silent_for_the_pinned_release(gsc, reported):
+    assert gsc.GITLEAKS_VERSION == "8.21.2"
+    assert gsc.version_warning(reported) is None
+
+
+@pytest.mark.parametrize("reported", ["8.30.1", "8.21.20", "8.21.1"])
+def test_version_warning_names_the_local_and_the_pinned_release(gsc, reported):
+    warning = gsc.version_warning(reported)
+    assert warning is not None
+    assert f"gitleaks {reported}" in warning
+    assert f"gitleaks {gsc.GITLEAKS_VERSION}" in warning
+    assert "scripts/install_gitleaks.sh" in warning
+
+
+def test_version_warning_reports_a_missing_binary(gsc):
+    warning = gsc.version_warning(None)
+    assert warning is not None
+    assert "no gitleaks" in warning
+    assert f"gitleaks {gsc.GITLEAKS_VERSION}" in warning
+
+
+def _fake_gitleaks(tmp_path: Path, output: str, code: int = 0) -> Path:
+    binary = tmp_path / "fake-gitleaks"
+    binary.write_text(
+        f"#!/bin/sh\n[ \"$1\" = version ] || exit 9\nprintf '{output}'\nexit {code}\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    return binary
+
+
+def test_installed_version_runs_the_binary_that_the_scans_use(gsc, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITLEAKS_BIN", str(_fake_gitleaks(tmp_path, "8.99.7\\n")))
+    assert gsc.installed_version() == "8.99.7"
+
+
+def test_installed_version_is_none_without_a_working_binary(gsc, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITLEAKS_BIN", str(tmp_path / "absent"))
+    assert gsc.installed_version() is None
+    monkeypatch.setenv("GITLEAKS_BIN", str(_fake_gitleaks(tmp_path, "8.21.2", code=1)))
+    assert gsc.installed_version() is None
+
+
+def _main_with(gsc, tmp_path, monkeypatch, version):
+    monkeypatch.setattr(gsc, "verify_digest", lambda data: data.decode("utf-8"))
+    monkeypatch.setattr(gsc, "installed_version", lambda: version)
+    default = tmp_path / "default.toml"
+    default.write_text(MINI_DEFAULT, encoding="utf-8")
+    return gsc.main(["--default", str(default), "--out-dir", str(tmp_path / "out")])
+
+
+def test_main_warns_on_another_gitleaks_release_and_still_writes(gsc, tmp_path, monkeypatch, capsys):
+    assert _main_with(gsc, tmp_path, monkeypatch, "8.30.1") == 0
+    out, err = capsys.readouterr()
+    assert "warning" in err
+    assert "gitleaks 8.30.1" in err
+    assert (tmp_path / "out" / "gitleaks.toml").is_file()
+    assert "gitleaks.toml" in out
+
+
+def test_main_is_quiet_for_the_pinned_release(gsc, tmp_path, monkeypatch, capsys):
+    assert _main_with(gsc, tmp_path, monkeypatch, gsc.GITLEAKS_VERSION) == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "reported, drops",
+    [
+        ("8.21.2", True),
+        ("v8.23.9\n", True),
+        ("8.24.0", False),
+        ("8.30.1", False),
+        ("9.0.0", False),
+        (None, False),
+        ("dev", False),
+        ("8.21", False),
+    ],
+)
+def test_drops_digitless_generic_only_before_8_24_0(gsc, reported, drops):
+    assert gsc.drops_digitless_generic(reported) is drops
+
+
+def test_installed_version_takes_an_explicit_binary(gsc, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITLEAKS_BIN", str(tmp_path / "absent"))
+    assert gsc.installed_version(str(_fake_gitleaks(tmp_path, "8.99.7"))) == "8.99.7"
+
+
+def test_installed_version_treats_an_empty_gitleaks_bin_as_unset(gsc, tmp_path, monkeypatch):
+    fake = _fake_gitleaks(tmp_path, "8.21.2")
+    fake.rename(tmp_path / "gitleaks")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("GITLEAKS_BIN", "")
+    assert gsc.installed_version() == "8.21.2"
+
+
+def test_installed_version_is_none_for_empty_output(gsc, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITLEAKS_BIN", str(_fake_gitleaks(tmp_path, "  \\n")))
+    assert gsc.installed_version() is None

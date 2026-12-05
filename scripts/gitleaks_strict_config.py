@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import re
+import subprocess
 import sys
 import tomllib
 import urllib.request
@@ -40,6 +43,9 @@ DEFAULT_CONFIG_SHA256 = "2ce9d818ed5aac0d9a36638a317284bd733c26d5069c98082933518
 BASE_NAME = f"gitleaks-default-{GITLEAKS_VERSION}.toml"
 REPO_CONFIGS = (ROOT / ".gitleaks.toml", ROOT / ".gitleaks-emitted.toml")
 FETCH_TIMEOUT_SECONDS = 30
+VERSION_TIMEOUT_SECONDS = 10
+# Gitleaks 8.24.0 removed the digit check on generic-* secrets (detect.go).
+DIGITLESS_GENERIC_REPORTED_FROM = (8, 24, 0)
 
 # The default regexes, with the true/false/null alternation grouped so the
 # anchors apply to the whole value. No path entries: no tracked file needs
@@ -172,6 +178,60 @@ def require_strict_config(config: Path) -> None:
         )
 
 
+def installed_version(binary: str | None = None) -> str | None:
+    """Return what ``<binary> version`` prints, or None if it fails or prints nothing.
+
+    The default binary is ``$GITLEAKS_BIN`` (``gitleaks`` if unset or empty), the binary
+    that ``gitleaks_range_scan.sh`` and the canaries run.
+    """
+    binary = binary or os.environ.get("GITLEAKS_BIN") or "gitleaks"
+    try:
+        proc = subprocess.run(
+            [binary, "version"],
+            capture_output=True,
+            text=True,
+            timeout=VERSION_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (proc.stdout.strip() or None) if proc.returncode == 0 else None
+
+
+def drops_digitless_generic(reported: str | None) -> bool:
+    """Return True if ``reported`` is a release before 8.24.0.
+
+    Those releases drop a ``generic-*`` secret that has no digit, so a scan
+    with them cannot show that an allowlist entry for such a value is needed.
+    A version that does not parse returns False.
+    """
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (reported or "").strip())
+    if match is None:
+        return False
+    return tuple(int(part) for part in match.groups()) < DIGITLESS_GENERIC_REPORTED_FROM
+
+
+def version_warning(reported: str | None, pinned: str = GITLEAKS_VERSION) -> str | None:
+    """Return a warning unless ``reported`` is the release that CI pins.
+
+    The strict configs hold the rules of the pinned release, but the engine
+    is the local binary. From 8.24.0, gitleaks no longer requires a digit in
+    a generic-api-key secret, so another release reports other findings.
+    """
+    if reported is None:
+        return (
+            f"warning: no gitleaks found to compare with gitleaks {pinned}, "
+            "the release that scripts/install_gitleaks.sh installs in CI"
+        )
+    version = reported.strip().removeprefix("v")
+    if version == pinned:
+        return None
+    return (
+        f"warning: local gitleaks {version} is not gitleaks {pinned}, the release that "
+        "scripts/install_gitleaks.sh installs in CI. Its findings can differ from CI."
+    )
+
+
 def fetch_default(url: str = DEFAULT_CONFIG_URL) -> bytes:
     with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_SECONDS) as response:
         return response.read()
@@ -194,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for path in written:
         print(path)
+    warning = version_warning(installed_version())
+    if warning:
+        print(f"gitleaks_strict_config: {warning}", file=sys.stderr)
     return 0
 
 

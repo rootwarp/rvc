@@ -128,7 +128,7 @@ def test_fake_gitleaks_reads_regex_target_as_8_21_2_does(
     config.write_text(rule + entry if "rules" in table else entry + rule, encoding="utf-8")
     tree = tmp_path / "tree"
     tree.mkdir()
-    (tree / "a.rs").write_text('let api_key = "value"; // MARKER\n', encoding="utf-8")
+    (tree / "a.rs").write_text('let api_key = "value1"; // MARKER\n', encoding="utf-8")
     proc = subprocess.run(
         [str(fake_gitleaks), "detect", "--no-git", "--source", "."]
         + ["--config", str(config), "--exit-code", "1"],

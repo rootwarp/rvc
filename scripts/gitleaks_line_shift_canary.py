@@ -24,7 +24,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from gitleaks_strict_config import require_strict_config
+from gitleaks_strict_config import drops_digitless_generic, installed_version, require_strict_config
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Path(os.environ.get("RVC_GITLEAKS_CONFIG") or str(ROOT / ".gitleaks.toml")).resolve()
@@ -49,6 +49,11 @@ def unescape_anchored(pattern: str) -> str:
         out.append(body[index])
         index += 1
     return "".join(out)
+
+
+def digitless_generic(rule: str, value: str) -> bool:
+    """Return True for a generic-* value that a release before 8.24.0 drops."""
+    return rule.startswith("generic") and not any(char.isdigit() for char in value)
 
 
 # Fixed literal, joined at runtime. An entropy floor is not enough: some
@@ -282,7 +287,16 @@ def main() -> None:
         # Each regex is checked on a one-line file at its allowlisted path.
         # Chunk prefixes are not all present in the working tree at once, so
         # the real file cannot show that every prefix is load-bearing.
+        # A release before 8.24.0 drops a generic-* secret without a digit,
+        # so it cannot show that such an entry is load-bearing either. Those
+        # entries are counted, and a later release checks them. A fresh
+        # token at each of their paths must still be a finding, so a weak
+        # block (condition OR, a wide regex) at that path still fails here.
+        version = installed_version(GITLEAKS)
+        blind = drops_digitless_generic(version)
         mutations = 0
+        unchecked = 0
+        probed: set[str] = set()
         for rule, path, regexes in rows:
             rel = unescape_anchored(path)
             for regex_index, regex in enumerate(regexes):
@@ -303,14 +317,29 @@ def main() -> None:
                     encoding="utf-8",
                 )
                 code = scan(tree, mutated_path)
-                if code != 1:
+                if code == 0 and blind and digitless_generic(rule, value):
+                    unchecked += 1
+                    if rel not in probed:
+                        probe = root / f"probe-{len(probed)}"
+                        write_tree(probe, {rel: f'api_key = "{fresh}"\n'.encode()})
+                        probe_code = scan(probe, CONFIG)
+                        if probe_code != 1:
+                            raise SystemExit(f"fresh probe at {rel}: exit {probe_code}, want 1")
+                        probed.add(rel)
+                elif code != 1:
                     raise SystemExit(
                         f"mutation {rule} {rel} regex {regex_index}: exit {code}, want 1"
                     )
                 mutations += 1
         if mutations != parsed_regexes:
             raise SystemExit(f"mutation count {mutations}, expected {parsed_regexes}")
-        print(f"mutation: {mutations} removed entries still detected")
+        print(f"mutation: {mutations - unchecked} removed entries still detected")
+        if unchecked:
+            print(
+                f"mutation: {unchecked} generic entries without a digit are not checked: "
+                f"gitleaks {version} drops such a secret. Gitleaks 8.24.0 or later checks them. "
+                f"A fresh token at each of their {len(probed)} paths is detected."
+            )
 
     require_expected_labels()
     print("gitleaks line-shift canary: line moves allowed; new and grafted values caught")

@@ -38,7 +38,17 @@ def test_main_passes_with_the_strict_config(faked, capsys):
     out = capsys.readouterr().out
     assert "line moves allowed; new and grafted values caught" in out
     assert "removed entries still detected" in out
+    assert "generic entries without a digit are not checked" in out
+    assert "A fresh token at each of their 2 paths is detected" in out
     assert faked.seen_labels == faked.REQUIRED_LABELS
+
+
+def test_a_release_that_reports_digitless_secrets_must_detect_each_removed_entry(
+    faked, monkeypatch
+):
+    monkeypatch.setenv("FAKE_GITLEAKS_VERSION", "8.24.0")
+    with pytest.raises(SystemExit, match=r"ARCHITECTURE\.md regex 0: exit 0, want 1"):
+        faked.main()
 
 
 def test_main_refuses_the_use_default_config(faked, monkeypatch):
@@ -94,6 +104,44 @@ def test_copy_without_regex_rejects_a_missing_target(canary, path, regex, messag
 def test_copy_without_regex_rejects_a_path_outside_an_allowlist_block(canary):
     with pytest.raises(SystemExit, match="allowlist block not found"):
         canary.copy_without_regex("paths = ['''^a$''']\n", "^a$", "^b$")
+
+
+def _weaken_block(config: Path, description: str) -> None:
+    text = config.read_text(encoding="utf-8")
+    start = text.index(f'description = "{description}')
+    end = text.index('condition = "AND"', start) + len('condition = "AND"')
+    config.write_text(
+        text[:start] + text[start:end].replace('"AND"', '"OR"') + text[end:], encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "description, rel",
+    [
+        ("Mermaid node ID", r"ARCHITECTURE\.md"),
+        ("Rust identifiers", r"crates/rvc/src/background_tasks/config_url\.rs"),
+    ],
+)
+def test_a_release_that_drops_digitless_secrets_still_probes_those_paths(
+    faked, strict_gitleaks_config, description, rel
+):
+    _weaken_block(strict_gitleaks_config, description)
+    with pytest.raises(SystemExit, match=rf"fresh probe at {rel}: exit 0, want 1"):
+        faked.main()
+
+
+@pytest.mark.parametrize(
+    "rule, value, unchecked",
+    [
+        ("generic-api-key", "RVC_OBSERVABILITY", True),
+        ("generic-api-key", "PBKDF2=false", False),
+        ("private-key", "BEGIN RSA QUJDRUZHSElK", False),
+    ],
+)
+def test_digitless_generic_covers_only_generic_values_without_a_digit(
+    canary, rule, value, unchecked
+):
+    assert canary.digitless_generic(rule, value) is unchecked
 
 
 def test_unescape_anchored_returns_the_literal(canary):
