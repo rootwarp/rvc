@@ -440,6 +440,11 @@ fn test_migration_failure_preserves_original() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // The `<db>.lock` file of the open must exist before the directory
+        // becomes read-only (#1235), so that the open reaches the migration.
+        let mut lock_name = db_path.file_name().expect("db file name").to_os_string();
+        lock_name.push(".lock");
+        std::fs::File::create(dir.path().join(lock_name)).expect("lock file");
         // Make the temp directory read-only so no backup file can be created.
         let perms = std::fs::Permissions::from_mode(0o500);
         std::fs::set_permissions(dir.path(), perms).expect("make dir read-only");

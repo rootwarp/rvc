@@ -108,9 +108,37 @@ pub enum SlashingError {
     )]
     CorruptOrEmpty { path: String, size: u64 },
 
-    /// File inspection failed before open (permissions, I/O).
+    /// File inspection failed before open (permissions, I/O), or the path is
+    /// not a plain file path (for example a SQLite `file:` URI).
     #[error("failed to inspect slashing protection database at {path}: {message}")]
     InspectFailed { path: String, message: String },
+
+    /// Another process holds the lock of this database (#1235). Two signer
+    /// processes on one database can delete the protection of each other,
+    /// so the open is refused. The handles of one process share the lock.
+    #[error(
+        "slashing protection database at {path} is in use: another process holds \
+         {lock_path}. Stop the other process (rvc, rvc-signer or an rvc command) that uses \
+         this database. One database is for one signer process only."
+    )]
+    DatabaseInUse { path: String, lock_path: String },
+
+    /// The lock of this database could not be taken for a reason other than
+    /// another holder. The open fails closed.
+    #[error(
+        "failed to lock slashing protection database at {path} through {lock_path}: {message}"
+    )]
+    LockFailed { path: String, lock_path: String, message: String },
+
+    /// The database file, its `-wal` or its `-shm` has more than one hard
+    /// link. Each link is a different path to one database, with its own lock
+    /// file, so the lock cannot hold (#1235).
+    #[error(
+        "slashing protection database at {path} cannot be locked: {file} has {links} hard \
+         links. Each link is another path to the same database. Remove the other links \
+         (a hard-link backup is one) and open the database through one path."
+    )]
+    HardLinked { path: String, file: String, links: u64 },
 
     /// INSERT+COMMIT inside [`crate::SlashingDb::reserve_block`] /
     /// [`crate::SlashingDb::reserve_attestation`] failed. The transaction was

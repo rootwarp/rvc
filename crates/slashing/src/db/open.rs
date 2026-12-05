@@ -7,6 +7,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::file_lock::DbFileLock;
 use super::SlashingDb;
 use crate::error::SlashingError;
 
@@ -47,6 +48,17 @@ impl SlashingDb {
     /// startup (the VC builder) must gate that path on an explicit opt-in.
     pub fn open_with_create_info<P: AsRef<Path>>(path: P) -> Result<(Self, bool), SlashingError> {
         let path = path.as_ref();
+        // SQLite can read a `file:` name as a URI and open a different file
+        // than the one that the lock covers (#1235).
+        if Self::is_sqlite_uri(path) {
+            return Err(SlashingError::InspectFailed {
+                path: path.display().to_string(),
+                message: "a SQLite `file:` URI is not accepted; give the file path".to_owned(),
+            });
+        }
+        // Before the preflight and before SQLite: a refused open reads and
+        // writes nothing (#1235).
+        let file_lock = DbFileLock::acquire(path)?;
         let created_fresh = Self::preflight_path(path)?;
 
         // Existing files: open without CREATE so we never silently re-create.
@@ -56,11 +68,8 @@ impl SlashingDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI
         } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
         let conn = Connection::open_with_flags(path, flags)?;
 
@@ -71,7 +80,7 @@ impl SlashingDb {
         #[cfg(unix)]
         Self::chmod_main_file(path)?;
 
-        let db = Self::from_connection(conn, Some(path.to_path_buf()));
+        let db = Self::from_connection(conn, Some(path.to_path_buf()), Some(file_lock));
 
         // `migrate()` creates tables if they don't exist (v2-native CREATE TABLE).
         // Then `migrate_to_v2` checks if the existing schema is v1 and upgrades.
@@ -113,6 +122,14 @@ impl SlashingDb {
             tracing::info!(path = %path.display(), "slashing protection database opened");
         }
         Ok((db, created_fresh))
+    }
+
+    /// True when `path` starts with `file:` (any case), the SQLite URI prefix.
+    fn is_sqlite_uri(path: &Path) -> bool {
+        path.as_os_str()
+            .as_encoded_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
     }
 
     /// SEC-3: inspect `path` before SQLite open.
@@ -260,7 +277,7 @@ impl SlashingDb {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn open_with_conn_for_testing(conn: Connection) -> Result<Self, SlashingError> {
         Self::configure_pragmas(&conn)?;
-        let db = Self::from_connection(conn, None);
+        let db = Self::from_connection(conn, None, None);
         db.migrate()?;
         {
             let mut conn = db.conn.lock();
@@ -281,7 +298,7 @@ impl SlashingDb {
     /// Creates the full v3 schema directly (no backup needed — there is no file).
     pub fn open_in_memory() -> Result<Self, SlashingError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self::from_connection(conn, None);
+        let db = Self::from_connection(conn, None, None);
         // Create tables (v2-native layout).
         db.migrate()?;
         // Set schema_version = 2 (CN-keyed indices are created transiently here
