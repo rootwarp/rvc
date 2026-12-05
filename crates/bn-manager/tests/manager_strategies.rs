@@ -6114,6 +6114,64 @@ async fn blinded_deneb_body_under_fulu_does_not_close_the_soft_window() {
     assert_eq!(ranked[0].response.execution_payload_value.as_deref(), Some("1000"));
 }
 
+/// At the 1.5s soft deadline only BN-A's unpreparable block is in hand. The
+/// round waits past it and ends on BN-B's preparable block at 2s, not at the
+/// 3s budget that BN-C's 4s answer would need.
+#[tokio::test(flavor = "current_thread")]
+async fn preparable_block_after_the_soft_deadline_ends_the_round() {
+    let parent = "ab".repeat(32);
+    let unpreparable = produce_json(preparable_data("full", 1, 7, &parent, true));
+    let preparable = produce_json(preparable_data("full", 1, 7, &parent, false));
+    let mut nodes = Vec::new();
+    for (delay_ms, value, body) in [
+        (50, "9000", unpreparable),
+        (2_000, "1000", preparable.clone()),
+        (4_000, "5000", preparable),
+    ] {
+        let delay = Duration::from_millis(delay_ms);
+        let node =
+            paused_bn_with("{}".into(), delay, value, false, parent.clone(), "deneb", Some(body))
+                .await;
+        nodes.push(node);
+    }
+    tokio::time::pause();
+    let endpoints: Vec<&str> = nodes.iter().map(|(url, _)| url.as_str()).collect();
+    let manager = manager_with_block_budget(&endpoints, Duration::from_secs(3));
+    let started = tokio::time::Instant::now();
+    let duty = any_duty(ForkName::Deneb, Some([0xab; 32]), None);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let ranked = manager.produce_block_v3_ranked(1, "0xrandao", None, None, Some(duty)).await;
+        let _ = done_tx.send((tokio::time::Instant::now(), ranked));
+    });
+    // A blocking wait holds auto-advance off, so the three block sleeps are
+    // registered at `started` and BN-B's deadline is `started + 2s`.
+    let armed: Vec<_> = nodes.into_iter().map(|(_, armed)| armed).collect();
+    tokio::task::spawn_blocking(move || {
+        armed.into_iter().for_each(|rx| rx.recv().expect("block response armed"));
+    })
+    .await
+    .expect("arm wait");
+    // Same deadline as BN-B's sleep, so both fire on the same timer tick.
+    tokio::time::sleep_until(started + Duration::from_millis(2_000)).await;
+    // The clock stays on that tick while this blocking wait runs, so BN-C and
+    // the 3s budget cannot fire before the round reads BN-B's answer.
+    let (ended, ranked) = tokio::task::spawn_blocking(move || {
+        done_rx.recv_timeout(Duration::from_secs(30)).expect("round ended")
+    })
+    .await
+    .expect("result wait");
+    let elapsed = ended - started;
+    assert!(
+        (2_000..=2_001).contains(&elapsed.as_millis()),
+        "the round must end on the tick of the 2s block, ended at {elapsed:?}: {ranked:?}"
+    );
+    let ranked = ranked.expect("ranked blocks");
+    assert_eq!(ranked.len(), 1, "only BN-B is preparable and in time: {ranked:?}");
+    assert_eq!(ranked[0].bn_index, 1);
+    assert_eq!(ranked[0].response.execution_payload_value.as_deref(), Some("1000"));
+}
+
 fn syncing_body(distance: u64, optimistic: bool, el_offline: bool) -> String {
     format!(
         r#"{{"data":{{"head_slot":"1000","sync_distance":"{distance}","is_syncing":true,"is_optimistic":{optimistic},"el_offline":{el_offline}}}}}"#

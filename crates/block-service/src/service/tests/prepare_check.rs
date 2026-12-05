@@ -35,9 +35,13 @@ fn contents(body: serde_json::Value, proofs: usize, blobs: usize) -> serde_json:
             "parent_root": hex32("11"), "state_root": hex32("22"),
             "body": body,
         },
-        "kzg_proofs": vec!["0xab"; proofs],
-        "blobs": vec!["0xcd"; blobs],
+        "kzg_proofs": vec![sized_hex("ab", 48); proofs],
+        "blobs": vec![sized_hex("cd", 131_072); blobs],
     })
+}
+
+fn sized_hex(byte: &str, len: usize) -> String {
+    format!("0x{}", byte.repeat(len))
 }
 
 fn deneb_contents(proofs: usize, blobs: usize) -> serde_json::Value {
@@ -97,6 +101,8 @@ fn prepare_v3_rejects_the_same_rows_as_check_preparable() {
     let slot = hybrid["block"]["slot"].clone();
     hybrid["slot"] = slot;
     let pre = serde_json::json!({"slot":"1","proposer_index":"1","parent_root":"0x11","state_root":"0x22","body":{}});
+    let mut short_proof = deneb_contents(1, 1);
+    short_proof["kzg_proofs"][0] = sized_hex("ab", 47).into();
     let blinded = blinded_json();
     let mp = BlockSelectionMode::MaxProfit;
     let local = BlockSelectionMode::ExecutionOnly;
@@ -104,6 +110,8 @@ fn prepare_v3_rejects_the_same_rows_as_check_preparable() {
         ("deneb json", response(deneb_contents(0, 0), "deneb", false, None), ForkName::Deneb, mp, true),
         ("bare deneb json", response(deneb_contents(0, 0)["block"].clone(), "deneb", false, None), ForkName::Deneb, mp, false),
         ("extra proof", response(deneb_contents(2, 1), "deneb", false, None), ForkName::Deneb, mp, false),
+        ("one proof one blob", response(deneb_contents(1, 1), "deneb", false, None), ForkName::Deneb, mp, true),
+        ("47-byte proof", response(short_proof, "deneb", false, None), ForkName::Deneb, mp, false),
         ("fulu one proof", response(contents(electra_body.clone(), 1, 1), "fulu", false, None), ForkName::Fulu, mp, false),
         ("fulu 128 proofs", response(contents(electra_body, 128, 1), "fulu", false, None), ForkName::Fulu, mp, true),
         ("hybrid", response(hybrid, "deneb", false, None), ForkName::Deneb, mp, false),
@@ -121,8 +129,11 @@ fn prepare_v3_rejects_the_same_rows_as_check_preparable() {
     ];
     for (name, block, fork, mode, expect_ok) in rows {
         let shape = if mode == local { ShapeConstraint::LocalOnly } else { ShapeConstraint::Any };
+        // Each side decodes on its own memo: a shared one would hand the
+        // first outcome to the second call.
+        let own = ProduceBlockResponse { candidate_memo: beacon::CandidateMemo::arc(), ..block.clone() };
+        let prepared = service.prepare_v3(&own, 1, None, fork, mode);
         let direct = beacon::check_preparable(&block, fork, shape);
-        let prepared = service.prepare_v3(&block, 1, None, fork, mode);
         assert_eq!(direct.is_ok(), expect_ok, "{name} predicate {direct:?}");
         let err = prepared.as_ref().err().map(|err| err.to_string()).unwrap_or_default();
         assert_eq!(prepared.is_ok(), expect_ok, "{name} prepare_v3 {err}");

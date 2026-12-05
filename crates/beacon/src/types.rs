@@ -195,7 +195,12 @@ pub struct ProduceBlockResponse {
     /// [`block_value`] adds this to the execution payload value. A missing or
     /// unparsable header contributes 0.
     pub consensus_block_value: Option<String>,
-    /// Prepare cache. Clones share one decode.
+    /// Prepare and duty caches. Clones share one decode.
+    ///
+    /// The prepare cache decodes again when a header field that it reads
+    /// changes, but not when `data` or `ssz_bytes` changes. The duty cache has
+    /// no key: it keeps its first decode. Do not change a field of the response
+    /// or of a clone after a check.
     pub candidate_memo: std::sync::Arc<crate::prepare_check::CandidateMemo>,
 }
 

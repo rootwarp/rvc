@@ -42,9 +42,39 @@ impl std::fmt::Debug for DutyCache {
 
 #[derive(Debug, Clone)]
 struct PrepareSlot {
+    key: PrepareKey,
+    outcome: Result<Arc<Prepared>, PrepareReject>,
+}
+
+/// The call arguments and every field that [`check_preparable`] reads, except
+/// the body.
+///
+/// `data` and `ssz_bytes` are not in the key: they must not change after the
+/// first check of the response or of one of its clones. A new field that the
+/// prepare path reads goes into this key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrepareKey {
     fork: ForkName,
     shape: ShapeConstraint,
-    outcome: Result<Arc<Prepared>, PrepareReject>,
+    is_blinded: bool,
+    is_ssz: bool,
+    consensus_version: String,
+    has_builder_url: bool,
+    payload_included: bool,
+}
+
+impl PrepareKey {
+    fn new(response: &ProduceBlockResponse, fork: ForkName, shape: ShapeConstraint) -> Self {
+        Self {
+            fork,
+            shape,
+            is_blinded: response.is_blinded,
+            is_ssz: response.is_ssz,
+            consensus_version: response.consensus_version.clone(),
+            has_builder_url: response.builder_url.is_some(),
+            payload_included: response.payload_included,
+        }
+    }
 }
 
 impl CandidateMemo {
@@ -124,8 +154,9 @@ pub enum PrepareReject {
 
 /// Decode `response` under `slot_fork` and `shape`.
 ///
-/// The result is cached on the response. A later call with the same fork and
-/// shape does not decode again. Poisoned cache locks keep the inner value.
+/// The result is cached on the response, and clones of the response share it.
+/// A later call with the same fork, shape and header fields does not decode
+/// again and returns the same [`Arc`]. Poisoned cache locks keep the inner value.
 ///
 /// # Errors
 ///
@@ -136,24 +167,14 @@ pub fn check_preparable(
     response: &ProduceBlockResponse,
     slot_fork: ForkName,
     shape: ShapeConstraint,
-) -> Result<Prepared, PrepareReject> {
-    let cached = cached_prepare(response, slot_fork, shape);
-    cached.map(|prepared| (*prepared).clone())
-}
-
-fn cached_prepare(
-    response: &ProduceBlockResponse,
-    slot_fork: ForkName,
-    shape: ShapeConstraint,
 ) -> Result<Arc<Prepared>, PrepareReject> {
+    let key = PrepareKey::new(response, slot_fork, shape);
     let mut guard = response.candidate_memo.prepare.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(slot) = guard.as_ref() {
-        if slot.fork == slot_fork && slot.shape == shape {
-            return slot.outcome.clone();
-        }
+    if let Some(slot) = guard.as_ref().filter(|slot| slot.key == key) {
+        return slot.outcome.clone();
     }
     let outcome = compute_preparable(response, slot_fork, shape).map(Arc::new);
-    *guard = Some(PrepareSlot { fork: slot_fork, shape, outcome: outcome.clone() });
+    *guard = Some(PrepareSlot { key, outcome: outcome.clone() });
     outcome
 }
 
@@ -324,6 +345,8 @@ fn prepare_full_json(response: &ProduceBlockResponse) -> Result<Prepared, Prepar
     match &contents {
         BlockContents::BlockAndBlobs { kzg_proofs, blobs, .. } => {
             check_kzg_lens(&response.consensus_version, kzg_proofs.len(), blobs.len())?;
+            check_element_sizes("kzg proof", kzg_proofs, KZG_PROOF_BYTES)?;
+            check_element_sizes("blob", blobs, BLOB_BYTES)?;
         }
         // A fork with a full-body layout publishes `SignedBlockContents`. A bare
         // block has no proofs or blobs for it. Other forks fail in `full_root`.
@@ -377,6 +400,14 @@ fn prepare_ssz(response: &ProduceBlockResponse) -> Result<Prepared, PrepareRejec
             },
         });
     }
+    // Same rule as the bare JSON block: a fork with a full-body layout
+    // publishes block contents.
+    if body_fork_layout(&response.consensus_version).is_some() {
+        return Err(PrepareReject::Parse(format!(
+            "bare SSZ block for consensus version {}: expected block, kzg_proofs and blobs",
+            response.consensus_version
+        )));
+    }
     let (block, _) =
         ssz_deser::deserialize_beacon_block_from_ssz(bytes, format).map_err(parse_err)?;
     let root = full_root(&block, &response.consensus_version)?;
@@ -428,6 +459,20 @@ fn ssz_format(response: &ProduceBlockResponse) -> Result<SszBlockFormat, Prepare
         | ForkName::Bellatrix
         | ForkName::Capella => SszBlockFormat::BeaconBlock,
     })
+}
+
+fn check_element_sizes(
+    name: &str,
+    elements: &[Vec<u8>],
+    width: usize,
+) -> Result<(), PrepareReject> {
+    match elements.iter().position(|element| element.len() != width) {
+        None => Ok(()),
+        Some(index) => Err(PrepareReject::Parse(format!(
+            "{name} {index} has {} bytes, expected {width}",
+            elements[index].len()
+        ))),
+    }
 }
 
 fn ssz_kzg_counts(proofs: &[u8], blobs: &[u8]) -> Result<(usize, usize), PrepareReject> {
@@ -503,7 +548,7 @@ mod tests {
         version: &str,
         blinded: bool,
         fork: ForkName,
-    ) -> Result<Prepared, PrepareReject> {
+    ) -> Result<Arc<Prepared>, PrepareReject> {
         check_preparable(&response(data, version, blinded, None), fork, ShapeConstraint::Any)
     }
 
@@ -512,7 +557,7 @@ mod tests {
         version: &str,
         blinded: bool,
         fork: ForkName,
-    ) -> Result<Prepared, PrepareReject> {
+    ) -> Result<Arc<Prepared>, PrepareReject> {
         check_preparable(
             &response(serde_json::Value::Null, version, blinded, Some(bytes)),
             fork,
@@ -533,9 +578,13 @@ mod tests {
                 "state_root": hex32("22"),
                 "body": body,
             },
-            "kzg_proofs": vec!["0xab"; proofs],
-            "blobs": vec!["0xcd"; blobs],
+            "kzg_proofs": vec![sized_hex("ab", KZG_PROOF_BYTES); proofs],
+            "blobs": vec![sized_hex("cd", BLOB_BYTES); blobs],
         })
+    }
+
+    fn sized_hex(byte: &str, len: usize) -> String {
+        format!("0x{}", byte.repeat(len))
     }
 
     fn deneb_contents(proofs: usize, blobs: usize) -> serde_json::Value {
@@ -666,6 +715,86 @@ mod tests {
         assert!(matches!(gloas, Err(PrepareReject::BlindedAtGloas)));
     }
 
+    #[test]
+    fn json_kzg_proof_and_blob_must_have_the_wire_size() {
+        let mut short_proof = deneb_contents(1, 1);
+        short_proof["kzg_proofs"][0] = sized_hex("ab", KZG_PROOF_BYTES - 1).into();
+        let short = check(short_proof, "deneb", false, ForkName::Deneb).err();
+        let expected = PrepareReject::Parse("kzg proof 0 has 47 bytes, expected 48".into());
+        assert_eq!(short, Some(expected));
+
+        let mut long_blob = deneb_contents(1, 1);
+        long_blob["blobs"][0] = sized_hex("cd", BLOB_BYTES + 1).into();
+        let long = check(long_blob, "deneb", false, ForkName::Deneb).err();
+        let expected = PrepareReject::Parse("blob 0 has 131073 bytes, expected 131072".into());
+        assert_eq!(long, Some(expected));
+
+        assert!(check(deneb_contents(1, 1), "deneb", false, ForkName::Deneb).is_ok());
+    }
+
+    #[test]
+    fn check_preparable_shares_the_cached_block() {
+        let first = response(deneb_contents(0, 0), "deneb", false, None);
+        let prepared = check_preparable(&first, ForkName::Deneb, ShapeConstraint::Any).unwrap();
+        let again =
+            check_preparable(&first.clone(), ForkName::Deneb, ShapeConstraint::Any).unwrap();
+        assert!(Arc::ptr_eq(&prepared, &again), "a cache hit must not copy the block");
+    }
+
+    /// A clone shares the memo. A changed header field must not read the
+    /// outcome of the original.
+    #[test]
+    fn memo_decodes_again_when_a_header_field_changes() {
+        let deneb = ForkName::Deneb;
+        let blinded = response(blinded_json(), "deneb", true, None);
+        assert!(check_preparable(&blinded, deneb, ShapeConstraint::Any).is_ok());
+        let mut full = blinded.clone();
+        full.is_blinded = false;
+        assert!(check_preparable(&full, deneb, ShapeConstraint::Any).is_err(), "is_blinded");
+
+        assert!(check_preparable(&blinded, deneb, ShapeConstraint::Any).is_ok());
+        let mut ssz = blinded.clone();
+        ssz.is_ssz = true;
+        assert!(check_preparable(&ssz, deneb, ShapeConstraint::Any).is_err(), "is_ssz");
+
+        assert!(check_preparable(&blinded, deneb, ShapeConstraint::Any).is_ok());
+        let mut renamed = blinded.clone();
+        renamed.consensus_version = "electra".into();
+        let result = check_preparable(&renamed, deneb, ShapeConstraint::Any);
+        assert!(matches!(result, Err(PrepareReject::ConsensusVersion { .. })), "{result:?}");
+
+        let self_build = Gloas::self_build().response();
+        assert!(check_preparable(&self_build, ForkName::Gloas, ShapeConstraint::Any).is_ok());
+        let mut relayed = self_build.clone();
+        relayed.builder_url = Some("https://b".into());
+        let result = check_preparable(&relayed, ForkName::Gloas, ShapeConstraint::Any);
+        let relay_rejected = result.as_ref().is_err_and(|err| err.to_string().contains("Url"));
+        assert!(relay_rejected, "{result:?}");
+
+        assert!(check_preparable(&self_build, ForkName::Gloas, ShapeConstraint::Any).is_ok());
+        let mut no_payload = self_build.clone();
+        no_payload.payload_included = false;
+        let result = check_preparable(&no_payload, ForkName::Gloas, ShapeConstraint::Any);
+        let payload_rejected =
+            result.as_ref().is_err_and(|err| err.to_string().contains("payload_included is false"));
+        assert!(payload_rejected, "{result:?}");
+    }
+
+    /// The pre-Gloas SSZ path roots a bare block only for a fork without a
+    /// full-body layout. A fork with one publishes block contents.
+    #[test]
+    fn bare_ssz_block_of_a_layout_fork_is_rejected() {
+        let block = encoded(eth_types::external_vector_electra_body().as_ssz_bytes());
+        let bare = response(serde_json::Value::Null, "gloas", false, Some(block));
+        assert_eq!(
+            prepare_ssz(&bare).err(),
+            Some(PrepareReject::Parse(
+                "bare SSZ block for consensus version gloas: expected block, kzg_proofs and blobs"
+                    .into()
+            ))
+        );
+    }
+
     const PARENT: [u8; 32] = [0x11; 32];
 
     /// A Gloas V4 response from the consensus-spec body and envelope vectors.
@@ -741,7 +870,7 @@ mod tests {
             out
         }
 
-        fn check(self, shape: ShapeConstraint) -> Result<Prepared, PrepareReject> {
+        fn check(self, shape: ShapeConstraint) -> Result<Arc<Prepared>, PrepareReject> {
             check_preparable(&self.response(), ForkName::Gloas, shape)
         }
     }
@@ -751,13 +880,13 @@ mod tests {
         use ShapeConstraint::{Any, BlindedOnly, LocalOnly};
         for shape in [Any, LocalOnly] {
             let prepared = Gloas::self_build().check(shape).expect("self-build");
-            let PreparedKind::Gloas(gloas) = prepared.kind else { panic!("gloas kind") };
+            let PreparedKind::Gloas(gloas) = &prepared.kind else { panic!("gloas kind") };
             assert_eq!((gloas.block.slot, gloas.block.parent_root), (7, PARENT));
             assert!(gloas.envelope.is_some(), "{shape:?}");
         }
         for shape in [Any, BlindedOnly] {
             let prepared = Gloas::builder_win().check(shape).expect("builder win");
-            let PreparedKind::Gloas(gloas) = prepared.kind else { panic!("gloas kind") };
+            let PreparedKind::Gloas(gloas) = &prepared.kind else { panic!("gloas kind") };
             assert!(gloas.envelope.is_none(), "{shape:?}");
         }
         assert_eq!(Gloas::self_build().check(BlindedOnly).unwrap_err(), PrepareReject::Shape);

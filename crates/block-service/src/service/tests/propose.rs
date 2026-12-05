@@ -1408,7 +1408,7 @@ fn block_and_blobs_response(slot: Slot, commitments: &[[u8; 48]]) -> ProduceBloc
     let kzg_proofs: Vec<String> =
         commitments.iter().map(|c| format!("0x{}", hex::encode(c))).collect();
     let blobs: Vec<String> =
-        commitments.iter().map(|_| format!("0x{}", hex::encode([0u8; 64]))).collect();
+        commitments.iter().map(|_| format!("0x{}", "00".repeat(131_072))).collect();
     let data = serde_json::json!({
         "block": {
             "slot": slot.to_string(),
@@ -1519,7 +1519,7 @@ async fn commitment_count_mismatch_still_warns_only() {
             "body": body_hex,
         },
         "kzg_proofs": [format!("0x{}", hex::encode([0x11u8; 48]))],
-        "blobs": [format!("0x{}", hex::encode([0u8; 64]))],
+        "blobs": [format!("0x{}", "00".repeat(131_072))],
     });
     let response = ProduceBlockResponse {
         data,

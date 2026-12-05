@@ -772,8 +772,8 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             warn!(slot, error = %err, "BN block response rejected");
             err
         })?;
-        match prepared.kind {
-            PreparedKind::Gloas(gloas) => Ok(gloas),
+        match &prepared.kind {
+            PreparedKind::Gloas(gloas) => Ok(gloas.clone()),
             _ => Err(BlockServiceError::Parse("Gloas slot prepared a pre-Gloas block".to_string())),
         }
     }
@@ -1524,11 +1524,11 @@ fn prepare_blinded(
 }
 
 fn map_prepare_reject(
-    result: Result<beacon::prepare_check::Prepared, beacon::PrepareReject>,
+    result: Result<Arc<beacon::prepare_check::Prepared>, beacon::PrepareReject>,
     slot: Slot,
     mode: BlockSelectionMode,
     response: &ProduceBlockResponse,
-) -> Result<beacon::prepare_check::Prepared, BlockServiceError> {
+) -> Result<Arc<beacon::prepare_check::Prepared>, BlockServiceError> {
     result.map_err(|err| match err {
         beacon::PrepareReject::BlindedAtGloas => {
             error!(
@@ -1564,9 +1564,11 @@ fn map_prepare_reject(
 
 fn header_from_prepared(
     response: &ProduceBlockResponse,
-    prepared: beacon::prepare_check::Prepared,
+    prepared: Arc<beacon::prepare_check::Prepared>,
     slot: Slot,
 ) -> Result<(BeaconBlockHeaderFields, Root, PreparedPayload), BlockServiceError> {
+    // The memo keeps its reference, so this is the one copy the signer owns.
+    let prepared = Arc::unwrap_or_clone(prepared);
     let block_root = prepared.block_root;
     match prepared.kind {
         beacon::prepare_check::PreparedKind::JsonFull(contents) => {
