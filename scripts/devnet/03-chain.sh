@@ -259,6 +259,27 @@ _normalize_pubkey() {
     printf '%s\n' "$pk" | tr '[:upper:]' '[:lower:]'
 }
 
+# Set the variable named $1 to dirname($2), without a subprocess.
+_dirname_into() {
+    local __out="$1"
+    local __path="$2"
+    while [[ "$__path" == */ && "$__path" != / ]]; do
+        __path="${__path%/}"
+    done
+    if [[ "$__path" != */* ]]; then
+        __path="."
+    else
+        __path="${__path%/*}"
+        while [[ "$__path" == */ ]]; do
+            __path="${__path%/}"
+        done
+        if [[ -z "$__path" ]]; then
+            __path="/"
+        fi
+    fi
+    printf -v "$__out" '%s' "$__path"
+}
+
 # Walk dirname(path) up through VALIDATOR_DATA_DIR; each component must not be a symlink.
 _refuse_symlink_parents() {
     local path="$1"
@@ -268,13 +289,13 @@ _refuse_symlink_parents() {
     if [[ -z "$root" ]]; then
         die_infra "VC datadir unset"
     fi
-    cur="$(dirname -- "$path")"
+    _dirname_into cur "$path"
     while true; do
         _refuse_symlink "$cur" "${what} parent"
         if [[ "$cur" == "$root" ]]; then
             return 0
         fi
-        next="$(dirname -- "$cur")"
+        _dirname_into next "$cur"
         if [[ "$next" == "$cur" ]]; then
             die_usage "refusing dest outside VC datadir: ${path}"
         fi
@@ -561,75 +582,136 @@ start_beacon() {
     log_success "beacon started"
 }
 
-_install_regular_file() {
-    local src="$1"
-    local dest="$2"
-    local rc=0
+# Install the VC key files in one python3 run. Each argument record is
+# `d <dir>` (create the dir if missing, then chmod 700) or `f <src> <dest>`
+# (copy a regular file to mode 0600). Each path is checked again just before
+# its write: no symlink, and each parent up to VALIDATOR_DATA_DIR is a real dir.
+_install_vc_key_files() {
+    local failed rc=0
     if [[ -z "${VALIDATOR_DATA_DIR:-}" ]]; then
         die_infra "VC datadir unset"
     fi
-    _refuse_symlink_parents "$dest" "install dest"
-    python3 -c '
+    if [[ "$#" -eq 0 ]]; then
+        return 0
+    fi
+    failed="$(printf '%s\0' "$@" | python3 -c '
 import os, stat, sys
-src, dest, root = sys.argv[1], sys.argv[2], sys.argv[3]
+
+root = os.path.abspath(sys.argv[1])
 nofollow = getattr(os, "O_NOFOLLOW", 0)
+sep = os.sep
+
+
+def fail(code, path):
+    sys.stdout.write(path)
+    sys.stdout.flush()
+    raise SystemExit(code)
+
 
 def check(path, missing_ok=False, want_dir=False):
     try:
         st = os.lstat(path)
     except OSError:
         if missing_ok:
-            return
-        raise SystemExit(1)
+            return False
+        fail(1, path)
     if stat.S_ISLNK(st.st_mode):
-        raise SystemExit(2)
+        fail(2, path)
     if want_dir:
         if not stat.S_ISDIR(st.st_mode):
-            raise SystemExit(1)
-        return
-    if not stat.S_ISREG(st.st_mode):
-        raise SystemExit(1)
+            fail(1, path)
+    elif not stat.S_ISREG(st.st_mode):
+        fail(1, path)
+    return True
 
-src = os.path.abspath(src)
-dest = os.path.abspath(dest)
-root = os.path.abspath(root)
-sep = os.sep
-if dest != root and not dest.startswith(root + sep):
-    raise SystemExit(1)
 
-check(src)
-check(dest, missing_ok=True)
-cur = os.path.dirname(dest)
-while True:
-    check(cur, want_dir=True)
-    if cur == root:
-        break
-    nxt = os.path.dirname(cur)
-    if nxt == cur:
-        raise SystemExit(1)
-    cur = nxt
-fin = os.open(src, os.O_RDONLY | nofollow)
-try:
-    chunks = []
+def under_root(path):
+    path = os.path.abspath(path)
+    if path != root and not path.startswith(root + sep):
+        fail(1, path)
+    return path
+
+
+def check_parents(path):
+    cur = os.path.dirname(path)
     while True:
-        buf = os.read(fin, 1024 * 1024)
-        if not buf:
-            break
-        chunks.append(buf)
-finally:
-    os.close(fin)
-fout = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
-try:
-    os.write(fout, b"".join(chunks))
-    os.fchmod(fout, 0o600)
-finally:
-    os.close(fout)
-' "$src" "$dest" "$VALIDATOR_DATA_DIR" || rc=$?
+        check(cur, want_dir=True)
+        if cur == root:
+            return
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            fail(1, path)
+        cur = nxt
+
+
+def make_dir(path):
+    path = under_root(path)
+    check_parents(path)
+    if not check(path, missing_ok=True, want_dir=True):
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        check(path, want_dir=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def install_file(src, dest):
+    src = os.path.abspath(src)
+    dest = under_root(dest)
+    check(src)
+    check(dest, missing_ok=True)
+    check_parents(dest)
+    fin = os.open(src, os.O_RDONLY | nofollow)
+    try:
+        chunks = []
+        while True:
+            buf = os.read(fin, 1024 * 1024)
+            if not buf:
+                break
+            chunks.append(buf)
+    finally:
+        os.close(fin)
+    data = memoryview(b"".join(chunks))
+    fout = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+    try:
+        os.fchmod(fout, 0o600)
+        while data:
+            data = data[os.write(fout, data):]
+    finally:
+        os.close(fout)
+
+
+tokens = [os.fsdecode(t) for t in sys.stdin.buffer.read().split(b"\0")[:-1]]
+i = 0
+while i < len(tokens):
+    op = tokens[i]
+    if op == "d" and i + 1 < len(tokens):
+        path = tokens[i + 1]
+        step = 2
+    elif op == "f" and i + 2 < len(tokens):
+        path = tokens[i + 2]
+        step = 3
+    else:
+        fail(1, "bad install record")
+    try:
+        if op == "d":
+            make_dir(path)
+        else:
+            install_file(tokens[i + 1], path)
+    except OSError:
+        fail(1, path)
+    i += step
+' "$VALIDATOR_DATA_DIR")" || rc=$?
     if [[ "$rc" -eq 2 ]]; then
-        die_usage "refusing symlink file: ${src} -> ${dest}"
+        die_usage "refusing symlink file: ${failed}"
     fi
     if [[ "$rc" -ne 0 ]]; then
-        die_infra "failed to install ${dest}"
+        die_infra "failed to install ${failed}"
     fi
 }
 
@@ -742,7 +824,7 @@ _vc_dest_has_unlisted_keys() {
         _refuse_symlink "$dest_val" "VC validators"
         shopt -s nullglob
         for p in "$dest_val"/0x*; do
-            base="$(basename -- "$p")"
+            base="${p##*/}"
             if [[ ! -f "${src_val}/${base}/voting-keystore.json" ]]; then
                 shopt -u nullglob
                 return 0
@@ -754,7 +836,7 @@ _vc_dest_has_unlisted_keys() {
         _refuse_symlink "$dest_sec" "VC secrets"
         shopt -s nullglob
         for p in "$dest_sec"/0x*; do
-            base="$(basename -- "$p")"
+            base="${p##*/}"
             if [[ ! -f "${src_val}/${base}/voting-keystore.json" ]]; then
                 shopt -u nullglob
                 return 0
@@ -775,7 +857,7 @@ _prune_unlisted_vc_keys() {
         _refuse_symlink "$dest_val" "VC validators"
         shopt -s nullglob
         for p in "$dest_val"/0x*; do
-            base="$(basename -- "$p")"
+            base="${p##*/}"
             if [[ -f "${src_val}/${base}/voting-keystore.json" ]]; then
                 continue
             fi
@@ -788,7 +870,7 @@ _prune_unlisted_vc_keys() {
         _refuse_symlink "$dest_sec" "VC secrets"
         shopt -s nullglob
         for p in "$dest_sec"/0x*; do
-            base="$(basename -- "$p")"
+            base="${p##*/}"
             if [[ -f "${src_val}/${base}/voting-keystore.json" ]]; then
                 continue
             fi
@@ -801,6 +883,7 @@ _prune_unlisted_vc_keys() {
 
 copy_vc_keys() {
     local src_val src_sec dest_val dest_sec keydir pubkey ks secret dest_ks dest_secret count want
+    local -a installs=()
 
     src_val="${VC_KEYS_SRC}/validators"
     src_sec="${VC_KEYS_SRC}/secrets"
@@ -842,7 +925,7 @@ copy_vc_keys() {
         if [[ ! -d "$keydir" ]]; then
             continue
         fi
-        pubkey="$(basename -- "$keydir")"
+        pubkey="${keydir##*/}"
         ks="${keydir}/voting-keystore.json"
         secret="${src_sec}/${pubkey}"
         dest_ks="${dest_val}/${pubkey}/voting-keystore.json"
@@ -870,15 +953,11 @@ copy_vc_keys() {
                 die_infra "keystore dest is not a directory: ${dest_val}/${pubkey}"
             fi
         fi
-        mkdir -p -- "${dest_val}/${pubkey}"
-        _refuse_symlink "${dest_val}/${pubkey}" "VC keystore dest dir"
-        chmod 700 "${dest_val}/${pubkey}" || die_infra "cannot chmod 700 ${dest_val}/${pubkey}"
         _refuse_symlink "$dest_ks" "VC keystore dest"
         _refuse_symlink "$dest_secret" "VC secret dest"
         _refuse_symlink_parents "$dest_ks" "VC keystore dest"
         _refuse_symlink_parents "$dest_secret" "VC secret dest"
-        _install_regular_file "$ks" "$dest_ks"
-        _install_regular_file "$secret" "$dest_secret"
+        installs+=(d "${dest_val}/${pubkey}" f "$ks" "$dest_ks" f "$secret" "$dest_secret")
         count=$((count + 1))
     done
     shopt -u nullglob
@@ -886,6 +965,7 @@ copy_vc_keys() {
     if [[ "$count" -ne "$want" ]]; then
         die_infra "copied ${count} keystores, expected ${want}"
     fi
+    _install_vc_key_files ${installs[@]+"${installs[@]}"}
     _prune_unlisted_vc_keys
     if _vc_datadir_contains_rvc; then
         _die_rvc_in_vc_datadir

@@ -389,8 +389,8 @@ def source_chain(
 
     `split` is `(NUM_VALIDATORS, RVC_KEYS)` for the seeded keys and the shell.
     devnet.env sets both when the script is sourced, so the override is set
-    after the source. Each VC key costs `copy_vc_keys` about 17 process
-    spawns; a small split keeps a key-copy test far below `timeout`.
+    after the source. `copy_vc_keys` starts one python3 for the whole key set
+    and no process for each key, so the key count adds little to the run time.
     """
     num_validators, rvc_keys = split or (_N, _K)
     write_docker_stub(tmp_path)
@@ -1274,6 +1274,206 @@ def test_copy_vc_keys_refuses_rvc_pubkey_in_definitions(tmp_path: Path):
         .splitlines()
     )
     assert rvc_lines.index(rvc_pk) == 1
+
+
+_COUNTED_TOOLS = ("python3", "dirname", "basename", "mkdir", "chmod")
+
+
+def write_counting_shims(tmp_path: Path) -> tuple[Path, Path]:
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    log = tmp_path / "shim.log"
+    for name in _COUNTED_TOOLS:
+        real = shutil.which(name)
+        assert real, name
+        shim = shims / name
+        shim.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' {name} >> {shlex.quote(str(log))}\n"
+            f"exec {shlex.quote(real)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+    return shims, log
+
+
+def test_copy_vc_keys_process_starts_do_not_scale_with_keys(tmp_path: Path):
+    shims, log = write_counting_shims(tmp_path)
+    proc = source_chain(
+        tmp_path,
+        f"PATH={shlex.quote(str(shims))}:\"$PATH\"; "
+        f"printf 'START\\n' >> {shlex.quote(str(log))}; "
+        "copy_vc_keys",
+    )
+    assert proc.returncode == 0, proc.stderr
+    dest = tmp_path / "data" / "cl" / "validator" / "validators"
+    assert len(validator_dirs(dest)) == _VC
+    lines = log.read_text(encoding="utf-8").splitlines()
+    counts = Counter(lines[lines.index("START") + 1 :])
+    assert counts["python3"] == 1, counts
+    assert counts["dirname"] == 0, counts
+    assert counts["basename"] == 0, counts
+    assert counts["mkdir"] <= 3, counts
+    assert counts["chmod"] <= 3, counts
+
+
+def test_copy_vc_keys_sets_keystore_dirs_0700(tmp_path: Path):
+    pk = pubkey(0)
+    proc = source_chain(
+        tmp_path,
+        f"mkdir -p \"$VALIDATOR_DATA_DIR/validators/{pk}\"; "
+        f"chmod 755 \"$VALIDATOR_DATA_DIR/validators/{pk}\"; "
+        "copy_vc_keys",
+    )
+    assert proc.returncode == 0, proc.stderr
+    dest = tmp_path / "data" / "cl" / "validator" / "validators"
+    dirs = validator_dirs(dest)
+    assert len(dirs) == _VC
+    assert dest / pk in dirs
+    for d in dirs:
+        assert file_mode(d) == 0o700, d
+
+
+def _install_snippet(*records: str) -> str:
+    args = " ".join(shlex.quote(r) for r in records)
+    return (
+        "mkdir -p \"$VALIDATOR_DATA_DIR/secrets\"; "
+        f"_install_vc_key_files {args}"
+    )
+
+
+def test_install_vc_key_files_refuses_dest_symlink_at_write(tmp_path: Path):
+    src = tmp_path / "src-secret"
+    src.write_text("secret\n", encoding="utf-8")
+    victim = tmp_path / "victim"
+    victim.write_text("untouched\n", encoding="utf-8")
+    secrets = tmp_path / "data" / "cl" / "validator" / "secrets"
+    proc = source_chain(
+        tmp_path,
+        f"mkdir -p {shlex.quote(str(secrets))}; "
+        f"ln -s {shlex.quote(str(victim))} {shlex.quote(str(secrets / 'k'))}; "
+        + _install_snippet("f", str(src), str(secrets / "k")),
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "refusing symlink file" in proc.stderr
+    assert str(secrets / "k") in proc.stderr
+    assert victim.read_text(encoding="utf-8") == "untouched\n"
+
+
+def test_install_vc_key_files_refuses_dir_symlink_at_write(tmp_path: Path):
+    victim = tmp_path / "victim-dir"
+    victim.mkdir()
+    victim.chmod(0o755)
+    src = tmp_path / "src-ks"
+    src.write_text("{}\n", encoding="utf-8")
+    vals = tmp_path / "data" / "cl" / "validator" / "validators"
+    proc = source_chain(
+        tmp_path,
+        f"mkdir -p {shlex.quote(str(vals))}; "
+        f"ln -s {shlex.quote(str(victim))} {shlex.quote(str(vals / 'k'))}; "
+        + _install_snippet(
+            "d", str(vals / "k"), "f", str(src), str(vals / "k" / "ks.json")
+        ),
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert file_mode(victim) == 0o755
+    assert not (victim / "ks.json").exists()
+
+
+def test_install_vc_key_files_refuses_dest_outside_datadir(tmp_path: Path):
+    src = tmp_path / "src-secret"
+    src.write_text("secret\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    proc = source_chain(
+        tmp_path, _install_snippet("f", str(src), str(outside))
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert f"failed to install {outside}" in proc.stderr
+    assert not outside.exists()
+
+
+def test_install_vc_key_files_stops_at_first_failure(tmp_path: Path):
+    good = tmp_path / "good"
+    good.write_text("good\n", encoding="utf-8")
+    missing = tmp_path / "missing"
+    secrets = tmp_path / "data" / "cl" / "validator" / "secrets"
+    proc = source_chain(
+        tmp_path,
+        _install_snippet(
+            "f", str(good), str(secrets / "a"),
+            "f", str(missing), str(secrets / "b"),
+            "f", str(good), str(secrets / "c"),
+        ),
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert f"failed to install {missing}" in proc.stderr
+    assert (secrets / "a").read_text(encoding="utf-8") == "good\n"
+    assert file_mode(secrets / "a") == 0o600
+    assert not (secrets / "b").exists()
+    assert not (secrets / "c").exists()
+
+
+def test_install_vc_key_files_tightens_mode_before_first_write(tmp_path: Path):
+    src = tmp_path / "src-secret"
+    src.write_text("secret-bytes\n", encoding="utf-8")
+    secrets = tmp_path / "data" / "cl" / "validator" / "secrets"
+    secrets.mkdir(parents=True)
+    dest = secrets / "k"
+    dest.write_text("old\n", encoding="utf-8")
+    dest.chmod(0o644)
+    hook = tmp_path / "pyhook"
+    hook.mkdir()
+    seen = tmp_path / "mode-at-write"
+    (hook / "sitecustomize.py").write_text(
+        "import errno, os\n"
+        "def _write(fd, data):\n"
+        f"    with open({str(seen)!r}, 'w') as f:\n"
+        "        f.write(oct(os.fstat(fd).st_mode & 0o777))\n"
+        "    raise OSError(errno.ENOSPC, 'injected')\n"
+        "os.write = _write\n",
+        encoding="utf-8",
+    )
+    proc = source_chain(
+        tmp_path,
+        _install_snippet("f", str(src), str(dest)),
+        env={"PYTHONPATH": str(hook)},
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert f"failed to install {dest}" in proc.stderr
+    assert seen.read_text(encoding="utf-8") == "0o600"
+    assert file_mode(dest) == 0o600
+    assert "secret-bytes" not in dest.read_text(encoding="utf-8")
+
+
+def test_copy_vc_keys_count_mismatch_writes_nothing(tmp_path: Path):
+    proc = source_chain(
+        tmp_path,
+        "set -- \"$VC_KEYS_SRC\"/validators/0x*; "
+        "rm -rf -- \"$1\" \"$VC_KEYS_SRC/secrets/${1##*/}\"; "
+        "copy_vc_keys",
+        split=(3, 1),
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "copied 1 keystores, expected 2" in proc.stderr
+    dest = tmp_path / "data" / "cl" / "validator"
+    assert validator_dirs(dest / "validators") == []
+    assert list((dest / "secrets").glob("0x*")) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/a/b/c", "/a/b/c/", "/a//b//c", "a/b", "a", "/a", "/", "//", "a/b//", "./a"],
+)
+def test_dirname_into_matches_dirname(tmp_path: Path, path: str):
+    proc = source_chain(
+        tmp_path,
+        f"_dirname_into got {shlex.quote(path)}; printf '%s' \"$got\"",
+    )
+    assert proc.returncode == 0, proc.stderr
+    want = subprocess.run(
+        ["dirname", "--", path], capture_output=True, text=True, check=True
+    ).stdout.rstrip("\n")
+    assert proc.stdout == want
 
 
 def test_running_rvc_leftovers_refuse_without_noop(tmp_path: Path):
