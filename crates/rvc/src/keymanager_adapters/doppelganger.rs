@@ -206,18 +206,6 @@ impl ForwardWindowMonitor {
     pub fn machine(&self) -> &Arc<ForwardWindowMachine> {
         &self.machine
     }
-
-    /// Register a newly discovered local key (secret-provider refresh, etc.)
-    /// with the same import-strict rules as keymanager import.
-    pub fn register_local_key(&self, pubkey: &PublicKey) {
-        let epoch = (self.epoch_provider)();
-        self.machine.register_for_import(pubkey, epoch);
-        info!(
-            pubkey = %TruncatedPubkey::new(&hex::encode(pubkey.to_bytes())),
-            epoch,
-            "Registered dynamically discovered local key with ForwardWindowMachine (SEC-2b)"
-        );
-    }
 }
 
 impl DoppelgangerMonitor for ForwardWindowMonitor {

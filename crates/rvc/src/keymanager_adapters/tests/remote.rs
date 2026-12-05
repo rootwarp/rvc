@@ -483,6 +483,22 @@ fn remote_delete(
     remote_delete_parked(lifecycle, remote, pk, || {})
 }
 
+/// The sidecar cleanup of `LivenessLoop::record_completed_imports`: unlink
+/// the import sidecar of each key in the `PubkeyMap` whose window is Safe.
+fn record_completed_imports(
+    keystore_dir: &std::path::Path,
+    tracked_keys: &TrackedKeys,
+    pubkey_map: &PubkeyMap,
+    machine: &ForwardWindowMachine,
+) {
+    crate::config::clear_completed_import_sidecars(keystore_dir, tracked_keys, |pk| {
+        let Some(public) = pubkey_map.read().get(pk).cloned() else {
+            return false;
+        };
+        machine.status(&public) == ForwardWindowStatus::Safe
+    });
+}
+
 /// What a remote DELETE racing a keystore import of the same key leaves.
 #[derive(Debug, PartialEq)]
 struct AfterRacingImport {
@@ -493,6 +509,7 @@ struct AfterRacingImport {
     /// Read after the DELETE's teardown and the import.
     window: ForwardWindowStatus,
     local: bool,
+    /// Read after a sidecar cleanup of the liveness loop.
     sidecar_exists: bool,
 }
 
@@ -500,6 +517,9 @@ struct AfterRacingImport {
 /// parks after the adapter removed K and before `finish_delete`. A keystore
 /// import of K starts there. The DELETE still holds `TrackedKeys`, so the
 /// import waits for the teardown. K then gets a fresh window and keeps it.
+/// The liveness loop's sidecar cleanup then keeps the import sidecar, because
+/// K is not Safe. If K kept its old Safe window, the cleanup would unlink the
+/// sidecar, and the next boot would not open a window for K.
 #[test]
 fn remote_delete_racing_local_import_keeps_the_new_window_and_sidecar() {
     let f = remote_and_keystore_fixture();
@@ -539,6 +559,7 @@ fn remote_delete_racing_local_import_keeps_the_new_window_and_sidecar() {
     });
     let returned_in_the_gap = returned_in_the_gap.get().expect("the DELETE parked");
     let imported = import.lock().take().expect("the DELETE parked").join().expect("import");
+    record_completed_imports(f.keystore_dir.path(), &f.tracked_keys, &f.pubkey_map, &f.machine);
 
     assert_eq!(
         AfterRacingImport {
@@ -617,10 +638,11 @@ fn remote_delete_cancels_the_window_inside_its_tracked_keys_section() {
     assert_eq!(window, ForwardWindowStatus::Unmonitored, "window at after_change");
 }
 
-/// K is a remote key and also held by a backend the keymanager duplicate
-/// checks do not see: a local key a secret-provider refresh loaded, or a gRPC
-/// signer's key. The remote DELETE removes only the remote entry and keeps
-/// K's window.
+/// K is a remote key and also a local key or a gRPC signer's key. The import
+/// paths and the secret-provider admit refuse this state under `TrackedKeys`,
+/// so the test adds K to the composite signer directly. The remote DELETE
+/// removes only the remote entry and keeps K's window. K still leaves the
+/// `PubkeyMap`, so it gets no duties.
 #[test]
 fn remote_delete_keeps_the_window_of_a_key_another_backend_holds() {
     let mut seen = Vec::new();
@@ -643,12 +665,12 @@ fn remote_delete_keeps_the_window_of_a_key_another_backend_holds() {
         assert!(!f.composite.has_remote_key(&pk));
         assert_eq!(f.composite.has_local_key(&pk), !grpc);
         assert_eq!(f.composite.has_grpc_remote(&pk), grpc);
-        seen.push(f.machine.status(&public));
+        seen.push((f.machine.status(&public), f.pubkey_map.read().contains_key(&pk)));
     }
     assert_eq!(
         seen,
-        [ForwardWindowStatus::Pending, ForwardWindowStatus::Pending],
-        "[K also local, K also a gRPC key]"
+        [(ForwardWindowStatus::Pending, false), (ForwardWindowStatus::Pending, false)],
+        "(window, in PubkeyMap) for [K also local, K also a gRPC key]"
     );
 }
 

@@ -35,6 +35,13 @@ use super::notifier::{pubkey_hex, KeyChangeNotifier};
 /// cannot land after a re-import's fresh window. DELETE cancels the window
 /// before the key leaves `PubkeyMap`, so an admit that sees the key gone
 /// registers after that cancel.
+///
+/// # DELETE of a key that another backend holds
+///
+/// A DELETE removes only the remote entry. When a local key or a gRPC signer
+/// also holds the key, the key keeps its forward window, but it still leaves
+/// `PubkeyMap`, so it gets no duties (fail-closed). A keystore DELETE does
+/// not do this for a gRPC signer's key: it refuses the DELETE.
 pub struct RemoteKeyManagerAdapter {
     composite_signer: Arc<CompositeSigner>,
     /// Keymanager-imported remote keys and their URLs. Changed only while
@@ -250,6 +257,8 @@ impl RemoteKeyManagerAdapter {
             #[cfg(test)]
             self.run_section_hook("after_window_cancel");
             // Map remove + notify under the same lock as registry mutation (S1).
+            // Also when another backend holds K: see "DELETE of a key that
+            // another backend holds" on the type.
             self.notifier.remove_and_notify(pubkey);
             #[cfg(test)]
             self.run_section_hook("after_change");
