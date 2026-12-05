@@ -319,7 +319,7 @@ pub fn build_keymanager_api(
             signing_quiesce: Some(signing_quiesce),
         },
         keymanager_api::KeymanagerSettings {
-            token: token.to_string(),
+            token,
             addr: km_addr,
             cors_origins: config.keymanager.cors_origins.clone(),
             body_limit: config.keymanager.body_limit,

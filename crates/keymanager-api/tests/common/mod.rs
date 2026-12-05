@@ -621,7 +621,7 @@ impl TestApp {
 
     fn settings(&self) -> KeymanagerSettings {
         KeymanagerSettings {
-            token: self.token.clone(),
+            token: self.token.clone().into(),
             addr: "127.0.0.1:0".parse().unwrap(),
             cors_origins: self.cors_origins.clone(),
             body_limit: self.body_limit,

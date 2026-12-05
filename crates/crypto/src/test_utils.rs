@@ -8,7 +8,10 @@
 //! crypto = { workspace = true, features = ["test-utils"] }
 //! ```
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::UnsafeCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use eth_types::{ForkSchedule, Root};
 
@@ -127,4 +130,152 @@ pub fn create_test_keystore(
     std::fs::write(&path, keystore.to_json().expect("serialize test keystore"))
         .expect("write test keystore");
     TestKeystore { path, secret_key, keystore }
+}
+
+/// A `#[global_allocator]` for a test binary that counts each heap block that
+/// still holds a canary when it is freed or reallocated.
+///
+/// A [`zeroize::Zeroizing`] buffer is cleared before it is freed, so a read
+/// that keeps a secret only in such buffers frees no block that holds the
+/// secret. Install it in a test binary with one test, because the counters
+/// are process-global:
+///
+/// ```ignore
+/// #[global_allocator]
+/// static GLOBAL: crypto::test_utils::CanaryScan = crypto::test_utils::CanaryScan;
+/// ```
+///
+/// Each block is zeroed when it is allocated, and the grown part of a block is
+/// zeroed when it is reallocated. Thus each byte that the scan reads is
+/// initialized, and a block that the allocator gives again cannot hold a
+/// canary from an earlier use.
+pub struct CanaryScan;
+
+/// The armed canary. `ARMED_LOCK` guards both fields, so that a reader always
+/// gets the pointer and the length of the same canary.
+struct ArmedCanary {
+    ptr: *const u8,
+    len: usize,
+}
+
+static ARMED_LOCK: AtomicBool = AtomicBool::new(false);
+static ARMED: SpinCell = SpinCell(UnsafeCell::new(ArmedCanary { ptr: std::ptr::null(), len: 0 }));
+static CANARY_COPIES: AtomicUsize = AtomicUsize::new(0);
+
+struct SpinCell(UnsafeCell<ArmedCanary>);
+
+// SAFETY: the cell is read and written only while `ARMED_LOCK` is held
+// (`with_armed`), and `ArmedCanary` points only to a `&'static [u8]`.
+#[allow(unsafe_code)]
+unsafe impl Sync for SpinCell {}
+
+/// Runs `f` on the armed canary under `ARMED_LOCK`. A spin lock, because a
+/// lock that allocates cannot be used in an allocator. `f` must not allocate.
+#[allow(unsafe_code)]
+fn with_armed<T>(f: impl FnOnce(&mut ArmedCanary) -> T) -> T {
+    while ARMED_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::hint::spin_loop();
+    }
+    // SAFETY: `ARMED_LOCK` is held, so no other reference to the cell exists.
+    let result = f(unsafe { &mut *ARMED.0.get() });
+    ARMED_LOCK.store(false, Ordering::Release);
+    result
+}
+
+/// The armed canary, or `None` when the scan is not armed.
+#[allow(unsafe_code)]
+fn armed_canary() -> Option<&'static [u8]> {
+    let (ptr, len) = with_armed(|armed| (armed.ptr, armed.len));
+    // SAFETY: `arm` stores the pointer and the length of one `&'static [u8]`
+    // under the lock, and the lock gives both back together.
+    (len > 0).then(|| unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+impl CanaryScan {
+    /// # Safety
+    ///
+    /// `ptr` must point to a live heap block of `len` bytes that this
+    /// allocator made, so each of its bytes is initialized.
+    #[allow(unsafe_code)]
+    unsafe fn count_if_holds_canary(ptr: *const u8, len: usize) {
+        let Some(canary) = armed_canary() else {
+            return;
+        };
+        if len < canary.len() {
+            return;
+        }
+        // SAFETY: the caller gives a live block of `len` initialized bytes.
+        let block = unsafe { std::slice::from_raw_parts(ptr, len) };
+        if block.windows(canary.len()).any(|window| window == canary) {
+            CANARY_COPIES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+// SAFETY: each method forwards to `System` with the same arguments. `alloc`
+// returns zeroed memory and `realloc` zeroes the grown part, so each byte of
+// a live block is initialized. The scan only reads a block before `System`
+// frees or moves it.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CanaryScan {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe {
+            Self::count_if_holds_canary(ptr, layout.size());
+            System.dealloc(ptr, layout);
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe {
+            Self::count_if_holds_canary(ptr, layout.size());
+            let new_ptr = System.realloc(ptr, layout, new_size);
+            if !new_ptr.is_null() && new_size > layout.size() {
+                new_ptr.add(layout.size()).write_bytes(0, new_size - layout.size());
+            }
+            new_ptr
+        }
+    }
+}
+
+/// Disarms the scan when it drops, also when the scanned code panics.
+struct Disarm;
+
+impl Drop for Disarm {
+    fn drop(&mut self) {
+        with_armed(|armed| *armed = ArmedCanary { ptr: std::ptr::null(), len: 0 });
+    }
+}
+
+/// Runs `run` with the [`CanaryScan`] armed for `canary`, and returns the
+/// number of heap blocks that held `canary` when they were freed or
+/// reallocated. The scan is disarmed when `run` returns or panics. The count
+/// is zero if the binary does not install [`CanaryScan`].
+pub fn canary_copies_freed_by(canary: &'static [u8], run: impl FnOnce()) -> usize {
+    assert!(!canary.is_empty(), "the canary must not be empty");
+    CANARY_COPIES.store(0, Ordering::SeqCst);
+    // The assert runs after the lock is released: a panic under the lock
+    // would stop each later allocation.
+    let was_armed = with_armed(|armed| {
+        let was_armed = armed.len != 0;
+        if !was_armed {
+            *armed = ArmedCanary { ptr: canary.as_ptr(), len: canary.len() };
+        }
+        was_armed
+    });
+    assert!(!was_armed, "a canary scan is already armed");
+    let disarm = Disarm;
+    run();
+    drop(disarm);
+    CANARY_COPIES.load(Ordering::SeqCst)
 }

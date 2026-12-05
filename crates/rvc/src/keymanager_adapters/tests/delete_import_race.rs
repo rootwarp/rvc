@@ -169,7 +169,7 @@ fn server(
             signing_quiesce: None,
         },
         keymanager_api::KeymanagerSettings {
-            token: token(),
+            token: token().into(),
             doppelganger_window: Duration::from_secs(768),
             ..Default::default()
         },

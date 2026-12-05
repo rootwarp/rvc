@@ -1458,7 +1458,7 @@ async fn imported_keystore_loads_on_boot_and_is_listed() {
             signing_quiesce: None,
         },
         keymanager_api::KeymanagerSettings {
-            token: token.clone(),
+            token: token.clone().into(),
             addr: "127.0.0.1:0".parse().unwrap(),
             cors_origins: vec![],
             body_limit: keymanager_api::DEFAULT_BODY_LIMIT,

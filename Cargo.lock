@@ -4383,6 +4383,7 @@ dependencies = [
  "hyper",
  "parking_lot",
  "rand 0.8.6",
+ "rvc-crypto",
  "rvc-eth-types",
  "rvc-metrics",
  "rvc-observability",

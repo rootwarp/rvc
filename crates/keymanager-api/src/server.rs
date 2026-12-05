@@ -48,7 +48,9 @@ pub struct KeymanagerDeps {
 /// Field order matches the former positional parameter list of
 /// `KeymanagerServer::new` for reviewability.
 pub struct KeymanagerSettings {
-    pub token: String,
+    /// The bearer token. It stays in a zeroized buffer from the token file to
+    /// the server.
+    pub token: Zeroizing<String>,
     pub addr: SocketAddr,
     pub cors_origins: Vec<String>,
     pub body_limit: usize,
@@ -60,7 +62,7 @@ pub struct KeymanagerSettings {
 impl Default for KeymanagerSettings {
     fn default() -> Self {
         Self {
-            token: String::new(),
+            token: Zeroizing::new(String::new()),
             addr: DEFAULT_ADDR,
             cors_origins: Vec::new(),
             body_limit: DEFAULT_BODY_LIMIT,
@@ -112,7 +114,7 @@ impl KeymanagerServer {
                 last_set_attesting_enabled: std::sync::Mutex::new(None),
                 import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
             }),
-            token: Arc::new(Zeroizing::new(settings.token)),
+            token: Arc::new(settings.token),
             addr: settings.addr,
             cors_origins: settings.cors_origins,
             body_limit: settings.body_limit,
@@ -426,7 +428,8 @@ mod tests {
         );
 
         let token = "test_token".to_string();
-        let settings = KeymanagerSettings { token: token.clone(), ..KeymanagerSettings::default() };
+        let settings =
+            KeymanagerSettings { token: token.clone().into(), ..KeymanagerSettings::default() };
         let server = KeymanagerServer::new(stub_deps(), settings);
         let router = server.router();
 
@@ -519,8 +522,11 @@ mod tests {
         let addr = ephemeral_addr();
         let bearer = "shutdown-token";
         let token = CancellationToken::new();
-        let settings =
-            KeymanagerSettings { token: bearer.to_string(), addr, ..KeymanagerSettings::default() };
+        let settings = KeymanagerSettings {
+            token: bearer.to_string().into(),
+            addr,
+            ..KeymanagerSettings::default()
+        };
         let server = KeymanagerServer::new(stub_deps(), settings);
         let cancel = token.clone();
         let join = tokio::spawn(async move { server.run_with_shutdown(cancel).await });
@@ -566,8 +572,11 @@ mod tests {
         let token = CancellationToken::new();
         let mut deps = stub_deps();
         deps.keystore_manager = Arc::new(SlowKeystore);
-        let settings =
-            KeymanagerSettings { token: bearer.to_string(), addr, ..KeymanagerSettings::default() };
+        let settings = KeymanagerSettings {
+            token: bearer.to_string().into(),
+            addr,
+            ..KeymanagerSettings::default()
+        };
         let server = KeymanagerServer::new(deps, settings);
         let cancel = token.clone();
         let join = tokio::spawn(async move { server.run_with_shutdown(cancel).await });
@@ -600,8 +609,11 @@ mod tests {
         // `run()` must still bind and serve (never-cancelled token wrapper).
         let addr = ephemeral_addr();
         let bearer = "run-compat-token";
-        let settings =
-            KeymanagerSettings { token: bearer.to_string(), addr, ..KeymanagerSettings::default() };
+        let settings = KeymanagerSettings {
+            token: bearer.to_string().into(),
+            addr,
+            ..KeymanagerSettings::default()
+        };
         let server = KeymanagerServer::new(stub_deps(), settings);
         let join = tokio::spawn(async move { server.run().await });
 
@@ -623,8 +635,10 @@ mod tests {
         let addr = listener.local_addr().expect("listener local_addr");
         let bearer = "prebound-token";
         let token = CancellationToken::new();
-        let settings =
-            KeymanagerSettings { token: bearer.to_string(), ..KeymanagerSettings::default() };
+        let settings = KeymanagerSettings {
+            token: bearer.to_string().into(),
+            ..KeymanagerSettings::default()
+        };
         let server = KeymanagerServer::new(stub_deps(), settings);
         let cancel = token.clone();
         let join = tokio::spawn(async move { server.serve_on(listener, cancel).await });

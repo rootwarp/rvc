@@ -268,6 +268,7 @@ curl -X POST http://localhost:7500/eth/v1/keystores \
 - All keystore files are written with `0600` permissions (owner read/write only)
 - Mnemonic input uses `rpassword` (no terminal echo)
 - Secret keys and seeds are wrapped in `Zeroizing<>` and cleared from memory on drop
+- A `--password-file` is read into `Zeroizing<>` buffers only. `rvc-signer` reads its password files the same way
 - Keystore password must be at least 8 UTF-8 bytes after EIP-2335 processing (NFKD, control characters removed)
 - Scrypt (default) uses n=262144, r=8, p=1 for strong brute-force resistance
 - The mnemonic is displayed **once** -- store it offline in a secure location

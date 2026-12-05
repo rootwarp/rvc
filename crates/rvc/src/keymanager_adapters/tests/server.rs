@@ -48,7 +48,7 @@ fn build_test_server() -> BuiltTestServer {
             signing_quiesce: None,
         },
         keymanager_api::KeymanagerSettings {
-            token,
+            token: token.into(),
             addr,
             cors_origins: vec![],
             body_limit: keymanager_api::DEFAULT_BODY_LIMIT,
@@ -168,7 +168,7 @@ async fn test_keymanager_server_import_remote_key_lifecycle() {
             signing_quiesce: None,
         },
         keymanager_api::KeymanagerSettings {
-            token: token.clone(),
+            token: token.clone().into(),
             addr,
             cors_origins: vec![],
             body_limit: keymanager_api::DEFAULT_BODY_LIMIT,
