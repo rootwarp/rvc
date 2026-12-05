@@ -380,7 +380,13 @@ A secret that is unreadable, has the wrong mode, or does not decrypt its
 keystore aborts startup. The error names the file and does not print the
 password. A secret with no keystore is a warning.
 
-If a keystore for a key with an import secret changes while rvc is starting (for example, a copy into `keystore_path` is still running), startup aborts with `keystore directory changed during boot` and names the secret file. Let the copy finish, then restart.
+Startup also checks each key that has an import secret and did not load. If
+the keystore of that key appeared, disappeared, or became valid or invalid
+during startup, startup aborts with `keystore directory changed during boot`
+and names the secret file. It also aborts if the secrets directory appeared
+during startup. The usual cause is a copy into `keystore_path` that still runs.
+Let the copy finish, then restart. Startup does not look for changes to a key
+that loaded.
 
 Existing password files that use only `pubkey=password` lines keep working
 unchanged — the wildcard is purely additive.
@@ -603,9 +609,10 @@ up to 3. From the moment of
 detection, new signatures are refused. A slashable signature is checked
 again after its slashing-protection row is reserved and before the BLS call.
 That check is the admission boundary. It is not atomic with the BLS call.
-If detection has landed before the call, the call is not made and the
-reserved row stays. A BLS call that has already started, including a request
-already sent to a remote signer, can still return within the sign timeout.
+If detection landed before that check, the BLS call is not made and the
+reserved row stays. Detection after that check does not stop the BLS call. The
+call, including a request to a remote signer, can still return within the sign
+timeout.
 A non-slashable signature that passed its check before detection can still
 finish inside that timeout. A false positive stops every validator this
 process runs. If a secret-provider refresh waits for a keystore import, the
@@ -637,10 +644,14 @@ validator client started with `--disable-keystore-locking` holds no
 `.rvc.lock`, so the command cannot see that process. Stop it before
 clearing. The command also resets `.rvc.doppelganger_record` in place to
 `not-detected`. The next start runs a full forward window and does not
-restart-skip. That forced window stays in force until every key loaded on
-that boot has finished one. The first key to finish does not clear it for
-the others.
-A key deleted mid-window through the keymanager API keeps `.rvc.doppelganger_force_window` until a forward window completes.
+restart-skip. That forced window covers every key that the start loads, except
+a key with an unfinished keymanager import. That key runs its own full window.
+rvc removes `.rvc.doppelganger_force_window` when a key finishes a window, no
+covered key is still in its window, and no detection occurred. The first key to
+finish does not clear it for the others.
+If you delete a covered key mid-window through the keymanager API, the file
+stays until a window completes. If none completes, the next start runs a full
+window again.
 A key that has no beacon index cannot finish a forward window. It keeps
 `.rvc.doppelganger_force_window` until it gets an index and finishes a window.
 
@@ -1054,8 +1065,8 @@ rvc-signer split-key [OPTIONS]
 | `--threshold <N>` | yes | Threshold (t) for Shamir secret sharing |
 | `--shares <N>` | yes | Total number of shares (n) to generate |
 | `--output-dir <PATH>` | yes | Output directory for share keystores |
-| `--output-password <STRING>` | no | Password for output share keystores |
-| `--output-password-file <PATH>` | no | Password file for output share keystores |
+| `--output-password <STRING>` | one of the two | Password for output share keystores |
+| `--output-password-file <PATH>` | one of the two | Password file for output share keystores |
 
 Example:
 
@@ -1069,6 +1080,51 @@ rvc-signer split-key \
   --output-dir ./shares \
   --output-password-file ./share-password.txt
 ```
+
+Use `--password-file` and `--output-password-file`, with mode `0600`. Other
+users can see a password on the command line in the process list, and the shell
+can save it in its history. An output password that is empty after EIP-2335
+processing is refused.
+
+#### Replace shares that have an empty password
+
+`v0.8.0` and earlier releases wrote share keystores with an empty password if you
+gave no output password. Anyone who can read `--threshold` of these shares can
+rebuild the validator key.
+
+> **Warning:** If someone can have read or copied `--threshold` old shares, exit
+> the validator now. New shares do not help, because a new split keeps the same
+> validator key. The exposed key can cause a slashing until the validator is
+> withdrawable.
+
+To exit, use `rvc voluntary-exit` with the original keystore.
+
+If no one can have read that many old shares, replace them:
+
+1. Split the key of each validator in the keystore directory again. Use a new, empty
+   output directory for each validator, and the same `--threshold` and `--shares` as
+   before. Use one strong output password for all of them, because `split-key` has no
+   minimum length.
+2. Stop all `rvc-signer` nodes. Never run the old and the new cluster at the same
+   time, because they can sign two different messages for one duty.
+3. On each node, move every old share file out of the keystore directory. Then copy
+   the new shares of the node into it:
+   - Give each node the share number that it had before, for each validator.
+   - `split-key` always writes `keystore.json`. Give the share of each validator its
+     own name, for example `<pubkey>.json`.
+   - Copy one `share-meta.json`. It applies to all shares in the directory, so they
+     must all have the same share number, `--threshold` and `--shares`.
+4. Keep the slashing database (`signer-slashing.db`) of each node. Its default place
+   is the parent of the keystore directory, so do not move that directory. Do not
+   use `--init-slashing-db`.
+5. On each node, write the new password to the password file, with mode `0600`.
+   One password opens all shares in the keystore directory.
+6. Start all nodes. Shares of two splits do not work together.
+7. Delete the old shares and their backups.
+
+If the original keystore is gone, make it again from the mnemonic with
+`rvc-keygen existing-mnemonic` (see `docs/keygen-guide.md`). Do not load that
+keystore in a validator client, and do not deposit again.
 
 ### DVT Multi-Node Setup
 

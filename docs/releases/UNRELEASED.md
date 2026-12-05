@@ -558,6 +558,15 @@ genesis_validators_root = "0x..."
 
 The signer does not start if its database belongs to another chain than the configured one. Then correct the configuration. Do not delete a database that has a signing history.
 
+## DVT: replace the key shares that have an empty password
+
+In `v0.8.0` and earlier releases, `rvc-signer split-key` without an output password wrote share keystores with an empty password. Anyone who can read enough of these shares can rebuild the validator key. Since `v0.9.0`, `split-key` refuses an empty output password, but the old shares still open.
+
+**Operators:** this applies to you if you split a key without `--output-password` or `--output-password-file`.
+
+- **If someone can have read or copied `--threshold` old shares, exit the validator now.** New shares do not help, because a new split keeps the same validator key.
+- If not, replace the shares on all nodes. Stop all nodes first, and keep each slashing database. Never run the old and the new cluster at the same time. Follow the steps in `docs/running-guide.md`, in "Replace shares that have an empty password".
+
 ## DVT: an `rvc-signer` with peers signs again
 
 An `rvc-signer` with `backend = "dvt"` and peers refused each duty of a validator client. This is fixed for the gRPC API (#1127). The HTTP API with peers still refuses each duty.

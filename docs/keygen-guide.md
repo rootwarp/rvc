@@ -99,9 +99,9 @@ rm /tmp/pw.txt
 
 ### Keystore passwords
 
-rvc processes every keystore password as EIP-2335 requires before key derivation: NFKD normalisation, then removal of the C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F) control characters. So `pass` and `pass\r\n` open the same keystore, as do a precomposed and a decomposed `é`, and keystores from other EIP-2335 tools open with the password as typed. The 8-character minimum applies to the processed password and counts UTF-8 bytes. A password that is empty after processing, or is not valid UTF-8, cannot encrypt a keystore.
+rvc processes every keystore password as EIP-2335 requires before key derivation: NFKD normalisation, then removal of the C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F) control characters. So `pass` and `pass\r\n` open the same keystore, as do a precomposed and a decomposed `é`, and keystores from other EIP-2335 tools open with the password as typed. The 8-character minimum applies to the processed password and counts UTF-8 bytes. A password that is empty after processing cannot encrypt a keystore. No command accepts a password that is not valid UTF-8.
 
-A keystore that an earlier rvc wrote with a password that processing changes (a non-ASCII or control character) still opens: when the processed password fails, rvc tries the unprocessed bytes once and, if they open it, logs a warning naming the keystore (truncated pubkey, or uuid) and asking you to re-encrypt it with the same password. A wrong password that processing changes costs two key derivations before it is reported.
+A keystore that an earlier rvc wrote with a password that processing changes (a non-ASCII or control character) still opens: when the processed password fails, rvc tries the unprocessed bytes once and, if they open it, logs a warning naming the keystore (truncated pubkey, or uuid) and asking you to re-encrypt it with the same password. If that password is empty after processing, or below the minimum, choose a new password and update the password source of rvc. Each open through the unprocessed bytes costs two key derivations, and so does a wrong password that processing changes.
 
 ### PBKDF2 encryption
 
