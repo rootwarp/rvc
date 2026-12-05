@@ -279,6 +279,7 @@ impl Harness {
             attesting_enabled: app.attesting_enabled.clone(),
             last_set_attesting_enabled: std::sync::Mutex::new(None),
             import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+            remote_key_limits: Default::default(),
         });
         Self { app, gate, keystores, quiesce, ended: Arc::new(Mutex::new(ended_rx)), state }
     }

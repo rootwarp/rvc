@@ -254,6 +254,10 @@ Import remote keys with their Web3Signer URLs.
 
 - `duplicate`: the pubkey is already a remote key, or is already loaded in another key backend (a local key or a gRPC remote signer).
 
+At most two remote key imports and deletes of `POST` and `DELETE /eth/v1/remotekeys` run at the same time, for all requests together. Each one can wait for a keystore import to release the key lock. A request over this limit waits until an import or delete ends. It does not use a thread of the blocking pool while it waits. If the client disconnects, an import or delete that started runs to its end and keeps its place in the limit until then.
+
+The URL check of `POST /eth/v1/remotekeys` resolves a host name with its own limit: at most two DNS lookups run at the same time, and a check waits at most 5 s for a free lookup and its answer. After 5 s, the item is an `error` with the message `DNS resolution for <host> did not finish in 5s`. A lookup that did not answer keeps its place in this limit until the resolver returns. Slow DNS does not delay `DELETE /eth/v1/remotekeys`.
+
 ---
 
 #### `DELETE /eth/v1/remotekeys`

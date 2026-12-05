@@ -142,6 +142,7 @@ fn app_state(adapter: Arc<KeystoreManagerAdapter>) -> Arc<AppState> {
         attesting_enabled: Arc::new(AtomicBool::new(true)),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     })
 }
 

@@ -292,6 +292,7 @@ async fn one_iteration(world: &World, n: u64) {
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
 
     let slot = 1_000 + n;

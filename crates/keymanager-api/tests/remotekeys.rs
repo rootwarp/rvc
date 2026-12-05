@@ -10,7 +10,9 @@ use axum::Json;
 use common::*;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
-use rvc_keymanager_api::handlers::{delete_remote_keys, import_remote_keys, AppState};
+use rvc_keymanager_api::handlers::{
+    delete_remote_keys, import_remote_keys, AppState, RemoteKeyLimits,
+};
 use rvc_keymanager_api::lifecycle::ConfigTouch;
 use rvc_keymanager_api::traits::{
     DeleteRemoteKeyError, ImportRemoteKeyError, Pubkey, RemoteKeyManager,
@@ -21,6 +23,7 @@ use rvc_keymanager_api::types::{
     ImportRemoteKeysRequest, ImportRemoteKeysResponse, ListKeystoresResponse,
     ListRemoteKeysResponse, RemoteKeyImport,
 };
+use rvc_keymanager_api::url_validator::DnsLookupLimit;
 use rvc_keymanager_api::{DoppelgangerLifecycle, ImportKind};
 use tower::ServiceExt;
 
@@ -559,6 +562,15 @@ fn remote_state(
     remote: Arc<dyn RemoteKeyManager>,
     doppelganger: DoppelgangerLifecycle,
 ) -> Arc<AppState> {
+    remote_state_with_dns(app, remote, doppelganger, DnsLookupLimit::default())
+}
+
+fn remote_state_with_dns(
+    app: &TestApp,
+    remote: Arc<dyn RemoteKeyManager>,
+    doppelganger: DoppelgangerLifecycle,
+    dns: DnsLookupLimit,
+) -> Arc<AppState> {
     Arc::new(AppState {
         keystore_manager: app.keystore_manager.clone(),
         slashing_protection: app.slashing_protection.clone(),
@@ -571,6 +583,7 @@ fn remote_state(
         attesting_enabled: app.attesting_enabled.clone(),
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: RemoteKeyLimits { dns, ..RemoteKeyLimits::default() },
     })
 }
 
@@ -691,5 +704,441 @@ async fn a_panicked_remote_key_call_is_an_error_item() {
     assert_eq!(deleted.data[0].status, DeleteRemoteKeyStatus::Error);
     for message in [&imported.data[0].message, &deleted.data[0].message] {
         assert!(message.starts_with("key error (request_id="), "got {message:?}");
+    }
+}
+
+// --- Remote key calls share a limit of blocking threads (#1188) ---
+
+/// The default limit of remote-key calls on the blocking pool.
+const LIMIT: usize = 2;
+
+/// How long the test waits for a call over the limit to start. The correct
+/// code waits the full time. Without the limit, the calls over the limit
+/// start in much less time.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Holds each import and delete in the adapter, as on a `TrackedKeys` lock
+/// that a keystore import holds, until the test opens the gate.
+#[derive(Default)]
+struct HeldRemoteKeyManager {
+    open: Mutex<bool>,
+    opened: parking_lot::Condvar,
+}
+
+impl HeldRemoteKeyManager {
+    fn hold(&self) {
+        let mut open = self.open.lock();
+        let deadline = std::time::Instant::now() + HANG_GUARD;
+        while !*open && !self.opened.wait_until(&mut open, deadline).timed_out() {}
+    }
+
+    fn open(&self) {
+        *self.open.lock() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl RemoteKeyManager for HeldRemoteKeyManager {
+    fn list_remote_keys(&self) -> Vec<(Pubkey, String)> {
+        Vec::new()
+    }
+
+    fn has_remote_key(&self, _: &Pubkey) -> bool {
+        false
+    }
+
+    fn import_remote_key(&self, _: Pubkey, _: String) -> Result<(), ImportRemoteKeyError> {
+        self.hold();
+        Ok(())
+    }
+
+    fn delete_remote_key(&self, _: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
+        self.hold();
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct Running {
+    now: usize,
+    peak: usize,
+}
+
+/// Counts the remote-key calls that run on a blocking thread.
+///
+/// The blocking task of a call enters the span of its handler. On a
+/// current-thread runtime, each other enter of that span is on the test
+/// thread, where the handler future is polled. The blocking task exits the
+/// span before it releases its permit, so the exit of a call is counted
+/// before the next call can enter.
+struct BlockingCalls {
+    test_thread: std::thread::ThreadId,
+    running: Mutex<Running>,
+    changed: parking_lot::Condvar,
+}
+
+impl BlockingCalls {
+    /// Counts from now until the guard is dropped. Call it on the test
+    /// thread of a current-thread runtime.
+    fn install() -> (Arc<Self>, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let calls = Arc::new(Self {
+            test_thread: std::thread::current().id(),
+            running: Mutex::new(Running::default()),
+            changed: parking_lot::Condvar::new(),
+        });
+        let layer = CountLayer(Arc::clone(&calls));
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        (calls, guard)
+    }
+
+    fn is_blocking_call(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        matches!(metadata.name(), "keymanager.import_remote_keys" | "keymanager.delete_remote_keys")
+            && std::thread::current().id() != self.test_thread
+    }
+
+    fn change(&self, f: impl FnOnce(&mut Running)) {
+        let mut running = self.running.lock();
+        f(&mut running);
+        running.peak = running.peak.max(running.now);
+        self.changed.notify_all();
+    }
+
+    /// Waits until more than `count` calls run, or `limit` elapses. Returns
+    /// the number of calls that run. Blocks, so call it off the runtime.
+    fn wait_for_more_than(&self, count: usize, limit: std::time::Duration) -> usize {
+        let mut running = self.running.lock();
+        let deadline = std::time::Instant::now() + limit;
+        while running.now <= count && !self.changed.wait_until(&mut running, deadline).timed_out() {
+        }
+        running.now
+    }
+
+    fn peak(&self) -> usize {
+        self.running.lock().peak
+    }
+}
+
+struct CountLayer(Arc<BlockingCalls>);
+
+impl<S> tracing_subscriber::Layer<S> for CountLayer
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if ctx.metadata(id).is_some_and(|m| self.0.is_blocking_call(m)) {
+            self.0.change(|r| r.now += 1);
+        }
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if ctx.metadata(id).is_some_and(|m| self.0.is_blocking_call(m)) {
+            self.0.change(|r| r.now -= 1);
+        }
+    }
+}
+
+/// Waits on the blocking pool, so that the runtime polls the handlers.
+async fn running_after(
+    calls: &Arc<BlockingCalls>,
+    count: usize,
+    limit: std::time::Duration,
+) -> usize {
+    let calls = Arc::clone(calls);
+    tokio::task::spawn_blocking(move || calls.wait_for_more_than(count, limit))
+        .await
+        .expect("test wait task")
+}
+
+#[derive(Clone, Copy)]
+enum RemoteCall {
+    Import,
+    Delete,
+}
+
+impl RemoteCall {
+    fn spawn(self, state: &Arc<AppState>, id: u8) -> tokio::task::JoinHandle<bool> {
+        let state = Arc::clone(state);
+        match self {
+            Self::Import => tokio::spawn(async move {
+                let Json(response) = import_remote_keys(State(state), import_request(id)).await;
+                response.data[0].status == ImportRemoteKeyStatus::Imported
+            }),
+            Self::Delete => tokio::spawn(async move {
+                let Json(response) = delete_remote_keys(State(state), delete_request(id)).await;
+                response.data[0].status == DeleteRemoteKeyStatus::Deleted
+            }),
+        }
+    }
+}
+
+/// Sends the requests at the same time while the adapter holds each call.
+/// Only the limit of calls runs on the blocking pool. The other requests
+/// wait until a call returns, and then each request completes.
+async fn assert_calls_stay_at_the_limit(requests: &[RemoteCall]) {
+    assert!(requests.len() > LIMIT + 1, "the test needs requests over the limit");
+    let (calls, _guard) = BlockingCalls::install();
+    let app = TestApp::new();
+    let remote = Arc::new(HeldRemoteKeyManager::default());
+    let state = remote_state(&app, remote.clone(), lifecycle(&app));
+
+    let handles: Vec<_> =
+        requests.iter().zip(1u8..).map(|(call, id)| call.spawn(&state, id)).collect();
+
+    assert_eq!(
+        running_after(&calls, LIMIT - 1, HANG_GUARD).await,
+        LIMIT,
+        "the limit did not start"
+    );
+    assert_eq!(running_after(&calls, LIMIT, SETTLE).await, LIMIT, "a call over the limit started");
+
+    remote.open();
+    for handle in handles {
+        let done = tokio::time::timeout(HANG_GUARD, handle).await.expect("request hung");
+        assert!(done.expect("request task"), "a request over the limit did not complete");
+    }
+    assert_eq!(calls.peak(), LIMIT, "more calls than the limit ran on the blocking pool");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_imports_over_the_limit_wait_for_a_free_call() {
+    assert_calls_stay_at_the_limit(&[RemoteCall::Import; 5]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_deletes_over_the_limit_wait_for_a_free_call() {
+    assert_calls_stay_at_the_limit(&[RemoteCall::Delete; 5]).await;
+}
+
+/// Imports and deletes take permits from one limit.
+#[tokio::test(flavor = "current_thread")]
+async fn remote_imports_and_deletes_share_one_limit() {
+    use RemoteCall::{Delete, Import};
+    assert_calls_stay_at_the_limit(&[Import, Delete, Import, Delete, Import, Delete]).await;
+}
+
+/// A client disconnect drops the handler while its call runs. The call keeps
+/// its permit until it returns, so a new request waits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_remote_key_request_keeps_its_permit_until_the_call_returns() {
+    let (calls, _guard) = BlockingCalls::install();
+    let app = TestApp::new();
+    let remote = Arc::new(HeldRemoteKeyManager::default());
+    let state = remote_state(&app, remote.clone(), lifecycle(&app));
+
+    let dropped: Vec<_> = [(RemoteCall::Import, 1), (RemoteCall::Delete, 2)]
+        .into_iter()
+        .map(|(call, id)| call.spawn(&state, id))
+        .collect();
+    assert_eq!(
+        running_after(&calls, LIMIT - 1, HANG_GUARD).await,
+        LIMIT,
+        "the limit did not start"
+    );
+    for handle in dropped {
+        handle.abort();
+        assert!(handle.await.expect_err("the handler was aborted").is_cancelled());
+    }
+
+    let next = RemoteCall::Import.spawn(&state, 3);
+    assert_eq!(
+        running_after(&calls, LIMIT, SETTLE).await,
+        LIMIT,
+        "a dropped request gave its permit away before its call returned"
+    );
+
+    remote.open();
+    let done = tokio::time::timeout(HANG_GUARD, next).await.expect("request hung");
+    assert!(done.expect("request task"), "the next request did not complete");
+    assert_eq!(calls.peak(), LIMIT);
+}
+
+// --- DNS lookups of the remote signer URL check have their own limit (#1188) ---
+
+#[derive(Default)]
+struct Lookups {
+    inside: usize,
+    peak: usize,
+    entered: usize,
+    open: bool,
+}
+
+/// A resolver that does not answer until the test opens it. It answers with
+/// a public address.
+#[derive(Default)]
+struct HeldResolver {
+    lookups: Mutex<Lookups>,
+    changed: parking_lot::Condvar,
+}
+
+impl HeldResolver {
+    fn resolve(&self) -> std::io::Result<Vec<std::net::IpAddr>> {
+        let mut lookups = self.lookups.lock();
+        lookups.inside += 1;
+        lookups.entered += 1;
+        lookups.peak = lookups.peak.max(lookups.inside);
+        self.changed.notify_all();
+        let deadline = std::time::Instant::now() + HANG_GUARD;
+        while !lookups.open && !self.changed.wait_until(&mut lookups, deadline).timed_out() {}
+        lookups.inside -= 1;
+        self.changed.notify_all();
+        Ok(vec![std::net::IpAddr::from([8, 8, 8, 8])])
+    }
+
+    fn limit(self: &Arc<Self>, permits: usize, timeout: std::time::Duration) -> DnsLookupLimit {
+        let resolver = Arc::clone(self);
+        DnsLookupLimit::new(permits, timeout, Arc::new(move |_, _| resolver.resolve()))
+    }
+
+    /// Waits until more than `count` lookups run, or `limit` elapses.
+    /// Returns the number of lookups that run. Blocks.
+    fn wait_for_more_than(&self, count: usize, limit: std::time::Duration) -> usize {
+        let mut lookups = self.lookups.lock();
+        let deadline = std::time::Instant::now() + limit;
+        while lookups.inside <= count
+            && !self.changed.wait_until(&mut lookups, deadline).timed_out()
+        {}
+        lookups.inside
+    }
+
+    fn open(&self) {
+        self.lookups.lock().open = true;
+        self.changed.notify_all();
+    }
+
+    fn peak(&self) -> usize {
+        self.lookups.lock().peak
+    }
+
+    fn entered(&self) -> usize {
+        self.lookups.lock().entered
+    }
+}
+
+async fn lookups_after(
+    resolver: &Arc<HeldResolver>,
+    count: usize,
+    limit: std::time::Duration,
+) -> usize {
+    let resolver = Arc::clone(resolver);
+    tokio::task::spawn_blocking(move || resolver.wait_for_more_than(count, limit))
+        .await
+        .expect("test wait task")
+}
+
+/// A remote key manager that accepts each call at once.
+fn open_remote() -> Arc<HeldRemoteKeyManager> {
+    let remote = Arc::new(HeldRemoteKeyManager::default());
+    remote.open();
+    remote
+}
+
+fn domain_import(state: &Arc<AppState>, id: u8) -> tokio::task::JoinHandle<ImportRemoteKeyResult> {
+    domain_import_from(state, id, "https://signer.example:9000")
+}
+
+fn domain_import_from(
+    state: &Arc<AppState>,
+    id: u8,
+    url: &str,
+) -> tokio::task::JoinHandle<ImportRemoteKeyResult> {
+    let state = Arc::clone(state);
+    let url = url.to_owned();
+    tokio::spawn(async move {
+        let request = Json(ImportRemoteKeysRequest {
+            remote_keys: vec![RemoteKeyImport {
+                pubkey: format!("0x{}", test_pubkey_hex(id)),
+                url,
+            }],
+        });
+        let Json(mut response) = import_remote_keys(State(state), request).await;
+        response.data.remove(0)
+    })
+}
+
+async fn finished<T>(handle: tokio::task::JoinHandle<T>, what: &str) -> T {
+    let joined = tokio::time::timeout(HANG_GUARD, handle).await;
+    assert!(joined.is_ok(), "{what} did not finish");
+    joined.expect("checked").expect("request task")
+}
+
+/// A lookup that does not answer ends the URL check with an error item. The
+/// item names only the host: not the credentials, path or query of the URL.
+#[tokio::test]
+async fn a_dns_lookup_that_does_not_answer_times_out() {
+    let app = TestApp::new();
+    let resolver = Arc::new(HeldResolver::default());
+    let dns = resolver.limit(1, std::time::Duration::from_millis(200));
+    let state = remote_state_with_dns(&app, open_remote(), lifecycle(&app), dns);
+    let url = "https://operator:hunter2@signer.example:9000/sign-path?token=t0ps3cret";
+
+    let result = finished(domain_import_from(&state, 1, url), "the import").await;
+    resolver.open();
+
+    assert_eq!(result.status, ImportRemoteKeyStatus::Error);
+    assert_eq!(result.message, "DNS resolution for signer.example did not finish in 200ms");
+    for part in ["operator", "hunter2", "sign-path", "token", "t0ps3cret", "9000"] {
+        assert!(!result.message.contains(part), "the error contains {part:?}");
+    }
+}
+
+/// Only the limit of lookups runs at a time. The other checks wait, and then
+/// each import completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dns_lookups_run_at_most_the_limit_at_once() {
+    let app = TestApp::new();
+    let resolver = Arc::new(HeldResolver::default());
+    let state =
+        remote_state_with_dns(&app, open_remote(), lifecycle(&app), resolver.limit(2, HANG_GUARD));
+
+    let imports: Vec<_> = (1..=4).map(|id| domain_import(&state, id)).collect();
+    assert_eq!(lookups_after(&resolver, 1, HANG_GUARD).await, 2, "the limit did not start");
+    assert_eq!(lookups_after(&resolver, 2, SETTLE).await, 2, "a lookup over the limit started");
+
+    resolver.open();
+    for import in imports {
+        assert_eq!(finished(import, "an import").await.status, ImportRemoteKeyStatus::Imported);
+    }
+    assert_eq!(resolver.peak(), 2);
+}
+
+/// A check that timed out does not give its permit to the next check: the
+/// lookup still holds a blocking thread until the resolver returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_dns_lookup_keeps_its_permit_until_the_resolver_returns() {
+    let app = TestApp::new();
+    let resolver = Arc::new(HeldResolver::default());
+    let dns = resolver.limit(1, std::time::Duration::from_millis(200));
+    let state = remote_state_with_dns(&app, open_remote(), lifecycle(&app), dns);
+
+    let first = finished(domain_import(&state, 1), "the first import").await;
+    assert_eq!(first.status, ImportRemoteKeyStatus::Error, "{}", first.message);
+    let second = finished(domain_import(&state, 2), "the second import").await;
+    resolver.open();
+
+    assert_eq!(second.status, ImportRemoteKeyStatus::Error, "{}", second.message);
+    assert_eq!(resolver.entered(), 1, "a second lookup started while the first one still ran");
+}
+
+/// Lookups that do not answer hold every DNS permit, and one more import
+/// waits for a permit. A remote DELETE does not wait for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_dns_does_not_stall_remote_deletes() {
+    let app = TestApp::new();
+    let resolver = Arc::new(HeldResolver::default());
+    let state =
+        remote_state_with_dns(&app, open_remote(), lifecycle(&app), resolver.limit(2, HANG_GUARD));
+
+    let imports: Vec<_> = (1..=3).map(|id| domain_import(&state, id)).collect();
+    assert_eq!(lookups_after(&resolver, 1, HANG_GUARD).await, 2, "the lookups did not start");
+    let delete = tokio::spawn(delete_remote_keys(State(Arc::clone(&state)), delete_request(9)));
+    let deleted = tokio::time::timeout(SETTLE * 4, delete).await;
+    resolver.open();
+
+    assert!(deleted.is_ok(), "the remote DELETE waited for the DNS lookups");
+    let Json(response) = deleted.expect("checked").expect("delete task");
+    assert_eq!(response.data[0].status, DeleteRemoteKeyStatus::Deleted);
+    for import in imports {
+        assert_eq!(finished(import, "an import").await.status, ImportRemoteKeyStatus::Imported);
     }
 }

@@ -1290,6 +1290,7 @@ async fn disconnect_import_withholds_signing_without_on_import() {
         attesting_enabled: Arc::new(AtomicBool::new(true)),
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
 
     let handle = tokio::spawn({
@@ -1551,6 +1552,7 @@ fn import_rejects_a_bad_pubkey_field_and_writes_nothing() {
         attesting_enabled: Arc::new(AtomicBool::new(true)),
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
     let response = block_on(import_keystores(
         State(state),

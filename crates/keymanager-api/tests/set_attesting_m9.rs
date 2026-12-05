@@ -144,6 +144,7 @@ fn make_state() -> Arc<AppState> {
         attesting_enabled: Arc::new(AtomicBool::new(true)),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     })
 }
 

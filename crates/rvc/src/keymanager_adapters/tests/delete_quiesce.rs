@@ -270,6 +270,7 @@ fn rig(extra: &[Pubkey]) -> Rig {
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
 
     Rig {

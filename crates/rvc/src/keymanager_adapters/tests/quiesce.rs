@@ -361,6 +361,7 @@ fn build(opts: Build) -> Harness {
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
 
     Harness {
@@ -1221,6 +1222,7 @@ async fn a_dropped_delete_ends_its_count_only_after_its_gate_close() {
         attesting_enabled: Arc::clone(&h.state.attesting_enabled),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
 
     // Held after the membership scan: the gate close is the next wait.

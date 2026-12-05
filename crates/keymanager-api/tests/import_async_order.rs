@@ -98,6 +98,7 @@ async fn import_handler_is_async_across_both_imports() {
         attesting_enabled: Arc::new(AtomicBool::new(true)),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
+        remote_key_limits: Default::default(),
     });
 
     let request = ImportKeystoresRequest {

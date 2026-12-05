@@ -1,6 +1,9 @@
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 /// Errors from remote-signer URL validation.
 ///
@@ -25,6 +28,8 @@ pub enum UrlValidationError {
     DnsResolutionFailed { host: String, reason: String },
     #[error("DNS resolution returned no addresses for {0}")]
     DnsNoAddresses(String),
+    #[error("DNS resolution for {host} did not finish in {timeout:?}")]
+    DnsTimedOut { host: String, timeout: Duration },
     #[error(
         "DNS-rebinding protection: hostname {host} resolves to a private/reserved IP \
          (ISSUE-4.9 / L-9): {detail}"
@@ -69,9 +74,108 @@ pub fn validate_remote_signer_url(
     Ok(url)
 }
 
+/// How many DNS lookups of remote signer URLs run at the same time.
+pub const DNS_LOOKUP_CONCURRENCY: usize = 2;
+
+/// How long a URL check waits for a free DNS lookup and its answer.
+pub const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A blocking resolver: `host` and `port` to IP addresses.
+pub type Resolver = dyn Fn(&str, u16) -> std::io::Result<Vec<IpAddr>> + Send + Sync;
+
+/// The limit of the DNS lookups of the remote signer URL check.
+///
+/// Each lookup runs on the blocking pool and owns a permit until the resolver
+/// returns, also after the check timed out. Thus a resolver that does not
+/// answer holds at most `permits` blocking threads. The timeout includes the
+/// wait for a permit.
+pub struct DnsLookupLimit {
+    permits: Arc<Semaphore>,
+    timeout: Duration,
+    resolve: Arc<Resolver>,
+}
+
+impl DnsLookupLimit {
+    /// A limit of `permits` lookups at a time, each check bounded by `timeout`.
+    ///
+    /// # Panics
+    ///
+    /// If `permits` is zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use rvc_keymanager_api::url_validator::DnsLookupLimit;
+    ///
+    /// let public = std::net::IpAddr::from([8, 8, 8, 8]);
+    /// let limit = DnsLookupLimit::new(1, Duration::from_secs(1), Arc::new(move |_, _| Ok(vec![public])));
+    /// ```
+    pub fn new(permits: usize, timeout: Duration, resolve: Arc<Resolver>) -> Self {
+        assert!(permits >= 1, "the DNS lookup limit needs at least one permit");
+        Self { permits: Arc::new(Semaphore::new(permits)), timeout, resolve }
+    }
+
+    async fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, UrlValidationError> {
+        let permits = Arc::clone(&self.permits);
+        let resolve = Arc::clone(&self.resolve);
+        let lookup_host = host.to_owned();
+        let lookup = async move {
+            let permit =
+                permits.acquire_owned().await.expect("the DNS lookup semaphore is never closed");
+            tokio::task::spawn_blocking(move || {
+                let resolved = resolve(&lookup_host, port);
+                drop(permit);
+                resolved
+            })
+            .await
+        };
+        match tokio::time::timeout(self.timeout, lookup).await {
+            Ok(Ok(resolved)) => resolved.map_err(|e| UrlValidationError::DnsResolutionFailed {
+                host: host.to_owned(),
+                reason: e.to_string(),
+            }),
+            // The join error can carry a panic payload, thus it is not used.
+            Ok(Err(_)) => Err(UrlValidationError::DnsResolutionFailed {
+                host: host.to_owned(),
+                reason: "the lookup task did not finish".into(),
+            }),
+            Err(_) => Err(UrlValidationError::DnsTimedOut {
+                host: host.to_owned(),
+                timeout: self.timeout,
+            }),
+        }
+    }
+}
+
+impl Default for DnsLookupLimit {
+    /// [`DNS_LOOKUP_CONCURRENCY`] lookups through the system resolver, each
+    /// check bounded by [`DNS_LOOKUP_TIMEOUT`].
+    fn default() -> Self {
+        Self::new(DNS_LOOKUP_CONCURRENCY, DNS_LOOKUP_TIMEOUT, Arc::new(system_resolve))
+    }
+}
+
+impl std::fmt::Debug for DnsLookupLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsLookupLimit")
+            .field("available", &self.permits.available_permits())
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The system resolver (`getaddrinfo`), as `tokio::net::lookup_host` uses it.
+fn system_resolve(host: &str, port: u16) -> std::io::Result<Vec<IpAddr>> {
+    use std::net::ToSocketAddrs;
+    Ok((host, port).to_socket_addrs()?.map(|addr| addr.ip()).collect())
+}
+
 /// Async runtime variant: parses+validates the URL string AND, when the host
-/// is a domain name, resolves it via `tokio::net::lookup_host` and validates
-/// every resolved IP against the private/reserved deny-list.
+/// is a domain name, resolves it under `dns` and validates every resolved IP
+/// against the private/reserved deny-list.
 ///
 /// ISSUE-4.9 / L-9: prevents DNS-rebinding attacks where a hostname resolves
 /// to an allowed IP at startup but to a private IP at request time. Each
@@ -82,23 +186,15 @@ pub fn validate_remote_signer_url(
 pub async fn validate_remote_signer_url_runtime(
     url_str: &str,
     allow_insecure: bool,
+    dns: &DnsLookupLimit,
 ) -> Result<url::Url, UrlValidationError> {
     let url = validate_remote_signer_url(url_str, allow_insecure)?;
 
     if let Some(url::Host::Domain(host)) = url.host() {
-        // `lookup_host` requires `host:port`; default to 443 (HTTPS) when
-        // no port is specified — the port doesn't affect IP validation.
+        // The resolver takes a port; default to 443 (HTTPS) when no port is
+        // specified — the port doesn't affect IP validation.
         let host = host.to_string();
-        let port = url.port().unwrap_or(443);
-        let target = format!("{}:{}", host, port);
-        let resolved: Vec<IpAddr> = tokio::net::lookup_host(&target)
-            .await
-            .map_err(|e| UrlValidationError::DnsResolutionFailed {
-                host: host.clone(),
-                reason: e.to_string(),
-            })?
-            .map(|sa| sa.ip())
-            .collect();
+        let resolved = dns.lookup(&host, url.port().unwrap_or(443)).await?;
 
         if resolved.is_empty() {
             return Err(UrlValidationError::DnsNoAddresses(host));
@@ -165,6 +261,13 @@ fn is_cgnat(v4: std::net::Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_dns_lookup_limit_is_two_lookups_and_five_seconds() {
+        let limit = DnsLookupLimit::default();
+        assert_eq!(limit.permits.available_permits(), 2);
+        assert_eq!(limit.timeout, Duration::from_secs(5));
+    }
 
     #[test]
     fn test_https_url_accepted() {
@@ -340,19 +443,31 @@ mod tests {
     async fn test_runtime_loopback_literal_rejected() {
         // The literal-IP path must still apply (validate_remote_signer_url
         // is called first inside the runtime variant).
-        let result = validate_remote_signer_url_runtime("https://127.0.0.1:9000", false).await;
+        let result = validate_remote_signer_url_runtime(
+            "https://127.0.0.1:9000",
+            false,
+            &DnsLookupLimit::default(),
+        )
+        .await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_runtime_https_literal_public_ip_succeeds() {
-        let result = validate_remote_signer_url_runtime("https://8.8.8.8:9000", false).await;
+        let result = validate_remote_signer_url_runtime(
+            "https://8.8.8.8:9000",
+            false,
+            &DnsLookupLimit::default(),
+        )
+        .await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn test_runtime_invalid_url_rejected() {
-        let result = validate_remote_signer_url_runtime("not-a-url", false).await;
+        let result =
+            validate_remote_signer_url_runtime("not-a-url", false, &DnsLookupLimit::default())
+                .await;
         assert!(result.is_err());
     }
 

@@ -113,6 +113,7 @@ impl KeymanagerServer {
                 attesting_enabled: settings.attesting_enabled,
                 last_set_attesting_enabled: std::sync::Mutex::new(None),
                 import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+                remote_key_limits: Default::default(),
             }),
             token: Arc::new(settings.token),
             addr: settings.addr,

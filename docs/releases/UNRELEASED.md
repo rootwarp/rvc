@@ -799,3 +799,9 @@ The refresh task now adds a key to `rvc_secret_provider_keys_loaded` only after 
   `docs/running-guide.md` gives the steps that keep the protection.
 - rvc v0.4.0 and later can open a v4 database. Do not go back to v0.1.0 or v0.2.0: they look up
   bare-hex pubkeys only and do not see the migrated history.
+
+## Keymanager API: at most two remote key calls use the blocking pool at a time
+
+`POST /eth/v1/remotekeys` and `DELETE /eth/v1/remotekeys` run at most two remote key imports and deletes at the same time, for all requests together (#1188). A request over the limit waits in async code, not on a thread of the blocking pool. Before, many concurrent requests during a slow keystore import could each hold a blocking thread while they waited for the key lock, and other users of the blocking pool, for example the slashing database, then waited for a free thread.
+
+The URL check of `POST /eth/v1/remotekeys` has a separate limit for its DNS lookups: at most two at the same time, and at most 5 s for a free lookup and its answer. After 5 s, the item is an `error` (`DNS resolution for <host> did not finish in 5s`). Before, a slow or unreachable DNS server could hold one blocking thread for each request until the resolver of the system gave up. A lookup that did not answer keeps its place in the limit until the resolver returns. Slow DNS does not delay `DELETE /eth/v1/remotekeys`.

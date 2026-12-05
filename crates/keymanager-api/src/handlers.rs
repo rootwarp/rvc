@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use observability::logging::{RedactedUrl, TruncatedPubkey};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn, Instrument};
 
 use crate::error::{
@@ -57,6 +58,43 @@ pub struct AppState {
     /// from CPU-grinding the host on the keystore decrypt path.
     pub import_keystores_rate:
         Mutex<HashMap<[u8; 32], std::collections::VecDeque<tokio::time::Instant>>>,
+    /// The limits of the blocking work of `POST` and `DELETE /eth/v1/remotekeys`.
+    pub remote_key_limits: RemoteKeyLimits,
+}
+
+/// The limits of the blocking work of `/eth/v1/remotekeys`.
+///
+/// The two limits are separate, so slow DNS cannot stall a remote key delete.
+#[derive(Debug, Default)]
+pub struct RemoteKeyLimits {
+    /// The remote key imports and deletes.
+    pub calls: RemoteKeyCallLimit,
+    /// The DNS lookups of the URL check of `POST /eth/v1/remotekeys`.
+    pub dns: url_validator::DnsLookupLimit,
+}
+
+/// How many calls of `POST` and `DELETE /eth/v1/remotekeys` run on the
+/// blocking pool at the same time.
+///
+/// Each call can wait for the `TrackedKeys` lock while a keystore import holds
+/// it. The default keystore import KDF budget also runs two derivations at a
+/// time.
+pub const REMOTE_KEY_CALL_CONCURRENCY: usize = 2;
+
+/// The limit of the blocking remote-key calls, shared by `POST` and `DELETE
+/// /eth/v1/remotekeys`.
+///
+/// A request waits for a permit in async code, before it starts a blocking
+/// task. The permit moves into the blocking task and is released after the
+/// call and its span exit. A dropped handler does not release it earlier.
+#[derive(Debug)]
+pub struct RemoteKeyCallLimit(Arc<Semaphore>);
+
+impl Default for RemoteKeyCallLimit {
+    /// A limit of [`REMOTE_KEY_CALL_CONCURRENCY`] calls.
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(REMOTE_KEY_CALL_CONCURRENCY)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -676,6 +714,7 @@ async fn import_remote_keys_inner(
                 if let Err(e) = url_validator::validate_remote_signer_url_runtime(
                     &key_import.url,
                     state.allow_insecure_remote_signer,
+                    &state.remote_key_limits.dns,
                 )
                 .await
                 {
@@ -699,7 +738,7 @@ async fn import_remote_keys_inner(
                 // disconnect cannot skip `on_import` after the key is added.
                 let call_state = Arc::clone(&state);
                 let url = key_import.url.clone();
-                let imported = run_key_set_call(move || {
+                let imported = run_remote_key_call(&state.remote_key_limits.calls, move || {
                     call_state
                         .remote_key_manager
                         .import_remote_key(pubkey, url)
@@ -794,19 +833,27 @@ async fn delete_remote_keys_inner(
                 // teardown. It waits for `TrackedKeys` before `finish_delete`
                 // takes `state_lock`.
                 let call_state = Arc::clone(&state);
-                let delete_result = run_key_set_call(move || {
-                    call_state.remote_key_manager.delete_remote_key_then(&pubkey, &mut |result| {
-                        let touch = match result {
-                            Ok(true) => ConfigTouch::Apply { keystore_present: true },
-                            Ok(false) | Err(_) => ConfigTouch::Skip,
-                        };
-                        call_state.doppelganger.finish_delete(&pubkey, ImportKind::Remote, touch);
+                let delete_result =
+                    run_remote_key_call(&state.remote_key_limits.calls, move || {
+                        call_state.remote_key_manager.delete_remote_key_then(
+                            &pubkey,
+                            &mut |result| {
+                                let touch = match result {
+                                    Ok(true) => ConfigTouch::Apply { keystore_present: true },
+                                    Ok(false) | Err(_) => ConfigTouch::Skip,
+                                };
+                                call_state.doppelganger.finish_delete(
+                                    &pubkey,
+                                    ImportKind::Remote,
+                                    touch,
+                                );
+                            },
+                        )
                     })
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    Err(DeleteRemoteKeyError::Backend(task_failure("remote key delete", &e)))
-                });
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(DeleteRemoteKeyError::Backend(task_failure("remote key delete", &e)))
+                    });
                 match delete_result {
                     Ok(true) => {
                         warn!(
@@ -1162,8 +1209,37 @@ fn keystore_delete_touch(result: &Result<bool, DeleteKeystoreError>) -> ConfigTo
 async fn run_key_set_call<T: Send + 'static>(
     call: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
+    run_key_set_call_holding((), call).await
+}
+
+/// [`run_key_set_call`] that drops `held` after the call and its span exit.
+async fn run_key_set_call_holding<T: Send + 'static, H: Send + 'static>(
+    held: H,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(call)).await
+    tokio::task::spawn_blocking(move || {
+        let out = span.in_scope(call);
+        drop(held);
+        out
+    })
+    .await
+}
+
+/// [`run_key_set_call`] under a permit of `limit`.
+///
+/// The wait for the permit is async, so a request over the limit holds no
+/// blocking thread. The blocking task owns the permit until the call and its
+/// span exit have ended.
+async fn run_remote_key_call<T: Send + 'static>(
+    limit: &RemoteKeyCallLimit,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let permit = Arc::clone(&limit.0)
+        .acquire_owned()
+        .await
+        .expect("the remote key call semaphore is never closed");
+    run_key_set_call_holding(permit, call).await
 }
 
 /// `"<what> task <id> <kind>"` for a blocking task that did not finish, where
@@ -1533,6 +1609,7 @@ mod tests {
             attesting_enabled: Arc::new(AtomicBool::new(true)),
             last_set_attesting_enabled: Mutex::new(None),
             import_keystores_rate: Mutex::new(HashMap::new()),
+            remote_key_limits: Default::default(),
         });
         let mut pubkey = [0u8; 48];
         pubkey[0] = 1;
