@@ -2118,45 +2118,52 @@ mod tests {
     }
 
     /// Detected and revoked during the same lock wait: doppelganger is checked
-    /// first, so the refusal stays `BlockedByDoppelganger` (#736 contract).
+    /// first, so the refusal stays `BlockedByDoppelganger` (#736 contract),
+    /// for a block and for an attestation.
     #[tokio::test(flavor = "current_thread")]
     async fn test_core_doppelganger_wins_under_lock_when_admission_also_moved() {
-        let (pubkey, inner) = make_local(SecretKey::generate());
-        let pubkey_bytes = pubkey.to_bytes();
-        let calls = Arc::new(AtomicU64::new(0));
-        let signer: Arc<dyn Signer> = Arc::new(CountingSigner { inner, calls: Arc::clone(&calls) });
-        let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
-        let locks = Arc::new(ValidatorLockMap::new());
-        let enablement = Arc::new(FlipEnablement { enabled: AtomicBool::new(true) });
-        let generation = Arc::new(AtomicU64::new(0));
+        for kind in [
+            SlashableKind::Block { slot: 21 },
+            SlashableKind::Attestation { source_epoch: 21, target_epoch: 22 },
+        ] {
+            let (pubkey, inner) = make_local(SecretKey::generate());
+            let pubkey_bytes = pubkey.to_bytes();
+            let calls = Arc::new(AtomicU64::new(0));
+            let signer: Arc<dyn Signer> =
+                Arc::new(CountingSigner { inner, calls: Arc::clone(&calls) });
+            let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
+            let locks = Arc::new(ValidatorLockMap::new());
+            let enablement = Arc::new(FlipEnablement { enabled: AtomicBool::new(true) });
+            let generation = Arc::new(AtomicU64::new(0));
 
-        let held = locks.lock(&pubkey_bytes).await;
-        let join = spawn_parked_on_lock(ParkedSign {
-            locks: Arc::clone(&locks),
-            pubkey: pubkey.clone(),
-            enablement: Arc::clone(&enablement) as Arc<dyn SigningEnablement>,
-            signer,
-            db: Arc::clone(&db),
-            kind: SlashableKind::Block { slot: 21 },
-            admission: Some(crate::BeaconAdmission::new(0, Arc::clone(&generation))),
-            hooks: Arc::new(NoopSignHooks),
-            policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
-            barrier: None,
-        })
-        .await;
-        enablement.enabled.store(false, Ordering::SeqCst);
-        generation.fetch_add(1, Ordering::Release);
-        drop(held);
+            let held = locks.lock(&pubkey_bytes).await;
+            let join = spawn_parked_on_lock(ParkedSign {
+                locks: Arc::clone(&locks),
+                pubkey: pubkey.clone(),
+                enablement: Arc::clone(&enablement) as Arc<dyn SigningEnablement>,
+                signer,
+                db: Arc::clone(&db),
+                kind,
+                admission: Some(crate::BeaconAdmission::new(0, Arc::clone(&generation))),
+                hooks: Arc::new(NoopSignHooks),
+                policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
+                barrier: None,
+            })
+            .await;
+            enablement.enabled.store(false, Ordering::SeqCst);
+            generation.fetch_add(1, Ordering::Release);
+            drop(held);
 
-        let result =
-            tokio::time::timeout(JOIN_GUARD, join).await.expect("hang guard").expect("join");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "BLS must not be reached");
-        let rows = db.get_blocks(&hex::encode(pubkey_bytes)).expect("rows");
-        assert!(rows.is_empty(), "no block row may be written: {rows:?}");
-        assert!(
-            matches!(result, Err(SigningGateError::BlockedByDoppelganger)),
-            "doppelganger must win over a moved admission; got {result:?}"
-        );
+            let result =
+                tokio::time::timeout(JOIN_GUARD, join).await.expect("hang guard").expect("join");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{kind:?}: BLS must not be reached");
+            let rows = slashing_rows(&db, &hex::encode(pubkey_bytes), kind);
+            assert_eq!(rows, 0, "{kind:?}: no slashing row may be written");
+            assert!(
+                matches!(result, Err(SigningGateError::BlockedByDoppelganger)),
+                "{kind:?}: doppelganger must win over a moved admission; got {result:?}"
+            );
+        }
     }
 
     /// W4-S4a (D5): a direct core caller with no admission scope fails closed
@@ -2459,32 +2466,38 @@ mod tests {
 
     /// W4-S4b: detected and revoked after the reservation. Doppelganger is
     /// checked first, so the refusal is `BlockedByDoppelganger` and the row
-    /// stays (a doppelganger may sign the same duty).
+    /// stays (a doppelganger may sign the same duty), for a block and for an
+    /// attestation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn doppelganger_wins_after_reserve_and_keeps_the_row() {
-        let enablement = Arc::new(DetectableEnablement { detected: AtomicBool::new(false) });
-        let generation = Arc::new(AtomicU64::new(0));
-        let (detect, moved) = (Arc::clone(&enablement), Arc::clone(&generation));
-        let run = sign_with_after_reserve_hook(
+        for kind in [
             SlashableKind::Block { slot: 55 },
-            TimeoutPolicy::DiscardStagedRow,
-            crate::BeaconAdmission::new(0, generation),
-            enablement,
-            Arc::new(SlashingDb::open_in_memory().expect("db")),
-            move || {
-                detect.detected.store(true, Ordering::SeqCst);
-                moved.fetch_add(1, Ordering::Release);
-            },
-        )
-        .await;
+            SlashableKind::Attestation { source_epoch: 55, target_epoch: 56 },
+        ] {
+            let enablement = Arc::new(DetectableEnablement { detected: AtomicBool::new(false) });
+            let generation = Arc::new(AtomicU64::new(0));
+            let (detect, moved) = (Arc::clone(&enablement), Arc::clone(&generation));
+            let run = sign_with_after_reserve_hook(
+                kind,
+                TimeoutPolicy::DiscardStagedRow,
+                crate::BeaconAdmission::new(0, generation),
+                enablement,
+                Arc::new(SlashingDb::open_in_memory().expect("db")),
+                move || {
+                    detect.detected.store(true, Ordering::SeqCst);
+                    moved.fetch_add(1, Ordering::Release);
+                },
+            )
+            .await;
 
-        assert_eq!(run.bls_calls, 0, "BLS must not be reached");
-        assert_eq!(run.rows, 1, "a doppelganger refusal keeps the reserved row");
-        assert!(
-            matches!(run.result, Err(SigningGateError::BlockedByDoppelganger)),
-            "doppelganger must win over a moved admission after reserve; got {:?}",
-            run.result
-        );
+            assert_eq!(run.bls_calls, 0, "{kind:?}: BLS must not be reached");
+            assert_eq!(run.rows, 1, "{kind:?}: a doppelganger refusal keeps the reserved row");
+            assert!(
+                matches!(run.result, Err(SigningGateError::BlockedByDoppelganger)),
+                "{kind:?}: doppelganger must win over a moved admission after reserve; got {:?}",
+                run.result
+            );
+        }
     }
 
     /// `fmt` output buffer for a thread-local subscriber.

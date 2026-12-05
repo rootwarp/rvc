@@ -3490,6 +3490,13 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                "blocked_by_doppelganger",
+                SignerError::BlockedByDoppelganger,
+                SigningGateError::BlockedByDoppelganger,
+                false,
+                false,
+            ),
         ];
 
         for (name, service_err, gate_err, same_ok, other_ok) in cases {
@@ -3517,8 +3524,9 @@ mod tests {
             // Both sides expose the same concept via discriminant-level matches.
             match (service_err, gate_err) {
                 (SignerError::SlashingBlocked(_), SigningGateError::SlashingBlocked(_))
-                | (SignerError::BeaconAdmissionRevoked, SigningGateError::BeaconAdmissionRevoked) =>
-                    {}
+                | (SignerError::BeaconAdmissionRevoked, SigningGateError::BeaconAdmissionRevoked)
+                | (SignerError::BlockedByDoppelganger, SigningGateError::BlockedByDoppelganger) => {
+                }
                 (
                     SignerError::CommitFailed { signing_root: s, .. },
                     SigningGateError::CommitFailed { signing_root: g, .. },
@@ -3942,6 +3950,52 @@ mod tests {
         );
     }
 
+    /// #946 (Harper N4, mutant S9b): an exit-only enablement refuses a
+    /// slashable and a non-slashable duty at the service entry, with only the
+    /// entry WARN. The entry reads the enablement for the real duty.
+    #[tokio::test]
+    async fn exit_only_enablement_refuses_other_duties_at_service_entry() {
+        let secret_key = SecretKey::generate();
+        let pubkey = secret_key.public_key();
+        let pubkey_hex = hex::encode(pubkey.to_bytes());
+        let truncated = TruncatedPubkey::new(&pubkey_hex).to_string();
+        let signer = create_test_composite_signer_with_key(secret_key);
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
+        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+            .with_enablement(Arc::new(OfflineExitEnablement::new(&pubkey)));
+        let attestation_schedule = create_test_fork_schedule_for_attestation();
+        let schedule = create_test_fork_schedule();
+        let attestation = create_test_attestation_data(3, 4);
+
+        let (attested, attestation_warns) = with_warns(service.sign_attestation(
+            &attestation,
+            &pubkey,
+            &attestation_schedule,
+            &[0xaa; 32],
+        ))
+        .await;
+        let (revealed, randao_warns) =
+            with_warns(service.sign_randao_reveal(5, &pubkey, &schedule, &[0xaa; 32])).await;
+
+        for (duty, result, warns) in [
+            ("attestation", attested.map(drop), attestation_warns),
+            ("randao reveal", revealed.map(drop), randao_warns),
+        ] {
+            assert!(
+                matches!(result, Err(SignerError::BlockedByDoppelganger)),
+                "{duty}: expected BlockedByDoppelganger, got {result:?}"
+            );
+            assert_one_service_entry_warn(
+                &warns,
+                "SignerService: signing blocked by doppelganger enablement gate",
+                &format!("pubkey={truncated} "),
+                &pubkey_hex,
+            );
+        }
+        let rows = slashing_db.get_attestations(&pubkey_hex).expect("attestation rows");
+        assert!(rows.is_empty(), "the entry refusal must not write a row: {rows:?}");
+    }
+
     /// Always enabled; sends on `entered` from its first `is_signing_enabled`
     /// call, which is the entry check (admission is read just after it).
     struct EnteredOnce {
@@ -4017,7 +4071,10 @@ mod tests {
                 }
             },
         ));
-        entered_rx.await.expect("the entry check must run");
+        tokio::time::timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .expect("hang guard: the entry check must run")
+            .expect("the entry check must run");
         assert_eq!(lock_handles(), before + 1, "the sign must be parked on the held lock");
         generation.fetch_add(1, Ordering::Release);
         // A reserve attempted after this point fails as `CommitFailed`.

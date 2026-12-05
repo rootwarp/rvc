@@ -2,9 +2,11 @@
 //! [`SigningGateError::BeaconAdmissionRevoked`], and checks doppelganger
 //! before admission at entry.
 //!
-//! An entry refusal returns before the per-validator lock, so the gate's lock
-//! map stays empty. The under-lock check would refuse with the same variant,
-//! so the empty map is what proves the entry check refused.
+//! An entry refusal of `sign_block` or `sign_attestation` returns before the
+//! per-validator lock, so the gate's lock map stays empty. The under-lock
+//! check would refuse with the same variant, so the empty map is what proves
+//! the entry check refused. A non-slashable sign takes no lock; the one entry
+//! WARN tells its entry refusal from a refusal in the core.
 
 mod common;
 
@@ -16,9 +18,10 @@ use async_trait::async_trait;
 use crypto::{PublicKey, SecretKey, Signature, Signer, SigningError};
 use doppelganger::SigningEnablement;
 use eth_types::Root;
+use observability::logging::TruncatedPubkey;
 use rvc_signer::{
-    classify, require_beacon_admission_scope, with_beacon_admission, BeaconAdmission, SigningGate,
-    SigningGateError, ValidatorLockMap,
+    require_beacon_admission_scope, with_beacon_admission, BeaconAdmission, OfflineExitEnablement,
+    SigningGate, SigningGateError, ValidatorLockMap,
 };
 use slashing::SlashingDb;
 
@@ -72,8 +75,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(enablement: Arc<dyn SigningEnablement>) -> Self {
+        Self::with_enablement_for(|_| enablement)
+    }
+
+    /// A fixture whose enablement is built for its own key.
+    fn with_enablement_for(
+        enablement: impl FnOnce(&PublicKey) -> Arc<dyn SigningEnablement>,
+    ) -> Self {
         let sk = SecretKey::generate();
         let pubkey = sk.public_key();
+        let enablement = enablement(&pubkey);
         let signer = Arc::new(CountingSigner {
             inner: common::SucceedingSigner::new(sk),
             calls: AtomicUsize::new(0),
@@ -101,11 +112,15 @@ impl Fixture {
             + self.db.get_attestations(&pubkey_hex).expect("attestation rows").len()
     }
 
-    /// Assert a refusal at entry: no BLS call, no row, lock map untouched.
+    /// Assert a refusal at entry: no BLS call, no row and, for a slashable
+    /// duty, the lock map untouched. A non-slashable sign never takes the
+    /// per-validator lock, so the map tells nothing there.
     fn assert_refused_at_entry(&self, duty: Duty) {
         assert_eq!(self.bls_calls(), 0, "{duty:?}: no BLS call");
         assert_eq!(self.rows(), 0, "{duty:?}: no slashing row");
-        assert!(self.locks.is_empty(), "{duty:?}: refused before the per-validator lock");
+        if duty.is_slashable() {
+            assert!(self.locks.is_empty(), "{duty:?}: refused before the per-validator lock");
+        }
     }
 }
 
@@ -146,6 +161,31 @@ impl Duty {
         Self::BuilderRequestAuth,
         Self::ExecutionPayloadEnvelope,
     ];
+
+    fn is_slashable(self) -> bool {
+        matches!(self, Self::Block | Self::Attestation)
+    }
+
+    /// The context fields of the entry WARN for the calls of [`sign`]: the
+    /// slot or the epochs of a slashable sign, the `op` of the others.
+    fn entry_fields(self) -> &'static str {
+        match self {
+            Self::Block => "slot=64",
+            Self::Attestation => "source_epoch=3 target_epoch=4",
+            Self::SyncCommitteeMessage => "op=\"sign_sync_committee_message\"",
+            Self::AggregateAndProof => "op=\"sign_aggregate_and_proof\"",
+            Self::PayloadAttestation => "op=\"sign_payload_attestation\"",
+            Self::ProposerPreferences => "op=\"sign_proposer_preferences\"",
+            Self::ContributionAndProof => "op=\"sign_contribution_and_proof\"",
+            Self::SelectionProof => "op=\"sign_selection_proof\"",
+            Self::SyncCommitteeSelectionProof => "op=\"sign_sync_committee_selection_proof\"",
+            Self::RandaoReveal => "op=\"sign_randao_reveal\"",
+            Self::VoluntaryExit => "op=\"sign_voluntary_exit\"",
+            Self::BuilderRegistration => "op=\"sign_builder_registration\"",
+            Self::BuilderRequestAuth => "op=\"sign_builder_request_auth\"",
+            Self::ExecutionPayloadEnvelope => "op=\"sign_execution_payload_envelope\"",
+        }
+    }
 }
 
 async fn sign(
@@ -217,7 +257,8 @@ async fn with_warns<T>(fut: impl std::future::Future<Output = T>) -> (T, Vec<Str
 }
 
 /// Exactly one WARN, the entry refusal, naming `reason` and not `other`, with
-/// the pubkey truncated.
+/// the truncated pubkey and the context fields of `duty`, and without the full
+/// pubkey.
 fn assert_one_entry_warn(
     duty: Duty,
     warns: &[String],
@@ -231,9 +272,16 @@ fn assert_one_entry_warn(
         warn.contains("refused at entry") && warn.contains(reason) && !warn.contains(other),
         "{duty:?}: the entry WARN must name {reason:?}: {warn}"
     );
+    let pubkey_hex = hex::encode(pubkey.to_bytes());
     assert!(
-        !warn.contains(&hex::encode(pubkey.to_bytes())),
+        !warn.contains(&pubkey_hex),
         "{duty:?}: the entry WARN must not log the full pubkey: {warn}"
+    );
+    let truncated = TruncatedPubkey::new(&pubkey_hex);
+    assert!(
+        warn.contains(&format!("pubkey={truncated} {} ", duty.entry_fields())),
+        "{duty:?}: the entry WARN must log the truncated pubkey and {:?}: {warn}",
+        duty.entry_fields()
     );
 }
 
@@ -348,8 +396,9 @@ async fn signing_gate_refuses_a_missing_scope_when_opted_in() {
 }
 
 /// #939 (Harper N3, RSA N5): a generation that moves while the sign waits for
-/// the per-validator lock is refused under the lock with the same error, and
-/// the same transport class, as a refusal at entry.
+/// the per-validator lock is refused under the lock with the same error as a
+/// refusal at entry. `classify` maps the variant alone, so the transport class
+/// is the same too (`error::tests::test_classify_is_exhaustive_over_gate_errors`).
 ///
 /// Current-thread: the sign task runs from its entry check to the lock wait
 /// without yielding, so the test resumes only once it is parked. An armed
@@ -399,7 +448,90 @@ async fn signing_gate_under_lock_admission_refusal_matches_the_entry_refusal() {
         matches!(under_lock, SigningGateError::BeaconAdmissionRevoked),
         "under the lock: expected BeaconAdmissionRevoked, got {under_lock:?}"
     );
-    assert_eq!(classify(&under_lock), classify(&entry), "one transport class for both refusals");
     assert_eq!(fx.bls_calls(), 0, "no BLS call");
     assert_eq!(fx.rows(), 0, "no slashing row");
+}
+
+/// #946 (Harper N4, mutant G15): an exit-only enablement refuses every duty
+/// except the voluntary exit at the gate's entry, with the doppelganger
+/// error. The entry reads the enablement for the real duty.
+#[tokio::test]
+async fn signing_gate_exit_only_enablement_refuses_at_entry() {
+    for duty in Duty::ALL {
+        let fx =
+            Fixture::with_enablement_for(|pubkey| Arc::new(OfflineExitEnablement::new(pubkey)));
+
+        let (result, warns) = with_warns(sign(&fx.gate, &fx.pubkey, duty)).await;
+
+        if duty == Duty::VoluntaryExit {
+            assert!(result.is_ok(), "{duty:?}: the exit-only key signs its exit: {result:?}");
+            assert_eq!(fx.bls_calls(), 1, "{duty:?}: one BLS call");
+            assert!(warns.is_empty(), "{duty:?}: no WARN, got {warns:?}");
+            continue;
+        }
+        assert!(
+            matches!(result, Err(SigningGateError::BlockedByDoppelganger)),
+            "{duty:?}: expected BlockedByDoppelganger, got {result:?}"
+        );
+        fx.assert_refused_at_entry(duty);
+        assert_one_entry_warn(duty, &warns, "doppelganger", "admission", &fx.pubkey);
+    }
+}
+
+/// Open for the first read, closed for every later one: a detection that
+/// lands after the gate's entry check.
+struct OpenOnce(AtomicUsize);
+
+impl SigningEnablement for OpenOnce {
+    fn is_signing_enabled(&self, _pubkey: &PublicKey) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst) == 0
+    }
+
+    fn voluntary_exit_only(&self) -> bool {
+        false
+    }
+
+    fn blocked_by_doppelganger(&self, _pubkey: &PublicKey) -> bool {
+        false
+    }
+}
+
+/// #946 (Harper N2, RSA B2, mutants C7/W1): a detection that lands after the
+/// entry check of a non-slashable sign is refused by the doppelganger
+/// re-check in the non-slashable core, before BLS, for every non-slashable
+/// gate method, the exit included. The entry passed, so the one WARN is the
+/// core's, with the truncated pubkey and the `op` of the method.
+#[tokio::test]
+async fn signing_gate_non_slashable_core_rechecks_doppelganger() {
+    for duty in Duty::ALL.into_iter().filter(|duty| !duty.is_slashable()) {
+        let enablement = Arc::new(OpenOnce(AtomicUsize::new(0)));
+        let fx = Fixture::new(Arc::clone(&enablement) as Arc<dyn SigningEnablement>);
+
+        let (result, warns) = with_warns(sign(&fx.gate, &fx.pubkey, duty)).await;
+
+        assert!(
+            matches!(result, Err(SigningGateError::BlockedByDoppelganger)),
+            "{duty:?}: expected BlockedByDoppelganger, got {result:?}"
+        );
+        assert_eq!(enablement.0.load(Ordering::SeqCst), 2, "{duty:?}: entry and core read it");
+        assert_eq!(fx.bls_calls(), 0, "{duty:?}: no BLS call");
+        assert_eq!(fx.rows(), 0, "{duty:?}: no slashing row");
+        assert_eq!(warns.len(), 1, "{duty:?}: one WARN, got {warns:?}");
+        let warn = &warns[0];
+        assert!(
+            warn.contains("non-slashable sign blocked by doppelganger gate"),
+            "{duty:?}: the core's WARN: {warn}"
+        );
+        let pubkey_hex = hex::encode(fx.pubkey.to_bytes());
+        assert!(
+            !warn.contains(&pubkey_hex),
+            "{duty:?}: the core's WARN logs the full pubkey: {warn}"
+        );
+        let truncated = TruncatedPubkey::new(&pubkey_hex);
+        assert!(
+            warn.ends_with(&format!("pubkey={truncated} {}", duty.entry_fields())),
+            "{duty:?}: the core's WARN must end with the truncated pubkey and {:?}: {warn}",
+            duty.entry_fields()
+        );
+    }
 }
