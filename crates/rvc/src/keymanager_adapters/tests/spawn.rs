@@ -451,6 +451,44 @@ fn built_monitor_skips_cancel_while_a_backend_holds_the_key() {
     );
 }
 
+/// The built monitor's late DELETE cancel waits for `deps.tracked_keys`, the
+/// lock a secret-provider admit holds, before its backing check.
+#[test]
+fn built_monitor_cancels_under_deps_tracked_keys() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let reader: Arc<dyn slashing::SlashingDbReader> =
+        Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
+    let machine = Arc::new(ForwardWindowMachine::new(reader, 2, [0xab; 32]));
+    let config = spawn_test_config(&dir, true, "127.0.0.1:0");
+    let deps = spawn_test_deps(dir.path(), Some(Arc::clone(&machine)));
+    let tracked_keys = Arc::clone(&deps.tracked_keys);
+    let built = build_keymanager_api(&config, deps).expect("build").expect("enabled");
+    let public = SecretKey::generate().public_key();
+    machine.register_for_import(&public, 5);
+
+    let key_set = tracked_keys.lock();
+    let before = tracked_keys.contended();
+    let returned = Arc::new(AtomicBool::new(false));
+    let cancel = std::thread::spawn({
+        let monitor = Arc::clone(&built.doppelganger_monitor);
+        let returned = Arc::clone(&returned);
+        let pk = public.to_bytes();
+        move || {
+            monitor.cancel_monitoring(&pk);
+            returned.store(true, Ordering::SeqCst);
+        }
+    });
+    wait_until_blocked_or_returned(&tracked_keys, before, &returned);
+    let returned_under_lock = returned.load(Ordering::SeqCst);
+    drop(key_set);
+    cancel.join().expect("cancel thread");
+
+    assert!(!returned_under_lock, "the late cancel ran while deps.tracked_keys was held");
+    assert_eq!(machine.status(&public), doppelganger::ForwardWindowStatus::Unmonitored);
+}
+
 /// 628-4: the keystore, remote and signing-quiesce adapters hold the one
 /// `TrackedKeys` the caller passes in, so every keymanager key-set writer
 /// serialises on it.

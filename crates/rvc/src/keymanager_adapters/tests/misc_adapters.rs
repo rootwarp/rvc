@@ -191,6 +191,48 @@ fn test_keymanager_imported_key_registers_with_machine() {
     assert_eq!(machine.status(&pk), ForwardWindowStatus::Unmonitored);
 }
 
+/// The late DELETE cancel still holds the key set at the machine cancel: a
+/// `TrackedKeys` writer that arrives there has to wait for it.
+#[test]
+fn cancel_monitoring_holds_the_key_set_until_the_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let reader: Arc<dyn slashing::SlashingDbReader> =
+        Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
+    let machine = Arc::new(ForwardWindowMachine::new(reader, 2, [0xadu8; 32]));
+    let tracked_keys = Arc::new(TrackedKeys::new());
+    let epoch_provider: Arc<dyn Fn() -> Epoch + Send + Sync> = Arc::new(|| 5);
+    let monitor = ForwardWindowMonitor::new(Arc::clone(&machine), epoch_provider)
+        .with_backing(Arc::clone(&tracked_keys), Arc::new(|_| false));
+    let public = SecretKey::generate().public_key();
+    machine.register_for_import(&public, 5);
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    monitor.pause_once_before_cancel({
+        let tracked_keys = Arc::clone(&tracked_keys);
+        let seen = Arc::clone(&seen);
+        move || {
+            let before = tracked_keys.contended();
+            let returned = Arc::new(AtomicBool::new(false));
+            let writer = std::thread::spawn({
+                let (tracked_keys, returned) = (Arc::clone(&tracked_keys), Arc::clone(&returned));
+                move || {
+                    drop(tracked_keys.lock());
+                    returned.store(true, Ordering::SeqCst);
+                }
+            });
+            wait_until_blocked_or_returned(&tracked_keys, before, &returned);
+            *seen.lock() = Some((returned.load(Ordering::SeqCst), writer));
+        }
+    });
+
+    monitor.cancel_monitoring(&public.to_bytes());
+
+    let (writer_ran, writer) = seen.lock().take().expect("the cancel ran its hook");
+    writer.join().expect("writer thread");
+    assert!(!writer_ran, "a TrackedKeys writer ran before the cancel");
+    assert_eq!(machine.status(&public), doppelganger::ForwardWindowStatus::Unmonitored);
+}
+
 /// Import path never applies epoch-0 Safe bypass (SEC-2b Finding 2).
 #[test]
 fn test_keymanager_import_epoch0_stays_pending() {

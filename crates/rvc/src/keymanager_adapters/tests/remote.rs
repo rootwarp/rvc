@@ -827,3 +827,72 @@ fn refresh_admit_racing_a_remote_delete_starts_a_fresh_window() {
         "refresh {refreshed:?}, delete {deleted:?}"
     );
 }
+
+/// What a remote DELETE leaves when a secret-provider admit of the same key
+/// lands between the late cancel's backing check and its cancel.
+#[derive(Debug, PartialEq)]
+struct AfterRefreshInsideLateCancel {
+    delete_ok: bool,
+    refresh_admitted: bool,
+    local: bool,
+    window: ForwardWindowStatus,
+}
+
+/// #1202: the remote DELETE has released `TrackedKeys`, and `on_delete`'s
+/// `cancel_monitoring` found no backend that holds K. A secret-provider admit
+/// of K starts before the cancel. The admit must wait for the check and the
+/// cancel to finish as one step, so its registration lands last and K stays
+/// `Pending`, not `Unmonitored`.
+#[test]
+fn refresh_admit_inside_the_late_cancel_keeps_the_admitted_key_pending() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::key_admission::{AdmissionOutcome, AdmissionSource};
+
+    let f = remote_and_keystore_fixture();
+    let secret = SecretKey::generate();
+    let public = secret.public_key();
+    let pk = public.to_bytes();
+    import_remote_only(&f, pk);
+
+    let refresh = Arc::new(parking_lot::Mutex::new(None));
+    *f.after_backing_check.lock() = Some(Box::new({
+        let admissions = Arc::clone(&f.admissions);
+        let tracked_keys = Arc::clone(&f.tracked_keys);
+        let refresh = Arc::clone(&refresh);
+        move || {
+            let before = tracked_keys.contended();
+            let returned = Arc::new(AtomicBool::new(false));
+            *refresh.lock() = Some(std::thread::spawn({
+                let returned = Arc::clone(&returned);
+                move || {
+                    let outcome = admissions.admit(secret, AdmissionSource::RawSecret);
+                    returned.store(true, Ordering::SeqCst);
+                    outcome
+                }
+            }));
+            wait_until_blocked_or_returned(&tracked_keys, before, &returned);
+        }
+    }));
+
+    let (_, deleted) =
+        f.lifecycle.on_delete(&pk, ImportKind::Remote, || remote_delete_op(&f.remote, &pk));
+    let refreshed = refresh.lock().take().expect("the late cancel ran its hook");
+    let refreshed = refreshed.join().expect("refresh thread");
+
+    assert_eq!(
+        AfterRefreshInsideLateCancel {
+            delete_ok: matches!(deleted, Ok(true)),
+            refresh_admitted: matches!(refreshed, Ok(AdmissionOutcome::Admitted { .. })),
+            local: f.composite.has_local_key(&pk),
+            window: f.machine.status(&public),
+        },
+        AfterRefreshInsideLateCancel {
+            delete_ok: true,
+            refresh_admitted: true,
+            local: true,
+            window: ForwardWindowStatus::Pending,
+        },
+        "refresh {refreshed:?}, delete {deleted:?}"
+    );
+}

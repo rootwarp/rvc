@@ -93,6 +93,9 @@ fn add_grpc_remote_key(composite: &CompositeSigner) -> SecretKey {
     secret
 }
 
+/// A one-shot test hook.
+type AfterBackingCheck = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 /// The keystore and remote adapters on one `CompositeSigner`, one `PubkeyMap`
 /// and one `TrackedKeys`, as `build_keymanager_api` wires them, with a real
 /// forward-window machine behind both the keystore admissions and the
@@ -105,6 +108,8 @@ struct RemoteAndKeystore {
     admissions: Arc<crate::key_admission::KeyAdmissionService>,
     keystore: KeystoreManagerAdapter,
     remote: Arc<RemoteKeyManagerAdapter>,
+    /// Runs once in the late DELETE cancel, right after its backing check.
+    after_backing_check: AfterBackingCheck,
     lifecycle: Arc<keymanager_api::DoppelgangerLifecycle>,
     pubkey_map: PubkeyMap,
     store: Arc<ValidatorStore>,
@@ -162,11 +167,20 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
     );
 
     let epoch: Arc<dyn Fn() -> Epoch + Send + Sync> = Arc::new(|| 5);
+    let after_backing_check: AfterBackingCheck = Arc::default();
     let backing = Arc::clone(&composite);
-    let monitor = Arc::new(
-        ForwardWindowMonitor::new(Arc::clone(&machine), epoch)
-            .with_backing(Arc::new(move |pk| backing.has_any_backend(pk))),
-    );
+    let hook = Arc::clone(&after_backing_check);
+    let monitor = Arc::new(ForwardWindowMonitor::new(Arc::clone(&machine), epoch).with_backing(
+        Arc::clone(&tracked_keys),
+        Arc::new(move |pk| {
+            let held = backing.has_any_backend(pk);
+            let taken = hook.lock().take();
+            if let Some(taken) = taken {
+                taken();
+            }
+            held
+        }),
+    ));
     let lifecycle = Arc::new(keymanager_api::DoppelgangerLifecycle::new(
         std::time::Duration::from_secs(768),
         monitor,
@@ -180,11 +194,29 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
         admissions,
         keystore,
         remote,
+        after_backing_check,
         lifecycle,
         pubkey_map,
         store,
         keystore_dir,
         _validators_dir: validators_dir,
+    }
+}
+
+/// Block until `tracked_keys` is contended past `before` or `returned` is set.
+///
+/// A thread that waits for `TrackedKeys` bumps the contended count, and one
+/// that does not wait runs to its end. Either way the race is decided.
+fn wait_until_blocked_or_returned(
+    tracked_keys: &TrackedKeys,
+    before: u64,
+    returned: &std::sync::atomic::AtomicBool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tracked_keys.contended() == before && !returned.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(std::time::Instant::now() < deadline, "the racing thread never started");
+        std::thread::yield_now();
     }
 }
 

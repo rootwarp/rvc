@@ -10,6 +10,7 @@ use observability::logging::TruncatedPubkey;
 use tracing::{info, warn};
 
 use super::notifier::pubkey_hex;
+use crate::quiesce::TrackedKeys;
 
 /// Scan `keystore_dir` for import-meta sidecars and re-arm the doppelganger
 /// `gate` for any key whose import timestamp is recent enough that the
@@ -144,6 +145,12 @@ impl DoppelgangerMonitor for DoppelgangerDisabledMonitor {
 /// `true` while some key backend holds the pubkey.
 pub type BackingPredicate = Arc<dyn Fn(&Pubkey) -> bool + Send + Sync>;
 
+/// The key-set lock and the predicate a late DELETE cancel checks under it.
+struct Backing {
+    key_set: Arc<TrackedKeys>,
+    held: BackingPredicate,
+}
+
 /// [`DoppelgangerMonitor`] that registers keymanager-imported keys with a
 /// production [`ForwardWindowMachine`] (SEC-2b).
 ///
@@ -161,7 +168,9 @@ pub struct ForwardWindowMonitor {
     /// [`doppelganger::MonotonicEpochClock`] shared with boot registration).
     epoch_provider: Arc<dyn Fn() -> Epoch + Send + Sync>,
     /// `None`: `cancel_monitoring` always cancels.
-    backing: Option<BackingPredicate>,
+    backing: Option<Backing>,
+    #[cfg(test)]
+    before_cancel: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ForwardWindowMonitor {
@@ -169,7 +178,21 @@ impl ForwardWindowMonitor {
         machine: Arc<ForwardWindowMachine>,
         epoch_provider: Arc<dyn Fn() -> Epoch + Send + Sync>,
     ) -> Self {
-        Self { machine, epoch_provider, backing: None }
+        Self {
+            machine,
+            epoch_provider,
+            backing: None,
+            #[cfg(test)]
+            before_cancel: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Run `hook` once in the next `cancel_monitoring`, just before the
+    /// machine cancel.
+    #[cfg(test)]
+    pub(crate) fn pause_once_before_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_cancel.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            Some(Box::new(hook));
     }
 
     /// Skip `cancel_monitoring` while `backing` reports that a key backend
@@ -177,9 +200,13 @@ impl ForwardWindowMonitor {
     ///
     /// A DELETE cancels after the key-set lock is released. By then a
     /// re-import may hold the key again, inside a fresh window.
+    /// `cancel_monitoring` holds `key_set` across the check and the cancel,
+    /// so an admission that holds `key_set` registers before the check or
+    /// after the cancel. Pass the [`TrackedKeys`] that the key admissions
+    /// hold.
     #[must_use]
-    pub fn with_backing(mut self, backing: BackingPredicate) -> Self {
-        self.backing = Some(backing);
+    pub fn with_backing(mut self, key_set: Arc<TrackedKeys>, backing: BackingPredicate) -> Self {
+        self.backing = Some(Backing { key_set, held: backing });
         self
     }
 
@@ -237,10 +264,10 @@ impl DoppelgangerMonitor for ForwardWindowMonitor {
     }
 
     fn cancel_monitoring(&self, pubkey: &Pubkey) {
-        // The backing check and the cancel are not one step under the
-        // tracked-keys lock. An admission between them can leave the new key
-        // `Unmonitored` (fail-closed). Tracked in #1202.
-        if self.backing.as_ref().is_some_and(|held| held(pubkey)) {
+        // Lock order: the KM-2 state lock (held by `on_delete`), the key set,
+        // then the machine, as in an admission.
+        let _key_set = self.backing.as_ref().map(|backing| backing.key_set.lock());
+        if self.backing.as_ref().is_some_and(|backing| (backing.held)(pubkey)) {
             info!(
                 pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
                 "ForwardWindowMonitor: cancel skipped; a key backend still holds this key"
@@ -249,6 +276,17 @@ impl DoppelgangerMonitor for ForwardWindowMonitor {
         }
         match PublicKey::from_bytes(pubkey) {
             Ok(pk) => {
+                #[cfg(test)]
+                {
+                    let hook = self
+                        .before_cancel
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 self.machine.cancel(&pk);
                 info!(
                     pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
