@@ -1144,7 +1144,7 @@ pub(crate) fn spawn_secret_provider_refresh(
             std::time::Duration::from_secs(refresh_interval),
             executor.token(),
         );
-        // detached: secret_provider::RefreshService::run; loop body is crates/secret-provider/src/refresh.rs:185, out of scope.
+        // detached: secret_provider::RefreshService::run; its loop body is out of scope.
         executor.spawn("secret_provider_refresh", ShutdownTier::Background, async move {
             refresh_service
                 .run(move |sk| {

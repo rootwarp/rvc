@@ -469,6 +469,12 @@ A committee subscription can wait for the selection proof that an aggregation du
 
 When a secret-provider refresh waits for a keystore import, the shutdown drain now stops that refresh after 0.5 s and continues. Before this fix, a hung keystore mount could block the import and the refresh, and the process could hang before exit 12 (#1041). Signing stayed closed during that time. If rvc writes the deletion denylist while a refresh reads it, the refresh skips the key and tries it again in the next refresh.
 
+## Secret providers: a refresh reads a known secret only once
+
+Since v0.9.0, a refresh does not read a secret again when it already knows the key of its id. A new key under the same id is therefore loaded only at the next restart.
+
+This release changes one case. If you delete a secret and a refresh runs before you create it again under the same id, rvc now loads the new key without a restart. The old key stays loaded until a restart.
+
 ## Doppelganger exit: a test for the keystore lock during the runtime shutdown
 
 On exit 12, rvc keeps the keystore lock until the process ends. A new test shows that a second process cannot take the lock during the runtime shutdown, while a marker write still waits (#1042). rvc behavior does not change.

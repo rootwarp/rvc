@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use observability::logging::TruncatedPubkey;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::key_source_manager::{
     fetch_provider_keys, record_list_keys_failure, DecryptLimiter, KeysLoadedUpdate,
@@ -32,8 +32,11 @@ pub struct RefreshService {
     /// An entry is inserted only after a fetch returns that pubkey (admitted, already
     /// known, or skipped by the post-fetch denylist). A fetch error, timeout, or
     /// decrypt failure is not inserted. [`Self::run`] drops every entry whose pubkey
-    /// `on_new_key` rejects. The map holds pubkey bytes only: no [`SecretKey`],
-    /// keystore JSON, or password.
+    /// `on_new_key` rejects. A successful listing drops the ids of its slot that it
+    /// does not have, so the map has at most the listed ids. The map holds pubkey
+    /// bytes only: no [`SecretKey`], keystore JSON, or password.
+    ///
+    /// A new key under a cached id is not seen while the old pubkey is known or denylisted.
     known_ids: HashMap<(usize, String), [u8; 48]>,
     /// Live denylist check (SEC-1b). Consulted every refresh so a key deleted
     /// mid-process is not re-added from the secret provider.
@@ -121,14 +124,28 @@ impl RefreshService {
                 }
             };
 
+            {
+                let listed: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+                self.known_ids.retain(|(s, id), _| *s != slot || listed.contains(id.as_str()));
+            }
+
             // known_pubkeys / known_ids bookkeeping stays outside the shared pipeline.
             // Skip a fetch when list metadata already names a known pubkey, or when this
             // slot has resolved the id to a pubkey that is known or denylisted *now*.
             // `is_denied` is read every cycle, so a pubkey that leaves the denylist is
             // fetched again. The denylist check itself stays inside fetch_provider_keys
             // (hex precheck + post-fetch public_key check) for anything we do fetch.
+            let listed_count = entries.len();
             let to_fetch: Vec<_> =
                 entries.into_iter().filter(|entry| self.should_fetch(slot, entry)).collect();
+            let skipped = listed_count - to_fetch.len();
+            if skipped > 0 {
+                debug!(
+                    source = %provider_name,
+                    skipped,
+                    "Skipped listed ids with a known or denylisted key"
+                );
+            }
 
             // Idle cycle: nothing to fetch — do not wipe KEYS_LOADED or observe a
             // no-op load duration sample (RF4-14 Findings 1 + 3).
@@ -1076,10 +1093,11 @@ mod tests {
             RefreshService::new(vec![Arc::new(provider)], HashSet::new(), interval, cancel);
 
         let handle = tokio::spawn(async move {
+            let rejected_once = AtomicBool::new(false);
             service
                 .run(move |got| {
                     tx.try_send(pubkey_of(&got)).expect("offer channel accepts the key");
-                    false
+                    rejected_once.swap(true, Ordering::SeqCst)
                 })
                 .await
         });
@@ -1096,11 +1114,41 @@ mod tests {
 
         cancel_task.cancel();
         let service = handle.await.expect("run returns after cancel");
-        assert!(!service.known_pubkeys.contains(&pk));
-        assert!(
-            service.known_ids.values().all(|cached| cached != &pk),
-            "rejection removes every known_ids entry for that pubkey"
-        );
+        assert!(service.known_pubkeys.contains(&pk), "the second offer is kept");
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_evicts_its_id_in_every_provider() {
+        let sk = SecretKey::generate();
+        let fetches_a = Arc::new(AtomicUsize::new(0));
+        let fetches_b = Arc::new(AtomicUsize::new(0));
+        let a = counting_raw("a", "validator-a", &sk, Arc::clone(&fetches_a));
+        let b = counting_raw("b", "validator-b", &sk, Arc::clone(&fetches_b));
+        let mut service = fresh_service(vec![Arc::new(a), Arc::new(b)], HashSet::new(), None);
+
+        assert_eq!(service.refresh().await.len(), 1);
+        assert_eq!(service.known_ids.len(), 2, "each provider keeps its own id");
+
+        service.forget_rejected_pubkey(&pubkey_of(&sk));
+        assert!(service.known_ids.is_empty());
+
+        assert_eq!(service.refresh().await.len(), 1);
+        assert_eq!(fetches_a.load(Ordering::SeqCst), 2);
+        assert_eq!(fetches_b.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_replaces_a_stale_cached_pubkey() {
+        let sk = SecretKey::generate();
+        let pk = pubkey_of(&sk);
+        let provider = counting_raw("stale", "validator-7", &sk, Arc::new(AtomicUsize::new(0)));
+        let mut service = fresh_service(vec![Arc::new(provider)], HashSet::new(), None);
+        service.known_ids.insert((0, "validator-7".to_string()), [7; 48]);
+
+        assert_eq!(service.refresh().await.len(), 1);
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
+        assert_eq!(service.known_pubkeys, HashSet::from([pk]));
     }
 
     struct LogEvent {
@@ -1550,42 +1598,61 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
     }
 
-    /// Dropping an id from the listing does not evict it. Putting that id back is a cache hit.
-    ///
-    /// Eviction is the rejected-callback path. A same-id rotation, including delete-and-recreate,
-    /// is picked up at the next restart.
+    /// A successful listing without a cached id evicts it. Listed again, the id is fetched again.
     #[tokio::test]
-    async fn an_id_omitted_from_a_later_listing_is_not_evicted() {
-        let sk = SecretKey::generate();
-        let pk = pubkey_of(&sk);
-        let entries = Arc::new(Mutex::new(vec![ListedRaw {
+    async fn an_id_omitted_from_a_later_listing_is_evicted() {
+        let listed = |sk: &SecretKey| ListedRaw {
             id: "validator-7".to_string(),
             bytes: Zeroizing::new(sk.to_bytes()),
-        }]));
-        let fetches = Arc::new(AtomicUsize::new(0));
+        };
+        let [known, denied, recreated] = [(); 3].map(|()| SecretKey::generate());
+        let denied_pk = pubkey_of(&denied);
+        let entries = Arc::new(Mutex::new(vec![listed(&known)]));
         let provider = MutableOpaqueList {
             entries: Arc::clone(&entries),
-            fetches: Arc::clone(&fetches),
+            fetches: Arc::new(AtomicUsize::new(0)),
             fetched_ids: Arc::new(Mutex::new(Vec::new())),
         };
+        let deny: DenylistCheck = Arc::new(move |pk| *pk == denied_pk);
+        let mut service = fresh_service(vec![Arc::new(provider)], HashSet::new(), Some(deny));
+        assert_eq!(service.refresh().await.len(), 1);
+
+        for (relisted, new_keys) in
+            [(&known, vec![]), (&denied, vec![]), (&recreated, vec![pubkey_of(&recreated)])]
+        {
+            entries.lock().clear();
+            assert!(service.refresh().await.is_empty());
+            assert!(service.known_ids.is_empty());
+
+            entries.lock().push(listed(relisted));
+            let offered: Vec<_> = service.refresh().await.iter().map(pubkey_of).collect();
+            assert_eq!(offered, new_keys);
+            assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pubkey_of(relisted)));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refresh_logs_how_many_ids_it_skips() {
+        let sk = SecretKey::generate();
+        let provider = counting_raw("skip", "validator-7", &sk, Arc::new(AtomicUsize::new(0)));
         let mut service = fresh_service(vec![Arc::new(provider)], HashSet::new(), None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let layer = LogCapture { events: Arc::clone(&events) };
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        tracing::callsite::rebuild_interest_cache();
 
-        let first = service.refresh().await;
-        assert_eq!(first.len(), 1);
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        service.refresh().await;
+        service.refresh().await;
 
-        entries.lock().clear();
-        let while_absent = service.refresh().await;
-        assert!(while_absent.is_empty());
-        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
-
-        entries.lock().push(ListedRaw {
-            id: "validator-7".to_string(),
-            bytes: Zeroizing::new(sk.to_bytes()),
-        });
-        let relisted = service.refresh().await;
-        assert!(relisted.is_empty(), "re-listing a cached id does not fetch");
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let skipped: Vec<_> = events
+            .lock()
+            .iter()
+            .filter(|event| {
+                field_value(event, "message").is_some_and(|m| m.starts_with("Skipped listed ids"))
+            })
+            .map(|event| field_value(event, "skipped").map(str::to_string))
+            .collect();
+        assert_eq!(skipped, [Some("1".to_string())], "only the second refresh skips an id");
     }
 
     // ── W4-K3c: decrypt cap interacts with the id cache ───────────────────
