@@ -364,15 +364,15 @@ impl AggregationService {
         }
 
         let fork_name = ForkName::from_epoch(epoch, &self.config.fork_schedule);
-        let uses_electra_wire = utils::uses_electra_attestation_wire(fork_name);
-        let fork_label: &'static str = if fork_name == ForkName::Gloas {
-            "gloas"
-        } else if fork_name == ForkName::Fulu {
-            "fulu"
-        } else if uses_electra_wire {
-            "electra"
-        } else {
-            "pre_electra"
+        let fork_label: &'static str = match fork_name {
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb => "pre_electra",
+            ForkName::Electra => "electra",
+            ForkName::Fulu => "fulu",
+            ForkName::Gloas => "gloas",
         };
 
         // Same shape as attestation and sync dispatch. Aggregates stay
@@ -1133,21 +1133,24 @@ impl AggregationService {
         if !electra_aggregates.is_empty() {
             // Exact fork, not `>= Fulu`: Gloas must submit Eth-Consensus-Version: gloas.
             // Fulu keeps the Electra submit-label so its log literals stay byte-identical.
-            let (versioned, label) = if fork_name == ForkName::Gloas {
-                (
-                    VersionedSignedAggregateAndProof::Gloas(electra_aggregates),
-                    AggregateSubmitLabel::Gloas,
-                )
-            } else if fork_name == ForkName::Fulu {
-                (
-                    VersionedSignedAggregateAndProof::Fulu(electra_aggregates),
-                    AggregateSubmitLabel::Electra,
-                )
-            } else {
-                (
+            let (versioned, label) = match fork_name {
+                ForkName::Phase0
+                | ForkName::Altair
+                | ForkName::Bellatrix
+                | ForkName::Capella
+                | ForkName::Deneb
+                | ForkName::Electra => (
                     VersionedSignedAggregateAndProof::Electra(electra_aggregates),
                     AggregateSubmitLabel::Electra,
-                )
+                ),
+                ForkName::Fulu => (
+                    VersionedSignedAggregateAndProof::Fulu(electra_aggregates),
+                    AggregateSubmitLabel::Electra,
+                ),
+                ForkName::Gloas => (
+                    VersionedSignedAggregateAndProof::Gloas(electra_aggregates),
+                    AggregateSubmitLabel::Gloas,
+                ),
             };
             self.submit_versioned(slot, slot_end, versioned, &source_validators, label).await;
         }

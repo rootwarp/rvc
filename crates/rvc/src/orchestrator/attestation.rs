@@ -885,7 +885,8 @@ where
         let sig_hex = format!("0x{}", hex::encode(signature.to_bytes()));
 
         // Electra+ shares SingleAttestation; EIP-7549 index-zeroing is
-        // Electra..Gloas only. Variant is the resolved fork, not `>= Fulu`.
+        // Electra..Gloas only. Variant is the resolved fork, not `>= Fulu`, and
+        // a new fork does not compile until it has an arm.
         let versioned = if uses_electra_wire {
             let mut single_data = beacon_attestation_data.clone();
             if utils::zeroes_committee_index(fork_name) {
@@ -897,12 +898,15 @@ where
                 data: single_data,
                 signature: sig_hex,
             };
-            if fork_name == ForkName::Gloas {
-                VersionedAttestation::Gloas(vec![single])
-            } else if fork_name == ForkName::Fulu {
-                VersionedAttestation::Fulu(vec![single])
-            } else {
-                VersionedAttestation::Electra(vec![single])
+            match fork_name {
+                ForkName::Phase0
+                | ForkName::Altair
+                | ForkName::Bellatrix
+                | ForkName::Capella
+                | ForkName::Deneb
+                | ForkName::Electra => VersionedAttestation::Electra(vec![single]),
+                ForkName::Fulu => VersionedAttestation::Fulu(vec![single]),
+                ForkName::Gloas => VersionedAttestation::Gloas(vec![single]),
             }
         } else {
             let aggregation_bits = match utils::make_aggregation_bits(duty) {

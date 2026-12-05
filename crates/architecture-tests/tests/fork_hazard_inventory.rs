@@ -6,7 +6,7 @@
 //! per-class counts. The human table is `docs/gloas-fork-hazard-audit.md`;
 //! this file is the machine copy. The two must agree.
 //!
-//! Classes: (1) `<`, `<=`, `>` or `>=` with a fork variant as an operand
+//! Classes: (1) a comparison with a fork variant as an operand
 //! (2) `.index = 0` / `.index = "0"` (3) `match` on `ForkName` exhaustive vs
 //! catch-all (4) string-literal fork dispatch (5) `.entries()` call sites. A
 //! catch-all arm is `_ =>` or an irrefutable binding such as `other =>` or
@@ -132,10 +132,10 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 47),
+    (Class::GeForkName, 59),
     (Class::IndexZero, 8),
-    (Class::MatchForkName, 10),
-    (Class::StringDispatch, 11),
+    (Class::MatchForkName, 13),
+    (Class::StringDispatch, 12),
     (Class::Entries, 9),
 ];
 
@@ -240,6 +240,69 @@ const INVENTORY: &[Inv] = &[
         "if slot_fork >= ForkName::Gloas {",
         Verdict::InheritIntentionally,
         "6.4",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "if active == ForkName::Phase0 {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "} else if active == ForkName::Altair {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "} else if active == ForkName::Bellatrix {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "} else if active == ForkName::Capella {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "} else if active == ForkName::Deneb {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "} else if active == ForkName::Electra {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/block-service/src/service/tests/mocks.rs",
+        "test_fork_schedule_for",
+        Class::GeForkName,
+        false,
+        "} else if active == ForkName::Fulu {",
+        Verdict::TestOnly,
+        "—",
     ),
     inv(
         "crates/bn-manager/src/manager.rs",
@@ -395,6 +458,15 @@ const INVENTORY: &[Inv] = &[
         "—",
     ),
     inv(
+        "crates/eth-types/src/networks.rs",
+        "tests::preset_forks_match_the_official_network_configs",
+        Class::GeForkName,
+        false,
+        "let (version_key, want_epoch) = if fork == ForkName::Phase0 {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
         "crates/grpc-signer/src/client.rs",
         "GrpcRemoteSigner::uses_gloas_rpc",
         Class::GeForkName,
@@ -414,6 +486,15 @@ const INVENTORY: &[Inv] = &[
     ),
     inv(
         "crates/rvc/src/config/builder.rs",
+        "tests::resolve_with_forks",
+        Class::GeForkName,
+        false,
+        "if fork == ForkName::Phase0 {",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/config/builder.rs",
         "tests::test_attestation_due_bps_gloas_toml_moves_benchmark_deadline_without_rebuild",
         Class::GeForkName,
         false,
@@ -428,6 +509,15 @@ const INVENTORY: &[Inv] = &[
         false,
         "if fork_name >= ForkName::Gloas {",
         Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/aggregation.rs",
+        "aggregate_fork_matches",
+        Class::GeForkName,
+        false,
+        "VersionedAggregateAttestation::Fulu(_) => fork == ForkName::Fulu,",
+        Verdict::DecidedNotInherited,
         "—",
     ),
     inv(
@@ -490,6 +580,15 @@ const INVENTORY: &[Inv] = &[
         Class::GeForkName,
         false,
         "ForkName::from_epoch(epoch, &service.config.fork_schedule) < ForkName::Gloas,",
+        Verdict::TestOnly,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/utils.rs",
+        "tests::test_zeroing_and_electra_wire_diverge_only_at_gloas",
+        Class::GeForkName,
+        false,
+        "if fork == ForkName::Gloas {",
         Verdict::TestOnly,
         "—",
     ),
@@ -564,6 +663,15 @@ const INVENTORY: &[Inv] = &[
         "if fork >= ForkName::Gloas {",
         Verdict::InheritIntentionally,
         "4.19",
+    ),
+    inv(
+        "crates/web3signer-wire/src/lib.rs",
+        "reject_gloas_http_wire",
+        Class::GeForkName,
+        false,
+        "if version >= ForkName::Gloas {",
+        Verdict::InheritIntentionally,
+        "—",
     ),
     // Class 2
     inv(
@@ -712,6 +820,33 @@ const INVENTORY: &[Inv] = &[
         "2.5b",
     ),
     inv(
+        "crates/rvc/src/orchestrator/aggregation.rs",
+        "AggregationService::produce_aggregations",
+        Class::MatchForkName,
+        false,
+        "let fork_label: &'static str = match fork_name { #e32a2c0c",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/aggregation.rs",
+        "AggregationService::publish_aggregate_wave",
+        Class::MatchForkName,
+        false,
+        "let (versioned, label) = match fork_name { #d46ea0fd",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/attestation.rs",
+        "AttestationService<C, S>::attest",
+        Class::MatchForkName,
+        false,
+        "match fork_name { #d46ea0fd",
+        Verdict::InheritIntentionally,
+        "—",
+    ),
+    inv(
         "crates/rvc/tests/gloas_data_index_round_trip.rs",
         "epoch_for",
         Class::MatchForkName,
@@ -809,6 +944,15 @@ const INVENTORY: &[Inv] = &[
         true,
         "match consensus_version { #542d1d90",
         Verdict::MustBound,
+        "—",
+    ),
+    inv(
+        "crates/rvc/src/orchestrator/aggregation.rs",
+        "AggregationService::produce_aggregations",
+        Class::StringDispatch,
+        false,
+        "let fork_label: &'static str = match fork_name { #e32a2c0c",
+        Verdict::InheritIntentionally,
         "—",
     ),
     inv(
@@ -2259,21 +2403,23 @@ fn is_variant_token(src: &str, t: &CodeTok) -> bool {
     fork_variants().iter().any(|v| is_name(src, t, v))
 }
 
-/// Byte offset of each `<`, `<=`, `>` and `>=` that has a fork variant as an
-/// operand. A shift, `->` and `=>` are not orderings.
-fn fork_orderings(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+/// Byte offset of each `<`, `<=`, `>`, `>=`, `==` and `!=` that has a fork
+/// variant as an operand. A shift, `->` and `=>` are not comparisons.
+fn fork_comparisons(src: &str, toks: &[CodeTok]) -> Vec<usize> {
     let joined = |j: usize, c: u8| {
         toks.get(j).is_some_and(|t| is_punct(src, t, c) && toks[j - 1].end == t.start)
     };
     (1..toks.len())
         .filter(|&i| {
-            b"<>".iter().any(|&c| {
-                let after = |p: u8| joined(i, c) && is_punct(src, &toks[i - 1], p);
-                is_punct(src, &toks[i], c)
-                    && !joined(i + 1, c)
-                    && !after(c)
-                    && !(c == b'>' && (after(b'-') || after(b'=')))
-            })
+            let equality = b"=!".iter().any(|&c| is_punct(src, &toks[i], c)) && joined(i + 1, b'=');
+            equality
+                || b"<>".iter().any(|&c| {
+                    let after = |p: u8| joined(i, c) && is_punct(src, &toks[i - 1], p);
+                    is_punct(src, &toks[i], c)
+                        && !joined(i + 1, c)
+                        && !after(c)
+                        && !(c == b'>' && (after(b'-') || after(b'=')))
+                })
         })
         .filter(|&i| {
             let right = i + 1 + usize::from(joined(i + 1, b'='));
@@ -2300,7 +2446,7 @@ fn scan_ge_fork_name(scan: &Scan<'_>, out: &mut Vec<Hit>) {
             push_hit(out, scan, at, Class::GeForkName, false);
         }
     }
-    for at in fork_orderings(src, &code_tokens(src, scan.non_code)) {
+    for at in fork_comparisons(src, &code_tokens(src, scan.non_code)) {
         if seen.insert(at) {
             push_hit(out, scan, at, Class::GeForkName, false);
         }
@@ -4247,7 +4393,7 @@ fn site_hits(name: &str, body: &str) -> (Vec<Hit>, Vec<Hit>) {
 }
 
 #[test]
-fn each_ordering_form_with_a_fork_path_is_class_one() {
+fn each_comparison_form_with_a_fork_path_is_class_one() {
     let cases = [
         ("order-crate-path", "fork >= crate::ForkName::Gloas", 1),
         ("order-qself", "fork >= <ForkName>::Gloas", 1),
@@ -4258,7 +4404,12 @@ fn each_ordering_form_with_a_fork_path_is_class_one() {
         ("order-raw", "fork >= r#ForkName::Gloas", 1),
         ("order-ref", "&fork >= &ForkName::Gloas", 1),
         ("order-macro", "{ assert!(fork < ForkName::Gloas); true }", 1),
-        ("order-equal", "fork == ForkName::Gloas", 0),
+        ("equal", "fork == ForkName::Gloas", 1),
+        ("equal-left", "ForkName::Gloas == fork", 1),
+        ("not-equal", "fork != ForkName::Gloas", 1),
+        ("not-equal-left", "ForkName::Gloas != fork", 1),
+        ("assignment", "{ let other = ForkName::Gloas; fork == other }", 0),
+        ("equal-value", "{ let other = fork; fork == other }", 0),
         ("order-generics", "{ let v: Vec<ForkName> = Vec::<ForkName>::new(); v.len() > 1 }", 0),
         ("order-value", "Some(<ForkName>::Gloas).is_some() && 1 < 2", 0),
     ];

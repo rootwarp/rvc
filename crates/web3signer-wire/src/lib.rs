@@ -111,12 +111,13 @@ impl fmt::Display for GloasHttpWireDeferred {
 
 impl std::error::Error for GloasHttpWireDeferred {}
 
-/// Reject `ForkName::Gloas` for existing v2 HTTP types before any root is derived.
+/// Reject `ForkName::Gloas` and each later fork for existing v2 HTTP types
+/// before any root is derived.
 pub fn reject_gloas_http_wire(
     version: ForkName,
     type_name: &'static str,
 ) -> Result<(), GloasHttpWireDeferred> {
-    if version == ForkName::Gloas {
+    if version >= ForkName::Gloas {
         Err(GloasHttpWireDeferred { type_name })
     } else {
         Ok(())
