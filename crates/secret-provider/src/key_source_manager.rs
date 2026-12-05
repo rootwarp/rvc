@@ -635,7 +635,7 @@ pub fn convert_key_material(
     material: KeyMaterial,
 ) -> Result<SecretKey, SecretProviderError> {
     match material {
-        KeyMaterial::RawKey(bytes) => SecretKey::from_bytes(&*bytes).map_err(|e| {
+        KeyMaterial::RawKey(bytes) => SecretKey::from_bytes(&bytes[..]).map_err(|e| {
             SecretProviderError::InvalidKeyMaterial(format!("invalid raw key for {}: {}", id, e))
         }),
         KeyMaterial::Keystore { keystore_json, password } => {
@@ -758,7 +758,7 @@ pub mod mock {
         let keystore =
             crypto::Keystore::encrypt(sk, password.as_bytes(), "", kdf).expect("encrypt keystore");
         KeyMaterial::Keystore {
-            keystore_json: keystore.to_json().expect("keystore json"),
+            keystore_json: zeroize::Zeroizing::new(keystore.to_json().expect("keystore json")),
             password: zeroize::Zeroizing::new(password.to_string()),
         }
     }
@@ -848,10 +848,7 @@ mod tests {
         sk: &SecretKey,
     ) -> (SecretKeyEntry, Result<KeyMaterial, SecretProviderError>) {
         let bytes: [u8; 32] = sk.to_bytes();
-        (
-            SecretKeyEntry { id: id.to_string(), pubkey_hex: None },
-            Ok(KeyMaterial::RawKey(Zeroizing::new(bytes))),
-        )
+        (SecretKeyEntry { id: id.to_string(), pubkey_hex: None }, Ok(KeyMaterial::raw_key(&bytes)))
     }
 
     #[tokio::test]
@@ -1543,7 +1540,7 @@ mod tests {
             for (entry, sk) in &self.keys {
                 if entry.id == id {
                     let bytes: [u8; 32] = sk.to_bytes();
-                    return Ok(KeyMaterial::RawKey(Zeroizing::new(bytes)));
+                    return Ok(KeyMaterial::raw_key(&bytes));
                 }
             }
             Err(SecretProviderError::NotFound(format!("key {id} not found")))
@@ -1653,11 +1650,11 @@ mod tests {
         vec![
             (
                 SecretKeyEntry { id: "k1".to_string(), pubkey_hex: None },
-                Ok(KeyMaterial::RawKey(Zeroizing::new(bytes1))),
+                Ok(KeyMaterial::raw_key(&bytes1)),
             ),
             (
                 SecretKeyEntry { id: "k2".to_string(), pubkey_hex: Some(hex) },
-                Ok(KeyMaterial::RawKey(Zeroizing::new(bytes2))),
+                Ok(KeyMaterial::raw_key(&bytes2)),
             ),
             (
                 SecretKeyEntry { id: "k3".to_string(), pubkey_hex: None },
@@ -1918,7 +1915,10 @@ mod tests {
             name: "keystore-thread".to_string(),
             keys: vec![(
                 SecretKeyEntry { id: "ks".to_string(), pubkey_hex: None },
-                Ok(KeyMaterial::Keystore { keystore_json: "{".to_string(), password }),
+                Ok(KeyMaterial::Keystore {
+                    keystore_json: Zeroizing::new("{".to_string()),
+                    password,
+                }),
             )],
             list_error: None,
         };
@@ -2065,7 +2065,10 @@ mod tests {
         let password = Zeroizing::new("not-a-logged-password".to_string());
         let err = convert_key_material(
             "bad-keystore",
-            KeyMaterial::Keystore { keystore_json: "{".to_string(), password: password.clone() },
+            KeyMaterial::Keystore {
+                keystore_json: Zeroizing::new("{".to_string()),
+                password: password.clone(),
+            },
         )
         .expect_err("malformed keystore");
         assert!(matches!(
@@ -2077,7 +2080,10 @@ mod tests {
             name: "decrypt-err".to_string(),
             keys: vec![(
                 SecretKeyEntry { id: "bad-keystore".to_string(), pubkey_hex: None },
-                Ok(KeyMaterial::Keystore { keystore_json: "{".to_string(), password }),
+                Ok(KeyMaterial::Keystore {
+                    keystore_json: Zeroizing::new("{".to_string()),
+                    password,
+                }),
             )],
             list_error: None,
         };
@@ -2235,7 +2241,7 @@ mod tests {
         let sk = SecretKey::generate();
         let limiter =
             DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY).with_probe(Arc::new(PanicProbe));
-        let material = KeyMaterial::RawKey(Zeroizing::new(sk.to_bytes()));
+        let material = KeyMaterial::raw_key(&sk.to_bytes());
 
         let outcome = convert_with_decrypt_permit(&limiter, "panic-key", material).await;
 
@@ -2304,7 +2310,7 @@ mod tests {
             let mut json = template.clone();
             *json.pointer_mut(pointer).expect(pointer) = "marker".into();
             let material = KeyMaterial::Keystore {
-                keystore_json: json.to_string(),
+                keystore_json: Zeroizing::new(json.to_string()),
                 password: Zeroizing::new("pw".to_string()),
             };
 

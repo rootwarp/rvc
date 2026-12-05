@@ -3578,3 +3578,31 @@ fn a_panicked_import_task_returns_its_kind_and_no_payload() {
     assert!(msg.contains("keystore import task ") && msg.ends_with(" panicked"), "{msg}");
     assert!(!adapter.has_key(&sk.public_key().to_bytes()));
 }
+
+#[test]
+fn test_parsed_keystore_pubkey_fallback_reads_only_the_pubkey_field() {
+    use super::super::keystore::parsed_keystore_pubkey;
+
+    let pubkey = [0xab; 48];
+    let pubkey_hex = hex::encode(pubkey);
+    // Version 3 fails `Keystore::from_json`, so the fallback reads the file.
+    let refused = format!(
+        r#"{{"crypto":{{"cipher":{{"message":"00"}}}},"pubkey":"0x{pubkey_hex}","version":3}}"#
+    );
+    assert_eq!(parsed_keystore_pubkey(&refused), Some(pubkey));
+    let bare = format!(r#" {{"pubkey":"{pubkey_hex}","deep":[[[{{"a":1}}]]]}}"#);
+    assert_eq!(parsed_keystore_pubkey(&bare), Some(pubkey));
+
+    let list = format!(r#"["{pubkey_hex}"]"#);
+    assert_eq!(parsed_keystore_pubkey(&list), None, "a list of pubkeys is not a keystore");
+    for content in [
+        r#"{"crypto":{},"version":3}"#,
+        r#"{"pubkey":null}"#,
+        r#"{"pubkey":7}"#,
+        r#"{"pubkey":"0x00"}"#,
+        r#"["pubkey"]"#,
+        "not json",
+    ] {
+        assert_eq!(parsed_keystore_pubkey(content), None, "content {content}");
+    }
+}

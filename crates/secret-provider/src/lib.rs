@@ -26,10 +26,32 @@ pub struct SecretKeyEntry {
 ///
 /// Does NOT derive `Debug` to prevent accidental logging of key material.
 pub enum KeyMaterial {
-    /// Raw 32-byte BLS secret key.
-    RawKey(Zeroizing<[u8; 32]>),
+    /// Raw 32-byte BLS secret key. The bytes are on the heap, thus a move of
+    /// the material copies a pointer and leaves no copy of the key behind.
+    RawKey(Box<Zeroizing<[u8; 32]>>),
     /// EIP-2335 keystore JSON + password.
-    Keystore { keystore_json: String, password: Zeroizing<String> },
+    Keystore { keystore_json: Zeroizing<String>, password: Zeroizing<String> },
+}
+
+impl KeyMaterial {
+    /// Raw key material that holds a copy of `bytes` in a new zeroized heap
+    /// buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rvc_secret_provider::KeyMaterial;
+    ///
+    /// let KeyMaterial::RawKey(key) = KeyMaterial::raw_key(&[7; 32]) else {
+    ///     unreachable!("raw_key makes a raw key");
+    /// };
+    /// assert_eq!(key[..], [7; 32]);
+    /// ```
+    pub fn raw_key(bytes: &[u8; 32]) -> Self {
+        let mut key = Box::new(Zeroizing::new([0u8; 32]));
+        key.copy_from_slice(bytes);
+        Self::RawKey(key)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,23 +178,34 @@ mod tests {
 
     #[test]
     fn test_key_material_raw_key() {
-        let bytes = [0u8; 32];
-        let material = KeyMaterial::RawKey(Zeroizing::new(bytes));
+        let material = KeyMaterial::raw_key(&[0x5a; 32]);
         match material {
-            KeyMaterial::RawKey(key) => assert_eq!(*key, [0u8; 32]),
+            KeyMaterial::RawKey(key) => assert_eq!(key[..], [0x5a; 32]),
             _ => panic!("expected RawKey variant"),
         }
     }
 
     #[test]
+    fn test_raw_key_material_holds_a_pointer_not_the_key() {
+        let KeyMaterial::RawKey(key) = KeyMaterial::raw_key(&[0x5a; 32]) else {
+            panic!("expected RawKey variant");
+        };
+        assert_eq!(
+            std::mem::size_of_val(&key),
+            std::mem::size_of::<usize>(),
+            "a move of raw key material must copy a pointer, not the key bytes"
+        );
+    }
+
+    #[test]
     fn test_key_material_keystore() {
         let material = KeyMaterial::Keystore {
-            keystore_json: r#"{"version":4}"#.into(),
+            keystore_json: Zeroizing::new(r#"{"version":4}"#.into()),
             password: Zeroizing::new("secret".into()),
         };
         match material {
             KeyMaterial::Keystore { keystore_json, password } => {
-                assert_eq!(keystore_json, r#"{"version":4}"#);
+                assert_eq!(*keystore_json, r#"{"version":4}"#);
                 assert_eq!(*password, "secret");
             }
             _ => panic!("expected Keystore variant"),

@@ -8,7 +8,6 @@ use rvc_secret_provider::{
     SecretProviderError,
 };
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 fn make_raw_key_entry(
     id: &str,
@@ -16,10 +15,7 @@ fn make_raw_key_entry(
 ) -> (SecretKeyEntry, Result<KeyMaterial, SecretProviderError>) {
     #[allow(clippy::disallowed_methods)] // test-only comparison of key material already in scope
     let bytes: [u8; 32] = sk.to_bytes();
-    (
-        SecretKeyEntry { id: id.to_string(), pubkey_hex: None },
-        Ok(KeyMaterial::RawKey(Zeroizing::new(bytes))),
-    )
+    (SecretKeyEntry { id: id.to_string(), pubkey_hex: None }, Ok(KeyMaterial::raw_key(&bytes)))
 }
 
 #[tokio::test]

@@ -53,10 +53,40 @@ pub fn read_password_file(
     path: impl AsRef<Path>,
     trim: impl FnOnce(&str) -> &str,
 ) -> io::Result<Zeroizing<String>> {
-    let mut file = File::open(path)?;
+    read_secret_from_file(&File::open(path)?, trim)
+}
+
+/// Reads the open secret `file` to its end, the same way as
+/// [`read_password_file`], and keeps the part of its text that `trim`
+/// returns. Use it when the caller opens the file itself, for example
+/// relative to a directory handle.
+///
+/// # Errors
+///
+/// The same errors as [`read_password_file`], without the open error.
+///
+/// # Panics
+///
+/// If `trim` returns a value that is not a part of its argument.
+///
+/// # Examples
+///
+/// ```
+/// let path = std::env::temp_dir().join(format!("rvc-doc-secret-{}", std::process::id()));
+/// std::fs::write(&path, "{\"version\": 4}").expect("write the file");
+/// let file = std::fs::File::open(&path).expect("open the file");
+/// let text = rvc_crypto::read_secret_from_file(&file, |text| text).expect("read the file");
+/// assert_eq!(text.as_str(), "{\"version\": 4}");
+/// std::fs::remove_file(&path).expect("remove the file");
+/// ```
+pub fn read_secret_from_file(
+    file: &File,
+    trim: impl FnOnce(&str) -> &str,
+) -> io::Result<Zeroizing<String>> {
     let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let size_hint = usize::try_from(size).unwrap_or(usize::MAX);
-    let bytes = read_to_end_zeroizing(&mut file, size_hint, MAX_SECRET_FILE_BYTES)?;
+    let mut reader = file;
+    let bytes = read_to_end_zeroizing(&mut reader, size_hint, MAX_SECRET_FILE_BYTES)?;
     let mut text = into_zeroizing_string(bytes)?;
     let kept = trim(text.as_str());
     let start = (kept.as_ptr() as usize)

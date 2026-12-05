@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = []
-gcp-secret = ["dep:google-cloud-secretmanager-v1", "dep:google-cloud-gax"]
+gcp-secret = ["dep:google-cloud-secretmanager-v1", "dep:google-cloud-gax", "dep:bytes"]
 test-utils = []
 
 [dependencies]
@@ -22,6 +22,7 @@ eth-types.workspace = true
 lazy_static.workspace = true
 metrics.workspace = true
 prometheus.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
@@ -31,6 +32,7 @@ zeroize.workspace = true
 hex.workspace = true
 google-cloud-secretmanager-v1 = { version = "1.5", optional = true }
 google-cloud-gax = { version = "1", default-features = false, optional = true }
+bytes = { workspace = true, optional = true }
 
 [[test]]
 name = "integration"
@@ -41,7 +43,7 @@ name = "tracing_hierarchy"
 required-features = ["test-utils"]
 
 [dev-dependencies]
-crypto.workspace = true
+crypto = { workspace = true, features = ["test-utils"] }
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true

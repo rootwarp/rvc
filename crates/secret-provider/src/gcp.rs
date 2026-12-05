@@ -44,7 +44,9 @@ impl GcpSecretProvider {
         Ok(Self::from_client(client, config))
     }
 
-    fn from_client(client: SecretManagerService, config: GcpSecretProviderConfig) -> Self {
+    /// A provider that uses `client`, for example a client made with
+    /// `SecretManagerService::from_stub`.
+    pub fn from_client(client: SecretManagerService, config: GcpSecretProviderConfig) -> Self {
         if config.prefix.is_empty() {
             warn!(
                 project_id = %config.project_id,
@@ -84,7 +86,7 @@ impl GcpSecretProvider {
             .payload
             .ok_or_else(|| SecretProviderError::Provider("empty payload".into()))?;
 
-        Ok(Zeroizing::new(payload.data.to_vec()))
+        Ok(into_zeroizing(payload.data))
     }
 
     async fn fetch_companion_password(
@@ -93,21 +95,12 @@ impl GcpSecretProvider {
     ) -> Result<Zeroizing<String>, SecretProviderError> {
         let password_id = format!("{secret_id}-password");
         let data = self.access_secret_payload(&password_id).await?;
-        let raw_bytes = data.to_vec();
-        let password = match String::from_utf8(raw_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                let mut bytes = e.into_bytes();
-                bytes.zeroize();
-                return Err(SecretProviderError::InvalidKeyMaterial(format!(
-                    "password secret {password_id} is not valid UTF-8"
-                )));
-            }
-        };
-        let result = Zeroizing::new(password.trim().to_string());
-        let mut password = password;
-        password.zeroize();
-        Ok(result)
+        let text = std::str::from_utf8(&data).map_err(|_| {
+            SecretProviderError::InvalidKeyMaterial(format!(
+                "password secret {password_id} is not valid UTF-8"
+            ))
+        })?;
+        Ok(Zeroizing::new(text.trim().to_owned()))
     }
 
     /// Warn once per id whose suffix is not a pubkey. The lock is dropped before
@@ -217,6 +210,23 @@ fn map_sdk_error(err: google_cloud_secretmanager_v1::Error, context: &str) -> Se
     SecretProviderError::Provider(format!("{err}"))
 }
 
+/// The bytes of a payload in a zeroized buffer.
+///
+/// A payload that no other handle shares is copied, and then its buffer,
+/// with the spare capacity, is zeroized before it drops. A shared payload
+/// is copied, and the client frees the shared buffer.
+fn into_zeroizing(data: bytes::Bytes) -> Zeroizing<Vec<u8>> {
+    match data.try_into_mut() {
+        Ok(mut unique) => {
+            let copy = Zeroizing::new(unique.to_vec());
+            unique.as_mut().zeroize();
+            unique.spare_capacity_mut().zeroize();
+            copy
+        }
+        Err(shared) => Zeroizing::new(shared.to_vec()),
+    }
+}
+
 #[async_trait]
 impl SecretProvider for GcpSecretProvider {
     fn name(&self) -> &str {
@@ -293,6 +303,16 @@ mod tests {
 
     use super::*;
     use crate::{KeySourceManager, SecretProvider};
+
+    #[test]
+    fn test_into_zeroizing_copies_a_unique_and_a_shared_payload() {
+        let unique = bytes::Bytes::from(b"unique-payload".to_vec());
+        assert_eq!(&into_zeroizing(unique)[..], b"unique-payload");
+
+        let shared = bytes::Bytes::from(b"shared-payload".to_vec());
+        let other = shared.clone();
+        assert_eq!(&into_zeroizing(shared)[..], &other[..]);
+    }
 
     #[test]
     fn test_extract_secret_id_full_path() {

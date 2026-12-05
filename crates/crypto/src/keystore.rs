@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -11,7 +10,7 @@ use tracing::warn;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::bls::{SecretKey, PUBLIC_KEY_BYTES_LEN};
 use super::error::KeystoreError;
@@ -135,7 +134,7 @@ impl EncryptionKdf {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Keystore {
     pub crypto: Crypto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,32 +142,33 @@ pub struct Keystore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pubkey: Option<String>,
     pub path: String,
+    #[zeroize(skip)]
     pub uuid: Uuid,
     pub version: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Crypto {
     pub kdf: KdfModule,
     pub checksum: ChecksumModule,
     pub cipher: CipherModule,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct KdfModule {
     pub function: String,
     pub params: KdfParams,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(untagged)]
 pub enum KdfParams {
     Scrypt(ScryptParams),
     Pbkdf2(Pbkdf2Params),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ScryptParams {
     pub dklen: u32,
     pub n: u32,
@@ -177,7 +177,7 @@ pub struct ScryptParams {
     pub salt: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Pbkdf2Params {
     pub dklen: u32,
     pub c: u32,
@@ -185,24 +185,24 @@ pub struct Pbkdf2Params {
     pub salt: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ChecksumModule {
     pub function: String,
     pub params: ChecksumParams,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ChecksumParams {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CipherModule {
     pub function: String,
     pub params: CipherParams,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CipherParams {
     pub iv: String,
 }
@@ -268,14 +268,21 @@ pub fn process_password(password: &str) -> Zeroizing<String> {
 }
 
 impl Keystore {
+    /// Parses and validates a keystore.
+    ///
+    /// The keystore types zeroize on drop, so a keystore that fails the
+    /// validation, and each part that a failed parse made, is zeroized.
     pub fn from_json(json: &str) -> Result<Self, KeystoreError> {
         let keystore: Keystore = serde_json::from_str(json)?;
         keystore.validate()?;
         Ok(keystore)
     }
 
+    /// Reads, parses and validates the keystore file at `path`. The text is
+    /// read with [`crate::read_password_file`], so it is only in zeroized
+    /// buffers.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, KeystoreError> {
-        let json = fs::read_to_string(path)?;
+        let json = crate::read_password_file(path, |text| text)?;
         Self::from_json(&json)
     }
 
@@ -346,24 +353,35 @@ impl Keystore {
     }
 
     fn decrypt_with(&self, password: &[u8]) -> Result<SecretKey, KeystoreError> {
-        let derived_key = Zeroizing::new(self.derive_key(password)?);
+        let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+        self.derive_key(password, &mut derived_key)?;
         let ciphertext = hex::decode(&self.crypto.cipher.message)?;
         self.verify_checksum(&derived_key, &ciphertext)?;
         let plaintext = Zeroizing::new(self.decrypt_ciphertext(&derived_key, &ciphertext)?);
         SecretKey::from_bytes(&plaintext).map_err(KeystoreError::from)
     }
 
-    fn derive_key(&self, password: &[u8]) -> Result<[u8; DERIVED_KEY_LEN], KeystoreError> {
+    /// Derives the key of `password` into `out`, which the caller keeps in a
+    /// zeroized buffer. No copy of the key is returned by value.
+    fn derive_key(
+        &self,
+        password: &[u8],
+        out: &mut [u8; DERIVED_KEY_LEN],
+    ) -> Result<(), KeystoreError> {
         #[cfg(test)]
         KDF_RUNS.with(|runs| runs.set(runs.get() + 1));
         match self.crypto.kdf.function.as_str() {
-            KDF_SCRYPT => self.derive_key_scrypt(password),
-            KDF_PBKDF2 => self.derive_key_pbkdf2(password),
+            KDF_SCRYPT => self.derive_key_scrypt(password, out),
+            KDF_PBKDF2 => self.derive_key_pbkdf2(password, out),
             other => Err(KeystoreError::UnsupportedKdf(other.to_string())),
         }
     }
 
-    fn derive_key_scrypt(&self, password: &[u8]) -> Result<[u8; DERIVED_KEY_LEN], KeystoreError> {
+    fn derive_key_scrypt(
+        &self,
+        password: &[u8],
+        out: &mut [u8; DERIVED_KEY_LEN],
+    ) -> Result<(), KeystoreError> {
         let params = match &self.crypto.kdf.params {
             KdfParams::Scrypt(p) => p,
             _ => {
@@ -411,14 +429,15 @@ impl Keystore {
         let scrypt_params = scrypt::Params::new(log_n, params.r, params.p, params.dklen as usize)
             .map_err(|e| KeystoreError::InvalidScryptParams(e.to_string()))?;
 
-        let mut derived_key = [0u8; DERIVED_KEY_LEN];
-        scrypt::scrypt(password, &salt, &scrypt_params, &mut derived_key)
-            .map_err(|e| KeystoreError::KeyDerivationFailed(e.to_string()))?;
-
-        Ok(derived_key)
+        scrypt::scrypt(password, &salt, &scrypt_params, out)
+            .map_err(|e| KeystoreError::KeyDerivationFailed(e.to_string()))
     }
 
-    fn derive_key_pbkdf2(&self, password: &[u8]) -> Result<[u8; DERIVED_KEY_LEN], KeystoreError> {
+    fn derive_key_pbkdf2(
+        &self,
+        password: &[u8],
+        out: &mut [u8; DERIVED_KEY_LEN],
+    ) -> Result<(), KeystoreError> {
         let params = match &self.crypto.kdf.params {
             KdfParams::Pbkdf2(p) => p,
             _ => {
@@ -449,11 +468,8 @@ impl Keystore {
         }
 
         let salt = hex::decode(&params.salt)?;
-        let mut derived_key = [0u8; DERIVED_KEY_LEN];
-
-        pbkdf2::pbkdf2_hmac::<Sha256>(password, &salt, params.c, &mut derived_key);
-
-        Ok(derived_key)
+        pbkdf2::pbkdf2_hmac::<Sha256>(password, &salt, params.c, out);
+        Ok(())
     }
 
     fn verify_checksum(
@@ -592,7 +608,8 @@ impl Keystore {
             version: KEYSTORE_VERSION,
         };
 
-        let derived_key = Zeroizing::new(keystore.derive_key(password.as_bytes())?);
+        let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+        keystore.derive_key(password.as_bytes(), &mut derived_key)?;
 
         // Gate 1: keystore encryption needs the raw SK bytes (kept in Zeroizing, never logged).
         #[allow(clippy::disallowed_methods)]
@@ -638,7 +655,7 @@ impl Keystore {
 
         #[cfg(not(unix))]
         {
-            fs::write(path, json)?;
+            std::fs::write(path, json)?;
         }
 
         Ok(())
@@ -649,6 +666,7 @@ impl Keystore {
 mod tests {
     #![allow(clippy::disallowed_methods)] // Gate 1: tests round-trip raw key bytes for assertions; not a logging surface
     use super::*;
+    use std::fs;
 
     // EIP-2335 official test vectors from https://eips.ethereum.org/EIPS/eip-2335
     // Password: 0x7465737470617373776f7264f09f9491 (UTF-8: test password with emoji)
@@ -962,15 +980,17 @@ mod tests {
     #[test]
     fn test_scrypt_key_derivation() {
         let keystore = Keystore::from_json(EIP2335_SCRYPT_TEST_VECTOR).expect("should parse");
-        let derived_key = keystore.derive_key(EIP2335_PASSWORD).expect("should derive key");
-        assert_eq!(derived_key.len(), 32);
+        let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+        keystore.derive_key(EIP2335_PASSWORD, &mut derived_key).expect("should derive key");
+        assert_ne!(*derived_key, [0u8; DERIVED_KEY_LEN]);
     }
 
     #[test]
     fn test_pbkdf2_key_derivation() {
         let keystore = Keystore::from_json(EIP2335_PBKDF2_TEST_VECTOR).expect("should parse");
-        let derived_key = keystore.derive_key(EIP2335_PASSWORD).expect("should derive key");
-        assert_eq!(derived_key.len(), 32);
+        let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+        keystore.derive_key(EIP2335_PASSWORD, &mut derived_key).expect("should derive key");
+        assert_ne!(*derived_key, [0u8; DERIVED_KEY_LEN]);
     }
 
     #[test]

@@ -372,7 +372,7 @@ mod tests {
             name: "mock".into(),
             keys: vec![(
                 secret_provider::SecretKeyEntry { id: "key".into(), pubkey_hex: None },
-                Ok(secret_provider::KeyMaterial::RawKey(zeroize::Zeroizing::new([1; 32]))),
+                Ok(secret_provider::KeyMaterial::raw_key(&[1; 32])),
             )],
             list_error: None,
         };

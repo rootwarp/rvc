@@ -7066,8 +7066,7 @@ mod tests {
             _id: &str,
         ) -> Result<secret_provider::KeyMaterial, secret_provider::SecretProviderError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            let key = zeroize::Zeroizing::new([CHILD_KEYS[1]; 32]);
-            Ok(secret_provider::KeyMaterial::RawKey(key))
+            Ok(secret_provider::KeyMaterial::raw_key(&[CHILD_KEYS[1]; 32]))
         }
     }
 

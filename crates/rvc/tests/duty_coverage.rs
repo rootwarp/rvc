@@ -1377,7 +1377,7 @@ impl secret_provider::SecretProvider for ListedKeyProvider {
             .find(|key| key.id == id)
             .ok_or_else(|| secret_provider::SecretProviderError::NotFound(id.to_string()))?;
         Ok(secret_provider::KeyMaterial::Keystore {
-            keystore_json: key.keystore_json.clone(),
+            keystore_json: zeroize::Zeroizing::new(key.keystore_json.clone()),
             password: zeroize::Zeroizing::new(PASSWORD.to_string()),
         })
     }

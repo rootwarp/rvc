@@ -61,7 +61,7 @@ pub use keystore::{
     kdf_working_set_bytes, process_password, EncryptionKdf, KdfParams, Keystore, Pbkdf2Params,
     ScryptParams, MAX_KDF_WORKING_SET_BYTES,
 };
-pub use password_file::{read_password_file, MAX_SECRET_FILE_BYTES};
+pub use password_file::{read_password_file, read_secret_from_file, MAX_SECRET_FILE_BYTES};
 pub use signer_trait::{LocalSigner, Signer};
 pub use signing::{compute_domain, compute_fork_data_root, compute_signing_root};
 pub use signing_root::{

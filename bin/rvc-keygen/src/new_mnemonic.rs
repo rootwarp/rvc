@@ -544,7 +544,7 @@ mod tests {
         generate_from_seed(seed.as_ref(), &base_args(dir.path()), &password).unwrap();
 
         let keystore = find_keystore(dir.path());
-        let keystore_pubkey = keystore.pubkey.unwrap();
+        let keystore_pubkey = keystore.pubkey.clone().unwrap();
 
         let deposits = read_deposit_json(dir.path());
         let deposit_pubkey = deposits[0]["pubkey"].as_str().unwrap();

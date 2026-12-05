@@ -442,10 +442,7 @@ mod tests {
         sk: &SecretKey,
     ) -> (SecretKeyEntry, Result<KeyMaterial, SecretProviderError>) {
         let bytes: [u8; 32] = sk.to_bytes();
-        (
-            SecretKeyEntry { id: id.to_string(), pubkey_hex: None },
-            Ok(KeyMaterial::RawKey(Zeroizing::new(bytes))),
-        )
+        (SecretKeyEntry { id: id.to_string(), pubkey_hex: None }, Ok(KeyMaterial::raw_key(&bytes)))
     }
 
     fn make_raw_key_entry_with_pubkey(
@@ -456,7 +453,7 @@ mod tests {
         let pubkey_hex = format!("0x{}", hex::encode(sk.public_key().to_bytes()));
         (
             SecretKeyEntry { id: id.to_string(), pubkey_hex: Some(pubkey_hex) },
-            Ok(KeyMaterial::RawKey(Zeroizing::new(bytes))),
+            Ok(KeyMaterial::raw_key(&bytes)),
         )
     }
 
@@ -516,7 +513,7 @@ mod tests {
             name: "test-provider".to_string(),
             keys: vec![(
                 SecretKeyEntry { id: "key-1".to_string(), pubkey_hex: Some(pubkey_hex) },
-                Ok(KeyMaterial::RawKey(Zeroizing::new(bytes))),
+                Ok(KeyMaterial::raw_key(&bytes)),
             )],
             list_error: None,
         };
@@ -801,7 +798,7 @@ mod tests {
             // Return a dummy key (won't be reached if timeout fires)
             let sk = crypto::SecretKey::generate();
             let bytes: [u8; 32] = sk.to_bytes();
-            Ok(KeyMaterial::RawKey(Zeroizing::new(bytes)))
+            Ok(KeyMaterial::raw_key(&bytes))
         }
     }
 
@@ -996,7 +993,7 @@ mod tests {
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 let sk = SecretKey::generate();
                 let bytes: [u8; 32] = sk.to_bytes();
-                Ok(KeyMaterial::RawKey(Zeroizing::new(bytes)))
+                Ok(KeyMaterial::raw_key(&bytes))
             }
         }
 
@@ -1324,7 +1321,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_decrypt_failure_is_skipped_and_retried_next_cycle() {
         let password = Zeroizing::new("not-logged-keystore-password".to_string());
-        let keystore_json = r#"{"crypto":"not-logged-keystore-value"}"#.to_string();
+        let keystore_json = Zeroizing::new(r#"{"crypto":"not-logged-keystore-value"}"#.to_string());
         let broken = KeyMaterial::Keystore {
             keystore_json: keystore_json.clone(),
             password: password.clone(),
@@ -1399,7 +1396,7 @@ mod tests {
             if n == 0 {
                 return Err(SecretProviderError::Provider("provider down".into()));
             }
-            Ok(KeyMaterial::RawKey(self.bytes.clone()))
+            Ok(KeyMaterial::raw_key(&self.bytes))
         }
     }
 
@@ -1445,7 +1442,7 @@ mod tests {
             if n == 0 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
-            Ok(KeyMaterial::RawKey(self.bytes.clone()))
+            Ok(KeyMaterial::raw_key(&self.bytes))
         }
     }
 
@@ -1491,7 +1488,7 @@ mod tests {
         async fn fetch_key(&self, _id: &str) -> Result<KeyMaterial, SecretProviderError> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
             let bytes = self.bytes.lock().clone();
-            Ok(KeyMaterial::RawKey(bytes))
+            Ok(KeyMaterial::raw_key(&bytes))
         }
     }
 
@@ -1541,7 +1538,7 @@ mod tests {
 
         async fn fetch_key(&self, _id: &str) -> Result<KeyMaterial, SecretProviderError> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
-            Ok(KeyMaterial::RawKey(self.listed.lock().1.clone()))
+            Ok(KeyMaterial::raw_key(&self.listed.lock().1))
         }
     }
 
@@ -1810,7 +1807,7 @@ mod tests {
 
         async fn fetch_key(&self, _id: &str) -> Result<KeyMaterial, SecretProviderError> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
-            Ok(KeyMaterial::RawKey(self.bytes.clone()))
+            Ok(KeyMaterial::raw_key(&self.bytes))
         }
     }
 
@@ -1881,7 +1878,7 @@ mod tests {
                 .find(|entry| entry.id == id)
                 .map(|entry| entry.bytes.clone())
                 .expect("listed id is fetchable");
-            Ok(KeyMaterial::RawKey(bytes))
+            Ok(KeyMaterial::raw_key(&bytes))
         }
     }
 
@@ -1956,7 +1953,7 @@ mod tests {
                 .find(|entry| entry.id == id)
                 .map(|entry| entry.bytes.clone())
                 .expect("listed id is fetchable");
-            Ok(KeyMaterial::RawKey(bytes))
+            Ok(KeyMaterial::raw_key(&bytes))
         }
     }
 
@@ -2184,9 +2181,9 @@ mod tests {
                 .iter()
                 .find(|entry| entry.id == id)
                 .map(|entry| match &entry.body {
-                    MixBody::Raw(bytes) => KeyMaterial::RawKey(bytes.clone()),
+                    MixBody::Raw(bytes) => KeyMaterial::raw_key(bytes),
                     MixBody::Broken => KeyMaterial::Keystore {
-                        keystore_json: "{".to_string(),
+                        keystore_json: Zeroizing::new("{".to_string()),
                         password: Zeroizing::new("mix-not-logged".to_string()),
                     },
                 })

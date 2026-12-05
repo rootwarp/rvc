@@ -1071,7 +1071,7 @@ fn remove_matching_keystore_files(
 #[cfg(unix)]
 enum Candidate {
     /// The text of a regular file, or of the file that an accepted link names.
-    Keystore(String),
+    Keystore(zeroize::Zeroizing<String>),
     /// A directory, a FIFO, or another entry that is not a regular file.
     NotFile,
     /// A link that [`DirHandle::open_link_inside`] does not follow.
@@ -1080,7 +1080,6 @@ enum Candidate {
 
 #[cfg(unix)]
 fn read_candidate(dir: &DirHandle, name: &std::ffi::OsStr) -> std::io::Result<Candidate> {
-    use std::io::Read;
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let file = match dir.open_at(name, flags, 0) {
         Err(e) if crate::dir_handle::refused_link(&e) => match dir.open_link_inside(name)? {
@@ -1092,8 +1091,7 @@ fn read_candidate(dir: &DirHandle, name: &std::ffi::OsStr) -> std::io::Result<Ca
     if !file.metadata()?.is_file() {
         return Ok(Candidate::NotFile);
     }
-    let mut content = String::new();
-    (&file).read_to_string(&mut content)?;
+    let content = crypto::read_secret_from_file(&file, |text| text)?;
     Ok(Candidate::Keystore(content))
 }
 
@@ -1271,18 +1269,26 @@ fn warn_unreadable_keystore(pubkey: &Pubkey, name: &str, error: &std::io::Error)
 /// Decode the EIP-2335 `pubkey` field to 48 bytes.
 ///
 /// Boot reads the file as a [`Keystore`], so this does it first: DELETE must
-/// find each file that boot can load. `serde_json::Value` refuses some of them,
-/// for example a file with deep JSON in an unknown field.
+/// find each file that boot can load. When that parse fails, the fallback
+/// reads only the `pubkey` field. Serde skips each other field and keeps no
+/// copy of the encrypted values.
 ///
 /// Accepts a bare hex string or a `0x` / `0X` prefix. Any other length or
 /// non-hex text is not a match.
-fn parsed_keystore_pubkey(content: &str) -> Option<Pubkey> {
+pub(super) fn parsed_keystore_pubkey(content: &str) -> Option<Pubkey> {
+    /// The `pubkey` field of a keystore document, and no other field.
+    #[derive(serde::Deserialize)]
+    struct PubkeyOnly {
+        pubkey: Option<String>,
+    }
+
     let pk_str = match Keystore::from_json(content) {
-        Ok(keystore) => keystore.pubkey?,
-        Err(_) => {
-            let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-            value.get("pubkey")?.as_str()?.to_string()
+        Ok(keystore) => keystore.pubkey.clone()?,
+        // A derived struct also reads a JSON array, so the text must be an object.
+        Err(_) if content.trim_start().starts_with('{') => {
+            serde_json::from_str::<PubkeyOnly>(content).ok()?.pubkey?
         }
+        Err(_) => return None,
     };
     let bare = pk_str.strip_prefix("0x").or_else(|| pk_str.strip_prefix("0X")).unwrap_or(&pk_str);
     if bare.len() != std::mem::size_of::<Pubkey>() * 2 {

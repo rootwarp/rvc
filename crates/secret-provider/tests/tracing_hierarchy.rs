@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 use crypto::{KeyManager, SecretKey};
 use rvc_secret_provider::{KeyMaterial, KeySourceManager, MockSecretProvider, SecretKeyEntry};
 use tracing_subscriber::layer::SubscriberExt;
-use zeroize::Zeroizing;
 
 fn make_raw_key_entry(
     id: &str,
@@ -11,10 +10,7 @@ fn make_raw_key_entry(
 ) -> (SecretKeyEntry, Result<KeyMaterial, rvc_secret_provider::SecretProviderError>) {
     #[allow(clippy::disallowed_methods)] // test-only comparison of key material already in scope
     let bytes: [u8; 32] = sk.to_bytes();
-    (
-        SecretKeyEntry { id: id.to_string(), pubkey_hex: None },
-        Ok(KeyMaterial::RawKey(Zeroizing::new(bytes))),
-    )
+    (SecretKeyEntry { id: id.to_string(), pubkey_hex: None }, Ok(KeyMaterial::raw_key(&bytes)))
 }
 
 type CapturedSpan = (String, Option<String>);
