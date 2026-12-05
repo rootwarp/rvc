@@ -56,6 +56,7 @@ use crypto::{PublicKey, Signature, Signer, SigningError};
 use doppelganger::SigningEnablement;
 use eth_types::{ForkName, Root};
 use observability::logging::TruncatedPubkey;
+use slashing::metrics::reconcile_outcome;
 use slashing::{
     CommittedReservation, PubkeyScopedDb, ReconcileOutcome, ReservationKind, SlashingDb,
     SlashingError,
@@ -679,8 +680,11 @@ impl SlashableSignSession {
     /// Ordering: `reserve` → hooks → SEC-1 policy re-resolution → doppelganger
     /// → start gate (the VC: admission, store gate, admission) → beacon admission
     /// → store refusal → sign → §5.3 table. A doppelganger or store refusal keeps
-    /// the reserved row. An admission refusal deletes the row this call inserted
-    /// (no backend has seen the root; a failed delete keeps it) and returns
+    /// the reserved row. An admission refusal reads doppelganger detection
+    /// again first: a detection that landed after the doppelganger check
+    /// gives that refusal. Otherwise it deletes the row this call inserted
+    /// (no backend has seen the root; a re-sign inserted no row, and a failed
+    /// delete keeps it) and returns
     /// [`SigningGateError::BeaconAdmissionRevoked`]. `on_tx_hold_ms` keeps the
     /// ARCH-5b window (reserve-start → sign-return, or → the admission
     /// refusal). The reserve-only series is observed at reserve return.
@@ -735,12 +739,7 @@ impl SlashableSignSession {
         // check: a sign that already passed `is_signing_enabled` still signs
         // when only the quiesce registry closed.
         if self.blocked_by_doppelganger() {
-            warn!(
-                pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
-                op = self.op_name,
-                "sign_slashable: blocked by doppelganger gate after reserve, before BLS"
-            );
-            return Err(SigningGateError::BlockedByDoppelganger);
+            return Err(self.doppelganger_refusal_after_reserve());
         }
 
         let admission = &self.admission;
@@ -749,12 +748,18 @@ impl SlashableSignSession {
         // The admission check before BLS, after the store read of the start gate (the VC).
         // No backend has seen the root, so the row this call inserted is deleted.
         if crate::admission_revoked_by(&self.admission, self.duty) {
-            let reconciled = self.reconcile_reservation(&reservation);
+            // A detection that landed after the doppelganger check above
+            // still wins here: keep the row, as that check does.
+            if self.blocked_by_doppelganger() {
+                return Err(self.doppelganger_refusal_after_reserve());
+            }
+            let reconcile =
+                reconcile_outcome_label(&self.reconcile_reservation_outcome(&reservation));
             self.hooks.on_tx_hold_ms(tx_start.elapsed().as_secs_f64() * 1000.0);
             warn!(
                 pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
                 op = self.op_name,
-                reconciled,
+                reconcile,
                 "reserve_then_sign: beacon node admission revoked after reserve, before BLS"
             );
             return Err(SigningGateError::BeaconAdmissionRevoked);
@@ -850,22 +855,37 @@ impl SlashableSignSession {
         }
     }
 
+    /// Doppelganger refusal after the reservation: one WARN, and the row stays.
+    fn doppelganger_refusal_after_reserve(&self) -> SigningGateError {
+        warn!(
+            pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
+            op = self.op_name,
+            "sign_slashable: blocked by doppelganger gate after reserve, before BLS"
+        );
+        SigningGateError::BlockedByDoppelganger
+    }
+
     /// `false` on Failed so a follow-up log cannot claim the row was removed.
     fn reconcile_reservation(&self, reservation: &CommittedReservation) -> bool {
+        !matches!(self.reconcile_reservation_outcome(reservation), ReconcileOutcome::Failed(_))
+    }
+
+    fn reconcile_reservation_outcome(
+        &self,
+        reservation: &CommittedReservation,
+    ) -> ReconcileOutcome {
         let scoped =
             PubkeyScopedDb::new(Arc::clone(&self.slashing_db), self.client_cn.clone(), self.gvr);
-        match scoped.reconcile_unsigned(reservation) {
-            ReconcileOutcome::Deleted | ReconcileOutcome::NotApplicable => true,
-            ReconcileOutcome::Failed(ref e) => {
-                error!(
-                    pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
-                    op = self.op_name,
-                    error = %e,
-                    "reserve_then_sign: compensating delete failed; reserved row retained (C1)"
-                );
-                false
-            }
+        let outcome = scoped.reconcile_unsigned(reservation);
+        if let ReconcileOutcome::Failed(ref e) = outcome {
+            error!(
+                pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
+                op = self.op_name,
+                error = %e,
+                "reserve_then_sign: compensating delete failed; reserved row retained (C1)"
+            );
         }
+        outcome
     }
 
     fn finish_reserve_timeout(
@@ -1153,13 +1173,16 @@ pub trait PreReserveBarrier: Send + Sync {
 ///    reservation and before the BLS call, then
 ///    [`SlashableSignSession::reserve_then_sign`] signs with timeout and
 ///    reconciles per policy. A doppelganger refusal after reserve leaves the
-///    committed row. An admission refusal deletes the row this call inserted
-///    (a failed delete keeps it).
+///    committed row, also when detection lands just before the admission
+///    refusal. An admission refusal deletes the row this call inserted, if
+///    any (a failed delete keeps it).
 ///
 /// # Errors
 ///
 /// Propagates [`SigningGateError`] variants from enablement, reserve, sign,
-/// reconcile, and join failures. Returns
+/// and join failures. A failed compensating delete is not an error of its
+/// own: `reconcile_unsigned` logs an ERROR and keeps the row, and the refusal
+/// or signing error that started the delete is returned. Returns
 /// [`SigningGateError::BeaconAdmissionRevoked`] when the admission check in
 /// step 2 or step 4 refuses. On success, records `hooks.on_success` with
 /// the full wall-clock duration of the operation.
@@ -1268,6 +1291,15 @@ pub fn take_block_reserve_intervals() -> Vec<(Instant, Instant)> {
 #[cfg(any(test, feature = "test-utils"))]
 pub fn clear_block_reserve_intervals() {
     BLOCK_RESERVE_INTERVALS.lock().clear();
+}
+
+/// The `rvc_slashing_reconcile_total` outcome label of `outcome`.
+fn reconcile_outcome_label(outcome: &ReconcileOutcome) -> &'static str {
+    match outcome {
+        ReconcileOutcome::Deleted => reconcile_outcome::DELETED,
+        ReconcileOutcome::NotApplicable => reconcile_outcome::NOT_APPLICABLE,
+        ReconcileOutcome::Failed(_) => reconcile_outcome::FAILED,
+    }
 }
 
 fn reservation_metric_kind(kind: ReservationKind) -> &'static str {
@@ -1450,6 +1482,8 @@ mod tests {
         safe: AtomicU64,
         blocked: AtomicU64,
         tx_hold: AtomicU64,
+        /// Each `on_tx_hold_ms` value, in call order.
+        tx_hold_ms: parking_lot::Mutex<Vec<f64>>,
         success: AtomicU64,
     }
     impl CountingHooks {
@@ -1458,6 +1492,7 @@ mod tests {
                 safe: AtomicU64::new(0),
                 blocked: AtomicU64::new(0),
                 tx_hold: AtomicU64::new(0),
+                tx_hold_ms: parking_lot::Mutex::new(Vec::new()),
                 success: AtomicU64::new(0),
             }
         }
@@ -1475,8 +1510,9 @@ mod tests {
         fn on_stage_blocked(&self) {
             self.blocked.fetch_add(1, Ordering::SeqCst);
         }
-        fn on_tx_hold_ms(&self, _ms: f64) {
+        fn on_tx_hold_ms(&self, ms: f64) {
             self.tx_hold.fetch_add(1, Ordering::SeqCst);
+            self.tx_hold_ms.lock().push(ms);
         }
         fn on_success(&self, _d: Duration) {
             self.success.fetch_add(1, Ordering::SeqCst);
@@ -2273,7 +2309,9 @@ mod tests {
     /// `sign_slashable` under `admission`, with a `ResolveUnderLock` closure
     /// that runs `after_reserve` on its second call. That call is the SEC-1
     /// re-resolve inside `reserve_then_sign`: after the reservation, before the
-    /// doppelganger and admission checks and BLS.
+    /// doppelganger and admission checks and BLS. Asserts for every caller
+    /// that the per-validator lock is held when the hook runs and free once
+    /// the sign returns.
     ///
     /// Deliberately not inside `require_beacon_admission_scope`: a capture
     /// that lost the scope to the blocking thread reads as open and signs.
@@ -2291,14 +2329,17 @@ mod tests {
         let calls = Arc::new(AtomicU64::new(0));
         let signer: Arc<dyn Signer> = Arc::new(CountingSigner { inner, calls: Arc::clone(&calls) });
         let hooks = Arc::new(CountingHooks::new());
-        let locks = ValidatorLockMap::new();
+        let locks = Arc::new(ValidatorLockMap::new());
         let resolves = Arc::new(AtomicU64::new(0));
         let rows_at_hook = Arc::new(AtomicU64::new(u64::MAX));
+        let lock_held_at_hook = Arc::new(AtomicBool::new(false));
         let (resolves_c, rows_c, db_c, pk_c) =
             (Arc::clone(&resolves), Arc::clone(&rows_at_hook), Arc::clone(&db), pubkey_hex.clone());
+        let (locks_c, held_c) = (Arc::clone(&locks), Arc::clone(&lock_held_at_hook));
         let resolve = move || {
             if resolves_c.fetch_add(1, Ordering::SeqCst) == 1 {
                 rows_c.store(slashing_rows(&db_c, &pk_c, kind) as u64, Ordering::SeqCst);
+                held_c.store(locks_c.get(&pubkey_bytes).try_lock().is_err(), Ordering::SeqCst);
                 after_reserve();
             }
             policy
@@ -2334,6 +2375,10 @@ mod tests {
             "{kind:?}: the hook must run after the reservation committed"
         );
         assert!(
+            lock_held_at_hook.load(Ordering::SeqCst),
+            "{kind:?}: the per-validator lock must be held when the after-reserve hook runs"
+        );
+        assert!(
             locks.get(&pubkey_bytes).try_lock().is_ok(),
             "{kind:?}: the per-validator lock must be free once the sign returns"
         );
@@ -2345,9 +2390,15 @@ mod tests {
         }
     }
 
+    /// Wall-clock floor that the after-reserve hook adds to the tx hold window.
+    /// A lower bound only: the test does not wait on it.
+    const HOOK_HOLD: Duration = Duration::from_millis(25);
+
     /// W4-S4b (766-1): a generation that moves after the reservation refuses
     /// before BLS and deletes the reserved row under either timeout policy:
-    /// no backend has seen the root.
+    /// no backend has seen the root. The per-validator lock is held at that
+    /// point, and the one tx hold value of the refusal covers the reservation
+    /// and the hook (ARCH-5b: reserve start to the refusal).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_core_admission_recheck_after_reserve_before_bls() {
         let cases = [
@@ -2367,6 +2418,7 @@ mod tests {
                 Arc::new(SlashingDb::open_in_memory().expect("db")),
                 move || {
                     if bump {
+                        std::thread::sleep(HOOK_HOLD);
                         moved.fetch_add(1, Ordering::Release);
                     }
                 },
@@ -2394,6 +2446,11 @@ mod tests {
                 run.result
             );
             assert_eq!(hooks, [1, 0, 1, 0], "{case}: hooks [safe, blocked, tx_hold, success]");
+            let held_ms = run.hooks.tx_hold_ms.lock().clone();
+            assert!(
+                held_ms.len() == 1 && held_ms[0] >= HOOK_HOLD.as_secs_f64() * 1000.0,
+                "{case}: the refusal's tx hold must span the hook ({HOOK_HOLD:?}): {held_ms:?}"
+            );
         }
     }
 
@@ -2432,36 +2489,40 @@ mod tests {
     }
 
     /// W4-S4b: the second of two attached generations moves after the
-    /// reservation of an attestation.
+    /// reservation of an attestation, under either timeout policy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_core_admission_recheck_after_reserve_for_an_attestation() {
-        let primary = Arc::new(AtomicU64::new(0));
-        let proposer = Arc::new(AtomicU64::new(7));
-        let moved = Arc::clone(&proposer);
-        let deleted_before = reconcile_count(tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED);
-        let run = sign_with_after_reserve_hook(
-            SlashableKind::Attestation { source_epoch: 8, target_epoch: 9 },
-            TimeoutPolicy::DiscardStagedRow,
-            crate::BeaconAdmission::new(0, primary).and_generation(7, proposer),
-            Arc::new(AlwaysEnabled),
-            Arc::new(SlashingDb::open_in_memory().expect("db")),
-            move || {
-                moved.fetch_add(1, Ordering::Release);
-            },
-        )
-        .await;
+        for policy in [TimeoutPolicy::DiscardStagedRow, TimeoutPolicy::RetainStagedRow] {
+            let primary = Arc::new(AtomicU64::new(0));
+            let proposer = Arc::new(AtomicU64::new(7));
+            let moved = Arc::clone(&proposer);
+            let deleted_before =
+                reconcile_count(tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED);
+            let run = sign_with_after_reserve_hook(
+                SlashableKind::Attestation { source_epoch: 8, target_epoch: 9 },
+                policy,
+                crate::BeaconAdmission::new(0, primary).and_generation(7, proposer),
+                Arc::new(AlwaysEnabled),
+                Arc::new(SlashingDb::open_in_memory().expect("db")),
+                move || {
+                    moved.fetch_add(1, Ordering::Release);
+                },
+            )
+            .await;
 
-        assert_eq!(run.bls_calls, 0, "BLS must not be reached");
-        assert_eq!(run.rows, 0, "the reserved attestation row must be deleted");
-        assert!(
-            reconcile_count(tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED) > deleted_before,
-            "rvc_slashing_reconcile_total{{kind=attestation,outcome=deleted}} must move"
-        );
-        assert!(
-            matches!(run.result, Err(SigningGateError::BeaconAdmissionRevoked)),
-            "expected BeaconAdmissionRevoked, got {:?}",
-            run.result
-        );
+            assert_eq!(run.bls_calls, 0, "{policy:?}: BLS must not be reached");
+            assert_eq!(run.rows, 0, "{policy:?}: the reserved attestation row must be deleted");
+            assert!(
+                reconcile_count(tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED)
+                    > deleted_before,
+                "{policy:?}: rvc_slashing_reconcile_total{{kind=attestation,outcome=deleted}} must move"
+            );
+            assert!(
+                matches!(run.result, Err(SigningGateError::BeaconAdmissionRevoked)),
+                "{policy:?}: expected BeaconAdmissionRevoked, got {:?}",
+                run.result
+            );
+        }
     }
 
     /// W4-S4b: detected and revoked after the reservation. Doppelganger is
@@ -2500,6 +2561,69 @@ mod tests {
         }
     }
 
+    /// Detection lands after the first `blocked_by_doppelganger` read: that
+    /// read returns `false` and sets the detection.
+    struct DetectsAfterFirstRead {
+        detected: AtomicBool,
+        reads: AtomicU64,
+    }
+    impl SigningEnablement for DetectsAfterFirstRead {
+        fn is_signing_enabled(&self, _pubkey: &PublicKey) -> bool {
+            !self.detected.load(Ordering::SeqCst)
+        }
+
+        fn voluntary_exit_only(&self) -> bool {
+            false
+        }
+
+        fn blocked_by_doppelganger(&self, _pubkey: &PublicKey) -> bool {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.detected.swap(true, Ordering::SeqCst)
+        }
+    }
+
+    /// #943 (RSA N4): detection lands after the doppelganger check that
+    /// follows the reservation, and before the admission check refuses. The
+    /// doppelganger refusal still wins: `BlockedByDoppelganger`, row kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn doppelganger_detected_after_its_check_still_wins_over_the_admission_refusal() {
+        for kind in [
+            SlashableKind::Block { slot: 58 },
+            SlashableKind::Attestation { source_epoch: 58, target_epoch: 59 },
+        ] {
+            let enablement = Arc::new(DetectsAfterFirstRead {
+                detected: AtomicBool::new(false),
+                reads: AtomicU64::new(0),
+            });
+            let generation = Arc::new(AtomicU64::new(0));
+            let moved = Arc::clone(&generation);
+            let run = sign_with_after_reserve_hook(
+                kind,
+                TimeoutPolicy::DiscardStagedRow,
+                crate::BeaconAdmission::new(0, generation),
+                Arc::clone(&enablement) as Arc<dyn SigningEnablement>,
+                Arc::new(SlashingDb::open_in_memory().expect("db")),
+                move || {
+                    moved.fetch_add(1, Ordering::Release);
+                },
+            )
+            .await;
+
+            assert_eq!(run.bls_calls, 0, "{kind:?}: BLS must not be reached");
+            assert!(
+                matches!(run.result, Err(SigningGateError::BlockedByDoppelganger)),
+                "{kind:?}: detection seen at the admission refusal must win; got {:?}",
+                run.result
+            );
+            assert_eq!(run.rows, 1, "{kind:?}: a doppelganger refusal keeps the reserved row");
+            assert_eq!(
+                enablement.reads.load(Ordering::SeqCst),
+                2,
+                "{kind:?}: the after-reserve check and the admission refusal each read detection"
+            );
+        }
+    }
+
     /// `fmt` output buffer for a thread-local subscriber.
     #[derive(Clone, Default)]
     struct LogBuf(Arc<parking_lot::Mutex<Vec<u8>>>);
@@ -2513,18 +2637,28 @@ mod tests {
         }
     }
 
-    /// W4-S4b: the after-reserve refusal logs one WARN with `reconciled` and
-    /// a truncated pubkey; `reconciled=false` when the delete fails. The
-    /// refusal returns before `block_on`, so the session runs on this thread
-    /// and a thread-local subscriber sees it.
+    /// W4-S4b: the after-reserve refusal logs one WARN with the outcome of
+    /// the compensating delete and a truncated pubkey. #943: an identical
+    /// re-sign deletes nothing, so the WARN says `not_applicable`, not that a
+    /// row was removed. The refusal returns before `block_on`, so the session
+    /// runs on this thread and a thread-local subscriber sees it.
     #[test]
     fn test_reserve_then_sign_admission_refusal_warns_once() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
         let _context = runtime.enter();
-        for (case, delete_fails) in [("row deleted", false), ("delete fails", true)] {
+        let cases = [
+            ("row deleted", false, false, reconcile_outcome::DELETED, 0),
+            ("delete fails", true, false, reconcile_outcome::FAILED, 1),
+            ("identical re-sign", false, true, reconcile_outcome::NOT_APPLICABLE, 1),
+        ];
+        for (case, delete_fails, resign, outcome, rows_after) in cases {
             let (pubkey, signer) = make_local(SecretKey::generate());
             let pubkey_hex = hex::encode(pubkey.to_bytes());
             let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
+            if resign {
+                db.reserve_block(&pubkey_hex, 57, Some(hex::encode([0x78; 32])), &GVR)
+                    .expect("earlier sign");
+            }
             let mut session = session_for_reserve(
                 signer,
                 &pubkey,
@@ -2560,17 +2694,17 @@ mod tests {
                 "{case}: expected BeaconAdmissionRevoked, got {result:?}"
             );
             let rows = db.get_blocks(&pubkey_hex).expect("rows").len();
-            assert_eq!(rows, usize::from(delete_fails), "{case}: block rows after the refusal");
+            assert_eq!(rows, rows_after, "{case}: block rows after the refusal");
             let text = String::from_utf8(logs.0.lock().clone()).expect("utf8 log");
             let warns: Vec<&str> = text
                 .lines()
                 .filter(|l| l.contains("beacon node admission revoked after reserve, before BLS"))
                 .collect();
             assert_eq!(warns.len(), 1, "{case}: one refusal line: {text}");
-            let reconciled = format!("reconciled={}", !delete_fails);
+            let field = format!("reconcile=\"{outcome}\"");
             assert!(
-                warns[0].contains("WARN") && warns[0].contains(&reconciled),
-                "{case}: expected {reconciled}: {}",
+                warns[0].contains("WARN") && warns[0].contains(&field),
+                "{case}: expected {field}: {}",
                 warns[0]
             );
             assert_eq!(

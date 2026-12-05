@@ -457,6 +457,52 @@ fn test_reconcile_failure_reports_failed_and_retains_the_row() {
     );
 }
 
+/// X3 (#943): the targeted delete has no GVR term, so a copy of the reserved
+/// row under another GVR (the unique index is per GVR) matches it too. Two
+/// matches exceed the cap of 1: the delete rolls back, both rows stay, and
+/// the outcome is `Failed`, never `Deleted`.
+#[test]
+fn test_reconcile_refuses_a_delete_that_matches_two_rows_and_keeps_both() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("slashing.db");
+    let db = SlashingDb::open(&path).expect("open");
+    let reservation = db.reserve_block(PUBKEY, 7, Some("0xtwin".into()), GVR).expect("reserve");
+    assert!(reservation.inserted);
+    let other = rusqlite::Connection::open(&path).expect("second connection");
+    let copied = other
+        .execute(
+            "INSERT INTO blocks (client_cn, pubkey, slot, signing_root, genesis_validators_root)
+             SELECT client_cn, pubkey, slot, signing_root, 'other-gvr' FROM blocks",
+            [],
+        )
+        .expect("copy the reserved row under another GVR");
+    assert_eq!(copied, 1);
+    let rows = || -> i64 {
+        other.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get(0)).expect("count")
+    };
+    assert_eq!(rows(), 2);
+    let failed_before = RVC_SLASHING_RECONCILE_TOTAL
+        .with_label_values(&[tx_hold_kind::BLOCK, reconcile_outcome::FAILED])
+        .get();
+
+    match db.reconcile_unsigned(&reservation) {
+        ReconcileOutcome::Failed(SlashingError::ReconcileFailed(msg)) => {
+            assert!(msg.contains("affected 2 rows (cap is 1)"), "got: {msg}");
+        }
+        other => panic!("expected Failed(ReconcileFailed) over the cap, got: {other:?}"),
+    }
+    assert_eq!(rows(), 2, "a delete over the cap must roll back and keep both rows");
+    assert!(
+        RVC_SLASHING_RECONCILE_TOTAL
+            .with_label_values(&[tx_hold_kind::BLOCK, reconcile_outcome::FAILED])
+            .get()
+            > failed_before,
+        "rvc_slashing_reconcile_total{{kind=block,outcome=failed}} must move"
+    );
+    db.reserve_block(PUBKEY, 8, Some("0xnext".into()), GVR)
+        .expect("the rollback leaves the connection ready for the next write");
+}
+
 // ── ARCH-5g: PubkeyScopedDb::reserve_* + reconcile_unsigned ───────────────────
 
 const R1_HEX: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";

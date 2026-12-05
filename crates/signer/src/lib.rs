@@ -473,9 +473,11 @@ struct VcSlashable {
 ///
 /// Every duty-signing method consults [`SigningEnablement::is_signing_enabled`]
 /// **before** the slashing stage (or, for non-slashable duties, before the BLS
-/// sign).  A closed gate returns [`SignerError::BlockedByDoppelganger`] with no
-/// slashing-DB row written.  The default enablement is fail-closed (unknown /
-/// un-wired keys are refused).  Wire a real implementation (e.g.
+/// sign).  A closed gate at that point returns
+/// [`SignerError::BlockedByDoppelganger`] with no slashing-DB row written; a
+/// detection after the reservation also returns it and keeps the reserved row.
+/// The default enablement is fail-closed (unknown / un-wired keys are
+/// refused).  Wire a real implementation (e.g.
 /// `ForwardWindowMachine` in SEC-2b) via [`SignerService::with_enablement`].
 ///
 /// Slashable paths (`sign_block` / `sign_attestation`) delegate to
