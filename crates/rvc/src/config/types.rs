@@ -1279,7 +1279,7 @@ impl Config {
             return Err(ConfigError::PasswordFileNotFound(password_file.clone()));
         }
 
-        let content = fs::read_to_string(password_file).map_err(|e| {
+        let content = crypto::read_password_file(password_file, |text| text).map_err(|e| {
             ConfigError::PasswordReadError(format!("failed to read password file: {}", e))
         })?;
 

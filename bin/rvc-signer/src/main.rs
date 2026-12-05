@@ -630,13 +630,13 @@ async fn shutdown_signal() {
 #[cfg(feature = "dvt")]
 fn run_split_key(args: SplitKeyCliArgs) -> Result<(), Box<dyn std::error::Error>> {
     use signer_server::commands::split_key::{execute, SplitKeyArgs};
+    use signer_server::config::read_password_file;
     use zeroize::Zeroizing;
 
     let password = if let Some(ref pw) = args.password {
         Zeroizing::new(pw.clone())
     } else if let Some(ref file) = args.password_file {
-        let content = std::fs::read_to_string(file)?;
-        Zeroizing::new(content.trim_end_matches('\n').to_string())
+        read_password_file(file)?
     } else {
         Zeroizing::new(String::new())
     };
@@ -644,8 +644,7 @@ fn run_split_key(args: SplitKeyCliArgs) -> Result<(), Box<dyn std::error::Error>
     let output_password = if let Some(ref pw) = args.output_password {
         Zeroizing::new(pw.clone())
     } else if let Some(ref file) = args.output_password_file {
-        let content = std::fs::read_to_string(file)?;
-        Zeroizing::new(content.trim_end_matches('\n').to_string())
+        read_password_file(file)?
     } else {
         Zeroizing::new(String::new())
     };

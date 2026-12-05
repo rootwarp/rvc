@@ -68,11 +68,8 @@ pub fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
 }
 
 fn read_password_text(path: &Path) -> Result<Zeroizing<String>> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read password file: {}", path.display()))?;
-
-    let password = content.trim_end_matches('\n').trim_end_matches('\r');
-    Ok(Zeroizing::new(password.to_string()))
+    crypto::read_password_file(path, |text| text.trim_end_matches('\n').trim_end_matches('\r'))
+        .with_context(|| format!("Failed to read password file: {}", path.display()))
 }
 
 /// Validates the minimum length of the password the keystore is encrypted

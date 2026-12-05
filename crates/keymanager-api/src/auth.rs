@@ -57,8 +57,7 @@ pub fn write_token_file(path: &std::path::Path, token: &str) -> Result<(), AuthE
 }
 
 pub fn read_token_file(path: &std::path::Path) -> Result<Zeroizing<String>, AuthError> {
-    let contents = Zeroizing::new(std::fs::read_to_string(path)?);
-    let token = Zeroizing::new(contents.trim().to_string());
+    let token = crypto::read_password_file(path, str::trim)?;
     validate_token(&token)?;
     Ok(token)
 }
@@ -357,6 +356,18 @@ mod tests {
         let metadata = std::fs::metadata(&path).unwrap();
         let mode = metadata.permissions().mode() & 0o777;
         assert_eq!(mode, 0o400);
+    }
+
+    #[test]
+    fn test_read_token_file_trims_whitespace_at_both_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api-token.txt");
+        let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        std::fs::write(&path, format!(" \t{token}\r\n")).unwrap();
+
+        let read_back = read_token_file(&path);
+
+        assert_eq!(read_back.map(|t| t.to_string()).map_err(|e| e.to_string()), Ok(token.into()));
     }
 
     #[test]
