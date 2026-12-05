@@ -30,9 +30,9 @@ use timing::{DeadlineBps, DeadlineSchedule, SystemSlotClock};
 
 use secret_provider::SecretProvider;
 
-use super::error::{parse_error, ConfigError};
+use super::error::{classified_error, ConfigError};
 use super::types::{redact_url, redact_urls, Config};
-use validator_store::{validators_file_de_error, ValidatorStore, ValidatorStoreError};
+use validator_store::{ValidatorStore, ValidatorStoreError};
 
 #[cfg(test)]
 type AfterLoadHook = Box<dyn FnOnce(&mut Result<KeyManager, crypto::KeyManagerError>)>;
@@ -56,20 +56,15 @@ fn run_after_load_hook(
 
 /// Map a validators-file failure onto [`ConfigError`].
 ///
-/// [`ValidatorStoreError::TomlParse`] is re-parsed from `raw` and passed
-/// through [`parse_error`], so boot names the file and drops the source line.
-/// A zero row fee recipient becomes [`ConfigError::ZeroValidatorFeeRecipient`]
-/// with the row pubkey and the path. Every other store error stays
-/// [`ConfigError::ValidatorStoreError`] and is prefixed with the path.
-fn validator_store_config_error(err: ValidatorStoreError, raw: &str, path: &Path) -> ConfigError {
+/// [`ValidatorStoreError::TomlParse`] goes through [`classified_error`], so
+/// boot names the file and the line, and the error is the result of the read
+/// that failed. A zero row fee recipient becomes
+/// [`ConfigError::ZeroValidatorFeeRecipient`] with the row pubkey and the path.
+/// Every other store error stays [`ConfigError::ValidatorStoreError`] and is
+/// prefixed with the path.
+fn validator_store_config_error(err: ValidatorStoreError, path: &Path) -> ConfigError {
     match err {
-        ValidatorStoreError::TomlParse(_) => match validators_file_de_error(raw) {
-            Err(de) => parse_error(&de, Some(raw), Some(path)),
-            Ok(()) => ConfigError::ValidatorStoreError(format!(
-                "{}: validators file changed while loading",
-                path.display()
-            )),
-        },
+        ValidatorStoreError::TomlParse(classified) => classified_error(classified, path),
         ValidatorStoreError::ZeroValidatorFeeRecipient { pubkey } => {
             ConfigError::ZeroValidatorFeeRecipient { pubkey, file: path.to_path_buf() }
         }
@@ -530,11 +525,10 @@ fn open_doppelganger_holds(
     pubkey_map: &PubkeyMap,
     now_unix: u64,
 ) -> Result<HashSet<[u8; 48]>, String> {
-    // `load_from_config` returns a sanitized [`ValidatorStoreError`]. `%err`
-    // below is that Display: it names an unknown key and does not quote the
-    // source line. A parse failure still fails closed (`force_all`). A zero
-    // row fee recipient also fails closed here. Boot then refuses the file in
-    // `build_validator_store`.
+    // No [`ValidatorStoreError`] Display quotes the source line, a toml value,
+    // or a builder URL. `%err` below is that Display. A parse failure still
+    // fails closed (`force_all`). A zero row fee recipient also fails closed
+    // here. Boot then refuses the file in `build_validator_store`.
     let store = ValidatorStore::load_from_config(path).map_err(|e| e.to_string())?;
     let mut open = HashSet::new();
     for pubkey in pubkey_map.read().keys() {
@@ -1273,7 +1267,7 @@ impl ServiceBuilder {
                     return Err(ConfigError::EmptyValidatorsConfig);
                 }
                 ValidatorStore::load_from_config(path)
-                    .map_err(|e| validator_store_config_error(e, &raw, path))?
+                    .map_err(|e| validator_store_config_error(e, path))?
             }
             None => ValidatorStore::new([0u8; 20], 30_000_000),
         };
@@ -3445,39 +3439,44 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                ConfigError::UnknownKey { key, file: Some(path) }
+                ConfigError::UnknownKey { key, file: Some(path), line: Some(6) }
                     if key == "enable" && path == &config_path
             ),
             "{err:?}"
         );
-        let display = err.to_string();
-        assert!(display.contains("enable"), "{display}");
-        assert!(display.contains(&config_path.display().to_string()), "{display}");
+        assert_eq!(
+            err.to_string(),
+            format!("unknown key `enable` in {} at line 6", config_path.display())
+        );
     }
 
-    /// A file that parses on the second read is "changed while loading".
-    ///
-    /// The first read is a `ValidatorStoreError::TomlParse`. `raw` is valid,
-    /// so boot does not classify that first error.
+    /// Boot maps the parse result of the store's own read. It does not read or
+    /// parse the file again, so the error describes the bytes that failed.
     #[test]
-    fn validators_file_changed_while_loading_names_the_path() {
+    fn the_boot_error_is_the_parse_result_of_the_store_read() {
         let path = Path::new("/var/lib/rvc/validators.toml");
-        let valid = "[defaults]\nfee_recipient = \"0x0000000000000000000000000000000000000001\"\n";
-        let err = validator_store_config_error(
+        let classified = |unknown_key: Option<&str>| {
             ValidatorStoreError::TomlParse(validator_store::ClassifiedToml {
-                unknown_key: Some("enable".to_string()),
-                line: Some(4),
-                column: Some(1),
-                kind: validator_store::ParseKind::Other,
-            }),
-            valid,
-            path,
+                unknown_key: unknown_key.map(str::to_string),
+                line: Some(9),
+                column: Some(3),
+                kind: validator_store::ParseKind::InvalidType { expected: "u64".into() },
+            })
+        };
+        let err = validator_store_config_error(classified(Some("beta")), path);
+        assert!(
+            matches!(
+                &err,
+                ConfigError::UnknownKey { key, file: Some(file), line: Some(9) }
+                    if key == "beta" && file == path
+            ),
+            "{err:?}"
         );
-        let shown = err.to_string();
+        let err = validator_store_config_error(classified(None), path);
         assert_eq!(
-            shown,
+            err.to_string(),
             format!(
-                "validator store error: {}: validators file changed while loading",
+                "failed to parse {}: invalid type: expected u64 at line 9, column 3",
                 path.display()
             )
         );

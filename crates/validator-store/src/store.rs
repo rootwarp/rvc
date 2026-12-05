@@ -10,13 +10,14 @@ use tracing::{debug, error, info, trace, warn};
 use crate::block_selection::BlockSelectionMode;
 use crate::config::{DefaultUpdate, ValidatorConfig, ValidatorConfigUpdate};
 use crate::error::{classify_document_error, ValidatorStoreError};
+use crate::table_only;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TomlConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "table_only::optional")]
     defaults: Option<TomlDefaults>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "table_only::rows")]
     validators: Vec<TomlValidator>,
 }
 
@@ -105,34 +106,36 @@ fn missing_validators_config() -> ValidatorStoreError {
 /// and `beacon::v4_wire::MAX_BUILDER_URL_SIZE`.
 const MAX_BUILDER_URL_SIZE: usize = 2048;
 
-/// Reject a builder URL that is not `http`/`https` with a host, naming the value.
+/// Why a builder URL is refused: not `http`/`https` with a host, or too long.
 ///
-/// Empty lists are validated by skipping this helper (no URLs to check).
-/// Keep in lock-step with `rvc-config` `[builder]` validation.
-pub fn validate_builder_url(raw: &str) -> Result<(), ValidatorStoreError> {
+/// The reason does not contain the value: a builder URL can hold a credential.
+/// The accept rules are the same as `rvc-config` `[builder]` validation.
+fn builder_url_problem(raw: &str) -> Option<String> {
     if raw.len() > MAX_BUILDER_URL_SIZE {
-        return Err(ValidatorStoreError::Config(format!(
-            "builder URL exceeds {MAX_BUILDER_URL_SIZE} bytes: {raw:?}"
-        )));
+        return Some(format!("builder URL exceeds {MAX_BUILDER_URL_SIZE} bytes"));
     }
-    let parsed = url::Url::parse(raw)
-        .map_err(|_| ValidatorStoreError::Config(format!("malformed builder URL: {raw:?}")))?;
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return Some("malformed builder URL".to_string());
+    };
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(ValidatorStoreError::Config(format!(
-            "builder URL must start with http:// or https://: {raw:?}"
-        )));
+        return Some("builder URL must start with http:// or https://".to_string());
     }
     if parsed.host_str().is_none() {
-        return Err(ValidatorStoreError::Config(format!("malformed builder URL: {raw:?}")));
+        return Some("malformed builder URL".to_string());
     }
-    Ok(())
+    None
 }
 
+/// `builders[i]: <reason>` for the first refused URL of the list.
+fn builder_urls_problem(urls: &[String]) -> Option<String> {
+    urls.iter().enumerate().find_map(|(index, raw)| {
+        builder_url_problem(raw).map(|reason| format!("builders[{index}]: {reason}"))
+    })
+}
+
+/// Check each URL. The error names the list index of the first bad URL.
 fn validate_builder_urls(urls: &[String]) -> Result<(), ValidatorStoreError> {
-    for raw in urls {
-        validate_builder_url(raw)?;
-    }
-    Ok(())
+    builder_urls_problem(urls).map_or(Ok(()), |problem| Err(ValidatorStoreError::Config(problem)))
 }
 
 /// Parse TOML validator config content into defaults and per-validator entries.
@@ -165,8 +168,13 @@ fn parse_config(
     }
 
     let mut validators = Vec::with_capacity(toml_config.validators.len());
+    let mut seen = HashSet::with_capacity(toml_config.validators.len());
     for v in &toml_config.validators {
-        validators.push(parse_validator(v)?);
+        let config = parse_validator(v)?;
+        if !seen.insert(config.pubkey) {
+            return Err(ValidatorStoreError::DuplicateValidator { pubkey: config.pubkey });
+        }
+        validators.push(config);
     }
 
     Ok((ValidatorDefaults { fee_recipient, gas_limit, graffiti }, validators))
@@ -1294,14 +1302,6 @@ impl ValidatorStore {
     }
 }
 
-/// Deserialize `content` as a validators file and return only the toml error.
-///
-/// Callers classify it with [`classify_document_error`] or `parse_error` and
-/// drop it. Storing it in `Display`, `Debug`, or `source` quotes the source line.
-pub fn validators_file_de_error(content: &str) -> Result<(), toml::de::Error> {
-    toml::from_str::<TomlConfig>(content).map(|_| ())
-}
-
 /// Publish `parsed` under the caller's `save_lock` and state write guard.
 ///
 /// Absent pubkeys keep their overlay. An in-file pubkey keeps a field only
@@ -1423,8 +1423,11 @@ fn parse_validator(v: &TomlValidator) -> Result<ValidatorConfig, ValidatorStoreE
         builders: v.builders.clone(),
         min_bid: v.min_bid,
     };
-    if let Some(urls) = config.builders.as_deref() {
-        validate_builder_urls(urls)?;
+    if let Some(problem) = config.builders.as_deref().and_then(builder_urls_problem) {
+        return Err(ValidatorStoreError::Config(format!(
+            "validator 0x{}: {problem}",
+            hex::encode(config.pubkey)
+        )));
     }
     ensure_config_toml_bounds(&config)?;
     Ok(config)
@@ -2481,20 +2484,22 @@ mod tests {
     }
 
     #[test]
-    fn test_builders_file_url_is_rejected_naming_the_value() {
+    fn test_builders_file_url_is_rejected_without_the_value() {
         let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
         let err = store
             .set_global_builders(vec!["file:///tmp/builder".to_string()])
             .expect_err("file:// rejected");
         let msg = err.to_string();
-        assert!(msg.contains("file:///tmp/builder"), "{msg}");
+        assert!(msg.contains("builders[0]: builder URL must start with http"), "{msg}");
+        assert!(!msg.contains("/tmp/builder"), "{msg}");
         assert!(store.builders(&test_pubkey(1)).is_empty());
 
         let pk = test_pubkey(1);
         let mut config = ValidatorConfig::new(pk);
         config.builders = Some(vec!["file:///etc/passwd".to_string()]);
         let err = store.add_validator(config).expect_err("file:// add rejected");
-        assert!(err.to_string().contains("file:///etc/passwd"), "{err}");
+        assert!(err.to_string().contains("must start with http"), "{err}");
+        assert!(!err.to_string().contains("/etc/passwd"), "{err}");
         assert!(!store.has_validator(&pk));
 
         store.add_validator(ValidatorConfig::new(pk)).unwrap();
@@ -2507,22 +2512,25 @@ mod tests {
                 },
             )
             .expect_err("file:// update rejected");
-        assert!(err.to_string().contains("file://evil"), "{err}");
+        assert!(err.to_string().contains("must start with http"), "{err}");
+        assert!(!err.to_string().contains("evil"), "{err}");
         assert!(store.builders(&pk).is_empty());
     }
 
     #[test]
-    fn test_builders_malformed_url_is_rejected_naming_the_value() {
+    fn test_builders_malformed_url_is_rejected_without_the_value() {
         let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
         let err =
             store.set_global_builders(vec!["not a url".to_string()]).expect_err("malformed URL");
-        assert!(err.to_string().contains("not a url"), "{err}");
+        assert!(err.to_string().contains("builders[0]: malformed builder URL"), "{err}");
+        assert!(!err.to_string().contains("not a url"), "{err}");
 
         let pk = test_pubkey(1);
         let mut config = ValidatorConfig::new(pk);
         config.builders = Some(vec!["not a url".to_string()]);
         let err = store.add_validator(config).expect_err("malformed add");
-        assert!(err.to_string().contains("not a url"), "{err}");
+        assert!(err.to_string().contains("malformed builder URL"), "{err}");
+        assert!(!err.to_string().contains("not a url"), "{err}");
         assert!(!store.has_validator(&pk));
     }
 
@@ -2560,7 +2568,7 @@ builders = []
     }
 
     #[test]
-    fn test_builders_toml_file_url_is_rejected_naming_the_value() {
+    fn test_builders_toml_file_url_is_rejected_without_the_value() {
         let pubkey_hex = format!("0x{}", hex::encode([1u8; 48]));
         let toml_content = format!(
             r#"
@@ -2582,7 +2590,8 @@ builders = ["file:///tmp/builder"]
             Ok(_) => panic!("file:// toml"),
         };
         let msg = err.to_string();
-        assert!(msg.contains("file:///tmp/builder"), "{msg}");
+        assert!(msg.contains("builders[0]: builder URL must start with http"), "{msg}");
+        assert!(!msg.contains("/tmp/builder"), "{msg}");
     }
 
     #[test]
@@ -4760,7 +4769,8 @@ builder_boost_factor = 175
 
     /// `reload_config` holds `save_lock` after the parse and at the apply.
     /// Removing the guard, or dropping it between the two probes, makes
-    /// `try_lock` succeed and this test fail.
+    /// `try_lock` succeed and this test fail. Taking `state` before
+    /// `save_lock` (the reverse lock order) makes `try_write` fail.
     #[test]
     fn test_reload_holds_save_lock_across_parse_and_apply() {
         let pk = test_pubkey(1);
@@ -4775,23 +4785,33 @@ builder_boost_factor = 175
         let probe = |hook: &'static std::thread::LocalKey<super::ReloadHookSlot>| {
             let hooked = std::sync::Arc::clone(&store);
             let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let state_free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = std::sync::Arc::clone(&held);
+            let free = std::sync::Arc::clone(&state_free);
             hook.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     flag.store(
                         hooked.save_lock.try_lock().is_none(),
                         std::sync::atomic::Ordering::SeqCst,
                     );
+                    free.store(
+                        hooked.state.try_write().is_some(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                 }));
             });
-            held
+            (held, state_free)
         };
-        let after_parse = probe(&super::RELOAD_AFTER_PARSE_HOOK);
-        let at_apply = probe(&super::RELOAD_AFTER_APPLY_HOOK);
+        let (after_parse, state_free) = probe(&super::RELOAD_AFTER_PARSE_HOOK);
+        let (at_apply, _) = probe(&super::RELOAD_AFTER_APPLY_HOOK);
         store.reload_config().unwrap();
         assert!(
             after_parse.load(std::sync::atomic::Ordering::SeqCst),
             "reload must hold save_lock after the parse"
+        );
+        assert!(
+            state_free.load(std::sync::atomic::Ordering::SeqCst),
+            "reload must take save_lock before state"
         );
         assert!(
             at_apply.load(std::sync::atomic::Ordering::SeqCst),
@@ -5065,7 +5085,8 @@ builder_boost_factor = 175
                 },
             )
             .unwrap_err();
-        assert!(err.to_string().contains("file://evil"), "{err}");
+        assert!(err.to_string().contains("must start with http"), "{err}");
+        assert!(!err.to_string().contains("evil"), "{err}");
     }
 
     /// Import must not be visible to readers until the validators file write
@@ -6397,11 +6418,11 @@ builder_boost_factor = 175
         assert!(!store.state.read().url_owned.contains_key(&pk));
     }
 
-    /// The last row of a repeated pubkey decides ownership. A baseline row
-    /// followed by an edited row leaves no overlay; the reverse order keeps
-    /// the field under the row's current generation.
+    /// A reload of a file that repeats a pubkey is refused before the apply,
+    /// in both row orders. The URL overlay, its generation, and the live value
+    /// stay as they were, and a release still restores the baseline.
     #[test]
-    fn a_reload_with_a_repeated_pubkey_keeps_only_the_last_rows_ownership() {
+    fn a_reload_with_a_repeated_pubkey_is_refused_and_keeps_the_overlay() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("validators.toml");
         let pk = test_pubkey(1);
@@ -6415,7 +6436,7 @@ builder_boost_factor = 175
                 hex::encode(fee),
             )
         };
-        let claimed = || {
+        for (first, last) in [(baseline, edited), (edited, baseline)] {
             std::fs::write(
                 &path,
                 format!("{}\n{}", fee_defaults(test_fee_recipient(1)), row(baseline)),
@@ -6432,33 +6453,22 @@ builder_boost_factor = 175
                 )
                 .unwrap();
             store.save_config().unwrap();
-            store
-        };
-        let reloaded = |first: [u8; 20], last: [u8; 20]| {
-            let store = claimed();
+            let generation = store.validator_generation(&pk).unwrap();
             std::fs::write(
                 &path,
                 format!("{}\n{}{}", fee_defaults(test_fee_recipient(1)), row(first), row(last)),
             )
             .unwrap();
-            store.reload_config().unwrap();
-            store
-        };
-
-        let store = reloaded(baseline, edited);
-        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(edited));
-        assert!(!store.state.read().url_owned.contains_key(&pk));
-        store.release_remote_proposer(&pk);
-        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(edited));
-
-        let store = reloaded(edited, baseline);
-        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(remote));
-        assert_eq!(
-            store.state.read().url_owned[&pk].generation,
-            store.validator_generation(&pk).unwrap(),
-        );
-        store.release_remote_proposer(&pk);
-        assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(baseline));
+            assert!(matches!(
+                store.reload_config(),
+                Err(ValidatorStoreError::DuplicateValidator { pubkey }) if pubkey == pk
+            ));
+            assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(remote));
+            assert_eq!(store.validator_generation(&pk), Some(generation));
+            assert_eq!(store.state.read().url_owned[&pk].generation, generation);
+            store.release_remote_proposer(&pk);
+            assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(baseline));
+        }
     }
 
     /// An equal in-memory write drops URL ownership, so omission keeps it.
@@ -7028,6 +7038,25 @@ builder_boost_factor = 175
         assert!(!store.is_signing_enabled(&pk));
     }
 
+    /// The error of an unknown key names its line at load and at reload.
+    #[test]
+    fn an_unknown_key_error_names_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let defaults = fee_defaults(test_fee_recipient(1));
+        std::fs::write(&path, &defaults).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        let body = format!(
+            "{defaults}\n[[validators]]\npubkey = \"0x{}\"\nenable = false\n",
+            hex::encode(test_pubkey(1)),
+        );
+        std::fs::write(&path, body).unwrap();
+        let err = must_err(ValidatorStore::load_from_config(&path));
+        assert_eq!(err.to_string(), "unknown key `enable` at line 6");
+        let err = must_err(store.reload_config());
+        assert_eq!(err.to_string(), "unknown key `enable` at line 6");
+    }
+
     /// A typo inside `[defaults]` and a misspelled table are refused by name.
     #[test]
     fn unknown_defaults_and_top_level_keys_are_rejected() {
@@ -7074,6 +7103,184 @@ builder_boost_factor = 175
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `[defaults]` and a `[[validators]]` row written as a positional array skip
+    /// `deny_unknown_fields`, so load and reload refuse them. Inline tables still load.
+    #[test]
+    fn positional_arrays_are_refused_for_defaults_and_rows() {
+        let _clear = ClearHooks;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let fee = format!("0x{}", hex::encode(test_fee_recipient(1)));
+        let pk = format!("0x{}", hex::encode(test_pubkey(1)));
+        let row =
+            format!("[\"{pk}\", \"{fee}\", 1, true, 1, \"\", true, 1, \"max-profit\", [], 0]");
+        for (label, body, line) in [
+            ("defaults", format!("defaults = [\"{fee}\", 30000000, \"\"]\n"), 1),
+            (
+                "defaults with an extra table",
+                format!("defaults = [\"{fee}\", 30000000, \"\", {{ fee_recipent = \"x\" }}]\n"),
+                1,
+            ),
+            ("row", format!("validators = [{row}]\n\n[defaults]\nfee_recipient = \"{fee}\"\n"), 1),
+        ] {
+            std::fs::write(&path, &body).unwrap();
+            let err = must_err(ValidatorStore::load_from_config(&path));
+            match &err {
+                ValidatorStoreError::TomlParse(parsed) => {
+                    assert_eq!(
+                        parsed.kind,
+                        crate::error::ParseKind::InvalidType { expected: "a table".into() },
+                        "{label}"
+                    );
+                    assert_eq!(parsed.line, Some(line), "{label}");
+                }
+                other => panic!("{label}: {other:?}"),
+            }
+        }
+
+        std::fs::write(&path, format!("[defaults]\nfee_recipient = \"{fee}\"\n")).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        let fired = reload_hook_flag();
+        std::fs::write(
+            &path,
+            format!("validators = [{row}]\n\n[defaults]\nfee_recipient = \"{fee}\"\n"),
+        )
+        .unwrap();
+        assert!(matches!(store.reload_config(), Err(ValidatorStoreError::TomlParse(_))));
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst), "hook ran on a refused reload");
+        assert!(store.get_config(&test_pubkey(1)).is_none());
+
+        std::fs::write(
+            &path,
+            format!(
+                "defaults = {{ fee_recipient = \"{fee}\" }}\nvalidators = [{{ pubkey = \"{pk}\", enabled = false }}]\n"
+            ),
+        )
+        .unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        assert_eq!(store.default_fee_recipient(), test_fee_recipient(1));
+        assert!(store.get_config(&test_pubkey(1)).is_some());
+        assert!(!store.is_signing_enabled(&test_pubkey(1)));
+    }
+
+    /// A builder URL can hold a credential. Its error names the reason and the
+    /// list index, never the URL, at load and in the setter.
+    #[test]
+    fn builder_url_errors_do_not_contain_the_url() {
+        let long = format!("https://alice:SECRET@host/{}", "a".repeat(MAX_BUILDER_URL_SIZE));
+        for (bad, reason) in [
+            (long.as_str(), "builder URL exceeds 2048 bytes"),
+            ("relay.example/SECRET", "malformed builder URL"),
+            ("ftp://alice:SECRET@host", "builder URL must start with http:// or https://"),
+        ] {
+            let urls = vec!["https://relay.example".to_string(), bad.to_string()];
+            let err = must_err(validate_builder_urls(&urls)).to_string();
+            assert_eq!(err, format!("config error: builders[1]: {reason}"));
+
+            let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+            let err = must_err(store.set_global_builders(urls)).to_string();
+            assert!(!err.contains("SECRET"), "{err}");
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("validators.toml");
+            let defaults = fee_defaults(test_fee_recipient(1));
+            let rows = format!(
+                "{defaults}\n[[validators]]\npubkey = \"0x{}\"\n\n[[validators]]\npubkey = \"0x{}\"\nbuilders = [\"https://relay.example\", \"{bad}\"]\n",
+                hex::encode(test_pubkey(1)),
+                hex::encode(test_pubkey(2)),
+            );
+            let expected = format!(
+                "config error: validator 0x{}: builders[1]: {reason}",
+                hex::encode(test_pubkey(2))
+            );
+            std::fs::write(&path, &defaults).unwrap();
+            let store = ValidatorStore::load_from_config(&path).unwrap();
+            std::fs::write(&path, &rows).unwrap();
+            let err = must_err(ValidatorStore::load_from_config(&path));
+            assert_eq!(err.to_string(), expected);
+            assert!(!format!("{err:?}").contains("SECRET"), "{err:?}");
+            let err = must_err(store.reload_config());
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    /// The file takes only the kebab-case spelling of `block_selection_mode`.
+    #[test]
+    fn block_selection_mode_in_the_file_is_kebab_case_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let body = |mode: &str| {
+            format!(
+                "{}\n[[validators]]\npubkey = \"0x{}\"\nblock_selection_mode = \"{mode}\"\n",
+                fee_defaults(test_fee_recipient(1)),
+                hex::encode(test_pubkey(1)),
+            )
+        };
+        for mode in ["executiononly", "execution_only", "ExecutionOnly"] {
+            std::fs::write(&path, body(mode)).unwrap();
+            let err = must_err(ValidatorStore::load_from_config(&path));
+            assert!(
+                matches!(
+                    &err,
+                    ValidatorStoreError::TomlParse(parsed)
+                        if matches!(parsed.kind, crate::error::ParseKind::UnknownVariant { .. })
+                ),
+                "{mode}: {err:?}"
+            );
+        }
+        std::fs::write(&path, body("execution-only")).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        assert_eq!(
+            store.effective_block_selection_mode(&test_pubkey(1)),
+            BlockSelectionMode::ExecutionOnly
+        );
+    }
+
+    /// A second row for one pubkey could enable a key that an earlier row
+    /// disables. Load and reload refuse the file and name the pubkey.
+    #[test]
+    fn a_repeated_pubkey_row_is_refused() {
+        let _clear = ClearHooks;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        let pk = test_pubkey(1);
+        let row = |pubkey: [u8; 48], enabled: bool| {
+            format!(
+                "\n[[validators]]\npubkey = \"0x{}\"\nenabled = {enabled}\n",
+                hex::encode(pubkey)
+            )
+        };
+        let defaults = fee_defaults(test_fee_recipient(1));
+        let repeated =
+            format!("{defaults}{}{}{}", row(pk, false), row(test_pubkey(2), true), row(pk, true));
+
+        std::fs::write(&path, &repeated).unwrap();
+        let err = must_err(ValidatorStore::load_from_config(&path));
+        assert!(
+            matches!(&err, ValidatorStoreError::DuplicateValidator { pubkey } if *pubkey == pk),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "validator 0x{} has more than one [[validators]] row; keep one row for each pubkey",
+                hex::encode(pk)
+            )
+        );
+
+        std::fs::write(&path, format!("{defaults}{}", row(pk, false))).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        let fired = reload_hook_flag();
+        std::fs::write(&path, &repeated).unwrap();
+        assert!(matches!(
+            store.reload_config(),
+            Err(ValidatorStoreError::DuplicateValidator { pubkey }) if pubkey == pk
+        ));
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst), "hook ran on a refused reload");
+        assert!(!store.is_signing_enabled(&pk));
+        assert!(store.get_config(&test_pubkey(2)).is_none());
     }
 
     /// An unknown key on reload adds nothing and leaves ownership untouched.

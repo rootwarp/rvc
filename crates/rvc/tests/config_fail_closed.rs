@@ -101,7 +101,7 @@ fn removed_gcp_keys_name_their_replacement() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "gcp_project_id" && p == file.path()
         ),
         "nested gcp_project_id is an unknown key, got {err:?}"
@@ -114,7 +114,7 @@ fn unknown_slashing_key_names_key_and_file() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "slashing_db" && p == file.path()
         ),
         "{err:?}"
@@ -130,7 +130,7 @@ fn top_level_typo_names_key_and_file() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "beacon_ulr" && p == file.path()
         ),
         "{err:?}"
@@ -146,7 +146,7 @@ fn unknown_key_inside_beacon_table_is_rejected() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "not_a_beacon_key" && p == file.path()
         ),
         "{err:?}"
@@ -160,7 +160,7 @@ fn unknown_key_inside_server_table_is_rejected() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "not_a_server_key" && p == file.path()
         ),
         "{err:?}"
@@ -181,7 +181,7 @@ fn security_tables_reject_unknown_keys_at_load() {
         assert!(
             matches!(
                 &err,
-                ConfigError::UnknownKey { key, file: Some(p) }
+                ConfigError::UnknownKey { key, file: Some(p), .. }
                     if key == "not_a_key" && p == file.path()
             ),
             "{doc}: {err:?}"
@@ -204,7 +204,7 @@ fn config_load_errors_are_typed_and_carry_the_file() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "slashing_db" && p == file.path()
         ),
         "{err:?}"
@@ -214,7 +214,7 @@ fn config_load_errors_are_typed_and_carry_the_file() {
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "beacon_ulr" && p == file.path()
         ),
         "{err:?}"
@@ -365,7 +365,7 @@ fn a_non_table_network_does_not_echo_the_value() {
 fn unknown_key_display_escapes_controls_and_caps_length() {
     let raw = format!("\n\u{1b}[31m{}", "A".repeat(80));
     assert!(raw.chars().count() > 64);
-    let err = ConfigError::UnknownKey { key: raw, file: None };
+    let err = ConfigError::UnknownKey { key: raw, file: None, line: None };
     let (display, debug, chained) = renderings(err);
     assert!(!display.contains('\n'), "{display:?}");
     assert!(!display.contains('\r'), "{display:?}");
@@ -469,7 +469,7 @@ rolez = ["proposal"]
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "rolez" && p == file.path()
         ),
         "{err:?}"
@@ -485,7 +485,7 @@ role = ["proposal"]
     assert!(
         matches!(
             &err,
-            ConfigError::UnknownKey { key, file: Some(p) }
+            ConfigError::UnknownKey { key, file: Some(p), .. }
                 if key == "role" && p == file.path()
         ),
         "{err:?}"
@@ -543,7 +543,7 @@ fn unknown_key_with_a_backtick_is_named_whole() {
         assert!(
             matches!(
                 &err,
-                ConfigError::UnknownKey { key, file: Some(p) } if key == expected && p == file.path()
+                ConfigError::UnknownKey { key, file: Some(p), .. } if key == expected && p == file.path()
             ),
             "{expected}: {err:?}"
         );
@@ -869,7 +869,8 @@ fn validators_unknown_key_display_escapes_controls_and_caps_length() {
         assert!(
             matches!(
                 &err,
-                ConfigError::UnknownKey { key, file: Some(p) } if key == &raw && p == file.path()
+                ConfigError::UnknownKey { key, file: Some(p), .. }
+                    if *key == raw.chars().take(64).collect::<String>() && p == file.path()
             ),
             "{label}: {err:?}"
         );

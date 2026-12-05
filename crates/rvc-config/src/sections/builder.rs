@@ -34,7 +34,7 @@ impl BuilderSettings {
 
     /// Reject a malformed builder URL, naming the offending value.
     ///
-    /// Same http/https+host rules as `validator_store::validate_builder_url`.
+    /// Same http/https+host rules as the builder URL check of `validator-store`.
     pub fn validate(&self) -> Result<(), ConfigError> {
         for raw in &self.builders {
             validate_builder_url(raw)?;

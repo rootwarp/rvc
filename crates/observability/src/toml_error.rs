@@ -12,6 +12,9 @@ use std::ops::Range;
 /// or a terminal escape, and cannot grow the line without bound.
 const KEY_DISPLAY_MAX_CHARS: usize = 64;
 
+/// Display cap for the escaped text of a document [`ParseKind::Syntax`].
+const MESSAGE_DISPLAY_MAX_CHARS: usize = 256;
+
 /// Fixed text for a serde message [`ParseKind::from_serde_message`] does not
 /// recognise. The raw message is dropped, so a credential in it cannot render.
 pub const UNRECOGNIZED_PARSE: &str = "unrecognized config parse error";
@@ -22,8 +25,8 @@ pub const UNRECOGNIZED_PARSE: &str = "unrecognized config parse error";
 /// for `config.toml`; the validators file uses the same classifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseKind {
-    /// Toml's `message()` only, with C0 controls escaped. The source snippet
-    /// is not included.
+    /// Toml's `message()` only, escaped and capped by [`escape_controls`]. The
+    /// source snippet is not included.
     Syntax(String),
     /// Serde `invalid type`, keeping the static `expected` tail.
     InvalidType { expected: String },
@@ -33,7 +36,8 @@ pub enum ParseKind {
     UnknownVariant { expected: String },
     /// Serde `missing field`.
     MissingField(String),
-    /// Toml/serde duplicate key. Empty when the message names no key.
+    /// Toml/serde duplicate key, cut to 64 characters. Empty when the message
+    /// names no key.
     DuplicateKey(String),
     /// Serde `invalid length`. The length and the value are not stored.
     InvalidLength,
@@ -82,12 +86,14 @@ enum DeOrigin {
 
 /// A toml deserialize failure with the value and the source line removed.
 ///
-/// `unknown_key` is set only for serde's `unknown field` message. Display
-/// escapes and caps that name. Debug keeps the raw name inside the `String`
-/// debug form, which escapes controls; it does not include a source snippet.
+/// `unknown_key` is set only for serde's `unknown field` message. It holds the
+/// first 64 characters of the name. Display escapes and caps that name. Debug
+/// keeps the raw name inside the `String` debug form, which escapes controls;
+/// it does not include a source snippet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassifiedToml {
-    /// Key from `unknown field \`name\``. `None` for every other failure.
+    /// Key from `unknown field \`name\``, cut to 64 characters. `None` for
+    /// every other failure.
     pub unknown_key: Option<String>,
     /// 1-based row from `err.span()` over the file text. Absent when toml has no span.
     pub line: Option<usize>,
@@ -132,7 +138,12 @@ fn classify_toml(
     origin: DeOrigin,
 ) -> ClassifiedToml {
     if let Some(key) = unknown_field_key(message) {
-        return ClassifiedToml { unknown_key: Some(key), line, column, kind: ParseKind::Other };
+        return ClassifiedToml {
+            unknown_key: Some(capped_name(&key)),
+            line,
+            column,
+            kind: ParseKind::Other,
+        };
     }
     if message.trim_start().starts_with("unknown field") {
         return ClassifiedToml { unknown_key: None, line, column, kind: ParseKind::Other };
@@ -198,7 +209,8 @@ fn classify_serde_message(message: &str) -> Option<ParseKind> {
         });
     }
     if message.starts_with("duplicate key") {
-        return Some(ParseKind::DuplicateKey(backtick_payload(message).unwrap_or_default()));
+        let name = backtick_payload(message).unwrap_or_default();
+        return Some(ParseKind::DuplicateKey(capped_name(&name)));
     }
     if message.starts_with("invalid length") {
         return Some(ParseKind::InvalidLength);
@@ -280,43 +292,63 @@ fn offset_to_line_column(content: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// Escape C0 controls so a document `Syntax` message cannot split a log line.
+/// Escape controls so a document `Syntax` message cannot split a log line, and
+/// cap the escaped form at 256 characters.
 ///
-/// Unlike [`escape_key`], this does not cap the length: the sentence after the
-/// controls is the diagnostic.
+/// The sentence after the controls is the diagnostic, so the cap is larger
+/// than the cap of [`escape_key`].
 pub fn escape_controls(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    escape_capped(text, MESSAGE_DISPLAY_MAX_CHARS)
 }
 
-/// Escape C0 controls in a key name and cap the escaped form at 64 characters.
+/// Escape controls in a key name and cap the escaped form at 64 characters.
 pub fn escape_key(key: &str) -> String {
+    escape_capped(key, KEY_DISPLAY_MAX_CHARS)
+}
+
+/// Escape each character that [`needs_escape`] names. An escape is never cut:
+/// the text stops before the first piece that does not fit in `max_chars`.
+fn escape_capped(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    for ch in key.chars() {
+    let mut count = 0usize;
+    for ch in text.chars() {
         let piece = match ch {
             '\n' => "\\n".to_string(),
             '\r' => "\\r".to_string(),
             '\t' => "\\t".to_string(),
-            c if c.is_control() => format!("\\u{{{:x}}}", u32::from(c)),
+            c if needs_escape(c) => format!("\\u{{{:x}}}", u32::from(c)),
             c => c.to_string(),
         };
-        if out.chars().count() + piece.chars().count() > KEY_DISPLAY_MAX_CHARS {
+        let len = piece.chars().count();
+        if count + len > max_chars {
             break;
         }
+        count += len;
         out.push_str(&piece);
     }
     out
+}
+
+/// C0 and C1 controls and DEL, the line and paragraph separators, and the bidi
+/// controls. Each one can end a log line, start a terminal escape, or reorder
+/// the text that an operator sees.
+fn needs_escape(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}' | '\u{2029}'
+                | '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// The first `KEY_DISPLAY_MAX_CHARS` characters of a name from a message.
+/// Display shows no more than that, so Debug does not hold more either.
+fn capped_name(name: &str) -> String {
+    name.chars().take(KEY_DISPLAY_MAX_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -346,6 +378,44 @@ mod tests {
         assert_eq!(document.kind, ParseKind::Syntax("broken header\\nSECRET".into()));
         assert_eq!(document.to_string(), "broken header\\nSECRET");
         assert_eq!(classify_data_message(message).to_string(), UNRECOGNIZED_PARSE);
+    }
+
+    /// C1 controls (U+009B CSI, U+0085 NEL), the line and paragraph separators,
+    /// and the bidi controls are escaped like the C0 controls.
+    #[test]
+    fn c1_separator_and_bidi_characters_are_escaped() {
+        for ch in [
+            '\u{9b}', '\u{85}', '\u{2028}', '\u{2029}', '\u{61c}', '\u{200e}', '\u{200f}',
+            '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            let escaped = format!("a\\u{{{:x}}}b", u32::from(ch));
+            let text = format!("a{ch}b");
+            assert_eq!(escape_key(&text), escaped, "{:x}", u32::from(ch));
+            assert_eq!(escape_controls(&text), escaped, "{:x}", u32::from(ch));
+        }
+        assert_eq!(escape_key("a\u{202d}\u{2067}b"), "a\\u{202d}\\u{2067}b");
+        assert_eq!(escape_key("añ€b"), "añ€b");
+    }
+
+    /// The stored key, the stored duplicate key, and the syntax text are capped,
+    /// so Debug is bounded too.
+    #[test]
+    fn stored_names_and_syntax_text_are_capped() {
+        let long = "k".repeat(500);
+        let unknown = classify_data_message(&format!("unknown field `{long}`, expected `b`"));
+        assert_eq!(unknown.unknown_key.as_deref(), Some("k".repeat(64).as_str()));
+        assert!(format!("{unknown:?}").len() < 200, "{unknown:?}");
+
+        let duplicate = classify_data_message(&format!("duplicate key `{long}` in table"));
+        assert_eq!(duplicate.kind, ParseKind::DuplicateKey("k".repeat(64)));
+
+        let syntax = classify_document_message(&format!("broken {long}"), None, None);
+        let ParseKind::Syntax(text) = &syntax.kind else { panic!("{syntax:?}") };
+        assert_eq!(text.chars().count(), 256, "{text}");
+        assert!(format!("{syntax:?}").len() < 400, "{syntax:?}");
+
+        let escaped = escape_controls(&"\n".repeat(300));
+        assert_eq!(escaped, "\\n".repeat(128));
     }
 
     #[test]

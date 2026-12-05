@@ -92,13 +92,17 @@ There is no `block_selection_mode` key under `[defaults]`. The CLI flag `--block
 | `graffiti` | string | no | inherits `[defaults].graffiti` | Same truncation behavior as above. |
 | `enabled` | bool | no | `true` | Master per-validator signing gate — `false` blocks all attesting/proposing for this key. Unknown pubkeys (not listed here and not loaded from a keystore) are treated as `enabled = false` (fail-closed). |
 | `doppelganger_hold_until` | integer | no | none | Unix-second deadline. The store writes it only for a doppelganger import hold, beside `enabled = false`. An operator or slashing disable leaves it unset, so boot does not re-enable that row. |
-| `block_selection_mode` | string | no | the global default set by `--block-selection-mode` or the top-level TOML key `block_selection_mode` (`max-profit` when both are unset) | One of `max-profit`, `execution-only`, `builder-always`, `builder-only` (kebab-case; no-hyphen spellings like `executiononly` also parse). A per-validator value wins over that global default. See below. |
+| `block_selection_mode` | string | no | the global default set by `--block-selection-mode` or the top-level TOML key `block_selection_mode` (`max-profit` when both are unset) | One of `max-profit`, `execution-only`, `builder-always`, `builder-only`. Only these kebab-case spellings parse: `executiononly` or `execution_only` fails the file. A per-validator value wins over that global default. See below. |
 | `builders` | array of strings | no | none | Per-validator Gloas builder URLs. Omitted falls through to the store global, then an empty list. Each URL must be `http` or `https` with a host, at most 2048 bytes. The store writes this key. |
 | `min_bid` | integer | no | none | Per-validator minimum bid in Gwei. Omitted falls through to the store global, then `0`. A value above `i64::MAX` is rejected. The store writes this key. |
 
 **Malformed entries fail the whole file:** an invalid hex string/length in any `fee_recipient` or `pubkey` (defaults or per-validator) makes `load_from_config` return an error and the process refuses to start — there's no partial/best-effort loading of a broken file.
 
-**Unknown keys fail closed.** A key that is not in the tables above, including `enable = false` (the field is `enabled`), fails startup. The error names the key and the validators file. The same rejection applies inside `[defaults]` and to a misspelled table such as `[default]`. A file the store itself writes uses only these keys and reloads.
+**One row for each pubkey.** Two `[[validators]]` rows with the same `pubkey` fail startup and reload. The error names the pubkey. Before this rule, the last row won, so a later row could enable a key that an earlier row disabled.
+
+**Builder URL errors do not contain the URL.** A URL can hold a credential. The error names the row pubkey, the list index, and the reason, for example `validator 0x<pubkey>: builders[1]: malformed builder URL`.
+
+**Unknown keys fail closed.** A key that is not in the tables above, including `enable = false` (the field is `enabled`), fails startup. The error names the key, the validators file, and the line. The same rejection applies inside `[defaults]` and to a misspelled table such as `[default]`. A file the store itself writes uses only these keys and reloads. `[defaults]` and each `[[validators]]` row must be a table (a header table or an inline table). A positional array, such as `defaults = ["0x…", 30000000, ""]`, has no keys, so the key check cannot see it. Startup and reload refuse it with `invalid type: expected a table`.
 
 ### `block_selection_mode` values
 

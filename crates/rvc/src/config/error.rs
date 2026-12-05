@@ -91,14 +91,22 @@ pub enum ConfigError {
 
     /// A key that is not a field of any config table.
     ///
-    /// `key` is the name serde reported. Display escapes control characters and
-    /// caps the name at 64 characters; Debug keeps the raw name.
-    #[error("unknown key `{}`{}", escape_key(.key.as_str()), file_location(.file.as_ref()))]
+    /// `key` is the name serde reported, cut to 64 characters. Display escapes
+    /// control characters and caps the name at 64 characters; Debug keeps the
+    /// raw name.
+    #[error(
+        "unknown key `{}`{}{}",
+        escape_key(.key.as_str()),
+        file_location(.file.as_ref()),
+        line_location(.line)
+    )]
     UnknownKey {
         /// Key name from serde's `unknown field` message.
         key: String,
         /// Config file, when the error came from a path-bearing load.
         file: Option<PathBuf>,
+        /// 1-based row of the key. Absent when toml has no span.
+        line: Option<usize>,
     },
 
     /// A key removed in this release. `replacement` names what to write instead.
@@ -246,13 +254,18 @@ pub(crate) fn parse_data_error(err: &toml::de::Error, path: Option<String>) -> C
     classified_to_config(classify_data_error(err), None, path)
 }
 
+/// Map a classified validators-file error. `file` is the validators file.
+pub(crate) fn classified_error(classified: ClassifiedToml, file: &Path) -> ConfigError {
+    classified_to_config(classified, Some(file.to_path_buf()), None)
+}
+
 fn classified_to_config(
     classified: ClassifiedToml,
     file: Option<PathBuf>,
     path: Option<String>,
 ) -> ConfigError {
     if let Some(key) = classified.unknown_key {
-        return ConfigError::UnknownKey { key, file };
+        return ConfigError::UnknownKey { key, file, line: classified.line };
     }
     ConfigError::Parse {
         file,
@@ -271,6 +284,13 @@ fn pubkey_hex(pubkey: &[u8; 48]) -> String {
 fn file_location(file: Option<&PathBuf>) -> String {
     match file {
         Some(path) => format!(" in {}", path.display()),
+        None => String::new(),
+    }
+}
+
+fn line_location(line: &Option<usize>) -> String {
+    match line {
+        Some(line) => format!(" at line {line}"),
         None => String::new(),
     }
 }

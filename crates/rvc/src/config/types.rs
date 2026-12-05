@@ -893,7 +893,7 @@ fn removed_secret_provider_key(map: &toml::Table) -> Option<(&'static str, &'sta
 fn attach_config_file(err: ConfigError, path: &Path) -> ConfigError {
     let file = Some(path.to_path_buf());
     match err {
-        ConfigError::UnknownKey { key, .. } => ConfigError::UnknownKey { key, file },
+        ConfigError::UnknownKey { key, line, .. } => ConfigError::UnknownKey { key, file, line },
         ConfigError::RemovedKey { key, replacement, .. } => {
             ConfigError::RemovedKey { key, replacement, file }
         }
@@ -5441,7 +5441,7 @@ builders = ["not a url"]
         let value: toml::Value = toml::from_str("x = 1").expect("x = 1 is valid TOML");
         let err = Config::from_toml_value(value).expect_err("unknown key");
         assert!(
-            matches!(err, ConfigError::UnknownKey { ref key, file: None } if key == "x"),
+            matches!(err, ConfigError::UnknownKey { ref key, file: None, .. } if key == "x"),
             "{err:?}"
         );
         let msg = err.to_string();

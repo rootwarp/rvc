@@ -34,8 +34,9 @@ pub enum ValidatorStoreError {
     /// A validators-file parse failure.
     ///
     /// The toml error is not stored, so Display, Debug, and `source` cannot
-    /// quote the source line or the unexpected value.
-    #[error("{0}")]
+    /// quote the source line or the unexpected value. Display adds the line
+    /// of an unknown key, which [`ClassifiedToml`] does not show.
+    #[error("{}{}", .0, unknown_key_line(.0))]
     TomlParse(ClassifiedToml),
     #[error("config error: {0}")]
     Config(String),
@@ -71,6 +72,27 @@ pub enum ValidatorStoreError {
         /// Pubkey of the `[[validators]]` row.
         pubkey: [u8; 48],
     },
+    /// Two `[[validators]]` rows have the same pubkey.
+    ///
+    /// Load and reload both refuse the file: a later row could enable a key
+    /// that an earlier row disables.
+    #[error(
+        "validator {} has more than one [[validators]] row; keep one row for each pubkey",
+        pubkey_hex(.pubkey)
+    )]
+    DuplicateValidator {
+        /// Pubkey of the repeated rows.
+        pubkey: [u8; 48],
+    },
+}
+
+/// ` at line N` for an unknown key with a line. Empty for every other error:
+/// [`ClassifiedToml`] Display already shows their line and column.
+fn unknown_key_line(classified: &ClassifiedToml) -> String {
+    match (&classified.unknown_key, classified.line) {
+        (Some(_), Some(line)) => format!(" at line {line}"),
+        _ => String::new(),
+    }
 }
 
 /// Full `0x` hex of a validator pubkey, as the validators file writes it.
