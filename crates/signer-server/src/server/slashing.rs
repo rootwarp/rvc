@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::ResolvedConfig;
 use crate::error::ServerError;
@@ -106,6 +106,12 @@ pub(crate) fn open_slashing_db(
                     db_path.display()
                 )));
             }
+            pin_chain(&db, resolved.genesis_validators_root.as_ref()).map_err(|e| {
+                ServerError::slashing_db(format!(
+                    "slashing DB at {} cannot be used for the configured chain: {e}",
+                    db_path.display()
+                ))
+            })?;
             db.set_gloas_fork_epoch(slashing_cfg.gloas_fork_epoch);
             db.set_group_commit(
                 ::slashing::GroupCommitConfig::try_from_knobs(
@@ -120,6 +126,22 @@ pub(crate) fn open_slashing_db(
         };
 
     Ok(slashing_db_opt)
+}
+
+/// Pin the database to the chain that the operator named. A request never pins it.
+fn pin_chain(
+    db: &::slashing::SlashingDb,
+    root: Option<&eth_types::Root>,
+) -> Result<(), ::slashing::SlashingError> {
+    match root {
+        Some(root) => db.pin_genesis_validators_root(root)?,
+        None if db.genesis_validators_root()?.is_none() => warn!(
+            "No chain is configured, so this signer accepts requests for every chain. \
+             Set --genesis-validators-root or --network."
+        ),
+        None => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -159,6 +181,7 @@ mod tests {
             http_tls_key: None,
             http_tls_ca_cert: None,
             genesis_fork_version: eth_types::NetworkPreset::MAINNET.genesis_fork_version,
+            genesis_validators_root: None,
             insecure: true,
             data_dir: Some(data_dir),
             disable_slashing_protection: false,
@@ -314,6 +337,67 @@ mod tests {
         let db = open_slashing_db(&resolved).expect("init should create fresh DB");
         assert!(db.is_some());
         assert!(resolved.data_dir.as_ref().unwrap().join("signer-slashing.db").exists());
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("RVC_ALLOW_INSECURE", v) },
+            None => unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") },
+        }
+    }
+
+    #[test]
+    fn test_no_configured_chain_logs_only_a_warning() {
+        use std::sync::Mutex;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        struct Levels(Arc<Mutex<Vec<tracing::Level>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Levels {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+
+        let db = ::slashing::SlashingDb::open_in_memory().unwrap();
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Levels(Arc::clone(&levels)));
+        tracing::subscriber::with_default(subscriber, || pin_chain(&db, None)).unwrap();
+
+        assert_eq!(*levels.lock().unwrap(), [tracing::Level::WARN]);
+    }
+
+    #[test]
+    fn test_open_slashing_db_accepts_only_the_configured_chain() {
+        let _g = env_lock();
+        let prev = std::env::var("RVC_ALLOW_INSECURE").ok();
+        unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") };
+
+        const CHAIN: [u8; 32] = [0x11; 32];
+        const OTHER: [u8; 32] = [0x22; 32];
+        let tmp = TempDir::new().unwrap();
+        let open = |root| {
+            let mut resolved = base_resolved(&tmp);
+            resolved.init_slashing_db = true;
+            resolved.genesis_validators_root = root;
+            open_slashing_db(&resolved).map(|db| db.expect("protection required"))
+        };
+
+        // No configured chain: the database starts, and a request does not pin it.
+        let db = open(None).expect("a database without a root starts");
+        db.check_and_record_attestation("0xpk", 1, 2, None, &CHAIN).expect("first request");
+        assert_eq!(db.genesis_validators_root().unwrap(), None);
+        drop(db);
+
+        assert!(open(Some(OTHER)).is_err(), "the records belong to another chain");
+
+        let db = open(Some(CHAIN)).expect("an old database gets its root");
+        let err = db.check_and_record_attestation("0xpk", 2, 3, None, &OTHER).unwrap_err();
+        assert!(matches!(err, ::slashing::SlashingError::GenesisRootMismatch { .. }), "{err}");
+        drop(db);
+
+        assert!(open(Some(OTHER)).is_err(), "the database has another root");
+
+        let db = open(None).expect("the stored root is enough");
+        assert!(db.check_chain(&OTHER).is_err());
+        db.check_chain(&CHAIN).expect("the stored chain");
 
         match prev {
             Some(v) => unsafe { std::env::set_var("RVC_ALLOW_INSECURE", v) },

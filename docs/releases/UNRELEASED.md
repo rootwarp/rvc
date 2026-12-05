@@ -535,3 +535,21 @@ This is part 2 of #670, and it completes #670.
 - The sync check runs one time per epoch. When all beacon nodes stop, `/readyz` can take up to one epoch (about 6.4 minutes on mainnet) to fail. When a beacon node starts again, `/readyz` can take the same time to pass.
 - The `/health` JSON now gives `current_slot`. Before genesis, the JSON does not have this field. The other fields and `/livez` do not change.
 - In the `rvc-metrics` crate, `serve_metrics_on` now takes a `HealthSource`. `new_health_status` and `SharedHealthStatus` are gone.
+
+## Remote signing: `rvc-signer` signs for only one chain
+
+`rvc-signer` now stores the genesis validators root in its slashing database. It then refuses each duty for another chain, also voluntary exits and the requests of DVT peers. Before, the signer never stored the root, so this check was off (#1136). Builder registrations and builder request authentication do not depend on the root, so they have no check.
+
+**Operators:** set the root in the `[signer]` section of the configuration file of the signer, or with `--genesis-validators-root`:
+
+```toml
+[signer]
+genesis_validators_root = "0x..."
+```
+
+- If you set only `network`, the signer uses the root of that network.
+- **If you set both and they differ, the signer does not start.** For a custom chain, remove `network`.
+- If you set neither, the signer starts as before and logs a warning. A request never sets the root.
+- **The signer ignores the setting outside of `[signer]`.** Look for the warning in the log.
+
+The signer does not start if its database belongs to another chain than the configured one. Then correct the configuration. Do not delete a database that has a signing history.

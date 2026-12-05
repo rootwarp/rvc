@@ -85,6 +85,7 @@ impl SlashingDb {
             let conn = db.conn.lock();
             crate::history::ensure_history_indexes(&conn)?;
         }
+        db.load_chain()?;
 
         // ISSUE-4.8 / L-8: chmod 0o600 on `<path>-wal` / `<path>-shm` sidecars.
         //
@@ -271,6 +272,7 @@ impl SlashingDb {
             let conn = db.conn.lock();
             crate::history::ensure_history_indexes(&conn)?;
         }
+        db.load_chain()?;
         Ok(db)
     }
 
@@ -296,6 +298,7 @@ impl SlashingDb {
             let conn = db.conn.lock();
             crate::history::ensure_history_indexes(&conn)?;
         }
+        db.load_chain()?;
         Ok(db)
     }
 

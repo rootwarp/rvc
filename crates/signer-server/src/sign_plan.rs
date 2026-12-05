@@ -69,6 +69,8 @@ pub struct SignPlan {
     /// `Block` / `Attestation`). Set by [`plan_sign`] so transports do not
     /// re-match wire types at the gate boundary.
     pub non_slashable_op: Option<NonSlashableOp>,
+    /// Chain of the duty. `None` when the signature does not depend on it.
+    pub gvr: Option<Root>,
 }
 
 /// Transport-neutral description of what to plan.
@@ -114,6 +116,26 @@ pub enum PlanInput {
     /// domain is `DOMAIN_BEACON_BUILDER` at the caller's fork version.
     /// Per-slot uniqueness is VC `SignerService` only — SignRoot has no slot.
     ExecutionPayloadEnvelope { object_root: Root, fork_version: [u8; 4], gvr: Root },
+}
+
+impl PlanInput {
+    fn gvr(&self) -> Option<Root> {
+        match self {
+            Self::Block { gvr, .. }
+            | Self::Attestation { gvr, .. }
+            | Self::Randao { gvr, .. }
+            | Self::AggregationSlot { gvr, .. }
+            | Self::AggregateAndProof { gvr, .. }
+            | Self::SyncCommitteeMessage { gvr, .. }
+            | Self::SyncCommitteeSelection { gvr, .. }
+            | Self::ContributionAndProof { gvr, .. }
+            | Self::VoluntaryExit { gvr, .. }
+            | Self::PayloadAttestation { gvr, .. }
+            | Self::ProposerPreferences { gvr, .. }
+            | Self::ExecutionPayloadEnvelope { gvr, .. } => Some(*gvr),
+            Self::BuilderRegistration { .. } | Self::BuilderRequestAuth { .. } => None,
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -210,7 +232,7 @@ pub fn plan_sign(input: &PlanInput) -> SignPlan {
             (root, Slashing::NonSlashable, Some(NonSlashableOp::ExecutionPayloadEnvelope))
         }
     };
-    SignPlan { signing_root, slashing, non_slashable_op }
+    SignPlan { signing_root, slashing, non_slashable_op, gvr: input.gvr() }
 }
 
 /// Apply the client `signingRoot` verification policy (FR-16, ADR-007).
@@ -343,6 +365,9 @@ pub async fn dispatch_non_slashable(
     let started = Instant::now();
     let root = plan.signing_root;
     if let Some(gate) = gate {
+        if let Some(Err(e)) = plan.gvr.map(|gvr| gate.check_chain(&gvr)) {
+            return finish_gate(metrics, backend_name, ctx.rpc_type, started, Err(e));
+        }
         let result = signer::with_beacon_admission(signer::BeaconAdmission::unbound(), async {
             match op {
                 NonSlashableOp::RandaoReveal => gate.sign_randao_reveal(&ctx.pubkey, root).await,
@@ -497,10 +522,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_dispatcher_preserves_slashable_vs_nonslashable_classification() {
-        // Table over the duties the engine knows about.
-        let cases: Vec<(PlanInput, bool)> = vec![
+    /// Each duty the engine knows about, and if it is slashable.
+    fn every_input() -> Vec<(PlanInput, bool)> {
+        vec![
             (
                 PlanInput::Block { object_root: [1u8; 32], slot: 10, fork_version: FORK, gvr: GVR },
                 true,
@@ -589,9 +613,12 @@ mod tests {
                 },
                 false,
             ),
-        ];
+        ]
+    }
 
-        for (input, expect_slashable) in cases {
+    #[test]
+    fn test_dispatcher_preserves_slashable_vs_nonslashable_classification() {
+        for (input, expect_slashable) in every_input() {
             let plan = plan_sign(&input);
             let is_slashable = !matches!(plan.slashing, Slashing::NonSlashable);
             assert_eq!(is_slashable, expect_slashable, "classification mismatch for {input:?}");
@@ -946,6 +973,44 @@ mod tests {
             genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
         };
         (gate, ctx, backend)
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_refuses_each_duty_of_another_chain() {
+        let (_, ctx, backend) = ptc_gate_and_ctx(crypto::SecretKey::generate());
+        let db = slashing::SlashingDb::open_in_memory().expect("slashing db");
+        db.pin_genesis_validators_root(&[0x11; 32]).unwrap();
+        let gate = crate::service::SignerServiceImpl::build_gate(
+            std::sync::Arc::clone(&backend) as std::sync::Arc<dyn crate::backend::SigningBackend>,
+            std::sync::Arc::new(db),
+        );
+
+        for (input, _) in every_input() {
+            let result = dispatch_sign(
+                Some(&gate),
+                backend.as_ref(),
+                None,
+                "basic",
+                &ctx,
+                &plan_sign(&input),
+            )
+            .await;
+            match input {
+                // Their signatures do not depend on the genesis validators root.
+                PlanInput::BuilderRegistration { .. } | PlanInput::BuilderRequestAuth { .. } => {
+                    assert!(result.is_ok(), "{input:?}: {result:?}");
+                }
+                _ => assert!(
+                    matches!(
+                        result,
+                        Err(DispatchError::Gate(SigningGateError::SlashingBlocked(
+                            slashing::SlashingError::GenesisRootMismatch { .. }
+                        )))
+                    ),
+                    "{input:?}: {result:?}"
+                ),
+            }
+        }
     }
 
     /// L3: plan engine signing root for the 4.0 pyspec PayloadAttestationData

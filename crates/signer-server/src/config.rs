@@ -134,6 +134,8 @@ pub struct SignerSection {
     /// Network name for builder-registration genesis fork version
     /// (`mainnet` / `hoodi` / `holesky` / `sepolia`). Default `mainnet`.
     pub network: Option<String>,
+    /// Chain of the slashing database, as `0x` hex. Default: the root of `network`, if set.
+    pub genesis_validators_root: Option<String>,
     pub dvt: Option<DvtConfig>,
     /// Opt-in Web3Signer HTTP API listener block (FR-25/27/28/30). Absent =
     /// HTTP disabled; gRPC stays default-on.
@@ -204,6 +206,8 @@ pub struct ResolvedConfig {
     pub http_tls_ca_cert: Option<PathBuf>,
     /// Network genesis fork version for builder registration (from NetworkPreset).
     pub genesis_fork_version: [u8; 4],
+    /// The only chain that the slashing database accepts. `None` = the operator named no chain.
+    pub genesis_validators_root: Option<eth_types::Root>,
 
     // ── Serve-runtime fields ─────────────────────────────────────────────────
     /// Allow starting without TLS (`--insecure`).
@@ -424,6 +428,12 @@ pub struct ServeArgs {
     /// produce identical signatures across transports.
     #[arg(long)]
     pub network: Option<String>,
+
+    /// Genesis validators root of the chain that this signer signs for (0x hex).
+    /// The signer stores it and then refuses each duty for another chain.
+    /// [default: the root of `--network`, if that is set]
+    #[arg(long)]
+    pub genesis_validators_root: Option<String>,
 }
 
 // ── Load / merge ─────────────────────────────────────────────────────────────
@@ -537,9 +547,13 @@ pub fn merge_with_cli(
     let http_tls_ca_cert = cli.http_tls_ca_cert.clone().or(http.tls_ca_cert);
 
     // Network genesis for builder registration: CLI > TOML > mainnet.
-    let network_name =
-        cli.network.clone().or(section.network).unwrap_or_else(|| DEFAULT_NETWORK.to_string());
-    let genesis_fork_version = resolve_network_genesis_fork_version(&network_name)?;
+    let network = cli.network.clone().or(section.network);
+    let genesis_fork_version =
+        resolve_network_genesis_fork_version(network.as_deref().unwrap_or(DEFAULT_NETWORK))?;
+    let genesis_validators_root = resolve_genesis_validators_root(
+        network.as_deref(),
+        cli.genesis_validators_root.as_deref().or(section.genesis_validators_root.as_deref()),
+    )?;
 
     Ok(ResolvedConfig {
         listen_address,
@@ -563,6 +577,7 @@ pub fn merge_with_cli(
         http_tls_key,
         http_tls_ca_cert,
         genesis_fork_version,
+        genesis_validators_root,
         insecure: cli.insecure,
         data_dir: cli.data_dir.clone(),
         disable_slashing_protection: cli.disable_slashing_protection,
@@ -592,6 +607,24 @@ pub fn resolve_network_genesis_fork_version(
     eth_types::network_from_name(name).map(|p| p.genesis_fork_version).ok_or_else(|| {
         format!("unknown network {name:?}: expected mainnet, hoodi, holesky, or sepolia").into()
     })
+}
+
+/// The chain that the operator named. The default network is not a decision of the operator.
+fn resolve_genesis_validators_root(
+    network: Option<&str>,
+    root: Option<&str>,
+) -> Result<Option<eth_types::Root>, Box<dyn std::error::Error>> {
+    let preset = network.and_then(eth_types::network_from_name).map(|p| p.genesis_validators_root);
+    let Some(root) = root else { return Ok(preset) };
+    let root = eth_types::canonical::gvr_hex::parse_gvr_hex(root)
+        .map_err(|e| format!("invalid genesis_validators_root: {e}"))?;
+    if root == [0; 32] {
+        return Err("genesis_validators_root must not be all zeros".into());
+    }
+    if preset.is_some_and(|preset| preset != root) {
+        return Err("genesis_validators_root does not match the configured network".into());
+    }
+    Ok(Some(root))
 }
 
 /// Load the shared keystore password for `serve`.
@@ -787,6 +820,50 @@ index = 1
             resolved.genesis_fork_version,
             eth_types::NetworkPreset::SEPOLIA.genesis_fork_version
         );
+    }
+
+    #[test]
+    fn test_genesis_validators_root_needs_an_operator_decision() {
+        let resolve = |network: Option<&str>, root: Option<&str>| {
+            let config = SignerConfig {
+                signer: Some(SignerSection {
+                    keystore_dir: Some(PathBuf::from("/ks")),
+                    network: network.map(String::from),
+                    genesis_validators_root: root.map(String::from),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            merge_with_cli(config, &empty_cli())
+                .map(|resolved| resolved.genesis_validators_root)
+                .map_err(|e| e.to_string())
+        };
+        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root;
+        let devnet = format!("0x{}", "ab".repeat(32));
+
+        assert_eq!(resolve(None, None), Ok(None));
+        assert_eq!(resolve(Some("hoodi"), None), Ok(Some(hoodi)));
+        assert_eq!(resolve(None, Some(devnet.as_str())), Ok(Some([0xab; 32])));
+        assert!(resolve(Some("hoodi"), Some(devnet.as_str())).unwrap_err().contains("network"));
+        assert!(resolve(None, Some("0x00")).unwrap_err().contains("invalid"));
+        assert!(resolve(None, Some("00".repeat(32).as_str())).unwrap_err().contains("zeros"));
+    }
+
+    #[test]
+    fn test_genesis_validators_root_cli_overrides_toml() {
+        let config = SignerConfig {
+            signer: Some(SignerSection {
+                genesis_validators_root: Some("ab".repeat(32)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cli = ServeArgs {
+            genesis_validators_root: Some("cd".repeat(32)),
+            ..cli_with_keystore("/ks")
+        };
+        let resolved = merge_with_cli(config, &cli).unwrap();
+        assert_eq!(resolved.genesis_validators_root, Some([0xcd; 32]));
     }
 
     #[test]

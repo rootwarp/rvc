@@ -53,7 +53,7 @@ use crate::grpc_common::{
     decode_block_fork_info, decode_fork_info, decode_payload_attestation_data, root_duty_plan,
     validate_pubkey, validate_root32, validate_transport_fork_id,
 };
-use crate::sign_plan::{plan_sign, PlanInput};
+use crate::sign_plan::{plan_sign, PlanInput, SignPlan};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PeerSignerServiceImpl (v2)
@@ -94,6 +94,15 @@ impl PeerSignerServiceImpl {
             allow_list,
             slashing_db,
             genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+        }
+    }
+
+    /// Each non-slashable handler calls this. The staging does it for the slashable ones.
+    #[allow(clippy::result_large_err)]
+    fn check_chain(&self, plan: &SignPlan) -> Result<(), Status> {
+        match (&self.slashing_db, plan.gvr) {
+            (Some(db), Some(gvr)) => db.check_chain(&gvr).map_err(slashing_err),
+            _ => Ok(()),
         }
     }
 
@@ -484,6 +493,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
         // 3. Signing root via shared plan engine (DOMAIN_SYNC_COMMITTEE).
         let plan =
             plan_sign(&PlanInput::SyncCommitteeMessage { beacon_block_root, fork_version, gvr });
+        self.check_chain(&plan)?;
         let signing_root = plan.signing_root;
 
         // 4. Get share — clone to own, explicitly drop Arc<HashMap>.
@@ -561,6 +571,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
 
         let object_root = agree_payload_attestation_object_root(&data, &r.object_root)?;
         let plan = plan_sign(&PlanInput::PayloadAttestation { object_root, fork_version, gvr });
+        self.check_chain(&plan)?;
         let signing_root = plan.signing_root;
 
         // 4. Get share — clone to own, explicitly drop Arc<HashMap>.
@@ -732,6 +743,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
         let planned =
             root_duty_plan(r.duty, object_root, fork_version, gvr, self.genesis_fork_version)?;
         let plan = plan_sign(&planned.input);
+        self.check_chain(&plan)?;
         let signing_root = plan.signing_root;
 
         let share =
@@ -1242,6 +1254,51 @@ mod tests {
             "expected slashing rejection, got {:?}",
             err.code()
         );
+    }
+
+    #[tokio::test]
+    async fn test_partial_sign_refuses_another_chain() {
+        let (pk, share) = make_share(1);
+        let db = make_db();
+        db.pin_genesis_validators_root(&[0x11; 32]).unwrap();
+        let svc = make_service(vec![(pk, share)], make_allow_list(vec![("unknown", 1)]), Some(db));
+        let (pubkey, fork_info) = (pk.to_vec(), Some(sample_fork_info()));
+
+        let attestation = PartialSignAttestationDataRequest {
+            requester_index: 1,
+            pubkey: pubkey.clone(),
+            fork_info: fork_info.clone(),
+            data: Some(sample_attestation_data_proto()),
+            fork_id: 4,
+        };
+        let sync = PartialSignSyncCommitteeRequest {
+            requester_index: 1,
+            pubkey: pubkey.clone(),
+            fork_info: fork_info.clone(),
+            slot: 10,
+            beacon_block_root: vec![0xAB; 32],
+            fork_id: 4,
+        };
+        let ptc_root = sample_payload_attestation_object_root();
+        let ptc = sample_ptc_request(1, pk, sample_fork_info(), ptc_root.clone());
+        let root = PartialSignRootRequest {
+            requester_index: 1,
+            pubkey,
+            fork_info,
+            object_root: ptc_root,
+            duty: crate::proto::signer_v2::Duty::PayloadAttestation as i32,
+            fork_id: 7,
+        };
+        for result in [
+            svc.partial_sign_attestation_data(Request::new(attestation)).await,
+            svc.partial_sign_sync_committee(Request::new(sync)).await,
+            svc.partial_sign_payload_attestation(ptc).await,
+            svc.partial_sign_root(Request::new(root)).await,
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+            assert!(err.message().contains("genesis root mismatch"), "{}", err.message());
+        }
     }
 
     // ── partial_sign_sync_committee tests ─────────────────────────────────────

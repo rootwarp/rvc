@@ -186,6 +186,11 @@ impl SigningGate {
         self
     }
 
+    /// Refuse a duty for another chain than the one of the slashing database.
+    pub fn check_chain(&self, gvr: &Root) -> Result<(), SigningGateError> {
+        self.slashing_db.check_chain(gvr).map_err(SigningGateError::SlashingBlocked)
+    }
+
     /// Constructor accepting any `Signer` implementation.
     ///
     /// Intended primarily for integration tests that need to inject slow or

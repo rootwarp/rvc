@@ -827,6 +827,14 @@ impl SlashingDb {
     /// Takes a typed [`Root`] (RF3-18). All-zeros is rejected (builder-registration
     /// sentinel, not a real chain id).
     pub fn set_genesis_validators_root(&self, root: &Root) -> Result<(), SlashingError> {
+        self.store_genesis_validators_root(root, false)
+    }
+
+    fn store_genesis_validators_root(
+        &self,
+        root: &Root,
+        check_records: bool,
+    ) -> Result<(), SlashingError> {
         // All-zeros is the builder-registration sentinel and never a real chain
         // identifier. Reject it to catch operator misconfiguration.
         if *root == [0u8; 32] {
@@ -861,17 +869,66 @@ impl SlashingDb {
                         [&canonical_hex],
                     )?;
                 }
-                tx.commit()?;
-                Ok(())
             }
             None => {
+                let foreign: Option<Option<String>> = if check_records {
+                    tx.query_row(
+                        "SELECT genesis_validators_root FROM attestations
+                         WHERE genesis_validators_root IS NULL
+                            OR lower(genesis_validators_root) NOT IN (?1, ?2)
+                         UNION ALL
+                         SELECT genesis_validators_root FROM blocks
+                         WHERE genesis_validators_root IS NULL
+                            OR lower(genesis_validators_root) NOT IN (?1, ?2)
+                         LIMIT 1",
+                        [canonical_hex.as_str(), &canonical_hex[2..]],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
+                if let Some(record_root) = foreign {
+                    return Err(SlashingError::GenesisValidatorsRootMismatch {
+                        expected: record_root.unwrap_or_else(|| "a record without a root".into()),
+                        actual: canonical_hex,
+                    });
+                }
                 tx.execute(
                     "INSERT INTO metadata (key, value) VALUES ('genesis_validators_root', ?1)",
                     [&canonical_hex],
                 )?;
-                tx.commit()?;
-                Ok(())
             }
+        }
+        tx.commit()?;
+        let _ = self.gvr_cache.set(*root);
+        Ok(())
+    }
+
+    /// Fill the cache that [`Self::check_chain`] reads.
+    pub(super) fn load_chain(&self) -> Result<(), SlashingError> {
+        if let Some(root) = self.read_metadata_gvr()? {
+            let _ = self.gvr_cache.set(root);
+        }
+        Ok(())
+    }
+
+    /// [`Self::set_genesis_validators_root`] for a database that can have records but no root.
+    ///
+    /// Refuses the root if a record belongs to another chain, or to none.
+    pub fn pin_genesis_validators_root(&self, root: &Root) -> Result<(), SlashingError> {
+        self.store_genesis_validators_root(root, true)
+    }
+
+    /// Refuse a request for another chain than the pinned one.
+    ///
+    /// Takes no lock: it uses the root that was read on open, or stored since then.
+    pub fn check_chain(&self, gvr: &Root) -> Result<(), SlashingError> {
+        match self.gvr_cache.get() {
+            Some(pinned) if pinned != gvr => {
+                Err(SlashingError::GenesisRootMismatch { expected: *pinned, got: *gvr })
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1506,6 +1563,100 @@ mod tests {
         let db = SlashingDb::open_in_memory().expect("failed to open db");
         let root = db.genesis_validators_root().expect("query should succeed");
         assert!(root.is_none());
+    }
+
+    #[test]
+    fn test_pin_needs_every_record_on_the_chain() {
+        let chain = chain_gvr();
+        for (second, accepted) in [(chain, true), ([0x22; 32], false)] {
+            for block in [false, true] {
+                let db = SlashingDb::open_in_memory().unwrap();
+                db.check_and_record_attestation("0xpk1", 1, 2, None, &chain).unwrap();
+                if block {
+                    db.check_and_record_block("0xpk2", 1, None, &second).unwrap();
+                } else {
+                    db.check_and_record_attestation("0xpk2", 1, 2, None, &second).unwrap();
+                }
+
+                assert_eq!(db.pin_genesis_validators_root(&chain).is_ok(), accepted);
+                assert_eq!(db.genesis_validators_root().unwrap().is_some(), accepted);
+            }
+        }
+    }
+
+    #[test]
+    fn test_pin_refuses_a_record_of_no_chain() {
+        let db = SlashingDb::open_in_memory().unwrap();
+        db.conn.lock().execute("INSERT INTO blocks (pubkey, slot) VALUES ('0xpk', 1)", []).unwrap();
+
+        assert!(db.pin_genesis_validators_root(&chain_gvr()).is_err());
+        assert_eq!(db.genesis_validators_root().unwrap(), None);
+    }
+
+    #[test]
+    fn test_pin_sees_a_record_that_another_process_commits_first() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("slashing.db");
+        let running = SlashingDb::open(&path).unwrap();
+        let starting = SlashingDb::open(&path).unwrap();
+        let (blocked_tx, blocked) = std::sync::mpsc::channel();
+        starting
+            .conn
+            .lock()
+            .busy_handler(Some(move |_| {
+                let _ = blocked_tx.send(());
+                std::thread::yield_now();
+                true
+            }))
+            .unwrap();
+
+        let staged = running.stage_attestation("0xpk", 1, 2, None, &[0x22; 32]).unwrap();
+        std::thread::scope(|scope| {
+            let pin = scope.spawn(|| starting.pin_genesis_validators_root(&chain_gvr()));
+            blocked
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the pin waits for the staged record");
+            staged.commit().unwrap();
+            let err = pin.join().unwrap().unwrap_err();
+            assert!(
+                matches!(err, SlashingError::GenesisValidatorsRootMismatch { .. }),
+                "unexpected error: {err:?}"
+            );
+        });
+        assert_eq!(starting.genesis_validators_root().unwrap(), None);
+    }
+
+    #[test]
+    fn test_concurrent_pins_store_one_chain() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("slashing.db");
+        let (one, two) = (SlashingDb::open(&path).unwrap(), SlashingDb::open(&path).unwrap());
+
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(|| one.pin_genesis_validators_root(&[0x11; 32]));
+            let second = scope.spawn(|| two.pin_genesis_validators_root(&[0x22; 32]));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+        assert!(
+            matches!(errors.as_slice(), [SlashingError::GenesisValidatorsRootMismatch { .. }]),
+            "exactly one root is stored: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_check_chain_knows_a_stored_chain_at_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("slashing.db");
+
+        let db = SlashingDb::open(&path).unwrap();
+        db.set_genesis_validators_root(&chain_gvr()).unwrap();
+        assert!(db.check_chain(&[0x22; 32]).is_err(), "after the root is stored");
+        drop(db);
+
+        let db = SlashingDb::open(&path).unwrap();
+        assert!(db.check_chain(&[0x22; 32]).is_err(), "after a reopen");
+        db.check_chain(&chain_gvr()).unwrap();
     }
 
     #[test]

@@ -37,9 +37,15 @@ const CURRENT_VERSION: &str = "0x04000000";
 /// Build the shared `(backend, gate, pubkey)` exactly as `run_serve` does:
 /// one backend, one in-memory slashing DB, one `Arc<SigningGate>`.
 fn shared() -> (Arc<dyn SigningBackend>, Arc<signer::SigningGate>, [u8; 48]) {
+    shared_with(slashing::SlashingDb::open_in_memory().expect("in-memory slashing DB"))
+}
+
+fn shared_with(
+    db: slashing::SlashingDb,
+) -> (Arc<dyn SigningBackend>, Arc<signer::SigningGate>, [u8; 48]) {
     let (sk, pubkey) = test_keypair();
     let backend: Arc<dyn SigningBackend> = Arc::new(RealSigningBackend::with_key(sk));
-    let db = Arc::new(slashing::SlashingDb::open_in_memory().expect("in-memory slashing DB"));
+    let db = Arc::new(db);
     let gate = Arc::new(SignerServiceImpl::build_gate(Arc::clone(&backend), db));
     (backend, gate, pubkey)
 }
@@ -151,4 +157,17 @@ async fn http_block_then_conflicting_grpc_block_is_slashed() {
         Err(tonic::Code::FailedPrecondition),
         "the shared gate must slash the conflicting gRPC block (one slashing DB)"
     );
+}
+
+#[tokio::test]
+async fn both_transports_refuse_another_chain() {
+    let db = slashing::SlashingDb::open_in_memory().expect("in-memory slashing DB");
+    db.pin_genesis_validators_root(&[0x11; 32]).unwrap();
+    let (backend, gate, pubkey) = shared_with(db);
+
+    assert_eq!(
+        grpc_sign_block(&backend, &gate, &pubkey).await,
+        Err(tonic::Code::FailedPrecondition)
+    );
+    assert_eq!(http_sign_block(&backend, &gate, &pubkey).await, StatusCode::PRECONDITION_FAILED);
 }
