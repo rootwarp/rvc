@@ -465,10 +465,8 @@ fn assert_export_floor_matches_reference(
     source_wm: u64,
     target_wm: u64,
 ) {
-    let (pre_source, pre_target) = reference_fixed_point(rows, source_wm, target_wm);
+    let (_, pre_target) = reference_fixed_point(rows, source_wm, target_wm);
     let (s_star, t_star) = reference_floor(rows, source_wm, target_wm);
-    assert_eq!((s_star, t_star), (pre_source, pre_target.max(pre_source)));
-    assert!(t_star >= s_star, "clamped floor inverted: ({s_star}, {t_star})");
 
     let record = only_validator(file, pubkey);
     let synthetic = record
@@ -930,6 +928,33 @@ fn import_raises_the_target_when_the_incoming_target_is_below_the_stored_source(
     assert_eq!(target, 20, "incoming target 15 is still below the stored source");
 }
 
+/// A wrapped source watermark (`2^63`) stays, and the import of any file fails
+/// closed. A signed `MAX` would write `S* = 4` and let the import commit.
+#[test]
+fn import_keeps_a_wrapped_source_watermark_and_inserts_nothing() {
+    let _guard = IMPORT_TIMING_METRIC.lock().unwrap_or_else(|poison| poison.into_inner());
+    let (_dir, db) = open_after_second_connection(|conn| {
+        insert_legacy_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, i64::MIN);
+        insert_legacy_watermark(conn, PUBKEY, WatermarkKind::AttestationTarget, 12);
+    });
+
+    let block = InterchangeBlock { slot: "7".to_string(), signing_root: None };
+    let err = db
+        .import(&interchange(vec![att("4", "13", None)], vec![block]), &chain_gvr())
+        .expect_err("the target cannot follow the source");
+    assert!(
+        matches!(
+            err,
+            SlashingError::OutOfRange { field: "target_epoch", value } if value == WRAPPED_EPOCH
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(db.get_attestation_watermark(PUBKEY).expect("wm"), Some((WRAPPED_EPOCH, 12)));
+    assert_eq!(db.get_block_watermark(PUBKEY).expect("block wm"), None);
+    assert!(db.get_attestations(PUBKEY).expect("atts").is_empty(), "no attestation row");
+    assert!(db.get_blocks(PUBKEY).expect("blocks").is_empty(), "no block row");
+}
+
 #[test]
 fn inverted_watermarks_export_with_the_target_clamped() {
     let _guard = export_metric_lock();
@@ -990,10 +1015,9 @@ fn one_sided_watermark_at_i64_max_still_refuses() {
 /// RSA NIT 5 on #900. A row stored as `(i64::MIN, 101)` reads back as source
 /// `2^63`. Ordered watermarks include it in the fixed point, so export clamps
 /// to `(2^63, 2^63)` and does not lower that source. Re-import is `OutOfRange`.
-/// Signing `(99, 102)` still succeeds: the surround query compares the signed
-/// source, and a source-greater-than-target refusal is W4-S2.
+/// Signing `(99, 102)` is refused, because it surrounds the row.
 #[test]
-fn legacy_source_wrapped_row_clamps_the_export_floor_and_signing_stays_fail_open() {
+fn legacy_source_wrapped_row_clamps_the_export_floor_and_refuses_a_surround() {
     let _guard = export_metric_lock();
     let gvr = chain_gvr();
     let wrapped = 1_u64 << 63;
@@ -1020,10 +1044,18 @@ fn legacy_source_wrapped_row_clamps_the_export_floor_and_signing_stays_fail_open
     assert_eq!(source, 1);
     assert_eq!(target, 101);
 
-    let reserved = db
+    let err = db
         .reserve_attestation(PUBKEY, 99, 102, Some("0xnext".into()), &gvr)
-        .expect("source-only wrap must not block (99, 102)");
-    assert!(reserved.inserted);
+        .expect_err("(99, 102) surrounds the wrapped row");
+    assert!(
+        matches!(
+            err,
+            SlashingError::SlashableAttestation(
+                AttestationSlashingViolation::SurroundingVote { .. }
+            )
+        ),
+        "got {err:?}"
+    );
 
     let destination = SlashingDb::open_in_memory().expect("destination");
     let err = destination.import(&file, &gvr).expect_err("2^63 floor is not a signed epoch");

@@ -83,6 +83,9 @@ pub fn read_watermark(
 /// - `value < current` → [`SlashingError::WatermarkLowered`].
 ///
 /// A watermark must never move backwards.
+///
+/// This writes one kind only, so it can leave `T* < S*`. Production code uses
+/// the [`SlashingDb`] setters. Other crates use this function only in tests.
 pub fn raise_watermark(
     conn: &Connection,
     pubkey: &str,
@@ -239,6 +242,13 @@ impl SlashingDb {
     /// watermark and never lowers one. A legacy negative watermark is kept.
     /// The deletes still see the pre-raise target.
     ///
+    /// A row with a negative value (a wrapped slot or epoch) is never deleted,
+    /// because it still refuses later signatures.
+    ///
+    /// One wrapped source watermark (a negative stored value) fails the prune of
+    /// the whole database with `OutOfRange`, and nothing is deleted. Signing
+    /// continues for the other keys.
+    ///
     /// The redundancy lemma (a non-slashable history always still contains the
     /// floor row `(S_wm, T_wm)`, so a target-only delete cannot enable a surround)
     /// assumed watermarks have a single production writer. That premise no longer
@@ -270,7 +280,8 @@ impl SlashingDb {
         for (pubkey, target_wm) in target_floors {
             let max_source: Option<i64> = tx.query_row(
                 "SELECT MAX(source_epoch) FROM attestations \
-                 WHERE pubkey = ?1 AND target_epoch < ?2",
+                 WHERE pubkey = ?1 AND target_epoch < ?2 \
+                   AND target_epoch >= 0 AND source_epoch >= 0",
                 (pubkey.as_str(), target_wm),
                 |row| row.get(0),
             )?;
@@ -301,6 +312,7 @@ impl SlashingDb {
                 WHERE w.pubkey = blocks.pubkey
                   AND w.watermark_type = ?1
                   AND blocks.slot < w.value
+                  AND blocks.slot >= 0
             )",
             [WatermarkKind::Block.as_sql_str()],
         )?;
@@ -313,6 +325,8 @@ impl SlashingDb {
                 WHERE w.pubkey = attestations.pubkey
                   AND w.watermark_type = ?1
                   AND attestations.target_epoch < w.value
+                  AND attestations.target_epoch >= 0
+                  AND attestations.source_epoch >= 0
             )",
             [WatermarkKind::AttestationTarget.as_sql_str()],
         )?;
@@ -385,6 +399,7 @@ impl SlashingDb {
                 WHERE w.pubkey = blocks.pubkey
                   AND w.watermark_type = ?1
                   AND blocks.slot < w.value
+                  AND blocks.slot >= 0
             )",
             [WatermarkKind::Block.as_sql_str()],
             |row| row.get(0),
@@ -396,6 +411,8 @@ impl SlashingDb {
                 WHERE w.pubkey = attestations.pubkey
                   AND w.watermark_type = ?1
                   AND attestations.target_epoch < w.value
+                  AND attestations.target_epoch >= 0
+                  AND attestations.source_epoch >= 0
             )",
             [WatermarkKind::AttestationTarget.as_sql_str()],
             |row| row.get(0),
@@ -647,6 +664,103 @@ mod tests {
         let (source, target) = db.get_attestation_watermark(pk).unwrap().unwrap();
         assert_eq!(source, 1_u64 << 63);
         assert_eq!(target, 12);
+    }
+
+    /// A wrapped source watermark stays, also when a row below `T*` makes prune
+    /// raise `S*`. A signed `MAX` would write `S* = 5` and let the prune commit.
+    #[test]
+    fn prune_keeps_a_wrapped_source_over_a_pruneable_row() {
+        let db = open();
+        let pk = "0x1234";
+        let gvr = [0u8; 32];
+        db.seed_attestation(pk, 5, 9, None, &gvr).expect("row below the target watermark");
+        {
+            let conn = db.conn.lock();
+            let stored = normalize_pubkey(pk).expect("pubkey");
+            let key = stored.as_ref();
+            conn.execute(
+                "INSERT INTO watermarks (pubkey, watermark_type, value) VALUES (?1, ?2, ?3)",
+                (key, WatermarkKind::AttestationSource.as_sql_str(), i64::MIN),
+            )
+            .expect("wrapped source watermark");
+            raise_watermark(&conn, key, WatermarkKind::AttestationTarget, 12).expect("target");
+        }
+
+        let err = db.prune_below_watermarks().expect_err("the target cannot follow the source");
+        assert!(
+            matches!(
+                err,
+                SlashingError::OutOfRange { field: "target_epoch", value } if value == 1 << 63
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(db.get_attestation_watermark(pk).unwrap(), Some((1_u64 << 63, 12)));
+        assert_eq!(db.get_attestations(pk).unwrap().len(), 1, "the row is kept");
+    }
+
+    /// Prune keeps wrapped rows, so a surround of one is still refused after it.
+    /// Wrapped rows do not change the source watermark that prune writes.
+    #[test]
+    fn prune_keeps_wrapped_rows() {
+        let db = open();
+        let pk = "0x1234";
+        let only_wrapped = "0x5678";
+        let gvr = [0u8; 32];
+        db.seed_attestation(pk, 5, 9, None, &gvr).expect("ordinary row");
+        db.set_attestation_watermark(pk, 1, 200).expect("attestation watermark");
+        db.set_attestation_watermark(only_wrapped, 1, 200).expect("attestation watermark");
+        db.set_block_watermark(pk, 50).expect("block watermark");
+        {
+            let conn = db.conn.lock();
+            let stored = normalize_pubkey(pk).expect("pubkey");
+            let key = stored.as_ref();
+            let other = normalize_pubkey(only_wrapped).expect("pubkey");
+            let gvr_hex = SlashingDb::root_to_hex(&gvr);
+            for (key, source, target) in
+                [(key, i64::MIN, 101), (key, 10, i64::MIN), (other.as_ref(), i64::MIN, 101)]
+            {
+                conn.execute(
+                    "INSERT INTO attestations \
+                     (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root) \
+                     VALUES ('local-vc', ?1, ?2, ?3, '0xleg', ?4)",
+                    (key, source, target, gvr_hex.as_str()),
+                )
+                .expect("wrapped attestation");
+            }
+            conn.execute(
+                "INSERT INTO blocks \
+                 (client_cn, pubkey, slot, signing_root, genesis_validators_root) \
+                 VALUES ('local-vc', ?1, ?2, '0xleg', ?3)",
+                (key, i64::MIN, gvr_hex.as_str()),
+            )
+            .expect("wrapped block");
+        }
+
+        let counted = db.count_below_watermarks().expect("count");
+        let stats = db.prune_below_watermarks().expect("prune");
+        assert_eq!(counted, stats);
+        assert_eq!((stats.attestations_deleted, stats.blocks_deleted), (1, 0));
+        assert_eq!(db.get_attestation_watermark(pk).unwrap(), Some((5, 200)));
+        assert_eq!(db.get_attestation_watermark(only_wrapped).unwrap(), Some((1, 200)));
+        assert_eq!(db.get_attestations(pk).unwrap().len(), 2);
+        assert_eq!(db.get_attestations(only_wrapped).unwrap().len(), 1);
+        assert_eq!(db.get_blocks(pk).unwrap().len(), 1);
+        let err = db
+            .reserve_attestation(pk, 99, 201, Some("0xnext".into()), &gvr)
+            .expect_err("(99, 201) surrounds (2^63, 101)");
+        assert!(
+            matches!(
+                err,
+                SlashingError::SlashableAttestation(
+                    crate::error::AttestationSlashingViolation::SurroundingVote {
+                        existing_source,
+                        existing_target: 101,
+                        ..
+                    }
+                ) if existing_source == 1 << 63
+            ),
+            "got {err:?}"
+        );
     }
 
     /// A wrapped target (stored `i64::MIN`, read as `2^63`) stays put across
@@ -1077,7 +1191,6 @@ mod db_api_tests {
             let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
             let db = SlashingDb::open_in_memory().unwrap();
             let wms = [Some(wm0), wm1, wm2];
-            let mut target_floors = [None; 3];
 
             let mut seen_targets = HashSet::new();
             let mut stored: Vec<(String, u64, u64)> = Vec::new();
@@ -1092,11 +1205,6 @@ mod db_api_tests {
             for (pk_i, wm) in wms.iter().enumerate() {
                 if let Some((source_wm, target_wm)) = wm {
                     db.set_attestation_watermark(PROP_PKS[pk_i], *source_wm, *target_wm).unwrap();
-                    let (_, stored_target) = db
-                        .get_attestation_watermark(PROP_PKS[pk_i])
-                        .unwrap()
-                        .expect("both watermarks stored");
-                    target_floors[pk_i] = Some(stored_target);
                 }
             }
 
@@ -1119,10 +1227,10 @@ mod db_api_tests {
                 if *ds == 0 {
                     continue;
                 }
-                let pk_i = PROP_PKS.iter().position(|p| pk == *p).expect("known pubkey");
-                let t_wm = target_floors[pk_i].unwrap_or_else(|| {
-                    panic!("deleted ({ds}, {dt}) on {pk} without an attestation target watermark")
-                });
+                // Prune can raise the target floor, so read it after the prune.
+                let Some((_, t_wm)) = db.get_attestation_watermark(pk).unwrap() else {
+                    panic!("deleted ({ds}, {dt}) on {pk} without attestation watermarks")
+                };
                 // Clears the target floor (`target <= T_wm` is refused) so only the
                 // source bound can reject a surround of this deleted row.
                 let Some(clear_target) = t_wm.checked_add(1) else {

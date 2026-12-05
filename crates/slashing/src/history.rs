@@ -52,9 +52,17 @@ impl<'a> TargetedSqlAttestationHistory<'a> {
 /// Shared with the work-bound unit test so counters measure this statement, not
 /// a private copy. Do **not** add `ORDER BY` — that materializes the match set
 /// into a TEMP B-TREE and defeats early `LIMIT 1` exit.
+///
+/// A negative source is a value of at least `2^63` that the old `as i64` bind
+/// wrapped. It is above each candidate source, so the second branch finds it.
+/// That branch ignores a negative target, because no candidate target is above it.
 pub(crate) const SURROUNDING_EXISTS_SQL: &str = "SELECT source_epoch, target_epoch \
      FROM attestations \
      WHERE pubkey = ?1 AND source_epoch > ?2 AND target_epoch < ?3 \
+     UNION ALL \
+     SELECT source_epoch, target_epoch \
+     FROM attestations \
+     WHERE pubkey = ?1 AND source_epoch < 0 AND target_epoch >= 0 AND target_epoch < ?3 \
      LIMIT 1";
 
 impl AttestationHistory for TargetedSqlAttestationHistory<'_> {
@@ -804,9 +812,9 @@ mod tests {
     /// A wrapped target reads back at 2^63 and a later ordinary surround is refused.
     /// A wrapped slot row refuses a later ordinary slot (`min_slot` reads back at 2^63).
     /// A wrapped block watermark does the same via the unsigned floor.
-    /// A source-only wrapped row `(i64::MIN, 101)` does not block `(99, 102)`.
+    /// A source-only wrapped row refuses each candidate with a higher target, which surrounds it.
     #[test]
-    fn legacy_wrapped_target_and_slot_refuse_later_signs_source_only_wrap_does_not() {
+    fn legacy_wrapped_rows_refuse_later_signs() {
         let gvr = [0u8; 32];
         let gvr_hex = SlashingDb::root_to_hex(&gvr);
         let stored = crate::db::normalize_pubkey(PK).expect("pubkey");
@@ -896,7 +904,8 @@ mod tests {
             assert!(db.get_blocks(PK).expect("rows").is_empty());
         }
 
-        {
+        // `-1` is `u64::MAX`.
+        for stored_source in [i64::MIN, -1] {
             let db = SlashingDb::open_in_memory().expect("open");
             {
                 let conn = db.conn.lock();
@@ -904,19 +913,69 @@ mod tests {
                     "INSERT INTO attestations \
                      (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root) \
                      VALUES ('local-vc', ?1, ?2, ?3, '0xleg', ?4)",
-                    (pk, i64::MIN, 101i64, gvr_hex.as_str()),
+                    (pk, stored_source, 101i64, gvr_hex.as_str()),
                 )
                 .expect("seed source-only wrap");
             }
-            let reserved = db
-                .reserve_attestation(PK, 99, 102, Some("0xnext".into()), &gvr)
-                .expect("source-only wrap must not block (99, 102)");
-            assert!(reserved.inserted);
-            let rows = db.get_attestations(PK).expect("rows");
-            assert!(
-                rows.iter().any(|row| row.source_epoch == 99 && row.target_epoch == 102),
-                "got {rows:?}"
-            );
+            let max = i64::MAX as u64;
+            for (source, target) in [(0, 102), (99, 102), (102, 102), (max, max)] {
+                let err = db
+                    .reserve_attestation(PK, source, target, Some("0xnext".into()), &gvr)
+                    .expect_err("the candidate surrounds the wrapped row");
+                assert!(
+                    matches!(
+                        err,
+                        SlashingError::SlashableAttestation(
+                            AttestationSlashingViolation::SurroundingVote {
+                                new_source,
+                                new_target,
+                                existing_source,
+                                existing_target: 101,
+                            }
+                        ) if (new_source, new_target) == (source, target)
+                            && existing_source == stored_source as u64
+                    ),
+                    "({source}, {target}) against {stored_source}: got {err:?}"
+                );
+            }
+            assert_eq!(db.get_attestations(PK).expect("rows").len(), 1);
         }
+    }
+
+    /// No candidate can surround a row with a target of `2^63` or more. Such a row
+    /// must not refuse the same attestation again. It still refuses a new one.
+    #[test]
+    fn legacy_row_with_both_epochs_wrapped_allows_a_re_sign() {
+        let gvr = [0u8; 32];
+        let db = SlashingDb::open_in_memory().expect("open");
+        let first = db.reserve_attestation(PK, 10, 20, Some("0xaaa".into()), &gvr).expect("first");
+        assert!(first.inserted);
+        {
+            let stored = crate::db::normalize_pubkey(PK).expect("pubkey");
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO attestations \
+                 (client_cn, pubkey, source_epoch, target_epoch, signing_root, genesis_validators_root) \
+                 VALUES ('local-vc', ?1, ?2, ?3, '0xleg', ?4)",
+                (stored.as_ref(), i64::MIN, i64::MIN + 1, SlashingDb::root_to_hex(&gvr).as_str()),
+            )
+            .expect("seed a row with both epochs wrapped");
+        }
+
+        let again = db.reserve_attestation(PK, 10, 20, Some("0xaaa".into()), &gvr);
+        assert!(matches!(&again, Ok(reserved) if !reserved.inserted), "got {again:?}");
+
+        let err = db
+            .reserve_attestation(PK, 11, 21, Some("0xbbb".into()), &gvr)
+            .expect_err("a new attestation is refused");
+        assert!(
+            matches!(
+                err,
+                SlashingError::SlashableAttestation(
+                    AttestationSlashingViolation::TargetEpochBelowMinimum { target_epoch: 21, .. }
+                )
+            ),
+            "got {err:?}"
+        );
     }
 }

@@ -407,7 +407,7 @@ impl SlashingDb {
     /// the sources of rows with `target <= T*`, and if any row has
     /// `target > T*` and `source < S*` raise `T*` to the largest such target
     /// and repeat. Rows with `target <= T*` are dropped and replaced by one
-    /// synthetic attestation `{source: S*, target: T*, signing_root: null}`.
+    /// synthetic attestation `{source: S*, target: max(T*, S*), signing_root: null}`.
     /// Rows with `target > T*` are kept. Block rows with `slot <= B_wm` are
     /// dropped and replaced by one synthetic block `{slot: B_wm, signing_root: null}`.
     ///

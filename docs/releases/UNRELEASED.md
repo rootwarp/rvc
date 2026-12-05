@@ -536,6 +536,10 @@ Lighthouse can answer 404 for the root of a new block for a few milliseconds aft
 
 The new counter `rvc_slot_context_head_fallback_total` counts the slots that use the parent root. `reason="no_head_event"` is normal for a skipped slot. If `reason="head_event"` increases, the beacon node did not give the root in time.
 
+## Slashing protection: an old row with a source epoch above the limit now refuses a surround
+
+Old releases could store a source epoch of `2^63` or more as a negative number. The surround check did not see such a row. Now rvc refuses each attestation that surrounds it. Only a database with such a row is affected, and the key then cannot attest above that row.
+
 ## Health: `/health` and `/readyz` read the live state on each request
 
 This is part 2 of #670, and it completes #670.

@@ -21,7 +21,7 @@ use keymanager_api::traits::{
 };
 use keymanager_api::types::{DeleteKeystoresRequest, DeleteKeystoresResponse, DeleteStatus};
 use keymanager_api::DoppelgangerLifecycle;
-use slashing::{raise_watermark, SlashingDb, WatermarkKind};
+use slashing::{raise_watermark, read_watermark, SlashingDb, WatermarkKind};
 use validator_store::ValidatorStore;
 
 use super::{pubkey_hex, test_pubkey, SlashingProtectionAdapter, ValidatorManagerAdapter};
@@ -285,10 +285,10 @@ async fn export_fails_closed_delete_aborts_and_key_stays_disabled() {
     assert!(!config.enabled, "key stays disabled");
     assert_eq!(db.get_attestations(&bad_hex).expect("bad rows").len(), 1, "DB rows remain");
     assert_eq!(db.get_attestations(&good_hex).expect("good rows").len(), 1, "DB rows remain");
-    assert!(
-        db.get_attestation_watermark(&bad_hex).expect("bad wm").is_none(),
-        "the one-sided watermark is unchanged"
-    );
+    let conn = rusqlite::Connection::open(&path).expect("read back");
+    let watermark = |kind| read_watermark(&conn, &bad_hex, kind).expect("bad wm");
+    assert_eq!(watermark(WatermarkKind::AttestationSource), Some(20), "the source is unchanged");
+    assert_eq!(watermark(WatermarkKind::AttestationTarget), None, "the watermark is one-sided");
     assert_eq!(db.get_attestation_watermark(&good_hex).expect("good wm"), Some((1, 3)));
     assert!(keystore_file.exists(), "keystore file remains");
     assert!(sidecar.exists(), "sidecar remains");
