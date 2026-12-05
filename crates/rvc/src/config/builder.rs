@@ -3606,7 +3606,7 @@ mod tests {
 
         let config = Config {
             builder: crate::config::BuilderSettings {
-                builders: vec!["not a url".to_string()],
+                builders: vec!["https://user:s3cr3t-pw@relay.example:99999".to_string()],
                 ..Default::default()
             },
             ..create_minimal_config()
@@ -3616,7 +3616,11 @@ mod tests {
             Ok(_) => panic!("malformed URL"),
         };
         let msg = err.to_string();
-        assert!(msg.contains("not a url"), "{msg}");
+        assert!(msg.contains("builder.builders: builders[0]: malformed builder URL"), "{msg}");
+        for text in [msg, format!("{err:?}")] {
+            assert!(!text.contains("s3cr3t-pw"), "{text}");
+            assert!(!text.contains("relay.example"), "{text}");
+        }
     }
 
     // --- D-3 (Issue 2.11): no-availability-regression for fail-closed default ---

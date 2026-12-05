@@ -5376,18 +5376,22 @@ builder_boost_factor = 80
     }
 
     #[test]
-    fn builder_section_malformed_url_fails_validate_naming_the_value() {
+    fn builder_section_malformed_url_fails_validate_without_the_value() {
         let config: Config = toml::from_str(
             r#"
 beacon_url = "http://localhost:5052"
 [builder]
-builders = ["not a url"]
+builders = ["https://relay.example", "https://user:s3cr3t-pw@relay.example:99999"]
 "#,
         )
         .expect("parse");
         let err = config.validate().expect_err("malformed URL");
         let msg = err.to_string();
-        assert!(msg.contains("not a url"), "{msg}");
+        assert!(msg.contains("builders[1]: malformed builder URL"), "{msg}");
+        for text in [msg, format!("{err:?}")] {
+            assert!(!text.contains("s3cr3t-pw"), "{text}");
+            assert!(!text.contains("relay.example"), "{text}");
+        }
     }
 
     // -- CQ-2.5: strip_prefix_strict adoption test --

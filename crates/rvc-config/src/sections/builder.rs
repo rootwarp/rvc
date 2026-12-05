@@ -32,13 +32,13 @@ impl BuilderSettings {
         self.builders.is_empty() && self.min_bid.is_none() && self.builder_boost_factor.is_none()
     }
 
-    /// Reject a malformed builder URL, naming the offending value.
+    /// Reject a malformed builder URL. The error names the list index and the
+    /// reason, not the URL.
     ///
-    /// Same http/https+host rules as the builder URL check of `validator-store`.
+    /// Same http/https+host rules and text as the builder URL check of
+    /// `validator-store`.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for raw in &self.builders {
-            validate_builder_url(raw)?;
-        }
+        validate_builder_urls(&self.builders)?;
         if let Some(min_bid) = self.min_bid {
             reject_above_toml_i64("builder.min_bid", min_bid)?;
         }
@@ -60,26 +60,37 @@ fn reject_above_toml_i64(field: &'static str, value: u64) -> Result<(), ConfigEr
     Ok(())
 }
 
-fn validate_builder_url(raw: &str) -> Result<(), ConfigError> {
-    let invalid = |message: String| ConfigError::Invalid {
-        field: "builder.builders",
-        message,
-        source_layer: ConfigSource::Default,
+/// `builders[i]: <reason>` for the first refused URL. The error has no part of
+/// the URL, because its userinfo can hold a credential.
+fn validate_builder_urls(builders: &[String]) -> Result<(), ConfigError> {
+    let Some((index, reason)) = builders
+        .iter()
+        .enumerate()
+        .find_map(|(index, raw)| builder_url_problem(raw).map(|reason| (index, reason)))
+    else {
+        return Ok(());
     };
+    Err(ConfigError::Invalid {
+        field: "builder.builders",
+        message: format!("builders[{index}]: {reason}"),
+        source_layer: ConfigSource::Default,
+    })
+}
 
+fn builder_url_problem(raw: &str) -> Option<String> {
     if raw.len() > MAX_BUILDER_URL_SIZE {
-        return Err(invalid(format!("builder URL exceeds {MAX_BUILDER_URL_SIZE} bytes: {raw:?}")));
+        return Some(format!("builder URL exceeds {MAX_BUILDER_URL_SIZE} bytes"));
     }
-
-    let parsed =
-        url::Url::parse(raw).map_err(|_| invalid(format!("malformed builder URL: {raw:?}")))?;
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return Some("malformed builder URL".to_string());
+    };
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(invalid(format!("builder URL must start with http:// or https://: {raw:?}")));
+        return Some("builder URL must start with http:// or https://".to_string());
     }
     if parsed.host_str().is_none() {
-        return Err(invalid(format!("malformed builder URL: {raw:?}")));
+        return Some("malformed builder URL".to_string());
     }
-    Ok(())
+    None
 }
 
 #[cfg(test)]
@@ -131,38 +142,108 @@ builder_boost_factor = 80
         assert!(boost.validate().is_err(), "builder_boost_factor above i64::MAX must be rejected");
     }
 
-    #[test]
-    fn malformed_url_errors_naming_the_value() {
+    const SECRET: &str = "s3cr3t-pw";
+
+    /// Display and Debug of the refusal. Both must be free of the URL.
+    fn refusal(builders: &[&str]) -> (String, String) {
         let cfg = BuilderSettings {
-            builders: vec!["not a url".to_string()],
+            builders: builders.iter().map(ToString::to_string).collect(),
             ..BuilderSettings::default()
         };
-        let err = cfg.validate().expect_err("malformed URL");
-        let msg = err.to_string();
-        assert!(msg.contains("not a url"), "{msg}");
-        assert!(msg.contains("builder.builders"), "{msg}");
+        let err = cfg.validate().expect_err("refused builder URL");
+        (err.to_string(), format!("{err:?}"))
+    }
+
+    fn assert_refusal_without_the_value(builders: &[&str], expected: &str) {
+        let (msg, debug) = refusal(builders);
+        assert_eq!(msg, expected);
+        for text in [&msg, &debug] {
+            for raw in builders {
+                assert!(!text.contains(raw), "{text}");
+            }
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(!text.contains("relay.example"), "{text}");
+        }
     }
 
     #[test]
-    fn ftp_url_errors_naming_the_value() {
-        let cfg = BuilderSettings {
-            builders: vec!["ftp://relay.example".to_string()],
-            ..BuilderSettings::default()
-        };
-        let err = cfg.validate().expect_err("ftp rejected");
-        let msg = err.to_string();
-        assert!(msg.contains("ftp://relay.example"), "{msg}");
+    fn malformed_url_errors_without_the_value() {
+        assert_refusal_without_the_value(
+            &["not a url"],
+            "builder.builders: builders[0]: malformed builder URL (from default)",
+        );
     }
 
     #[test]
-    fn file_url_errors_naming_the_value() {
-        let cfg = BuilderSettings {
-            builders: vec!["file:///tmp/builder".to_string()],
-            ..BuilderSettings::default()
-        };
-        let err = cfg.validate().expect_err("file:// rejected");
-        let msg = err.to_string();
-        assert!(msg.contains("file:///tmp/builder"), "{msg}");
+    fn ftp_url_errors_without_the_value() {
+        assert_refusal_without_the_value(
+            &["ftp://relay.example"],
+            "builder.builders: builders[0]: builder URL must start with http:// or https:// \
+             (from default)",
+        );
+    }
+
+    #[test]
+    fn file_url_errors_without_the_value() {
+        let (msg, debug) = refusal(&["file:///tmp/builder"]);
+        assert_eq!(
+            msg,
+            "builder.builders: builders[0]: builder URL must start with http:// or https:// \
+             (from default)"
+        );
+        for text in [&msg, &debug] {
+            assert!(!text.contains("file:"), "{text}");
+            assert!(!text.contains("/tmp/builder"), "{text}");
+        }
+    }
+
+    #[test]
+    fn userinfo_url_too_long_errors_without_the_value() {
+        let raw =
+            format!("https://user:{SECRET}@relay.example/{}", "a".repeat(MAX_BUILDER_URL_SIZE));
+        assert_refusal_without_the_value(
+            &[&raw],
+            "builder.builders: builders[0]: builder URL exceeds 2048 bytes (from default)",
+        );
+    }
+
+    #[test]
+    fn userinfo_url_malformed_errors_without_the_value() {
+        let raw = format!("https://user:{SECRET}@relay.example:99999");
+        assert_refusal_without_the_value(
+            &[&raw],
+            "builder.builders: builders[0]: malformed builder URL (from default)",
+        );
+    }
+
+    #[test]
+    fn userinfo_url_with_wrong_scheme_errors_without_the_value() {
+        let raw = format!("ftp://user:{SECRET}@relay.example");
+        assert_refusal_without_the_value(
+            &[&raw],
+            "builder.builders: builders[0]: builder URL must start with http:// or https:// \
+             (from default)",
+        );
+    }
+
+    #[test]
+    fn userinfo_url_with_an_empty_host_errors_without_the_value() {
+        let raw = format!("https://user:{SECRET}@");
+        assert_refusal_without_the_value(
+            &[&raw],
+            "builder.builders: builders[0]: malformed builder URL (from default)",
+        );
+    }
+
+    #[test]
+    fn refusal_names_the_index_of_the_first_bad_url() {
+        let bad = format!("ftp://user:{SECRET}@relay.example");
+        let later = format!("https://user:{SECRET}@relay.example:99999");
+        assert_refusal_without_the_value(
+            &["https://ok.example", "http://127.0.0.1:18550", &bad, &later],
+            "builder.builders: builders[2]: builder URL must start with http:// or https:// \
+             (from default)",
+        );
     }
 
     #[test]

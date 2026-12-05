@@ -261,8 +261,8 @@ const UNKNOWN_FORK_VERSION: [u8; 4] = [0xFF; 4];
 
 /// Push `[builder]` URLs / min_bid / boost into the validator store.
 ///
-/// A malformed URL is an error that names the offending value. An empty
-/// `builders` list is legal (local-only).
+/// A malformed URL is an error that names the list index and the reason, not
+/// the URL. An empty `builders` list is legal (local-only).
 pub fn apply_builder_settings(
     store: &ValidatorStore,
     settings: &BuilderSettings,
@@ -751,15 +751,26 @@ builder_boost_factor = 80
     }
 
     #[test]
-    fn malformed_builder_url_errors_naming_the_value() {
+    fn malformed_builder_url_errors_without_the_value() {
         let store = ValidatorStore::new([0xaau8; 20], 30_000_000);
         let settings = BuilderSettings {
-            builders: vec!["not a url".to_string()],
+            builders: vec![
+                "https://relay.example".to_string(),
+                "https://user:s3cr3t-pw@relay.example:99999".to_string(),
+            ],
             ..BuilderSettings::default()
         };
         let err = apply_builder_settings(&store, &settings).expect_err("malformed URL");
         let msg = err.to_string();
-        assert!(msg.contains("not a url"), "{msg}");
+        assert!(msg.contains("builder.builders: builders[1]: malformed builder URL"), "{msg}");
+        for text in [msg, format!("{err:?}")] {
+            assert!(!text.contains("s3cr3t-pw"), "{text}");
+            assert!(!text.contains("relay.example"), "{text}");
+        }
+        assert!(
+            store.builders(&[0x11u8; 48]).is_empty(),
+            "a refused list must not reach the store"
+        );
     }
 
     // Shared mock helpers (RF4-24): error-by-default MockBeaconNodeClient with overrides.

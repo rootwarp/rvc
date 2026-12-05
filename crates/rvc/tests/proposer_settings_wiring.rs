@@ -159,16 +159,23 @@ fn malformed_builder_url_does_not_publish_a_store() {
     let mut args = StartArgs::default();
     args.builder.block_selection_mode = Some(BlockSelectionMode::ExecutionOnly);
     let mut config = Config::load(None, args).expect("cli load");
-    config.builder.builders = vec!["not a url".to_string()];
+    config.builder.builders = vec![
+        "https://relay.example".to_string(),
+        "https://user:s3cr3t-pw@relay.example:99999".to_string(),
+    ];
     let (_dir, path) = validators_file(&two_validators());
     let result = ServiceBuilder::new(config).build_validator_store(Some(&path));
     let Err(err) = result else {
         panic!("malformed builder url must not publish a store");
     };
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains("s3cr3t-pw"), "{text}");
+        assert!(!text.contains("relay.example"), "{text}");
+    }
     match err {
         ConfigError::Invalid { field, message, .. } => {
             assert_eq!(field, "builder.builders");
-            assert!(message.contains("not a url"), "{message}");
+            assert_eq!(message, "builders[1]: malformed builder URL");
         }
         other => panic!("expected Invalid, got {other}"),
     }
