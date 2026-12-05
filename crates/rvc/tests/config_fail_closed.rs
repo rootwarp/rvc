@@ -429,6 +429,32 @@ fn every_shipped_toml_parses_strict() {
             panic!("{} must parse under strict keys: {err}", path.display());
         });
     }
+
+    let mut template = fs::read_to_string(root.join("scripts/devnet/config/templates/config.toml"))
+        .expect("devnet config template");
+    for (placeholder, value) in [
+        ("@@BEACON_URL@@", "http://127.0.0.1:5052"),
+        ("@@KEYSTORE_PATH@@", "/data/keys/rvc"),
+        ("@@PASSWORD_FILE@@", "/data/passwords.txt"),
+        ("@@SLASHING_DB_PATH@@", "/data/slashing_protection.sqlite"),
+        ("@@NETWORK@@", "custom"),
+        ("@@GENESIS_TIME@@", "1700000000"),
+        (
+            "@@GENESIS_VALIDATORS_ROOT@@",
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+        ),
+        ("@@VALIDATORS_CONFIG@@", "/data/validators.toml"),
+        ("@@LOG_LEVEL@@", "info"),
+        ("@@METRICS_PORT@@", "8080"),
+        ("@@DOPPELGANGER_DETECTION@@", "false"),
+    ] {
+        template = template.replace(placeholder, value);
+    }
+    assert!(!template.contains("@@"), "unrendered placeholder in the devnet template: {template}");
+    let file = write_toml(&template);
+    Config::from_file(file.path()).unwrap_or_else(|err| {
+        panic!("devnet config template must parse under strict keys: {err}");
+    });
 }
 
 #[test]
@@ -464,6 +490,135 @@ role = ["proposal"]
         ),
         "{err:?}"
     );
+}
+
+/// A semantic error names the full key path, also inside `[beacon]` and `[server]`.
+#[test]
+fn semantic_errors_name_the_full_key_path() {
+    let rows = [
+        (format!("metrics_port = \"{SECRET}\"\n"), "metrics_port"),
+        (format!("network = \"{SECRET}\"\n"), "network"),
+        (format!("[server]\nmetrics_port = \"{SECRET}\"\n"), "server.metrics_port"),
+        (format!("[server]\nmetrics_address = \"{SECRET}\"\n"), "server.metrics_address"),
+        (format!("[beacon]\nmax_body_bytes = \"{SECRET}\"\n"), "beacon.max_body_bytes"),
+        ("[[beacon_nodes_config]]\nurl = 5\n".to_string(), "beacon_nodes_config[0].url"),
+        (
+            "[[beacon.beacon_nodes_config]]\nurl = \"http://a:5052\"\n\
+             [[beacon.beacon_nodes_config]]\nurl = 5\n"
+                .to_string(),
+            "beacon.beacon_nodes_config[1].url",
+        ),
+        (
+            format!(
+                "[[beacon.beacon_nodes_config]]\nurl = \"http://a:5052\"\nroles = \"{SECRET}\"\n"
+            ),
+            "beacon.beacon_nodes_config[0].roles",
+        ),
+    ];
+    for (contents, expected) in rows {
+        let (file, err) = load_err(&contents);
+        assert!(
+            matches!(
+                &err,
+                ConfigError::Parse { path: Some(path), file: Some(p), .. }
+                    if path == expected && p == file.path()
+            ),
+            "{expected}: {err:?}"
+        );
+        let (display, debug, chained) = renderings(err);
+        assert_no_secret(expected, &display, &debug, &chained);
+        assert!(display.contains(&format!("key `{expected}`")), "{display}");
+    }
+}
+
+/// A backtick inside an unknown key does not cut the key.
+#[test]
+fn unknown_key_with_a_backtick_is_named_whole() {
+    for (contents, expected) in [
+        ("\"a`b\" = 1\n", "a`b"),
+        ("[slashing]\n\"x`, expected `y\" = 1\n", "x`, expected `y"),
+        ("[[beacon.beacon_nodes_config]]\nurl = \"http://a:5052\"\n\"r`\" = 1\n", "r`"),
+    ] {
+        let (file, err) = load_err(contents);
+        assert!(
+            matches!(
+                &err,
+                ConfigError::UnknownKey { key, file: Some(p) } if key == expected && p == file.path()
+            ),
+            "{expected}: {err:?}"
+        );
+    }
+}
+
+const DATETIME: &str = "1979-05-27T07:32:00Z";
+
+/// The error text has no datetime value and no toml-internal datetime key.
+fn assert_no_datetime(label: &str, display: &str, debug: &str, chained: &str) {
+    for (kind, text) in [("display", display), ("debug", debug), ("anyhow", chained)] {
+        assert!(!text.contains(DATETIME), "{label} {kind} echoes the datetime: {text}");
+        assert!(!text.contains("1979"), "{label} {kind} echoes the datetime: {text}");
+        assert!(!text.contains("$__toml_private"), "{label} {kind} names the sentinel: {text}");
+    }
+}
+
+/// toml 0.8 reads a table that holds `$__toml_private_datetime` as a datetime
+/// and drops the sibling keys. No config table accepts a datetime, so the load
+/// still fails. The error shows neither the dropped value nor the datetime.
+#[test]
+fn a_table_with_the_toml_datetime_sentinel_fails_closed() {
+    let sentinel = format!("\"$__toml_private_datetime\" = \"{DATETIME}\"\n");
+    for contents in [
+        format!("{sentinel}slashing_db_path = \"{SECRET}\"\n"),
+        format!("[slashing]\n{sentinel}allow_fresh_db = true\nsecret = \"{SECRET}\"\n"),
+        format!("[server]\n{sentinel}metrics_port = 1\nsecret = \"{SECRET}\"\n"),
+        format!("[beacon]\n{sentinel}url = \"{SECRET}\"\n"),
+        format!("[[beacon.beacon_nodes_config]]\n{sentinel}url = \"{SECRET}\"\n"),
+        format!("[[beacon_nodes_config]]\n{sentinel}url = \"{SECRET}\"\n"),
+        format!("beacon = {DATETIME}\n"),
+        format!("server = {DATETIME}\n"),
+        format!("metrics_port = {DATETIME}\n"),
+        format!("[beacon]\nmax_body_bytes = {DATETIME}\n"),
+    ] {
+        let (_file, err) = load_err(&contents);
+        let (display, debug, chained) = renderings(err);
+        assert_no_secret(&contents, &display, &debug, &chained);
+        assert_no_datetime(&contents, &display, &debug, &chained);
+    }
+}
+
+/// A `beacon` or `server` value that is not a table names the key and asks for a table.
+#[test]
+fn a_non_table_beacon_or_server_names_the_key() {
+    for section in ["beacon", "server"] {
+        for value in [DATETIME, "5", "\"x\""] {
+            let (file, err) = load_err(&format!("{section} = {value}\n"));
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::Parse {
+                        path: Some(path),
+                        kind: ParseKind::InvalidType { expected },
+                        file: Some(p),
+                        ..
+                    } if path == section && expected == "a table" && p == file.path()
+                ),
+                "{section} = {value}: {err:?}"
+            );
+            let display = err.to_string();
+            assert!(display.contains(&format!("key `{section}`")), "{display}");
+            assert!(display.contains("expected a table"), "{display}");
+        }
+        let (file, err) =
+            load_err(&format!("[{section}]\n\"$__toml_private_datetime\" = \"{DATETIME}\"\n"));
+        assert!(
+            matches!(
+                &err,
+                ConfigError::Parse { path: Some(path), kind: ParseKind::InvalidType { expected }, file: Some(p), .. }
+                    if path == section && expected == "a table" && p == file.path()
+            ),
+            "[{section}] sentinel: {err:?}"
+        );
+    }
 }
 
 fn chain_message(chained: &str) -> &str {

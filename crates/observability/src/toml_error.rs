@@ -237,10 +237,18 @@ fn backtick_payload(message: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// Key of serde's `` unknown field `KEY`, expected … `` message.
+///
+/// The key can hold a backtick, so the end is found from the serde tail: the
+/// last `` `, expected `` marker, or `` `, there are no fields``. The tail names
+/// only fields of the schema. A message without one of these tails gives no
+/// key, so the caller drops it as [`ParseKind::Other`].
 fn unknown_field_key(message: &str) -> Option<String> {
-    let rest = message.trim_start().strip_prefix("unknown field ")?;
-    let rest = rest.strip_prefix('`')?;
-    let end = rest.find('`')?;
+    let rest = message.trim_start().strip_prefix("unknown field `")?;
+    let end = rest
+        .strip_suffix("`, there are no fields")
+        .map(str::len)
+        .or_else(|| rest.rfind("`, expected "))?;
     Some(rest[..end].to_string())
 }
 
@@ -374,5 +382,43 @@ mod tests {
         );
         assert_eq!((classified.line, classified.column), (Some(3), Some(1)));
         assert_eq!(classified.to_string(), format!("unknown key `a\\n{}`", "k".repeat(61)));
+
+        let classified = classify_data_message("unknown field `\r\tk`, expected `b`");
+        assert_eq!(classified.to_string(), "unknown key `\\r\\tk`");
+    }
+
+    /// An `unknown field` message without a serde tail is fixed text. No key is taken from it.
+    #[test]
+    fn unknown_field_without_a_serde_tail_is_other() {
+        for message in [
+            "unknown field `a`b`",
+            "unknown field `foo` for value `https://alice:SECRET@host`",
+            "unknown field `foo`, expectedSECRET`",
+        ] {
+            for classified in
+                [classify_data_message(message), classify_document_message(message, None, None)]
+            {
+                assert_eq!(classified.unknown_key, None, "{message}");
+                assert_eq!(classified.kind, ParseKind::Other, "{message}");
+                assert!(!classified.to_string().contains("SECRET"), "{message}");
+            }
+        }
+    }
+
+    /// A backtick in the key does not end it. The serde tail after the key is dropped.
+    #[test]
+    fn unknown_key_keeps_a_backtick_in_the_name() {
+        for (message, key) in [
+            ("unknown field `a`b`, expected `x`", "a`b"),
+            ("unknown field `a`, expected `b``, expected one of `x`, `y`", "a`, expected `b`"),
+            ("unknown field `a`b`, there are no fields", "a`b"),
+            ("unknown field `a`, expected `b`, there are no fields", "a`, expected `b"),
+        ] {
+            assert_eq!(
+                classify_data_message(message).unknown_key.as_deref(),
+                Some(key),
+                "{message}"
+            );
+        }
     }
 }

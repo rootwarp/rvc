@@ -17,7 +17,7 @@ use url::Url;
 
 use beacon::ResponseCaps;
 
-use super::error::{parse_data_error, parse_error, ConfigError};
+use super::error::{parse_data_error, parse_error, ConfigError, ParseKind};
 use super::network::Network;
 use super::start::StartArgs;
 use crate::orchestrator::dispatch::DispatchLimits;
@@ -350,66 +350,30 @@ impl Default for Config {
 /// `[beacon]` table plus the TOML-only `beacon_nodes_config` array (names
 /// [`BnRole`], so it cannot live on `rvc-config::BeaconConfig`).
 ///
-/// Serde cannot `deny_unknown_fields` across `flatten`. This removes only
-/// `beacon_nodes_config` and deserializes the rest as the strict `BeaconConfig`.
-#[derive(Debug, Default)]
+/// Serde cannot `deny_unknown_fields` across `flatten`. `Config::from_toml_value`
+/// takes `beacon_nodes_config` out of the table first. Serde then reads the
+/// rest as the strict `BeaconConfig`, and an error keeps its key path.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
 struct BeaconSection {
     inner: BeaconConfig,
+    #[serde(skip)]
     beacon_nodes_config: Vec<BeaconNodeEntry>,
-}
-
-impl<'de> Deserialize<'de> for BeaconSection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = toml::Value::deserialize(deserializer)?;
-        let toml::Value::Table(mut table) = value else {
-            return Err(serde::de::Error::custom(format!(
-                "invalid type: {}, expected a table",
-                value.type_str()
-            )));
-        };
-        let beacon_nodes_config = match table.remove("beacon_nodes_config") {
-            Some(entry) => Vec::<BeaconNodeEntry>::deserialize(entry)
-                .map_err(|err| serde::de::Error::custom(err.message()))?,
-            None => Vec::new(),
-        };
-        let inner = BeaconConfig::deserialize(toml::Value::Table(table))
-            .map_err(|err| serde::de::Error::custom(err.message()))?;
-        Ok(Self { inner, beacon_nodes_config })
-    }
 }
 
 /// `[server]` table plus leftover-key sentinels.
 ///
-/// Serde cannot `deny_unknown_fields` across `flatten`. This removes only
-/// `grpc_port` and `grpc_address`, then deserializes the strict `ServerConfig`.
-#[derive(Debug, Default)]
+/// Serde cannot `deny_unknown_fields` across `flatten`. `Config::from_toml_value`
+/// takes `grpc_port` and `grpc_address` out of the table first. Serde then
+/// reads the rest as the strict `ServerConfig`, and an error keeps its key path.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
 struct ServerSection {
     inner: ServerConfig,
+    #[serde(skip)]
     grpc_port: Option<toml::Value>,
+    #[serde(skip)]
     grpc_address: Option<toml::Value>,
-}
-
-impl<'de> Deserialize<'de> for ServerSection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = toml::Value::deserialize(deserializer)?;
-        let toml::Value::Table(mut table) = value else {
-            return Err(serde::de::Error::custom(format!(
-                "invalid type: {}, expected a table",
-                value.type_str()
-            )));
-        };
-        let grpc_port = table.remove("grpc_port");
-        let grpc_address = table.remove("grpc_address");
-        let inner = ServerConfig::deserialize(toml::Value::Table(table))
-            .map_err(|err| serde::de::Error::custom(err.message()))?;
-        Ok(Self { inner, grpc_port, grpc_address })
-    }
 }
 
 /// Replacement probes named in `ConfigError::RemovedKey`.
@@ -824,15 +788,7 @@ impl Config {
 
         let flat_network = match map.remove("network") {
             Some(toml::Value::String(s)) => {
-                match serde_path_to_error::deserialize(toml::Value::String(s)) {
-                    Ok(network) => Some(network),
-                    Err(err) => {
-                        return Err(parse_data_error(
-                            &err.into_inner(),
-                            Some("network".to_string()),
-                        ))
-                    }
-                }
+                Some(deserialize_at(toml::Value::String(s), Some("network"))?)
             }
             Some(toml::Value::Table(t)) => {
                 map.insert("network".into(), toml::Value::Table(t));
@@ -855,14 +811,17 @@ impl Config {
             return Err(ConfigError::RemovedKey { key, replacement, file: None });
         }
 
-        let wire: ConfigWire = match serde_path_to_error::deserialize(toml::Value::Table(map)) {
-            Ok(wire) => wire,
-            Err(err) => {
-                let rendered = err.path().to_string();
-                let path = if rendered.is_empty() { None } else { Some(rendered) };
-                return Err(parse_data_error(&err.into_inner(), path));
-            }
-        };
+        let section_nodes = take_section_key(&mut map, "beacon", "beacon_nodes_config")?;
+        let grpc_port = take_section_key(&mut map, "server", "grpc_port")?;
+        let grpc_address = take_section_key(&mut map, "server", "grpc_address")?;
+
+        let mut wire: ConfigWire = deserialize_at(toml::Value::Table(map), None)?;
+        if let Some(nodes) = section_nodes {
+            wire.beacon.beacon_nodes_config =
+                deserialize_at(nodes, Some("beacon.beacon_nodes_config"))?;
+        }
+        wire.server.grpc_port = grpc_port;
+        wire.server.grpc_address = grpc_address;
         let mut cfg = Self::from_wire(wire)?;
         if let Some(path) = flat_logfile_path {
             cfg.logfile.path = Some(path);
@@ -871,6 +830,50 @@ impl Config {
             cfg.network = net;
         }
         Ok(cfg)
+    }
+}
+
+/// Remove `key` from the `section` table.
+///
+/// A `section` that is not a table is an error that names the section and asks
+/// for a table. The value is not shown. toml 0.8 reads a table that holds
+/// `$__toml_private_datetime` as a datetime, so this also covers that table.
+fn take_section_key(
+    map: &mut toml::Table,
+    section: &'static str,
+    key: &str,
+) -> Result<Option<toml::Value>, ConfigError> {
+    match map.get_mut(section) {
+        None => Ok(None),
+        Some(toml::Value::Table(table)) => Ok(table.remove(key)),
+        Some(_) => Err(ConfigError::Parse {
+            file: None,
+            line: None,
+            column: None,
+            path: Some(section.to_string()),
+            kind: ParseKind::InvalidType { expected: "a table".to_string() },
+        }),
+    }
+}
+
+/// Deserialize `value`. An error names the key path below `prefix`, never the value.
+fn deserialize_at<T: serde::de::DeserializeOwned>(
+    value: toml::Value,
+    prefix: Option<&str>,
+) -> Result<T, ConfigError> {
+    serde_path_to_error::deserialize(value).map_err(|err| {
+        let path = key_path(prefix, err.path());
+        parse_data_error(&err.into_inner(), path)
+    })
+}
+
+fn key_path(prefix: Option<&str>, inner: &serde_path_to_error::Path) -> Option<String> {
+    let inner = inner.iter().next().map(|_| inner.to_string());
+    match (prefix, inner) {
+        (None, inner) => inner,
+        (Some(prefix), None) => Some(prefix.to_string()),
+        (Some(prefix), Some(inner)) if inner.starts_with('[') => Some(format!("{prefix}{inner}")),
+        (Some(prefix), Some(inner)) => Some(format!("{prefix}.{inner}")),
     }
 }
 

@@ -689,3 +689,9 @@ The query shows a wrapped epoch as a negative number. Its real value is the numb
 ## Secret providers: the logs of a failed key load have no secret text
 
 A secret-provider task that panics logs `kind=panicked` and the task id. The log line and the load summary do not have the text of the panic. A task that the runtime cancels at shutdown logs `kind=cancelled`, and `rvc_secret_provider_errors_total` counts it with `error_type="task_cancelled"`, not `task_panic`. The error for a keystore secret with an unsupported KDF, cipher, checksum or PRF, or with a hex field that is not valid, does not quote the name or the value from the keystore.
+
+## Config file: an error in `[beacon]` or `[server]` names the full key
+
+An error for a wrong value in `[beacon]`, `[[beacon.beacon_nodes_config]]` or `[server]` now names the full key, for example `beacon.max_body_bytes` or `beacon.beacon_nodes_config[1].url`. Before, the error named only the table. The error still does not show the value.
+
+An unknown key that contains a backtick is now named in full. Before, the name stopped at the backtick. This also applies to the validators file and to `rvc-signer`.
