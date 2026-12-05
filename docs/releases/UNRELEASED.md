@@ -499,7 +499,9 @@ When a secret-provider refresh waits for a keystore import, the shutdown drain n
 
 Since v0.9.0, a refresh does not read a secret again when it already knows the key of its id. A new key under the same id is therefore loaded only at the next restart.
 
-This release changes one case. If you delete a secret and a refresh runs before you create it again under the same id, rvc now loads the new key without a restart. The old key stays loaded until a restart.
+This release changes two cases. If you delete a secret and a refresh runs before you create it again under the same id, rvc now loads the new key without a restart. The old key stays loaded until a restart.
+
+If the provider lists a pubkey for each secret, a refresh now compares that pubkey with the key that it knows for the id. When the listed pubkey changes to a pubkey that is not that key, the refresh reads the secret again and loads the new key without a restart. The old key stays loaded until a restart. If the listed pubkey names a different key than the secret has (for example a GCP secret id with an incorrect pubkey), the refresh reads that secret again only when the listed pubkey changes, not on each refresh. The GCP provider takes the listed pubkey from the secret id, thus with GCP a new key always has a new id (#1172).
 
 ## Doppelganger exit: a test for the keystore lock during the runtime shutdown
 

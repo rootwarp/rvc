@@ -22,6 +22,7 @@ pub struct RefreshService {
     providers: Vec<Arc<dyn SecretProvider>>,
     known_pubkeys: HashSet<[u8; 48]>,
     /// `(provider slot, secret id) → pubkey` for ids this process has already resolved.
+    /// Each entry also holds the last pubkey that a listing gave for the id.
     ///
     /// The slot is the provider's index in [`Self::providers`]. That vec is fixed by
     /// [`Self::new`] / [`Self::with_denylist`]; nothing adds, removes, or reorders it,
@@ -33,11 +34,15 @@ pub struct RefreshService {
     /// known, or skipped by the post-fetch denylist). A fetch error, timeout, or
     /// decrypt failure is not inserted. [`Self::run`] drops every entry whose pubkey
     /// `on_new_key` rejects. A successful listing drops the ids of its slot that it
-    /// does not have, so the map has at most the listed ids. The map holds pubkey
-    /// bytes only: no [`SecretKey`], keystore JSON, or password.
+    /// does not have, so the map has at most the listed ids. It also drops an id
+    /// whose listed `pubkey_hex` is neither the cached pubkey nor the last listed
+    /// pubkey (see [`CachedId::is_stale`]). The map holds pubkey bytes only: no
+    /// [`SecretKey`], keystore JSON, or password.
     ///
-    /// A new key under a cached id is not seen while the old pubkey is known or denylisted.
-    known_ids: HashMap<(usize, String), [u8; 48]>,
+    /// A new key under a cached id is not seen while the old pubkey is known or
+    /// denylisted, if the listing gives no pubkey for the id or its listed pubkey
+    /// does not change.
+    known_ids: HashMap<(usize, String), CachedId>,
     /// Live denylist check (SEC-1b). Consulted every refresh so a key deleted
     /// mid-process is not re-added from the secret provider.
     is_denied: Option<DenylistCheck>,
@@ -131,10 +136,7 @@ impl RefreshService {
                 }
             };
 
-            {
-                let listed: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
-                self.known_ids.retain(|(s, id), _| *s != slot || listed.contains(id.as_str()));
-            }
+            forget_stale_ids(&mut self.known_ids, slot, &entries);
 
             // known_pubkeys / known_ids bookkeeping stays outside the shared pipeline.
             // Skip a fetch when list metadata already names a known pubkey, or when this
@@ -173,13 +175,21 @@ impl RefreshService {
             )
             .await;
 
+            let listed_at_fetch: HashMap<&str, Option<[u8; 48]>> =
+                to_fetch.iter().map(|entry| (entry.id.as_str(), listed_pubkey(entry))).collect();
+            let cached_id = |id: &str, pubkey: [u8; 48]| CachedId {
+                pubkey,
+                listed: listed_at_fetch.get(id).copied().flatten(),
+            };
+
             let mut admitted_this_provider = 0usize;
             for (id, sk) in fetch.keys {
                 let pubkey = sk.public_key().to_bytes();
                 // Cache before the known-pubkey drop so an opaque id whose key is
                 // already loaded is not fetched again. `sk` still drops (and zeroizes)
                 // on the continue below. Denylist was applied inside fetch_provider_keys.
-                self.known_ids.insert((slot, id), pubkey);
+                let entry = cached_id(&id, pubkey);
+                self.known_ids.insert((slot, id), entry);
                 if self.known_pubkeys.contains(&pubkey) {
                     continue;
                 }
@@ -196,7 +206,8 @@ impl RefreshService {
                 admitted_this_provider += 1;
             }
             for (id, pubkey) in fetch.denied {
-                self.known_ids.insert((slot, id), pubkey);
+                let entry = cached_id(&id, pubkey);
+                self.known_ids.insert((slot, id), entry);
             }
 
             // Increment (never overwrite) the boot-set source total by newly admitted keys.
@@ -234,24 +245,17 @@ impl RefreshService {
                 return false;
             }
         }
-        if let Some(ref hex_str) = entry.pubkey_hex {
-            if let Ok(pk) = eth_types::canonical::pubkey_hex::parse_pubkey_hex(hex_str) {
-                if self.known_pubkeys.contains(pk.as_bytes()) {
-                    return false;
-                }
-            }
-        }
-        true
+        !listed_pubkey(entry).is_some_and(|pk| self.known_pubkeys.contains(&pk))
     }
 
     fn cached_pubkey(&self, slot: usize, id: &str) -> Option<[u8; 48]> {
-        self.known_ids.get(&(slot, id.to_owned())).copied()
+        self.known_ids.get(&(slot, id.to_owned())).map(|cached| cached.pubkey)
     }
 
     /// Drop a rejected key from both sets so the next cycle offers it again.
     fn forget_rejected_pubkey(&mut self, pubkey: &[u8; 48]) {
         self.known_pubkeys.remove(pubkey);
-        self.known_ids.retain(|_, cached| cached != pubkey);
+        self.known_ids.retain(|_, cached| cached.pubkey != *pubkey);
     }
 
     /// `on_new_key` returns `true` when the key was kept. `false` drops it from
@@ -285,6 +289,54 @@ impl RefreshService {
         }
         self
     }
+}
+
+/// A resolved id: the pubkey of the key that the fetch returned, and the last
+/// pubkey that a listing gave for the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedId {
+    pubkey: [u8; 48],
+    listed: Option<[u8; 48]>,
+}
+
+impl CachedId {
+    /// A listed pubkey that is neither the fetched pubkey nor the last listed pubkey
+    /// names a new key under the id. A listing that gives no pubkey, or
+    /// that names another key without a change, keeps the entry.
+    fn is_stale(&self, listed_now: Option<[u8; 48]>) -> bool {
+        listed_now.is_some_and(|pk| pk != self.pubkey && Some(pk) != self.listed)
+    }
+}
+
+/// Keep only the ids of `slot` that `entries` lists and that are not stale, so
+/// [`RefreshService::should_fetch`] decides on the listed pubkey of a stale id.
+/// An entry that stays remembers the pubkey of this listing, if it gives one.
+fn forget_stale_ids(
+    known_ids: &mut HashMap<(usize, String), CachedId>,
+    slot: usize,
+    entries: &[SecretKeyEntry],
+) {
+    let listed: HashMap<&str, Option<[u8; 48]>> =
+        entries.iter().map(|entry| (entry.id.as_str(), listed_pubkey(entry))).collect();
+    known_ids.retain(|(s, id), cached| {
+        if *s != slot {
+            return true;
+        }
+        let Some(&listed_now) = listed.get(id.as_str()) else {
+            return false;
+        };
+        if cached.is_stale(listed_now) {
+            return false;
+        }
+        cached.listed = listed_now.or(cached.listed);
+        true
+    });
+}
+
+/// The pubkey that the listing gives for `entry`, if it parses.
+fn listed_pubkey(entry: &SecretKeyEntry) -> Option<[u8; 48]> {
+    let hex_str = entry.pubkey_hex.as_deref()?;
+    eth_types::canonical::pubkey_hex::parse_pubkey_hex(hex_str).ok().map(|pk| *pk.as_bytes())
 }
 
 /// Call `on_new_key` on the blocking pool and return its answer.
@@ -1151,7 +1203,9 @@ mod tests {
         let pk = pubkey_of(&sk);
         let provider = counting_raw("stale", "validator-7", &sk, Arc::new(AtomicUsize::new(0)));
         let mut service = fresh_service(vec![Arc::new(provider)], HashSet::new(), None);
-        service.known_ids.insert((0, "validator-7".to_string()), [7; 48]);
+        service
+            .known_ids
+            .insert((0, "validator-7".to_string()), CachedId { pubkey: [7; 48], listed: None });
 
         assert_eq!(service.refresh().await.len(), 1);
         assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
@@ -1397,6 +1451,275 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk1));
         assert!(!service.known_pubkeys.contains(&pk2));
+    }
+
+    /// The listed `pubkey_hex` of `validator-7` and the key bytes that `fetch_key` serves.
+    type Listed = (String, Zeroizing<[u8; 32]>);
+
+    struct ListedRotation {
+        listed: Arc<Mutex<Listed>>,
+        fetches: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SecretProvider for ListedRotation {
+        fn name(&self) -> &str {
+            "listed-rotation"
+        }
+
+        async fn list_keys(&self) -> Result<Vec<SecretKeyEntry>, SecretProviderError> {
+            let pubkey_hex = self.listed.lock().0.clone();
+            Ok(vec![SecretKeyEntry { id: "validator-7".to_string(), pubkey_hex: Some(pubkey_hex) }])
+        }
+
+        async fn fetch_key(&self, _id: &str) -> Result<KeyMaterial, SecretProviderError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(KeyMaterial::RawKey(self.listed.lock().1.clone()))
+        }
+    }
+
+    fn listed_as(pubkey_hex: &str, sk: &SecretKey) -> Listed {
+        (pubkey_hex.to_string(), Zeroizing::new(sk.to_bytes()))
+    }
+
+    fn listed_with_pubkey(sk: &SecretKey) -> Listed {
+        listed_as(&format!("0x{}", hex::encode(pubkey_of(sk))), sk)
+    }
+
+    fn listed_rotation_service(
+        listed: Listed,
+    ) -> (RefreshService, Arc<Mutex<Listed>>, Arc<AtomicUsize>) {
+        listed_rotation_service_with(listed, HashSet::new(), None)
+    }
+
+    fn listed_rotation_service_with(
+        listed: Listed,
+        known: HashSet<[u8; 48]>,
+        deny: Option<DenylistCheck>,
+    ) -> (RefreshService, Arc<Mutex<Listed>>, Arc<AtomicUsize>) {
+        let listed = Arc::new(Mutex::new(listed));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let provider =
+            ListedRotation { listed: Arc::clone(&listed), fetches: Arc::clone(&fetches) };
+        (fresh_service(vec![Arc::new(provider)], known, deny), listed, fetches)
+    }
+
+    fn hex_of(pubkey: [u8; 48]) -> String {
+        format!("0x{}", hex::encode(pubkey))
+    }
+
+    fn deny_only(denied: [u8; 48]) -> Option<DenylistCheck> {
+        Some(Arc::new(move |pk: &[u8; 48]| *pk == denied))
+    }
+
+    /// A listing that gives a new pubkey under a cached id makes the cache entry stale.
+    #[tokio::test]
+    async fn a_new_listed_pubkey_under_a_cached_id_is_fetched() {
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let pk_a = pubkey_of(&sk_a);
+        let pk_b = pubkey_of(&sk_b);
+        let (mut service, listed, fetches) = listed_rotation_service(listed_with_pubkey(&sk_a));
+
+        let first = service.refresh().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(pubkey_of(&first[0]), pk_a);
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk_a));
+
+        *listed.lock() = listed_with_pubkey(&sk_b);
+        let second = service.refresh().await;
+        assert_eq!(second.len(), 1, "the new listed pubkey is fetched and returned");
+        assert_eq!(pubkey_of(&second[0]), pk_b);
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk_b));
+        assert!(service.known_pubkeys.contains(&pk_a), "the old key stays loaded");
+
+        let third = service.refresh().await;
+        assert!(third.is_empty());
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "the new pubkey is known: no fetch");
+    }
+
+    /// Guard against over-eviction: a listing that gives the cached pubkey keeps the
+    /// cache entry. It passes without the fix too.
+    #[tokio::test]
+    async fn a_cached_id_listed_with_the_same_pubkey_stays_cached() {
+        let sk = SecretKey::generate();
+        let pk = pubkey_of(&sk);
+        let (mut service, _listed, fetches) = listed_rotation_service(listed_with_pubkey(&sk));
+
+        assert_eq!(service.refresh().await.len(), 1);
+        assert!(service.refresh().await.is_empty());
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
+    }
+
+    /// Guard against over-eviction: a listed `pubkey_hex` that does not parse gives no
+    /// pubkey, so the cache entry stays. It passes without the fix too.
+    #[tokio::test]
+    async fn a_cached_id_listed_with_an_unparseable_pubkey_stays_cached() {
+        let sk = SecretKey::generate();
+        let pk = pubkey_of(&sk);
+        let (mut service, _listed, fetches) =
+            listed_rotation_service(listed_as("0xnot-a-pubkey", &sk));
+
+        assert_eq!(service.refresh().await.len(), 1);
+        assert!(service.refresh().await.is_empty());
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "the second cycle is a cache hit");
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
+    }
+
+    /// A rotation away from a cached key that is denylisted, and not loaded, fetches the new key.
+    #[tokio::test]
+    async fn a_new_listed_pubkey_replaces_a_denylisted_cached_id() {
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let pk_a = pubkey_of(&sk_a);
+        let pk_b = pubkey_of(&sk_b);
+        let (mut service, listed, fetches) = listed_rotation_service_with(
+            listed_as("0xnot-a-pubkey", &sk_a),
+            HashSet::new(),
+            deny_only(pk_a),
+        );
+
+        assert!(service.refresh().await.is_empty(), "a denylisted key is not returned");
+        assert!(service.refresh().await.is_empty());
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "a denylisted cached id is not fetched");
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk_a));
+        assert!(!service.known_pubkeys.contains(&pk_a));
+
+        *listed.lock() = listed_with_pubkey(&sk_b);
+        let rotated = service.refresh().await;
+        assert_eq!(rotated.len(), 1, "the new listed pubkey is fetched and returned");
+        assert_eq!(pubkey_of(&rotated[0]), pk_b);
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk_b));
+    }
+
+    /// A rotation onto a denylisted listed pubkey is skipped before `fetch_key`.
+    #[tokio::test]
+    async fn a_new_listed_pubkey_that_is_denylisted_is_not_fetched() {
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let pk_a = pubkey_of(&sk_a);
+        let pk_b = pubkey_of(&sk_b);
+        let (mut service, listed, fetches) = listed_rotation_service_with(
+            listed_with_pubkey(&sk_a),
+            HashSet::new(),
+            deny_only(pk_b),
+        );
+        assert_eq!(service.refresh().await.len(), 1);
+
+        *listed.lock() = listed_with_pubkey(&sk_b);
+        assert!(service.refresh().await.is_empty(), "a denylisted key is not returned");
+        assert!(service.refresh().await.is_empty());
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "a denylisted listed pubkey is not fetched");
+        assert_eq!(service.cached_pubkey(0, "validator-7"), None, "the stale entry is gone");
+        assert!(!service.known_pubkeys.contains(&pk_b));
+        assert!(service.known_pubkeys.contains(&pk_a), "the old key stays loaded");
+    }
+
+    /// A rotation onto a listed pubkey that is already loaded is skipped without a fetch.
+    #[tokio::test]
+    async fn a_new_listed_pubkey_that_is_known_is_not_fetched() {
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let pk_b = pubkey_of(&sk_b);
+        let (mut service, listed, fetches) =
+            listed_rotation_service_with(listed_with_pubkey(&sk_a), HashSet::from([pk_b]), None);
+        assert_eq!(service.refresh().await.len(), 1);
+
+        *listed.lock() = listed_with_pubkey(&sk_b);
+        assert!(service.refresh().await.is_empty(), "a known key is not returned");
+        assert!(service.refresh().await.is_empty());
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "a known listed pubkey is not fetched");
+        assert_eq!(service.cached_pubkey(0, "validator-7"), None, "the stale entry is gone");
+    }
+
+    /// A listed pubkey that names another key is fetched once, and again only when the
+    /// listing changes. An unchanged listing does not cause a fetch and a decrypt each cycle.
+    #[tokio::test]
+    async fn a_listed_pubkey_that_names_another_key_is_fetched_only_when_the_listing_changes() {
+        let sk = SecretKey::generate();
+        let pk = pubkey_of(&sk);
+        let wrong_b = pubkey_of(&SecretKey::generate());
+        let wrong_c = pubkey_of(&SecretKey::generate());
+        let (mut service, listed, fetches) =
+            listed_rotation_service(listed_as(&hex_of(wrong_b), &sk));
+
+        let first = service.refresh().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(pubkey_of(&first[0]), pk);
+        assert!(service.refresh().await.is_empty());
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "an unchanged listing is a cache hit");
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
+
+        *listed.lock() = listed_as(&hex_of(wrong_c), &sk);
+        assert!(service.refresh().await.is_empty());
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "a changed listing is fetched once");
+        assert!(service.refresh().await.is_empty());
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+        *listed.lock() = listed_with_pubkey(&sk);
+        assert!(service.refresh().await.is_empty());
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "a listing of the cached pubkey is a cache hit"
+        );
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk));
+    }
+
+    /// A listing that names another key, then the cached key, then a new key: the
+    /// listing of the cached key replaces the remembered listing, so the new key is fetched.
+    #[tokio::test]
+    async fn a_rotation_after_a_listing_returns_to_the_cached_pubkey_is_fetched() {
+        let sk_a = SecretKey::generate();
+        let sk_b = SecretKey::generate();
+        let pk_a = pubkey_of(&sk_a);
+        let pk_b = pubkey_of(&sk_b);
+        let (mut service, listed, fetches) =
+            listed_rotation_service(listed_as(&hex_of(pk_b), &sk_a));
+
+        let first = service.refresh().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(pubkey_of(&first[0]), pk_a);
+
+        *listed.lock() = listed_with_pubkey(&sk_a);
+        assert!(service.refresh().await.is_empty());
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "a listing of the cached pubkey is a cache hit"
+        );
+
+        *listed.lock() = listed_with_pubkey(&sk_b);
+        let rotated = service.refresh().await;
+        assert_eq!(rotated.len(), 1, "the new listed pubkey is fetched and returned");
+        assert_eq!(pubkey_of(&rotated[0]), pk_b);
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(service.cached_pubkey(0, "validator-7"), Some(pk_b));
+    }
+
+    /// A listing whose `pubkey_hex` does not parse keeps the remembered listing, so the
+    /// same listing that names another key again is still a cache hit.
+    #[tokio::test]
+    async fn an_unparseable_listing_keeps_the_remembered_listed_pubkey() {
+        let sk = SecretKey::generate();
+        let wrong = pubkey_of(&SecretKey::generate());
+        let (mut service, listed, fetches) =
+            listed_rotation_service(listed_as(&hex_of(wrong), &sk));
+        assert_eq!(service.refresh().await.len(), 1);
+
+        *listed.lock() = listed_as("0xnot-a-pubkey", &sk);
+        assert!(service.refresh().await.is_empty());
+        *listed.lock() = listed_as(&hex_of(wrong), &sk);
+        assert!(service.refresh().await.is_empty());
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "the listing did not change: no fetch");
     }
 
     struct ListToggle {
