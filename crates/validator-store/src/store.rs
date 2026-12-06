@@ -1,5 +1,5 @@
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -335,6 +335,12 @@ struct UrlOwned {
     fee_recipient: Option<OwnedValue<Option<[u8; 20]>>>,
     gas_limit: Option<OwnedValue<Option<u64>>>,
     builder_proposals: Option<OwnedValue<bool>>,
+}
+
+impl UrlOwned {
+    fn owns_any(&self) -> bool {
+        self.fee_recipient.is_some() || self.gas_limit.is_some() || self.builder_proposals.is_some()
+    }
 }
 
 /// Local defaults captured when a remote `default_config` first owned each field.
@@ -1221,8 +1227,13 @@ impl ValidatorStore {
     /// pubkeys, and the defaults. Rows are claimed before defaults are
     /// released, so a reader does not observe the local default fee for a
     /// row this document still sets. Validation `Err` returns before any write.
-    /// Two or more omitted pubkeys are logged at warn. Claims and releases
-    /// are logged at info.
+    ///
+    /// A document that changes no URL ownership logs at debug. Otherwise one
+    /// info line gives the counts and the names of the row and default fields
+    /// that the document claimed or released, without values. A claim is a
+    /// field the URL starts to own or gives a new value. `released_pubkeys`
+    /// counts only omitted rows whose URL ownership this document ended, and
+    /// two or more of them also log at warn.
     pub fn apply_remote_document(
         &self,
         rows: Vec<([u8; 48], ValidatorConfigUpdate)>,
@@ -1236,29 +1247,13 @@ impl ValidatorStore {
             ensure_toml_u64("gas_limit", gl)?;
         }
         let row_count = rows.len();
-        let released = missing.len();
-        {
+        let omitted = missing.len();
+        let changes = {
             let _save_guard = self.save_lock.lock();
             let mut state = self.state.write();
-            for (pubkey, update) in rows {
-                apply_remote_proposer_locked(&mut state, &pubkey, &update);
-            }
-            for pubkey in &missing {
-                release_remote_proposer_locked(&mut state, pubkey);
-            }
-            publish_remote_defaults_locked(&mut state, defaults);
-        }
-        info!(
-            rows = row_count,
-            released_pubkeys = released,
-            "proposer config url document applied"
-        );
-        if released > 1 {
-            warn!(
-                released_pubkeys = released,
-                "proposer config url released multiple tracked validators"
-            );
-        }
+            apply_remote_document_locked(&mut state, rows, &missing, defaults)
+        };
+        log_document_changes(row_count, omitted, &changes);
         Ok(())
     }
 
@@ -1760,6 +1755,8 @@ fn apply_remote_proposer_locked(
     pubkey: &[u8; 48],
     update: &ValidatorConfigUpdate,
 ) {
+    #[cfg(test)]
+    probe_store_locks("apply_remote_proposer");
     let Some(generation) = state.validator_gen.get(pubkey).copied() else {
         return;
     };
@@ -1795,13 +1792,178 @@ fn apply_remote_proposer_locked(
     apply_update_locked(state, pubkey, update);
 }
 
+/// One remote document under the caller's `save_lock` and state write guard.
+///
+/// Rows, omitted pubkeys and defaults share the one `&mut StoreState`, so a
+/// reader cannot see a part of the document.
+fn apply_remote_document_locked(
+    state: &mut StoreState,
+    rows: Vec<([u8; 48], ValidatorConfigUpdate)>,
+    missing: &[[u8; 48]],
+    defaults: Option<DefaultUpdate>,
+) -> DocumentChanges {
+    let mut changes = DocumentChanges::default();
+    for (pubkey, update) in rows {
+        let before = live_overlay(state, &pubkey);
+        apply_remote_proposer_locked(state, &pubkey, &update);
+        changes.record_row(&before, &live_overlay(state, &pubkey));
+    }
+    for pubkey in missing {
+        let before = live_overlay(state, pubkey);
+        release_remote_proposer_locked(state, pubkey);
+        changes.record_release(&before, &live_overlay(state, pubkey));
+    }
+    #[cfg(test)]
+    probe_store_locks("apply_remote_document");
+    let before = state.remote_defaults;
+    publish_remote_defaults_locked(state, defaults);
+    changes.record_defaults(&before, &state.remote_defaults);
+    changes
+}
+
+/// The overlay of the current row of `pubkey`. Empty when the URL owns no
+/// field of that row.
+fn live_overlay(state: &StoreState, pubkey: &[u8; 48]) -> UrlOwned {
+    let generation = state.validator_gen.get(pubkey).copied();
+    state
+        .url_owned
+        .get(pubkey)
+        .filter(|owned| Some(owned.generation) == generation)
+        .copied()
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnershipChange {
+    Claimed,
+    Released,
+}
+
+fn ownership_change<T: PartialEq>(
+    before: Option<OwnedValue<T>>,
+    after: Option<OwnedValue<T>>,
+) -> Option<OwnershipChange> {
+    match (before, after) {
+        (None, Some(_)) => Some(OwnershipChange::Claimed),
+        (Some(old), Some(new)) if old.applied != new.applied => Some(OwnershipChange::Claimed),
+        (Some(_), None) => Some(OwnershipChange::Released),
+        _ => None,
+    }
+}
+
+/// Field names that one remote document claimed or released. No values.
+#[derive(Default)]
+struct DocumentChanges {
+    claimed_pubkeys: usize,
+    claimed_fields: BTreeSet<&'static str>,
+    released_fields: BTreeSet<&'static str>,
+    released_pubkeys: usize,
+    default_claims: BTreeSet<&'static str>,
+    default_releases: BTreeSet<&'static str>,
+}
+
+impl DocumentChanges {
+    /// `true` when at least one row field was claimed.
+    fn record_row_fields(&mut self, before: &UrlOwned, after: &UrlOwned) -> bool {
+        let changes = [
+            ("fee_recipient", ownership_change(before.fee_recipient, after.fee_recipient)),
+            ("gas_limit", ownership_change(before.gas_limit, after.gas_limit)),
+            (
+                "builder_proposals",
+                ownership_change(before.builder_proposals, after.builder_proposals),
+            ),
+        ];
+        sort_changes(changes, &mut self.claimed_fields, &mut self.released_fields)
+    }
+
+    fn record_row(&mut self, before: &UrlOwned, after: &UrlOwned) {
+        if self.record_row_fields(before, after) {
+            self.claimed_pubkeys += 1;
+        }
+    }
+
+    fn record_release(&mut self, before: &UrlOwned, after: &UrlOwned) {
+        self.record_row_fields(before, after);
+        if before.owns_any() && !after.owns_any() {
+            self.released_pubkeys += 1;
+        }
+    }
+
+    fn record_defaults(&mut self, before: &RemoteDefaults, after: &RemoteDefaults) {
+        let changes = [
+            ("fee_recipient", ownership_change(before.fee_recipient, after.fee_recipient)),
+            ("gas_limit", ownership_change(before.gas_limit, after.gas_limit)),
+            ("graffiti", ownership_change(before.graffiti, after.graffiti)),
+        ];
+        sort_changes(changes, &mut self.default_claims, &mut self.default_releases);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.claimed_pubkeys == 0
+            && self.released_fields.is_empty()
+            && self.released_pubkeys == 0
+            && self.default_claims.is_empty()
+            && self.default_releases.is_empty()
+    }
+}
+
+/// `true` when at least one field was claimed.
+fn sort_changes(
+    changes: [(&'static str, Option<OwnershipChange>); 3],
+    claimed: &mut BTreeSet<&'static str>,
+    released: &mut BTreeSet<&'static str>,
+) -> bool {
+    let mut any_claimed = false;
+    for (name, change) in changes {
+        match change {
+            Some(OwnershipChange::Claimed) => {
+                any_claimed = true;
+                claimed.insert(name);
+            }
+            Some(OwnershipChange::Released) => {
+                released.insert(name);
+            }
+            None => {}
+        }
+    }
+    any_claimed
+}
+
+fn field_list(names: &BTreeSet<&'static str>) -> String {
+    names.iter().copied().collect::<Vec<_>>().join(",")
+}
+
+fn log_document_changes(rows: usize, omitted: usize, changes: &DocumentChanges) {
+    if changes.is_empty() {
+        debug!(rows, omitted_pubkeys = omitted, "proposer config url document unchanged");
+        return;
+    }
+    info!(
+        rows,
+        claimed_pubkeys = changes.claimed_pubkeys,
+        claimed_fields = %field_list(&changes.claimed_fields),
+        released_fields = %field_list(&changes.released_fields),
+        released_pubkeys = changes.released_pubkeys,
+        omitted_pubkeys = omitted,
+        default_claims = %field_list(&changes.default_claims),
+        default_releases = %field_list(&changes.default_releases),
+        "proposer config url document applied"
+    );
+    if changes.released_pubkeys > 1 {
+        warn!(
+            released_pubkeys = changes.released_pubkeys,
+            "proposer config url released multiple tracked validators"
+        );
+    }
+}
+
 fn release_remote_proposer_locked(state: &mut StoreState, pubkey: &[u8; 48]) {
     let Some(owned) = state.url_owned.get(pubkey).copied() else {
         return;
     };
     let generation = state.validator_gen.get(pubkey).copied();
     #[cfg(test)]
-    invoke_release_hook();
+    probe_store_locks("release_remote_proposer");
     if generation != Some(owned.generation) {
         state.url_owned.remove(pubkey);
         return;
@@ -1821,6 +1983,8 @@ fn release_remote_proposer_locked(state: &mut StoreState, pubkey: &[u8; 48]) {
 }
 
 fn apply_remote_defaults_locked(state: &mut StoreState, update: &DefaultUpdate) {
+    #[cfg(test)]
+    probe_store_locks("apply_remote_defaults");
     if let Some(fee) = update.fee_recipient {
         let current = state.defaults.fee_recipient;
         claim_field(&mut state.remote_defaults.fee_recipient, current, fee);
@@ -1839,6 +2003,8 @@ fn apply_remote_defaults_locked(state: &mut StoreState, update: &DefaultUpdate) 
 }
 
 fn release_remote_defaults_locked(state: &mut StoreState, fields: RemoteDefaultRelease) {
+    #[cfg(test)]
+    probe_store_locks("release_remote_defaults");
     if fields.fee_recipient {
         if let Some(owned) = state.remote_defaults.fee_recipient.take() {
             restore_url_value(&mut state.defaults.fee_recipient, owned);
@@ -1873,6 +2039,11 @@ fn publish_remote_defaults_locked(state: &mut StoreState, defaults: Option<Defau
 }
 
 /// Write `owned.durable` back when `live` is still the remote value.
+///
+/// No production path leaves an owned field at a value other than `applied`:
+/// a claim writes `applied`, a local write ends the ownership of that field,
+/// and a reload keeps ownership only together with `applied`. The equality
+/// check is defence in depth. Tests reach it by writing `state` directly.
 fn restore_url_value<T: Copy + PartialEq>(live: &mut T, owned: OwnedValue<T>) {
     if *live == owned.applied {
         *live = owned.durable;
@@ -2244,10 +2415,10 @@ fn invoke_reload_hook(hook: &'static std::thread::LocalKey<ReloadHookSlot>) {
 
 #[cfg(test)]
 thread_local! {
-    static RELEASE_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
-    static RELEASE_PROBE_STORE: std::cell::RefCell<Option<std::sync::Arc<ValidatorStore>>> =
+    static LOCK_PROBE_STORE: std::cell::RefCell<Option<std::sync::Arc<ValidatorStore>>> =
         const { std::cell::RefCell::new(None) };
-    static RELEASE_LOCKS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_PROBES: std::cell::RefCell<Vec<(&'static str, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static DOCUMENT_HOOK: std::cell::Cell<Option<fn(&StoreState)>> =
         const { std::cell::Cell::new(None) };
 }
@@ -2259,21 +2430,15 @@ fn invoke_document_hook(state: &StoreState) {
     }
 }
 
+/// Record at `site` whether `save_lock` and the state write are both held.
 #[cfg(test)]
-fn invoke_release_hook() {
-    if let Some(hook) = RELEASE_HOOK.with(|slot| slot.get()) {
-        hook();
-    }
-}
-
-#[cfg(test)]
-fn probe_release_locks() {
-    let store = RELEASE_PROBE_STORE.with(|slot| slot.borrow().clone());
+fn probe_store_locks(site: &'static str) {
+    let store = LOCK_PROBE_STORE.with(|slot| slot.borrow().clone());
     let Some(store) = store else {
         return;
     };
     let held = store.save_lock.try_lock().is_none() && store.state.try_write().is_none();
-    RELEASE_LOCKS_HELD.with(|slot| slot.set(held));
+    LOCK_PROBES.with(|probes| probes.borrow_mut().push((site, held)));
 }
 
 #[cfg(test)]
@@ -2291,6 +2456,20 @@ mod tests {
         let mut fr = [0u8; 20];
         fr[0] = id;
         fr
+    }
+
+    /// Run `call` with the lock probe on `store`. Returns each probe site and
+    /// whether `save_lock` and the state write were both held there.
+    fn probe_locks(
+        store: &std::sync::Arc<ValidatorStore>,
+        call: impl FnOnce(),
+    ) -> Vec<(&'static str, bool)> {
+        super::LOCK_PROBES.with(|probes| probes.borrow_mut().clear());
+        super::LOCK_PROBE_STORE
+            .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(store)));
+        call();
+        super::LOCK_PROBE_STORE.with(|slot| *slot.borrow_mut() = None);
+        super::LOCK_PROBES.with(|probes| std::mem::take(&mut *probes.borrow_mut()))
     }
 
     /// `Result::unwrap_err` requires `Debug` on the success type. `ValidatorStore` does not implement it.
@@ -6064,14 +6243,8 @@ builder_boost_factor = 175
                 },
             )
             .unwrap();
-        super::RELEASE_LOCKS_HELD.with(|slot| slot.set(false));
-        super::RELEASE_PROBE_STORE
-            .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&store)));
-        super::RELEASE_HOOK.with(|slot| slot.set(Some(super::probe_release_locks)));
-        store.release_remote_proposer(&pk);
-        super::RELEASE_HOOK.with(|slot| slot.set(None));
-        super::RELEASE_PROBE_STORE.with(|slot| *slot.borrow_mut() = None);
-        assert!(super::RELEASE_LOCKS_HELD.with(|slot| slot.get()));
+        let probes = probe_locks(&store, || store.release_remote_proposer(&pk));
+        assert_eq!(probes, vec![("release_remote_proposer", true)]);
         assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(test_fee_recipient(2)));
     }
 
@@ -6670,10 +6843,11 @@ builder_boost_factor = 175
         assert!(!live.builder_proposals);
     }
 
-    /// Durable C then release, and release then durable C. The release hook
-    /// sees both store locks held. Neither order leaves the URL value live.
+    /// Durable C then release, and release then durable C, run one after the
+    /// other. The release probe sees both store locks held. Neither order
+    /// leaves the URL value live.
     #[test]
-    fn deterministic_release_vs_durable_write_interleavings() {
+    fn release_and_durable_write_in_either_order_keep_the_local_values() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("validators.toml");
         let pk = test_pubkey(1);
@@ -6714,13 +6888,8 @@ builder_boost_factor = 175
                 },
             )
             .unwrap();
-        super::RELEASE_LOCKS_HELD.with(|slot| slot.set(false));
-        super::RELEASE_PROBE_STORE
-            .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&store)));
-        super::RELEASE_HOOK.with(|slot| slot.set(Some(super::probe_release_locks)));
-        store.release_remote_proposer(&pk);
-        super::RELEASE_HOOK.with(|slot| slot.set(None));
-        assert!(super::RELEASE_LOCKS_HELD.with(|slot| slot.get()));
+        let probes = probe_locks(&store, || store.release_remote_proposer(&pk));
+        assert_eq!(probes, vec![("release_remote_proposer", true)]);
         let after_release = store.get_config(&pk).unwrap();
         assert_eq!(after_release.fee_recipient, Some(test_fee_recipient(3)));
         assert_eq!(after_release.gas_limit, Some(21_000_000));
@@ -6731,12 +6900,8 @@ builder_boost_factor = 175
         assert!(!disk.builder_proposals);
 
         store.apply_remote_proposer(&pk, remote_update()).unwrap();
-        super::RELEASE_LOCKS_HELD.with(|slot| slot.set(false));
-        super::RELEASE_HOOK.with(|slot| slot.set(Some(super::probe_release_locks)));
-        store.release_remote_proposer(&pk);
-        super::RELEASE_HOOK.with(|slot| slot.set(None));
-        super::RELEASE_PROBE_STORE.with(|slot| *slot.borrow_mut() = None);
-        assert!(super::RELEASE_LOCKS_HELD.with(|slot| slot.get()));
+        let probes = probe_locks(&store, || store.release_remote_proposer(&pk));
+        assert_eq!(probes, vec![("release_remote_proposer", true)]);
         assert_eq!(store.get_config(&pk).unwrap().fee_recipient, Some(test_fee_recipient(3)));
         assert_eq!(store.get_config(&pk).unwrap().gas_limit, Some(21_000_000));
         store.update_config_durable(&pk, local_update()).unwrap();
@@ -7139,6 +7304,273 @@ builder_boost_factor = 175
         assert_eq!(store.state.read().defaults.graffiti, Some(graffiti));
         assert!(store.state.read().remote_defaults.graffiti.is_some());
         assert_eq!(store.default_gas_limit(), 30_000_000);
+    }
+
+    fn url_owned_row(store: &ValidatorStore, id: u8) -> [u8; 48] {
+        let pk = test_pubkey(id);
+        let mut cfg = ValidatorConfig::new(pk);
+        cfg.fee_recipient = Some(test_fee_recipient(1));
+        cfg.gas_limit = Some(21_000_000);
+        store.add_validator(cfg).unwrap();
+        store.apply_remote_proposer(&pk, remote_fee_and_gas(id)).unwrap();
+        pk
+    }
+
+    fn remote_fee_and_gas(id: u8) -> ValidatorConfigUpdate {
+        ValidatorConfigUpdate {
+            fee_recipient: Some(Some(test_fee_recipient(0x80 | id))),
+            gas_limit: Some(Some(36_000_000)),
+            ..ValidatorConfigUpdate::default()
+        }
+    }
+
+    /// Rows, omitted pubkeys and defaults are one critical section: the
+    /// probe between the row work and the defaults publish sees `save_lock`
+    /// and the state write both held, and so does every helper it calls.
+    #[test]
+    fn a_document_holds_both_store_locks_between_rows_and_defaults() {
+        let store = std::sync::Arc::new(ValidatorStore::new(test_fee_recipient(1), 30_000_000));
+        let kept = url_owned_row(&store, 1);
+        let omitted = url_owned_row(&store, 2);
+        store
+            .apply_remote_defaults(DefaultUpdate {
+                gas_limit: Some(40_000_000),
+                ..DefaultUpdate::default()
+            })
+            .unwrap();
+
+        let probes = probe_locks(&store, || {
+            store
+                .apply_remote_document(
+                    vec![(kept, remote_fee_and_gas(1))],
+                    vec![omitted],
+                    Some(DefaultUpdate {
+                        fee_recipient: Some(test_fee_recipient(7)),
+                        ..DefaultUpdate::default()
+                    }),
+                )
+                .unwrap();
+        });
+
+        assert_eq!(
+            probes,
+            vec![
+                ("apply_remote_proposer", true),
+                ("release_remote_proposer", true),
+                ("apply_remote_document", true),
+                ("apply_remote_defaults", true),
+                ("release_remote_defaults", true),
+            ]
+        );
+        assert_eq!(store.default_fee_recipient(), test_fee_recipient(7));
+        assert_eq!(store.default_gas_limit(), 30_000_000);
+        assert_eq!(store.get_config(&omitted).unwrap().fee_recipient, Some(test_fee_recipient(1)));
+    }
+
+    /// The single-call remote writers hold `save_lock` and the state write
+    /// where they change URL ownership.
+    #[test]
+    fn each_remote_writer_holds_both_store_locks() {
+        let store = std::sync::Arc::new(ValidatorStore::new(test_fee_recipient(1), 30_000_000));
+        let pk = test_pubkey(1);
+        store.add_validator(ValidatorConfig::new(pk)).unwrap();
+
+        let probes = probe_locks(&store, || {
+            store.apply_remote_proposer(&pk, remote_fee_and_gas(1)).unwrap();
+        });
+        assert_eq!(probes, vec![("apply_remote_proposer", true)]);
+
+        let probes = probe_locks(&store, || {
+            store
+                .apply_remote_defaults(DefaultUpdate {
+                    fee_recipient: Some(test_fee_recipient(7)),
+                    ..DefaultUpdate::default()
+                })
+                .unwrap();
+        });
+        assert_eq!(probes, vec![("apply_remote_defaults", true)]);
+
+        let probes =
+            probe_locks(&store, || store.release_remote_defaults(RemoteDefaultRelease::all()));
+        assert_eq!(probes, vec![("release_remote_defaults", true)]);
+        assert_eq!(store.default_fee_recipient(), test_fee_recipient(1));
+    }
+
+    /// A release of a held row ends its ownership: the overlay is gone, by
+    /// the direct call and by a document that omits the row.
+    #[test]
+    fn a_release_drops_the_overlay_of_a_held_row() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let direct = url_owned_row(&store, 1);
+        let omitted = url_owned_row(&store, 2);
+
+        store.release_remote_proposer(&direct);
+        assert!(!store.state.read().url_owned.contains_key(&direct));
+
+        store.apply_remote_document(Vec::new(), vec![omitted], None).unwrap();
+        assert!(store.state.read().url_owned.is_empty());
+        assert_eq!(store.get_config(&omitted).unwrap().gas_limit, Some(21_000_000));
+    }
+
+    fn info_lines(lines: &[&str], message: &str) -> usize {
+        lines.iter().filter(|line| line.contains(" INFO ") && line.contains(message)).count()
+    }
+
+    /// Omitted pubkeys that this store does not own are not releases, so a
+    /// shared fleet URL does not warn about them.
+    #[test]
+    #[tracing_test::traced_test]
+    fn omitted_pubkeys_this_store_does_not_own_are_not_counted_as_released() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let held = test_pubkey(1);
+        store.add_validator(ValidatorConfig::new(held)).unwrap();
+
+        store
+            .apply_remote_document(
+                vec![(held, remote_fee_and_gas(1))],
+                vec![test_pubkey(2), test_pubkey(3), test_pubkey(4)],
+                None,
+            )
+            .unwrap();
+
+        assert!(logs_contain("released_pubkeys=0 omitted_pubkeys=3"));
+        assert!(!logs_contain("released multiple tracked validators"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn two_released_held_rows_warn() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let first = url_owned_row(&store, 1);
+        let second = url_owned_row(&store, 2);
+
+        store.apply_remote_document(Vec::new(), vec![first, second, test_pubkey(3)], None).unwrap();
+
+        assert!(logs_contain("released_pubkeys=2 omitted_pubkeys=3"));
+        assert!(logs_contain("released multiple tracked validators"));
+    }
+
+    /// A document that omits a held row names the fields that row released.
+    #[test]
+    #[tracing_test::traced_test]
+    fn an_omitted_held_row_logs_its_released_fields() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let pk = url_owned_row(&store, 1);
+
+        store.apply_remote_document(Vec::new(), vec![pk], None).unwrap();
+
+        assert!(logs_contain("released_fields=fee_recipient,gas_limit released_pubkeys=1"));
+    }
+
+    /// A document equal to the last one changes no ownership and logs at
+    /// debug only.
+    #[test]
+    #[tracing_test::traced_test]
+    fn an_unchanged_document_logs_at_debug() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let pk = test_pubkey(1);
+        store.add_validator(ValidatorConfig::new(pk)).unwrap();
+        let document = || {
+            store
+                .apply_remote_document(
+                    vec![(pk, remote_fee_and_gas(1))],
+                    Vec::new(),
+                    Some(DefaultUpdate { gas_limit: Some(40_000_000), ..DefaultUpdate::default() }),
+                )
+                .unwrap();
+        };
+        document();
+        document();
+
+        logs_assert(|lines: &[&str]| {
+            match (
+                info_lines(lines, "proposer config url document applied"),
+                lines
+                    .iter()
+                    .filter(|line| {
+                        line.contains(" DEBUG ")
+                            && line.contains("proposer config url document unchanged")
+                    })
+                    .count(),
+            ) {
+                (1, 1) => Ok(()),
+                counts => Err(format!("(info, debug) lines: {counts:?}")),
+            }
+        });
+    }
+
+    /// A remote change of the default fee recipient is logged by field name,
+    /// and so is its release. The fee address is not in the line.
+    #[test]
+    #[tracing_test::traced_test]
+    fn default_claims_and_releases_are_logged_by_field_name() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let fee_document = |fee: [u8; 20]| {
+            store
+                .apply_remote_document(
+                    Vec::new(),
+                    Vec::new(),
+                    Some(DefaultUpdate { fee_recipient: Some(fee), ..DefaultUpdate::default() }),
+                )
+                .unwrap();
+        };
+        let last_info_ends_with = |tail: &'static str| {
+            logs_assert(move |lines: &[&str]| {
+                match lines.iter().rfind(|line| line.contains(" INFO ")) {
+                    Some(line) if line.ends_with(tail) => Ok(()),
+                    other => Err(format!("last info line: {other:?}")),
+                }
+            });
+        };
+        fee_document([0xcdu8; 20]);
+        last_info_ends_with("default_claims=fee_recipient default_releases=");
+        fee_document([0xceu8; 20]);
+        last_info_ends_with("default_claims=fee_recipient default_releases=");
+
+        store
+            .apply_remote_document(
+                Vec::new(),
+                Vec::new(),
+                Some(DefaultUpdate { gas_limit: Some(40_000_000), ..DefaultUpdate::default() }),
+            )
+            .unwrap();
+        last_info_ends_with("default_claims=gas_limit default_releases=fee_recipient");
+        logs_assert(|lines: &[&str]| {
+            match lines.iter().filter(|line| line.contains(" INFO ")).count() {
+                3 => Ok(()),
+                count => Err(format!("{count} info lines")),
+            }
+        });
+        assert!(!logs_contain(&hex::encode([0xcdu8; 20])));
+        assert!(!logs_contain(&hex::encode([0xceu8; 20])));
+    }
+
+    /// A row that the document still names but without one field releases
+    /// that field, and the line names it.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_field_level_release_is_logged_by_field_name() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let pk = url_owned_row(&store, 1);
+
+        store
+            .apply_remote_document(
+                vec![(
+                    pk,
+                    ValidatorConfigUpdate {
+                        fee_recipient: Some(Some(test_fee_recipient(0x81))),
+                        ..ValidatorConfigUpdate::default()
+                    },
+                )],
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+
+        assert!(logs_contain(
+            "claimed_pubkeys=0 claimed_fields= released_fields=gas_limit released_pubkeys=0"
+        ));
+        assert_eq!(store.get_config(&pk).unwrap().gas_limit, Some(21_000_000));
     }
 
     /// Re-insert bumps generation and leaves the overlay while live still

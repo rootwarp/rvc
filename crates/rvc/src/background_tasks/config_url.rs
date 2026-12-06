@@ -3325,6 +3325,96 @@ mod tests {
         assert_eq!(meters.failure.get(), 0);
     }
 
+    /// Cancellation stops only an apply that is not yet dispatched. The apply
+    /// dispatched before shutdown runs to completion, including its release
+    /// of an omitted pubkey, and the task does not end before it. No apply is
+    /// dispatched after shutdown.
+    #[tokio::test]
+    async fn an_apply_dispatched_before_shutdown_completes_and_none_follows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let (store, pk, mut applier) = tracked_row();
+        applier.apply(
+            &store,
+            Some(vec![row(
+                &valid_pubkey_hex(),
+                Some(&fee_hex(0xbb)),
+                Some(true),
+                Some(36_000_000),
+            )]),
+            None,
+        );
+        assert_url_values(&store, &pk);
+
+        let store = Arc::new(store);
+        let applier = Arc::new(Mutex::new(applier));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let applies = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
+        let open_rx = Mutex::new(open_rx);
+        let shutdown = CancellationToken::new();
+        let meters = private_meters();
+
+        let handle = tokio::spawn({
+            let store = Arc::clone(&store);
+            let fetches = Arc::clone(&fetches);
+            let applies = Arc::clone(&applies);
+            let entered = Arc::clone(&entered);
+            let shutdown = shutdown.clone();
+            let meters = meters.clone();
+            async move {
+                start_proposer_config_refresh_with(
+                    ProposerConfigUrlSettings {
+                        url: "http://127.0.0.1/config".to_string(),
+                        refresh_interval: Duration::from_secs(3600),
+                        token: None,
+                        insecure: true,
+                    },
+                    shutdown,
+                    meters,
+                    move || {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(empty_fetched()) }
+                    },
+                    move |fetched| {
+                        applies.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        let _ = open_rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                        applier.lock().unwrap_or_else(|p| p.into_inner()).apply(
+                            &store,
+                            fetched.updates,
+                            fetched.default_update,
+                        );
+                    },
+                )
+                .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("apply dispatched");
+        shutdown.cancel();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!handle.is_finished(), "shutdown must wait for the dispatched apply");
+        assert_url_values(&store, &pk);
+
+        open_tx.send(()).expect("open the apply");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("task ends after the apply")
+            .expect("join");
+        assert_baseline(&store, &pk);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(applies.load(Ordering::SeqCst), 1);
+        assert_eq!(meters.success.get(), 1);
+        assert_eq!(meters.failure.get(), 0);
+    }
+
     #[test]
     #[tracing_test::traced_test]
     fn client_build_failure_is_an_error_and_a_failure_metric() {

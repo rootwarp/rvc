@@ -848,7 +848,13 @@ The end of the in-flight DELETE count does not wait for the key lock any more. B
 
 ## Proposer config URL: a document with only `default_config` is one state write
 
-A proposer-config URL document that has `default_config` and no `proposer_config` is now applied in one state write, like a document with `proposer_config` (#768). Before, rvc set the new defaults and released the omitted owned defaults in two steps, and a reader could see a new remote fee recipient together with an old remote gas limit for a short time. Such a document now logs the info line `proposer config url document applied` with `rows=0`. A default-only document still does not release the validators of an earlier `proposer_config`.
+A proposer-config URL document that has `default_config` and no `proposer_config` is now applied in one state write, like a document with `proposer_config` (#768). Before, rvc set the new defaults and released the omitted owned defaults in two steps, and a reader could see a new remote fee recipient together with an old remote gas limit for a short time. Such a document that changes a default now logs the info line `proposer config url document applied` with `rows=0`. A default-only document still does not release the validators of an earlier `proposer_config`.
+
+## Proposer config URL: the document log names the changed fields
+
+A proposer-config URL document that changes no URL ownership now logs `proposer config url document unchanged` at debug, not at info (#769). A document that changes ownership logs one info line, `proposer config url document applied`. The line gives the row fields that the document claimed or released (`claimed_pubkeys`, `claimed_fields`, `released_fields`), the default fields (`default_claims`, `default_releases`), `released_pubkeys` and `omitted_pubkeys`. A claim is a field that the URL starts to own or gives a new value. The line has field names and counts, not values. Thus a new remote default fee recipient now shows at info.
+
+Before, `released_pubkeys` counted each pubkey that the previous document named and the new document omits, also a pubkey that this validator client does not hold or own. On a shared fleet URL, the warn `proposer config url released multiple tracked validators` could thus show without a release. Now `released_pubkeys` counts only the rows whose URL ownership the document ended, and only two or more of them give the warn. `omitted_pubkeys` gives the old count.
 
 ## Doppelganger: a not-live answer counts only from a synced beacon node that is not syncing
 
