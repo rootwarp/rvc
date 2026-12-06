@@ -19,7 +19,11 @@
 //! ident with `r#` removed. `r#None` is not the `None` sentinel. Comments and
 //! strings are not idents. The scan keeps reading inside a call's arguments, so
 //! a nested call is visited too. A `::<` with no `>` inside the enclosing call
-//! does not consume tokens past that call.
+//! does not consume tokens past that call. In a macro body, `$executor.spawn(..)`
+//! is read like `executor.spawn(..)`. Any other `$name` receiver of those
+//! methods in the production prefix fails the file, because the scan cannot
+//! tell what the metavariable holds. Other receivers that do not end in
+//! `executor` (UFCS, `.clone()`, `executor()`) are not seen.
 //!
 //! The production cut is the first token `#[cfg(test)]` followed by `mod`
 //! (`bn_test_cut`). A bare `#[cfg(test)]` does not end the region.
@@ -31,14 +35,32 @@
 //! production prefix is checked with the lexer mask, so a multibyte
 //! char literal there fails the file. One inside the test module is outside
 //! that prefix. A `///` or `//!` line is a comment, not a call, so the `run`
-//! doc comment in `liveness_loop.rs` ("Spawns no tasks") is not a spawn.
+//! doc comment in `liveness_loop.rs` ("Spawns no tasks") is not a spawn. A call
+//! under a bare `#[cfg(test)]` above the module, on a statement or on a
+//! function, is still a production site. That over-counts and fails closed;
+//! a cut at the bare attribute would drop the liveness spawn.
 //!
 //! A site passes only when:
 //!
 //! 1. the immediately preceding non-empty line is a `// detached:` comment, or
 //! 2. it is one of the six shape-B spawns in
 //!    `plan/tracing-2026-08-06/spawn-census.md`, and the loop **file** named there
-//!    contains `parent: None` and `follows_from` for that task.
+//!    contains `follows_from` and one `parent: None,` whose next argument is the
+//!    task string, and the item that holds the root is the census loop item.
+//!    The first `loop {` after the root inside the root's block must be
+//!    provably in place, or the row fails (fail closed). The `loop` opens a
+//!    statement (after `;` `{` `}`), is a match arm value, is the value of a
+//!    statement `let NAME =`, or is one of those behind a label. Every opener
+//!    between it and the root's block is a `{` (a `(` or `[` group fails) in
+//!    one exact shape: a bare or labeled block in such a position, `else {`
+//!    after an accepted `if`, `loop {`, or an `if`/`while`/`for`/`match` head
+//!    whose keyword is in such a position and whose head tokens are idents,
+//!    literals, `()`/`[]` groups, paths, and comparison or arithmetic
+//!    operators (no `|`, `->`, `!` macro, `async`, `move`, `const`, `unsafe`,
+//!    and `=` only in `if let`/`while let`). Any other block fails the row. A
+//!    loop outside the root's block or above the root does not count.
+//!    The scan does not prove that the loop runs: a `return;` above it passes.
+//!    The loop file is a tracked regular file whose real path is its repo path.
 //!
 //! A window around the spawn line is not classification (2). `monitoring_push` and
 //! `proposer_config_refresh` are spawned in `bootstrap/tasks.rs`; their loops live
@@ -48,14 +70,51 @@
 //! Census rows are content anchors. A production site is `(file, enclosing
 //! item, task, call)`. A shape-B loop is `(loop file, item containing the
 //! loop)`. A not-site is `(file, enclosing item, task)`. The task is the whole
-//! first argument: a plain string literal, or the only `const` of that name in
-//! the production prefix whose initializer is a plain string followed by `;`.
-//! The next token after that argument is a comma. `enclosing_item` resolves
-//! the item on that prefix. A hit inside an item whose name is declared twice,
-//! an untrusted token stream, a raw ident the resolver refuses, or a hit
-//! outside every fn and `macro_rules!` fails the file. The call scan still sees a call in that file; the anchor does not
-//! return a successful list that omitted it. A blank line does not change an
-//! anchor. A census path cell is repo-relative.
+//! first argument: a plain string literal, or the name of a `const` in the
+//! production prefix. That const is an item outside every `()` `[]` `{}` (not
+//! in an `impl`, `trait`, `mod`, function body, attribute, or macro call), has
+//! no `#[cfg]` or `#[cfg_attr]`, and its initializer is a plain string
+//! followed by `;`. A const generic parameter (`<const X: usize>`) is not a
+//! declaration. A second `const` of that name at any depth, an initializer
+//! that is not a plain string, a type that cannot be skipped before the next
+//! item keyword, any other ident of that name in the prefix (a `let`,
+//! `static`, `use`, parameter, pattern, or `$NAME`), or a glob `use` inside any
+//! delimiter group fails the call that uses the name. The lookup is
+//! lexical, not a scope resolver; those refusals close the shadowing gaps it
+//! can see. The next token after the task argument is a comma.
+//! `enclosing_item` resolves the item on that prefix. A `mod`, `impl`, `trait`,
+//! or `macro_rules!` inside a function keeps that function as a prefix. A hit
+//! inside an item whose name is declared twice, an untrusted token stream, a
+//! raw or non-ASCII ident the resolver refuses, or a hit outside every fn and
+//! `macro_rules!` fails the file. The call scan still sees a call in that file;
+//! the anchor does not return a successful list that omitted it. A blank line
+//! does not change an anchor.
+//!
+//! The census markdown is strict. Each table section is found by the one `#`
+//! heading that contains its name; none or two is an error, and a heading in a
+//! code fence does not count. The header names the expected columns, and the
+//! separator follows it. An indented row, a later row with `---`, a code fence,
+//! a second table, a short row, an empty cell, or a line pin is an error. A
+//! census path cell is repo-relative.
+//!
+//! Physical lines still decide three things: the `// detached:` rule (the
+//! preceding non-empty line), the liveness column-0 module attribute, and the
+//! diagnostic line in a failure. `SourceItems` parses bytes, not lexer tokens.
+//!
+//! Known gaps. Each one needs more than a token rule:
+//! - A receiver that does not end in `executor` (UFCS, `.clone()`, an alias,
+//!   `executor()`) is not seen. #793 tracks it.
+//! - The scan does not prove that a shape-B loop is reached: a `return;` above
+//!   it or an `if false` around it still passes. That needs control flow, not
+//!   tokens. A block the shape list does not name fails the row, so a
+//!   closure, `async`, `const`, macro body, or `()`/`[]` group on the path is
+//!   refused at the token layer.
+//! - The task lookup is lexical. It cannot see a name that a macro expansion
+//!   or a top-level glob import brings in where a call resolves it.
+//! - `SourceItems` refuses a raw or non-ASCII ident in the prefix. That fails
+//!   the file; resolving those idents needs a change to the shared resolver.
+//! - `load_executor` and `tracked_nul` read a tracked `.rs` symlink through the
+//!   link. That is a separate issue.
 //!
 //! `census_anchors_match_sources` checks those rows, the liveness content
 //! shape, and the bn-manager section. The liveness shape is token order: the
@@ -81,6 +140,7 @@ const DETACHED_PIN: usize = 11;
 const SHAPE_A_PIN: usize = 0;
 
 const CENSUS: &str = "plan/tracing-2026-08-06/spawn-census.md";
+const SHAPE_B_HEADER: &[&str] = &["Task", "Spawn file", "Spawn item", "Loop file", "Loop item"];
 
 /// Empty. A site is classified by a `// detached:` comment or a census shape-B
 /// row. Entries are never an escape hatch.
@@ -165,6 +225,8 @@ struct ExecHit {
     open: usize,
     kind: Kind,
     is_site: bool,
+    /// `$name.spawn(..)` in a macro body, where `name` does not end in `executor`.
+    metavar: Option<String>,
 }
 
 fn exec_method(name: &str) -> Option<Kind> {
@@ -253,11 +315,23 @@ fn executor_calls(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Vec<E
         while limit.len() > 1 && i >= *limit.last().unwrap() {
             limit.pop();
         }
-        if !call_word(src, &toks[i]).is_some_and(|word| word.ends_with("executor")) {
+        // `$executor` is read at its ident; any other `$name` receiver is kept for the caller.
+        let (receiver, metavar) = if toks[i].2 == TokenKind::Dollar {
+            let ident = next_solid(toks, i + 1);
+            match toks.get(ident).and_then(|tok| call_word(src, tok)) {
+                Some(word) if !word.ends_with("executor") => (ident, Some(word.to_string())),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if call_word(src, &toks[i]).is_some_and(|word| word.ends_with("executor")) {
+            (i, None)
+        } else {
             i += 1;
             continue;
-        }
-        let dot = next_solid(toks, i + 1);
+        };
+        let dot = next_solid(toks, receiver + 1);
         let name = next_solid(toks, dot + 1);
         let kind = toks.get(name).and_then(|tok| call_word(src, tok)).and_then(exec_method);
         if !matches!(toks.get(dot).map(|tok| tok.2), Some(TokenKind::Dot)) || kind.is_none() {
@@ -303,7 +377,7 @@ fn executor_calls(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Vec<E
             Kind::RegisterOpt => !last_arg_is_none(src, toks, open, close),
             Kind::Spawn | Kind::Register => true,
         };
-        out.push(ExecHit { at: toks[i].0, open, kind: kind.unwrap(), is_site });
+        out.push(ExecHit { at: toks[i].0, open, kind: kind.unwrap(), is_site, metavar });
         // Keep scanning the argument list so a nested call is not skipped.
         // The turbofish skip above cannot run past this call.
         limit.push(after_close);
@@ -376,9 +450,41 @@ fn preceding_nonempty<'a>(lines: &[&'a str], line_1based: usize) -> Option<&'a s
     None
 }
 
+/// Why a `const` is or is not a task source.
 enum TaskConst {
     Plain(String),
-    Other,
+    Ambiguous,
+    /// Declared inside a block: an `impl`, `trait`, `mod`, or function body.
+    Nested,
+    /// Has a `#[cfg(..)]` or `#[cfg_attr(..)]` attribute.
+    Gated,
+    NotPlain,
+    /// The type has no `=` or `;` at depth 0 before the prefix ends.
+    Unskippable,
+    /// The name is also an ident somewhere else in the production prefix.
+    Shadowed,
+}
+
+impl TaskConst {
+    fn refusal(&self, name: &str) -> String {
+        let why = match self {
+            Self::Plain(_) => "is a task source",
+            Self::Ambiguous => return format!("ambiguous task const `{name}`"),
+            Self::Nested => "is nested",
+            Self::Gated => "is cfg-gated",
+            Self::NotPlain => "is not a plain string",
+            Self::Unskippable => "type cannot be skipped",
+            Self::Shadowed => "is also named elsewhere in the production prefix",
+        };
+        format!("task const `{name}` {why}")
+    }
+}
+
+struct TaskConsts {
+    by_name: HashMap<String, TaskConst>,
+    /// A `use` with `*` inside a block or a nested module: a name there can
+    /// come from the glob, not from the top-level const.
+    nested_glob: bool,
 }
 
 /// A plain `"..."` literal. Escapes, raw strings, and byte strings are `Err`
@@ -409,84 +515,222 @@ fn plain_task_string(src: &str, tok: &(usize, usize, TokenKind)) -> Result<Optio
     }
 }
 
-/// `const NAME = "...";` in the production prefix. Two consts of one name fail.
-/// The initializer counts only when the next token is `;`. Anything else is
-/// other and rejected at the call that uses it, so an unused const does not
-/// hide a later spawn.
+fn prev_solid(toks: &[(usize, usize, TokenKind)], mut i: usize) -> Option<usize> {
+    while i > 0 {
+        i -= 1;
+        if !is_gap(toks[i].2) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Index of the opener that matches the closer at `close`, scanning back.
+fn opener_before(
+    toks: &[(usize, usize, TokenKind)],
+    close: usize,
+    open: TokenKind,
+    shut: TokenKind,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=close).rev() {
+        if toks[i].2 == shut {
+            depth += 1;
+        } else if toks[i].2 == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// The item at `kw` carries `#[cfg(..)]` or `#[cfg_attr(..)]`, above an optional `pub(..)`.
+fn cfg_gated(src: &str, toks: &[(usize, usize, TokenKind)], kw: usize) -> bool {
+    let mut j = prev_solid(toks, kw);
+    if let Some(close) = j.filter(|&k| toks[k].2 == TokenKind::CloseParen) {
+        let open = opener_before(toks, close, TokenKind::OpenParen, TokenKind::CloseParen);
+        j = open.and_then(|open| prev_solid(toks, open));
+    }
+    if let Some(k) = j.filter(|&k| word_is(src, toks, k, "pub")) {
+        j = prev_solid(toks, k);
+    }
+    while let Some(close) = j.filter(|&k| toks[k].2 == TokenKind::CloseBracket) {
+        let Some(open) =
+            opener_before(toks, close, TokenKind::OpenBracket, TokenKind::CloseBracket)
+        else {
+            return false;
+        };
+        let name = next_solid(toks, open + 1);
+        if word_is(src, toks, name, "cfg") || word_is(src, toks, name, "cfg_attr") {
+            return true;
+        }
+        j = prev_solid(toks, open).filter(|&k| toks[k].2 == TokenKind::Pound);
+        j = j.and_then(|hash| prev_solid(toks, hash));
+    }
+    false
+}
+
+/// A keyword that starts the next item or statement. `fn` counts only when a
+/// name follows it, so a `fn()` pointer type is still part of the type.
+fn item_boundary(src: &str, toks: &[(usize, usize, TokenKind)], j: usize) -> bool {
+    const STARTS: &[&str] =
+        &["static", "const", "struct", "enum", "impl", "trait", "mod", "use", "let", "type"];
+    if STARTS.iter().any(|word| word_is(src, toks, j, word)) {
+        return true;
+    }
+    word_is(src, toks, j, "fn")
+        && toks.get(next_solid(toks, j + 1)).and_then(|tok| call_word(src, tok)).is_some()
+}
+
+/// The initializer after `const NAME:`. `()` `[]` `{}` nest while the type is
+/// skipped. A closer or an item keyword at depth 0 ends the scan: the type
+/// cannot be skipped, and no later item lends its `= "...";`.
+fn const_initializer(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    colon: usize,
+    prefix: usize,
+) -> TaskConst {
+    let mut depth = 0usize;
+    let mut j = colon + 1;
+    while j < toks.len() && toks[j].0 < prefix {
+        match toks[j].2 {
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                if depth == 0 {
+                    return TaskConst::Unskippable;
+                }
+                depth -= 1;
+            }
+            TokenKind::Semi if depth == 0 => return TaskConst::NotPlain,
+            _ if depth == 0 && item_boundary(src, toks, j) => return TaskConst::Unskippable,
+            TokenKind::Eq if depth == 0 => {
+                let at = next_solid(toks, j + 1);
+                let semi = next_solid(toks, at + 1);
+                let ends =
+                    toks.get(semi).is_some_and(|tok| tok.2 == TokenKind::Semi && tok.0 < prefix);
+                return match toks
+                    .get(at)
+                    .filter(|tok| tok.0 < prefix)
+                    .map(|tok| plain_task_string(src, tok))
+                {
+                    Some(Ok(Some(text))) if ends => TaskConst::Plain(text),
+                    _ => TaskConst::NotPlain,
+                };
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    TaskConst::Unskippable
+}
+
+/// For each token, how many `(` `[` `{` hold it.
+fn delimiter_depths(toks: &[(usize, usize, TokenKind)]) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut out = Vec::with_capacity(toks.len());
+    for tok in toks {
+        if matches!(tok.2, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace)
+        {
+            depth = depth.saturating_sub(1);
+        }
+        out.push(depth);
+        if matches!(tok.2, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+            depth += 1;
+        }
+    }
+    out
+}
+
+/// `const` at depth 0 starts an item only after the file start, `;`, `}`,
+/// an attribute's `]`, `pub`, or `pub(..)`. After `<` or `,` it is a const
+/// generic parameter.
+fn const_item_position(src: &str, toks: &[(usize, usize, TokenKind)], kw: usize) -> bool {
+    let Some(prev) = prev_solid(toks, kw) else {
+        return true;
+    };
+    match toks[prev].2 {
+        TokenKind::Semi | TokenKind::CloseBrace | TokenKind::CloseBracket => true,
+        TokenKind::CloseParen => {
+            opener_before(toks, prev, TokenKind::OpenParen, TokenKind::CloseParen)
+                .and_then(|open| prev_solid(toks, open))
+                .is_some_and(|k| word_is(src, toks, k, "pub"))
+        }
+        _ => word_is(src, toks, prev, "pub"),
+    }
+}
+
+/// Every `const NAME:` item in the production prefix. Only a const outside
+/// every `()` `[]` `{}`, with no cfg attribute and a plain string initializer
+/// followed by `;`, is a task source. A twin declaration, at any depth, makes the name ambiguous. The
+/// name must not be an ident anywhere else in the prefix except as the first
+/// argument of a recognized call. A refused const fails only the call that uses
+/// it, so an unused one does not hide a later spawn.
 fn const_strings(
     src: &str,
     toks: &[(usize, usize, TokenKind)],
     prefix: usize,
-) -> Result<HashMap<String, TaskConst>, String> {
-    let mut out = HashMap::new();
-    let mut i = 0;
-    while i < toks.len() {
-        if toks[i].0 >= prefix || !word_is(src, toks, i, "const") {
-            i += 1;
+    task_args: &[usize],
+) -> TaskConsts {
+    let depths = delimiter_depths(toks);
+    let mut by_name: HashMap<String, TaskConst> = HashMap::new();
+    let mut decls = Vec::new();
+    let mut nested_glob = false;
+    let end = toks.partition_point(|tok| tok.0 < prefix);
+    for i in 0..end {
+        if word_is(src, toks, i, "use") && depths[i] > 0 {
+            let stop = (i..end).find(|&k| toks[k].2 == TokenKind::Semi).unwrap_or(end);
+            nested_glob |= toks[i..stop].iter().any(|tok| tok.2 == TokenKind::Star);
+        }
+        if !word_is(src, toks, i, "const") {
             continue;
         }
         let name_i = next_solid(toks, i + 1);
         let Some(name) = toks.get(name_i).and_then(|tok| call_word(src, tok)) else {
-            i += 1;
             continue;
         };
         let colon = next_solid(toks, name_i + 1);
-        if toks.get(colon).map(|tok| tok.2) != Some(TokenKind::Colon) || toks[colon].0 >= prefix {
-            i += 1;
+        if colon >= end || toks[colon].2 != TokenKind::Colon {
             continue;
         }
-        let mut value_at = None;
-        let mut j = colon + 1;
-        while j < toks.len() && toks[j].0 < prefix {
-            match toks[j].2 {
-                TokenKind::Eq => {
-                    value_at = Some(next_solid(toks, j + 1));
-                    break;
-                }
-                TokenKind::Semi | TokenKind::OpenBrace => break,
-                _ => j += 1,
-            }
+        let nested = depths[i] > 0;
+        if !nested && !const_item_position(src, toks, i) {
+            // A const generic parameter (`<const X: usize>`), not an item.
+            continue;
         }
-        let kind = match value_at {
-            Some(at) => {
-                let Some(tok) = toks.get(at).filter(|tok| tok.0 < prefix) else {
-                    i += 1;
-                    continue;
-                };
-                match plain_task_string(src, tok) {
-                    Ok(Some(text)) => {
-                        let semi = next_solid(toks, at + 1);
-                        if toks
-                            .get(semi)
-                            .is_some_and(|tok| tok.2 == TokenKind::Semi && tok.0 < prefix)
-                        {
-                            TaskConst::Plain(text)
-                        } else {
-                            TaskConst::Other
-                        }
-                    }
-                    Ok(None) | Err(_) => TaskConst::Other,
-                }
-            }
-            None => {
-                i += 1;
-                continue;
-            }
+        decls.push(name_i);
+        let kind = if nested {
+            TaskConst::Nested
+        } else if cfg_gated(src, toks, i) {
+            TaskConst::Gated
+        } else {
+            const_initializer(src, toks, colon, prefix)
         };
-        let name = name.to_string();
-        if out.insert(name.clone(), kind).is_some() {
-            return Err(format!("ambiguous task const `{name}`"));
-        }
-        i += 1;
+        by_name
+            .entry(name.to_string())
+            .and_modify(|have| *have = TaskConst::Ambiguous)
+            .or_insert(kind);
     }
-    Ok(out)
+    for (i, tok) in toks.iter().enumerate().take(end) {
+        if decls.contains(&i) || task_args.contains(&i) {
+            continue;
+        }
+        if let Some(entry) = call_word(src, tok).and_then(|word| by_name.get_mut(word)) {
+            if matches!(entry, TaskConst::Plain(_)) {
+                *entry = TaskConst::Shadowed;
+            }
+        }
+    }
+    TaskConsts { by_name, nested_glob }
 }
 
 fn task_of(
     src: &str,
     toks: &[(usize, usize, TokenKind)],
     open: usize,
-    consts: &HashMap<String, TaskConst>,
+    consts: &TaskConsts,
 ) -> Result<String, String> {
     let i = next_solid(toks, open + 1);
     let Some(tok) = toks.get(i) else {
@@ -515,10 +759,13 @@ fn task_of(
     if !bare {
         return Err("task argument is not a bare string or ident".to_string());
     }
-    match consts.get(name) {
-        Some(TaskConst::Plain(text)) => Ok(text.clone()),
-        Some(TaskConst::Other) => Err(format!("task const `{name}` is not a plain string")),
+    match consts.by_name.get(name) {
         None => Err(format!("unresolved task const `{name}`")),
+        Some(TaskConst::Plain(_)) if consts.nested_glob => {
+            Err(format!("task const `{name}` with a glob import in a block or nested module"))
+        }
+        Some(TaskConst::Plain(text)) => Ok(text.clone()),
+        Some(other) => Err(other.refusal(name)),
     }
 }
 
@@ -533,7 +780,7 @@ struct Prepared {
     toks: Lexed,
     prefix: usize,
     items: SourceItems,
-    consts: HashMap<String, TaskConst>,
+    consts: TaskConsts,
     calls: Vec<ExecHit>,
 }
 
@@ -541,8 +788,14 @@ fn prepare_file(path: &str, src: &str) -> Result<Prepared, String> {
     let (toks, cut) = executor_lex(src).map_err(|err| format!("row {path}: {err}"))?;
     let prefix = cut.unwrap_or(src.len());
     let calls = executor_calls(src, &toks).map_err(|err| format!("row {path}: {err}"))?;
+    if let Some(name) =
+        calls.iter().filter(|hit| hit.at < prefix).find_map(|hit| hit.metavar.as_ref())
+    {
+        return Err(format!("row {path}: metavariable receiver `${name}` is not a known executor"));
+    }
     let items = SourceItems::parse(&src[..prefix]).map_err(|err| format!("row {path}: {err}"))?;
-    let consts = const_strings(src, &toks, prefix).map_err(|err| format!("row {path}: {err}"))?;
+    let task_args: Vec<usize> = calls.iter().map(|hit| next_solid(&toks, hit.open + 1)).collect();
+    let consts = const_strings(src, &toks, prefix, &task_args);
     Ok(Prepared { toks, prefix, items, consts, calls })
 }
 
@@ -598,7 +851,7 @@ fn not_site_anchors(path: &str, src: &str) -> Result<Vec<NotSite>, String> {
 
 fn parse_shape_b(census: &str) -> Result<Vec<ShapeBRow>, String> {
     let mut rows = Vec::new();
-    for cells in census_rows(&section_body(census, "Shape B loop sites"), 5)? {
+    for cells in census_rows(&section_body(census, "Shape B loop sites")?, SHAPE_B_HEADER)? {
         repo_rel(&cells[1])?;
         repo_rel(&cells[3])?;
         if rows.iter().any(|row: &ShapeBRow| {
@@ -617,56 +870,43 @@ fn parse_shape_b(census: &str) -> Result<Vec<ShapeBRow>, String> {
     Ok(rows)
 }
 
-/// `parent: None` on the same line as the task string. `follows_from` anywhere.
-/// Two such lines, or a string span that is not a char boundary, fail the file.
+/// `parent: None,` whose next argument is the task string. `follows_from`
+/// anywhere. Two such roots for one task, or a string span that is not a char
+/// boundary, fail the file. Physical lines do not matter.
 fn shape_b_parents(loop_src: &str, task: &str) -> Result<Vec<usize>, String> {
     let toks = lex_file(loop_src, false)?;
-    let starts = line_starts(loop_src);
+    let kind = |i: usize| toks.get(i).map(|tok| tok.2);
     let mut parents = Vec::new();
     let mut follows = false;
-    let mut line = 0usize;
-    let mut saw_pair = false;
-    let mut saw_task = false;
-    let mut pair_at = 0usize;
     for i in 0..toks.len() {
-        let this = starts.partition_point(|at| *at <= toks[i].0);
-        if this != line {
-            if saw_pair && saw_task {
-                parents.push(pair_at);
-            }
-            line = this;
-            saw_pair = false;
-            saw_task = false;
-        }
-        if word_is(loop_src, &toks, i, "parent") {
-            let colon = next_solid(&toks, i + 1);
-            let none = next_solid(&toks, colon + 1);
-            let colon_line = toks.get(colon).map(|tok| starts.partition_point(|at| *at <= tok.0));
-            let none_line = toks.get(none).map(|tok| starts.partition_point(|at| *at <= tok.0));
-            if matches!(toks.get(colon).map(|tok| tok.2), Some(TokenKind::Colon))
-                && word_is(loop_src, &toks, none, "None")
-                && colon_line == Some(this)
-                && none_line == Some(this)
-            {
-                saw_pair = true;
-                pair_at = toks[i].0;
-            }
-        }
-        if let TokenKind::Literal { kind: LiteralKind::Str { terminated: true }, .. } = toks[i].2 {
-            let text = loop_src.get(toks[i].0..toks[i].1).ok_or_else(|| {
-                format!("shape-B task string is not a char boundary at {}", toks[i].0)
-            })?;
-            let plain = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
-            if !text.contains('\\') && plain == Some(task) {
-                saw_task = true;
-            }
-        }
         if word_is(loop_src, &toks, i, "follows_from") {
             follows = true;
         }
-    }
-    if saw_pair && saw_task {
-        parents.push(pair_at);
+        if !word_is(loop_src, &toks, i, "parent") {
+            continue;
+        }
+        let colon = next_solid(&toks, i + 1);
+        let none = next_solid(&toks, colon + 1);
+        let comma = next_solid(&toks, none + 1);
+        let name = next_solid(&toks, comma + 1);
+        if kind(colon) != Some(TokenKind::Colon)
+            || !word_is(loop_src, &toks, none, "None")
+            || kind(comma) != Some(TokenKind::Comma)
+        {
+            continue;
+        }
+        let Some(tok) = toks.get(name) else {
+            continue;
+        };
+        if let TokenKind::Literal { kind: LiteralKind::Str { terminated: true }, .. } = tok.2 {
+            let text = loop_src.get(tok.0..tok.1).ok_or_else(|| {
+                format!("shape-B task string is not a char boundary at {}", tok.0)
+            })?;
+            let plain = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+            if !text.contains('\\') && plain == Some(task) {
+                parents.push(toks[i].0);
+            }
+        }
     }
     if !follows {
         return Ok(Vec::new());
@@ -681,8 +921,352 @@ fn loop_file_has_shape_b(loop_src: &str, task: &str) -> Result<bool, String> {
     Ok(!shape_b_parents(loop_src, task)?.is_empty())
 }
 
-/// Item containing the `loop` for this task. The `parent: None` line and the
-/// `loop` keyword share that item. `<module>` is refused.
+/// For each token, the index of the innermost `(`, `[`, or `{` that holds it.
+fn innermost_openers(toks: &[(usize, usize, TokenKind)]) -> Vec<Option<usize>> {
+    let depths = delimiter_depths(toks);
+    let mut open_at_depth: Vec<usize> = Vec::new();
+    let mut out = Vec::with_capacity(toks.len());
+    for (i, tok) in toks.iter().enumerate() {
+        out.push(depths[i].checked_sub(1).and_then(|d| open_at_depth.get(d).copied()));
+        if matches!(tok.2, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+            open_at_depth.truncate(depths[i]);
+            open_at_depth.push(i);
+        }
+    }
+    out
+}
+
+fn line_at(src: &str, byte: usize) -> usize {
+    src.get(..byte).map_or(0, |head| head.matches('\n').count()) + 1
+}
+
+/// `=>` ends at token `k`.
+fn is_fat_arrow(toks: &[(usize, usize, TokenKind)], k: usize) -> bool {
+    toks[k].2 == TokenKind::Gt && k > 0 && toks[k - 1].2 == TokenKind::Eq
+}
+
+/// The token before `k`, stepping over a balanced `()` or `[]` group as one.
+fn prev_over_groups(toks: &[(usize, usize, TokenKind)], k: usize) -> Option<usize> {
+    let p = prev_solid(toks, k)?;
+    let open = match toks[p].2 {
+        TokenKind::CloseParen => {
+            opener_before(toks, p, TokenKind::OpenParen, TokenKind::CloseParen)?
+        }
+        TokenKind::CloseBracket => {
+            opener_before(toks, p, TokenKind::OpenBracket, TokenKind::CloseBracket)?
+        }
+        _ => return Some(p),
+    };
+    Some(open)
+}
+
+/// What a plain runtime block is. `If` and `Match` matter to `else` and `=>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlainBlock {
+    Bare,
+    Else,
+    Loop,
+    If,
+    While,
+    For,
+    Match,
+}
+
+/// Tokens that can open a statement before `k`: `;`, `{`, or `}`.
+fn after_statement_end(toks: &[(usize, usize, TokenKind)], k: usize) -> bool {
+    prev_solid(toks, k).is_some_and(|p| {
+        matches!(toks[p].2, TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace)
+    })
+}
+
+/// The `=` at `eq` is exactly `let NAME =` or `let mut NAME =`, and that
+/// `let` opens a statement.
+fn statement_let(src: &str, toks: &[(usize, usize, TokenKind)], eq: usize) -> bool {
+    if toks[eq].2 != TokenKind::Eq
+        || toks.get(eq + 1).is_some_and(|tok| matches!(tok.2, TokenKind::Eq | TokenKind::Gt))
+    {
+        return false;
+    }
+    let Some(name) = prev_solid(toks, eq) else {
+        return false;
+    };
+    if toks[name].2 != TokenKind::Ident
+        || ["mut", "let", "ref"].iter().any(|w| word_is(src, toks, name, w))
+    {
+        return false;
+    }
+    let mut kw = prev_solid(toks, name);
+    if kw.is_some_and(|k| word_is(src, toks, k, "mut")) {
+        kw = kw.and_then(|k| prev_solid(toks, k));
+    }
+    kw.is_some_and(|k| word_is(src, toks, k, "let") && after_statement_end(toks, k))
+}
+
+/// The expression that starts at token `k` runs where it stands: it opens a
+/// statement (after `;`, `{`, or `}`), it is a match arm value (after `=>`
+/// in a plain `match` body), it is the value of a statement `let NAME =`, or
+/// it is one of those behind a label.
+fn stands_in_place(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    openers: &[Option<usize>],
+    k: usize,
+) -> bool {
+    let Some(p) = prev_solid(toks, k) else {
+        return false;
+    };
+    match toks[p].2 {
+        TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace => true,
+        TokenKind::Gt if is_fat_arrow(toks, p) => openers[k].is_some_and(|open| {
+            toks[open].2 == TokenKind::OpenBrace
+                && plain_block(src, toks, openers, open) == Ok(PlainBlock::Match)
+        }),
+        TokenKind::Eq => statement_let(src, toks, p),
+        TokenKind::Colon => prev_solid(toks, p).is_some_and(|label| {
+            matches!(toks[label].2, TokenKind::Lifetime { .. })
+                && stands_in_place(src, toks, openers, label)
+        }),
+        _ => false,
+    }
+}
+
+/// Words that make a control-flow head unparseable by tokens.
+const HEAD_REFUSED_WORDS: &[&str] = &[
+    "async",
+    "move",
+    "const",
+    "unsafe",
+    "static",
+    "fn",
+    "impl",
+    "struct",
+    "enum",
+    "trait",
+    "mod",
+    "type",
+    "where",
+    "use",
+    "extern",
+    "return",
+    "break",
+    "continue",
+    "loop",
+    "if",
+    "else",
+    "while",
+    "for",
+    "match",
+    "yield",
+    "macro_rules",
+    "dyn",
+    "union",
+];
+
+/// The head tokens `head` (in order, `()` `[]` groups as one token) of the
+/// control keyword `kw` are all parseable: idents, literals, paths, field
+/// access, calls, and comparison or arithmetic operators. `let` may open an
+/// `if` or `while` head, which then has exactly one `=`.
+fn head_is_parseable(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    kw: &str,
+    head: &[usize],
+) -> Result<(), String> {
+    let let_head =
+        matches!(kw, "if" | "while") && head.first().is_some_and(|&h| word_is(src, toks, h, "let"));
+    let mut eqs = 0;
+    for (n, &h) in head.iter().enumerate() {
+        let next = toks.get(h + 1).map(|tok| tok.2);
+        let prev = h.checked_sub(1).map(|p| toks[p].2);
+        let ok = match toks[h].2 {
+            TokenKind::Ident => {
+                let word = src.get(toks[h].0..toks[h].1).unwrap_or("");
+                if word == "let" {
+                    let_head && n == 0
+                } else {
+                    !HEAD_REFUSED_WORDS.contains(&word)
+                }
+            }
+            TokenKind::Literal { .. }
+            | TokenKind::OpenParen
+            | TokenKind::OpenBracket
+            | TokenKind::Dot
+            | TokenKind::Colon
+            | TokenKind::And
+            | TokenKind::Star
+            | TokenKind::Plus
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Caret
+            | TokenKind::Question
+            | TokenKind::At
+            | TokenKind::Lt => true,
+            TokenKind::Minus => next != Some(TokenKind::Gt),
+            TokenKind::Gt => !matches!(prev, Some(TokenKind::Minus | TokenKind::Eq)),
+            TokenKind::Bang => next == Some(TokenKind::Eq),
+            TokenKind::Eq => {
+                let comparison = matches!(
+                    prev,
+                    Some(TokenKind::Eq | TokenKind::Bang | TokenKind::Lt | TokenKind::Gt)
+                ) || next == Some(TokenKind::Eq);
+                if !comparison {
+                    eqs += 1;
+                }
+                next != Some(TokenKind::Gt) && (comparison || let_head)
+            }
+            _ => false,
+        };
+        if !ok {
+            let text = src.get(toks[h].0..toks[h].1).unwrap_or("?");
+            return Err(format!(
+                "`{kw}` head token `{text}` at line {} is not parseable",
+                line_at(src, toks[h].0)
+            ));
+        }
+    }
+    if eqs != usize::from(let_head) {
+        return Err(format!(
+            "`{kw}` head at line {} is not a plain head",
+            line_at(src, toks[head.first().copied().unwrap_or(0)].0)
+        ));
+    }
+    Ok(())
+}
+
+/// The `else` at `els` follows the body of an accepted `if`.
+fn else_follows_if(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    openers: &[Option<usize>],
+    els: usize,
+) -> bool {
+    prev_solid(toks, els)
+        .filter(|&close| toks[close].2 == TokenKind::CloseBrace)
+        .and_then(|close| opener_before(toks, close, TokenKind::OpenBrace, TokenKind::CloseBrace))
+        .is_some_and(|body| plain_block(src, toks, openers, body) == Ok(PlainBlock::If))
+}
+
+/// The `{` at `open` is a plain runtime block that runs where it stands. It
+/// is accepted only in one of these exact shapes:
+/// - a bare or labeled block that [`stands_in_place`], including a match arm
+///   body (`=> {`) and `let NAME = {`;
+/// - `else {` after the body of an accepted `if`;
+/// - `loop {` where the `loop` stands in place;
+/// - `if`, `while`, `for`, or `match` HEAD `{`, where the keyword stands in
+///   place (or an `if` follows an accepted `else`) and the head passes
+///   [`head_is_parseable`].
+///
+/// Any other block (an `async` block, a closure body, `const`, `unsafe`, an
+/// item or macro body, a block behind an attribute) is refused.
+fn plain_block(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    openers: &[Option<usize>],
+    open: usize,
+) -> Result<PlainBlock, String> {
+    let line = line_at(src, toks[open].0);
+    let refused = || Err(format!("the block at line {line} is not a plain runtime block"));
+    if stands_in_place(src, toks, openers, open) {
+        return Ok(PlainBlock::Bare);
+    }
+    let Some(prev) = prev_solid(toks, open) else {
+        return refused();
+    };
+    if word_is(src, toks, prev, "else") {
+        return if else_follows_if(src, toks, openers, prev) {
+            Ok(PlainBlock::Else)
+        } else {
+            Err(format!("the `else` block at line {line} does not follow an accepted `if`"))
+        };
+    }
+    if word_is(src, toks, prev, "loop") {
+        return if stands_in_place(src, toks, openers, prev) {
+            Ok(PlainBlock::Loop)
+        } else {
+            Err(format!("the `loop` block at line {line} does not stand in place"))
+        };
+    }
+    let mut head = Vec::new();
+    let mut at = prev_over_groups(toks, open);
+    let (kw_at, kw) = loop {
+        let Some(i) = at else {
+            return refused();
+        };
+        if Some(i) == openers[open]
+            || matches!(
+                toks[i].2,
+                TokenKind::Semi | TokenKind::Comma | TokenKind::OpenBrace | TokenKind::CloseBrace
+            )
+        {
+            return refused();
+        }
+        if let Some(kw) =
+            ["if", "while", "for", "match"].into_iter().find(|kw| word_is(src, toks, i, kw))
+        {
+            break (i, kw);
+        }
+        head.push(i);
+        at = prev_over_groups(toks, i);
+    };
+    if head.is_empty() {
+        return refused();
+    }
+    head.reverse();
+    head_is_parseable(src, toks, kw, &head)?;
+    let placed = match prev_solid(toks, kw_at) {
+        Some(p) if kw == "if" && word_is(src, toks, p, "else") => {
+            else_follows_if(src, toks, openers, p)
+        }
+        _ => stands_in_place(src, toks, openers, kw_at),
+    };
+    if !placed {
+        return Err(format!(
+            "the `{kw}` at line {} does not stand in place",
+            line_at(src, toks[kw_at].0)
+        ));
+    }
+    Ok(match kw {
+        "if" => PlainBlock::If,
+        "while" => PlainBlock::While,
+        "for" => PlainBlock::For,
+        _ => PlainBlock::Match,
+    })
+}
+
+/// The `loop` at `i` stands in place, and every opener between it and the
+/// root's block `root_block` is a `{` that [`plain_block`] accepts. A `(` or
+/// `[` group on that path, or any other block, refuses the loop.
+fn loop_path_is_plain(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    openers: &[Option<usize>],
+    i: usize,
+    root_block: usize,
+) -> Result<(), String> {
+    let line = line_at(src, toks[i].0);
+    if !stands_in_place(src, toks, openers, i) {
+        return Err(format!(
+            "the `loop` at line {line} is not a statement, a match arm value, a statement `let` value, or labeled"
+        ));
+    }
+    let mut at = openers[i];
+    while let Some(open) = at.filter(|&open| open != root_block) {
+        if toks[open].2 != TokenKind::OpenBrace {
+            return Err(format!(
+                "the `loop` at line {line} is inside a `(` or `[` group at line {}",
+                line_at(src, toks[open].0)
+            ));
+        }
+        plain_block(src, toks, openers, open)?;
+        at = openers[open];
+    }
+    Ok(())
+}
+
+/// Item that holds the `parent: None` root for this task. The first `loop {`
+/// after that root inside the root's block must pass [`loop_path_is_plain`];
+/// if it does not, the row fails. A loop outside the root's block or above
+/// the root does not count. `<module>` is refused.
 fn loop_item(path: &str, src: &str, task: &str) -> Result<String, String> {
     let parents = shape_b_parents(src, task)?;
     if parents.len() != 1 {
@@ -699,28 +1283,45 @@ fn loop_item(path: &str, src: &str, task: &str) -> Result<String, String> {
     if item == "<module>" {
         return Err(format!("row {path}: refusing <module> for shape-B task `{task}`"));
     }
-    let mut has_loop = false;
-    let mut resolve_err = None;
-    for (i, tok) in prepared.toks.iter().enumerate() {
-        if tok.0 >= prepared.prefix || !word_is(src, &prepared.toks, i, "loop") {
-            continue;
+    let toks = &prepared.toks;
+    let openers = innermost_openers(toks);
+    let parent = toks.partition_point(|tok| tok.0 < at);
+    let mut up = openers[parent];
+    let root_block = loop {
+        match up {
+            Some(open) if toks[open].2 == TokenKind::OpenBrace => break open,
+            Some(open) => up = openers[open],
+            None => {
+                return Err(format!("row {path}: shape-B parent for `{task}` is not in a block"));
+            }
         }
-        let brace = next_solid(&prepared.toks, i + 1);
-        if prepared.toks.get(brace).map(|tok| tok.2) != Some(TokenKind::OpenBrace) {
-            continue;
+    };
+    let inside_root = |i: usize| {
+        let mut up = openers[i];
+        while let Some(open) = up {
+            if open == root_block {
+                return true;
+            }
+            up = openers[open];
         }
-        match prepared.items.enclosing(tok.0) {
-            Ok(id) if id.as_str() == item => has_loop = true,
-            Ok(_) => {}
-            Err(err) => resolve_err = Some(format!("row {path}: {err}")),
-        }
-    }
-    if !has_loop {
-        if let Some(err) = resolve_err {
-            return Err(err);
-        }
-        return Err(format!("row {path}: item `{item}` has no `loop` for task `{task}`"));
-    }
+        false
+    };
+    let first_loop =
+        (parent + 1..toks.len()).take_while(|&i| toks[i].0 < prepared.prefix).find(|&i| {
+            word_is(src, toks, i, "loop")
+                && toks.get(next_solid(toks, i + 1)).map(|tok| tok.2) == Some(TokenKind::OpenBrace)
+                && inside_root(i)
+        });
+    let Some(first_loop) = first_loop else {
+        return Err(format!(
+            "row {path}: item `{item}` has no `loop` after `parent: None` in its block for task `{task}`",
+        ));
+    };
+    loop_path_is_plain(src, toks, &openers, first_loop, root_block).map_err(|why| {
+        format!(
+            "row {path}: item `{item}`: the first `loop` after `parent: None` for task `{task}` is not provably in place: {why}"
+        )
+    })?;
     Ok(item)
 }
 
@@ -1476,21 +2077,36 @@ fn executor_names_an_unreadable_tracked_file() {
 }
 
 // ---------------------------------------------------------------------------
-// Census line pins (first table, shape-B loop lines, liveness prose)
+// Census tables and prose
 // ---------------------------------------------------------------------------
 
-fn section_body(census: &str, heading_contains: &str) -> String {
+/// The line after at most three leading spaces, as CommonMark reads a heading
+/// or a fence. Four spaces make an indented code line.
+fn block_text(line: &str) -> Option<&str> {
+    let text = line.trim_start_matches(' ');
+    (line.len() - text.len() <= 3).then_some(text)
+}
+
+fn is_fence(line: &str) -> bool {
+    block_text(line).is_some_and(|text| text.starts_with("```"))
+}
+
+/// Body of the one `#` heading (indented by at most three spaces) that
+/// contains `heading_contains`, up to the next heading. Headings inside a code
+/// fence do not count. No match, or two, is an error.
+fn section_body(census: &str, heading_contains: &str) -> Result<String, String> {
+    let mut fenced = false;
     let mut collecting = false;
-    let mut found = false;
+    let mut found = 0usize;
     let mut out = String::new();
     for line in census.lines() {
-        if line.starts_with("## ") {
+        if is_fence(line) {
+            fenced = !fenced;
+        }
+        if !fenced && block_text(line).is_some_and(|text| text.starts_with('#')) {
+            collecting = line.contains(heading_contains);
             if collecting {
-                break;
-            }
-            if line.contains(heading_contains) {
-                collecting = true;
-                found = true;
+                found += 1;
             }
             continue;
         }
@@ -1499,28 +2115,11 @@ fn section_body(census: &str, heading_contains: &str) -> String {
             out.push('\n');
         }
     }
-    assert!(found, "census section containing {heading_contains:?} not found");
-    out
-}
-
-fn markdown_table(section: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    for line in section.lines() {
-        if !line.starts_with('|') || line.contains("---") {
-            continue;
-        }
-        let cells: Vec<String> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().trim_matches('`').to_string())
-            .collect();
-        if cells.iter().any(|c| c == "File" || c == "Task") || cells.iter().all(|c| c.is_empty()) {
-            continue;
-        }
-        rows.push(cells);
+    match found {
+        0 => Err(format!("census section containing {heading_contains:?} not found")),
+        1 => Ok(out),
+        n => Err(format!("{n} census sections contain {heading_contains:?}")),
     }
-    rows
 }
 
 /// A census path is repo-relative. Empty, absolute, `.`, and `..` fail before `join`.
@@ -1534,9 +2133,41 @@ fn repo_rel(cell: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A census path names one tracked regular file (`100644` or `100755`). On
+/// disk it is a regular file, and its real path is `root` joined with that
+/// path, so no directory symlink redirects it.
 fn read_repo_file(root: &Path, rel: &str) -> Result<String, String> {
     repo_rel(rel)?;
-    std::fs::read_to_string(root.join(rel)).map_err(|err| format!("row {rel}: {err}"))
+    let spec = format!(":(literal){rel}");
+    let output = Command::new("git")
+        .args(["-c", "core.quotePath=false", "ls-files", "-z", "-s", "--", &spec])
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("row {rel}: git ls-files: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "row {rel}: git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let entries: Vec<&[u8]> = output.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()).collect();
+    let regular = matches!(entries.as_slice(), [entry] if {
+        let entry = String::from_utf8_lossy(entry);
+        entry.split_once('\t').is_some_and(|(meta, path)| {
+            path == rel && (meta.starts_with("100644 ") || meta.starts_with("100755 "))
+        })
+    });
+    let path = root.join(rel);
+    let on_disk = std::fs::symlink_metadata(&path).map_err(|err| format!("row {rel}: {err}"))?;
+    if !regular || !on_disk.file_type().is_file() {
+        return Err(format!("row {rel}: not a tracked regular file"));
+    }
+    let real = path.canonicalize().map_err(|err| format!("row {rel}: {err}"))?;
+    let base = root.canonicalize().map_err(|err| format!("row {rel}: {err}"))?;
+    if real != base.join(rel) {
+        return Err(format!("row {rel}: does not resolve to its tracked path"));
+    }
+    std::fs::read_to_string(real).map_err(|err| format!("row {rel}: {err}"))
 }
 
 fn line_cell(cell: &str) -> bool {
@@ -1553,40 +2184,93 @@ fn cites_line(text: &str) -> bool {
     text.split(':').skip(1).any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Data rows of one markdown table. The header is skipped. A short row, an
-/// empty cell, or a line pin is an error, not a skipped row.
-fn census_rows(section: &str, columns: usize) -> Result<Vec<Vec<String>>, String> {
+fn table_cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().trim_matches('`').to_string())
+        .collect()
+}
+
+fn is_separator(line: &str, columns: usize) -> bool {
+    let cells = table_cells(line);
+    cells.len() == columns
+        && cells.iter().all(|cell| {
+            let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+            dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')
+        })
+}
+
+/// Data rows of the one markdown table in `section`. The header must be
+/// `header`, and the separator must come next. A short row, an empty cell, a
+/// line pin, an indented row, a second separator, a code fence, or a second
+/// table is an error, not a skipped row.
+fn census_rows(section: &str, header: &[&str]) -> Result<Vec<Vec<String>>, String> {
+    #[derive(PartialEq)]
+    enum State {
+        Before,
+        Header,
+        Rows,
+        After,
+    }
+    let columns = header.len();
     let mut rows = Vec::new();
-    let mut header = false;
+    let mut state = State::Before;
     for line in section.lines() {
-        if !line.starts_with('|') || line.contains("---") {
-            continue;
+        if is_fence(line) {
+            return Err(format!("code fence in a census table section: {line}"));
         }
-        let cells: Vec<String> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(|cell| cell.trim().trim_matches('`').to_string())
-            .collect();
-        if !header {
-            header = true;
-            if cells.iter().any(|cell| cell == "Line") {
-                return Err(format!("census table still has a Line column: {line}"));
+        if !line.starts_with('|') {
+            if line.trim_start().starts_with('|') {
+                return Err(format!("indented census row: {line}"));
+            }
+            if state == State::Header {
+                return Err(format!("census header has no separator row: {line}"));
+            }
+            if state == State::Rows {
+                state = State::After;
             }
             continue;
         }
+        match state {
+            State::Before => {
+                let cells = table_cells(line);
+                if cells.iter().any(|cell| cell == "Line") {
+                    return Err(format!("census table still has a Line column: {line}"));
+                }
+                if cells != header {
+                    return Err(format!("census header is not {header:?}: {line}"));
+                }
+                state = State::Header;
+                continue;
+            }
+            State::Header => {
+                if !is_separator(line, columns) {
+                    return Err(format!("census header has no separator row: {line}"));
+                }
+                state = State::Rows;
+                continue;
+            }
+            State::After => return Err(format!("second census table in one section: {line}")),
+            State::Rows => {}
+        }
+        if line.contains("---") {
+            return Err(format!("census row after the separator holds `---`: {line}"));
+        }
+        let cells = table_cells(line);
         if cells.len() != columns || cells.iter().any(|cell| cell.is_empty()) {
             return Err(format!("unrecognised census row: {line}"));
         }
         if cells.iter().any(|cell| line_cell(cell)) {
-            return Err(format!("census row uses a line pin: {line}"));
+            return Err(format!("census row uses a line number as a pin: {line}"));
         }
         rows.push(cells);
     }
-    if !header {
-        return Err("census table missing".to_string());
+    match state {
+        State::Before => Err("census table missing".to_string()),
+        State::Header => Err("census header has no separator row".to_string()),
+        State::Rows | State::After => Ok(rows),
     }
-    Ok(rows)
 }
 
 fn attr_on_fn(src: &str, toks: &[(usize, usize, TokenKind)], mut i: usize) -> bool {
@@ -1725,7 +2409,10 @@ fn census_anchors_match(census: &str, root: &Path) -> Result<(), String> {
     }
     let mut table = Vec::new();
     let mut buckets = Vec::new();
-    for cells in census_rows(&section_body(census, "Production sites"), 6)? {
+    for cells in census_rows(
+        &section_body(census, "Production sites")?,
+        &["File", "Item", "Task", "Call", "Bucket", "Reason"],
+    )? {
         repo_rel(&cells[0])?;
         let call = cells[3].as_str();
         if call != "spawn" && call != "register" {
@@ -1803,7 +2490,9 @@ fn census_anchors_match(census: &str, root: &Path) -> Result<(), String> {
         }
     }
     let mut not_table = Vec::new();
-    for cells in census_rows(&section_body(census, "Not sites"), 4)? {
+    for cells in
+        census_rows(&section_body(census, "Not sites")?, &["File", "Item", "Task", "Call"])?
+    {
         repo_rel(&cells[0])?;
         if cells[3] != "register_opt" {
             return Err(format!("not-site call must be register_opt: {}", cells.join(" | ")));
@@ -1823,7 +2512,7 @@ fn census_anchors_match(census: &str, root: &Path) -> Result<(), String> {
     let live_path = "crates/rvc/src/liveness_loop.rs";
     let live = read_repo_file(root, live_path)?;
     liveness_shape(&live).map_err(|err| format!("row {live_path}: {err}"))?;
-    let prose = section_body(census, "liveness_loop.rs");
+    let prose = section_body(census, "liveness_loop.rs")?;
     if cites_line(&prose) {
         return Err("liveness prose still cites a line number".to_string());
     }
@@ -1941,11 +2630,270 @@ fn f() { executor.spawn(NAME, tier, async {}); }\n\
     assert!(err.contains("ambiguous task const") && err.contains("NAME"), "{err}");
 }
 
+fn task_err(src: &str) -> String {
+    find_production_sites("a.rs", src).unwrap_err()
+}
+
+#[test]
+fn task_const_must_be_a_lone_top_level_item() {
+    let spawn = "fn f() { executor.spawn(NAME, tier, async {}); }\n";
+    let assoc = "struct Z;\nimpl Z { const NAME: &str = \"metrics_server\"; }\nfn f() { let NAME = \"changed\"; executor.spawn(NAME, tier, async {}); }\n";
+    let err = task_err(assoc);
+    assert!(err.contains("task const `NAME` is nested"), "{err}");
+    let nested = format!("mod m {{ pub const NAME: &str = \"t\"; }}\n{spawn}");
+    let err = task_err(&nested);
+    assert!(err.contains("task const `NAME` is nested"), "{err}");
+    let local = "fn f() { const NAME: &str = \"t\"; executor.spawn(NAME, tier, async {}); }\n";
+    let err = task_err(local);
+    assert!(err.contains("task const `NAME` is nested"), "{err}");
+    let gated = format!("#[cfg(any())]\nconst NAME: &str = \"t\";\n{spawn}");
+    let err = task_err(&gated);
+    assert!(err.contains("task const `NAME` is cfg-gated"), "{err}");
+    let gated_pub =
+        format!("#[cfg_attr(unix, cfg(any()))] pub(crate) const NAME: &str = \"t\";\n{spawn}");
+    let err = task_err(&gated_pub);
+    assert!(err.contains("task const `NAME` is cfg-gated"), "{err}");
+    let allowed = format!("#[allow(dead_code)]\npub const NAME: &str = \"t\";\n{spawn}");
+    assert_eq!(find_production_sites("a.rs", &allowed).unwrap()[0].task, "t");
+}
+
+#[test]
+fn task_const_refuses_a_same_named_binding() {
+    let top = "const NAME: &str = \"metrics_server\";\n";
+    let cases = [
+        "fn f() { let NAME = \"changed\"; executor.spawn(NAME, tier, async {}); }\n",
+        "fn f(NAME: &str) { executor.spawn(NAME, tier, async {}); }\n",
+        "static NAME: &str = \"changed\";\nfn f() { executor.spawn(NAME, tier, async {}); }\n",
+        "fn f() { use other::NAME; executor.spawn(NAME, tier, async {}); }\n",
+        "fn f() { let g = |NAME: &str| executor.spawn(NAME, tier, async {}); }\n",
+        "fn f() { if let Some(NAME) = x { executor.spawn(NAME, tier, async {}); } }\n",
+        "macro_rules! m { ($NAME:expr) => { executor.spawn(NAME, tier, async {}); }; }\nfn f() {}\n",
+    ];
+    for tail in cases {
+        let err = task_err(&format!("{top}{tail}"));
+        assert!(err.contains("task const `NAME` is also named elsewhere"), "{tail}: {err}");
+    }
+    let glob = format!("{top}fn f() {{ use other::*; executor.spawn(NAME, tier, async {{}}); }}\n");
+    let err = task_err(&glob);
+    assert!(err.contains("glob import"), "{err}");
+    let two_calls = format!(
+        "{top}fn f() {{ executor.spawn(NAME, tier, async {{}}); }}\nfn g() {{ executor.register_opt(NAME, tier, None); }}\n"
+    );
+    let sites = find_production_sites("a.rs", &two_calls).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].task, "metrics_server");
+    let tests_only = format!(
+        "{top}fn f() {{ executor.spawn(NAME, tier, async {{}}); }}\n#[cfg(test)]\nmod tests {{ use super::*; fn t() {{ let NAME = 1; }} }}\n"
+    );
+    assert_eq!(find_production_sites("a.rs", &tests_only).unwrap()[0].task, "metrics_server");
+}
+
+#[test]
+fn task_const_twins_fail_only_when_used() {
+    let twins = "#[cfg(unix)]\nconst A: &str = \"a\";\n#[cfg(not(unix))]\nconst A: &str = \"b\";\nstruct X;\nimpl X { const B: &str = \"x\"; }\nstruct Y;\nimpl Y { const B: &str = \"y\"; }\n";
+    let unused = format!("{twins}fn f() {{ executor.spawn(\"t\", tier, async {{}}); }}\n");
+    assert_eq!(find_production_sites("a.rs", &unused).unwrap()[0].task, "t");
+    let used = format!("{twins}fn f() {{ executor.spawn(B, tier, async {{}}); }}\n");
+    let err = task_err(&used);
+    assert!(err.contains("ambiguous task const `B`"), "{err}");
+}
+
+#[test]
+fn task_const_type_must_be_skippable() {
+    let array =
+        "const NAME: [&str; 1] = [\"t\"];\nfn f() { executor.spawn(NAME, tier, async {}); }\n";
+    let err = task_err(array);
+    assert!(err.contains("task const `NAME` is not a plain string"), "{err}");
+    let no_init = "const NAME: &str;\nfn f() { executor.spawn(NAME, tier, async {}); }\n";
+    let err = task_err(no_init);
+    assert!(err.contains("task const `NAME` is not a plain string"), "{err}");
+    let unended = "fn f() { executor.spawn(NAME, tier, async {}); }\nconst NAME: [u8; 2\n";
+    let err = task_err(unended);
+    assert!(err.contains("task const `NAME` type cannot be skipped"), "{err}");
+    let braced = "const NAME: Wrap<{ 1 + 1 }> = Wrap;\nconst OTHER: &str = \"o\";\nfn f() { executor.spawn(OTHER, tier, async {}); }\n";
+    assert_eq!(find_production_sites("a.rs", braced).unwrap()[0].task, "o");
+}
+
+#[test]
+fn task_const_in_the_test_module_does_not_resolve() {
+    let src = "fn f() { executor.spawn(NAME, tier, async {}); }\n#[cfg(test)]\nmod tests {\n    const NAME: &str = \"t\";\n}\n";
+    let err = task_err(src);
+    assert!(err.contains("unresolved task const `NAME`"), "{err}");
+}
+
+#[test]
+fn metavar_receiver_fails_the_file() {
+    let src = "macro_rules! m { ($e:expr) => { $e.spawn(\"t\", tier, async {}); }; }\n";
+    let err = task_err(src);
+    assert!(err.contains("metavariable receiver `$e`") && err.contains("a.rs"), "{err}");
+    let named =
+        "macro_rules! m { ($executor:expr) => { $executor.spawn(\"t\", tier, async {}); }; }\n";
+    let sites = find_production_sites("a.rs", named).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].item, "macro_rules!m");
+    let in_tests = "fn f() {}\n#[cfg(test)]\nmod tests {\n    macro_rules! m { ($e:expr) => { $e.spawn(\"t\", tier, async {}); }; }\n}\n";
+    assert!(find_production_sites("a.rs", in_tests).unwrap().is_empty());
+    let not_exec = "macro_rules! m { ($e:expr) => { $e.len(); }; }\n";
+    assert!(find_production_sites("a.rs", not_exec).unwrap().is_empty());
+}
+
+#[test]
+fn bare_cfg_test_on_a_call_or_fn_above_the_module_still_counts() {
+    let src = "\
+fn f() { executor.spawn(\"before\", tier, async {}); }\n\
+#[cfg(test)]\n\
+fn helper() { executor.spawn(\"helper\", tier, async {}); }\n\
+fn g() {\n\
+    #[cfg(test)]\n\
+    executor.spawn(\"stmt\", tier, async {});\n\
+}\n\
+#[cfg(test)]\n\
+mod tests { fn t() { executor.spawn(\"hidden\", tier, async {}); } }\n\
+";
+    let tasks: Vec<_> =
+        find_production_sites("a.rs", src).unwrap().into_iter().map(|site| site.task).collect();
+    assert_eq!(tasks, ["before", "helper", "stmt"]);
+}
+
+#[test]
+fn shape_b_pairs_parent_none_with_its_own_task_argument() {
+    let other_then_task = "fn a() { let s = info_span!(parent: None, \"x\"); let _ = \"t\"; loop {} }\nfn follows() { follows_from(); }\n";
+    assert!(!loop_file_has_shape_b(other_then_task, "t").unwrap());
+    let one_line = "fn a() { let s = info_span!(parent: None, \"t\"); loop {} } fn b() { let s = info_span!(parent: None, \"x\"); loop {} }\nfn follows() { follows_from(); }\n";
+    assert_eq!(loop_item("a.rs", one_line, "t").unwrap(), "a");
+    assert_eq!(loop_item("a.rs", one_line, "x").unwrap(), "b");
+    let split = "fn a() {\n    let s = info_span!(\n        parent: None,\n        \"t\",\n    );\n    s.follows_from(x);\n    loop {}\n}\n";
+    assert_eq!(loop_item("a.rs", split, "t").unwrap(), "a");
+    let twice = "fn a() { let s = info_span!(parent: None, \"t\"); let u = info_span!(parent: None, \"t\"); follows_from(); loop {} }\n";
+    let err = loop_item("a.rs", twice, "t").unwrap_err();
+    assert!(err.contains("ambiguous shape-B parent"), "{err}");
+}
+
+#[test]
+fn shape_b_loop_follows_parent_none_in_its_own_block() {
+    let head = "fn run() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    tick.follows_from(&loop_span);\n";
+    let ok = format!("{head}    loop {{ break; }}\n}}\n");
+    assert_eq!(loop_item("a.rs", &ok, "t").unwrap(), "run");
+    let unpolled = format!("{head}    let _f = async {{ loop {{}} }};\n}}\n");
+    let err = loop_item("a.rs", &unpolled, "t").unwrap_err();
+    assert!(err.contains("is not provably in place") && err.contains("`run`"), "{err}");
+    let other_item = format!("{head}}}\nfn other() {{ loop {{}} }}\n");
+    let err = loop_item("a.rs", &other_item, "t").unwrap_err();
+    assert!(err.contains("has no `loop` after `parent: None`"), "{err}");
+    let before = "fn run() {\n    loop { break; }\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    tick.follows_from(&loop_span);\n}\n";
+    let err = loop_item("a.rs", before, "t").unwrap_err();
+    assert!(err.contains("has no `loop` after `parent: None`"), "{err}");
+    let spawned = "fn spawn_it() {\n    executor.spawn(\"t\", tier, async move {\n        let loop_span = tracing::info_span!(parent: None, \"t\");\n        loop { tick.follows_from(&loop_span); }\n    });\n}\n";
+    assert_eq!(loop_item("a.rs", spawned, "t").unwrap(), "spawn_it");
+}
+
+#[test]
+fn shape_b_loop_may_sit_in_a_nested_plain_block() {
+    let head = "fn run() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    tick.follows_from(&loop_span);\n";
+    for runs in [
+        "    let exit = match self.wait().await {\n        Some(exit) => exit,\n        None => loop { break 1; },\n    };\n",
+        "    if ready { loop { break; } }\n",
+        "    if a { } else if b { } else { loop { break; } }\n",
+        "    while go { loop { break; } }\n",
+        "    for x in xs.iter().filter(|x| { x > &0 }) { loop { break; } }\n",
+        "    { loop { break; } }\n",
+        "    'outer: loop { break 'outer; }\n",
+        "    'blk: { loop { break; } }\n",
+        "    let v = loop { break 1; };\n",
+        "    match x { _ => { loop { break; } } }\n",
+        "    while let Some(x) = rx.recv().await { loop { break; } }\n",
+    ] {
+        let got = loop_item("a.rs", &format!("{head}{runs}}}\n"), "t");
+        assert_eq!(got.as_deref(), Ok("run"), "{runs}");
+    }
+}
+
+#[test]
+fn shape_b_loop_under_any_other_block_does_not_count() {
+    let head = "fn run() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    tick.follows_from(&loop_span);\n";
+    for deferred in [
+        "    let _f = async move { loop {} };\n",
+        "    let _f = async { if ready { loop {} } };\n",
+        "    let _c = || { loop {} };\n",
+        "    let _c = move |x: u8| { loop {} };\n",
+        "    let _c = || loop {};\n",
+        "    fn inner() { loop {} }\n",
+        "    let _c = || -> u8 { loop {} };\n",
+        "    tokio::task::spawn_blocking(|| -> () { loop {} });\n",
+        "    let _c = || if ready { loop {} };\n",
+        "    std::thread::spawn(move || match x { _ => loop {} });\n",
+        "    let _c = || unsafe { loop {} };\n",
+        "    let _c = || #[allow(unused)] { loop {} };\n",
+        "    let _c = || 'a: { loop {} };\n",
+        "    let _c = || (loop {});\n",
+        "    let _ = stringify! { loop {} };\n",
+        "    const { loop { break; } };\n",
+        "    const _X: () = { loop { break; } };\n",
+        "    struct S;\n    impl S { const X: () = { loop { break; } }; }\n",
+        "    mod m { const X: () = { loop { break; } }; }\n",
+        "    #[cfg(any())] { loop {} }\n",
+        "    unsafe { loop {} }\n",
+    ] {
+        let err = loop_item("a.rs", &format!("{head}{deferred}}}\n"), "t").unwrap_err();
+        assert!(err.contains("is not provably in place"), "{deferred}: {err}");
+    }
+}
+
+#[test]
+fn shape_b_loop_refuses_unparseable_heads_lets_and_groups() {
+    let head = "fn run() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    tick.follows_from(&loop_span);\n";
+    for (case, why) in [
+        ("    match async move { loop {} } { _f => {} }\n", "is not parseable"),
+        ("    match || -> u8 { loop {} } { _c => {} }\n", "is not parseable"),
+        (
+            "    for _ in std::iter::empty::<u8>().filter(|_| { loop { break false; } }) {}\n",
+            "not a plain runtime block",
+        ),
+        (
+            "    if tokio::spawn(async move { loop {} }).is_finished() {}\n",
+            "not a plain runtime block",
+        ),
+        ("    if const { loop { break true; } } {}\n", "is not parseable"),
+        ("    if stringify! { loop {} }.is_empty() {}\n", "is not parseable"),
+        ("    let mut x = ();\n    let _c = || x = loop {};\n", "is not a statement"),
+        (
+            "    let mut x = ();\n    let _h = std::thread::spawn(move || x = { loop {} });\n",
+            "not a plain runtime block",
+        ),
+        ("    std::thread::spawn(|| if let _ = loop {} {});\n", "is not a statement"),
+        ("    let _c = || if let _ = { loop {} } {};\n", "does not stand in place"),
+        ("    let _ = stringify!(; loop {});\n", "inside a `(` or `[` group"),
+        ("    let _ = stringify!(let _ = loop {});\n", "is not a statement"),
+        ("    let _ = stringify![; loop {}];\n", "inside a `(` or `[` group"),
+        ("    let _ = stringify!(; { loop {} });\n", "inside a `(` or `[` group"),
+        ("    #[cfg_attr(any(), dummy(; loop {}))]\n    let _ = 1;\n", "inside a `(` or `[` group"),
+        ("    let _f = async { loop {} };\n    loop { break; }\n", "not a plain runtime block"),
+        ("    let Some(x) = y else { loop {} };\n", "does not follow an accepted `if`"),
+        ("    { _ => loop {} }\n", "is not a statement"),
+        ("    while go {} else { loop {} }\n", "does not follow an accepted `if`"),
+    ] {
+        let err = loop_item("a.rs", &format!("{head}{case}}}\n"), "t").unwrap_err();
+        assert!(err.contains("is not provably in place") && err.contains(why), "{case}: {err}");
+    }
+}
+
+#[test]
+fn shape_b_loop_outside_the_root_block_does_not_count() {
+    let outer = "fn run() {\n    if init {\n        let s = tracing::info_span!(parent: None, \"t\");\n        tick.follows_from(&s);\n    }\n    loop {}\n}\n";
+    let err = loop_item("a.rs", outer, "t").unwrap_err();
+    assert!(err.contains("has no `loop` after `parent: None`"), "{err}");
+    let sibling = "fn run() {\n    if init {\n        let s = tracing::info_span!(parent: None, \"t\");\n        tick.follows_from(&s);\n    } else {\n        loop {}\n    }\n}\n";
+    let err = loop_item("a.rs", sibling, "t").unwrap_err();
+    assert!(err.contains("has no `loop` after `parent: None`"), "{err}");
+}
+
 #[test]
 fn loop_item_surfaces_a_resolve_error() {
-    let src = "fn parent_ok() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    follows_from();\n}\nfn f() { loop {} }\nfn f() { let _ = 1; }\n";
+    let src = "fn f() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    follows_from();\n    loop {}\n}\nfn f() { let _ = 1; }\n";
     let err = loop_item("a.rs", src, "t").unwrap_err();
     assert!(err.contains("ambiguous") && !err.contains("has no `loop`"), "{err}");
+    let elsewhere = "fn run() {\n    let loop_span = tracing::info_span!(parent: None, \"t\");\n    follows_from();\n    loop {}\n}\nfn g() { loop {} }\nfn g() {}\n";
+    assert_eq!(loop_item("a.rs", elsewhere, "t").unwrap(), "run");
 }
 
 #[test]
@@ -1976,6 +2924,194 @@ fn census_bucket_follows_the_shape_b_row() {
     );
     let err = census_anchors_match(&both, &root).unwrap_err();
     assert!(err.contains("shape B and also detached") && err.contains("metrics_server"), "{err}");
+}
+
+#[test]
+fn census_value_checks_name_the_cell() {
+    let root = workspace_root();
+    let census = std::fs::read_to_string(root.join(CENSUS)).unwrap();
+    let edit = |from: &str, to: &str| {
+        assert!(census.contains(from), "census no longer holds {from:?}");
+        census_anchors_match(&census.replacen(from, to, 1), &root).unwrap_err()
+    };
+    let err = edit("## Production sites (17)", "## Production sites (16)");
+    assert!(err.contains("production-sites heading must name the pin 17"), "{err}");
+    let epoch = "| `epoch.boundary.runner` | `crates/rvc/src/bootstrap/run.rs` | `run_with_clock` | `crates/rvc/src/orchestrator/epoch_boundary.rs` | `EpochBoundaryTask::run` |\n";
+    let err = edit(epoch, "");
+    assert!(err.contains("shape-B table has 5 rows, pin is 6"), "{err}");
+    let log = "| `log_reload` | spawn | detached |";
+    let err = edit(log, "| `log_reload` | Spawn | detached |");
+    assert!(err.contains("unrecognised production call `Spawn`"), "{err}");
+    let err = edit(log, "| `log_reload` | spawn | Detached |");
+    assert!(err.contains("unrecognised bucket `Detached`"), "{err}");
+    let err = edit("| `bn.sse` | register_opt |", "| `bn.sse` | register |");
+    assert!(err.contains("not-site call must be register_opt"), "{err}");
+    let err = edit(
+        "| `crates/rvc/src/liveness_loop.rs` | `LivenessObservationLoop::run` |",
+        "| `crates/rvc/src/liveness_loop.rs` | `LivenessObservationLoop::other` |",
+    );
+    assert!(
+        err.contains("loop item is `LivenessObservationLoop::run`, census says `LivenessObservationLoop::other`"),
+        "{err}"
+    );
+    let err = edit(
+        "The first bare `#[cfg(test)]` in `crates/rvc/src/liveness_loop.rs` sits",
+        "The first bare `#[cfg(test)]` in `crates/rvc/src/liveness_loop.rs:926` sits",
+    );
+    assert!(err.contains("liveness prose still cites a line number"), "{err}");
+}
+
+#[test]
+fn census_table_rejects_malformed_or_duplicate_copies() {
+    let table = "| Task | Spawn file | Spawn item | Loop file | Loop item |\n|---|---|---|---|---|\n| `t` | `a.rs` | `f` | `b.rs` | `g` |\n";
+    let section = |body: &str| format!("# Census\n\n## Shape B loop sites\n\n{body}\n## Next\n");
+    let rows =
+        census_rows(&section_body(&section(table), "Shape B").unwrap(), SHAPE_B_HEADER).unwrap();
+    assert_eq!(rows.len(), 1);
+    let rows_of = |body: &str| {
+        section_body(&section(body), "Shape B").and_then(|text| census_rows(&text, SHAPE_B_HEADER))
+    };
+    let dashed = format!("{table}| `t` | `a.rs` | `f` | `b.rs` | `---` |\n");
+    let err = rows_of(&dashed).unwrap_err();
+    assert!(err.contains("separator"), "m05: {err}");
+    let indented = format!("{table}  | `u` | `a.rs` | `f` | `b.rs` | `g` |\n");
+    let err = rows_of(&indented).unwrap_err();
+    assert!(err.contains("indented census row"), "m06: {err}");
+    let fenced = format!("{table}```text\n| `u` | `a.rs` | `f` | `b.rs` | `g` |\n```\n");
+    let err = rows_of(&fenced).unwrap_err();
+    assert!(err.contains("code fence"), "m27: {err}");
+    let second = format!("{table}\nMore text.\n\n{table}");
+    let err = rows_of(&second).unwrap_err();
+    assert!(err.contains("second census table"), "{err}");
+    let renamed = table.replace("| Loop item |", "| Loop fn |");
+    let err = rows_of(&renamed).unwrap_err();
+    assert!(err.contains("census header") && err.contains("Loop fn"), "C10: {err}");
+    let no_sep = table.replace("|---|---|---|---|---|\n", "");
+    let err = rows_of(&no_sep).unwrap_err();
+    assert!(err.contains("separator"), "{err}");
+    let twice = format!("{}## Shape B loop sites\n\n{table}", section(table));
+    let err = section_body(&twice, "Shape B").unwrap_err();
+    assert!(err.contains("2 census sections contain \"Shape B\""), "m12: {err}");
+    let missing = section_body("## Other\n", "Shape B").unwrap_err();
+    assert!(missing.contains("not found"), "{missing}");
+    let fenced_heading = format!("```text\n## Shape B decoy\n```\n{}", section(table));
+    assert!(section_body(&fenced_heading, "Shape B").is_ok());
+}
+
+#[test]
+fn census_loop_file_must_be_a_tracked_regular_file_inside_the_repo() {
+    let rel = "crates/rvc/src/loop.rs";
+    let root = init_bn_repo(&[(rel, "fn run() {}\n")]);
+    assert_eq!(read_repo_file(&root, rel).unwrap(), "fn run() {}\n");
+    std::fs::write(root.join("crates/rvc/src/untracked.rs"), "fn x() {}\n").unwrap();
+    let err = read_repo_file(&root, "crates/rvc/src/untracked.rs").unwrap_err();
+    assert!(err.contains("not a tracked regular file"), "{err}");
+    let outside = init_bn_repo(&[("crates/rvc/src/loop.rs", "fn decoy() {}\n")]);
+    let link = "crates/rvc/src/link.rs";
+    std::os::unix::fs::symlink(outside.join(rel), root.join(link)).unwrap();
+    let out = Command::new("git").args(["add", "-A"]).current_dir(&root).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = read_repo_file(&root, link).unwrap_err();
+    assert!(err.contains("not a tracked regular file"), "{err}");
+    std::fs::remove_dir_all(root.join("crates/rvc/src")).unwrap();
+    std::os::unix::fs::symlink(outside.join("crates/rvc/src"), root.join("crates/rvc/src"))
+        .unwrap();
+    let err = read_repo_file(&root, rel).unwrap_err();
+    assert!(err.contains("does not resolve to its tracked path"), "{err}");
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+#[test]
+fn census_loop_file_must_not_be_redirected_inside_the_repo() {
+    let rel = "crates/rvc/src/loop.rs";
+    let root = init_bn_repo(&[(rel, "fn run() {}\n")]);
+    std::fs::create_dir_all(root.join("untracked_decoy")).unwrap();
+    std::fs::write(root.join("untracked_decoy/loop.rs"), "fn decoy() {}\n").unwrap();
+    std::fs::rename(root.join("crates/rvc/src"), root.join("moved_src")).unwrap();
+    std::os::unix::fs::symlink(root.join("untracked_decoy"), root.join("crates/rvc/src")).unwrap();
+    let err = read_repo_file(&root, rel).unwrap_err();
+    assert!(err.contains("does not resolve to its tracked path"), "{err}");
+    std::fs::remove_file(root.join("crates/rvc/src")).unwrap();
+    std::fs::rename(root.join("moved_src"), root.join("crates/rvc/src")).unwrap();
+    std::fs::remove_file(root.join(rel)).unwrap();
+    std::fs::create_dir(root.join(rel)).unwrap();
+    let err = read_repo_file(&root, rel).unwrap_err();
+    assert!(err.contains("not a tracked regular file"), "{err}");
+    std::fs::remove_dir(root.join(rel)).unwrap();
+    std::os::unix::fs::symlink(root.join("untracked_decoy/loop.rs"), root.join(rel)).unwrap();
+    let err = read_repo_file(&root, rel).unwrap_err();
+    assert!(err.contains("not a tracked regular file"), "{err}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_const_inside_a_delimiter_group_is_nested() {
+    let spawn = "fn f() { executor.spawn(NAME, tier, async {}); }\n";
+    let cases = [
+        "use other::*;\n#[cfg_attr(any(), dummy(const NAME: &str = \"metrics_server\";))]\n",
+        "use other::*;\nignore!(const NAME: &str = \"metrics_server\";);\n",
+        "use other::*;\nignore![const NAME: &str = \"metrics_server\";];\n",
+    ];
+    for head in cases {
+        let err = task_err(&format!("{head}{spawn}"));
+        assert!(err.contains("task const `NAME` is nested"), "{head}: {err}");
+    }
+    for paren_glob in [
+        "const NAME: &str = \"t\";\nmacro_rules! m ( () => ( use other::*; ) );\n",
+        "const NAME: &str = \"t\";\nignore!(use other::*;);\n",
+    ] {
+        let err = task_err(&format!("{paren_glob}{spawn}"));
+        assert!(err.contains("glob import"), "{paren_glob}: {err}");
+    }
+}
+
+#[test]
+fn task_const_skips_generic_parameters_and_stops_at_an_item() {
+    let generic = "use other::*;\nfn helper<const X: usize>() {}\nstatic OTHER: &str = \"metrics_server\";\nfn f() { executor.spawn(X, tier, async {}); }\n";
+    let err = task_err(generic);
+    assert!(err.contains("unresolved task const `X`"), "{err}");
+    let impl_generic = "struct S<const N: usize>;\nimpl<const X: usize> S<X> {}\nfn f() { executor.spawn(X, tier, async {}); }\n";
+    let err = task_err(impl_generic);
+    assert!(err.contains("unresolved task const `X`"), "{err}");
+    let runaway = "const X: Wrap<u8>\nstatic OTHER: &str = \"metrics_server\";\nfn f() { executor.spawn(X, tier, async {}); }\n";
+    let err = task_err(runaway);
+    assert!(err.contains("task const `X` type cannot be skipped"), "{err}");
+    let fn_ptr = "const X: fn() -> u8 = make;\nconst T: &str = \"t\";\nfn f() { executor.spawn(T, tier, async {}); }\n";
+    assert_eq!(find_production_sites("a.rs", fn_ptr).unwrap()[0].task, "t");
+    let after_semi = "const A: &str = \"a\";\npub const T: &str = \"t\";\nfn f() { executor.spawn(T, tier, async {}); }\n";
+    assert_eq!(find_production_sites("a.rs", after_semi).unwrap()[0].task, "t");
+}
+
+#[test]
+fn metavar_receiver_with_a_gap_fails_the_file() {
+    for body in ["$ e.spawn", "$/*c*/e.spawn", "$\n    e.spawn"] {
+        let src =
+            format!("macro_rules! m {{ ($e:expr) => {{ {body}(\"t\", tier, async {{}}); }}; }}\n");
+        let err = task_err(&src);
+        assert!(err.contains("metavariable receiver `$e`"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn census_table_header_and_headings_are_strict() {
+    let header = "| Task | Spawn file | Spawn item | Loop file | Loop item |\n";
+    let rest = "|---|---|---|---|---|\n| `t` | `a.rs` | `f` | `b.rs` | `g` |\n";
+    for gap in ["\n", "Prose.\n"] {
+        let err = census_rows(&format!("{header}{gap}{rest}"), SHAPE_B_HEADER).unwrap_err();
+        assert!(err.contains("census header has no separator row"), "{gap:?}: {err}");
+    }
+    let table = format!("{header}{rest}");
+    for indent in [" ", "  ", "   "] {
+        let census = format!(
+            "## Shape B loop sites\n\n{table}\n## A-12 pin\n\n{indent}## Shape B loop sites\n\n{table}"
+        );
+        let err = section_body(&census, "Shape B").unwrap_err();
+        assert!(err.contains("2 census sections contain"), "{indent:?}: {err}");
+    }
+    let code_block =
+        format!("## Shape B loop sites\n\n{table}\n## A-12 pin\n\n    ## Shape B decoy\n");
+    assert!(section_body(&code_block, "Shape B").is_ok());
 }
 
 #[test]
@@ -2381,16 +3517,8 @@ fn is_line_number(cell: &str) -> bool {
 fn parse_bn_rows(section: &str) -> Result<Vec<BnRow>, String> {
     let mut rows = Vec::new();
     let mut errors = Vec::new();
-    for cells in markdown_table(section) {
+    for cells in census_rows(section, &["File", "Item", "Call"])? {
         let raw = cells.join(" | ");
-        if cells.len() < 3 {
-            errors.push(format!("bn-manager row needs file, item, call: {raw}"));
-            continue;
-        }
-        if is_line_number(&cells[1]) {
-            errors.push(format!("bn-manager row uses a line number as the item: {raw}"));
-            continue;
-        }
         if cells[2] != "tokio::spawn" {
             errors.push(format!("bn-manager row call must be tokio::spawn: {raw}"));
             continue;
@@ -2440,7 +3568,7 @@ fn reconcile_bn(rows: &[BnRow], hits: &[BnHit]) -> Result<(), String> {
 }
 
 fn bn_section_matches(census: &str, files: &[(String, String)]) -> Result<(), String> {
-    let rows = parse_bn_rows(&section_body(census, "bn-manager raw"))?;
+    let rows = parse_bn_rows(&section_body(census, "bn-manager raw")?)?;
     reconcile_bn(&rows, &bn_hits(files)?)
 }
 

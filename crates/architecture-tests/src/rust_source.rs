@@ -3,7 +3,9 @@
 //! [`mask_comments_and_strings`] blanks comments and strings without moving
 //! bytes. [`enclosing_item`] is the innermost function (`outer::inner`,
 //! `Type::method`, `<Type as Trait>::method`, `tests::name`). A `macro_rules!`
-//! body resolves to `macro_rules!m`. A closure stays with its function. A byte
+//! body resolves to `macro_rules!m`. A `mod`, `impl`, `trait`, or
+//! `macro_rules!` inside a function keeps that function as a prefix
+//! (`first::L::run`, `first::macro_rules!m`). A closure stays with its function. A byte
 //! outside every function and `macro_rules!` body resolves to `<module>`. A repeated qualified name is
 //! [`ResolveError::Ambiguous`].
 
@@ -458,14 +460,17 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// Modules, then the impl prefix, then the enclosing functions.
+    fn scope(&self) -> Vec<String> {
+        let mut parts = self.modules.clone();
+        parts.extend(self.impl_prefix.iter().cloned());
+        parts.extend(self.fns.iter().cloned());
+        parts
+    }
+
     fn qual(&self, name: &str) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        parts.extend(self.modules.iter().map(String::as_str));
-        if let Some(prefix) = &self.impl_prefix {
-            parts.push(prefix);
-        }
-        parts.extend(self.fns.iter().map(String::as_str));
-        parts.push(name);
+        let mut parts = self.scope();
+        parts.push(name.to_string());
         parts.join("::")
     }
 
@@ -475,18 +480,20 @@ impl Ctx {
         ctx
     }
 
+    /// A local item keeps the function that holds it: `first::m::g`.
     fn child_mod(&self, name: String) -> Self {
-        let mut modules = self.modules.clone();
+        let mut modules = self.scope();
         modules.push(name);
         Self { modules, impl_prefix: None, fns: Vec::new() }
     }
 
+    /// A local `impl` or `trait` keeps the function that holds it: `first::L::run`.
     fn child_impl(&self, prefix: String) -> Self {
-        Self { modules: self.modules.clone(), impl_prefix: Some(prefix), fns: Vec::new() }
+        Self { modules: self.scope(), impl_prefix: Some(prefix), fns: Vec::new() }
     }
 
     fn qual_macro(&self, name: &str) -> String {
-        let mut parts = self.modules.clone();
+        let mut parts = self.scope();
         parts.push(format!("macro_rules!{name}"));
         parts.join("::")
     }
@@ -1224,6 +1231,39 @@ mod tests {
         let twins = "impl A {\n    fn new() { let ANCHOR_A = 1; }\n}\nimpl B {\n    fn new() { let ANCHOR_B = 1; }\n}\n";
         assert_eq!(enclosing_item(twins, at(twins, "ANCHOR_A")).unwrap().as_str(), "A::new");
         assert_eq!(enclosing_item(twins, at(twins, "ANCHOR_B")).unwrap().as_str(), "B::new");
+    }
+
+    #[test]
+    fn local_items_keep_the_enclosing_function() {
+        let cases = [
+            (
+                "fn first() {\n    struct L;\n    impl L { fn run() { let ANCHOR = 1; } }\n}\n",
+                "first::L::run",
+            ),
+            (
+                "impl A {\n    fn m() {\n        impl L { fn run() { let ANCHOR = 1; } }\n    }\n}\n",
+                "A::m::L::run",
+            ),
+            (
+                "fn first() {\n    trait T { fn run() { let ANCHOR = 1; } }\n}\n",
+                "first::T::run",
+            ),
+            ("fn first() {\n    mod m { fn g() { let ANCHOR = 1; } }\n}\n", "first::m::g"),
+            (
+                "fn first() {\n    macro_rules! m { () => { let ANCHOR = 1; }; }\n}\n",
+                "first::macro_rules!m",
+            ),
+            ("mod m {\n    macro_rules! k { () => { let ANCHOR = 1; }; }\n}\n", "m::macro_rules!k"),
+        ];
+        for (src, expect) in cases {
+            let got =
+                enclosing_item(src, at(src, "ANCHOR")).unwrap_or_else(|e| panic!("{e} for {src}"));
+            assert_eq!(got.as_str(), expect, "{src}");
+        }
+        let twins = "fn a() {\n    macro_rules! m { () => { let ANCHOR_A = 1; }; }\n}\nfn b() {\n    macro_rules! m { () => { let ANCHOR_B = 1; }; }\n}\n";
+        let items = SourceItems::parse(twins).unwrap();
+        assert_eq!(items.enclosing(at(twins, "ANCHOR_A")).unwrap().as_str(), "a::macro_rules!m");
+        assert_eq!(items.enclosing(at(twins, "ANCHOR_B")).unwrap().as_str(), "b::macro_rules!m");
     }
 
     #[test]
