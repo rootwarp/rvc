@@ -24,6 +24,7 @@ use eth_types::{
 use crate::block_json::{
     signed_blinded_block_json, signed_block_json, EncodedSignedBlindedBlock, EncodedSignedBlock,
 };
+use crate::error::{api_error, bn_text, body_preview, capped_text, MAX_API_ERROR_TEXT};
 use crate::http_caps::{read_body_capped, read_body_capped_lossy, ResponseCaps};
 use crate::retry::RetryPolicy;
 use crate::ssz_deser;
@@ -120,8 +121,9 @@ fn required_consensus_version(
     let value = raw.to_str().map_err(|_| {
         BeaconError::ParseError("unparseable Eth-Consensus-Version header".to_string())
     })?;
-    ForkName::from_str(value)
-        .map_err(|_| BeaconError::ParseError(format!("invalid Eth-Consensus-Version: {value}")))
+    ForkName::from_str(value).map_err(|_| {
+        BeaconError::ParseError(format!("invalid Eth-Consensus-Version: {}", bn_text(value)))
+    })
 }
 
 /// Distinguishes produce-block wire versions so V4 cannot silently take V3 defaults.
@@ -196,7 +198,8 @@ fn required_payload_included(headers: &reqwest::header::HeaderMap) -> Result<boo
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(BeaconError::ParseError(format!(
-            "unparseable {HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED} header: {value}"
+            "unparseable {HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED} header: {}",
+            bn_text(value)
         ))),
     }
 }
@@ -231,7 +234,7 @@ pub fn ensure_genesis_validators_root(
         Ok(genesis)
     } else {
         Err(BeaconError::GenesisValidatorsRootMismatch {
-            root: genesis.data.genesis_validators_root,
+            root: bn_text(&genesis.data.genesis_validators_root),
         })
     }
 }
@@ -1251,9 +1254,9 @@ impl BeaconClient {
                     return Err(Self::api_error_from_response(response).await);
                 }
                 let body = read_body_capped(response, max_body_bytes).await?;
-                serde_json::from_slice::<PayloadAttestationDataResponse>(&body).map(Some).map_err(
-                    |e| BeaconError::ParseError(format!("error decoding response body: {e}")),
-                )
+                serde_json::from_slice::<PayloadAttestationDataResponse>(&body)
+                    .map(Some)
+                    .map_err(|e| decode_error(&e))
             },
         )
         .instrument(tracing::info_span!("beacon.get_payload_attestation_data", slot = slot))
@@ -1502,7 +1505,7 @@ impl BeaconClient {
             }
             if status.is_server_error() {
                 let message = read_body_capped_lossy(response, 16 * 1024).await;
-                last_error = Some(BeaconError::ApiError { status: status.as_u16(), message });
+                last_error = Some(api_error(status.as_u16(), &message));
                 warn!(
                     attempt,
                     status = status.as_u16(),
@@ -1516,10 +1519,8 @@ impl BeaconClient {
 
             let header_fork = required_consensus_version(response.headers())?;
             let body = read_body_capped(response, self.config.max_body_bytes).await?;
-            let parsed =
-                serde_json::from_slice::<AggregateAttestationV2Response>(&body).map_err(|e| {
-                    BeaconError::ParseError(format!("error decoding response body: {e}"))
-                })?;
+            let parsed = serde_json::from_slice::<AggregateAttestationV2Response>(&body)
+                .map_err(|e| decode_error(&e))?;
             let aggregate =
                 decode_versioned_aggregate(fork, header_fork, &parsed.version, parsed.data)?;
             ensure_requested_committee_bit(&aggregate, committee_index)?;
@@ -1680,7 +1681,7 @@ impl BeaconClient {
                             });
                         }
                     }
-                    return Err(BeaconError::ApiError { status: 400, message: body });
+                    return Err(api_error(400, &body));
                 }
                 Err(Self::api_error_from_response(response).await)
             },
@@ -1919,20 +1920,20 @@ impl BeaconClient {
                     if status.as_u16() == 400 {
                         let body = read_body_capped_lossy(response, 16 * 1024).await;
                         warn!(
-                            response_body = %body,
+                            response_body = %capped_text(&body, MAX_API_ERROR_TEXT),
                             "Attestation submission returned 400"
                         );
                         if let Ok(error_response) =
                             serde_json::from_str::<AttestationSubmissionError>(&body)
                         {
                             if error_response.failures.is_empty() {
-                                return Err(BeaconError::ApiError { status: 400, message: body });
+                                return Err(api_error(400, &body));
                             }
                             return Ok(SubmitAttestationResult::PartialFailure {
                                 failures: error_response.failures,
                             });
                         }
-                        return Err(BeaconError::ApiError { status: 400, message: body });
+                        return Err(api_error(400, &body));
                     }
 
                     Err(Self::api_error_from_response(response).await)
@@ -1980,14 +1981,10 @@ impl BeaconClient {
                     "HTTP response received"
                 );
                 serde_json::from_slice::<T>(&body).map_err(|e| {
-                    let preview_end = body.len().min(1024);
-                    let preview = std::str::from_utf8(&body[..preview_end]).unwrap_or("<non-utf8>");
-                    warn!(
-                        error = %e,
-                        body_preview = preview,
-                        "Failed to parse beacon API response"
-                    );
-                    BeaconError::ParseError(format!("error decoding response body: {e}"))
+                    let err = decode_error(&e);
+                    warn!(error = %err, "Failed to parse beacon API response");
+                    debug!(body_preview = %body_preview(&body), "Unparsed beacon API response");
+                    err
                 })
             }
         })
@@ -2157,8 +2154,7 @@ impl BeaconClient {
                     // returned as `ApiError`, and treated as unreachable at boot.
                     if matches!(status.as_u16(), 502..=504) {
                         let message = read_body_capped_lossy(response, 16 * 1024).await;
-                        last_error =
-                            Some(BeaconError::ApiError { status: status.as_u16(), message });
+                        last_error = Some(api_error(status.as_u16(), &message));
                         warn!(
                             attempt = attempt,
                             status = status.as_u16(),
@@ -2170,8 +2166,7 @@ impl BeaconClient {
                     // 500 and other 5xx are retried here and stay boot-fatal.
                     if status.is_server_error() {
                         let message = read_body_capped_lossy(response, 16 * 1024).await;
-                        last_error =
-                            Some(BeaconError::ApiError { status: status.as_u16(), message });
+                        last_error = Some(api_error(status.as_u16(), &message));
                         warn!(
                             attempt = attempt,
                             status = status.as_u16(),
@@ -2247,11 +2242,13 @@ impl BeaconClient {
         Err(err)
     }
 
-    /// Map a non-success response body into `BeaconError::ApiError` (diagnostic cap 16 KiB).
+    /// Map a non-success response body into `BeaconError::ApiError`. The read
+    /// stops at 16 KiB, and the error keeps
+    /// [`MAX_API_ERROR_TEXT`](crate::error::MAX_API_ERROR_TEXT) bytes.
     async fn api_error_from_response(response: reqwest::Response) -> BeaconError {
         let status = response.status().as_u16();
         let message = read_body_capped_lossy(response, 16 * 1024).await;
-        BeaconError::ApiError { status, message }
+        api_error(status, &message)
     }
 
     /// Accept only 2xx responses; convert everything else to `ApiError`.
@@ -2326,7 +2323,10 @@ fn decode_versioned_aggregate(
     data: serde_json::Value,
 ) -> Result<VersionedAggregateAttestation, BeaconError> {
     let body_fork = ForkName::from_str(version).map_err(|_| {
-        BeaconError::ParseError(format!("invalid aggregate attestation version: {version}"))
+        BeaconError::ParseError(format!(
+            "invalid aggregate attestation version: {}",
+            bn_text(version)
+        ))
     })?;
     if header_fork != requested || body_fork != requested {
         return Err(BeaconError::ParseError(format!(
@@ -2388,8 +2388,13 @@ fn ensure_requested_committee_bit(
 }
 
 fn decode_aggregate_data<T: DeserializeOwned>(data: serde_json::Value) -> Result<T, BeaconError> {
-    serde_json::from_value(data)
-        .map_err(|e| BeaconError::ParseError(format!("error decoding response body: {e}")))
+    serde_json::from_value(data).map_err(|e| decode_error(&e))
+}
+
+/// A JSON decode error of a response body. Its text is cut to
+/// [`MAX_BN_TEXT`](crate::error::MAX_BN_TEXT): serde quotes the bad value.
+fn decode_error(err: &serde_json::Error) -> BeaconError {
+    BeaconError::ParseError(format!("error decoding response body: {}", bn_text(err)))
 }
 
 fn deserialize_execution_optimistic<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -2411,6 +2416,18 @@ where
 
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
             Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<Self::Value, E> {
+            Err(E::custom("execution_optimistic must be a boolean"))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<Self::Value, E> {
+            Err(E::custom("execution_optimistic must be a boolean"))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+            Err(E::custom("execution_optimistic must be a boolean"))
         }
 
         fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<Self::Value, E> {
@@ -3339,6 +3356,176 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn get_block_header_drops_a_numeric_optimistic_flag_from_the_error() {
+        let slot = external_slot();
+        let valid = external_header_json(
+            Some(false),
+            eth_types::EXTERNAL_BEACON_BLOCK_HEADER_ROOT_HEX,
+            &slot,
+            true,
+        );
+        for flag in ["12345678901", "-987654321", "2.71828"] {
+            let body = valid.replacen(
+                r#""execution_optimistic":false"#,
+                &format!(r#""execution_optimistic":{flag}"#),
+                1,
+            );
+            assert_ne!(body, valid, "the flag must be in the body");
+            let err = fetch_header(&body, &slot).await.expect_err("numeric flag");
+            match err {
+                BeaconError::ParseError(message) => {
+                    assert!(!message.contains(flag), "{message}");
+                    assert!(message.contains("execution_optimistic"), "{message}");
+                }
+                other => panic!("expected parse error, got {other:?}"),
+            }
+        }
+    }
+
+    /// A body that does not parse: the error keeps at most
+    /// [`crate::error::MAX_BN_TEXT`] bytes of the decoder text. The body is
+    /// logged only at `debug`, and at most
+    /// [`crate::error::MAX_BODY_PREVIEW`] bytes of it.
+    #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
+    async fn a_parse_error_keeps_little_node_text_and_logs_the_body_only_at_debug() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let head = "H".repeat(400);
+        let tail = "TAIL_OF_THE_BODY_MUST_NOT_BE_KEPT";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/beacon/genesis"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(format!(r#"{{"data":"{head}{tail}"}}"#)),
+            )
+            .mount(&server)
+            .await;
+        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+            .expect("client");
+        let err = client.get_genesis().await.expect_err("a string is not genesis data");
+        let BeaconError::ParseError(message) = err else { panic!("expected parse error: {err:?}") };
+        let prefix = "error decoding response body: ";
+        assert!(message.starts_with(prefix), "{message}");
+        assert!(message.contains("invalid type: string"), "{message}");
+        assert!(message.len() <= prefix.len() + crate::error::MAX_BN_TEXT + 3, "{message}");
+        assert!(!message.contains(tail), "{message}");
+
+        assert!(logs_contain("Failed to parse beacon API response"));
+        assert!(!logs_contain(tail), "no log line may keep the end of the body");
+        // The preview is the first 128 bytes: `{"data":"` and then `H`.
+        let kept_h = 128 - r#"{"data":""#.len();
+        logs_assert(|lines: &[&str]| {
+            let previews: Vec<&&str> =
+                lines.iter().filter(|line| line.contains("body_preview")).collect();
+            let [line] = previews.as_slice() else {
+                return Err(format!("one body preview must be logged, got {}", previews.len()));
+            };
+            if !line.contains("DEBUG") {
+                return Err(format!("the body preview must be debug only: {line}"));
+            }
+            let longest = line.split(|c| c != 'H').map(str::len).max().unwrap_or(0);
+            if longest != kept_h {
+                return Err(format!(
+                    "the body preview must keep {kept_h} H, kept {longest}: {line}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_long_aggregate_version_is_capped_in_the_parse_error() {
+        let version = format!("{}TAIL", "v".repeat(400));
+        let err = decode_versioned_aggregate(
+            ForkName::Electra,
+            ForkName::Electra,
+            &version,
+            serde_json::json!({}),
+        )
+        .expect_err("unknown version");
+        let BeaconError::ParseError(message) = err else { panic!("{err:?}") };
+        let prefix = "invalid aggregate attestation version: ";
+        assert!(message.starts_with(prefix), "{message}");
+        assert!(!message.contains("TAIL"), "{message}");
+        assert_eq!(message.len(), prefix.len() + crate::error::MAX_BN_TEXT + 3, "{message}");
+    }
+
+    #[test]
+    fn a_long_wrong_genesis_root_is_capped_in_the_mismatch_error() {
+        let genesis = crate::types::GenesisResponse {
+            data: crate::types::GenesisData {
+                genesis_time: "1606824023".to_string(),
+                genesis_validators_root: format!("0x{}TAIL", "d".repeat(400)),
+                genesis_fork_version: "0x00000000".to_string(),
+            },
+        };
+        let err = ensure_genesis_validators_root(genesis, "0xabc").expect_err("mismatch");
+        let BeaconError::GenesisValidatorsRootMismatch { root } = err else { panic!("{err:?}") };
+        assert!(root.starts_with("0xddd"), "{root}");
+        assert!(!root.contains("TAIL"), "{root}");
+        assert_eq!(root.len(), crate::error::MAX_BN_TEXT + 3, "{root}");
+    }
+
+    #[test]
+    fn a_bad_header_value_is_capped_in_the_parse_error() {
+        let value = format!("{}TAIL", "v".repeat(400));
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(HEADER_ETH_CONSENSUS_VERSION, value.parse().expect("header value"));
+        headers.insert(HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED, value.parse().expect("header value"));
+
+        let fork = required_consensus_version(&headers).expect_err("unknown fork");
+        let included = required_payload_included(&headers).expect_err("not a bool");
+        let prefixes = [
+            "invalid Eth-Consensus-Version: vvv".to_string(),
+            format!("unparseable {HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED} header: vvv"),
+        ];
+        for (err, prefix) in [fork, included].into_iter().zip(prefixes) {
+            let BeaconError::ParseError(message) = err else { panic!("{err:?}") };
+            assert!(message.starts_with(&prefix), "{message}");
+            assert!(!message.contains("TAIL"), "{message}");
+            assert!(message.len() <= prefix.len() + crate::error::MAX_BN_TEXT, "{message}");
+        }
+    }
+
+    /// An attestation 400 that is not a per-index failure list: the error and
+    /// the WARN event keep at most [`crate::error::MAX_API_ERROR_TEXT`] bytes.
+    #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
+    async fn an_attestation_400_keeps_little_node_text_in_the_error_and_the_log() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tail = "TAIL_OF_THE_400_MUST_NOT_BE_KEPT";
+        let server = MockServer::start().await;
+        for body in [
+            format!("{}{tail}", "E".repeat(4096)),
+            format!(r#"{{"failures":[],"x":"{}{tail}"}}"#, "E".repeat(4096)),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/eth/v2/beacon/pool/attestations"))
+                .respond_with(ResponseTemplate::new(400).set_body_string(body))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+            .expect("client");
+        for _ in 0..2 {
+            let err = client
+                .submit_attestation(&VersionedAttestation::Electra(vec![]))
+                .await
+                .expect_err("a 400 without failures is an error");
+            let BeaconError::ApiError { status: 400, message } = err else { panic!("{err:?}") };
+            assert!(message.len() <= crate::error::MAX_API_ERROR_TEXT + 3, "{}", message.len());
+            assert!(!message.contains(tail));
+        }
+        assert!(logs_contain("Attestation submission returned 400"));
+        assert!(!logs_contain(tail), "the WARN event must not keep the end of the body");
+    }
+
     const SUBSCRIPTIONS_PATH: &str = "/eth/v1/validator/beacon_committee_subscriptions";
 
     /// One subscription for the duty-watch tests.
@@ -3640,7 +3827,8 @@ mod tests {
     ///
     /// No line may contain the payload, the response text or the password.
     /// The errors must keep only the status and the error class. A call with
-    /// no watch must keep at most 16 KiB of response text (E22, RSA R1).
+    /// no watch reads at most 16 KiB of response text (E22, RSA R1) and keeps
+    /// [`crate::error::MAX_API_ERROR_TEXT`] bytes of it.
     #[tokio::test(flavor = "current_thread")]
     #[tracing_test::traced_test]
     async fn a_fenced_subscription_post_logs_no_response_text_and_no_payload() {
@@ -3731,7 +3919,7 @@ mod tests {
         }
         let shared =
             BeaconClient::new(BeaconClientConfig::new(long.uri())).expect("The client must start.");
-        for kept in [16 * 1024, 0] {
+        for kept in [crate::error::MAX_API_ERROR_TEXT + 3, 0] {
             let sent = shared.submit_beacon_committee_subscriptions(payload).await;
             assert!(
                 matches!(&sent, Err(BeaconError::ApiError { status: 400, message }) if message.len() == kept),

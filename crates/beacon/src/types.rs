@@ -6,6 +6,7 @@ use eth_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::bn_text;
 use crate::ssz_deser;
 use crate::v4_wire::{
     FIELD_BLOBS, FIELD_BLOCK, FIELD_EXECUTION_PAYLOAD_ENVELOPE, FIELD_KZG_PROOFS,
@@ -323,7 +324,7 @@ impl ProduceBlockResponse {
         let mut data = self.data.clone();
         replace_json_body_with_ssz(&mut data, &self.consensus_version, false)?;
         serde_json::from_value(data)
-            .map_err(|e| BeaconError::ParseError(format!("invalid block contents: {e}")))
+            .map_err(|e| BeaconError::ParseError(format!("invalid block contents: {}", bn_text(e))))
     }
 
     /// Parses `data` into a blinded block, keeping [`eth_types::BlindedBeaconBlock::body`] as SSZ bytes.
@@ -347,7 +348,7 @@ impl ProduceBlockResponse {
             .map_err(|err| BeaconError::ParseError(err.to_string()))?;
         replace_json_body_with_ssz(&mut data, &self.consensus_version, true)?;
         serde_json::from_value(data)
-            .map_err(|e| BeaconError::ParseError(format!("invalid blinded block: {e}")))
+            .map_err(|e| BeaconError::ParseError(format!("invalid blinded block: {}", bn_text(e))))
     }
 
     /// Decode a V4 produce body and require `payload_included` to match the container.
@@ -451,7 +452,8 @@ fn replace_json_body_with_ssz(
     }
     let layout = eth_types::body_fork_layout(consensus_version).ok_or_else(|| {
         BeaconError::ParseError(format!(
-            "JSON block body is unsupported for consensus version {consensus_version}"
+            "JSON block body is unsupported for consensus version {}",
+            bn_text(consensus_version)
         ))
     })?;
     let decoded = if blinded {
@@ -459,8 +461,9 @@ fn replace_json_body_with_ssz(
     } else {
         eth_types::block_body_json::decode(body, layout)
     };
-    let ssz = decoded
-        .map_err(|err| BeaconError::ParseError(format!("invalid JSON block body: {err}")))?;
+    let ssz = decoded.map_err(|err| {
+        BeaconError::ParseError(format!("invalid JSON block body: {}", bn_text(err)))
+    })?;
     *body = serde_json::Value::String(format!("0x{}", hex::encode(ssz)));
     Ok(())
 }
@@ -475,16 +478,18 @@ fn check_blinded_hex_body(text: &str, consensus_version: &str) -> Result<(), Bea
     };
     let bytes = hex::decode(digits).map_err(|err| {
         BeaconError::ParseError(format!(
-            "invalid JSON blinded block body: invalid SSZ body encoding: {err}"
+            "invalid JSON blinded block body: invalid SSZ body encoding: {}",
+            bn_text(err)
         ))
     })?;
     let layout = eth_types::body_fork_layout(consensus_version).ok_or_else(|| {
         BeaconError::ParseError(format!(
-            "JSON block body is unsupported for consensus version {consensus_version}"
+            "JSON block body is unsupported for consensus version {}",
+            bn_text(consensus_version)
         ))
     })?;
     eth_types::blinded_body_tree_hash_root_for_layout(&bytes, layout).map_err(|err| {
-        BeaconError::ParseError(format!("invalid JSON blinded block body: {err}"))
+        BeaconError::ParseError(format!("invalid JSON blinded block body: {}", bn_text(err)))
     })?;
     Ok(())
 }
@@ -580,8 +585,11 @@ fn parse_json_beacon_block(value: &serde_json::Value) -> Result<BeaconBlock, Bea
     let parent_root = json_root_hex(value.get("parent_root"), "parent_root")?;
     let state_root = json_root_hex(value.get("state_root"), "state_root")?;
     let body = match value.get("body") {
-        Some(body) if body.is_object() || body.is_array() => serde_json::to_vec(body)
-            .map_err(|e| BeaconError::ParseError(format!("invalid beacon block body: {e}")))?,
+        Some(body) if body.is_object() || body.is_array() => {
+            serde_json::to_vec(body).map_err(|e| {
+                BeaconError::ParseError(format!("invalid beacon block body: {}", bn_text(e)))
+            })?
+        }
         Some(serde_json::Value::String(s)) => decode_hex_bytes(s, "body")?,
         Some(_) => {
             return Err(BeaconError::ParseError("invalid beacon block body".to_string()));
@@ -593,9 +601,9 @@ fn parse_json_beacon_block(value: &serde_json::Value) -> Result<BeaconBlock, Bea
 
 fn json_quoted_u64(value: Option<&serde_json::Value>, field: &str) -> Result<u64, BeaconError> {
     match value {
-        Some(serde_json::Value::String(s)) => s
-            .parse::<u64>()
-            .map_err(|_| BeaconError::ParseError(format!("invalid beacon block {field}: {s}"))),
+        Some(serde_json::Value::String(s)) => s.parse::<u64>().map_err(|_| {
+            BeaconError::ParseError(format!("invalid beacon block {field}: {}", bn_text(s)))
+        }),
         Some(serde_json::Value::Number(n)) => n
             .as_u64()
             .ok_or_else(|| BeaconError::ParseError(format!("invalid beacon block {field}"))),
@@ -615,8 +623,9 @@ fn json_root_hex(value: Option<&serde_json::Value>, field: &str) -> Result<[u8; 
 
 fn decode_hex_bytes(s: &str, field: &str) -> Result<Vec<u8>, BeaconError> {
     let hex_str = s.strip_prefix("0x").unwrap_or(s);
-    hex::decode(hex_str)
-        .map_err(|e| BeaconError::ParseError(format!("invalid beacon block {field}: {e}")))
+    hex::decode(hex_str).map_err(|e| {
+        BeaconError::ParseError(format!("invalid beacon block {field}: {}", bn_text(e)))
+    })
 }
 
 /// Response type for attestation data endpoint.
@@ -884,7 +893,9 @@ pub fn parse_slot_duration_ms(
                 let ms_raw = value_to_string(ms_value, SLOT_DURATION_MS_KEY)?;
                 let seconds_raw = value_to_string(seconds_value, SECONDS_PER_SLOT_KEY)?;
                 Err(BeaconError::ParseError(format!(
-                    "conflicting slot duration: {SECONDS_PER_SLOT_KEY}={seconds_raw} {SLOT_DURATION_MS_KEY}={ms_raw}"
+                    "conflicting slot duration: {SECONDS_PER_SLOT_KEY}={} {SLOT_DURATION_MS_KEY}={}",
+                    bn_text(seconds_raw),
+                    bn_text(ms_raw)
                 )))
             }
         }
@@ -906,7 +917,7 @@ pub fn parse_slots_per_epoch(
     let parsed = value_to_string(value, KEY)?;
     let n = parsed
         .parse::<u64>()
-        .map_err(|e| BeaconError::ParseError(format!("invalid {KEY}: {e}")))?;
+        .map_err(|e| BeaconError::ParseError(format!("invalid {KEY}: {}", bn_text(e))))?;
     if n == 0 {
         return Err(BeaconError::ParseError(format!("{KEY} must be greater than zero")));
     }
@@ -927,9 +938,9 @@ fn bound_slot_duration_ms(ms: u64) -> Result<u64, BeaconError> {
 
 fn parse_positive_u64(value: &serde_json::Value, key: &str) -> Result<u64, BeaconError> {
     let s = value_to_string(value, key)?;
-    let n = s
-        .parse::<u64>()
-        .map_err(|e| BeaconError::ParseError(format!("invalid slot duration for {key}: {e}")))?;
+    let n = s.parse::<u64>().map_err(|e| {
+        BeaconError::ParseError(format!("invalid slot duration for {key}: {}", bn_text(e)))
+    })?;
     if n == 0 {
         return Err(BeaconError::ParseError(format!(
             "slot duration must be greater than zero for {key}"
@@ -975,7 +986,7 @@ fn parse_epoch(spec: &HashMap<String, serde_json::Value>, key: &str) -> Result<E
         .ok_or_else(|| BeaconError::ParseError(format!("missing config key: {}", key)))?;
     let s = value_to_string(value, key)?;
     s.parse::<u64>()
-        .map_err(|e| BeaconError::ParseError(format!("invalid epoch for {}: {}", key, e)))
+        .map_err(|e| BeaconError::ParseError(format!("invalid epoch for {key}: {}", bn_text(e))))
 }
 
 fn parse_version(
@@ -992,7 +1003,7 @@ fn parse_version_value(value: &serde_json::Value, key: &str) -> Result<Version, 
     let s = value_to_string(value, key)?;
     let hex_str = s.strip_prefix("0x").unwrap_or(&s);
     let bytes = hex::decode(hex_str)
-        .map_err(|e| BeaconError::ParseError(format!("invalid hex for {}: {}", key, e)))?;
+        .map_err(|e| BeaconError::ParseError(format!("invalid hex for {key}: {}", bn_text(e))))?;
     let arr: [u8; 4] = bytes
         .try_into()
         .map_err(|_| BeaconError::ParseError(format!("version must be 4 bytes for {}", key)))?;
@@ -1008,8 +1019,9 @@ fn parse_epoch_optional(
         None => Ok(default),
         Some(value) => {
             let s = value_to_string(value, key)?;
-            s.parse::<u64>()
-                .map_err(|e| BeaconError::ParseError(format!("invalid epoch for {}: {}", key, e)))
+            s.parse::<u64>().map_err(|e| {
+                BeaconError::ParseError(format!("invalid epoch for {key}: {}", bn_text(e)))
+            })
         }
     }
 }
@@ -3026,5 +3038,51 @@ mod tests {
         let result = parse_version_optional(&spec, "FULU_FORK_VERSION", [0xFF; 4]);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("FULU_FORK_VERSION"));
+    }
+
+    #[test]
+    fn a_bad_block_slot_is_capped_in_the_parse_error() {
+        let slot = serde_json::Value::String(format!("{}TAIL", "9x".repeat(200)));
+        let err = json_quoted_u64(Some(&slot), "slot").expect_err("not a number");
+        let BeaconError::ParseError(message) = err else { panic!("{err:?}") };
+        let prefix = "invalid beacon block slot: 9x";
+        assert!(message.starts_with(prefix), "{message}");
+        assert!(!message.contains("TAIL"), "{message}");
+        assert!(message.len() <= prefix.len() + crate::error::MAX_BN_TEXT + 3, "{message}");
+    }
+
+    #[test]
+    fn a_long_conflicting_slot_duration_is_capped_in_the_parse_error() {
+        let padded = |n: &str| serde_json::Value::String(format!("{}{n}", "0".repeat(1000)));
+        for (seconds, ms) in
+            [(padded("12"), serde_json::json!("6000")), (serde_json::json!("12"), padded("6000"))]
+        {
+            let spec = HashMap::from([
+                ("SECONDS_PER_SLOT".to_string(), seconds),
+                ("SLOT_DURATION_MS".to_string(), ms),
+            ]);
+            let err = parse_slot_duration_ms(&spec).expect_err("12 s and 6000 ms conflict");
+            let BeaconError::ParseError(message) = err else { panic!("{err:?}") };
+            assert!(
+                message.starts_with("conflicting slot duration: SECONDS_PER_SLOT="),
+                "{message}"
+            );
+            assert!(message.len() <= 64 + 2 * (crate::error::MAX_BN_TEXT + 3), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_long_consensus_version_is_capped_in_the_parse_error() {
+        let version = format!("{}TAIL", "v".repeat(400));
+        let prefix = "JSON block body is unsupported for consensus version ";
+        let object = kat_blinded_block(blinded_body_fixture(ELECTRA_BLINDED_BODY_JSON));
+        let hex = kat_blinded_block(serde_json::Value::String("0x00".to_string()));
+        for data in [object, hex] {
+            let err = blinded_produce(data, &version).parse_blinded_block().expect_err("unknown");
+            let BeaconError::ParseError(message) = err else { panic!("{err:?}") };
+            assert!(message.starts_with(prefix), "{message}");
+            assert!(!message.contains("TAIL"), "{message}");
+            assert_eq!(message.len(), prefix.len() + crate::error::MAX_BN_TEXT + 3, "{message}");
+        }
     }
 }

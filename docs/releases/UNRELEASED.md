@@ -342,6 +342,14 @@ The items below give the correct text for parts of the v0.9.0 release notes that
 
    The DELETE removes no key, but the loaded keys of the request stay disabled. This is also true for two other answers: HTTP 500 if the signing drain or the export fails, and HTTP 503 without `Retry-After` if the export starts too late. `docs/keymanager-api.md` says what to do next.
 
+14. **#773: the error that a v4 produce round keeps after a 405 or 501.** Section: "Parent lookup does not treat a mixed beacon-node failure as an empty slot". This v0.9.0 text is not complete:
+
+   > A 500 or a timeout replaces a 405 or 501 seen earlier.
+
+   Each later error replaces a 405 or 501 seen earlier, not only a 500 or a timeout. Examples are a 400, a parse error, a connection error, and a revocation of the node during the round. A round in which each attempted node returns 404, 405, or 501 is still "no eligible beacon node" (#775).
+
+15. **#773: the deadline of `query_first`.** Section: "Parent lookup does not treat a mixed beacon-node failure as an empty slot". The v0.9.0 text says that a fast 500 followed by a hung peer is reported as that 500. Before #775, a 500 followed by a deadline that ended before the next node was reported as an operation timeout. Now that 500 stays the result in both cases. If the earlier answers are only 404s, the result is the operation timeout, because the next node was not asked (#775).
+
 ## W4.4 migration: changes and steps for operators
 
 These changes can stop a start, refuse a command, or change a log line or a metric that a script reads. Each item names the section above that describes it. The code of items 1 to 7 is already in v0.9.0. Their sections are under "Shipped in v0.9.0 without a release note".
@@ -829,3 +837,18 @@ Effects:
 - When no admitted node is a witness, a not-live answer does not count. The epoch stays unobserved, and the window stays open longer. A live answer still detects a doppelganger.
 - Each liveness check with a not-live answer makes one more `GET /eth/v1/node/syncing` request to that node. An answer that is all live makes no extra request.
 - The epoch-0 bypass of the doppelganger check needs each admitted node, whatever its role, to be a witness by the same rule, with a head in epoch 0.
+
+## Beacon nodes: less response text in errors and logs
+
+rvc keeps less beacon-node text in its errors and logs (#775).
+
+- A response body that does not parse is logged only at `debug`, and the log keeps at most 128 bytes of it, cut on a UTF-8 character boundary. Bytes that are not UTF-8 show as replacement characters, and these also count in the 128 bytes. Before this change, rvc logged at most 1024 bytes of the body at `warn`. The `warn` line "Failed to parse beacon API response" stays, with the parse error and without the body.
+- A parse error keeps at most 256 bytes of the decoder text, then `...`. This also applies to:
+  - the value of a bad `Eth-Consensus-Version` or `Eth-Execution-Payload-Included` header;
+  - a bad block field, a bad hex block body, and an unsupported consensus version of a block;
+  - the `version` of an aggregate attestation;
+  - the config spec values in a parse error, including the two values of a conflicting `SECONDS_PER_SLOT` and `SLOT_DURATION_MS`;
+  - two beacon nodes that disagree on a hex value of genesis, such as `genesis_fork_version`.
+- The genesis validators root in "genesis validators root <root> does not match configured root" keeps at most 256 bytes, then `...`.
+- An HTTP error (`Beacon node returned error: <status> - <text>`) keeps at most 1024 bytes of the response text, then `...`. Before this change, it kept at most 16 KiB. rvc still reads at most 16 KiB of an error body, so a 400 answer with per-index failures parses as before. The `warn` line "Attestation submission returned 400" also keeps at most 1024 bytes.
+- A numeric `execution_optimistic` in a header response is a parse error that does not include the number, as a string value already was.

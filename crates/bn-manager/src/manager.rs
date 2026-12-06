@@ -1600,9 +1600,12 @@ impl BnManager {
 
     /// `deadline`, when `Some`, is an absolute [`tokio::time::Instant`] and must
     /// be captured before the first `.await` of the calling operation (ADR-R03).
-    /// Each attempt is bounded by [`attempt_timeout`]; an exhausted deadline
-    /// returns [`BeaconError::OperationTimeout`] without starting that attempt.
-    /// `None` leaves attempts unbounded (the caller has no operation budget).
+    /// Each attempt is bounded by [`attempt_timeout`]. An exhausted deadline
+    /// stops the round without starting the next attempt. It is an attempt
+    /// error of [`BeaconError::OperationTimeout`]: an earlier error that is
+    /// not a 404 stays the result, as when the last attempt hangs to the
+    /// deadline. `None` leaves attempts unbounded (the caller has no operation
+    /// budget).
     ///
     /// A 404 is the result only when every attempted beacon node returned 404
     /// (all_not_found). Any other error stays, in attempt order, and a later
@@ -1652,8 +1655,9 @@ impl BnManager {
             let bound = match attempt_limit(op_name, deadline, bns_left) {
                 Ok(bound) => bound,
                 Err(e) => {
-                    tracing::Span::current().record("tried", tried);
-                    return Err(e);
+                    // all_not_found: an earlier error that is not a 404 stays.
+                    note_attempt_error(op_name, &mut last_err, e);
+                    break;
                 }
             };
             let client = &self.clients[i];
@@ -4259,7 +4263,9 @@ fn disagreement(field: IdentityField) -> BeaconError {
 fn agree_hex(prev: Option<String>, next: &str, field: &str) -> Result<Option<String>, BeaconError> {
     match &prev {
         Some(prev) if !hex_ids_equal(prev, next) => Err(BeaconError::ParseError(format!(
-            "beacon nodes disagree on {field}: {prev} vs {next}"
+            "beacon nodes disagree on {field}: {} vs {}",
+            beacon::bn_text(prev),
+            beacon::bn_text(next)
         ))),
         _ => Ok(Some(next.to_string())),
     }
@@ -4589,7 +4595,7 @@ impl NodeStatusApi for BnManager {
                         matched += 1;
                     } else {
                         self.mark_unadmitted(index);
-                        mismatch = Some(genesis.data.genesis_validators_root);
+                        mismatch = Some(beacon::bn_text(&genesis.data.genesis_validators_root));
                     }
                 }
                 Err(err) if is_unreachable(&err) => self.mark_unadmitted(index),
@@ -12943,6 +12949,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_wrong_root_is_capped_in_the_mismatch_error() {
+        use wiremock::MockServer;
+        let wrong = MockServer::start().await;
+        mount_genesis_root(&wrong, "1606824023", &format!("0x{}TAIL", "d".repeat(400))).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![wrong.uri()])).expect("manager");
+        let err = manager.confirm_genesis_validators_root("0xabc").await.expect_err("no match");
+        let BeaconError::GenesisValidatorsRootMismatch { root } = err else { panic!("{err:?}") };
+        assert!(root.starts_with("0xddd"), "{root}");
+        assert!(!root.contains("TAIL"), "{root}");
+        assert_eq!(root.len(), beacon::MAX_BN_TEXT + 3, "{root}");
+    }
+
+    #[test]
+    fn disagreeing_hex_ids_are_capped_in_the_parse_error() {
+        let long = |c: char| format!("0x{}{c}TAIL", "0".repeat(400));
+        let err = agree_hex(Some(long('1')), &long('2'), "genesis_fork_version")
+            .expect_err("the ids differ");
+        let BeaconError::ParseError(message) = err else { panic!("{err:?}") };
+        let prefix = "beacon nodes disagree on genesis_fork_version: 0x0";
+        assert!(message.starts_with(prefix), "{message}");
+        assert!(!message.contains("TAIL"), "{message}");
+        assert!(message.len() <= prefix.len() + 4 + 2 * (beacon::MAX_BN_TEXT + 3), "{message}");
+    }
+
+    #[tokio::test]
     async fn single_wrong_root_node_is_rejected_at_boot() {
         use wiremock::MockServer;
         let server = MockServer::start().await;
@@ -14163,6 +14194,191 @@ mod tests {
         for (replies, expect) in cases {
             assert_reply_mix_named(replies, expect, op, Strategy::Failover).await;
         }
+    }
+
+    /// A v4 round of only 404, 405, and 501 is `NoEligibleBn`. Any later
+    /// error, also a 400 and a revoke, replaces a 405 or 501.
+    #[tokio::test]
+    async fn query_failover_v4_all_gap_rounds_stay_no_eligible_and_a_later_error_replaces_a_gap() {
+        let op = bn_capability::PRODUCE_BLOCK_V4;
+        let cases = [
+            (&[BnReply::MethodNotAllowed, BnReply::NotImplemented][..], ErrKind::NoEligible),
+            (&[BnReply::NotImplemented, BnReply::NotFound], ErrKind::NoEligible),
+            (&[BnReply::NotFound, BnReply::MethodNotAllowed], ErrKind::NoEligible),
+            (&[BnReply::MethodNotAllowed, BnReply::BadRequest], ErrKind::Status(400)),
+            (&[BnReply::NotImplemented, BnReply::BadRequest], ErrKind::Status(400)),
+        ];
+        for (replies, expect) in cases {
+            assert_reply_mix_named(replies, expect, op, Strategy::Failover).await;
+        }
+
+        for gap in [405, 501] {
+            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+            let pool = &manager;
+            let err = manager
+                .query_failover_inner(
+                    op,
+                    BnRole::All,
+                    HealthTier::SmallLag,
+                    None,
+                    &first_ok_select(),
+                    None,
+                    &|client| {
+                        let second = client.endpoint().trim_end_matches('/').ends_with(":8");
+                        if second {
+                            pool.revoke_admission(1);
+                        }
+                        Box::pin(async move {
+                            Err::<String, _>(BeaconError::ApiError {
+                                status: if second { 500 } else { gap },
+                                message: "x".into(),
+                            })
+                        })
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BeaconError::RevokedInFlight), "[{gap}, revoked]: {err:?}");
+        }
+    }
+
+    /// A 405 or 501 off `produce_block_v4` is a node error, not a capability
+    /// gap: a later 404 or 500 does not replace it (M20).
+    #[tokio::test]
+    async fn a_405_or_501_off_v4_beats_a_later_404_or_500() {
+        let cases = [
+            (&[BnReply::MethodNotAllowed, BnReply::NotFound][..], 405),
+            (&[BnReply::MethodNotAllowed, BnReply::ServerError], 405),
+            (&[BnReply::NotImplemented, BnReply::NotFound], 501),
+            (&[BnReply::NotImplemented, BnReply::ServerError], 501),
+        ];
+        for (replies, status) in cases {
+            for strategy in [Strategy::First, Strategy::PreferSome, Strategy::Failover] {
+                assert_reply_mix_named(replies, ErrKind::Status(status), "get_genesis", strategy)
+                    .await;
+            }
+        }
+    }
+
+    /// Off v4, a 404 is a node error. A later unrecognised fork replaces it,
+    /// and the round is that parse error, not `NoEligibleBn` (M13).
+    #[tokio::test]
+    async fn query_failover_off_v4_returns_an_unrecognised_fork_after_a_404() {
+        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let err = manager
+            .query_failover_inner(
+                "get_genesis",
+                BnRole::All,
+                HealthTier::SmallLag,
+                None,
+                &first_ok_select(),
+                None,
+                &|client| {
+                    let first = client.endpoint().trim_end_matches('/').ends_with(":9");
+                    Box::pin(async move {
+                        Err::<String, _>(if first {
+                            BeaconError::ApiError { status: 404, message: "x".into() }
+                        } else {
+                            BeaconError::ParseError("invalid Eth-Consensus-Version: x".into())
+                        })
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(is_unrecognised_fork(&err), "[404, unrecognised fork]: {err:?}");
+    }
+
+    /// A node revoked before its attempt is not a 404 (M14). In either order
+    /// with a 404, the round is `RevokedInFlight`.
+    #[tokio::test]
+    async fn query_first_is_not_a_404_round_when_a_node_is_revoked_before_its_attempt() {
+        for revoked in [":9", ":8"] {
+            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+            let pool = &manager;
+            let err = manager
+                .query_first_inner("get_genesis", BnRole::All, HealthTier::SmallLag, None, &|c| {
+                    if c.endpoint().trim_end_matches('/').ends_with(revoked) {
+                        pool.revoke_admission(if revoked == ":9" { 0 } else { 1 });
+                    }
+                    Box::pin(async {
+                        Err::<String, _>(BeaconError::ApiError { status: 404, message: "x".into() })
+                    })
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BeaconError::RevokedInFlight), "revoked {revoked}: {err:?}");
+        }
+    }
+
+    /// The first node answers at the deadline. Its 500 stays the result, as
+    /// when the next node hangs to the deadline (F2). A 404 does not stay: the
+    /// next node was not asked. The next node gets no request.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn query_first_keeps_the_first_error_when_the_deadline_ends_before_the_next_node() {
+        let limit = Duration::from_millis(100);
+        assert!(limit < ATTEMPT_TIMEOUT_FLOOR, "the first attempt must get the whole limit");
+        for (status, expect_status) in [(500, Some(500)), (404, None)] {
+            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+            let deadline = tokio::time::Instant::now() + limit;
+            let err = manager
+                .query_first_inner(
+                    "get_genesis",
+                    BnRole::All,
+                    HealthTier::SmallLag,
+                    Some(deadline),
+                    &|client| {
+                        let first = client.endpoint().trim_end_matches('/').ends_with(":9");
+                        assert!(first, "the next node must not be asked");
+                        Box::pin(async move {
+                            tokio::time::sleep_until(deadline).await;
+                            Err::<String, _>(BeaconError::ApiError { status, message: "x".into() })
+                        })
+                    },
+                )
+                .await
+                .unwrap_err();
+            match (err, expect_status) {
+                (BeaconError::ApiError { status, .. }, Some(expected)) => {
+                    assert_eq!(status, expected)
+                }
+                (BeaconError::OperationTimeout { .. }, None) => {}
+                (other, _) => panic!("[{status}, deadline]: {other:?}"),
+            }
+        }
+    }
+
+    /// Failover: the budget ends after a 500. The round has stopped, so the
+    /// result is `OperationTimeout`, not the stored 500 (M12).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn query_failover_returns_operation_timeout_when_the_budget_ends_after_a_500() {
+        let budget = Duration::from_millis(100);
+        assert!(budget < ATTEMPT_TIMEOUT_FLOOR, "the first attempt must get the whole budget");
+        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let end = tokio::time::Instant::now() + budget;
+        let err = manager
+            .query_failover_inner(
+                "get_genesis",
+                BnRole::All,
+                HealthTier::SmallLag,
+                Some(budget),
+                &first_ok_select(),
+                None,
+                &|client| {
+                    let first = client.endpoint().trim_end_matches('/').ends_with(":9");
+                    assert!(first, "the next node must not be asked");
+                    Box::pin(async move {
+                        tokio::time::sleep_until(end).await;
+                        Err::<String, _>(BeaconError::ApiError { status: 500, message: "x".into() })
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BeaconError::OperationTimeout { timeout, .. } if timeout == budget),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
