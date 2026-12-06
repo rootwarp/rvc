@@ -80,6 +80,23 @@ fn gloas_fork_info() -> ForkInfo {
     }
 }
 
+fn fork_ctx(pk: crypto::PublicKey, fork: ForkName, previous: u8) -> SignContext {
+    let fork_info = ForkInfo {
+        previous_version: [previous, 0, 0, 0],
+        current_version: [previous + 1, 0, 0, 0],
+        genesis_validators_root: gvr(),
+    };
+    SignContext::new(pk, fork_info, fork)
+}
+
+fn deneb_ctx(pk: crypto::PublicKey) -> SignContext {
+    fork_ctx(pk, ForkName::Deneb, 0x03)
+}
+
+fn electra_ctx(pk: crypto::PublicKey) -> SignContext {
+    fork_ctx(pk, ForkName::Electra, 0x04)
+}
+
 fn fulu_ctx(pk: crypto::PublicKey) -> SignContext {
     SignContext::new(pk, fulu_fork_info(), ForkName::Fulu)
 }
@@ -729,7 +746,6 @@ async fn sign_legacy_duties(signer: &GrpcRemoteSigner, ctx: &SignContext, pk_byt
     TypedSigner::sign_block(signer, &full_block(), ctx).await.unwrap();
     TypedSigner::sign_blinded_block(signer, &blinded_block(), ctx).await.unwrap();
     TypedSigner::sign_attestation(signer, &att_data(), ctx).await.unwrap();
-    TypedSigner::sign_aggregate_and_proof(signer, &aggregate(), ctx).await.unwrap();
     TypedSigner::sign_sync_committee_message(signer, 500, [0x88; 32], ctx).await.unwrap();
     TypedSigner::sign_sync_aggregator_selection(signer, 600, 3, ctx).await.unwrap();
     TypedSigner::sign_contribution_and_proof(signer, &contribution(), ctx).await.unwrap();
@@ -917,17 +933,6 @@ async fn test_fulu_request_bytes_match_legacy_shape() {
     };
     assert_eq!(RecordingV2::bytes(&calls, "sign_attestation_data"), expected.encode_to_vec());
 
-    let agg = aggregate();
-    let expected = SignAggregateAndProofRequest {
-        pubkey: pk.to_bytes().to_vec(),
-        fork_info: Some(proto_fork(&ctx)),
-        aggregator_index: agg.aggregator_index,
-        aggregate_ssz: encode_attestation_ssz(&agg.aggregate, fork_id),
-        selection_proof: agg.selection_proof.clone(),
-        fork_id,
-    };
-    assert_eq!(RecordingV2::bytes(&calls, "sign_aggregate_and_proof"), expected.encode_to_vec());
-
     let cap = contribution();
     let expected = SignContributionAndProofRequest {
         pubkey: pk.to_bytes().to_vec(),
@@ -1005,7 +1010,6 @@ async fn test_far_future_gloas_epoch_selects_legacy_rpcs_only() {
     let names = RecordingV2::names(&calls);
     assert_legacy_only(&names);
     assert!(names.iter().any(|n| n == "sign_beacon_block"));
-    assert!(names.iter().any(|n| n == "sign_aggregate_and_proof"));
     assert!(names.iter().any(|n| n == "sign_contribution_and_proof"));
     assert!(names.iter().any(|n| n == "sign_blinded_beacon_block"));
 }
@@ -1089,15 +1093,60 @@ async fn electra_aggregate_on_fulu_is_refused_without_legacy_rpc() {
 }
 
 #[tokio::test]
+async fn test_deneb_aggregate_request_bytes_match_legacy_shape() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, calls, _h) = start_recording_server(sk, false).await;
+    let signer = connect(addr).await;
+    let ctx = deneb_ctx(pk.clone());
+    TypedSigner::sign_aggregate_and_proof(&signer, &aggregate(), &ctx).await.unwrap();
+
+    let fork_id = ForkName::Deneb.id();
+    let agg = aggregate();
+    let expected = SignAggregateAndProofRequest {
+        pubkey: pk.to_bytes().to_vec(),
+        fork_info: Some(proto_fork(&ctx)),
+        aggregator_index: agg.aggregator_index,
+        aggregate_ssz: encode_attestation_ssz(&agg.aggregate, fork_id),
+        selection_proof: agg.selection_proof.clone(),
+        fork_id,
+    };
+    assert_eq!(RecordingV2::bytes(&calls, "sign_aggregate_and_proof"), expected.encode_to_vec());
+    assert_legacy_only(&RecordingV2::names(&calls));
+}
+
+#[tokio::test]
+async fn legacy_aggregate_from_electra_is_refused_before_rpc() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, calls, _h) = start_recording_server(sk, false).await;
+    let signer = connect(addr).await;
+    for ctx in [electra_ctx(pk.clone()), fulu_ctx(pk.clone())] {
+        match TypedSigner::sign_aggregate_and_proof(&signer, &aggregate(), &ctx).await {
+            Err(crypto::SigningError::LocalRejected(msg)) => {
+                assert!(msg.contains("pre-Electra"), "{:?}: {msg}", ctx.fork_name);
+            }
+            other => {
+                panic!("{:?}: a legacy aggregate must be refused, got {other:?}", ctx.fork_name)
+            }
+        }
+    }
+    let names = RecordingV2::names(&calls);
+    assert!(
+        !names.iter().any(|name| name == "sign_aggregate_and_proof"),
+        "a refused legacy aggregate must not be sent: {names:?}"
+    );
+}
+
+#[tokio::test]
 async fn overlong_legacy_aggregate_is_rejected_before_rpc() {
     let sk = SecretKey::generate();
     let pk = sk.public_key();
     let (addr, calls, _h) = start_recording_server(sk, false).await;
     let signer = connect(addr).await;
-    let ctx = fulu_ctx(pk);
+    let ctx = deneb_ctx(pk);
     let mut agg = aggregate();
-    // Past Bitlist[2048]'s 257-byte encoding. A shorter 2049-bit list still fits
-    // that byte cap; 258 bytes is what makes the legacy hasher return an error.
+    // Past Bitlist[2048]'s 257-byte encoding.
     agg.aggregate.aggregation_bits = vec![0xff; 258];
     match TypedSigner::sign_aggregate_and_proof(&signer, &agg, &ctx).await {
         Err(crypto::SigningError::LocalRejected(msg)) => {

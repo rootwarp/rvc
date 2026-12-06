@@ -40,12 +40,12 @@ token, so the path span is only the path.
 
 | Class | Count |
 |-------|------:|
-| 1 `>= ForkName::X` | 59 |
+| 1 `>= ForkName::X` | 60 |
 | 2 `.index = 0` | 8 |
 | 3 `match ForkName` | 13 |
 | 4 string-literal dispatch | 12 |
 | 5 `.entries()` | 9 |
-| **Total** | **101** |
+| **Total** | **102** |
 
 Kind `exhaustive` / `_` applies to classes 3 and 4. Other classes use `—`.
 
@@ -141,6 +141,7 @@ follow-up issue.
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering_fulu` `assert!(ForkName::Electra < ForkName::Fulu);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering_fulu` `assert!(ForkName::Fulu < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/eth-types/src/networks.rs` `tests::preset_forks_match_the_official_network_configs` `let (version_key, want_epoch) = if fork == ForkName::Phase0 {` | 1 | — | test-only | Phase0 has no epoch key in the network config. A later fork has one. | — |
+| `crates/grpc-signer/src/client.rs` `<GrpcRemoteSigner as TypedSigner>::sign_aggregate_and_proof` `if ctx.fork_name >= ForkName::Electra {` | 1 | — | inherit-intentionally | Legacy `SignAggregateAndProof` signs the pre-Electra root, so the gRPC client refuses it from Electra on. Later forks stay refused. | 762 |
 | `crates/grpc-signer/src/client.rs` `GrpcRemoteSigner::uses_gloas_rpc` `ctx.fork_name >= ForkName::Gloas` | 1 | — | inherit-intentionally | `uses_gloas_rpc`: open-ended `>= Gloas` so later forks keep the Gloas-safe header/root RPCs rather than silently falling back to decoder-bound legacy RPCs. | 4.20c |
 | `crates/rvc/benches/deadline_rebenchmark.rs` `main` `assert!(fork >= ForkName::Gloas, "6.14 must resolve a Gloas-epoch slot; got {}", fork.as_ref());` | 1 | — | test-only | Bench asserts the slot resolved `>= Gloas`. Not a production guard. | — |
 | `crates/rvc/src/config/builder.rs` `tests::resolve_with_forks` `if fork == ForkName::Phase0 {` | 1 | — | test-only | Phase0 has no epoch key in the beacon node spec. A later fork has one. | — |
@@ -159,7 +160,7 @@ follow-up issue.
 | `crates/rvc/tests/l5_sentinel_epoch_byte_identity.rs` `test_l5_sentinel_epoch_gloas_arm_unreachable` `fork < ForkName::Gloas,` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/rvc/tests/l5_sentinel_epoch_byte_identity.rs` `test_l5_sentinel_epoch_v3_production_path` `assert!(fork < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/signer-server/src/dvt/peer_client.rs` `GrpcPeerRequester::uses_gloas_rpc` `matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas)` | 1 | — | inherit-intentionally | DVT peer `uses_gloas_rpc`: same open-ended `>= Gloas` as the gRPC client so later forks keep Gloas-safe RPCs. | 4.20c |
-| `crates/signer/src/lib.rs` `<SignerService as ValidatorSigner>::sign_aggregate_and_proof` `if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Pre-Electra aggregate signing fails closed at `>= Gloas` rather than using the legacy decoder RPC. | — |
+| `crates/signer/src/lib.rs` `<SignerService as ValidatorSigner>::sign_aggregate_and_proof` `if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Electra {` | 1 | — | inherit-intentionally | Pre-Electra aggregate signing fails closed at `>= Electra`: from Electra the aggregate is an `ElectraAggregateAndProof`, and the legacy root drops `committee_bits`. | 762 |
 | `crates/signer/src/lib.rs` `<SignerService as ValidatorSigner>::sign_block_header` `if sign_ctx.fork_name >= ForkName::Gloas || header_owned.body_ssz.is_empty() {` | 1 | — | inherit-intentionally | `sign_block_header` gRPC factory: open-ended `>= Gloas` always uses `SignBlockHeader` so a later fork never ships Gloas-shaped body SSZ into a legacy decoder RPC. | 4.20c |
 | `crates/signer/src/lib.rs` `<SignerService as ValidatorSigner>::sign_electra_aggregate_and_proof` `if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Electra aggregate path: open-ended `>= Gloas` fails closed instead of the pre-Electra `SignAggregateAndProof` decoder. | 4.20c |
 | `crates/timing/src/clock.rs` `DeadlineSchedule::for_fork` `if fork >= ForkName::Gloas {` | 1 | — | inherit-intentionally | `DeadlineSchedule::for_fork`: open-ended `>= Gloas` selects the Gloas deadline set so later forks keep those offsets rather than silently reverting to pre-Gloas 3333/6667. | 4.19 |

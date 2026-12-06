@@ -2841,6 +2841,11 @@ mod tests {
     }
 
     async fn expect_mismatch(label: &str, case: SignCase, mismatch: &str) {
+        expect_not_signed(label, case, &format!("mismatch={mismatch}")).await;
+    }
+
+    /// The aggregate is not signed or published, and the log contains `fragment`.
+    async fn expect_not_signed(label: &str, case: SignCase, fragment: &str) {
         let logs = Arc::new(Mutex::new(String::new()));
         let subscriber =
             tracing_subscriber::registry().with(MismatchLog { buf: Arc::clone(&logs) });
@@ -2854,10 +2859,7 @@ mod tests {
         );
         assert_eq!(submits, 0, "{label}: aggregate must not be published");
         let text = logs.lock().expect("mismatch log").clone();
-        assert!(
-            text.contains(&format!("mismatch={mismatch}")),
-            "{label}: expected mismatch={mismatch}; log={text}"
-        );
+        assert!(text.contains(fragment), "{label}: expected {fragment}; log={text}");
     }
 
     #[test]
@@ -3319,8 +3321,9 @@ mod tests {
         assert_eq!(submits.load(Ordering::SeqCst), 0);
     }
 
-    /// A duty committee length outside `1..=2048` is rejected before signing,
-    /// including when the bitlist matches that length and fits the Electra spec max.
+    /// A duty committee length outside `1..=2048` is rejected at the duty cache, so
+    /// no aggregate is signed. This holds when the bitlist matches that length and
+    /// fits the Electra spec max.
     #[tokio::test(flavor = "current_thread")]
     async fn committee_length_above_2048_is_not_signed_on_electra_or_fulu() {
         for (label, epoch) in [("electra", 50u64), ("fulu", 60u64)] {
@@ -3332,7 +3335,7 @@ mod tests {
             } else {
                 VersionedAggregateAttestation::Fulu(body)
             };
-            expect_mismatch(
+            expect_not_signed(
                 label,
                 SignCase {
                     epoch,
@@ -3342,10 +3345,22 @@ mod tests {
                     config: create_test_config(),
                     selection_proof: Some(aggregator_proof(2049)),
                 },
-                "attester_bits",
+                "malformed numeric field committee_length raw 2049",
             )
             .await;
         }
+    }
+
+    /// The orchestrator keeps its own `committee_length` range check behind the
+    /// duty cache bound: a 2049-bit list under the Electra max is still refused.
+    #[test]
+    fn attester_bits_refuses_committee_length_above_2048() {
+        let electra_max = MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT;
+        assert!(matches!(
+            super::attester_bits_ok(&bitlist(2049), electra_max, 2049),
+            Err(super::AggregateMismatch::AttesterBits)
+        ));
+        assert!(super::attester_bits_ok(&bitlist(2048), electra_max, 2048).is_ok());
     }
 
     /// Fulu zeroes `data.index`. A non-zero index is `data_index`, not a root miss.
@@ -3871,14 +3886,20 @@ mod tests {
     async fn cached_proof_recomputes_is_aggregator() {
         let proof = aggregator_proof(8);
         assert!(
-            !signer::is_aggregator(u64::MAX, &proof.to_bytes()),
+            !signer::is_aggregator(MAX_VALIDATORS_PER_COMMITTEE, &proof.to_bytes()),
             "the proof must not select for the long committee"
         );
         let key = GuardKey::new(true, Some(proof));
-        let long = key.service("18446744073709551615", plain_api).await;
+        let long = key.service("2048", plain_api).await;
         let short = key.service("8", plain_api).await;
 
         assert!(produce_bounded(&long.service).await, "the long-committee pass finishes");
+        assert_eq!(
+            selection_proof_signs(&key.rec.calls()),
+            1,
+            "the long-committee duty is cached and signs the proof; calls={:?}",
+            key.rec.calls()
+        );
         assert!(produce_bounded(&short.service).await, "the short-committee pass finishes");
         assert!(produce_bounded(&long.service).await, "the second long-committee pass finishes");
 

@@ -712,6 +712,12 @@ impl TypedSigner for GrpcRemoteSigner {
             let _ = agg;
             return Err(Self::gloas_aggregate_requires_root());
         }
+        if ctx.fork_name >= ForkName::Electra {
+            return Err(SigningError::LocalRejected(format!(
+                "SignAggregateAndProof signs the pre-Electra aggregate root; refused at {}",
+                ctx.fork_name.as_ref()
+            )));
+        }
         if let Err(error) = agg.try_tree_hash_root() {
             return Err(SigningError::LocalRejected(format!(
                 "invalid aggregate and proof: {error}"

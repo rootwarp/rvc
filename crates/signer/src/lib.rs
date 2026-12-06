@@ -1934,6 +1934,10 @@ impl ValidatorSigner for SignerService {
     ///
     /// Non-slashable: the inner attestation must already have been committed by
     /// [`Self::sign_attestation`]. This method does not touch the slashing DB.
+    ///
+    /// Pre-Electra only. From Electra the aggregate is an
+    /// [`ElectraAggregateAndProof`], so this method returns
+    /// [`SignerError::UnsupportedDuty`] there.
     #[tracing::instrument(name = "sign.aggregate_and_proof", skip_all, fields(duty = %Duty::Aggregate.as_str()))]
     async fn sign_aggregate_and_proof(
         &self,
@@ -1943,7 +1947,7 @@ impl ValidatorSigner for SignerService {
         genesis_validators_root: &Root,
     ) -> Result<Signature, SignerError> {
         let epoch = aggregate_and_proof.aggregate.data.slot / SLOTS_PER_EPOCH;
-        if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Gloas {
+        if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Electra {
             crate::metrics::record_rejection(
                 crate::metrics::rejection_reason::UNSUPPORTED_TYPE,
                 crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
@@ -2033,6 +2037,11 @@ impl ValidatorSigner for SignerService {
             );
             return Err(SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" });
         }
+        if let Err(error) = aggregate_and_proof.try_tree_hash_root() {
+            return Err(SignerError::SigningFailed(format!(
+                "invalid electra aggregate and proof: {error}"
+            )));
+        }
         let ctx = SigningCtx { fork_schedule, genesis_validators_root: *genesis_validators_root };
         let gvr = *genesis_validators_root;
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, epoch);
@@ -2047,9 +2056,7 @@ impl ValidatorSigner for SignerService {
                 crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
                 crate::metrics::version_label(Some(fork_name)),
             );
-            return Err(SignerError::SigningFailed(
-                "legacy SignAggregateAndProof drops committee_bits; this client does not send Electra aggregates on SignRoot".to_string(),
-            ));
+            return Err(SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" });
         } else {
             let signing_root =
                 signing_root_for(&DutyRef::ElectraAggregateAndProof(aggregate_and_proof), &ctx);
@@ -4951,6 +4958,86 @@ mod tests {
             }
             other => panic!("expected SigningFailed, got {other:?}"),
         }
+    }
+
+    fn aggregate_rejections(fork: eth_types::ForkName) -> u64 {
+        crate::metrics::RVC_SIGNER_REJECTIONS_TOTAL
+            .with_label_values(&[
+                crate::metrics::rejection_reason::UNSUPPORTED_TYPE,
+                crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
+                crate::metrics::version_label(Some(fork)),
+            ])
+            .get()
+    }
+
+    #[tokio::test]
+    async fn legacy_aggregate_at_electra_is_unsupported() {
+        let secret_key = SecretKey::generate();
+        let pubkey = secret_key.public_key();
+        let signer = create_test_composite_signer_with_key(secret_key);
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
+        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let schedule = create_test_fork_schedule();
+        for (fork, epoch) in [
+            (eth_types::ForkName::Electra, schedule.electra_fork_epoch),
+            (eth_types::ForkName::Fulu, schedule.fulu_fork_epoch),
+        ] {
+            let agg = create_test_aggregate_and_proof(epoch * SLOTS_PER_EPOCH);
+            let before = aggregate_rejections(fork);
+            let err = service
+                .sign_aggregate_and_proof(&agg, &pubkey, &schedule, &[0xaa; 32])
+                .await
+                .expect_err("a legacy aggregate signs the pre-Electra root");
+            assert!(
+                matches!(err, SignerError::UnsupportedDuty { duty: "aggregate_and_proof" }),
+                "{fork:?}: got {err:?}"
+            );
+            assert_eq!(aggregate_rejections(fork), before + 1, "{fork:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_aggregate_in_last_deneb_slot_still_signs() {
+        let secret_key = SecretKey::generate();
+        let pubkey = secret_key.public_key();
+        let signer = create_test_composite_signer_with_key(secret_key);
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
+        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let schedule = create_test_fork_schedule();
+        let agg =
+            create_test_aggregate_and_proof(schedule.electra_fork_epoch * SLOTS_PER_EPOCH - 1);
+        service
+            .sign_aggregate_and_proof(&agg, &pubkey, &schedule, &[0xaa; 32])
+            .await
+            .expect("Deneb keeps the legacy aggregate");
+    }
+
+    #[tokio::test]
+    async fn overlong_electra_aggregate_bits_are_rejected_without_panic() {
+        let secret_key = SecretKey::generate();
+        let pubkey = secret_key.public_key();
+        let signer = create_test_composite_signer_with_key(secret_key);
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
+        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let schedule = create_test_fork_schedule();
+        let mut agg =
+            create_test_electra_aggregate_and_proof(schedule.electra_fork_epoch * SLOTS_PER_EPOCH);
+        // 16386 bytes is past Bitlist[131072] (16385). The panicking
+        // `tree_hash_root` wrapper must not run.
+        agg.aggregate.aggregation_bits = vec![0xff; 16386];
+        // A spawned task turns a panic into a `JoinError`, so the assertion
+        // below fails on a panic too.
+        let joined = tokio::spawn(async move {
+            service.sign_electra_aggregate_and_proof(&agg, &pubkey, &schedule, &[0xaa; 32]).await
+        })
+        .await;
+        assert!(
+            matches!(
+                &joined,
+                Ok(Err(SignerError::SigningFailed(msg))) if msg.contains("invalid electra aggregate")
+            ),
+            "an over-long Electra bitlist must be refused, got {joined:?}"
+        );
     }
 
     #[test]

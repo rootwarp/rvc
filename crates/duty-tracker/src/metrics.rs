@@ -18,7 +18,8 @@ pub static RVC_PTC_DUTIES_FETCHED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new
     )
 });
 
-/// Duties dropped at the cache because a numeric field did not parse.
+/// Duties dropped at the cache because a numeric field did not parse or is
+/// out of range (`committee_length` outside `1..=MAX_VALIDATORS_PER_COMMITTEE`).
 ///
 /// Label `field` is the wire name (`slot`, `committee_index`, `validator_index`,
 /// `committee_length`, `validator_committee_index`). One increment is one duty.
@@ -26,7 +27,7 @@ pub static RVC_PTC_DUTIES_FETCHED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new
 pub static RVC_DUTY_REJECTED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     define_int_counter_vec(
         "rvc_duty_rejected_total",
-        "Duties rejected at the cache because a numeric field did not parse",
+        "Duties rejected at the cache because a numeric field did not parse or is out of range",
         &["field"],
     )
 });

@@ -154,14 +154,15 @@ async fn test_aggregation_non_aggregator_skips() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock_server = MockServer::start().await;
-    let (orchestrator, _handle, _, pubkey_hex) =
-        build_aggregation_orchestrator(&mock_server.uri()).await;
-
     let slot = 100u64;
     let epoch = slot / SLOTS_PER_EPOCH;
+    let (orchestrator, _handle, _, pubkey_hex) = build_non_aggregator_orchestrator(
+        &mock_server.uri(),
+        slot,
+        eth_types::MAX_VALIDATORS_PER_COMMITTEE,
+    )
+    .await;
 
-    // Use committee_length=u64::MAX so is_aggregator is deterministically false
-    // modulo = u64::MAX / 16 → probability ~5.4e-18, effectively zero
     Mock::given(method("POST"))
         .and(path_regex(r"/eth/v1/validator/duties/attester/.*"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -171,7 +172,7 @@ async fn test_aggregation_non_aggregator_skips() {
                 "pubkey": pubkey_hex,
                 "validator_index": "42",
                 "committee_index": "1",
-                "committee_length": "18446744073709551615",
+                "committee_length": "2048",
                 "committees_at_slot": "4",
                 "validator_committee_index": "0",
                 "slot": slot.to_string()
@@ -180,7 +181,14 @@ async fn test_aggregation_non_aggregator_skips() {
         .mount(&mock_server)
         .await;
 
-    // Should NOT call get_aggregate_attestation or submit
+    // Should NOT fetch attestation data, get_aggregate_attestation or submit
+    Mock::given(method("GET"))
+        .and(path("/eth/v1/validator/attestation_data"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
     Mock::given(method("GET"))
         .and(path("/eth/v1/validator/aggregate_attestation"))
         .respond_with(ResponseTemplate::new(200))
@@ -196,6 +204,11 @@ async fn test_aggregation_non_aggregator_skips() {
         .await;
 
     orchestrator.duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
+    assert_eq!(
+        orchestrator.duty_tracker.get_duties_for_slot(slot).await.len(),
+        1,
+        "the 2048 committee duty is cached, so the pass decides is_aggregator"
+    );
     orchestrator
         .aggregation_service
         .maybe_produce_aggregations(slot, epoch, crate::orchestrator::aggregation::ample_slot_end())
@@ -328,12 +341,15 @@ fn test_make_aggregation_bits_zero_committee_length() {
         pubkey: "0xaabb".to_string(),
         validator_index: "1".to_string(),
         committee_index: "0".to_string(),
-        committee_length: "0".to_string(),
+        committee_length: "1".to_string(),
         committees_at_slot: "1".to_string(),
         validator_committee_index: "0".to_string(),
         slot: "100".to_string(),
     };
-    assert!(utils::make_aggregation_bits(&typed_attester_duty(&duty)).is_none());
+    // The duty cache rejects committee_length 0, so set the typed field directly.
+    let mut typed = typed_attester_duty(&duty);
+    typed.committee_length = 0;
+    assert!(utils::make_aggregation_bits(&typed).is_none());
 }
 
 #[test]
@@ -1250,8 +1266,9 @@ const SUBSCRIBED_EPOCH: u64 = SUBSCRIBED_SLOT / SLOTS_PER_EPOCH;
 
 type Posted = Arc<parking_lot::Mutex<Vec<beacon::BeaconCommitteeSubscription>>>;
 
-/// A committee length so large that no proof selects an aggregator (2^-60 odds per proof).
-const NO_AGGREGATOR_COMMITTEE: &str = "18446744073709551615";
+/// The largest committee the duty cache keeps (`MAX_VALIDATORS_PER_COMMITTEE`). Its
+/// aggregator modulo is 128, so the proof that selects at 128 (modulo 8) does not select here.
+const NO_AGGREGATOR_COMMITTEE: &str = "2048";
 
 /// An attester duty for `pubkey_hex` at the slot offset of `slot` in `epoch`.
 fn attester_duty(
@@ -1570,7 +1587,7 @@ fn fixed_proof(tag: u32) -> crypto::Signature {
 #[tokio::test(flavor = "current_thread")]
 async fn subscription_recomputes_is_aggregator_for_each_committee_length() {
     let (selects, does_not) = (fixed_proof(16), fixed_proof(0));
-    for (proof, other_raw) in [(&selects, u64::MAX), (&does_not, 8)] {
+    for (proof, other_raw) in [(&selects, 2048), (&does_not, 8)] {
         assert_ne!(
             signer::is_aggregator(128, &proof.to_bytes()),
             signer::is_aggregator(other_raw, &proof.to_bytes()),

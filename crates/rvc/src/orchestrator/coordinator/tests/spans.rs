@@ -340,13 +340,15 @@ async fn test_aggregation_non_aggregator_creates_produce_span_without_submit() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock_server = MockServer::start().await;
-    let (orchestrator, _handle, _, pubkey_hex) =
-        build_aggregation_orchestrator(&mock_server.uri()).await;
-
     let slot = 100u64;
     let epoch = slot / SLOTS_PER_EPOCH;
+    let (orchestrator, _handle, _, pubkey_hex) = build_non_aggregator_orchestrator(
+        &mock_server.uri(),
+        slot,
+        eth_types::MAX_VALIDATORS_PER_COMMITTEE,
+    )
+    .await;
 
-    // Large committee → unlikely to be aggregator
     Mock::given(method("POST"))
         .and(path_regex(r"/eth/v1/validator/duties/attester/.*"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -356,7 +358,7 @@ async fn test_aggregation_non_aggregator_creates_produce_span_without_submit() {
                 "pubkey": pubkey_hex,
                 "validator_index": "42",
                 "committee_index": "1",
-                "committee_length": "100000",
+                "committee_length": "2048",
                 "committees_at_slot": "4",
                 "validator_committee_index": "0",
                 "slot": slot.to_string()
@@ -365,7 +367,14 @@ async fn test_aggregation_non_aggregator_creates_produce_span_without_submit() {
         .mount(&mock_server)
         .await;
 
-    // Should NOT call aggregate attestation or submit
+    // Should NOT fetch attestation data, aggregate attestation or submit
+    Mock::given(method("GET"))
+        .and(path("/eth/v1/validator/attestation_data"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
     Mock::given(method("GET"))
         .and(path("/eth/v1/validator/aggregate_attestation"))
         .respond_with(ResponseTemplate::new(500))
@@ -374,6 +383,11 @@ async fn test_aggregation_non_aggregator_creates_produce_span_without_submit() {
         .await;
 
     orchestrator.duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
+    assert_eq!(
+        orchestrator.duty_tracker.get_duties_for_slot(slot).await.len(),
+        1,
+        "the 2048 committee duty is cached, so the pass decides is_aggregator"
+    );
 
     let captured = Arc::new(Mutex::new(Vec::new()));
     let layer = SpanCapture { names: captured.clone() };

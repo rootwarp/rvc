@@ -132,7 +132,7 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 59),
+    (Class::GeForkName, 60),
     (Class::IndexZero, 8),
     (Class::MatchForkName, 13),
     (Class::StringDispatch, 12),
@@ -468,6 +468,15 @@ const INVENTORY: &[Inv] = &[
     ),
     inv(
         "crates/grpc-signer/src/client.rs",
+        "<GrpcRemoteSigner as TypedSigner>::sign_aggregate_and_proof",
+        Class::GeForkName,
+        false,
+        "if ctx.fork_name >= ForkName::Electra {",
+        Verdict::InheritIntentionally,
+        "762",
+    ),
+    inv(
+        "crates/grpc-signer/src/client.rs",
         "GrpcRemoteSigner::uses_gloas_rpc",
         Class::GeForkName,
         false,
@@ -633,9 +642,9 @@ const INVENTORY: &[Inv] = &[
         "<SignerService as ValidatorSigner>::sign_aggregate_and_proof",
         Class::GeForkName,
         false,
-        "if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Gloas {",
+        "if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Electra {",
         Verdict::InheritIntentionally,
-        "—",
+        "762",
     ),
     inv(
         "crates/signer/src/lib.rs",

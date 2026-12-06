@@ -260,6 +260,9 @@ fn bitlist_max_ssz_len(max_bits: u64) -> usize {
 /// Rejects an input longer than a `Bitlist[max_bits]` can encode with `Err`: such input is invalid
 /// (an attacker-influenced over-length `aggregation_bits` from the beacon node would otherwise
 /// overflow the fixed chunk tree and panic the signing path).
+///
+/// Also rejects a bit length past `max_bits` that still fits the byte cap (for example 2049 bits in
+/// the 257 bytes of `Bitlist[2048]`): that input is not a `Bitlist[max_bits]`, so it has no root.
 pub(crate) fn bitlist_tree_hash_root(
     bytes: &[u8],
     max_bits: u64,
@@ -292,6 +295,11 @@ pub(crate) fn bitlist_tree_hash_root(
 
     let sentinel_bit_pos = 7 - last_byte.leading_zeros() as usize;
     let bit_length = (bytes.len() - 1) * 8 + sentinel_bit_pos;
+    if bit_length as u64 > max_bits {
+        return Err(TreeHashError::InvalidBitlist {
+            reason: format!("bit length {bit_length} exceeds Bitlist[{max_bits}] limit"),
+        });
+    }
 
     let mut clean_bytes = bytes.to_vec();
     let last_idx = clean_bytes.len() - 1;
@@ -471,6 +479,41 @@ mod tests {
         let mut full_electra = vec![0xff; 16385];
         full_electra[16384] = 0x01;
         assert!(bitlist_tree_hash_root(&full_electra, ELECTRA_LIMIT).is_ok());
+    }
+
+    /// SSZ encoding of a bitlist with `bit_length` set data bits.
+    fn all_set_bitlist(bit_length: usize) -> Vec<u8> {
+        let mut bytes = vec![0xff; bit_length / 8 + 1];
+        let sentinel_bit = bit_length % 8;
+        *bytes.last_mut().expect("non-empty") = ((1u16 << (sentinel_bit + 1)) - 1) as u8;
+        bytes
+    }
+
+    #[test]
+    fn test_bitlist_bit_length_over_limit_returns_err() {
+        // 2049..=2055 bits still fit the 257-byte cap of Bitlist[2048]. The bit length is past
+        // the limit, so the input is not a Bitlist[2048] and must not get a root.
+        for bit_length in [2049, 2055] {
+            let bytes = all_set_bitlist(bit_length);
+            assert_eq!(bytes.len(), 257);
+            let err = bitlist_tree_hash_root(&bytes, PRE_ELECTRA_LIMIT).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("bit length {bit_length} exceeds Bitlist[2048]")),
+                "got: {err}"
+            );
+        }
+
+        let bytes = all_set_bitlist(ELECTRA_LIMIT as usize + 1);
+        assert_eq!(bytes.len(), 16385);
+        assert!(bitlist_tree_hash_root(&bytes, ELECTRA_LIMIT).is_err());
+    }
+
+    #[test]
+    fn test_bitlist_bit_length_at_limit_succeeds() {
+        let bytes = all_set_bitlist(PRE_ELECTRA_LIMIT as usize);
+        assert!(bitlist_tree_hash_root(&bytes, PRE_ELECTRA_LIMIT).is_ok());
+        let bytes = all_set_bitlist(ELECTRA_LIMIT as usize);
+        assert!(bitlist_tree_hash_root(&bytes, ELECTRA_LIMIT).is_ok());
     }
 
     mod fuzz {

@@ -714,6 +714,54 @@ pub(super) async fn build_aggregation_orchestrator_with_schedule(
     PublicKey,
     String,
 ) {
+    let (orchestrator, handle, pubkey, pubkey_hex, _signer) =
+        build_aggregation_orchestrator_with_signer(mock_server_uri, schedule).await;
+    (orchestrator, handle, pubkey, pubkey_hex)
+}
+
+/// An aggregation orchestrator whose random key does not select as aggregator at `slot`
+/// for `committee_length`. A fresh key is drawn until its selection proof does not select.
+pub(super) async fn build_non_aggregator_orchestrator(
+    mock_server_uri: &str,
+    slot: Slot,
+    committee_length: u64,
+) -> (
+    DutyOrchestrator<MockSlotClock, MockSubmitter, MockBlockBeacon>,
+    OrchestratorHandle,
+    PublicKey,
+    String,
+) {
+    let schedule = create_test_fork_schedule();
+    for _ in 0..64 {
+        let (orchestrator, handle, pubkey, pubkey_hex, signer) =
+            build_aggregation_orchestrator_with_signer(mock_server_uri, Arc::clone(&schedule))
+                .await;
+        let proof = signer
+            .sign_selection_proof(
+                slot,
+                &pubkey,
+                &schedule,
+                &orchestrator.config.genesis_validators_root,
+            )
+            .await
+            .expect("selection proof signs");
+        if !signer::is_aggregator(committee_length, &proof.to_bytes()) {
+            return (orchestrator, handle, pubkey, pubkey_hex);
+        }
+    }
+    panic!("no non-aggregator key for committee {committee_length} at slot {slot}");
+}
+
+async fn build_aggregation_orchestrator_with_signer(
+    mock_server_uri: &str,
+    schedule: Arc<ForkSchedule>,
+) -> (
+    DutyOrchestrator<MockSlotClock, MockSubmitter, MockBlockBeacon>,
+    OrchestratorHandle,
+    PublicKey,
+    String,
+    Arc<SignerService>,
+) {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(100);
 
@@ -751,7 +799,7 @@ pub(super) async fn build_aggregation_orchestrator_with_schedule(
     let (orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         duty_tracker,
-        signer,
+        Arc::clone(&signer),
         propagator,
         beacon,
         create_mock_block_beacon(),
@@ -761,7 +809,7 @@ pub(super) async fn build_aggregation_orchestrator_with_schedule(
         pubkey_map,
     ));
 
-    (orchestrator, handle, pubkey, pubkey_hex)
+    (orchestrator, handle, pubkey, pubkey_hex, signer)
 }
 
 // --- G-1-06: Electra fork transition integration tests ---

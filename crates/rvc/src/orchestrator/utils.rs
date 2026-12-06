@@ -345,8 +345,10 @@ mod tests {
 
     #[test]
     fn test_aggregation_bits_committee_length_zero() {
-        // committee_length == 0 returns None (early return with warning)
-        let duty = make_duty_with_committee("0", "0");
+        // committee_length == 0 returns None (early return with warning).
+        // The duty cache rejects 0, so set the typed field directly.
+        let mut duty = make_duty_with_committee("1", "0");
+        duty.committee_length = 0;
         let result = make_aggregation_bits(&duty);
         assert!(result.is_none(), "committee_length=0 must return None");
     }

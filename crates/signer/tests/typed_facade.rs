@@ -1098,12 +1098,10 @@ async fn test_every_typed_signer_method_reached_from_validator_signer() {
         .sign_electra_aggregate_and_proof(&electra_aggregate(), &pk, &schedule, &gvr)
         .await
         .expect_err("Electra aggregate over gRPC must fail closed");
-    match electra_err {
-        SignerError::SigningFailed(msg) => {
-            assert!(msg.contains("drops committee_bits"), "{msg}");
-        }
-        other => panic!("expected SigningFailed, got {other:?}"),
-    }
+    assert!(
+        matches!(electra_err, SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" }),
+        "expected UnsupportedDuty, got {electra_err:?}"
+    );
     svc.sign_voluntary_exit(&VoluntaryExit { epoch: 1, validator_index: 0 }, &pk, &schedule, &gvr)
         .await
         .unwrap();
@@ -1160,13 +1158,11 @@ async fn electra_grpc_aggregate_with_2049_bits_is_refused() {
     let err = svc
         .sign_electra_aggregate_and_proof(&electra, &pk, &fulu_schedule(), &GVR)
         .await
-        .expect_err("a 2049-bit Electra aggregate must not be hashed");
-    match err {
-        SignerError::SigningFailed(msg) => {
-            assert!(msg.contains("drops committee_bits"), "{msg}");
-        }
-        other => panic!("expected SigningFailed, got {other:?}"),
-    }
+        .expect_err("a gRPC Electra aggregate must fail closed");
+    assert!(
+        matches!(err, SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" }),
+        "expected UnsupportedDuty, got {err:?}"
+    );
     let seen = rec.seen.lock().unwrap().clone();
     assert!(
         !seen.contains("sign_aggregate_and_proof")
@@ -1329,7 +1325,10 @@ async fn test_aggregate_and_header_request_bytes_match_direct_typed_signer() {
         ForkName::Electra,
     );
 
-    TypedSigner::sign_aggregate_and_proof(&grpc, &aggregate(), &ctx).await.unwrap();
+    // The legacy aggregate is pre-Electra only, so it uses the phase0 fork.
+    TypedSigner::sign_aggregate_and_proof(&grpc, &aggregate(), &phase0_ctx(pk.clone()))
+        .await
+        .unwrap();
     let direct_agg = capture.lock().unwrap().get("sign_aggregate_and_proof").cloned().unwrap();
     let (hdr, block) = header_with_electra_body(100);
     TypedSigner::sign_block(&grpc, &block, &ctx).await.unwrap();
@@ -1337,7 +1336,7 @@ async fn test_aggregate_and_header_request_bytes_match_direct_typed_signer() {
     capture.lock().unwrap().clear();
 
     let svc = grpc_vc(grpc);
-    svc.sign_aggregate_and_proof(&aggregate(), &pk, &schedule, &GVR).await.unwrap();
+    svc.sign_aggregate_and_proof(&aggregate(), &pk, &phase0_schedule(), &GVR).await.unwrap();
     svc.sign_block_header(&hdr, &pk, &schedule, &GVR).await.unwrap();
     let via_agg = capture.lock().unwrap().get("sign_aggregate_and_proof").cloned().unwrap();
     let via_block = capture.lock().unwrap().get("sign_beacon_block").cloned().unwrap();

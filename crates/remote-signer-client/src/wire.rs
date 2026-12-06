@@ -223,12 +223,17 @@ pub fn build_randao_reveal_request(epoch: Epoch, ctx: &SignContext) -> (SignRequ
 }
 
 /// Build an `AGGREGATE_AND_PROOF` request.
+///
+/// Returns `LocalRejected` for an aggregate with no valid tree-hash root (for
+/// example an over-long `aggregation_bits`), before any root is derived.
 pub fn build_aggregate_and_proof_request(
     agg: &AggregateAndProof,
     ctx: &SignContext,
 ) -> Result<(SignRequest, Root), SigningError> {
     reject_gloas_http_wire(ctx.fork_name, "AGGREGATE_AND_PROOF")
         .map_err(|e| SigningError::LocalRejected(e.to_string()))?;
+    agg.try_tree_hash_root()
+        .map_err(|e| SigningError::LocalRejected(format!("invalid aggregate and proof: {e}")))?;
     let signing_root = signing_root_with_fork_version(
         agg,
         DOMAIN_AGGREGATE_AND_PROOF,
@@ -903,6 +908,32 @@ mod tests {
         assert!(msg.contains("Web3Signer HTTP wire"), "names the wire: {msg}");
         assert!(msg.contains("deferred"), "names the deferral: {msg}");
         assert!(matches!(err, SigningError::LocalRejected(_)));
+    }
+
+    #[test]
+    fn test_overlong_aggregate_bits_are_rejected_without_panic() {
+        let sk = SecretKey::generate();
+        let ctx = test_ctx(&sk);
+        let agg = AggregateAndProof {
+            aggregator_index: 1,
+            aggregate: Attestation {
+                // 258 bytes is past Bitlist[2048] (257).
+                aggregation_bits: vec![0xff; 258],
+                data: sample_attestation(),
+                signature: vec![0xab; 96],
+            },
+            selection_proof: vec![0xcd; 96],
+        };
+        // catch_unwind turns a panic in `tree_hash_root` into an assertion failure.
+        let result = std::panic::catch_unwind(|| build_aggregate_and_proof_request(&agg, &ctx));
+        assert!(
+            matches!(
+                &result,
+                Ok(Err(SigningError::LocalRejected(msg))) if msg.contains("invalid aggregate and proof")
+            ),
+            "an over-long bitlist must be refused, got {:?}",
+            result.as_ref().map(|r| r.as_ref().map(|_| ()))
+        );
     }
 
     /// L3: 4.2 fixture (`beacon_block_root` `[0x11; 32]`, slot 1, payload
