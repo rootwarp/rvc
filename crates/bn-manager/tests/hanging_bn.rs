@@ -1,15 +1,21 @@
-//! Real-time hanging beacon nodes for per-attempt budget tests.
+//! Hanging beacon nodes for per-attempt budget tests.
+//!
+//! The wiremock fleet hangs in real time. The paused stubs hang on the paused
+//! test clock, so a stalled runner cannot spend a budget.
 //!
 //! Each row in [`BUDGETED_OPERATIONS`] is one converted query-first site.
 //! Broadcast topics are off so topic-gated submissions take the query_first arm.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beacon::{BeaconClient, BeaconClientConfig};
 use eth_types::{ForkName, ForkSchedule};
-use wiremock::matchers::{any, method, path};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use rvc_bn_manager::{
@@ -26,14 +32,6 @@ const BUDGET: Duration = Duration::from_millis(80);
 
 /// Row budget. Tens of ms and well below [`ATTEMPT_TIMEOUT_FLOOR`].
 const ROW_BUDGET: Duration = Duration::from_millis(40);
-
-/// Scheduling slack. Smaller than `FLOOR - ROW_BUDGET` by more than one budget.
-///
-/// A loaded `cargo nextest --workspace --all-features` run slipped a 40 ms
-/// `get_payload_attestation_data` budget to 100 ms (Actions run 39740511987).
-/// 120 ms of slack keeps that row under the ceiling. The ceiling stays under
-/// the attempt floor and the hang, so a missing inner deadline still fails.
-const ROW_EPSILON: Duration = Duration::from_millis(120);
 
 type OpFut<'a> = Pin<Box<dyn Future<Output = Result<(), BeaconError>> + Send + 'a>>;
 
@@ -178,30 +176,7 @@ impl HangingFleet {
             servers.push(server);
         }
         let endpoints = servers.iter().map(|server| server.uri()).collect();
-        let timeouts = OperationTimeouts {
-            block_production: budget,
-            block_publication: budget,
-            attestation_fetch: budget,
-            attestation_submit: budget,
-            aggregate_fetch: budget,
-            aggregate_submit: budget,
-            sync_message: budget,
-            sync_contribution: budget,
-            duty_fetch: budget,
-            preparation: budget,
-        };
-        let mut config = BnManagerConfig::new(endpoints);
-        config.broadcast_topics = if broadcast {
-            BroadcastTopics::default()
-        } else {
-            BroadcastTopics {
-                attestations: false,
-                blocks: false,
-                sync_committee: false,
-                subscriptions: false,
-            }
-        };
-        let manager = BnManager::new(config).unwrap().with_operation_timeouts(timeouts);
+        let manager = fleet_manager(endpoints, budget, broadcast);
         Self { servers, manager, budget, hang }
     }
 
@@ -216,6 +191,35 @@ impl HangingFleet {
         let _ = client.get_genesis().await;
         started.elapsed()
     }
+}
+
+/// Manager over `endpoints` with every operation budget set to `budget`.
+/// `broadcast` off takes the query_first arm of each topic-gated submission.
+fn fleet_manager(endpoints: Vec<String>, budget: Duration, broadcast: bool) -> BnManager {
+    let timeouts = OperationTimeouts {
+        block_production: budget,
+        block_publication: budget,
+        attestation_fetch: budget,
+        attestation_submit: budget,
+        aggregate_fetch: budget,
+        aggregate_submit: budget,
+        sync_message: budget,
+        sync_contribution: budget,
+        duty_fetch: budget,
+        preparation: budget,
+    };
+    let mut config = BnManagerConfig::new(endpoints);
+    config.broadcast_topics = if broadcast {
+        BroadcastTopics::default()
+    } else {
+        BroadcastTopics {
+            attestations: false,
+            blocks: false,
+            sync_committee: false,
+            subscriptions: false,
+        }
+    };
+    BnManager::new(config).unwrap().with_operation_timeouts(timeouts)
 }
 
 #[tokio::test]
@@ -244,8 +248,16 @@ async fn harness_actually_hangs_past_the_budget() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+/// One paused stub BN hangs past the floor. Each row ends with its own
+/// `OperationTimeout` after the row budget, and before the floor and the hang.
+///
+/// The clock is paused, and only the test moves it. The stub runs on the test
+/// runtime, so its hang follows the paused clock, and a stalled runner cannot
+/// let it answer early (#1277). Before each tick, the row's request is at the
+/// stub.
+#[tokio::test(flavor = "current_thread")]
 async fn every_converted_site_still_returns_operation_timeout() {
+    tokio::time::pause();
     assert_eq!(BUDGETED_OPERATIONS.len(), 13, "one row per converted operation");
     let names: Vec<&str> = BUDGETED_OPERATIONS.iter().map(|op| op.op_name).collect();
     assert_eq!(
@@ -267,88 +279,219 @@ async fn every_converted_site_still_returns_operation_timeout() {
         ]
     );
     assert!(
-        ATTEMPT_TIMEOUT_FLOOR.saturating_sub(ROW_BUDGET + ROW_EPSILON) > ROW_BUDGET,
-        "FLOOR ({ATTEMPT_TIMEOUT_FLOOR:?}) must stay more than a budget ({ROW_BUDGET:?}) above the elapsed ceiling ({:?})",
-        ROW_BUDGET + ROW_EPSILON
+        ROW_BUDGET + TICK < ATTEMPT_TIMEOUT_FLOOR,
+        "an uncapped floor ({ATTEMPT_TIMEOUT_FLOOR:?}) must end after the row budget ({ROW_BUDGET:?}) and its tick"
     );
-    assert!(ROW_BUDGET < ATTEMPT_TIMEOUT_FLOOR);
     assert!(HANG > ATTEMPT_TIMEOUT_FLOOR, "a missing deadline must outlast the floor");
 
-    let fleet = HangingFleet::start(1, ROW_BUDGET, HANG, false).await;
+    let bn = paused_stub(200, "{}", HANG).await;
+    let manager = fleet_manager(vec![bn.uri.clone()], ROW_BUDGET, false);
     for op in BUDGETED_OPERATIONS {
-        let started = tokio::time::Instant::now();
-        let err = (op.invoke)(&fleet.manager).await.expect_err(op.op_name);
-        let elapsed = started.elapsed();
-        assert!(
-            matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == op.op_name),
-            "{} returned {err:?}",
-            op.op_name
-        );
+        let sent = bn.hits.load(Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
+        let call = (op.invoke)(&manager);
+        tokio::pin!(call);
+        let at_stub = || bn.hits.load(Ordering::SeqCst) > sent;
+        let ended = tick_until(&mut call, start, HANG, at_stub, || false).await;
+        let elapsed = start.elapsed();
         assert!(
             elapsed >= ROW_BUDGET && elapsed < ATTEMPT_TIMEOUT_FLOOR && elapsed < HANG,
             "{} elapsed {elapsed:?}; a missing inner deadline waits for the hang ({HANG:?}) and an immediate error is under the budget ({ROW_BUDGET:?})",
             op.op_name
         );
+        let err =
+            ended.expect("a call that ended before the hang has an output").expect_err(op.op_name);
+        assert!(
+            matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == op.op_name),
+            "{} returned {err:?}",
+            op.op_name
+        );
+    }
+}
+
+/// One step of the paused clock. A paused timer can end one tick late,
+/// because tokio rounds a deadline up to the next millisecond.
+const TICK: Duration = Duration::from_millis(1);
+
+/// Real-time bound of a wait for loopback progress. It is a hang guard: no
+/// test step waits for this time to pass.
+const LOOPBACK_WAIT: Duration = Duration::from_secs(10);
+
+/// HTTP/1.1 stub on the test runtime.
+struct PausedStub {
+    uri: String,
+    /// Requests whose headers arrived.
+    hits: Arc<AtomicUsize>,
+    /// Answers written to the socket.
+    answers: Arc<AtomicUsize>,
+}
+
+/// Start a stub that answers each request `delay` after its headers arrive,
+/// with `status` and `body`. The delay is a sleep on the test clock, so a
+/// paused clock holds the answer until the test moves the clock.
+async fn paused_stub(status: u16, body: &'static str, delay: Duration) -> PausedStub {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let answers = Arc::new(AtomicUsize::new(0));
+    let (hits_task, answers_task) = (Arc::clone(&hits), Arc::clone(&answers));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (hits, answers) = (Arc::clone(&hits_task), Arc::clone(&answers_task));
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    if buf.len() > 16_384 {
+                        return;
+                    }
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                let head = format!(
+                    "HTTP/1.1 {status} x\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                answers.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    PausedStub { uri: format!("http://{addr}"), hits, answers }
+}
+
+/// True when `counter` has counted at least one event.
+fn reached(counter: &AtomicUsize) -> bool {
+    counter.load(Ordering::SeqCst) >= 1
+}
+
+/// `(latency EMA, error rate)` of each health tracker, read without a wait.
+/// `None` when a writer holds the lock.
+fn trackers_now(manager: &BnManager) -> Option<Vec<(Option<f64>, f64)>> {
+    let read = std::pin::pin!(manager.health_trackers().read());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match read.poll(&mut cx) {
+        std::task::Poll::Ready(trackers) => Some(
+            trackers
+                .iter()
+                .map(|tracker| (tracker.latency_ema_ms(), tracker.error_rate()))
+                .collect(),
+        ),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// Poll `call` and yield, without a clock move, until `done()` or until
+/// `call` ends. `call` is polled once before each check, and in one more
+/// round after `done()`, so a task that a tick woke can still end `call`
+/// before the next tick. `Some` is the output of an ended call. Fails after
+/// [`LOOPBACK_WAIT`] of real time.
+async fn poll_without_clock<T>(
+    call: &mut (impl Future<Output = T> + Unpin),
+    waiting_for: &str,
+    done: impl Fn() -> bool,
+) -> Option<T> {
+    let guard = Instant::now() + LOOPBACK_WAIT;
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut *call => return Some(output),
+            _ = tokio::task::yield_now() => {}
+        }
+        if done() {
+            tokio::select! {
+                biased;
+                output = &mut *call => return Some(output),
+                _ = tokio::task::yield_now() => return None,
+            }
+        }
+        assert!(
+            Instant::now() < guard,
+            "no progress in {LOOPBACK_WAIT:?} of real time, waiting for {waiting_for}"
+        );
+    }
+}
+
+/// Move the paused clock one tick at a time until `stop()`, until `call`
+/// ends, or until the clock reaches `limit` after `start`. Before each tick,
+/// wait until `settled()`, so a slow loopback cannot spend the budget. `Some`
+/// is the output of an ended call.
+async fn tick_until<T>(
+    call: &mut (impl Future<Output = T> + Unpin),
+    start: tokio::time::Instant,
+    limit: Duration,
+    settled: impl Fn() -> bool,
+    stop: impl Fn() -> bool,
+) -> Option<T> {
+    loop {
+        if let Some(output) = poll_without_clock(call, "loopback progress", &settled).await {
+            return Some(output);
+        }
+        if stop() || start.elapsed() >= limit {
+            return None;
+        }
+        tokio::time::advance(TICK).await;
     }
 }
 
 /// B-001: one stalled BN must not turn another BN's 200 into `OperationTimeout`.
 ///
-/// BN-A answers `POST /eth/v2/beacon/pool/attestations` immediately. BN-B delays
-/// that publish past the attestation budget. The call returns `Ok` before the
-/// budget, and the drain records BN-A's success and BN-B's timeout.
-#[tokio::test]
+/// BN-A answers `POST /eth/v2/beacon/pool/attestations` after a short delay.
+/// BN-B delays that publish past the attestation budget. The call returns `Ok`
+/// before the budget, and the drain records BN-A's success and BN-B's timeout.
+///
+/// The clock is paused, and only the test moves it, so a stalled runner cannot
+/// spend the budget (#1277). Before each tick, both requests are at their stubs,
+/// and after BN-A's delay its success is recorded.
+#[tokio::test(flavor = "current_thread")]
 async fn submit_attestation_returns_ok_before_budget_when_peer_hangs() {
-    /// Fast enough to stay under a loaded CI run, long enough that `join_all`
-    /// plus one outer timeout cannot return `Ok`.
-    const BUDGET_MS: u64 = 200;
-    let budget = Duration::from_millis(BUDGET_MS);
+    tokio::time::pause();
+    let budget = Duration::from_millis(200);
+    let answer = Duration::from_millis(10);
     let hang = Duration::from_millis(800);
-    assert!(hang > budget);
+    assert!(answer < budget && hang > budget);
 
-    let bn_a = MockServer::start().await;
-    let bn_b = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/eth/v2/beacon/pool/attestations"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
-        .mount(&bn_a)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/eth/v2/beacon/pool/attestations"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("[]").set_delay(hang))
-        .mount(&bn_b)
-        .await;
-
-    let mut config = BnManagerConfig::new(vec![bn_a.uri(), bn_b.uri()]);
+    let bn_a = paused_stub(200, "[]", answer).await;
+    let bn_b = paused_stub(200, "[]", hang).await;
+    let mut config = BnManagerConfig::new(vec![bn_a.uri.clone(), bn_b.uri.clone()]);
     config.broadcast_topics.attestations = true;
     let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
         attestation_submit: budget,
         ..OperationTimeouts::default()
     });
+    let bn_a_success = || trackers_now(&manager).is_some_and(|t| t[0].0.is_some() && t[0].1 == 0.0);
+    let bn_b_error = || trackers_now(&manager).is_some_and(|t| t[1].1 == 1.0);
 
-    let started = Instant::now();
-    let result = manager.submit_attestation(&VersionedAttestation::Electra(vec![])).await;
-    let elapsed = started.elapsed();
-    assert!(result.is_ok(), "BN-A's 200 must win while BN-B is still hanging, got {result:?}");
+    let start = tokio::time::Instant::now();
+    let attestations = VersionedAttestation::Electra(vec![]);
+    let call = manager.submit_attestation(&attestations);
+    tokio::pin!(call);
+    let settled = || {
+        reached(&bn_a.hits) && reached(&bn_b.hits) && (!reached(&bn_a.answers) || bn_a_success())
+    };
+    let ended = tick_until(&mut call, start, hang, settled, || false).await;
+    let elapsed = start.elapsed();
     assert!(
         elapsed < budget,
         "submit_attestation returned in {elapsed:?}, which is not before the {budget:?} budget"
     );
+    let result = ended.expect("a call that ended before the budget has an output");
+    assert!(result.is_ok(), "BN-A's 200 must win while BN-B is still hanging, got {result:?}");
 
-    let deadline = Instant::now() + hang + Duration::from_millis(500);
-    loop {
-        let scores = manager.health_scores().await;
-        let bn_a_success = scores[0].latency_ms > 0.0 && scores[0].error_rate == 0.0;
-        let bn_b_error = scores[1].error_rate == 1.0;
-        if bn_a_success && bn_b_error {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "drain did not record BN-A success and BN-B error: {scores:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let mut idle = std::future::pending::<()>();
+    let recorded = || bn_a_success() && bn_b_error();
+    tick_until(&mut idle, start, hang, || reached(&bn_b.hits), recorded).await;
+    let scores = manager.health_scores().await;
+    assert!(
+        scores[0].latency_ms > 0.0 && scores[0].error_rate == 0.0 && scores[1].error_rate == 1.0,
+        "drain did not record BN-A success and BN-B error before BN-B's answer at {hang:?}: {scores:?}"
+    );
 
     let trackers = manager.health_trackers().read().await;
     assert!(
@@ -358,27 +501,41 @@ async fn submit_attestation_returns_ok_before_budget_when_peer_hangs() {
     assert!(trackers[1].error_rate() > 0.0, "BN-B's timeout must count as an error");
 }
 
-/// Broadcast topics on: every budgeted operation still returns by the backstop
-/// (budget + 250 ms), not when the hanging BN finally answers.
-#[tokio::test]
+/// Broadcast topics on: every budgeted operation returns at its attempt budget
+/// (or one tick later), not at the backstop (budget + 250 ms) and not when the
+/// hanging BN finally answers.
+///
+/// The clock is paused, and only the test moves it, so a stalled runner adds
+/// no elapsed time (#1277). Each stub holds its answer for the hang on that
+/// clock, so no answer can come before the limit. A slow loopback can only
+/// make a request reach its stub later, and thus answer later.
+#[tokio::test(flavor = "current_thread")]
 async fn every_operation_with_broadcast_on_returns_within_backstop() {
+    tokio::time::pause();
     let budget = Duration::from_millis(200);
     let hang = Duration::from_millis(800);
     let backstop = Duration::from_millis(250);
     assert!(hang > budget + backstop, "a missing per-BN bound must be able to fail this test");
     assert_eq!(BUDGETED_OPERATIONS.len(), 13);
 
-    let fleet = HangingFleet::start(2, budget, hang, true).await;
+    let mut endpoints = Vec::new();
+    for _ in 0..2 {
+        endpoints.push(paused_stub(200, "{}", hang).await.uri);
+    }
+    let manager = fleet_manager(endpoints, budget, true);
     for op in BUDGETED_OPERATIONS {
-        let started = Instant::now();
-        let result = (op.invoke)(&fleet.manager).await;
-        let elapsed = started.elapsed();
-        assert!(result.is_err(), "{} must fail while every BN hangs, got {result:?}", op.op_name);
+        let start = tokio::time::Instant::now();
+        let call = (op.invoke)(&manager);
+        tokio::pin!(call);
+        let ended = tick_until(&mut call, start, budget + backstop + TICK, || true, || false).await;
+        let elapsed = start.elapsed();
         assert!(
-            elapsed <= budget + backstop,
-            "{} elapsed {elapsed:?} exceeded budget + 250 ms ({:?})",
+            (budget..=budget + TICK).contains(&elapsed),
+            "{} elapsed {elapsed:?}, not at the attempt budget {budget:?} (+{TICK:?}); the backstop is budget + 250 ms ({:?})",
             op.op_name,
             budget + backstop
         );
+        let result = ended.expect("a call that ended at the budget has an output");
+        assert!(result.is_err(), "{} must fail while every BN hangs, got {result:?}", op.op_name);
     }
 }
