@@ -735,6 +735,22 @@ fn outer_produce_timeout(
     Some(backstop.unwrap_or(remaining).min(remaining))
 }
 
+/// [`BeaconError::OperationTimeout`] with a zero timeout when `hard_end` is
+/// at or before `now`.
+fn hard_end_open(
+    op_name: &str,
+    hard_end: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Result<(), BeaconError> {
+    if hard_end.is_some_and(|end| end <= now) {
+        return Err(BeaconError::OperationTimeout {
+            operation: op_name.to_string(),
+            timeout: Duration::ZERO,
+        });
+    }
+    Ok(())
+}
+
 /// Fallback deadline: `started + budget + 250 ms`, and `hard_end` when that
 /// instant is earlier. `None` for both leaves the fallback unbounded.
 fn fallback_backstop(
@@ -2353,6 +2369,15 @@ impl BnManager {
         ranked.into_iter().next().map(|(_, value)| value).ok_or_else(|| no_best_candidate(op_name))
     }
 
+    /// Best-of round, then the unsynced fallback.
+    ///
+    /// A `hard_end` at or before now returns [`BeaconError::OperationTimeout`]
+    /// with a zero timeout, and no node is asked. The check is done after the
+    /// node selection, which can wait on a lock, immediately before the first
+    /// attempt starts. `hard_end` bounds only the fallback. The first round
+    /// is bounded by `budget` from its own start, so a caller that passes
+    /// `hard_end` must also arm an outer timeout at it, as
+    /// `produce_block_v3_checked` does.
     #[allow(clippy::too_many_arguments)]
     async fn query_best_inner<T, F>(
         &self,
@@ -2380,6 +2405,7 @@ impl BnManager {
         }
 
         let started = tokio::time::Instant::now();
+        hard_end_open(op_name, hard_end, started)?;
         let backstop = fallback_backstop(started, budget, hard_end);
         let admitted = Arc::clone(&self.admitted);
         let generations = Arc::clone(&self.admission_generation);
@@ -2677,12 +2703,12 @@ impl BnManager {
     /// responsive. The fallback deadline is the earlier of `start + budget +
     /// 250 ms` and `deadline`. The outer timeout is the earlier of `budget +
     /// 250 ms` and the time left until `deadline`. A deadline already in the
-    /// past arms a zero timeout. A deadline later than the budget plus 250 ms
-    /// does not shorten that budget. The subtraction saturates, so a past
-    /// deadline does not panic. The bound is a tokio timeout, the same poll
-    /// order as the orchestrator's proposal timeout: the inner future is
-    /// polled before the timer, so under scheduler lag a result that is
-    /// already ready can still be returned.
+    /// past asks no beacon node and returns [`BeaconError::OperationTimeout`].
+    /// A deadline later than the budget plus 250 ms does not shorten that
+    /// budget. The subtraction saturates, so a past deadline does not panic.
+    /// The bound is a tokio timeout, the same poll order as the orchestrator's
+    /// proposal timeout: the inner future is polled before the timer, so under
+    /// scheduler lag a result that is already ready can still be returned.
     async fn produce_block_v3_checked(
         &self,
         slot: u64,
@@ -6883,6 +6909,17 @@ mod tests {
         body: String,
         delay: Duration,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        paused_fork_server(status, body, delay, "phase0").await
+    }
+
+    /// [`paused_produce_server`] with the `Eth-Consensus-Version` header set
+    /// to `fork`.
+    async fn paused_fork_server(
+        status: u16,
+        body: String,
+        delay: Duration,
+        fork: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6918,7 +6955,7 @@ mod tests {
                     }
                     let header = format!(
                         "HTTP/1.1 {status} x\r\nContent-Type: application/json\r\n\
-                         Eth-Consensus-Version: phase0\r\n\
+                         Eth-Consensus-Version: {fork}\r\n\
                          Eth-Execution-Payload-Blinded: false\r\n\
                          Eth-Execution-Payload-Value: 9\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -6937,13 +6974,14 @@ mod tests {
     /// headers arrive. The configured budget is 5 s and the deadline is 150 ms,
     /// so the effective budget is 150 ms.
     ///
-    /// Time is paused with auto-advance off. The call is polled until both
-    /// stubs have counted a request, which happens only after the headers
-    /// arrive, and the clock is still at the start. The test then advances
-    /// 150 ms, and one more millisecond if the call is still pending. Elapsed
-    /// is then 150 ms or 151 ms, because tokio rounds a paused advance up to
-    /// the next millisecond tick. The call has returned and does not keep the
-    /// fallback block.
+    /// Time is paused. Pausing does not stop auto-advance, which moves the
+    /// clock when the runtime has nothing to run. The test therefore polls
+    /// the call and yields, with no clock move, until both stubs have counted
+    /// a request ([`poll_without_clock`]). A stub counts a request only after
+    /// its headers arrive. The clock is then still at the start. One tick
+    /// before the deadline the call is pending. At the deadline, or one tick
+    /// later, it has ended: tokio rounds a timer deadline up to the next
+    /// millisecond tick. The call does not keep the fallback block.
     #[tokio::test(flavor = "current_thread")]
     async fn produce_block_v3_checked_stops_the_fallback_at_the_deadline() {
         use std::sync::atomic::Ordering;
@@ -6986,49 +7024,197 @@ mod tests {
             Some(deadline),
         );
         tokio::pin!(produce);
-        let mut both_received = false;
-        for _ in 0..10_000 {
-            if synced_hits.load(Ordering::SeqCst) >= 1 && fallback_hits.load(Ordering::SeqCst) >= 1
-            {
-                both_received = true;
-                break;
-            }
-            tokio::select! {
-                biased;
-                result = &mut produce => panic!(
-                    "produce finished before both requests were recorded: {result:?}"
-                ),
-                _ = tokio::task::yield_now() => {}
-            }
-        }
-        assert!(both_received, "stubs did not receive both requests before the deadline");
+        let both_received =
+            || synced_hits.load(Ordering::SeqCst) >= 1 && fallback_hits.load(Ordering::SeqCst) >= 1;
+        let early = poll_without_clock(&mut produce, "both produce requests", both_received).await;
+        assert!(early.is_none(), "produce finished before both requests were recorded: {early:?}");
         assert_eq!(start.elapsed(), Duration::ZERO);
-        let mut result = None;
-        for step in [Duration::from_millis(150), Duration::from_millis(1)] {
-            tokio::time::advance(step).await;
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            if let std::task::Poll::Ready(ready) = produce.as_mut().poll(&mut cx) {
-                result = Some(ready);
-                break;
-            }
-        }
-        let result = result.unwrap_or_else(|| {
-            panic!(
-                "produce still pending after the deadline advance, elapsed {:?}",
-                start.elapsed()
-            )
-        });
-        assert!(result.is_err(), "fallback at 300 ms must not win: {result:?}");
-        let elapsed = start.elapsed();
+
+        let result = ends_at(&mut produce, start, deadline).await;
         assert!(
-            elapsed == Duration::from_millis(150) || elapsed == Duration::from_millis(151),
-            "elapsed {elapsed:?}"
+            matches!(
+                &result,
+                Err(BeaconError::OperationTimeout { operation, .. })
+                    if operation == "produce_block_v3"
+            ),
+            "fallback at 300 ms must not win: {result:?}"
         );
         assert!(synced_hits.load(Ordering::SeqCst) >= 1, "synced stub did not receive a request");
         assert!(
             fallback_hits.load(Ordering::SeqCst) >= 1,
             "fallback stub did not receive a request"
         );
+    }
+
+    /// Poll `call` once with a waker that does nothing.
+    fn poll_once<T>(call: &mut (impl Future<Output = T> + Unpin)) -> std::task::Poll<T> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::Pin::new(call).poll(&mut cx)
+    }
+
+    /// Move the paused clock to `at`. An instant already reached moves nothing.
+    async fn advance_to(at: tokio::time::Instant) {
+        tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+    }
+
+    /// `call` is pending one [`G7_TICK`] before `end`, and has ended at `end`
+    /// or one tick later. Returns the output.
+    async fn ends_at<T>(
+        call: &mut (impl Future<Output = T> + Unpin),
+        start: tokio::time::Instant,
+        end: tokio::time::Instant,
+    ) -> T {
+        advance_to(end - G7_TICK).await;
+        assert!(
+            poll_once(call).is_pending(),
+            "the call ended at {:?}, before {:?}",
+            start.elapsed(),
+            end - start
+        );
+        for at in [end, end + G7_TICK] {
+            advance_to(at).await;
+            if let std::task::Poll::Ready(output) = poll_once(call) {
+                return output;
+            }
+        }
+        panic!("the call is still pending at {:?}, after {:?}", start.elapsed(), end - start)
+    }
+
+    /// Deneb `produce_block_v3` JSON body for slot 1 and proposer 7.
+    fn deneb_produce_body(parent: [u8; 32], fee: [u8; 20]) -> String {
+        serde_json::json!({ "data": duty_response("9", 1, 7, parent, Some(fee)).data }).to_string()
+    }
+
+    fn deneb_duty(parent: [u8; 32], fee: [u8; 20]) -> ProduceDuty {
+        ProduceDuty {
+            expected_proposer_index: 7,
+            expected_parent_root: Some(parent),
+            alternate_parent_root: None,
+            parent_closed: false,
+            expected_fee_recipient: Some(fee),
+            expected_consensus_version: ForkName::Deneb,
+            shape: ShapeConstraint::Any,
+        }
+    }
+
+    /// The outer timeout of `produce_block_v3_checked` ends a first round
+    /// that starts late at the deadline.
+    ///
+    /// The budget is computed at the start: 150 ms, the time left. A sync
+    /// status writer then holds the lock for 100 ms, so the first round starts
+    /// at 100 ms. The round's own bound is the budget from its start, 250 ms,
+    /// and the synced block arrives at 200 ms. The call must end at the
+    /// 150 ms deadline without that block.
+    #[tokio::test(flavor = "current_thread")]
+    async fn produce_block_v3_checked_ends_a_late_first_round_at_the_deadline() {
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
+        let parent = [0xabu8; 32];
+        let fee = [0x11u8; 20];
+        let (synced, synced_hits) = paused_fork_server(
+            200,
+            deneb_produce_body(parent, fee),
+            Duration::from_millis(100),
+            "deneb",
+        )
+        .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![synced]))
+            .expect("manager")
+            .with_operation_timeouts(OperationTimeouts {
+                block_production: Duration::from_secs(5),
+                ..OperationTimeouts::default()
+            });
+        set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(150);
+        let writer = manager.sync_statuses().write().await;
+        let produce = manager.produce_block_v3_ranked_by(
+            1,
+            "0xrandao",
+            None,
+            None,
+            Some(deneb_duty(parent, fee)),
+            Some(deadline),
+        );
+        tokio::pin!(produce);
+        assert!(poll_once(&mut produce).is_pending(), "produce must wait for the sync lock");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        drop(writer);
+        let reached = || synced_hits.load(Ordering::SeqCst) >= 1;
+        let early = poll_without_clock(&mut produce, "the synced request", reached).await;
+        assert!(early.is_none(), "produce finished before the synced request: {early:?}");
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+
+        let result = ends_at(&mut produce, start, deadline).await;
+        assert!(
+            matches!(
+                &result,
+                Err(BeaconError::OperationTimeout { operation, .. })
+                    if operation == "produce_block_v3"
+            ),
+            "the 200 ms block must not be returned: {result:?}"
+        );
+    }
+
+    /// A held fallback block comes back [`HELD_RETURN_MARGIN`] before the
+    /// deadline of `produce_block_v3_checked`.
+    ///
+    /// The synced BN returns 400. Fallback BN 1 returns a block with a wrong
+    /// fee, which is held. Fallback BN 2 hangs. The budget is 5 s and the
+    /// deadline is 150 ms, so the deadline clips the fallback, and the last
+    /// attempt ends 50 ms before it. The call returns the held block at
+    /// 100 ms. A fallback that ignores the deadline is still waiting on BN 2
+    /// when the outer timeout drops the held block at 150 ms.
+    #[tokio::test(flavor = "current_thread")]
+    async fn produce_block_v3_checked_returns_a_held_block_before_the_deadline() {
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
+        let parent = [0xabu8; 32];
+        let fee = [0x11u8; 20];
+        let (synced, _) = paused_produce_server(400, "{}".to_string(), Duration::ZERO).await;
+        let (held, held_hits) = paused_fork_server(
+            200,
+            deneb_produce_body(parent, [0x22; 20]),
+            Duration::ZERO,
+            "deneb",
+        )
+        .await;
+        let (hang, hang_hits) = paused_fork_server(
+            200,
+            deneb_produce_body(parent, fee),
+            Duration::from_secs(10),
+            "deneb",
+        )
+        .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![synced, held, hang]))
+            .expect("manager")
+            .with_operation_timeouts(OperationTimeouts {
+                block_production: Duration::from_secs(5),
+                ..OperationTimeouts::default()
+            });
+        set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
+        set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
+        set_sync(&manager, 2, BnSyncStatus::Syncing, 9).await;
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(150);
+        let produce = manager.produce_block_v3_ranked_by(
+            1,
+            "0xrandao",
+            None,
+            None,
+            Some(deneb_duty(parent, fee)),
+            Some(deadline),
+        );
+        tokio::pin!(produce);
+        let reached = || hang_hits.load(Ordering::SeqCst) >= 1;
+        let early = poll_without_clock(&mut produce, "the request to BN 2", reached).await;
+        assert!(early.is_none(), "produce finished before BN 2 had the request: {early:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(held_hits.load(Ordering::SeqCst), 1);
+
+        let result = ends_at(&mut produce, start, deadline - HELD_RETURN_MARGIN).await;
+        let ranked = result.expect("the held block must come back before the deadline");
+        assert_eq!(ranked.iter().map(|block| block.bn_index).collect::<Vec<_>>(), vec![1]);
     }
 
     /// A deadline already in the past is zero. It does not panic, and it does
@@ -7063,6 +7249,87 @@ mod tests {
         .await;
         assert!(result.is_err(), "{result:?}");
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    /// A `hard_end` at or before now asks no beacon node: no attempt starts,
+    /// so no produce request can go out. One millisecond later the round
+    /// starts.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_hard_end_already_reached_starts_no_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let manager = two_bn_pool().await;
+        let now = tokio::time::Instant::now();
+        let answer = answer_at(now, false);
+        let attempts = AtomicUsize::new(0);
+        let op = |client: &BeaconClient| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            answer(client)
+        };
+
+        for hard_end in [now - Duration::from_millis(500), now] {
+            let budget = manager.production_budget(Some(hard_end));
+            let result = best_inner(&manager, budget, Some(hard_end), &op).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(BeaconError::OperationTimeout { operation, timeout })
+                        if operation == "produce_block_v3" && timeout.is_zero()
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                0,
+                "hard_end {:?} before now",
+                now - hard_end
+            );
+            assert_eq!(tokio::time::Instant::now(), now);
+        }
+
+        let hard_end = now + Duration::from_millis(1);
+        let budget = manager.production_budget(Some(hard_end));
+        let _ = best_inner(&manager, budget, Some(hard_end), &op).await;
+        assert!(attempts.load(Ordering::SeqCst) >= 1, "a future hard_end must start the round");
+    }
+
+    /// A duty-less call waits on the sync-status lock while `hard_end`
+    /// passes. When the node selection ends, the call returns the zero
+    /// timeout and starts no attempt. No outer timeout is armed, as when a
+    /// busy runtime polls the call before the outer timer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_hard_end_passed_during_node_selection_starts_no_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let manager = two_bn_pool().await;
+        let start = tokio::time::Instant::now();
+        let hard_end = start + Duration::from_millis(50);
+        let answer = answer_at(start, false);
+        let attempts = AtomicUsize::new(0);
+        let op = |client: &BeaconClient| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            answer(client)
+        };
+        let budget = manager.production_budget(Some(hard_end));
+        let writer = manager.sync_statuses().write().await;
+        let call = best_inner(&manager, budget, Some(hard_end), &op);
+        tokio::pin!(call);
+        assert!(poll_once(&mut call).is_pending(), "node selection must wait for the lock");
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        drop(writer);
+        let result = poll_without_clock(&mut call, "the end of the call", || false)
+            .await
+            .expect("an ended call has an output");
+        assert!(
+            matches!(
+                &result,
+                Err(BeaconError::OperationTimeout { operation, timeout })
+                    if operation == "produce_block_v3" && timeout.is_zero()
+            ),
+            "{result:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 0, "no attempt may start after hard_end");
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
     }
 
     /// The budget passed to `best_until` is 2 s, longer than the time left
@@ -11515,28 +11782,47 @@ mod tests {
     }
 
     /// A 3600s produce budget must not outlive the per-call slot deadline.
-    /// The hanging beacon node delays every request by 2s. The deadline is
-    /// 40ms ahead and is an argument of that produce call only.
+    /// The hanging beacon node answers 2s after each request. The deadline is
+    /// 40ms ahead and is an argument of that produce call only. The clock is
+    /// paused and only the test moves it, so each call must end at its
+    /// deadline or one tick later, not at the 250ms backstop.
     #[tokio::test(flavor = "current_thread")]
     async fn a_hanging_bn_stops_at_the_remaining_slot_deadline() {
-        let (manager, _bn) = hanging_synced_manager(huge_pool_timeouts()).await;
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
+        let (bn, hits) = paused_produce_server(200, "{}".to_string(), Duration::from_secs(2)).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![bn]))
+            .expect("BnManager")
+            .with_operation_timeouts(huge_pool_timeouts());
+        set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
         let cap = Duration::from_millis(40);
-        let deadline = tokio::time::Instant::now() + cap;
+        let timed_out = |err: &BeaconError| {
+            matches!(err, BeaconError::OperationTimeout { .. } | BeaconError::Timeout)
+        };
 
-        let started = std::time::Instant::now();
-        let err = manager
-            .produce_block_v3_ranked_by(1, "0x01", None, None, None, Some(deadline))
-            .await
-            .expect_err("produce v3");
-        assert_cut_short("produce_block_v3", started, err);
+        let start = tokio::time::Instant::now();
+        let deadline = start + cap;
+        let produce =
+            manager.produce_block_v3_ranked_by(1, "0x01", None, None, None, Some(deadline));
+        tokio::pin!(produce);
+        let early =
+            poll_without_clock(&mut produce, "the v3 request", || hits.load(Ordering::SeqCst) >= 1)
+                .await;
+        assert!(early.is_none(), "produce v3 ended before its request: {early:?}");
+        let err = ends_at(&mut produce, start, deadline).await.expect_err("produce v3");
+        assert!(timed_out(&err), "produce_block_v3 must time out, got {err:?}");
 
-        let deadline = tokio::time::Instant::now() + cap;
-        let started = std::time::Instant::now();
-        let err = manager
-            .produce_block_v4_by(1, "0x01", None, &BuilderConfig::default(), None, Some(deadline))
-            .await
-            .expect_err("produce v4");
-        assert_cut_short("produce_block_v4", started, err);
+        let start = tokio::time::Instant::now();
+        let deadline = start + cap;
+        let builder = BuilderConfig::default();
+        let produce = manager.produce_block_v4_by(1, "0x01", None, &builder, None, Some(deadline));
+        tokio::pin!(produce);
+        let early =
+            poll_without_clock(&mut produce, "the v4 request", || hits.load(Ordering::SeqCst) >= 2)
+                .await;
+        assert!(early.is_none(), "produce v4 ended before its request: {early:?}");
+        let err = ends_at(&mut produce, start, deadline).await.expect_err("produce v4");
+        assert!(timed_out(&err), "produce_block_v4 must time out, got {err:?}");
     }
 
     /// A produce deadline from an earlier slot does not clamp a later produce

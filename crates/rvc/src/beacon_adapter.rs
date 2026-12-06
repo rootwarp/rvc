@@ -488,6 +488,8 @@ mod tests {
             vec![Some(first), Some(second), None]
         );
         assert!(main.recorded_deadline().is_empty());
+        assert!(proposer.produce_block_v3_calls().is_empty(), "V4 produce called V3");
+        assert!(main.produce_block_v3_calls().is_empty(), "V4 produce called V3 on the main pool");
     }
 
     /// Production path: adapter forwards `produce_block_v4` onto BnManager (POST /eth/v4/...).

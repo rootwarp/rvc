@@ -162,9 +162,10 @@ where
         // not recompute it. Publication inside the proposal uses its own
         // budget. Attestation, sync, and aggregate publication are not capped
         // here; they keep slot end plus 500 ms. When `proposal_deadline` is
-        // set, V3 produce arms its 250 ms backstop at that instant. The cap
-        // is a tokio timeout, with the same poll order as the timeout below:
-        // when the runtime is responsive the wait ends at that instant, and
+        // set, V3 produce arms its fallback and its outer wait at the earlier
+        // of (produce start + budget + 250 ms) and that instant. The cap is a
+        // tokio timeout, with the same poll order as the timeout below: when
+        // the runtime is responsive the wait ends at that earlier instant, and
         // under scheduler lag a result that is already ready can still be
         // returned.
         let remaining =
