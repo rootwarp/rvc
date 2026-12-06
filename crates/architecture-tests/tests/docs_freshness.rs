@@ -2,7 +2,9 @@
 //!
 //! Scans **tracked** markdown under `docs/` (`git ls-files`) for inline-backtick tokens that look
 //! like workspace paths (`crates/…`, `bin/…`, `plan/…`, `docs/…`) and asserts each resolves on
-//! disk (file or directory). Fenced code blocks (including mermaid) and URLs are ignored.
+//! disk (file or directory). Fenced code blocks (including mermaid) and URLs are ignored. Each doc
+//! is read through [`rvc_architecture_tests::tracked_files`], so a tracked symlink, a symlink on
+//! disk, or a symlinked directory fails the scan.
 //!
 //! `docs/architecture.md` is a stale test-audit remediation plan (not the generated
 //! `ARCHITECTURE.md`) whose source paths have rotted. NG8 forbids editing it in this initiative,
@@ -16,7 +18,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use rvc_architecture_tests::{read_tracked_file, tracked_files, FixtureRepo, TrackedFile};
 
 // ---------------------------------------------------------------------------
 // Shrinking-only exemption inventory (doc path → reason)
@@ -43,28 +46,11 @@ fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
 }
 
-/// Tracked markdown under `docs/` (includes top-level `docs/*.md` and nested paths).
-///
-/// Uses `git ls-files -- docs` rather than a single `docs/**/*.md` glob: git's pathspec does not
-/// always match top-level files under `docs/`, and those files (including the exempt
-/// `docs/architecture.md`) must participate in the scan.
-fn tracked_docs_markdown(root: &Path) -> Vec<String> {
-    let output = Command::new("git")
-        .args(["ls-files", "--", "docs"])
-        .current_dir(root)
-        .output()
-        .expect("git ls-files docs");
-    assert!(
-        output.status.success(),
-        "git ls-files docs failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && l.ends_with(".md"))
-        .map(|l| l.replace('\\', "/"))
-        .collect()
+/// Tracked markdown under `docs/` (includes top-level `docs/*.md` and nested paths), through
+/// [`tracked_files`]: `docs` is a tracked tree, and each tracked entry under it is a regular file.
+fn tracked_docs_markdown(root: &Path) -> Result<Vec<TrackedFile>, String> {
+    let docs = tracked_files(root, "docs", &["docs"])?;
+    Ok(docs.into_iter().filter(|doc| doc.path().ends_with(".md")).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -187,18 +173,21 @@ fn dead_paths_in_doc(
 }
 
 /// Scan all tracked docs; returns (dead paths, count of resolved tokens from non-exempt docs).
-fn scan_tracked_docs(root: &Path, exempt_docs: &HashSet<&str>) -> (Vec<DeadPath>, usize) {
-    let docs = tracked_docs_markdown(root);
-    assert!(!docs.is_empty(), "git ls-files returned no docs/**/*.md; workspace walk likely broke");
+fn scan_tracked_docs(
+    root: &Path,
+    exempt_docs: &HashSet<&str>,
+) -> Result<(Vec<DeadPath>, usize), String> {
+    let docs = tracked_docs_markdown(root)?;
+    if docs.is_empty() {
+        return Err("git ls-files returned no docs/**/*.md; workspace walk likely broke".into());
+    }
 
     let mut dead = Vec::new();
     let mut resolved_non_exempt = 0usize;
 
     for doc in &docs {
-        let abs = root.join(doc);
-        let body =
-            std::fs::read_to_string(&abs).unwrap_or_else(|e| panic!("read {}: {e}", abs.display()));
-        if exempt_docs.contains(doc.as_str()) {
+        let body = doc.read()?;
+        if exempt_docs.contains(doc.path()) {
             continue;
         }
         let mut seen = HashSet::new();
@@ -209,12 +198,12 @@ fn scan_tracked_docs(root: &Path, exempt_docs: &HashSet<&str>) -> (Vec<DeadPath>
             if root.join(&path).exists() {
                 resolved_non_exempt += 1;
             } else {
-                dead.push(DeadPath { doc: doc.clone(), path });
+                dead.push(DeadPath { doc: doc.path().to_string(), path });
             }
         }
     }
     dead.sort_by(|a, b| (&a.doc, &a.path).cmp(&(&b.doc, &b.path)));
-    (dead, resolved_non_exempt)
+    Ok((dead, resolved_non_exempt))
 }
 
 // ---------------------------------------------------------------------------
@@ -238,7 +227,7 @@ fn test_docs_reference_only_existing_paths() {
         "exemption reason must name the removal trigger path"
     );
 
-    let (dead, resolved) = scan_tracked_docs(&root, &exempt);
+    let (dead, resolved) = scan_tracked_docs(&root, &exempt).unwrap_or_else(|err| panic!("{err}"));
     assert!(
         dead.is_empty(),
         "docs-freshness (ARCH-P2-5 / ARCH-6): backticked workspace paths in tracked docs must \
@@ -272,9 +261,7 @@ fn test_docs_freshness_rejects_a_dead_path() {
 #[test]
 fn test_empty_exemption_flags_architecture_md_dead_paths() {
     let root = workspace_root();
-    let abs = root.join("docs/architecture.md");
-    let body =
-        std::fs::read_to_string(&abs).unwrap_or_else(|e| panic!("read {}: {e}", abs.display()));
+    let body = read_tracked_file(&root, "docs/architecture.md").unwrap_or_else(|e| panic!("{e}"));
     let empty: HashSet<&str> = HashSet::new();
     let dead = dead_paths_in_doc(&root, "docs/architecture.md", &body, &empty);
     assert!(
@@ -363,8 +350,7 @@ fn path_token_extractor_accepts_plan_and_docs_prefixes() {
 /// function. `173–176` / `173-176` must not come back.
 #[test]
 fn forks_md_names_allow_unsupported_fork_opt_out() {
-    let text = std::fs::read_to_string(workspace_root().join("docs/forks.md"))
-        .expect("read docs/forks.md");
+    let text = read_tracked_file(&workspace_root(), "docs/forks.md").expect("read docs/forks.md");
     assert!(
         text.contains("`apply_fork_compatibility_result`"),
         "docs/forks.md must name apply_fork_compatibility_result"
@@ -387,4 +373,25 @@ fn dead_path_helper_skips_exempt_docs() {
     exempt.insert("docs/architecture.md");
     let dead = dead_paths_in_doc(&root, "docs/architecture.md", body, &exempt);
     assert!(dead.is_empty(), "exempt doc must be skipped entirely: {dead:?}");
+}
+
+#[test]
+fn test_docs_scan_refuses_a_symlinked_doc() {
+    let outside = FixtureRepo::new(&[("decoy.md", "`crates/missing/src/lib.rs`\n")]);
+    let decoy = outside.root().join("decoy.md");
+    let none = HashSet::new();
+
+    let repo = FixtureRepo::new(&[("docs/real.md", "`docs/real.md`\n")]);
+    assert_eq!(scan_tracked_docs(repo.root(), &none).unwrap(), (Vec::new(), 1));
+
+    repo.symlink(&decoy, "docs/link.md");
+    repo.add_all();
+    let err = scan_tracked_docs(repo.root(), &none).unwrap_err();
+    assert!(err.contains("docs/link.md") && err.contains("not a tracked regular file"), "{err}");
+
+    let repo = FixtureRepo::new(&[("docs/real.md", "`docs/real.md`\n")]);
+    std::fs::remove_file(repo.root().join("docs/real.md")).unwrap();
+    repo.symlink(&decoy, "docs/real.md");
+    let err = scan_tracked_docs(repo.root(), &none).unwrap_err();
+    assert!(err.contains("docs/real.md") && err.contains("not a tracked regular file"), "{err}");
 }

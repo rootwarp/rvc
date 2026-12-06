@@ -7,7 +7,8 @@
 //! in tracked non-test source whose name is absent from the registry.
 //!
 //! Non-test source is `git ls-files` of `crates/**/*.rs` and `bin/**/*.rs`,
-//! dropping:
+//! read through [`rvc_architecture_tests::tracked_files`] (a tracked symlink,
+//! a symlink on disk, or a symlinked directory fails the scan), dropping:
 //!
 //! - any path component `tests`, `benches`, or `examples` (integration tests,
 //!   unit-test modules that live under `src/**/tests/`, benches, examples);
@@ -28,9 +29,9 @@
 //! No external dependency: hand-rolled scan, same style as `no_rvc_prefix.rs`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use observability::span_names;
+use rvc_architecture_tests::{tracked_files, FixtureRepo, TrackedFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -798,38 +799,21 @@ fn is_non_test_path(rel: &str) -> bool {
     name.ends_with(".rs")
 }
 
-fn tracked_non_test_rs(root: &Path) -> Vec<String> {
-    let output = Command::new("git")
-        .args(["ls-files", "--", "crates/**/*.rs", "bin/**/*.rs"])
-        .current_dir(root)
-        .output()
-        .expect("git ls-files");
-    assert!(
-        output.status.success(),
-        "git ls-files failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("git ls-files utf-8")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/"))
-        .filter(|l| is_non_test_path(l))
-        .collect()
+fn tracked_non_test_rs(root: &Path) -> Result<Vec<TrackedFile>, String> {
+    let files = tracked_files(root, "span-name", &["crates", "bin"])?;
+    Ok(files.into_iter().filter(|file| is_non_test_path(file.path())).collect())
 }
 
-fn scan_tree(root: &Path) -> Vec<Site> {
+fn scan_tree(root: &Path) -> Result<Vec<Site>, String> {
     let mut sites = Vec::new();
-    for rel in tracked_non_test_rs(root) {
-        let path = root.join(&rel);
-        let src = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {rel}: {err}"));
+    for file in tracked_non_test_rs(root)? {
+        let src = file.read()?;
         for mut site in scan_text(&src) {
-            site.path = rel.clone();
+            site.path = file.path().to_string();
             sites.push(site);
         }
     }
-    sites
+    Ok(sites)
 }
 
 fn unregistered(sites: &[Site]) -> Vec<&Site> {
@@ -871,9 +855,9 @@ fn report_unregistered(missing: &[&Site]) {
 #[test]
 fn span_names_are_registered_advisory() {
     let root = workspace_root();
-    let files = tracked_non_test_rs(&root);
+    let files = tracked_non_test_rs(&root).unwrap_or_else(|err| panic!("{err}"));
     assert!(files.len() > 100, "scanned only {} files; git ls-files likely broke", files.len());
-    let sites = scan_tree(&root);
+    let sites = scan_tree(&root).unwrap_or_else(|err| panic!("{err}"));
     let distinct = {
         let mut names: Vec<&str> = sites.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
@@ -1030,4 +1014,30 @@ fn unregistered_fixture_is_reported_not_asserted() {
     let missing = unregistered(&sites);
     assert_eq!(missing.len(), 1);
     assert_eq!(missing[0].name, "zz.advisory_plant");
+}
+
+#[test]
+fn span_scan_refuses_a_symlinked_source() {
+    let outside = FixtureRepo::new(&[("decoy.rs", "fn d() { info_span!(\"decoy.span\"); }\n")]);
+    let decoy = outside.root().join("decoy.rs");
+    let lib = "crates/a/src/lib.rs";
+    let files = [(lib, "fn a() { info_span!(\"real.span\"); }\n"), ("bin/b/src/main.rs", "\n")];
+
+    let repo = FixtureRepo::new(&files);
+    let names: Vec<String> = scan_tree(repo.root()).unwrap().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["real.span"]);
+
+    repo.symlink(&decoy, "crates/a/src/link.rs");
+    repo.add_all();
+    let err = scan_tree(repo.root()).unwrap_err();
+    assert!(
+        err.contains("crates/a/src/link.rs") && err.contains("not a tracked regular file"),
+        "{err}"
+    );
+
+    let repo = FixtureRepo::new(&files);
+    std::fs::remove_file(repo.root().join(lib)).unwrap();
+    repo.symlink(&decoy, lib);
+    let err = scan_tree(repo.root()).unwrap_err();
+    assert!(err.contains(lib) && err.contains("not a tracked regular file"), "{err}");
 }
