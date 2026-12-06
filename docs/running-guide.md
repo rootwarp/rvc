@@ -337,9 +337,9 @@ that changes the field wins over the URL. The reload compares the file value
 with the baseline, so it cannot tell an untouched field from an edit back to
 the baseline: deleting `builder_proposals = false`, or deleting a
 `[defaults] gas_limit` whose 30000000 fallback equals the baseline, keeps the
-URL value. After a remote default graffiti, `set_default_graffiti` followed by
-a reload whose file omits graffiti brings the remote graffiti back when no
-graffiti was set at the claim (setter ownership is deferred to W4-C4).
+URL value. `set_default_graffiti` ends the URL ownership of the default
+graffiti, also when it writes the remote bytes. A later reload thus takes the
+graffiti from the file, and the remote graffiti does not come back.
 
 ## Password File Format
 

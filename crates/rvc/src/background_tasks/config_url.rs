@@ -13,7 +13,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
-use validator_store::{DefaultUpdate, RemoteDefaultRelease, ValidatorStore};
+use validator_store::{DefaultUpdate, ValidatorStore};
 
 /// One successful proposer-config fetch.
 ///
@@ -806,7 +806,11 @@ impl ProposerConfigApplier {
                     return;
                 }
             };
-            publish_remote_defaults(store, Some(default_update));
+            if let Err(e) =
+                store.apply_remote_document(Vec::new(), Vec::new(), Some(default_update))
+            {
+                warn!(error = %e, "proposer config document rejected; previous values stay");
+            }
             return;
         };
         let Ok(prepared) = prepare_fetch(&updates, default_update.as_ref()) else {
@@ -825,23 +829,6 @@ impl ProposerConfigApplier {
         }
         self.seen = present;
     }
-}
-
-/// Apply `default_config` fields the document sets, then release the ones it omits.
-///
-/// `None` means the document had no `default_config`. Every remote default is
-/// released. An apply error leaves the previous remote defaults in place.
-fn publish_remote_defaults(store: &ValidatorStore, update: Option<DefaultUpdate>) {
-    let Some(update) = update else {
-        store.release_remote_defaults(RemoteDefaultRelease::all());
-        return;
-    };
-    let release = RemoteDefaultRelease::omitted(&update);
-    if let Err(e) = store.apply_remote_defaults(update) {
-        warn!(error = %e, "proposer config default entry ignored");
-        return;
-    }
-    store.release_remote_defaults(release);
 }
 
 struct PreparedFetch {
@@ -2106,27 +2093,27 @@ mod tests {
         assert_eq!(store.default_gas_limit(), 40_000_000);
     }
 
-    /// A rejected default update does not release fields the URL still owns.
+    /// A default-only document is one store document: one `save_lock` and
+    /// one state write sets the fee and releases the omitted gas limit.
     #[test]
-    fn a_rejected_default_update_does_not_release_owned_defaults() {
+    #[tracing_test::traced_test]
+    fn a_default_only_document_is_applied_as_one_store_document() {
         let store = ValidatorStore::new([0x01u8; 20], 30_000_000);
-        let graffiti = [0x11u8; 32];
         store
             .apply_remote_defaults(validator_store::DefaultUpdate {
-                graffiti: Some(Some(graffiti)),
+                fee_recipient: Some([0xbbu8; 20]),
+                gas_limit: Some(40_000_000),
                 ..validator_store::DefaultUpdate::default()
             })
             .unwrap();
-        let huge = (i64::MAX as u64).saturating_add(1);
-        publish_remote_defaults(
+        ProposerConfigApplier::new().apply(
             &store,
-            Some(validator_store::DefaultUpdate {
-                gas_limit: Some(huge),
-                ..validator_store::DefaultUpdate::default()
-            }),
+            None,
+            Some(row("default", Some(&fee_hex(0xcc)), None, None)),
         );
-        assert_eq!(store.effective_graffiti(&[0u8; 48]), Some(graffiti));
+        assert_eq!(store.default_fee_recipient(), [0xccu8; 20]);
         assert_eq!(store.default_gas_limit(), 30_000_000);
+        assert!(logs_contain("proposer config url document applied"));
     }
 
     /// A default-only document that fails validation is not a release.
@@ -2170,6 +2157,9 @@ mod tests {
         assert_url_values(&store, &pk);
         assert_eq!(store.default_fee_recipient(), [0xccu8; 20]);
         assert_eq!(store.default_gas_limit(), 40_000_000);
+
+        applier.apply(&store, Some(Vec::new()), None);
+        assert_baseline(&store, &pk);
     }
 
     fn empty_fetched() -> FetchedProposerConfig {

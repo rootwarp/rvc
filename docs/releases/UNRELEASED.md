@@ -813,3 +813,7 @@ The membership snapshot, the signing-gate close and each keystore removal of `DE
 
 The end of the in-flight DELETE count does not wait for the key lock any more. Before, a DELETE that the client dropped started a blocking task with no limit to end its count. At a shutdown, the end of the count of a live DELETE could also wait on a runtime thread until a slow import released the key lock.
 
+
+## Proposer config URL: a document with only `default_config` is one state write
+
+A proposer-config URL document that has `default_config` and no `proposer_config` is now applied in one state write, like a document with `proposer_config` (#768). Before, rvc set the new defaults and released the omitted owned defaults in two steps, and a reader could see a new remote fee recipient together with an old remote gas limit for a short time. Such a document now logs the info line `proposer config url document applied` with `rows=0`. A default-only document still does not release the validators of an earlier `proposer_config`.

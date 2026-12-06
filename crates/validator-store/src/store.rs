@@ -228,7 +228,10 @@ struct StoreState {
     ///   not a file write: it still contains URL-owned values.
     /// * The URL owns a field only while the latest successful document sets
     ///   it. Omission releases that field. The local baseline is written back
-    ///   only when the live value still equals the remote value. One document
+    ///   only when the live value still equals the remote value. A document
+    ///   without `proposer_config` is the exception for rows: it changes only
+    ///   the remote defaults, and each row keeps the ownership that an earlier
+    ///   document gave it. One document, with or without `proposer_config`,
     ///   is one `save_lock` and one state write: rows are claimed, omitted
     ///   pubkeys are released, then defaults are applied and omitted default
     ///   fields are released. A reader does not observe the local default fee
@@ -246,10 +249,17 @@ struct StoreState {
     ///   holds that field's `durable`, and cleared otherwise. A parse error
     ///   or a zero default fee recipient returns before any of these changes.
     /// * `set_enabled` does not take `save_lock` and does not change this
-    ///   overlay. Non-durable [`ValidatorStore::update_config`] and
-    ///   [`ValidatorStore::apply_default_update`] do not take `save_lock` and
+    ///   overlay. Non-durable [`ValidatorStore::update_config`],
+    ///   [`ValidatorStore::apply_default_update`] and
+    ///   [`ValidatorStore::set_default_graffiti`] do not take `save_lock` and
     ///   do not write the file. Each holds the state write guard across its
     ///   ownership change and its value write.
+    /// * Memory-only [`ValidatorStore::add_validator`] and
+    ///   [`ValidatorStore::remove_validator`] (startup registration and tests)
+    ///   do not take `save_lock` either. `remove_validator` drops the row's
+    ///   overlay and generation. `add_validator` gives the pubkey a new
+    ///   generation, so an overlay of an earlier row of that pubkey is not
+    ///   used again, and the next claim replaces it.
     url_owned: HashMap<[u8; 48], UrlOwned>,
     /// Live `default_config` overlay. Disk snapshots write `durable`, never
     /// the remote value.
@@ -600,9 +610,14 @@ impl ValidatorStore {
 
     /// Write the defaults-tier graffiti. Same field as [`Self::apply_default_update`].
     ///
-    /// [`Self::save_config`] persists this value over `[defaults].graffiti`.
+    /// Like that update, it ends proposer-URL ownership of the default
+    /// graffiti under the same state write, also when the bytes equal the
+    /// remote value. [`Self::save_config`] persists this value over
+    /// `[defaults].graffiti`.
     pub fn set_default_graffiti(&self, graffiti: [u8; 32]) {
-        self.state.write().defaults.graffiti = Some(graffiti);
+        let mut state = self.state.write();
+        state.remote_defaults.graffiti = None;
+        state.defaults.graffiti = Some(graffiti);
     }
 
     #[tracing::instrument(name = "validator_store.list_enabled_pubkeys", skip_all)]
@@ -1200,6 +1215,8 @@ impl ValidatorStore {
 
     /// Apply one successful proposer-config document.
     ///
+    /// A document without `proposer_config` gives no rows and no omitted
+    /// pubkeys, so only the defaults change, still in one state write.
     /// Holds `save_lock` and then one state write for the rows, the omitted
     /// pubkeys, and the defaults. Rows are claimed before defaults are
     /// released, so a reader does not observe the local default fee for a
@@ -6292,6 +6309,27 @@ builder_boost_factor = 175
         assert!(state.remote_defaults.gas_limit.is_some());
     }
 
+    /// After the setter ends remote graffiti ownership, a reload takes the
+    /// file's graffiti. The remote graffiti does not come back.
+    #[test]
+    fn a_reload_after_set_default_graffiti_takes_the_file_graffiti() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validators.toml");
+        std::fs::write(&path, fee_defaults(test_fee_recipient(1))).unwrap();
+        let store = ValidatorStore::load_from_config(&path).unwrap();
+        store
+            .apply_remote_defaults(DefaultUpdate {
+                graffiti: Some(Some([0x11u8; 32])),
+                ..DefaultUpdate::default()
+            })
+            .unwrap();
+        store.set_default_graffiti([0x22u8; 32]);
+        store.reload_config().unwrap();
+        let state = store.state.read();
+        assert_eq!(state.defaults.graffiti, None);
+        assert!(state.remote_defaults.graffiti.is_none());
+    }
+
     /// A hand edit of an owned field wins, per field. An edited value, a
     /// deleted line, and a line set to the URL value each become file-owned.
     /// The fields the file left alone stay URL-owned.
@@ -6930,6 +6968,24 @@ builder_boost_factor = 175
         assert_eq!(store.state.read().defaults.graffiti, None);
     }
 
+    /// The setter ends remote graffiti ownership, also when it writes the
+    /// remote bytes. A later release then leaves the setter's value.
+    #[test]
+    fn set_default_graffiti_ends_remote_graffiti_ownership() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let graffiti = [0x11u8; 32];
+        store
+            .apply_remote_defaults(DefaultUpdate {
+                graffiti: Some(Some(graffiti)),
+                ..DefaultUpdate::default()
+            })
+            .unwrap();
+        store.set_default_graffiti(graffiti);
+        assert!(store.state.read().remote_defaults.graffiti.is_none());
+        store.release_remote_defaults(RemoteDefaultRelease::all());
+        assert_eq!(store.state.read().defaults.graffiti, Some(graffiti));
+    }
+
     #[test]
     fn omitted_names_only_unset_default_fields() {
         let partial = RemoteDefaultRelease::omitted(&DefaultUpdate {
@@ -7015,6 +7071,74 @@ builder_boost_factor = 175
         assert_eq!(DOCUMENT_FEE.with(|slot| slot.get()), Some(row_fee));
         assert_eq!(store.effective_fee_recipient(&pk), row_fee);
         assert_eq!(store.default_fee_recipient(), local);
+    }
+
+    thread_local! {
+        static DOCUMENT_DEFAULTS: std::cell::Cell<Option<([u8; 20], u64)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn record_document_defaults(state: &super::StoreState) {
+        let defaults = (state.defaults.fee_recipient, state.defaults.gas_limit);
+        DOCUMENT_DEFAULTS.with(|slot| slot.set(Some(defaults)));
+    }
+
+    /// A document with no rows sets one default and releases an omitted
+    /// owned default in the same state write.
+    #[test]
+    fn a_default_only_document_applies_and_releases_defaults_in_one_write() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store
+            .apply_remote_defaults(DefaultUpdate {
+                fee_recipient: Some(test_fee_recipient(2)),
+                gas_limit: Some(40_000_000),
+                graffiti: None,
+            })
+            .unwrap();
+
+        DOCUMENT_DEFAULTS.with(|slot| slot.set(None));
+        super::DOCUMENT_HOOK.with(|slot| slot.set(Some(record_document_defaults)));
+        store
+            .apply_remote_document(
+                Vec::new(),
+                Vec::new(),
+                Some(DefaultUpdate {
+                    fee_recipient: Some(test_fee_recipient(3)),
+                    ..DefaultUpdate::default()
+                }),
+            )
+            .unwrap();
+        super::DOCUMENT_HOOK.with(|slot| slot.set(None));
+
+        assert_eq!(
+            DOCUMENT_DEFAULTS.with(|slot| slot.get()),
+            Some((test_fee_recipient(3), 30_000_000))
+        );
+        assert!(store.state.read().remote_defaults.gas_limit.is_none());
+    }
+
+    /// A rejected default gas limit returns before the write, so the URL
+    /// keeps every default it owns.
+    #[test]
+    fn a_rejected_default_only_document_keeps_owned_defaults() {
+        let store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        let graffiti = [0x11u8; 32];
+        store
+            .apply_remote_defaults(DefaultUpdate {
+                graffiti: Some(Some(graffiti)),
+                ..DefaultUpdate::default()
+            })
+            .unwrap();
+        let huge = (i64::MAX as u64).saturating_add(1);
+        let result = store.apply_remote_document(
+            Vec::new(),
+            Vec::new(),
+            Some(DefaultUpdate { gas_limit: Some(huge), ..DefaultUpdate::default() }),
+        );
+        assert!(matches!(result, Err(ValidatorStoreError::Config(_))), "{result:?}");
+        assert_eq!(store.state.read().defaults.graffiti, Some(graffiti));
+        assert!(store.state.read().remote_defaults.graffiti.is_some());
+        assert_eq!(store.default_gas_limit(), 30_000_000);
     }
 
     /// Re-insert bumps generation and leaves the overlay while live still
