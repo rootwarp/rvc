@@ -35,7 +35,7 @@ use observability::logging::RedactedUrl;
 use crate::sync_status::BnSyncStatus;
 
 use crate::admission::{
-    classify_identity, AdmissionStamp, ChainIdentity, IdentityClass, IdentityField,
+    classify_identity, AdmissionStamp, ChainIdentity, IdentityClass, IdentityField, LinkWatch,
 };
 use crate::block_sends::BlockSends;
 use crate::broadcast::BroadcastResult;
@@ -45,7 +45,7 @@ use crate::health::{new_shared_health_trackers, BnHealthTracker, SharedHealthTra
 use crate::sse::{self, SseConfig, SseEvent};
 use crate::sync_status::{
     check_all_sync_statuses_publishing, new_shared_sync_statuses, start_sync_monitor_publishing,
-    AfterSyncPoll, BnSyncDetail, SharedSyncStatuses,
+    AfterSyncPoll, BetweenSyncPolls, BnSyncDetail, SharedSyncStatuses,
 };
 use crate::traits::{
     AttestationApi, BeaconNodeClient, BlockProducer, BnHealthScore, BnManagerConfig,
@@ -547,6 +547,11 @@ pub struct BnManager {
     revocation_generation: Arc<AtomicU64>,
     /// Held around each `revocation_generation` bump; see [`RevocationCommit`].
     revocation_commit: Arc<RevocationCommit>,
+    /// Consecutive re-check passes of each node with no identity evidence.
+    unverified_passes: Arc<Vec<AtomicU64>>,
+    /// Link losses after the last identity evidence. Such a node serves no
+    /// duty until a probe gives evidence again.
+    link: LinkWatch,
     /// Boot-agreed slot length in milliseconds. Zero until agreement completes.
     slot_duration_ms: AtomicU64,
     /// Identity from the beacon nodes that completed spec and genesis.
@@ -574,6 +579,19 @@ pub struct BnManager {
     /// Fires after each sync-monitor admission re-check.
     #[cfg(any(test, feature = "test-utils"))]
     sync_polled: Arc<tokio::sync::Notify>,
+    /// Counts the waits and the probe rounds of the reconnect prober.
+    #[cfg(test)]
+    prober_counts: Arc<ProberCounts>,
+}
+
+/// Test view of `AdmissionWatch::probe_reconnects_until`.
+#[cfg(test)]
+#[derive(Default)]
+struct ProberCounts {
+    /// The paused-clock instant of the last wait for the next tick.
+    waited_at: Mutex<Option<tokio::time::Instant>>,
+    /// Each round that probed at least one node.
+    rounds: std::sync::atomic::AtomicUsize,
 }
 
 /// Apply health-tracker updates. Each call takes the write lock once. A call
@@ -893,6 +911,8 @@ impl BnManager {
         let admission_generation =
             Arc::new((0..clients.len()).map(|_| AtomicU64::new(0)).collect());
         let admission_gate = Arc::new((0..clients.len()).map(|_| Mutex::new(())).collect());
+        let unverified_passes = Arc::new((0..clients.len()).map(|_| AtomicU64::new(0)).collect());
+        let link = LinkWatch::new(&clients);
         let subscription_attempts =
             Arc::new(tokio::sync::Semaphore::new(SUBSCRIPTION_ATTEMPTS_IN_FLIGHT));
         Ok(Self {
@@ -912,6 +932,8 @@ impl BnManager {
             admission_gate,
             revocation_generation: Arc::new(AtomicU64::new(0)),
             revocation_commit: Arc::new(RevocationCommit::default()),
+            unverified_passes,
+            link,
             slot_duration_ms: AtomicU64::new(0),
             chain_identity: Arc::new(tokio::sync::RwLock::new(None)),
             halt_when_empty: AtomicBool::new(true),
@@ -928,6 +950,8 @@ impl BnManager {
             attempts_past_fence: Arc::new(tokio::sync::watch::Sender::new(0)),
             #[cfg(any(test, feature = "test-utils"))]
             sync_polled: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            prober_counts: Arc::default(),
         })
     }
 
@@ -1130,7 +1154,10 @@ impl BnManager {
     /// Starts a background task that periodically polls sync status.
     ///
     /// Uses the default interval of one epoch (~384 seconds) if `interval` is None.
-    /// Each poll refreshes `rvc_bn_health_tier` (DSR-2.2).
+    /// Each poll refreshes `rvc_bn_health_tier` (DSR-2.2). Between two polls,
+    /// the task probes the identity of each node with a link loss or an ended
+    /// event stream after its last identity evidence (see
+    /// `AdmissionWatch::probe_reconnects_until`).
     pub fn start_sync_monitor(
         &self,
         interval: Option<Duration>,
@@ -1138,6 +1165,12 @@ impl BnManager {
     ) -> tokio::task::JoinHandle<()> {
         let interval = interval.unwrap_or(DEFAULT_SYNC_CHECK_INTERVAL);
         let watch = self.admission_watch();
+        let prober = watch.clone();
+        let between_polls: BetweenSyncPolls = Arc::new(move |next_poll| {
+            let prober = prober.clone();
+            Box::pin(async move { prober.probe_reconnects_until(next_poll).await })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        });
         #[cfg(any(test, feature = "test-utils"))]
         let sync_polled = Arc::clone(&self.sync_polled);
         let after_poll: AfterSyncPoll = Arc::new(move || {
@@ -1157,6 +1190,7 @@ impl BnManager {
             interval,
             shutdown,
             Some(after_poll),
+            Some(between_polls),
             false,
         )
     }
@@ -1170,7 +1204,9 @@ impl BnManager {
     /// Starts SSE event subscription on admitted beacon nodes.
     ///
     /// An unadmitted node is not connected, so its head and reorg events are
-    /// not delivered. Once it is admitted, a later pass may connect.
+    /// not delivered. Once it is admitted, a later pass may connect. A node
+    /// with a link loss after its last identity evidence is not connected
+    /// either, until the sync monitor probes its identity again.
     /// The returned `JoinHandle` runs the SSE loop in a background task.
     /// Send `true` on `shutdown` to stop the subscription.
     pub fn start_sse<F>(
@@ -1189,9 +1225,10 @@ impl BnManager {
             .collect();
         let admitted = Arc::clone(&self.admitted);
         let generations = Arc::clone(&self.admission_generation);
+        let link = self.link.clone();
         // detached: SSE subscription; bootstrap registers the JoinHandle.
         tokio::spawn(async move {
-            sse::subscribe_events_admitted(configs, admitted, generations, callback, shutdown)
+            sse::subscribe_events_linked(configs, admitted, generations, link, callback, shutdown)
                 .await;
         })
     }
@@ -1216,6 +1253,12 @@ impl BnManager {
     /// `true` when boot or a later re-check admitted this beacon node.
     fn is_admitted(&self, index: usize) -> bool {
         self.admitted.get(index).is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// `true` when the node is admitted and had no link loss after its last
+    /// identity evidence. Duty selection uses only such nodes.
+    fn serves_duties(&self, index: usize) -> bool {
+        self.is_admitted(index) && self.link.verified(index)
     }
 
     fn any_admitted(&self) -> bool {
@@ -1309,10 +1352,14 @@ impl BnManager {
             admission_gate: Arc::clone(&self.admission_gate),
             revocation_generation: Arc::clone(&self.revocation_generation),
             revocation_commit: Arc::clone(&self.revocation_commit),
+            unverified_passes: Arc::clone(&self.unverified_passes),
+            link: self.link.clone(),
             chain_identity: Arc::clone(&self.chain_identity),
             tier_thresholds: self.tier_thresholds.clone(),
             halt_when_empty: self.halt_when_empty.load(Ordering::Acquire),
             metric_pool: self.metric_pool,
+            #[cfg(test)]
+            prober_counts: Arc::clone(&self.prober_counts),
         }
     }
 
@@ -1351,7 +1398,7 @@ impl BnManager {
     /// is true.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn testing_fallback_would_select(&self, index: usize) -> bool {
-        if !self.is_admitted(index) {
+        if !self.serves_duties(index) {
             return false;
         }
         let role_ok =
@@ -1410,7 +1457,7 @@ impl BnManager {
     /// Does not fall back to an unadmitted node. An empty result fails closed.
     fn role_matching_indices(&self, role: BnRole) -> Vec<usize> {
         let matched: Vec<usize> = (0..self.clients.len())
-            .filter(|&i| self.is_admitted(i) && BnRole::matches(&self.roles[i], role))
+            .filter(|&i| self.serves_duties(i) && BnRole::matches(&self.roles[i], role))
             .collect();
         if !matched.is_empty() {
             return matched;
@@ -1420,13 +1467,13 @@ impl BnManager {
             "no admitted BNs assigned for role, falling back to admitted all-role BNs"
         );
         (0..self.clients.len())
-            .filter(|&i| self.is_admitted(i) && self.roles[i].contains(&BnRole::All))
+            .filter(|&i| self.serves_duties(i) && self.roles[i].contains(&BnRole::All))
             .collect()
     }
 
     /// Every admitted beacon node, whatever its role.
     fn admitted_indices(&self) -> Vec<usize> {
-        (0..self.clients.len()).filter(|&index| self.is_admitted(index)).collect()
+        (0..self.clients.len()).filter(|&index| self.serves_duties(index)).collect()
     }
 
     /// Returns indices of BNs matching the given role and meeting the minimum health tier,
@@ -1520,7 +1567,7 @@ impl BnManager {
             return role_indices;
         }
         warn!("no admitted BNs with All role either, falling back to all admitted BNs");
-        (0..self.clients.len()).filter(|&i| self.is_admitted(i)).collect()
+        (0..self.clients.len()).filter(|&i| self.serves_duties(i)).collect()
     }
 
     /// First-round indices for a produce duty.
@@ -4201,6 +4248,7 @@ impl BnManager {
     pub async fn admit_skipped_beacon(&self, index: usize) -> Result<(), BeaconError> {
         admit_client(
             &self.clients,
+            &self.link,
             &self.admitted,
             &self.admission_generation,
             &self.admission_gate,
@@ -4233,9 +4281,14 @@ impl BnManager {
         self.slot_duration_ms.store(identity.slot_duration_ms, Ordering::Release);
         *self.chain_identity.write().await = Some(identity.clone());
         for (index, client) in self.clients.iter().enumerate() {
+            let mark = self.link.mark(index);
             let spec = client.get_config_spec().await;
             let genesis = client.get_genesis().await;
-            match classify_identity(&spec, &genesis, &identity) {
+            let class = classify_identity(&spec, &genesis, &identity);
+            if class != IdentityClass::Transient {
+                self.link.record_evidence(index, mark);
+            }
+            match class {
                 IdentityClass::Match => {}
                 IdentityClass::Mismatch(field) => {
                     warn!(
@@ -4417,6 +4470,20 @@ fn grant_at(
 /// evidence, so the admission of that node does not change.
 const IDENTITY_RECHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Consecutive re-check passes without identity evidence before one warning.
+const UNVERIFIED_RECHECK_WARN_PASSES: u32 = 3;
+
+/// How often the sync monitor looks for a node with a new link loss between
+/// two polls.
+const RECONNECT_PROBE_TICK: Duration = Duration::from_millis(250);
+
+/// First wait before a reconnect probe with no evidence runs again. Each
+/// further probe with no evidence doubles it, up to
+/// [`RECONNECT_PROBE_MAX_RETRY`].
+const RECONNECT_PROBE_FIRST_RETRY: Duration = Duration::from_secs(1);
+
+const RECONNECT_PROBE_MAX_RETRY: Duration = Duration::from_secs(16);
+
 #[derive(Clone)]
 struct AdmissionWatch {
     clients: Vec<BeaconClient>,
@@ -4426,10 +4493,14 @@ struct AdmissionWatch {
     admission_gate: Arc<Vec<Mutex<()>>>,
     revocation_generation: Arc<AtomicU64>,
     revocation_commit: Arc<RevocationCommit>,
+    unverified_passes: Arc<Vec<AtomicU64>>,
+    link: LinkWatch,
     chain_identity: Arc<tokio::sync::RwLock<Option<ChainIdentity>>>,
     tier_thresholds: TierThresholds,
     halt_when_empty: bool,
     metric_pool: &'static str,
+    #[cfg(test)]
+    prober_counts: Arc<ProberCounts>,
 }
 
 impl AdmissionWatch {
@@ -4438,6 +4509,24 @@ impl AdmissionWatch {
     }
 
     async fn recheck_node(&self, index: usize, client: &BeaconClient, identity: &ChainIdentity) {
+        let class = self.probe_identity(index, client, identity).await;
+        if class == IdentityClass::Transient {
+            warn!(
+                bn_index = index,
+                "beacon node identity re-check had no evidence; admission unchanged"
+            );
+        }
+        self.record_evidence(index, client, class != IdentityClass::Transient);
+    }
+
+    /// Reads spec and genesis of one node, and grants or revokes on evidence.
+    async fn probe_identity(
+        &self,
+        index: usize,
+        client: &BeaconClient,
+        identity: &ChainIdentity,
+    ) -> IdentityClass {
+        let mark = self.link.mark(index);
         let observed = self
             .admission_generation
             .get(index)
@@ -4447,7 +4536,11 @@ impl AdmissionWatch {
             bounded_identity_read(client.get_config_spec()),
             bounded_identity_read(client.get_genesis()),
         );
-        match classify_identity(&spec, &genesis, identity) {
+        let class = classify_identity(&spec, &genesis, identity);
+        if class != IdentityClass::Transient {
+            self.link.record_evidence(index, mark);
+        }
+        match class {
             IdentityClass::Match => {
                 grant_at(
                     &self.admitted,
@@ -4468,12 +4561,142 @@ impl AdmissionWatch {
                     index,
                 );
             }
-            IdentityClass::Transient => {
-                warn!(
+            IdentityClass::Transient => {}
+        }
+        class
+    }
+
+    /// Sets the unverified-pass gauge of one node. An unverified pass adds
+    /// one, and the pass that reaches [`UNVERIFIED_RECHECK_WARN_PASSES`]
+    /// logs one warning. Evidence sets the count to zero.
+    fn record_evidence(&self, index: usize, client: &BeaconClient, verified: bool) {
+        let Some(count) = self.unverified_passes.get(index) else {
+            return;
+        };
+        let passes = if verified {
+            count.store(0, Ordering::Release);
+            0
+        } else {
+            count.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        };
+        let endpoint = crate::metrics::endpoint_label(client.endpoint());
+        crate::metrics::RVC_BN_IDENTITY_UNVERIFIED_PASSES
+            .with_label_values(&[endpoint.as_str(), self.metric_pool])
+            .set(i64::try_from(passes).unwrap_or(i64::MAX));
+        if passes == u64::from(UNVERIFIED_RECHECK_WARN_PASSES) {
+            warn!(
+                bn_index = index,
+                endpoint = %RedactedUrl(client.endpoint()),
+                passes,
+                "beacon node identity not verified for consecutive re-check passes; \
+                 admission unchanged; check that the node still follows this chain"
+            );
+        }
+    }
+
+    /// Probes the identity of each node with a link loss or a probe request
+    /// after its last identity evidence, until `deadline`.
+    ///
+    /// A node with a link loss serves no duty and gets no event stream until
+    /// a probe gives evidence. A node with only a probe request (its event
+    /// stream ended) keeps serving. A match lets the node serve again, and a
+    /// mismatch revokes it. A probe with no evidence runs again after a
+    /// backoff, and it does not count as a re-check pass.
+    async fn probe_reconnects_until(&self, deadline: tokio::time::Instant) {
+        let nodes = self.clients.len();
+        let mut retry = vec![RECONNECT_PROBE_FIRST_RETRY; nodes];
+        let mut not_before = vec![tokio::time::Instant::now(); nodes];
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let due: Vec<usize> = (0..nodes)
+                .filter(|&index| self.link.probe_due(index) && not_before[index] <= now)
+                .collect();
+            if !due.is_empty() {
+                let identity = self.chain_identity.read().await.clone();
+                if let Some(identity) = &identity {
+                    let had_admitted = self.any_admitted();
+                    let probes = due.iter().map(|&index| self.probe_reconnected(index, identity));
+                    // A probe cut at the deadline gives no evidence and
+                    // changes no admission. The next poll re-checks the node.
+                    let probed =
+                        tokio::time::timeout_at(deadline, futures::future::join_all(probes)).await;
+                    self.publish_probed(&due, had_admitted).await;
+                    if probed.is_err() {
+                        return;
+                    }
+                }
+                for &index in &due {
+                    if !self.link.probe_due(index) {
+                        retry[index] = RECONNECT_PROBE_FIRST_RETRY;
+                    } else {
+                        not_before[index] = tokio::time::Instant::now() + retry[index];
+                        retry[index] = (retry[index] * 2).min(RECONNECT_PROBE_MAX_RETRY);
+                    }
+                }
+                #[cfg(test)]
+                self.prober_counts.rounds.fetch_add(1, Ordering::SeqCst);
+            }
+            #[cfg(test)]
+            {
+                *self.prober_counts.waited_at.lock().expect("prober counts") =
+                    Some(tokio::time::Instant::now());
+            }
+            let tick = tokio::time::Instant::now() + RECONNECT_PROBE_TICK;
+            tokio::time::sleep_until(tick.min(deadline)).await;
+        }
+    }
+
+    async fn probe_reconnected(&self, index: usize, identity: &ChainIdentity) {
+        let Some(client) = self.clients.get(index) else {
+            return;
+        };
+        debug!(bn_index = index, "beacon node link lost or stream ended; probing its identity");
+        let class = self.probe_identity(index, client, identity).await;
+        match class {
+            IdentityClass::Match => {
+                info!(
                     bn_index = index,
-                    "beacon node identity re-check had no evidence; admission unchanged"
+                    "beacon node identity verified after a link loss or stream end"
                 );
             }
+            IdentityClass::Mismatch(_) => {}
+            IdentityClass::Transient => {
+                debug!(bn_index = index, "beacon node identity probe had no evidence; retrying");
+            }
+        }
+        if class != IdentityClass::Transient {
+            self.record_evidence(index, client, true);
+        }
+    }
+
+    /// Publishes the admission of each probed node. The round did not poll
+    /// the sync status, so it logs no "BN is synced" line. When the round
+    /// revoked the last admitted node, logs the same line as the re-check
+    /// pass.
+    async fn publish_probed(&self, probed: &[usize], had_admitted: bool) {
+        let snapshot = self.sync_statuses.read().await.clone();
+        for &index in probed {
+            if let Some(detail) = snapshot.get(index) {
+                publish_admission(self, index, self.is_admitted(index), detail, false);
+            }
+        }
+        if had_admitted && !self.any_admitted() {
+            self.log_no_admitted_node();
+        }
+    }
+
+    fn any_admitted(&self) -> bool {
+        self.admitted.iter().any(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn log_no_admitted_node(&self) {
+        if self.halt_when_empty {
+            error!("no admitted beacon node; duties halted");
+        } else {
+            warn!("no admitted proposer node; block production uses the main pool");
         }
     }
 
@@ -4498,14 +4721,10 @@ impl AdmissionWatch {
         for (index, detail) in snapshot.iter().enumerate() {
             let admitted = self.is_admitted(index);
             any_admitted |= admitted;
-            publish_admission(self, index, admitted, detail);
+            publish_admission(self, index, admitted, detail, true);
         }
         if identity.is_some() && !any_admitted {
-            if self.halt_when_empty {
-                error!("no admitted beacon node; duties halted");
-            } else {
-                warn!("no admitted proposer node; block production uses the main pool");
-            }
+            self.log_no_admitted_node();
         }
     }
 }
@@ -4536,7 +4755,16 @@ fn log_runtime_mismatch(index: usize, field: IdentityField) {
     }
 }
 
-fn publish_admission(watch: &AdmissionWatch, index: usize, admitted: bool, detail: &BnSyncDetail) {
+/// Sets `rvc_bn_admitted` and the health tier of one node. `polled` is true
+/// when `detail` comes from the sync poll of this pass; only then is a
+/// synced node logged.
+fn publish_admission(
+    watch: &AdmissionWatch,
+    index: usize,
+    admitted: bool,
+    detail: &BnSyncDetail,
+    polled: bool,
+) {
     let Some(client) = watch.clients.get(index) else {
         return;
     };
@@ -4549,7 +4777,7 @@ fn publish_admission(watch: &AdmissionWatch, index: usize, admitted: bool, detai
             .remove_label_values(&[endpoint.as_str(), watch.metric_pool]);
         return;
     }
-    if matches!(detail.status, BnSyncStatus::Synced) {
+    if polled && matches!(detail.status, BnSyncStatus::Synced) {
         info!(bn_index = index, endpoint = %RedactedUrl(client.endpoint()), "BN is synced");
     }
     let tier = detail.tier(&watch.tier_thresholds);
@@ -4561,6 +4789,7 @@ fn publish_admission(watch: &AdmissionWatch, index: usize, admitted: bool, detai
 #[allow(clippy::too_many_arguments)]
 async fn admit_client(
     clients: &[BeaconClient],
+    link: &LinkWatch,
     admitted: &[AtomicBool],
     generations: &[AtomicU64],
     gates: &[Mutex<()>],
@@ -4578,11 +4807,16 @@ async fn admit_client(
         identity.read().await.clone().ok_or_else(|| {
             BeaconError::HttpError("beacon chain identity is not established".into())
         })?;
+    let mark = link.mark(index);
     // Read both sides before any error returns, so that a read or parse
     // error on one field cannot hide a definite mismatch on another field.
     let spec = client.get_config_spec().await;
     let genesis = client.get_genesis().await;
-    match classify_identity(&spec, &genesis, &agreed) {
+    let class = classify_identity(&spec, &genesis, &agreed);
+    if class != IdentityClass::Transient {
+        link.record_evidence(index, mark);
+    }
+    match class {
         IdentityClass::Match => {}
         IdentityClass::Mismatch(field) => {
             revoke_at(admitted, generations, gates, revocation, commit, index);
@@ -13831,6 +14065,426 @@ mod tests {
         let liveness =
             manager.post_validator_liveness(1, &["1".to_string()]).await.expect_err("liveness");
         assert!(matches!(liveness, BeaconError::NoAdmittedNode), "{liveness}");
+    }
+
+    fn unverified_passes(server: &wiremock::MockServer) -> Option<i64> {
+        let endpoint = crate::metrics::endpoint_label(&server.uri());
+        gauge_series_for("rvc_bn_identity_unverified_passes", &endpoint)
+            .into_iter()
+            .find(|(pool, _)| pool == crate::metrics::METRIC_POOL_MAIN)
+            .map(|(_, value)| value)
+    }
+
+    fn unverified_warnings(lines: &[&str]) -> usize {
+        lines
+            .iter()
+            .filter(|line| line.contains("identity not verified for consecutive re-check passes"))
+            .count()
+    }
+
+    async fn mount_unavailable_spec(server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/config/spec"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/beacon/genesis"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(identity_genesis(
+                "1606824023",
+                "0xabc",
+                "0x00000000",
+            )))
+            .mount(server)
+            .await;
+        mount_synced(server).await;
+    }
+
+    /// Each re-check pass without identity evidence raises the gauge by one.
+    /// The pass that reaches [`UNVERIFIED_RECHECK_WARN_PASSES`] logs one
+    /// warning, and later passes do not log it again. A verified pass sets
+    /// the gauge to zero.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn unverified_recheck_passes_raise_the_gauge_and_warn_once() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        mount_unavailable_spec(&server).await;
+        for pass in 1..UNVERIFIED_RECHECK_WARN_PASSES {
+            manager.check_sync_status().await;
+            assert_eq!(unverified_passes(&server), Some(i64::from(pass)));
+        }
+        logs_assert(|lines| match unverified_warnings(lines) {
+            0 => Ok(()),
+            n => Err(format!("no warning before the threshold, got {n}")),
+        });
+        manager.check_sync_status().await;
+        manager.check_sync_status().await;
+        assert_eq!(unverified_passes(&server), Some(i64::from(UNVERIFIED_RECHECK_WARN_PASSES) + 1));
+        logs_assert(|lines| match unverified_warnings(lines) {
+            1 => Ok(()),
+            n => Err(format!("one warning at the threshold, got {n}")),
+        });
+        assert!(manager.is_admitted(0), "unverified passes do not revoke");
+
+        swap_identity(&server, "12000", "0xabc", "0x00000000").await;
+        manager.check_sync_status().await;
+        assert_eq!(unverified_passes(&server), Some(0), "a verified pass resets the gauge");
+    }
+
+    const HEAD_HEADER: &str = "/eth/v1/beacon/headers/head";
+
+    async fn header_reaches_node(manager: &BnManager, server: &wiremock::MockServer) -> bool {
+        let before = path_hits(server, HEAD_HEADER).await;
+        let _ = manager.get_block_header("head").await;
+        path_hits(server, HEAD_HEADER).await > before
+    }
+
+    /// A link loss leaves an admitted node out of duty selection, and the
+    /// node stays admitted. The next identity match lets it serve again.
+    #[tokio::test]
+    async fn a_link_loss_holds_the_node_out_of_duties_until_its_identity_matches() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        assert!(header_reaches_node(&manager, &server).await);
+
+        manager.clients[0].note_link_lost();
+        let err = manager.get_block_header("head").await.expect_err("held out");
+        assert!(matches!(err, BeaconError::NoEligibleBn { .. }), "{err}");
+        assert!(!header_reaches_node(&manager, &server).await);
+        assert!(manager.is_admitted(0), "a link loss is not a revocation");
+
+        manager.check_sync_status().await;
+        assert!(header_reaches_node(&manager, &server).await, "a matching pass verifies");
+    }
+
+    /// Drives `fut` and yields between polls. The runtime is never idle, so
+    /// the paused clock does not move while a mock node answers. The wall
+    /// clock is only a hang guard: a passing run never waits for it.
+    async fn busy<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let hang_guard = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut fut => return out,
+                () = tokio::task::yield_now() => {}
+            }
+            assert!(std::time::Instant::now() < hang_guard, "hang guard");
+        }
+    }
+
+    /// Yields until `holds` is true, without moving the paused clock.
+    /// `false` after 20 s of wall clock (a hang guard).
+    async fn yields_until(mut holds: impl FnMut() -> bool) -> bool {
+        let hang_guard = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < hang_guard {
+            if holds() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        holds()
+    }
+
+    fn prober_waited_at(manager: &BnManager) -> Option<tokio::time::Instant> {
+        *manager.prober_counts.waited_at.lock().expect("prober counts")
+    }
+
+    fn prober_rounds(manager: &BnManager) -> usize {
+        manager.prober_counts.rounds.load(Ordering::SeqCst)
+    }
+
+    /// Boots `server`, starts the sync monitor with a one-hour poll, and
+    /// returns when its prober waits for the first tick.
+    async fn monitored(
+        server: &wiremock::MockServer,
+    ) -> (BnManager, tokio::task::JoinHandle<()>, tokio::sync::watch::Sender<bool>) {
+        let manager = busy(boot_matching(std::slice::from_ref(server))).await;
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let monitor = manager.start_sync_monitor(Some(Duration::from_secs(3600)), shutdown_rx);
+        let waits = yields_until(|| prober_waited_at(&manager) == Some(started)).await;
+        assert!(waits, "the prober waits at the start");
+        (manager, monitor, shutdown)
+    }
+
+    /// Moves the paused clock by `after` and returns the number of probe
+    /// rounds when the prober waits at the new instant. The prober records
+    /// that wait after any round of that instant, and a wait of an earlier
+    /// instant does not match.
+    async fn advance_prober(manager: &BnManager, after: Duration) -> usize {
+        let target = tokio::time::Instant::now() + after;
+        tokio::time::advance(after).await;
+        let waits = yields_until(|| prober_waited_at(manager) == Some(target)).await;
+        assert!(waits, "the prober waits at the new instant");
+        prober_rounds(manager)
+    }
+
+    fn synced_lines(lines: &[&str]) -> usize {
+        lines.iter().filter(|line| line.contains("BN is synced")).count()
+    }
+
+    /// A link loss starts an identity probe one tick later, not at the next
+    /// epoch poll. A match lets the node serve duties again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reconnect_probes_identity_before_the_next_poll_and_restores_duties() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        let polls = busy(path_hits(&server, "/eth/v1/node/syncing")).await;
+        let specs = busy(path_hits(&server, "/eth/v1/config/spec")).await;
+
+        manager.clients[0].note_link_lost();
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "held out before the probe");
+        assert_eq!(prober_rounds(&manager), 0, "no probe before the tick");
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            1,
+            "a probe one tick later"
+        );
+        assert!(busy(path_hits(&server, "/eth/v1/config/spec")).await > specs, "spec was read");
+        assert_eq!(busy(path_hits(&server, "/eth/v1/node/syncing")).await, polls, "no epoch poll");
+        assert!(busy(header_reaches_node(&manager, &server)).await, "a match restores duties");
+    }
+
+    /// A node that comes back on another chain is revoked by the probe, and
+    /// it does not serve a duty in between. When it was the last admitted
+    /// node, the probe publishes the revocation and logs the halt at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn a_reconnect_probe_revokes_a_node_that_came_back_on_another_chain() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        let label = crate::metrics::endpoint_label(&server.uri());
+        let admitted_gauge = || {
+            metrics::definitions::RVC_BN_ADMITTED
+                .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_MAIN])
+                .get()
+        };
+        assert_eq!(admitted_gauge(), 1);
+        busy(swap_identity(&server, "12000", "0xdef", "0x00000000")).await;
+
+        manager.clients[0].note_link_lost();
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "held out before the probe");
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            1,
+            "a probe one tick later"
+        );
+        assert!(!manager.is_admitted(0), "the probe revokes on a mismatch");
+        assert!(!busy(header_reaches_node(&manager, &server)).await);
+        assert_eq!(admitted_gauge(), 0, "the probe publishes the revocation");
+        assert!(logs_contain("no admitted beacon node; duties halted"));
+    }
+
+    /// A probe with no identity evidence keeps the node out of duties and
+    /// keeps its admission. It is not a re-check pass: no gauge step and no
+    /// re-check warning. The probe runs again after the backoff, and a match
+    /// restores duties.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn a_reconnect_probe_without_evidence_keeps_the_node_out_and_retries() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        busy(mount_unavailable_spec(&server)).await;
+
+        manager.clients[0].note_link_lost();
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            1,
+            "a probe one tick later"
+        );
+        assert!(manager.is_admitted(0), "no evidence does not revoke");
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "no evidence keeps it out");
+        assert_eq!(unverified_passes(&server), Some(0), "a probe is not a re-check pass");
+        assert!(!logs_contain("re-check had no evidence"), "a probe is not a re-check pass");
+
+        busy(swap_identity(&server, "12000", "0xabc", "0x00000000")).await;
+        let before_backoff = RECONNECT_PROBE_FIRST_RETRY - RECONNECT_PROBE_TICK;
+        assert_eq!(
+            advance_prober(&manager, before_backoff).await,
+            1,
+            "no probe before the backoff"
+        );
+        assert_eq!(advance_prober(&manager, RECONNECT_PROBE_TICK).await, 2, "a probe after it");
+        assert!(
+            busy(header_reaches_node(&manager, &server)).await,
+            "a later match restores duties"
+        );
+        logs_assert(|lines| match synced_lines(lines) {
+            1 => Ok(()),
+            n => Err(format!("only the sync poll says that the node is synced, got {n}")),
+        });
+    }
+
+    /// A probe round that is still waiting for a node at the next poll ends
+    /// there, before the identity read times out.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reconnect_probe_round_ends_at_the_next_poll() {
+        let spec = identity_spec("12000", "32");
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        let held = GatedNode::start(
+            vec![
+                ("/eth/v1/config/spec", 200, spec),
+                ("/eth/v1/beacon/genesis", 200, genesis),
+                ("/eth/v1/node/syncing", 200, SYNCED_SAMPLE.to_string()),
+            ],
+            true,
+        )
+        .await;
+        let manager =
+            BnManager::new(BnManagerConfig::new(vec![held.url.clone()])).expect("manager");
+        busy(manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc"))
+            .await
+            .expect("boot");
+        held.close();
+        let requests = *held.requests.borrow();
+        manager.clients[0].note_link_lost();
+
+        let next_poll = tokio::time::Instant::now() + Duration::from_secs(1);
+        let watch = manager.admission_watch();
+        let mut round = std::pin::pin!(watch.probe_reconnects_until(next_poll));
+        let mut finished = false;
+        let probing =
+            poll_busy(&mut round, &mut finished, |_| *held.requests.borrow() > requests).await;
+        assert!(probing && !finished, "the probe waits for the held node");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let ended = poll_busy(&mut round, &mut finished, |done| done).await;
+        assert!(ended, "the round ends at the next poll, not after the 5 s read bound");
+        assert!(!manager.link.verified(0), "a cut probe gives no evidence");
+    }
+
+    /// The node's end of the event stream of `start_sse` is not a link loss.
+    /// The node keeps serving duties, and the end requests an identity probe.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ended_event_stream_keeps_the_node_serving_and_requests_a_probe() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = busy(wiremock::MockServer::start()).await;
+        let manager = busy(boot_matching(std::slice::from_ref(&server))).await;
+        busy(
+            Mock::given(method("GET"))
+                .and(path("/eth/v1/events"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(b": keepalive\n\n".to_vec(), "text/event-stream"),
+                )
+                .mount(&server),
+        )
+        .await;
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let sse = manager.start_sse(|_event| {}, shutdown_rx);
+        let requested = yields_until(|| manager.link.probe_due(0)).await;
+        shutdown.send(true).expect("shutdown");
+        sse.abort();
+        assert!(requested, "the end of the stream requests a probe");
+        assert_eq!(manager.clients[0].link_losses(), 0, "the end is not a link loss");
+        assert!(busy(header_reaches_node(&manager, &server)).await, "the node keeps serving");
+        busy(manager.check_sync_status()).await;
+        assert!(!manager.link.probe_due(0), "a matching pass answers the request");
+    }
+
+    /// A probe request runs one tick later while the node keeps serving. A
+    /// match answers it, and the next tick does not probe again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_probe_request_probes_once_while_the_node_serves() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        let specs = busy(path_hits(&server, "/eth/v1/config/spec")).await;
+
+        manager.link.request_probe(0);
+        assert!(busy(header_reaches_node(&manager, &server)).await, "serves before the probe");
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            1,
+            "a probe one tick later"
+        );
+        assert!(busy(path_hits(&server, "/eth/v1/config/spec")).await > specs, "spec was read");
+        assert_eq!(advance_prober(&manager, RECONNECT_PROBE_TICK).await, 1, "a match answers it");
+        assert!(busy(header_reaches_node(&manager, &server)).await, "serves after the probe");
+    }
+
+    /// A probe request revokes a node that came back on another chain.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_probe_request_revokes_a_node_on_another_chain() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        busy(swap_identity(&server, "12000", "0xdef", "0x00000000")).await;
+
+        manager.link.request_probe(0);
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            1,
+            "a probe one tick later"
+        );
+        assert!(!manager.is_admitted(0), "the probe revokes on a mismatch");
+        assert!(!busy(header_reaches_node(&manager, &server)).await);
+    }
+
+    /// A probe request with no evidence keeps the node serving and admitted,
+    /// and the probe runs again after the backoff.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_probe_request_without_evidence_keeps_the_node_serving_and_retries() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        busy(mount_unavailable_spec(&server)).await;
+
+        manager.link.request_probe(0);
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            1,
+            "a probe one tick later"
+        );
+        assert!(manager.is_admitted(0), "no evidence does not revoke");
+        assert!(manager.link.verified(0), "no evidence keeps the node serving");
+        assert!(manager.link.probe_due(0), "no evidence keeps the request");
+        let before_backoff = RECONNECT_PROBE_FIRST_RETRY - RECONNECT_PROBE_TICK;
+        assert_eq!(
+            advance_prober(&manager, before_backoff).await,
+            1,
+            "no probe before the backoff"
+        );
+        assert_eq!(advance_prober(&manager, RECONNECT_PROBE_TICK).await, 2, "a probe after it");
+    }
+
+    /// A node admitted later by `admit_skipped_beacon` gets identity evidence
+    /// from that read, so a link loss before it does not hold it out.
+    #[tokio::test]
+    async fn admitting_a_skipped_node_records_identity_evidence() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        manager.clients[0].note_link_lost();
+        manager.admit_skipped_beacon(0).await.expect("matching identity");
+        assert!(header_reaches_node(&manager, &server).await, "the admission read is evidence");
+    }
+
+    /// The proposer-pool boot read is evidence too.
+    #[tokio::test]
+    async fn admitting_against_an_identity_records_identity_evidence() {
+        let server = wiremock::MockServer::start().await;
+        let main = boot_matching(std::slice::from_ref(&server)).await;
+        let identity = main.agreed_chain_identity().await.expect("identity");
+        let proposer = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("pool");
+        proposer.clients[0].note_link_lost();
+        assert_eq!(proposer.admit_against_identity(identity).await, 1);
+        assert!(header_reaches_node(&proposer, &server).await, "the boot read is evidence");
+    }
+
+    /// A parsed mismatch is evidence: the node is revoked and the gauge resets.
+    #[tokio::test]
+    async fn a_mismatch_resets_the_unverified_gauge() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        mount_unavailable_spec(&server).await;
+        manager.check_sync_status().await;
+        assert_eq!(unverified_passes(&server), Some(1));
+        swap_identity(&server, "12000", "0xdef", "0x00000000").await;
+        manager.check_sync_status().await;
+        assert!(!manager.is_admitted(0));
+        assert_eq!(unverified_passes(&server), Some(0));
     }
 
     #[tokio::test]

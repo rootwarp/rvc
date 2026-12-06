@@ -2,10 +2,12 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use beacon::{
-    hex_ids_equal, BeaconError, ConfigSpecResponse, ForkScheduleAgreement, GenesisResponse,
+    hex_ids_equal, BeaconClient, BeaconError, ConfigSpecResponse, ForkScheduleAgreement,
+    GenesisResponse,
 };
 use eth_types::ForkSchedule;
 
@@ -151,6 +153,101 @@ pub(crate) fn stamp_still_holds(
         && generations
             .get(stamp.index)
             .is_some_and(|generation| generation.load(Ordering::Acquire) == stamp.generation)
+}
+
+/// Link losses and probe requests of each beacon node, against the counts
+/// at its last identity evidence.
+///
+/// A link loss is a failed connect or send of the beacon client, or an event
+/// stream that broke with a transport error ([`BeaconClient::link_losses`]).
+/// A node with a loss after its last evidence may have restarted on another
+/// chain. Duty selection and the event stream leave it out until an identity
+/// probe gives evidence again.
+///
+/// An event stream that the node ended is an answer of the node, not a link
+/// loss. It requests a probe: the node keeps serving, and the probe revokes
+/// it on a mismatch.
+#[derive(Clone)]
+pub(crate) struct LinkWatch {
+    clients: Vec<BeaconClient>,
+    requests: Arc<Vec<AtomicU64>>,
+    evidence_at: Arc<Vec<LinkMarkCell>>,
+}
+
+/// The link losses and the probe requests of one node at one instant.
+#[derive(Clone, Copy)]
+pub(crate) struct LinkMark {
+    losses: u64,
+    requests: u64,
+}
+
+struct LinkMarkCell {
+    losses: AtomicU64,
+    requests: AtomicU64,
+}
+
+impl LinkWatch {
+    /// Each node starts with no loss and no probe request after evidence.
+    pub(crate) fn new(clients: &[BeaconClient]) -> Self {
+        let evidence_at = Arc::new(
+            clients
+                .iter()
+                .map(|client| LinkMarkCell {
+                    losses: AtomicU64::new(client.link_losses()),
+                    requests: AtomicU64::new(0),
+                })
+                .collect(),
+        );
+        let requests = Arc::new(clients.iter().map(|_| AtomicU64::new(0)).collect());
+        Self { clients: clients.to_vec(), requests, evidence_at }
+    }
+
+    /// The mark to give to [`Self::record_evidence`]. Read it before the
+    /// identity reads, so a loss or a request during the reads stays open.
+    pub(crate) fn mark(&self, index: usize) -> LinkMark {
+        LinkMark {
+            losses: self.clients.get(index).map_or(0, BeaconClient::link_losses),
+            requests: self.requests.get(index).map_or(0, |count| count.load(Ordering::Acquire)),
+        }
+    }
+
+    pub(crate) fn note_lost(&self, index: usize) {
+        if let Some(client) = self.clients.get(index) {
+            client.note_link_lost();
+        }
+    }
+
+    /// Asks for an identity probe of a node that keeps serving duties.
+    pub(crate) fn request_probe(&self, index: usize) {
+        if let Some(count) = self.requests.get(index) {
+            count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// `true` when the node had no link loss after its last identity evidence.
+    pub(crate) fn verified(&self, index: usize) -> bool {
+        self.evidence_at
+            .get(index)
+            .is_some_and(|at| self.mark(index).losses <= at.losses.load(Ordering::Acquire))
+    }
+
+    /// `true` when the node had a link loss or a probe request after its last
+    /// identity evidence.
+    pub(crate) fn probe_due(&self, index: usize) -> bool {
+        let mark = self.mark(index);
+        self.evidence_at.get(index).is_some_and(|at| {
+            mark.losses > at.losses.load(Ordering::Acquire)
+                || mark.requests > at.requests.load(Ordering::Acquire)
+        })
+    }
+
+    /// Records identity evidence that was read after `mark`.
+    pub(crate) fn record_evidence(&self, index: usize, mark: LinkMark) {
+        if let Some(at) = self.evidence_at.get(index) {
+            at.losses.fetch_max(mark.losses, Ordering::AcqRel);
+            at.requests.fetch_max(mark.requests, Ordering::AcqRel);
+        }
+    }
 }
 
 #[cfg(test)]

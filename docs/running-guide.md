@@ -71,6 +71,25 @@ duration, or slots per epoch — duties stop and the process stays up. The log
 line is `no admitted beacon node; duties halted`. A timeout or an HTTP 5xx
 does not revoke a node. Duties resume when a node matches that identity again.
 
+rvc reads the spec and genesis of each node again once per epoch. When such a
+pass has no identity evidence (a timeout, a connect error, an HTTP error, or a
+body that does not parse), `rvc_bn_identity_unverified_passes{endpoint,pool}`
+increases by one. After 3 such passes in sequence, rvc logs one warning:
+`beacon node identity not verified for consecutive re-check passes`. A pass
+that matches, or that finds a mismatch, sets the gauge to 0.
+
+A link loss is a failed connect to a node, or an event stream that broke with a
+transport error. After a link loss, the node may have restarted on another
+chain. rvc then gives that node no duty and does not open its event stream
+until it reads its spec and genesis again. It starts this read less than one
+second after the loss, and does not wait for the next epoch. A match lets the
+node serve duties again. A mismatch revokes it. A read with no evidence keeps
+the node out of duties and keeps its admission, and rvc tries again after 1 s,
+2 s, 4 s, and so on, up to 16 s. When every node is held out, a duty fails with
+`NoEligibleBn`. An event stream that the node ends itself is not a link loss:
+the node keeps serving duties, and rvc probes its identity in the same way. A
+mismatch revokes it.
+
 `proposer_nodes` is an optional block-production pool. Each proposer node is
 admitted only when its spec and genesis match the main pool's agreed
 identity. A mismatch, or a failed read at boot, leaves that node unadmitted

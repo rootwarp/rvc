@@ -230,6 +230,11 @@ async fn check_single_sync_status(client: &BeaconClient) -> BnSyncDetail {
 /// Runs after each sync poll. Production uses it to admit a skipped beacon node.
 pub type AfterSyncPoll = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Runs between two sync polls and returns by the deadline it gets: the time
+/// of the next poll. Production uses it for the reconnect identity probes.
+pub type BetweenSyncPolls =
+    Arc<dyn Fn(tokio::time::Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Starts a background task that periodically polls sync status of all BNs.
 ///
 /// The task runs until the shutdown signal fires. Each poll updates
@@ -245,11 +250,15 @@ pub fn start_sync_monitor(
     after_poll: Option<AfterSyncPoll>,
 ) -> tokio::task::JoinHandle<()> {
     start_sync_monitor_publishing(
-        clients, statuses, thresholds, interval, shutdown, after_poll, true,
+        clients, statuses, thresholds, interval, shutdown, after_poll, None, true,
     )
 }
 
 /// [`start_sync_monitor`] with control over tier and synced-log publication.
+///
+/// `between_polls` runs in the wait after each poll. The next poll starts
+/// `interval` after the previous poll ended, as without it.
+#[allow(clippy::too_many_arguments)]
 pub fn start_sync_monitor_publishing(
     clients: Vec<BeaconClient>,
     statuses: SharedSyncStatuses,
@@ -257,6 +266,7 @@ pub fn start_sync_monitor_publishing(
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     after_poll: Option<AfterSyncPoll>,
+    between_polls: Option<BetweenSyncPolls>,
     publish: bool,
 ) -> tokio::task::JoinHandle<()> {
     // detached: sync monitor; bootstrap registers the JoinHandle.
@@ -276,8 +286,19 @@ pub fn start_sync_monitor_publishing(
                 after_poll().await;
             }
 
+            // As `tokio::time::sleep`: an interval past the clock range waits 30 years.
+            let now = tokio::time::Instant::now();
+            let next_poll = now
+                .checked_add(interval)
+                .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30));
+            let wait = async {
+                if let Some(between_polls) = &between_polls {
+                    between_polls(next_poll).await;
+                }
+                tokio::time::sleep_until(next_poll).await;
+            };
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = wait => {}
                 _ = shutdown.changed() => {
                     info!("sync monitor shutting down");
                     break;

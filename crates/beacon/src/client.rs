@@ -1,7 +1,7 @@
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(test, feature = "test-utils"))]
-use std::sync::{atomic::AtomicU64, Mutex};
+use std::sync::Mutex;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -251,6 +251,8 @@ pub struct BeaconClient {
     config: BeaconClientConfig,
     /// Logs the node-version v1 fallback once per BN (D25).
     node_version_v1_fallback_logged: Arc<AtomicBool>,
+    /// Failed connects and broken event streams of this node. Clones share it.
+    link_losses: Arc<AtomicU64>,
     /// Set by `hold_admission`. Unset means [`Self::raw_duty_fence`] stays open.
     #[cfg(any(test, feature = "test-utils"))]
     admission_generation: Arc<Mutex<Option<Arc<AtomicU64>>>>,
@@ -285,9 +287,24 @@ impl BeaconClient {
             fenced_client,
             config,
             node_version_v1_fallback_logged: Arc::new(AtomicBool::new(false)),
+            link_losses: Arc::new(AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-utils"))]
             admission_generation: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Count of link losses of this node: each request attempt that failed to
+    /// connect or to send, and each [`Self::note_link_lost`]. An HTTP answer,
+    /// also an error status, and a timeout are not link losses. The count
+    /// only goes up.
+    pub fn link_losses(&self) -> u64 {
+        self.link_losses.load(Ordering::Acquire)
+    }
+
+    /// Records a link loss that another connection to this node saw, for
+    /// example an event stream that broke with a transport error.
+    pub fn note_link_lost(&self) {
+        self.link_losses.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Builds a reqwest client. The shared client and the fenced client use
@@ -1480,6 +1497,7 @@ impl BeaconClient {
                     continue;
                 }
                 Err(e) if e.is_connect() || e.is_request() => {
+                    self.note_link_lost();
                     let text = transport_error_text(e);
                     warn!(attempt, error = %text, "Aggregate attestation v2 connect failed, will retry");
                     last_error = Some(BeaconError::HttpError(text));
@@ -2229,6 +2247,7 @@ impl BeaconClient {
                     }
 
                     if e.is_connect() || e.is_request() {
+                        self.note_link_lost();
                         let text = transport_error_text(e);
                         if gate.is_some() {
                             warn!(attempt = attempt, "Connection error, will retry");
@@ -2661,6 +2680,51 @@ mod tests {
         assert!(fence.generation().is_some() && fence.holds(), "a held fence holds");
         generation.fetch_add(1, Ordering::Release);
         assert!(!fence.holds(), "a held fence revokes when its generation moves");
+    }
+
+    /// An endpoint whose port has no listener: each connect is refused.
+    fn refused_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn one_attempt(endpoint: &str) -> BeaconClient {
+        BeaconClient::new(BeaconClientConfig::new(endpoint).with_max_retries(0)).expect("client")
+    }
+
+    #[tokio::test]
+    async fn link_losses_count_each_failed_connect_and_clones_share_them() {
+        let client = one_attempt(&refused_endpoint());
+        let clone = client.clone();
+        assert_eq!(client.link_losses(), 0);
+        assert!(client.get_genesis().await.is_err());
+        assert_eq!(client.link_losses(), 1, "a refused connect is a link loss");
+        assert!(clone.get_genesis().await.is_err());
+        assert_eq!(client.link_losses(), 2, "a clone counts on the same link");
+        client.note_link_lost();
+        assert_eq!(clone.link_losses(), 3, "an SSE drop is a link loss of the same node");
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_node_is_not_a_link_loss() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(any()).respond_with(ResponseTemplate::new(503)).mount(&server).await;
+        let client = one_attempt(&server.uri());
+        assert!(client.get_genesis().await.is_err());
+        assert_eq!(client.link_losses(), 0, "an HTTP error status is an answer");
+    }
+
+    #[tokio::test]
+    async fn a_refused_aggregate_v2_connect_is_a_link_loss() {
+        let client = one_attempt(&refused_endpoint());
+        let result =
+            client.fetch_aggregate_attestation_v2(1, "0x00", Some(0), ForkName::Electra).await;
+        assert!(result.is_err());
+        assert_eq!(client.link_losses(), 1);
     }
 
     #[test]
