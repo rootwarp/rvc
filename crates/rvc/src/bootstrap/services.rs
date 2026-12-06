@@ -204,17 +204,17 @@ pub async fn build_services(
     // #1099: a future Gloas pair that only the local config has is the
     // schedule rvc signs with, and admission accepts a node with that pair.
     let current_epoch = slot_clock.current_slot().unwrap_or(0) / slot_clock.slots_per_epoch();
-    let fork_schedule = match startup::reconcile_gloas_fork_schedule(
-        &config.fork_schedule,
-        bn_fork_schedule.as_ref(),
-        current_epoch,
-    ) {
-        Ok(schedule) => Arc::new(schedule),
-        Err(e) => {
-            error!(error = %e, "Gloas fork schedule reconciliation failed");
-            return Err(e.into());
-        }
-    };
+    // #1326: the Gloas pair of the network preset fills an empty `[fork_schedule]`.
+    let fork_schedule =
+        match config.effective_fork_schedule().map_err(StartupError::from).and_then(|local| {
+            startup::reconcile_gloas_fork_schedule(&local, bn_fork_schedule.as_ref(), current_epoch)
+        }) {
+            Ok(schedule) => Arc::new(schedule),
+            Err(e) => {
+                error!(error = %e, "Gloas fork schedule reconciliation failed");
+                return Err(e.into());
+            }
+        };
     beacon.bn_manager.accept_local_fork_schedule(fork_schedule.as_ref().clone()).await;
 
     // ADR-R06: registry ∩ PubkeyMap, one snapshot per fetch. The registry has
@@ -415,8 +415,6 @@ mod tests {
         gloas_epoch: Option<&str>,
         gloas_version: Option<&str>,
     ) -> MockServer {
-        let server = MockServer::start().await;
-
         let mut data = serde_json::json!({
             "GENESIS_FORK_VERSION": "0x00000000",
             "ALTAIR_FORK_EPOCH": "74240",
@@ -441,7 +439,12 @@ mod tests {
         if let Some(version) = gloas_version {
             map.insert("GLOAS_FORK_VERSION".into(), serde_json::json!(version));
         }
+        mock_bn_server_spec(head_fork_version, data).await
+    }
 
+    /// A beacon node with the spec `data` and the head fork version `head_fork_version`.
+    async fn mock_bn_server_spec(head_fork_version: &str, data: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/eth/v1/config/spec"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -749,6 +752,68 @@ mod tests {
         let identity = beacon.bn_manager.agreed_chain_identity().await.expect("identity");
         assert_eq!(identity.local_fork_schedule.as_ref(), Some(schedule));
         assert_eq!(identity.fork_schedule.gloas_fork_epoch, u64::MAX, "the boot schedule stays");
+    }
+
+    /// A Sepolia beacon node: the preset forks, and the Sepolia Gloas pair
+    /// when `upgraded`. The head is at Fulu, or at Gloas when `upgraded`.
+    async fn mock_sepolia_bn(upgraded: bool) -> MockServer {
+        let preset = eth_types::NetworkPreset::SEPOLIA;
+        let mut data = serde_json::json!({
+            "GENESIS_FORK_VERSION": preset.genesis_fork_version_hex(),
+            "SECONDS_PER_SLOT": "12",
+            "SLOTS_PER_EPOCH": "32",
+        });
+        // Each fork after Phase0 has an epoch key and a version key.
+        for (fork, epoch, version) in preset.forks().into_iter().skip(1) {
+            let key = fork.as_ref().to_ascii_uppercase();
+            data[format!("{key}_FORK_EPOCH")] = epoch.to_string().into();
+            data[format!("{key}_FORK_VERSION")] = format!("0x{}", hex::encode(version)).into();
+        }
+        let mut head = format!("0x{}", hex::encode(preset.fulu_fork_version));
+        if upgraded {
+            let (epoch, version) = preset.gloas_fork.expect("the Sepolia Gloas pair");
+            head = format!("0x{}", hex::encode(version));
+            data["GLOAS_FORK_EPOCH"] = epoch.to_string().into();
+            data["GLOAS_FORK_VERSION"] = head.clone().into();
+        }
+        mock_bn_server_spec(&head, data).await
+    }
+
+    /// #1326: the Gloas pair of the network preset is the local pair when
+    /// `[fork_schedule]` is empty. The Sepolia Gloas epoch (353024) is after
+    /// the Sepolia Fulu epoch (272640) and before each wall clock of these
+    /// tests, so a node without Gloas is the past-epoch mismatch.
+    #[tokio::test]
+    async fn test_build_services_gloas_preset_pair_is_the_local_pair() {
+        let dir = TempDir::new().unwrap();
+        let upgraded = mock_sepolia_bn(true).await;
+        let mut config = base_config(&dir, &upgraded.uri());
+        config.network = crate::config::Network::Sepolia;
+        let beacon = agreed_beacon_handles(&upgraded).await;
+        let keys = loaded_keys(pubkey_map_with(&[]));
+        let handles = run_phase(&config, &keys, &beacon).await.expect("the preset pair");
+        let schedule = handles.orchestrator_config.fork_schedule.as_ref();
+        assert_eq!(
+            (schedule.gloas_fork_epoch, schedule.gloas_fork_version),
+            (353_024, [0x90, 0, 0, 0x76])
+        );
+
+        let dir = TempDir::new().unwrap();
+        let not_upgraded = mock_sepolia_bn(false).await;
+        let mut config = base_config(&dir, &not_upgraded.uri());
+        config.network = crate::config::Network::Sepolia;
+        let beacon = agreed_beacon_handles(&not_upgraded).await;
+        let keys = loaded_keys(pubkey_map_with(&[]));
+        let Err(err) = run_phase(&config, &keys, &beacon).await else {
+            panic!("a node without the preset Gloas pair after the Gloas epoch");
+        };
+        let BootstrapError::Startup(StartupError::ForkScheduleMismatch(mismatch)) = err else {
+            panic!("the past-epoch mismatch, not another error: {err:?}");
+        };
+        assert_eq!(
+            (mismatch.local_epoch.as_str(), mismatch.bn_epoch.as_str()),
+            ("353024", "18446744073709551615")
+        );
     }
 
     #[tokio::test]

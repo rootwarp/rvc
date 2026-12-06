@@ -964,6 +964,42 @@ impl Config {
         }
     }
 
+    /// `[fork_schedule]` with the Gloas pair of the network preset.
+    ///
+    /// A named network whose config schedules Gloas supplies the pair, so the
+    /// table can stay empty. A value that the table sets must be equal to the
+    /// preset value. Custom and a network without a Gloas pair use the table.
+    pub fn effective_fork_schedule(&self) -> Result<ForkScheduleConfig, ConfigError> {
+        let Some((epoch, version)) = self.network.gloas_fork() else {
+            return Ok(self.fork_schedule.clone());
+        };
+        let local = &self.fork_schedule;
+        let epoch_agrees = local.gloas_fork_epoch.is_none_or(|local| local == epoch);
+        let version_agrees = local.gloas_fork_version.as_deref().is_none_or(|raw| {
+            strip_prefix_strict(raw).ok().and_then(|hex| hex::decode(hex).ok())
+                == Some(version.to_vec())
+        });
+        if !(epoch_agrees && version_agrees) {
+            return Err(ConfigError::InvalidNetwork(format!(
+                "[fork_schedule] gloas_fork_epoch {} gloas_fork_version {} does not match {} \
+                 preset (epoch {epoch}, version 0x{})",
+                local.gloas_fork_epoch.map_or("unset".to_string(), |epoch| epoch.to_string()),
+                local.gloas_fork_version.as_deref().unwrap_or("unset"),
+                self.network,
+                hex::encode(version),
+            )));
+        }
+        Ok(ForkScheduleConfig {
+            gloas_fork_epoch: Some(epoch),
+            gloas_fork_version: Some(
+                local
+                    .gloas_fork_version
+                    .clone()
+                    .unwrap_or_else(|| format!("0x{}", hex::encode(version))),
+            ),
+        })
+    }
+
     pub fn effective_genesis_validators_root(&self) -> Result<String, ConfigError> {
         if let Some(ref root) = self.genesis_validators_root {
             return Ok(root.clone());
@@ -1042,6 +1078,7 @@ impl Config {
 
         self.effective_genesis_time()?;
         self.effective_genesis_validators_root()?;
+        self.effective_fork_schedule()?;
 
         if self.keymanager.allow_insecure_remote_signer {
             self.validate_insecure_env_var()?;
@@ -2588,6 +2625,96 @@ allow_fresh_db = true
     fn test_effective_genesis_time_custom_network_requires_explicit() {
         let config = Config { network: Network::Custom, genesis_time: None, ..Default::default() };
         assert!(config.effective_genesis_time().is_err());
+    }
+
+    fn gloas(epoch: Option<u64>, version: Option<&str>) -> ForkScheduleConfig {
+        ForkScheduleConfig {
+            gloas_fork_epoch: epoch,
+            gloas_fork_version: version.map(str::to_string),
+        }
+    }
+
+    /// #1326: a Hoodi or Sepolia operator needs no `[fork_schedule]`.
+    #[test]
+    fn effective_fork_schedule_is_the_preset_gloas_pair_when_unset() {
+        for (network, want) in [
+            (Network::Hoodi, gloas(Some(143_616), Some("0x80000910"))),
+            (Network::Sepolia, gloas(Some(353_024), Some("0x90000076"))),
+            (Network::Mainnet, ForkScheduleConfig::default()),
+            (Network::Holesky, ForkScheduleConfig::default()),
+        ] {
+            let config = Config { network, ..Default::default() };
+            let effective = config.effective_fork_schedule();
+            assert_eq!(effective.ok(), Some(want), "{network}");
+        }
+    }
+
+    #[test]
+    fn effective_fork_schedule_keeps_a_pair_equal_to_the_preset() {
+        for local in [
+            gloas(Some(143_616), Some("0x80000910")),
+            gloas(Some(143_616), Some("0X80000910")),
+            gloas(Some(143_616), None),
+            gloas(None, Some("80000910")),
+        ] {
+            let config = Config {
+                network: Network::Hoodi,
+                fork_schedule: local.clone(),
+                ..Default::default()
+            };
+            let effective = config.effective_fork_schedule().expect("same pair");
+            assert_eq!(effective.gloas_fork_epoch, Some(143_616), "{local:?}");
+            let version = effective.gloas_fork_version.expect("version");
+            assert_eq!(version.to_ascii_lowercase().trim_start_matches("0x"), "80000910");
+        }
+    }
+
+    #[test]
+    fn effective_fork_schedule_refuses_a_pair_other_than_the_preset() {
+        for local in [
+            gloas(Some(143_617), Some("0x80000910")),
+            gloas(Some(143_616), Some("0x80000911")),
+            gloas(Some(u64::MAX), None),
+            gloas(None, Some("not hex")),
+        ] {
+            let config = Config {
+                network: Network::Hoodi,
+                fork_schedule: local.clone(),
+                ..Default::default()
+            };
+            let err = config.effective_fork_schedule().expect_err("another pair").to_string();
+            assert!(
+                err.contains("[fork_schedule]") && err.contains("hoodi preset"),
+                "{local:?}: {err}"
+            );
+        }
+    }
+
+    /// The conflict fails `validate`, before startup opens the slashing database.
+    #[test]
+    fn validate_refuses_a_fork_schedule_other_than_the_preset() {
+        let conflict = Config {
+            network: Network::Hoodi,
+            fork_schedule: gloas(Some(143_617), Some("0x80000910")),
+            ..Default::default()
+        };
+        let err = conflict.validate().expect_err("another pair").to_string();
+        assert!(err.contains("[fork_schedule]") && err.contains("hoodi preset"), "{err}");
+        let same = Config {
+            network: Network::Hoodi,
+            fork_schedule: gloas(Some(143_616), Some("0x80000910")),
+            ..Default::default()
+        };
+        same.validate().expect("the preset pair");
+    }
+
+    #[test]
+    fn effective_fork_schedule_without_a_preset_pair_is_the_local_table() {
+        let local = gloas(Some(600_000), Some("0x07000000"));
+        for network in [Network::Mainnet, Network::Custom] {
+            let config = Config { network, fork_schedule: local.clone(), ..Default::default() };
+            assert_eq!(config.effective_fork_schedule().expect("local"), local);
+        }
     }
 
     #[test]

@@ -68,7 +68,8 @@ pub fn open_slashing_db(
     // FU-33: Gloas epochs always reject None==None, even when the operator
     // left strict_slashing_semantics off. Unset / sentinel keeps existing
     // tests and pre-Gloas networks on the lenient arm.
-    let gloas_fork_epoch = config.fork_schedule.gloas_fork_epoch.unwrap_or(u64::MAX);
+    // #1326: the network preset supplies the epoch when `[fork_schedule]` is empty.
+    let gloas_fork_epoch = config.effective_fork_schedule()?.gloas_fork_epoch.unwrap_or(u64::MAX);
     db.set_gloas_fork_epoch(gloas_fork_epoch);
 
     // Step 2b: Check slashing DB file permissions
@@ -350,6 +351,38 @@ mod tests {
             .check_and_record_attestation("0xpk", 99, 100, None, &gvr)
             .expect_err("Gloas None==None must be a double vote");
         assert!(err.to_string().contains("double vote"), "expected double vote, got: {err}");
+    }
+
+    /// #1326: the Gloas epoch of the network preset when `[fork_schedule]` is empty.
+    #[test]
+    fn test_open_slashing_db_gloas_epoch_of_the_network_preset() {
+        let dir = rvc_test_support::real_tempdir().unwrap();
+        let keystore = dir.path().join("keys");
+        std::fs::create_dir_all(&keystore).unwrap();
+        let db_path = dir.path().join("slashing.db");
+        seed_valid_db(&db_path);
+
+        let mut config = config_with_paths(&keystore, &db_path);
+        config.disable_keystore_locking = true;
+        config.network = crate::config::Network::Sepolia;
+
+        let handles = open_slashing_db(&config, false, false).expect("open");
+        let gvr = [0u8; 32];
+        for target in [353_023, 353_024] {
+            handles
+                .db
+                .check_and_record_attestation("0xpk", 353_000, target, None, &gvr)
+                .expect("first attestation");
+        }
+        handles
+            .db
+            .check_and_record_attestation("0xpk", 353_000, 353_023, None, &gvr)
+            .expect("before Gloas, None==None is a re-sign");
+        let err = handles
+            .db
+            .check_and_record_attestation("0xpk", 353_000, 353_024, None, &gvr)
+            .expect_err("from the Sepolia Gloas epoch, None==None is a double vote");
+        assert!(err.to_string().contains("double vote"), "{err}");
     }
 
     #[test]

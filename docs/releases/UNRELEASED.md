@@ -601,7 +601,7 @@ If rvc could not save a disabled key that had a doppelganger hold, it moved `val
 
 ## Boot: the forks of a named network must match the preset
 
-On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs and fork versions that the beacon nodes agree on with built-in values, from Phase0 to Fulu. If one value differs, startup fails. The error names the fork, the beacon node value and the preset value. The `genesis_fork_version` of `/eth/v1/beacon/genesis` must also match the preset. Before, all beacon nodes could agree on a wrong schedule, and rvc signed with it. Gloas is not in the presets, and `[fork_schedule]` stays its local source.
+On `mainnet`, `hoodi`, `holesky` and `sepolia`, rvc now compares the fork epochs and fork versions that the beacon nodes agree on with built-in values, from Phase0 to Fulu. If one value differs, startup fails. The error names the fork, the beacon node value and the preset value. The `genesis_fork_version` of `/eth/v1/beacon/genesis` must also match the preset. Before, all beacon nodes could agree on a wrong schedule, and rvc signed with it. Gloas is not in the presets, and `[fork_schedule]` stays its local source. (#1326, at the end of this file, adds the Gloas pairs of Hoodi and Sepolia.)
 
 **Operators:** a devnet or a shadow fork must use `network = "custom"`. A custom network has no preset, and rvc accepts its forks as before.
 
@@ -968,6 +968,21 @@ gloas_fork_epoch = 143616
 gloas_fork_version = "0x80000910"
 ```
 
-Startup still fails when the beacon nodes disagree with each other at boot, for example when only some of them have the upgrade. Do not restart rvc during the upgrade of the beacon nodes.
+Startup still fails when the beacon nodes disagree with each other at boot, for example when only some of them have the upgrade. Do not restart rvc during the upgrade of the beacon nodes. (#1326, at the end of this file, removes this limit before the Gloas epoch, and makes the table optional on Hoodi.)
 
 **Re-checks with no evidence (SEC-005).** Before this change, a beacon node kept its admission for an unlimited time while each re-check of its spec and genesis gave no evidence (a timeout, an HTTP error, or a value that does not parse). Now the third consecutive re-check pass with no evidence revokes the node. An admission of the node outside the re-check also sets the count to zero. The re-check runs one time each epoch, thus this takes about 3 epochs. The log line is `beacon node identity re-check had no evidence for consecutive passes; node revoked`, and the new counter `rvc_bn_transient_revocations_total` (labels `endpoint` and `pool`) adds one. A pass with evidence sets the count to zero. A revoked node is admitted again at the first re-check that matches. When all the nodes of the main pool are revoked, duties stop, and they start again at the first matching re-check.
+
+## Gloas: a restart while only some beacon nodes have the upgrade, and the Gloas pairs of Hoodi and Sepolia in the presets
+
+**Restart during a mixed upgrade (#1326).** Before this change, rvc did not start when only some of its beacon nodes had the upgrade that schedules Gloas. The startup check of the fork schedule ran before rvc read `[fork_schedule]`. Now the local Gloas pair goes into that check. Before the Gloas epoch, a node with that pair and a node without Gloas agree, and both are admitted. rvc signs with the pair, and the re-check rule of #1099 applies to each node. The log line is `only some beacon nodes schedule the local Gloas pair`. Startup still fails when a node schedules another Gloas pair, when there is no local pair, or when the Gloas epoch has started and a node does not schedule Gloas.
+
+**Gloas pairs in the presets.** The `hoodi` and `sepolia` presets now hold the Gloas epoch and version of the published network config:
+
+| Network | Gloas epoch | Version | Source |
+|---------|-------------|---------|--------|
+| Hoodi | 143616 (2026-12-15 19:12:24 UTC) | `0x80000910` | eth-clients/hoodi `metadata/config.yaml` at `615af5e5` |
+| Sepolia | 353024 | `0x90000076` | eth-clients/sepolia `metadata/config.yaml` at `ddd2eb06` |
+
+On these networks, an empty `[fork_schedule]` uses the preset pair. This applies to the startup check, the schedule that rvc signs with, the Gloas epoch of the slashing database, and the remote-signer probe. A `[fork_schedule]` key with another value fails startup with `[fork_schedule] ... does not match <network> preset`. A beacon node that schedules another Gloas pair fails the startup check of the preset, with `beacon gloas fork ... does not match <network> preset`.
+
+**Operators on Hoodi and Sepolia:** you do not need `[fork_schedule]`. A table with the preset values is also correct. On Sepolia, the Gloas epoch is in the past: before this change, rvc without `[fork_schedule]` did not start when the beacon nodes scheduled Gloas. `rvc-signer` still reads only its own `[fork_schedule]` for its slashing database.

@@ -290,6 +290,18 @@ pub fn apply_builder_settings(
     Ok(())
 }
 
+/// The scheduled Gloas epoch and version of `local`. `None` when either is
+/// unset, unscheduled, or not a 4-byte hex version.
+pub fn local_gloas_pair(local: &ForkScheduleConfig) -> Option<(u64, [u8; 4])> {
+    let epoch = local.gloas_fork_epoch.filter(|&epoch| epoch_is_scheduled(epoch))?;
+    let version = local
+        .gloas_fork_version
+        .as_deref()
+        .and_then(parse_fork_version_bytes)
+        .filter(|&version| version_is_supplied(version))?;
+    Some((epoch, version))
+}
+
 /// Reconcile the local `[fork_schedule]` Gloas pair against the BN spec-derived schedule,
 /// and return the schedule that rvc signs with.
 ///

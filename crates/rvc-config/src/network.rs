@@ -64,6 +64,12 @@ impl Network {
         self.preset().map(NetworkPreset::forks)
     }
 
+    /// Gloas epoch and version of the network config. `None` for `Custom`
+    /// and for a network that does not schedule Gloas.
+    pub fn gloas_fork(&self) -> Option<(Epoch, Version)> {
+        self.preset().and_then(|p| p.gloas_fork)
+    }
+
     /// Genesis validators root hex for named networks.
     pub fn genesis_validators_root(&self) -> Option<String> {
         self.preset().map(NetworkPreset::genesis_validators_root_hex)

@@ -11,8 +11,8 @@ use crate::RevocationCommit;
 use beacon::{
     block_value, hex_ids_equal, AttestationDataResponse, AttesterDutiesResponse, BeaconClient,
     BeaconCommitteeSubscription, BeaconError, BlockHeaderSummary, BlockRootResponse, BuilderConfig,
-    BuilderPreferencesEntry, ConfigSpecResponse, DutyFence, ForkScheduleAgreement, GenesisResponse,
-    IndexedFailure, PayloadAttestationDataResponse, ProduceBlockResponse, ProposerDutiesResponse,
+    BuilderPreferencesEntry, ConfigSpecResponse, DutyFence, GenesisResponse, IndexedFailure,
+    PayloadAttestationDataResponse, ProduceBlockResponse, ProposerDutiesResponse,
     ProposerPreparation, PtcDutiesResponse, RankedBlock, ShapeConstraint,
     SignedContributionAndProof, StateForkResponse, SubmitAttestationResult,
     SubmitBuilderPreferencesResult, SyncCommitteeContributionResponse, SyncCommitteeDutiesResponse,
@@ -24,7 +24,7 @@ use beacon::{
 use eth_types::{
     Epoch, ForkName, ForkSchedule, PayloadAttestationMessage, SignedBeaconBlock,
     SignedBlindedBeaconBlock, SignedBlockContentsJson, SignedProposerPreferences,
-    SignedValidatorRegistration, Slot,
+    SignedValidatorRegistration, Slot, Version,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
 use tracing::Instrument;
@@ -36,8 +36,8 @@ use observability::logging::RedactedUrl;
 use crate::sync_status::BnSyncStatus;
 
 use crate::admission::{
-    classify_identity_at, schedules_signing_forks, AdmissionStamp, ChainIdentity, IdentityClass,
-    IdentityField, LinkWatch, RecheckEvidence,
+    classify_identity_at, disagreement, epoch_at, schedules_signing_forks, AdmissionStamp,
+    BootForkSchedule, ChainIdentity, IdentityClass, IdentityField, LinkWatch, RecheckEvidence,
 };
 use crate::block_sends::BlockSends;
 use crate::broadcast::BroadcastResult;
@@ -4142,6 +4142,36 @@ impl BnManager {
         agreement: SpecAgreement,
         configured_root: &str,
     ) -> Result<(u64, u64, u64), BeaconError> {
+        self.agreed_spec_and_genesis_with_local_fork(agreement, configured_root, None).await
+    }
+
+    /// [`Self::agreed_spec_and_genesis`] with the local Gloas pair of a network
+    /// preset or `[fork_schedule]`.
+    ///
+    /// Before the epoch of `local_gloas`, a responder that schedules that pair
+    /// agrees with a responder that does not schedule Gloas yet. Both stay
+    /// admitted. The stored identity then has the schedule without Gloas and,
+    /// as [`ChainIdentity::local_fork_schedule`], the schedule with the pair.
+    /// From that epoch, this mix is a disagreement.
+    pub async fn agreed_spec_and_genesis_with_local_fork(
+        &self,
+        agreement: SpecAgreement,
+        configured_root: &str,
+        local_gloas: Option<(Epoch, Version)>,
+    ) -> Result<(u64, u64, u64), BeaconError> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+        self.agreed_spec_and_genesis_at(agreement, configured_root, local_gloas, now_ms).await
+    }
+
+    /// [`Self::agreed_spec_and_genesis_with_local_fork`] at the Unix time `now_ms`.
+    async fn agreed_spec_and_genesis_at(
+        &self,
+        agreement: SpecAgreement,
+        configured_root: &str,
+        local_gloas: Option<(Epoch, Version)>,
+        now_ms: u64,
+    ) -> Result<(u64, u64, u64), BeaconError> {
         if self.clients.is_empty() {
             return Err(BeaconError::HttpError("no beacon nodes configured".into()));
         }
@@ -4149,7 +4179,7 @@ impl BnManager {
         let mut slots_per_epoch = None;
         let mut genesis_time = None;
         let mut genesis_fork_version = None;
-        let mut fork_schedule = None;
+        let mut fork_schedule = BootForkSchedule::new(local_gloas);
         let mut unverified_specs = Vec::new();
         let mut responded = 0u32;
         let mut saw_root_mismatch = false;
@@ -4192,7 +4222,7 @@ impl BnManager {
                 self.mark_unadmitted(index);
                 continue;
             };
-            fork_schedule = agree_fork_schedule(fork_schedule, schedule, &spec.data)?;
+            fork_schedule.add(schedule, &spec.data)?;
             let parsed_genesis = genesis
                 .data
                 .genesis_time
@@ -4216,19 +4246,29 @@ impl BnManager {
                 "no beacon node responded with spec and genesis".into(),
             ));
         }
-        if let Some(agreed) = &fork_schedule {
-            for spec in &unverified_specs {
-                check_fork_schedule(spec, agreed)?;
-            }
+        for spec in &unverified_specs {
+            fork_schedule.check(spec)?;
         }
-        match (duration_ms, slots_per_epoch, genesis_time, genesis_fork_version, fork_schedule) {
+        match (duration_ms, slots_per_epoch, genesis_time, genesis_fork_version) {
             (
                 Some(duration_ms),
                 Some(slots_per_epoch),
                 Some(genesis_time),
                 Some(genesis_fork_version),
-                Some(fork_schedule),
             ) => {
+                let epoch = epoch_at(genesis_time, duration_ms, slots_per_epoch, now_ms);
+                let Some((boot, local)) = fork_schedule.finish(epoch)? else {
+                    return Err(BeaconError::HttpError(
+                        "no beacon node responded with spec and genesis".into(),
+                    ));
+                };
+                if let Some(local) = &local {
+                    info!(
+                        gloas_epoch = local.gloas_fork_epoch,
+                        "only some beacon nodes schedule the local Gloas pair; each node stays \
+                         admitted until the Gloas epoch, and from it only the nodes with the pair"
+                    );
+                }
                 self.slot_duration_ms.store(duration_ms, Ordering::Release);
                 *self.chain_identity.write().await = Some(ChainIdentity {
                     slot_duration_ms: duration_ms,
@@ -4236,8 +4276,8 @@ impl BnManager {
                     genesis_time,
                     genesis_validators_root: configured_root.to_string(),
                     genesis_fork_version,
-                    fork_schedule,
-                    local_fork_schedule: None,
+                    fork_schedule: boot,
+                    local_fork_schedule: local,
                 });
                 Ok((duration_ms, slots_per_epoch, genesis_time))
             }
@@ -4369,40 +4409,6 @@ fn agree(prev: Option<u64>, next: u64, field: &str) -> Result<Option<u64>, Beaco
         ))),
         _ => Ok(Some(next)),
     }
-}
-
-/// Keeps the agreed schedule, or `next` when there is none yet.
-///
-/// `next` comes from [`beacon::parse_fork_schedule`] on the same spec. That
-/// parse is the completeness gate: a missing or malformed key fails there,
-/// so the key-by-key comparison here can only match or disagree.
-fn agree_fork_schedule(
-    prev: Option<ForkSchedule>,
-    next: ForkSchedule,
-    spec: &HashMap<String, serde_json::Value>,
-) -> Result<Option<ForkSchedule>, BeaconError> {
-    match prev {
-        Some(prev) => {
-            check_fork_schedule(spec, &prev)?;
-            Ok(Some(prev))
-        }
-        None => Ok(Some(next)),
-    }
-}
-
-fn check_fork_schedule(
-    spec: &HashMap<String, serde_json::Value>,
-    agreed: &ForkSchedule,
-) -> Result<(), BeaconError> {
-    if beacon::compare_fork_schedule(spec, agreed) == ForkScheduleAgreement::Mismatch {
-        return Err(disagreement(IdentityField::ForkSchedule));
-    }
-    Ok(())
-}
-
-fn disagreement(field: IdentityField) -> BeaconError {
-    let article = if field == IdentityField::ForkSchedule { "the " } else { "" };
-    BeaconError::ParseError(format!("beacon nodes disagree on {article}{field}"))
 }
 
 fn agree_hex(prev: Option<String>, next: &str, field: &str) -> Result<Option<String>, BeaconError> {
@@ -14813,6 +14819,105 @@ mod tests {
             &identity_genesis("1606824023", "0xabc", "0x00000000"),
         )
         .await;
+    }
+
+    const LOCAL_GLOAS_VERSION: eth_types::Version = [0x07, 0x00, 0x00, 0x00];
+
+    /// #1326: two nodes at boot, one with the Gloas upgrade (`gloas_epoch`
+    /// with version `0x07000000`) and one without Gloas.
+    async fn boot_mixed_upgrade(
+        local_gloas: Option<(Epoch, eth_types::Version)>,
+        gloas_epoch: Epoch,
+        upgraded_first: bool,
+        now_ms: Option<u64>,
+    ) -> (BnManager, Result<(u64, u64, u64), BeaconError>) {
+        let servers = [wiremock::MockServer::start().await, wiremock::MockServer::start().await];
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        let upgraded = identity_spec_with_gloas(&gloas_epoch.to_string(), "0x07000000");
+        let not_upgraded = identity_spec("12000", "32");
+        let (first, second) =
+            if upgraded_first { (&upgraded, &not_upgraded) } else { (&not_upgraded, &upgraded) };
+        mount_identity(&servers[0], first, &genesis).await;
+        mount_identity(&servers[1], second, &genesis).await;
+        let manager = BnManager::new(BnManagerConfig::new(
+            servers.iter().map(|server| server.uri()).collect(),
+        ))
+        .expect("manager");
+        let result = match now_ms {
+            Some(now_ms) => {
+                manager
+                    .agreed_spec_and_genesis_at(SpecAgreement::All, "0xabc", local_gloas, now_ms)
+                    .await
+            }
+            None => {
+                manager
+                    .agreed_spec_and_genesis_with_local_fork(
+                        SpecAgreement::All,
+                        "0xabc",
+                        local_gloas,
+                    )
+                    .await
+            }
+        };
+        // The mock servers stop on drop. These tests read no node after boot.
+        (manager, result)
+    }
+
+    #[tokio::test]
+    async fn boot_with_one_node_upgraded_admits_both_with_the_local_pair() {
+        let local = Some((FUTURE_GLOAS_EPOCH, LOCAL_GLOAS_VERSION));
+        for upgraded_first in [false, true] {
+            let (manager, result) =
+                boot_mixed_upgrade(local, FUTURE_GLOAS_EPOCH, upgraded_first, None).await;
+            result.expect("a node without the upgrade yet agrees before the fork");
+            assert!(manager.is_admitted(0) && manager.is_admitted(1), "{upgraded_first}");
+            let identity = manager.agreed_chain_identity().await.expect("identity");
+            assert_eq!(identity.fork_schedule, crate::mock::mainnet_fork_schedule());
+            assert_eq!(identity.local_fork_schedule, Some(local_gloas_at(FUTURE_GLOAS_EPOCH)));
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_with_one_node_upgraded_and_no_local_pair_fails() {
+        for upgraded_first in [false, true] {
+            let (manager, result) =
+                boot_mixed_upgrade(None, FUTURE_GLOAS_EPOCH, upgraded_first, None).await;
+            let err = result.expect_err("the upgraded node disagrees").to_string();
+            assert!(err.contains("disagree on the fork schedule"), "{err}");
+            assert!(manager.agreed_chain_identity().await.is_none());
+        }
+    }
+
+    /// The rule holds only before the first epoch of the local fork: at
+    /// that epoch, a node without the upgrade is on the old chain.
+    #[tokio::test]
+    async fn boot_with_one_node_upgraded_fails_from_the_local_fork_epoch() {
+        let identity = ChainIdentity {
+            slot_duration_ms: 12_000,
+            slots_per_epoch: 32,
+            genesis_time: 1_606_824_023,
+            genesis_validators_root: "0xabc".to_string(),
+            genesis_fork_version: "0x00000000".to_string(),
+            fork_schedule: crate::mock::mainnet_fork_schedule(),
+            local_fork_schedule: None,
+        };
+        let fork_ms = identity.epoch_start_ms(FUTURE_GLOAS_EPOCH);
+        let local = Some((FUTURE_GLOAS_EPOCH, LOCAL_GLOAS_VERSION));
+        let (_, before) =
+            boot_mixed_upgrade(local, FUTURE_GLOAS_EPOCH, true, Some(fork_ms - 1)).await;
+        before.expect("the last ms before the fork");
+        let (manager, at) =
+            boot_mixed_upgrade(local, FUTURE_GLOAS_EPOCH, true, Some(fork_ms)).await;
+        let err = at.expect_err("the fork started").to_string();
+        assert!(err.contains("disagree on the fork schedule"), "{err}");
+        assert!(manager.agreed_chain_identity().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn boot_with_one_node_on_another_gloas_pair_fails() {
+        let local = Some((FUTURE_GLOAS_EPOCH, LOCAL_GLOAS_VERSION));
+        let (_, result) = boot_mixed_upgrade(local, FUTURE_GLOAS_EPOCH + 1, true, None).await;
+        assert!(result.is_err());
     }
 
     /// #1099 option C: rvc booted before the nodes scheduled Gloas, with the

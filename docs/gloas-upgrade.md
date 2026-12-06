@@ -7,9 +7,10 @@ Linked from [running-guide.md](running-guide.md) (Configuration File). Dispatch
 sites and the add-a-fork checklist live in [forks.md](forks.md). The class
 inventory is [gloas-fork-hazard-audit.md](gloas-fork-hazard-audit.md).
 
-The only fork date here is the Gloas fork of Hoodi ([Hoodi](#hoodi)). For each
-other network, read `GLOAS_FORK_EPOCH` and every `*_DUE_BPS*` from the
-network's own config at run time.
+The only fork dates here are the Gloas forks of Hoodi and Sepolia
+([Hoodi and Sepolia](#hoodi-and-sepolia)). For each other network, read
+`GLOAS_FORK_EPOCH` and every `*_DUE_BPS*` from the network's own config at run
+time.
 
 ---
 
@@ -31,6 +32,13 @@ The BN half is `/eth/v1/config/spec` keys `GLOAS_FORK_EPOCH` /
 `u64::MAX` / `[0xFF; 4]`. A scheduled `GLOAS_FORK_EPOCH` with no
 `GLOAS_FORK_VERSION` is a parse error. A present but malformed value is a parse
 error that names that key.
+
+On `network = "hoodi"` and `network = "sepolia"`, the preset holds the Gloas
+pair of the network, and an empty table uses it
+(`Config::effective_fork_schedule`, `crates/rvc/src/config/types.rs`). A key
+that you set must have the preset value, or startup fails with
+`[fork_schedule] ... does not match <network> preset`. The rvc slashing
+database and the remote-signer probe also use the preset pair.
 
 rvc loads the fork schedule one time, at boot. Set this table before the
 Gloas epoch. You can set it before or after the BNs get the upgrade.
@@ -54,7 +62,7 @@ mismatch. A Gloas epoch before the Fulu epoch of the BN, or with Fulu
 unscheduled, also fails startup.
 
 The shape of the table, with placeholder values. Do not copy these numbers.
-Use the values of your network (for Hoodi, see [Hoodi](#hoodi)):
+Use the values of your network (Hoodi and Sepolia need no table, see [Hoodi and Sepolia](#hoodi-and-sepolia)):
 
 ```toml
 [fork_schedule]
@@ -82,18 +90,37 @@ Gloas pair, logs `beacon node did not schedule the fork that starts now; node
 revoked`, and runs one re-check. From then on, a BN without Gloas cannot be
 admitted again, also when the local clock is late.
 
-Without the table, a BN that starts to schedule a fork is revoked, as before.
+Without the table and without a preset pair, a BN that starts to schedule a
+fork is revoked, as before.
 The log line tells you to put the new fork in `[fork_schedule]` and to restart
 rvc. A revoked BN is admitted again at the first re-check that matches.
 
-Startup needs the BNs to agree with each other. If only some BNs have the
-upgrade, startup fails with `beacon nodes disagree on the fork schedule`. Do
-not restart rvc in that window.
+### Restart while only some beacon nodes have the upgrade
 
-### Hoodi
+Startup needs the BNs to agree with each other
+(`BnManager::agreed_spec_and_genesis_with_local_fork`,
+`crates/bn-manager/src/manager.rs`). The local Gloas pair (the table, or the
+preset pair) goes into that agreement. Before the Gloas epoch, a BN with that
+pair and a BN without Gloas agree, and both are admitted. rvc signs with the
+pair, and the table of the section above applies to each BN. The log line is
+`only some beacon nodes schedule the local Gloas pair`.
 
-Gloas on Hoodi is at epoch 143616 (2026-12-15 19:12:24 UTC), version
-`0x80000910` (eth-clients/hoodi `metadata/config.yaml`):
+Startup fails with `beacon nodes disagree on the fork schedule` when:
+
+- a BN schedules another Gloas epoch or version
+- there is no local Gloas pair, and only some BNs schedule Gloas
+- the Gloas epoch has started, and a BN does not schedule Gloas
+
+### Hoodi and Sepolia
+
+The presets hold these pairs. You do not need `[fork_schedule]`.
+
+| Network | Gloas epoch | Version | Source |
+|---------|-------------|---------|--------|
+| Hoodi | 143616 (2026-12-15 19:12:24 UTC) | `0x80000910` | eth-clients/hoodi `metadata/config.yaml` at `615af5e5` |
+| Sepolia | 353024 | `0x90000076` | eth-clients/sepolia `metadata/config.yaml` at `ddd2eb06` |
+
+On Hoodi, a table with the same values is also correct:
 
 ```toml
 [fork_schedule]
@@ -176,8 +203,10 @@ to agree. Use rvc's must-agree rule for the validator client, and see
 ## `network = "custom"` devnet fragment
 
 The presets (`mainnet`, `hoodi`, `holesky`, `sepolia`) hold the forks up to
-Fulu. They do not hold Gloas. If a preset network schedules Gloas, set
-`[fork_schedule]` as above. A BN that changes a fork of the preset is
+Fulu. The `hoodi` and `sepolia` presets also hold Gloas. On `mainnet` and
+`holesky`, set `[fork_schedule]` as above when the network schedules Gloas. At
+startup, a BN that changes a fork of the preset, or that schedules another
+Gloas pair than the preset, fails the boot check. At run time, such a BN is
 revoked. A Glamsterdam / Gloas devnet is
 `network = "custom"` plus genesis overrides.
 

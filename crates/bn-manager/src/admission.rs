@@ -1,5 +1,6 @@
 //! Chain-identity classification shared with the proposer pool (FU-A6).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use beacon::{
     hex_ids_equal, BeaconClient, BeaconError, ConfigSpecResponse, ForkScheduleAgreement,
     GenesisResponse,
 };
-use eth_types::{Epoch, ForkName, ForkSchedule};
+use eth_types::{Epoch, ForkName, ForkSchedule, Version};
 
 /// Boot-agreed chain identity. Re-admission compares against this value.
 ///
@@ -43,11 +44,7 @@ impl ChainIdentity {
 
     /// The epoch at `unix_ms`. Before genesis, the epoch is `0`.
     pub fn epoch_at(&self, unix_ms: u64) -> Epoch {
-        let epoch_ms = self.slot_duration_ms.saturating_mul(self.slots_per_epoch);
-        unix_ms
-            .saturating_sub(self.genesis_time.saturating_mul(1000))
-            .checked_div(epoch_ms)
-            .unwrap_or(Epoch::MAX)
+        epoch_at(self.genesis_time, self.slot_duration_ms, self.slots_per_epoch, unix_ms)
     }
 
     /// The epoch of the wall clock.
@@ -78,6 +75,20 @@ impl ChainIdentity {
             .filter(|&epoch| epoch != Epoch::MAX)
             .min()
     }
+}
+
+/// The epoch at `unix_ms` of a chain. Before genesis, the epoch is `0`.
+pub(crate) fn epoch_at(
+    genesis_time: u64,
+    slot_duration_ms: u64,
+    slots_per_epoch: u64,
+    unix_ms: u64,
+) -> Epoch {
+    let epoch_ms = slot_duration_ms.saturating_mul(slots_per_epoch);
+    unix_ms
+        .saturating_sub(genesis_time.saturating_mul(1000))
+        .checked_div(epoch_ms)
+        .unwrap_or(Epoch::MAX)
 }
 
 /// Result of comparing one node's spec and genesis to [`ChainIdentity`].
@@ -225,6 +236,148 @@ pub(crate) fn schedules_signing_forks(
         beacon::compare_fork_schedule(&spec.data, identity.effective_fork_schedule())
             == ForkScheduleAgreement::Match
     })
+}
+
+/// The error of a boot disagreement on `field`. Endpoints are not in it.
+pub(crate) fn disagreement(field: IdentityField) -> BeaconError {
+    let article = if field == IdentityField::ForkSchedule { "the " } else { "" };
+    BeaconError::ParseError(format!("beacon nodes disagree on {article}{field}"))
+}
+
+/// The version of an unscheduled fork, as `beacon::parse_fork_schedule` reads it.
+const UNSCHEDULED_FORK_VERSION: Version = [0xFF; 4];
+
+/// The fork schedule that the boot responders agree.
+///
+/// The local Gloas pair comes from a network preset or `[fork_schedule]`. With
+/// it, a responder that schedules that pair agrees with a responder that does
+/// not schedule Gloas yet: only some nodes have the upgrade. The boot schedule
+/// is then the schedule without Gloas, and the local schedule adds the pair.
+/// This is the rule of [`ChainIdentity::local_fork_schedule`], so it holds only
+/// before the Gloas epoch.
+pub(crate) struct BootForkSchedule {
+    local_gloas: Option<(Epoch, Version)>,
+    agreed: Option<ForkSchedule>,
+    /// The agreed schedule came from a responder with the upgrade, so its
+    /// unscheduled Gloas version is not one that a node reported.
+    agreed_from_upgraded: bool,
+    upgraded: bool,
+    not_upgraded: bool,
+}
+
+impl BootForkSchedule {
+    pub(crate) fn new(local_gloas: Option<(Epoch, Version)>) -> Self {
+        Self {
+            local_gloas: local_gloas.filter(|&(epoch, _)| epoch != Epoch::MAX),
+            agreed: None,
+            agreed_from_upgraded: false,
+            upgraded: false,
+            not_upgraded: false,
+        }
+    }
+
+    /// Add the schedule of one responder with a verified root. The first one
+    /// seeds the agreement. Each later one must agree with it. The first
+    /// responder without the upgrade gives the agreed schedule, so the
+    /// result does not depend on the order of the nodes.
+    ///
+    /// `schedule` comes from [`beacon::parse_fork_schedule`] on `spec`. That
+    /// parse is the completeness gate: a missing or malformed key fails
+    /// there, so the key-by-key comparison here can only match or disagree.
+    pub(crate) fn add(
+        &mut self,
+        schedule: ForkSchedule,
+        spec: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), BeaconError> {
+        if self.agreed.is_some() {
+            let upgraded = self.check(spec)?;
+            if !upgraded && self.agreed_from_upgraded {
+                self.agreed = Some(schedule);
+                self.agreed_from_upgraded = false;
+            }
+            return Ok(());
+        }
+        let upgraded =
+            self.local_gloas == Some((schedule.gloas_fork_epoch, schedule.gloas_fork_version));
+        self.agreed_from_upgraded = upgraded;
+        self.agreed = Some(if upgraded {
+            ForkSchedule {
+                gloas_fork_epoch: Epoch::MAX,
+                gloas_fork_version: UNSCHEDULED_FORK_VERSION,
+                ..schedule
+            }
+        } else {
+            schedule
+        });
+        self.note(upgraded);
+        Ok(())
+    }
+
+    /// Compare one more spec with the agreed schedule. `true` when the spec
+    /// schedules the local Gloas pair and the agreed schedule does not. Before
+    /// a seed, there is nothing to compare.
+    pub(crate) fn check(
+        &mut self,
+        spec: &HashMap<String, serde_json::Value>,
+    ) -> Result<bool, BeaconError> {
+        let Some(agreed) = &self.agreed else {
+            return Ok(false);
+        };
+        let disagrees = |schedule: &ForkSchedule| {
+            beacon::compare_fork_schedule(spec, schedule) == ForkScheduleAgreement::Mismatch
+        };
+        if !disagrees(agreed) {
+            self.note(false);
+            return Ok(false);
+        }
+        match self.with_local_gloas(agreed) {
+            Some(upgraded) if !disagrees(&upgraded) => {
+                self.note(true);
+                Ok(true)
+            }
+            _ => Err(disagreement(IdentityField::ForkSchedule)),
+        }
+    }
+
+    /// The boot schedule and the local schedule at `epoch`. `None` when no
+    /// responder seeded the agreement.
+    pub(crate) fn finish(
+        self,
+        epoch: Epoch,
+    ) -> Result<Option<(ForkSchedule, Option<ForkSchedule>)>, BeaconError> {
+        let Some(agreed) = self.agreed.as_ref() else {
+            return Ok(None);
+        };
+        let agreed = agreed.clone();
+        let Some(upgraded) = self.with_local_gloas(&agreed).filter(|_| self.upgraded) else {
+            return Ok(Some((agreed, None)));
+        };
+        if !self.not_upgraded {
+            return Ok(Some((upgraded, None)));
+        }
+        if epoch < upgraded.gloas_fork_epoch {
+            return Ok(Some((agreed, Some(upgraded))));
+        }
+        Err(disagreement(IdentityField::ForkSchedule))
+    }
+
+    fn note(&mut self, upgraded: bool) {
+        if upgraded {
+            self.upgraded = true;
+        } else {
+            self.not_upgraded = true;
+        }
+    }
+
+    /// `schedule` with the local Gloas pair, when `schedule` has no Gloas.
+    fn with_local_gloas(&self, schedule: &ForkSchedule) -> Option<ForkSchedule> {
+        let (epoch, version) = self.local_gloas?;
+        (schedule.gloas_fork_epoch == Epoch::MAX).then(|| ForkSchedule {
+            gloas_fork_epoch: epoch,
+            gloas_fork_version: version,
+            ..schedule.clone()
+        })
+    }
 }
 
 /// The per-node evidence of the identity reads of one pool. Each re-check of
@@ -797,5 +950,117 @@ mod tests {
         let identity = hoodi_identity_before_gloas();
         assert_eq!(identity.epoch_start_ms(HOODI_GLOAS_EPOCH), HOODI_GLOAS_UNIX_SECS * 1000);
         assert_eq!(identity.local_fork_activation(), Some(HOODI_GLOAS_EPOCH));
+    }
+
+    // #1326: boot while only some beacon nodes have the Gloas upgrade.
+
+    const HOODI_GLOAS_PAIR: (Epoch, eth_types::Version) =
+        (HOODI_GLOAS_EPOCH, [0x80, 0x00, 0x09, 0x10]);
+
+    /// The Hoodi spec of one boot responder: with the Hoodi Gloas pair or without Gloas.
+    fn hoodi_responder(upgraded: bool) -> ConfigSpecResponse {
+        hoodi_spec(upgraded.then_some(("143616", HOODI_GLOAS_VERSION)))
+    }
+
+    fn boot_forks(
+        local_gloas: Option<(Epoch, eth_types::Version)>,
+        responders: &[ConfigSpecResponse],
+    ) -> Result<BootForkSchedule, BeaconError> {
+        let mut forks = BootForkSchedule::new(local_gloas);
+        for spec in responders {
+            let schedule = beacon::parse_fork_schedule(&spec.data).expect("hoodi spec");
+            forks.add(schedule, &spec.data)?;
+        }
+        Ok(forks)
+    }
+
+    #[test]
+    fn boot_with_some_nodes_upgraded_signs_with_the_local_pair_before_the_fork() {
+        let want = hoodi_identity_before_gloas();
+        for order in [[false, true], [true, false]] {
+            let responders = order.map(hoodi_responder);
+            let forks = boot_forks(Some(HOODI_GLOAS_PAIR), &responders).expect("agree");
+            let (boot, local) =
+                forks.finish(HOODI_GLOAS_EPOCH - 1).expect("before the fork").expect("a schedule");
+            assert_eq!(boot.gloas_fork_epoch, Epoch::MAX, "{order:?}");
+            assert_eq!(
+                beacon::compare_fork_schedule(&hoodi_spec(None).data, &boot),
+                ForkScheduleAgreement::Match
+            );
+            assert_eq!(local, want.local_fork_schedule, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn boot_with_some_nodes_upgraded_fails_from_the_local_gloas_epoch() {
+        for order in [[false, true], [true, false]] {
+            let responders = order.map(hoodi_responder);
+            let forks = boot_forks(Some(HOODI_GLOAS_PAIR), &responders).expect("agree");
+            let err = forks.finish(HOODI_GLOAS_EPOCH).expect_err("fork started").to_string();
+            assert!(
+                err.ends_with("beacon nodes disagree on the fork schedule"),
+                "{order:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_without_a_local_pair_refuses_the_upgraded_node() {
+        for order in [[false, true], [true, false]] {
+            let err = boot_forks(None, &order.map(hoodi_responder)).err().expect("refused");
+            assert!(
+                err.to_string().ends_with("beacon nodes disagree on the fork schedule"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_refuses_another_gloas_pair_next_to_the_local_pair() {
+        for other in [("143616", "0x80000911"), ("143617", HOODI_GLOAS_VERSION)] {
+            for responders in [
+                [hoodi_responder(false), hoodi_spec(Some(other))],
+                [hoodi_spec(Some(other)), hoodi_responder(false)],
+                [hoodi_responder(true), hoodi_spec(Some(other))],
+            ] {
+                assert!(boot_forks(Some(HOODI_GLOAS_PAIR), &responders).is_err(), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn boot_with_every_node_upgraded_keeps_the_beacon_schedule() {
+        let responders = [true, true].map(hoodi_responder);
+        let upgraded = beacon::parse_fork_schedule(&responders[0].data).expect("hoodi");
+        for epoch in [0, HOODI_GLOAS_EPOCH, HOODI_GLOAS_EPOCH + 1] {
+            let forks = boot_forks(Some(HOODI_GLOAS_PAIR), &responders).expect("agree");
+            assert_eq!(forks.finish(epoch).expect("agree"), Some((upgraded.clone(), None)));
+        }
+    }
+
+    #[test]
+    fn boot_with_no_node_upgraded_keeps_the_beacon_schedule() {
+        let responders = [false, false].map(hoodi_responder);
+        let boot = beacon::parse_fork_schedule(&responders[0].data).expect("hoodi");
+        for local_gloas in [Some(HOODI_GLOAS_PAIR), None] {
+            let forks = boot_forks(local_gloas, &responders).expect("agree");
+            let got = forks.finish(HOODI_GLOAS_EPOCH).expect("agree");
+            assert_eq!(got, Some((boot.clone(), None)));
+        }
+        assert_eq!(BootForkSchedule::new(None).finish(0).expect("empty"), None);
+    }
+
+    /// A spec without a verified root is compared after the loop. It counts
+    /// as a responder that has or does not have the upgrade.
+    #[test]
+    fn unverified_spec_counts_for_the_mixed_upgrade() {
+        let mut forks =
+            boot_forks(Some(HOODI_GLOAS_PAIR), &[hoodi_responder(false)]).expect("seed");
+        assert!(forks.check(&hoodi_responder(true).data).expect("the local pair"));
+        let err = forks.finish(HOODI_GLOAS_EPOCH).expect_err("fork started");
+        assert!(err.to_string().ends_with("beacon nodes disagree on the fork schedule"), "{err}");
+        let mut forks =
+            boot_forks(Some(HOODI_GLOAS_PAIR), &[hoodi_responder(false)]).expect("seed");
+        forks.check(&hoodi_spec(Some(("143616", "0x80000911"))).data).expect_err("another pair");
     }
 }

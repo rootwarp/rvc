@@ -82,9 +82,14 @@ pub(super) async fn probe_configured_remote_signer(config: &Config) {
     // Custom networks have no preset — fall back to mainnet bytes (same as
     // the previous hardcode) rather than failing startup.
     let genesis_fork_version = config.network.genesis_fork_version().unwrap_or([0; 4]);
+    // #1326: the network preset supplies the Gloas epoch when `[fork_schedule]`
+    // is empty. A conflict between the two fails startup elsewhere.
+    let gloas_fork_epoch = config
+        .effective_fork_schedule()
+        .map_or(config.fork_schedule.gloas_fork_epoch, |local| local.gloas_fork_epoch);
     probe_signer_url(
         url,
-        config.fork_schedule.gloas_fork_epoch,
+        gloas_fork_epoch,
         genesis_fork_version,
         PROBE_TIMEOUT,
         !config.doppelganger_detection,
@@ -890,6 +895,20 @@ mod tests {
         assert!(logs_contain(signer_sign_type::PAYLOAD_ATTESTATION));
         assert!(logs_contain(signer_sign_type::PROPOSER_PREFERENCES));
         assert!(logs_contain(signer_sign_type::BUILDER_REQUEST_AUTH));
+    }
+
+    /// #1326: the Hoodi preset schedules Gloas when `[fork_schedule]` is empty.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_capability_probe_preset_gloas_logs_error() {
+        let _lock = probe_metric_lock().await;
+        let server = mock_sign_status(400).await;
+        let (mut config, dir) = empty_keystore_config(server.uri(), None);
+        config.network = crate::config::Network::Hoodi;
+        let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
+        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        assert!(logs_contain("ERROR"), "the Hoodi preset schedules Gloas");
+        assert!(logs_contain("gloas_fork_epoch=143616"));
     }
 
     #[tokio::test]

@@ -28,6 +28,11 @@ pub struct NetworkPreset {
     pub electra_fork_version: Version,
     pub fulu_fork_epoch: Epoch,
     pub fulu_fork_version: Version,
+    /// Gloas epoch and version of the published network config. `None` when
+    /// that config does not schedule Gloas. Beacon nodes that did not get the
+    /// upgrade yet do not schedule it either: see `[fork_schedule]` in
+    /// `docs/gloas-upgrade.md`.
+    pub gloas_fork: Option<(Epoch, Version)>,
     pub genesis_time: u64,
 }
 
@@ -53,6 +58,7 @@ impl NetworkPreset {
         electra_fork_version: [0x05, 0x00, 0x00, 0x00],
         fulu_fork_epoch: 411392,
         fulu_fork_version: [0x06, 0x00, 0x00, 0x00],
+        gloas_fork: None,
         genesis_time: 1606824023,
     };
 
@@ -77,6 +83,8 @@ impl NetworkPreset {
         electra_fork_version: [0x60, 0x00, 0x09, 0x10],
         fulu_fork_epoch: 50688,
         fulu_fork_version: [0x70, 0x00, 0x09, 0x10],
+        // eth-clients/hoodi `metadata/config.yaml` at 615af5e5c734f1515f1ee1b9f935220bb2601b50.
+        gloas_fork: Some((143616, [0x80, 0x00, 0x09, 0x10])),
         genesis_time: 1742213400,
     };
 
@@ -101,6 +109,7 @@ impl NetworkPreset {
         electra_fork_version: [0x06, 0x01, 0x70, 0x00],
         fulu_fork_epoch: 165120,
         fulu_fork_version: [0x07, 0x01, 0x70, 0x00],
+        gloas_fork: None,
         genesis_time: 1695902400,
     };
 
@@ -125,13 +134,15 @@ impl NetworkPreset {
         electra_fork_version: [0x90, 0x00, 0x00, 0x74],
         fulu_fork_epoch: 272640,
         fulu_fork_version: [0x90, 0x00, 0x00, 0x75],
+        // eth-clients/sepolia `metadata/config.yaml` at ddd2eb069df914017a3a40672dfb56e7e895e129.
+        gloas_fork: Some((353024, [0x90, 0x00, 0x00, 0x76])),
         genesis_time: 1655733600,
     };
 
     /// Activation epoch and version of each fork from Phase0 to Fulu.
     ///
-    /// Gloas is not here: its local source is the `[fork_schedule]` table of the
-    /// operator. To look up a fork by chain, find the preset in [`ALL`] by
+    /// Gloas is not here: it is [`Self::gloas_fork`], because a beacon node
+    /// that did not get the upgrade yet does not schedule it. To look up a fork by chain, find the preset in [`ALL`] by
     /// [`Self::genesis_validators_root`].
     pub fn forks(&self) -> [(ForkName, Epoch, Version); 7] {
         [
@@ -304,7 +315,9 @@ mod tests {
              ELECTRA_FORK_VERSION: 0x05000000
              ELECTRA_FORK_EPOCH: 364032
              FULU_FORK_VERSION: 0x06000000
-             FULU_FORK_EPOCH: 411392",
+             FULU_FORK_EPOCH: 411392
+             GLOAS_FORK_VERSION: 0x07000000
+             GLOAS_FORK_EPOCH: 18446744073709551615",
         ),
         (
             "hoodi",
@@ -320,7 +333,9 @@ mod tests {
              ELECTRA_FORK_VERSION: 0x60000910
              ELECTRA_FORK_EPOCH: 2048
              FULU_FORK_VERSION: 0x70000910
-             FULU_FORK_EPOCH: 50688",
+             FULU_FORK_EPOCH: 50688
+             GLOAS_FORK_VERSION: 0x80000910
+             GLOAS_FORK_EPOCH: 143616",
         ),
         (
             "holesky",
@@ -352,7 +367,9 @@ mod tests {
              ELECTRA_FORK_VERSION: 0x90000074
              ELECTRA_FORK_EPOCH: 222464
              FULU_FORK_VERSION: 0x90000075
-             FULU_FORK_EPOCH: 272640",
+             FULU_FORK_EPOCH: 272640
+             GLOAS_FORK_VERSION: 0x90000076
+             GLOAS_FORK_EPOCH: 353024",
         ),
     ];
 
@@ -381,6 +398,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A config without `GLOAS_FORK_EPOCH`, or with the far-future epoch, does
+    /// not schedule Gloas.
+    #[test]
+    fn preset_gloas_fork_matches_the_official_network_configs() {
+        for (name, config) in CONFIG_KATS {
+            let value = |key: &str| {
+                config.lines().find_map(|line| line.trim().strip_prefix(&format!("{key}: ")))
+            };
+            let want = value("GLOAS_FORK_EPOCH")
+                .filter(|epoch| *epoch != u64::MAX.to_string())
+                .map(|epoch| {
+                    let version = value("GLOAS_FORK_VERSION").expect("version");
+                    (epoch.to_string(), version.to_string())
+                });
+            let got = from_name(name)
+                .expect("preset")
+                .gloas_fork
+                .map(|(epoch, version)| (epoch.to_string(), format!("0x{}", hex::encode(version))));
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn hoodi_and_sepolia_schedule_gloas_and_mainnet_and_holesky_do_not() {
+        assert_eq!(NetworkPreset::HOODI.gloas_fork, Some((143_616, [0x80, 0x00, 0x09, 0x10])));
+        assert_eq!(NetworkPreset::SEPOLIA.gloas_fork, Some((353_024, [0x90, 0x00, 0x00, 0x76])));
+        assert_eq!(NetworkPreset::MAINNET.gloas_fork, None);
+        assert_eq!(NetworkPreset::HOLESKY.gloas_fork, None);
     }
 
     #[test]

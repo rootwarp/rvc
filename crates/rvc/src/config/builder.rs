@@ -1069,10 +1069,20 @@ impl ServiceBuilder {
         Arc::new(tracker)
     }
 
+    /// The local Gloas epoch and version: `[fork_schedule]`, or the pair of
+    /// the network preset when the table is empty. `None` when neither
+    /// schedules Gloas.
+    pub fn local_gloas_pair(&self) -> Result<Option<(u64, [u8; 4])>, ConfigError> {
+        Ok(crate::startup::local_gloas_pair(&self.config.effective_fork_schedule()?))
+    }
+
     /// Duration and confirmation from the configured beacon nodes.
     ///
     /// Named networks must report `Network::slot_duration_ms`, the forks of
-    /// `Network::forks` and the preset `genesis_fork_version`. Responding
+    /// `Network::forks` and the preset `genesis_fork_version`. A Gloas pair
+    /// that they schedule must be `Network::gloas_fork`. The local Gloas pair
+    /// (`Config::effective_fork_schedule`) goes into the agreement of the
+    /// nodes, so a node without Gloas agrees before the Gloas epoch. Responding
     /// nodes must report the same duration, the same `SLOTS_PER_EPOCH` as
     /// `Network::slots_per_epoch`, and the same genesis time as the
     /// configured genesis. A named network skips a BN that does not respond
@@ -1095,8 +1105,12 @@ impl ServiceBuilder {
             bn_manager::SpecAgreement::Responding
         };
         let configured_root = self.config.effective_genesis_validators_root()?;
-        let (slot_duration_ms, slots_per_epoch, genesis_time) =
-            beacon.agreed_spec_and_genesis(agreement, &configured_root).await?;
+        // #1326: a node with the local Gloas pair agrees with a node that did
+        // not get the upgrade yet, before the Gloas epoch.
+        let local_gloas = self.local_gloas_pair()?;
+        let (slot_duration_ms, slots_per_epoch, genesis_time) = beacon
+            .agreed_spec_and_genesis_with_local_fork(agreement, &configured_root, local_gloas)
+            .await?;
         let expected_slots = self.config.network.slots_per_epoch();
         if slots_per_epoch != expected_slots {
             return Err(ConfigError::InvalidNetwork(format!(
@@ -1135,6 +1149,21 @@ impl ServiceBuilder {
                         hex::encode(version),
                         self.config.network,
                         hex::encode(want_version),
+                    )));
+                }
+            }
+            // A node without Gloas passes: reconciliation decides by the epoch.
+            let gloas = identity.effective_fork_schedule();
+            let reported = (gloas.gloas_fork_epoch, gloas.gloas_fork_version);
+            if let Some(want) = network.gloas_fork() {
+                if reported.0 != u64::MAX && reported != want {
+                    return Err(ConfigError::InvalidNetwork(format!(
+                        "beacon gloas fork (epoch {}, version 0x{}) does not match {network} \
+                         preset (epoch {}, version 0x{})",
+                        reported.0,
+                        hex::encode(reported.1),
+                        want.0,
+                        hex::encode(want.1),
                     )));
                 }
             }
@@ -3010,7 +3039,7 @@ mod tests {
         }
     }
 
-    /// The preset has no Gloas pair. `[fork_schedule]` is its local source.
+    /// A node with the Gloas pair of the preset.
     #[tokio::test]
     async fn named_network_accepts_a_scheduled_gloas() {
         resolve_with_forks(
@@ -3019,7 +3048,151 @@ mod tests {
             &[("GLOAS_FORK_EPOCH", "143616"), ("GLOAS_FORK_VERSION", "0x80000910")],
         )
         .await
-        .expect("Gloas is not compared with the preset");
+        .expect("the preset pair");
+    }
+
+    /// A preset Gloas pair is compared like each other preset fork. A node
+    /// without Gloas passes here: reconciliation decides by the epoch.
+    #[tokio::test]
+    async fn named_network_refuses_a_gloas_pair_that_differs_from_the_preset() {
+        use crate::config::Network;
+        for (network, preset, epoch, version) in [
+            (Network::Hoodi, NetworkPreset::HOODI, "143617", "0x80000910"),
+            (Network::Hoodi, NetworkPreset::HOODI, "143616", "0x80000911"),
+            (Network::Sepolia, NetworkPreset::SEPOLIA, "353024", "0x90000077"),
+        ] {
+            let err = resolve_with_forks(
+                network,
+                &preset,
+                &[("GLOAS_FORK_EPOCH", epoch), ("GLOAS_FORK_VERSION", version)],
+            )
+            .await
+            .expect_err(version)
+            .to_string();
+            assert!(err.contains("gloas") && err.contains(&format!("{network} preset")), "{err}");
+        }
+        resolve_with_forks(
+            Network::Sepolia,
+            &NetworkPreset::SEPOLIA,
+            &[("GLOAS_FORK_EPOCH", "353024"), ("GLOAS_FORK_VERSION", "0x90000076")],
+        )
+        .await
+        .expect("the Sepolia pair");
+    }
+
+    /// The spec and genesis of Hoodi, with the Hoodi Gloas pair when `upgraded`.
+    async fn mount_hoodi_node(server: &wiremock::MockServer, upgraded: bool, genesis_time: u64) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let preset = NetworkPreset::HOODI;
+        let mut spec = serde_json::json!({
+            "SLOT_DURATION_MS": "12000",
+            "SLOTS_PER_EPOCH": "32",
+            "GENESIS_FORK_VERSION": preset.genesis_fork_version_hex(),
+        });
+        // Each fork after Phase0 has an epoch key and a version key.
+        for (fork, epoch, version) in preset.forks().into_iter().skip(1) {
+            let key = fork.as_ref().to_ascii_uppercase();
+            spec[format!("{key}_FORK_EPOCH")] = epoch.to_string().into();
+            spec[format!("{key}_FORK_VERSION")] = format!("0x{}", hex::encode(version)).into();
+        }
+        if upgraded {
+            spec["GLOAS_FORK_EPOCH"] = "143616".into();
+            spec["GLOAS_FORK_VERSION"] = "0x80000910".into();
+        }
+        let genesis = serde_json::json!({
+            "genesis_time": genesis_time.to_string(),
+            "genesis_validators_root": preset.genesis_validators_root_hex(),
+            "genesis_fork_version": preset.genesis_fork_version_hex(),
+        });
+        for (route, data) in [("/eth/v1/config/spec", spec), ("/eth/v1/beacon/genesis", genesis)] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })),
+                )
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// #1326: rvc restarts while only one of two beacon nodes has the upgrade
+    /// that schedules Gloas. The chain is Hoodi with a recent genesis, so the
+    /// Hoodi Gloas epoch is in the future on each date.
+    async fn boot_during_a_mixed_upgrade(
+        fork_schedule: crate::config::ForkScheduleConfig,
+    ) -> (Result<(u64, bool), ConfigError>, Arc<BnManager>) {
+        let genesis_time = unix_now_secs() - 60;
+        let servers = [wiremock::MockServer::start().await, wiremock::MockServer::start().await];
+        mount_hoodi_node(&servers[0], false, genesis_time).await;
+        mount_hoodi_node(&servers[1], true, genesis_time).await;
+        let builder = ServiceBuilder::new(Config {
+            beacon_url: servers[0].uri(),
+            beacon_nodes: servers.iter().map(|server| server.uri()).collect(),
+            network: crate::config::Network::Custom,
+            genesis_time: Some(genesis_time),
+            genesis_validators_root: Some(NetworkPreset::HOODI.genesis_validators_root_hex()),
+            fork_schedule,
+            ..create_minimal_config()
+        });
+        let manager = builder.build_bn_manager().expect("main BnManager");
+        (builder.resolve_slot_duration_ms(&manager).await, manager)
+    }
+
+    /// The boot agreement takes the preset pair when `[fork_schedule]` is empty.
+    #[test]
+    fn local_gloas_pair_is_the_preset_pair_or_the_table() {
+        use crate::config::{ForkScheduleConfig, Network};
+        let pair = |network, fork_schedule| {
+            ServiceBuilder::new(Config { network, fork_schedule, ..create_minimal_config() })
+                .local_gloas_pair()
+        };
+        let table = ForkScheduleConfig {
+            gloas_fork_epoch: Some(600_000),
+            gloas_fork_version: Some("0x07000000".to_string()),
+        };
+        assert_eq!(
+            pair(Network::Hoodi, Default::default()).ok(),
+            Some(Some((143_616, [0x80, 0, 0x09, 0x10])))
+        );
+        assert_eq!(
+            pair(Network::Sepolia, Default::default()).ok(),
+            Some(Some((353_024, [0x90, 0, 0, 0x76])))
+        );
+        assert_eq!(pair(Network::Mainnet, Default::default()).ok(), Some(None));
+        assert_eq!(
+            pair(Network::Custom, table.clone()).ok(),
+            Some(Some((600_000, [0x07, 0, 0, 0])))
+        );
+        assert!(pair(Network::Hoodi, table).is_err(), "another pair than the preset");
+    }
+
+    #[tokio::test]
+    async fn boot_during_a_mixed_upgrade_admits_both_nodes_with_the_fork_schedule_pair() {
+        let (result, manager) = boot_during_a_mixed_upgrade(crate::config::ForkScheduleConfig {
+            gloas_fork_epoch: Some(143_616),
+            gloas_fork_version: Some("0x80000910".to_string()),
+        })
+        .await;
+        result.expect("boot");
+        let scores = manager.health_scores().await;
+        assert_eq!(scores.len(), 2);
+        assert!(scores.iter().all(|score| score.admitted), "{scores:?}");
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(identity.fork_schedule.gloas_fork_epoch, u64::MAX);
+        let local = identity.local_fork_schedule.expect("the [fork_schedule] pair");
+        assert_eq!(
+            (local.gloas_fork_epoch, local.gloas_fork_version),
+            (143_616, [0x80, 0, 0x09, 0x10])
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_during_a_mixed_upgrade_without_fork_schedule_refuses_the_upgraded_node() {
+        let (result, manager) = boot_during_a_mixed_upgrade(Default::default()).await;
+        let err = result.expect_err("no local pair").to_string();
+        assert!(err.contains("disagree on the fork schedule"), "{err}");
+        assert!(manager.agreed_chain_identity().await.is_none());
     }
 
     #[tokio::test]
