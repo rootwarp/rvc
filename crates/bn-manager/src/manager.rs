@@ -10431,45 +10431,34 @@ mod tests {
 
     /// BN-1 fails fast, BN-2 hangs. The 500 is the result: a later attempt
     /// timeout does not replace it. BN-1's tracker already holds that failure.
-    #[tokio::test]
+    /// The stubs run on the paused test clock, so a stalled runner cannot pass
+    /// the deadline before BN-2's attempt starts (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn outer_timeout_no_longer_drops_a_recorded_failure() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use std::sync::atomic::Ordering;
 
-        let bn1 = MockServer::start().await;
-        let bn2 = MockServer::start().await;
         let budget = Duration::from_millis(200);
+        let hang = Duration::from_secs(3);
+        let (bn1, bn1_hits) =
+            paused_produce_server(500, "primary down".to_string(), Duration::ZERO).await;
+        let (bn2, bn2_hits) =
+            paused_produce_server(200, ATTESTER_DUTIES_BODY.to_string(), hang).await;
+        let manager = attester_manager(vec![bn1, bn2], budget);
+        let hits = [&*bn1_hits, &*bn2_hits];
 
-        Mock::given(method("POST"))
-            .and(path("/eth/v1/validator/duties/attester/1"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("primary down"))
-            .expect(1)
-            .mount(&bn1)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/eth/v1/validator/duties/attester/1"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(
-                        r#"{"dependent_root":"0xabc","execution_optimistic":false,"data":[]}"#,
-                    )
-                    .set_delay(Duration::from_secs(3)),
-            )
-            .mount(&bn2)
-            .await;
-
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]))
-            .unwrap()
-            .with_operation_timeouts(OperationTimeouts {
-                duty_fetch: budget,
-                ..OperationTimeouts::default()
-            });
-
-        let err = manager.get_attester_duties(1, &["1".to_string()]).await.unwrap_err();
+        let start = tokio::time::Instant::now();
+        let indices = ["1".to_string()];
+        let call = manager.get_attester_duties(1, &indices);
+        tokio::pin!(call);
+        let err = fail_fast_then_hang_to_deadline(&mut call, &manager, hits, start, budget)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, BeaconError::ApiError { status: 500, .. }),
             "BN-1's 500 stays when BN-2's attempt times out, got {err:?}"
         );
+        assert_eq!(bn1_hits.load(Ordering::SeqCst), 1, "BN-1 gets one request");
+        assert!(bn2_hits.load(Ordering::SeqCst) >= 1, "BN-2's attempt must start");
 
         let trackers = manager.health_trackers().read().await;
         assert!(
@@ -10610,45 +10599,30 @@ mod tests {
         assert!(bound <= tight);
     }
 
-    #[tokio::test]
+    /// The stub and the clock are paused, so a stalled runner adds no measured
+    /// time, and a request that is sent reaches the stub (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn exhausted_deadline_returns_operation_timeout_without_starting_an_attempt() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use std::sync::atomic::Ordering;
 
-        let bn = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/beacon/genesis"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"data":{"genesis_time":"1606824023","genesis_validators_root":"0xabc","genesis_fork_version":"0x00000000"}}"#,
-            ))
-            .mount(&bn)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/validator/payload_attestation_data"))
-            .respond_with(ResponseTemplate::new(204))
-            .mount(&bn)
-            .await;
-
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn.uri()])).unwrap();
+        let body = r#"{"data":{"genesis_time":"1606824023","genesis_validators_root":"0xabc","genesis_fork_version":"0x00000000"}}"#;
+        let (bn, bn_hits) = paused_produce_server(200, body.to_string(), Duration::ZERO).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![bn])).unwrap();
         let past = tokio::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
-        let epsilon = Duration::from_millis(50);
-        assert!(ATTEMPT_TIMEOUT_FLOOR > epsilon * 3, "a floor-sized sleep must miss this bound");
 
-        let started = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let err = manager
             .query_first_inner("get_genesis", BnRole::All, HealthTier::SmallLag, Some(past), &|c| {
                 Box::pin(c.get_genesis())
             })
             .await
-            .unwrap_err();
-        let elapsed = started.elapsed();
+            .expect_err("an exhausted deadline must not return the genesis");
         assert!(
             matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == "get_genesis"),
             "{err:?}"
         );
-        assert!(elapsed <= epsilon, "elapsed {elapsed:?} exceeded {epsilon:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO, "an exhausted deadline must not wait");
 
-        let started = std::time::Instant::now();
         let err = manager
             .query_first_prefer_some_inner(
                 "get_payload_attestation_data",
@@ -10658,45 +10632,33 @@ mod tests {
                 &|c| Box::pin(c.get_payload_attestation_data(7)),
             )
             .await
-            .unwrap_err();
-        let elapsed = started.elapsed();
+            .expect_err("an exhausted deadline must not return data");
         assert!(
             matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == "get_payload_attestation_data"),
             "{err:?}"
         );
-        assert!(elapsed <= epsilon, "elapsed {elapsed:?} exceeded {epsilon:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO, "an exhausted deadline must not wait");
 
-        assert!(
-            bn.received_requests().await.unwrap().is_empty(),
-            "exhausted deadline must not send a request"
-        );
+        assert_eq!(bn_hits.load(Ordering::SeqCst), 0, "exhausted deadline must not send a request");
     }
 
     /// A 204 from BN-1 must not turn BN-2's deadline expiry into `Ok(None)`.
-    #[tokio::test]
+    /// The clock is paused, so a stalled runner cannot pass the deadline
+    /// before BN-2's attempt starts (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn prefer_some_204_then_hang_is_operation_timeout() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        use wiremock::MockServer;
-
-        let epsilon = Duration::from_millis(50);
         let budget = Duration::from_millis(20);
-        assert!(ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget) > epsilon * 3);
+        assert!(budget + G7_TICK < ATTEMPT_TIMEOUT_FLOOR, "an uncapped floor must pass the limit");
 
-        let primary = MockServer::start().await;
-        let secondary = MockServer::start().await;
-        let primary_ep = primary.uri();
-        let secondary_ep = secondary.uri();
+        let manager = manager_with_endpoints(&["bn-1", "bn-2"]);
         let secondary_started = Arc::new(AtomicBool::new(false));
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![primary_ep.clone(), secondary_ep.clone()]))
-                .unwrap();
-
         let flag = Arc::clone(&secondary_started);
         let hang = ATTEMPT_TIMEOUT_FLOOR + Duration::from_millis(500);
-        let deadline = checked_deadline(tokio::time::Instant::now(), budget);
-        let started = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
+        let deadline = checked_deadline(start, budget);
         let err = manager
             .query_first_prefer_some_inner(
                 "get_payload_attestation_data",
@@ -10705,14 +10667,14 @@ mod tests {
                 Some(deadline),
                 &move |c| {
                     let ep = c.endpoint().to_string();
-                    let secondary_ep = secondary_ep.clone();
                     let flag = Arc::clone(&flag);
                     Box::pin(async move {
-                        let result: Result<Option<()>, BeaconError> = if ep == secondary_ep {
+                        let result: Result<Option<()>, BeaconError> = if ep.contains("bn-2") {
                             flag.store(true, Ordering::SeqCst);
                             tokio::time::sleep(hang).await;
                             Err(BeaconError::HttpError("hung".into()))
                         } else {
+                            assert!(ep.contains("bn-1"), "unexpected endpoint {ep}");
                             Ok(None)
                         };
                         result
@@ -10720,20 +10682,15 @@ mod tests {
                 },
             )
             .await
-            .unwrap_err();
-        let elapsed = started.elapsed();
+            .expect_err("204 then hang must not be Ok(None)");
+        let elapsed = start.elapsed();
 
         assert!(
             matches!(err, BeaconError::OperationTimeout { .. }),
             "204 then hang must stay OperationTimeout, got {err:?}"
         );
         assert!(secondary_started.load(Ordering::SeqCst), "BN-2's attempt must start");
-        assert!(
-            elapsed <= budget + epsilon,
-            "elapsed {elapsed:?} exceeded deadline+ε ({:?}); floor is {:?}",
-            budget + epsilon,
-            ATTEMPT_TIMEOUT_FLOOR
-        );
+        assert_ends_at_deadline(elapsed, budget);
     }
 
     /// Budget above the production floor, so a hung primary's slice leaves time
@@ -10863,81 +10820,62 @@ mod tests {
         assert!(elapsed < hang, "elapsed {elapsed:?} waited for the primary hang {hang:?}");
     }
 
-    #[tokio::test]
+    /// The stub runs on the paused test clock, so a stalled runner can neither
+    /// spend the budget nor let the stub answer (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn remaining_below_floor_bounds_the_whole_operation() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use std::sync::atomic::Ordering;
 
-        let epsilon = Duration::from_millis(50);
         let budget = Duration::from_millis(20);
-        assert!(
-            ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget) > epsilon * 3,
-            "FLOOR - remaining must be several times ε"
+        let hang = ATTEMPT_TIMEOUT_FLOOR + Duration::from_millis(500);
+        assert!(budget + G7_TICK < ATTEMPT_TIMEOUT_FLOOR, "an uncapped floor must pass the limit");
+
+        let body = r#"{"data":{"genesis_time":"1606824023","genesis_validators_root":"0xabc","genesis_fork_version":"0x00000000"}}"#;
+        let (bn, bn_hits) = paused_produce_server(200, body.to_string(), hang).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![bn])).unwrap();
+        let hits = [&*bn_hits];
+
+        let start = tokio::time::Instant::now();
+        let deadline = checked_deadline(start, budget);
+        fn get_genesis(c: &BeaconClient) -> BoxFut<'_, GenesisResponse> {
+            Box::pin(c.get_genesis())
+        }
+        let call = manager.query_first_inner(
+            "get_genesis",
+            BnRole::All,
+            HealthTier::SmallLag,
+            Some(deadline),
+            &get_genesis,
         );
-
-        let bn = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/beacon/genesis"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(
-                        r#"{"data":{"genesis_time":"1606824023","genesis_validators_root":"0xabc","genesis_fork_version":"0x00000000"}}"#,
-                    )
-                    .set_delay(ATTEMPT_TIMEOUT_FLOOR + Duration::from_millis(500)),
-            )
-            .mount(&bn)
-            .await;
-
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn.uri()])).unwrap();
-        let deadline = checked_deadline(tokio::time::Instant::now(), budget);
-        let started = std::time::Instant::now();
-        let err = manager
-            .query_first_inner(
-                "get_genesis",
-                BnRole::All,
-                HealthTier::SmallLag,
-                Some(deadline),
-                &|c| Box::pin(c.get_genesis()),
-            )
+        tokio::pin!(call);
+        let err = tick_until(&mut call, &manager, &hits, start, budget + G7_TICK, || false)
             .await
+            .expect("the call ends by the limit")
             .unwrap_err();
-        let elapsed = started.elapsed();
         assert!(
             matches!(err, BeaconError::OperationTimeout { ref operation, .. } if operation == "get_genesis"),
             "{err:?}"
         );
-        assert!(
-            elapsed <= budget + epsilon,
-            "elapsed {elapsed:?} exceeded deadline+ε ({:?}); a bare floor would overshoot by {:?}",
-            budget + epsilon,
-            ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget)
-        );
+        assert_ends_at_deadline(start.elapsed(), budget);
+        assert_eq!(bn_hits.load(Ordering::SeqCst), 1, "the BN must receive the request");
     }
 
-    #[tokio::test]
+    /// The clock is paused, so a stalled runner cannot pass the deadline
+    /// before BN-2's attempt starts (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn single_remaining_bn_is_bounded_by_the_deadline() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        use wiremock::MockServer;
-
-        let epsilon = Duration::from_millis(50);
         let budget = Duration::from_millis(20);
-        assert!(ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget) > epsilon * 3);
+        assert!(budget + G7_TICK < ATTEMPT_TIMEOUT_FLOOR, "an uncapped floor must pass the limit");
 
-        let primary = MockServer::start().await;
-        let secondary = MockServer::start().await;
-        let primary_ep = primary.uri();
-        let secondary_ep = secondary.uri();
+        let manager = manager_with_endpoints(&["bn-1", "bn-2"]);
         let secondary_started = Arc::new(AtomicBool::new(false));
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![primary_ep.clone(), secondary_ep.clone()]))
-                .unwrap();
-
         let flag = Arc::clone(&secondary_started);
         let hang = ATTEMPT_TIMEOUT_FLOOR + Duration::from_millis(500);
-        let deadline = checked_deadline(tokio::time::Instant::now(), budget);
-        let started = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
+        let deadline = checked_deadline(start, budget);
         let err = manager
             .query_first_inner(
                 "get_genesis",
@@ -10946,16 +10884,14 @@ mod tests {
                 Some(deadline),
                 &move |c| {
                     let ep = c.endpoint().to_string();
-                    let primary_ep = primary_ep.clone();
-                    let secondary_ep = secondary_ep.clone();
                     let flag = Arc::clone(&flag);
                     Box::pin(async move {
-                        let result: Result<(), BeaconError> = if ep == secondary_ep {
+                        let result: Result<(), BeaconError> = if ep.contains("bn-2") {
                             flag.store(true, Ordering::SeqCst);
                             tokio::time::sleep(hang).await;
                             Err(BeaconError::HttpError("hung".into()))
                         } else {
-                            assert_eq!(ep, primary_ep);
+                            assert!(ep.contains("bn-1"), "unexpected endpoint {ep}");
                             Err(BeaconError::ApiError { status: 500, message: "fast".into() })
                         };
                         result
@@ -10964,66 +10900,46 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let elapsed = started.elapsed();
+        let elapsed = start.elapsed();
 
         assert!(
             matches!(err, BeaconError::ApiError { status: 500, .. }),
             "the earlier 500 stays after the last attempt hits the deadline, got {err:?}"
         );
         assert!(secondary_started.load(Ordering::SeqCst), "BN-2's attempt must start");
-        assert!(
-            elapsed <= budget + epsilon,
-            "elapsed {elapsed:?} exceeded deadline+ε ({:?}), not deadline+FLOOR ({:?})",
-            budget + epsilon,
-            budget + ATTEMPT_TIMEOUT_FLOOR
-        );
+        assert_ends_at_deadline(elapsed, budget);
     }
 
     /// The other two accumulators: a fast failure is on the tracker when the
-    /// outer wrapper cancels the hung attempt.
-    #[tokio::test]
+    /// outer wrapper cancels the hung attempt. The clock is paused, so a stalled
+    /// runner cannot cut BN-1's attempt (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn eager_recording_on_prefer_some_and_failover_survives_outer_timeout() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let budget = Duration::from_millis(200);
         let hang = Duration::from_secs(3);
 
-        let bn1 = MockServer::start().await;
-        let bn2 = MockServer::start().await;
-        for (server, status, delay) in [(&bn1, 500u16, Duration::ZERO), (&bn2, 200, hang)] {
-            Mock::given(method("GET"))
-                .and(path("/eth/v1/validator/payload_attestation_data"))
-                .respond_with(
-                    ResponseTemplate::new(status)
-                        .set_body_string(if status == 200 {
-                            r#"{"data":{"beacon_block_root":"0x11","slot":"7","payload_present":true,"blob_data_available":false}}"#
-                        } else {
-                            "down"
-                        })
-                        .set_delay(delay),
-                )
-                .mount(server)
-                .await;
-        }
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]))
-            .unwrap()
-            .with_operation_timeouts(OperationTimeouts {
-                attestation_fetch: budget,
-                ..OperationTimeouts::default()
-            });
-        let err = manager.get_payload_attestation_data(7).await.unwrap_err();
+        let body = r#"{"data":{"beacon_block_root":"0x11","slot":"7","payload_present":true,"blob_data_available":false}}"#;
+        let (bn1, bn1_hits) = paused_produce_server(500, "down".to_string(), Duration::ZERO).await;
+        let (bn2, bn2_hits) = paused_produce_server(200, body.to_string(), hang).await;
+        let manager =
+            BnManager::new(BnManagerConfig::new(vec![bn1, bn2])).unwrap().with_operation_timeouts(
+                OperationTimeouts { attestation_fetch: budget, ..OperationTimeouts::default() },
+            );
+        let start = tokio::time::Instant::now();
+        let call = manager.get_payload_attestation_data(7);
+        tokio::pin!(call);
+        let hits = [&*bn1_hits, &*bn2_hits];
+        let err = fail_fast_then_hang_to_deadline(&mut call, &manager, hits, start, budget)
+            .await
+            .unwrap_err();
         assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
         assert!(manager.health_trackers().read().await[0].error_rate() > 0.0);
 
         // Inner budget stays long so BN-2's attempt is cut by the outer wrapper,
         // not by `query_failover`'s own per-attempt timeout (that path records on
         // the way out and would not prove the eager write).
-        let bn1 = MockServer::start().await;
-        let bn2 = MockServer::start().await;
-        let secondary = bn2.uri();
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![bn1.uri(), secondary.clone()])).unwrap();
+        let manager = manager_with_endpoints(&["bn-1", "bn-2"]);
+        let start = tokio::time::Instant::now();
         let err = manager
             .with_op_timeout(
                 "produce_block_v4",
@@ -11037,12 +10953,12 @@ mod tests {
                     None,
                     move |c| {
                         let ep = c.endpoint().to_string();
-                        let secondary = secondary.clone();
                         Box::pin(async move {
-                            let result: Result<(), BeaconError> = if ep == secondary {
+                            let result: Result<(), BeaconError> = if ep.contains("bn-2") {
                                 tokio::time::sleep(hang).await;
                                 Err(BeaconError::Timeout)
                             } else {
+                                assert!(ep.contains("bn-1"), "unexpected endpoint {ep}");
                                 Err(BeaconError::ApiError { status: 500, message: "fast".into() })
                             };
                             result
@@ -11053,6 +10969,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
+        assert_eq!(start.elapsed(), budget, "the outer wrapper cancels at the budget");
         assert!(
             manager.health_trackers().read().await[0].error_rate() > 0.0,
             "produce_block_v4 must record the earlier BN before its outer wrapper cancels the hang"
@@ -11190,6 +11107,29 @@ mod tests {
             );
             tokio::time::advance(G7_TICK).await;
         }
+    }
+
+    /// Two BNs: BN 0 fails at once, and BN 1 hangs past `budget`. The paused
+    /// clock stays at zero until BN 1 has the request. BN 0's answer comes
+    /// over loopback, so a tick before it arrives could spend BN 0's attempt
+    /// (#1269). Then the clock moves to the deadline, and the call must end
+    /// there.
+    async fn fail_fast_then_hang_to_deadline<T>(
+        call: &mut (impl Future<Output = T> + Unpin),
+        manager: &BnManager,
+        hits: [&std::sync::atomic::AtomicUsize; 2],
+        start: tokio::time::Instant,
+        budget: Duration,
+    ) -> T {
+        let bn1_reached = || hits[1].load(std::sync::atomic::Ordering::SeqCst) >= 1;
+        let early = poll_without_clock(call, "BN 1's request after BN 0 failed", bn1_reached).await;
+        assert!(early.is_none(), "the call ended before BN 1 had the request");
+        assert_eq!(start.elapsed(), Duration::ZERO, "the clock moved before BN 1 had the request");
+        let output = tick_until(call, manager, &hits, start, budget + G7_TICK, || false)
+            .await
+            .expect("the call ends by the limit");
+        assert_ends_at_deadline(start.elapsed(), budget);
+        output
     }
 
     /// The two-BN split: the first attempt ends at `budget / 2`, or one tick
@@ -11494,42 +11434,42 @@ mod tests {
         }
     }
 
-    /// Hanging BN, blocks topic off so `query_first` owns the deadline.
-    /// Real time: budget + the RR-1.3 ε, not `tokio::time::pause`.
-    #[tokio::test(flavor = "current_thread")]
-    async fn publish_block_contents_uses_the_block_publication_timeout() {
-        use wiremock::matchers::any;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let budget = Duration::from_millis(40);
-        let epsilon = Duration::from_millis(50);
+    /// One BN on the paused clock that hangs past an uncapped floor, with the
+    /// blocks topic off and `block_publication` set to `budget`.
+    async fn hung_block_publication_manager(
+        budget: Duration,
+    ) -> (BnManager, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let hang = Duration::from_millis(400);
         assert!(hang > ATTEMPT_TIMEOUT_FLOOR, "hang must outlast an uncapped floor");
-        assert!(
-            ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget) > epsilon * 3,
-            "FLOOR ({ATTEMPT_TIMEOUT_FLOOR:?}) - budget ({budget:?}) must be several times ε ({epsilon:?})"
-        );
-
-        let bn = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_body_string("{}").set_delay(hang))
-            .mount(&bn)
-            .await;
-
-        let mut config = BnManagerConfig::new(vec![bn.uri()]);
+        assert!(budget + G7_TICK < ATTEMPT_TIMEOUT_FLOOR, "an uncapped floor must pass the limit");
+        let (bn, hits) = paused_produce_server(200, "{}".to_string(), hang).await;
+        let mut config = BnManagerConfig::new(vec![bn]);
         config.broadcast_topics.blocks = false;
         let manager =
             BnManager::new(config).expect("BnManager").with_operation_timeouts(OperationTimeouts {
                 block_publication: budget,
                 ..OperationTimeouts::default()
             });
+        (manager, hits)
+    }
 
-        let started = std::time::Instant::now();
-        let err = manager
-            .publish_block_contents(&sample_block_contents(), "electra", None)
+    /// Hanging BN, blocks topic off so `query_first` owns this call's deadline.
+    /// The stub runs on the paused test clock, so a stalled runner cannot
+    /// spend the budget (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn publish_block_contents_uses_the_block_publication_timeout() {
+        let budget = Duration::from_millis(40);
+        let (manager, bn_hits) = hung_block_publication_manager(budget).await;
+        let hits = [&*bn_hits];
+
+        let start = tokio::time::Instant::now();
+        let contents = sample_block_contents();
+        let call = manager.publish_block_contents(&contents, "electra", None);
+        tokio::pin!(call);
+        let err = tick_until(&mut call, &manager, &hits, start, budget + G7_TICK, || false)
             .await
+            .expect("the call ends by the limit")
             .expect_err("hanging BN must time out");
-        let elapsed = started.elapsed();
         assert!(
             matches!(
                 err,
@@ -11537,10 +11477,11 @@ mod tests {
             ),
             "{err:?}"
         );
-        assert!(
-            elapsed <= budget + epsilon,
-            "elapsed {elapsed:?} exceeded block_publication budget+ε ({:?})",
-            budget + epsilon
+        assert_ends_at_deadline(start.elapsed(), budget);
+        assert_eq!(
+            bn_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the BN must receive the request"
         );
     }
 
@@ -11689,40 +11630,22 @@ mod tests {
     }
 
     /// Hanging BN, blocks topic off so `query_first` owns this call's deadline.
-    #[tokio::test(flavor = "current_thread")]
+    /// The stub runs on the paused test clock, so a stalled runner cannot
+    /// spend the budget (#1269).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn publish_blinded_block_uses_the_block_publication_timeout() {
-        use wiremock::matchers::any;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let budget = Duration::from_millis(40);
-        let epsilon = Duration::from_millis(50);
-        let hang = Duration::from_millis(400);
-        assert!(hang > ATTEMPT_TIMEOUT_FLOOR, "hang must outlast an uncapped floor");
-        assert!(
-            ATTEMPT_TIMEOUT_FLOOR.saturating_sub(budget) > epsilon * 3,
-            "FLOOR ({ATTEMPT_TIMEOUT_FLOOR:?}) - budget ({budget:?}) must be several times ε ({epsilon:?})"
-        );
+        let (manager, bn_hits) = hung_block_publication_manager(budget).await;
+        let hits = [&*bn_hits];
 
-        let bn = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_body_string("{}").set_delay(hang))
-            .mount(&bn)
-            .await;
-
-        let mut config = BnManagerConfig::new(vec![bn.uri()]);
-        config.broadcast_topics.blocks = false;
-        let manager =
-            BnManager::new(config).expect("BnManager").with_operation_timeouts(OperationTimeouts {
-                block_publication: budget,
-                ..OperationTimeouts::default()
-            });
-
-        let started = std::time::Instant::now();
-        let err = manager
-            .publish_blinded_block(&sample_signed_blinded_block(), "deneb")
+        let start = tokio::time::Instant::now();
+        let block = sample_signed_blinded_block();
+        let call = manager.publish_blinded_block(&block, "deneb");
+        tokio::pin!(call);
+        let err = tick_until(&mut call, &manager, &hits, start, budget + G7_TICK, || false)
             .await
+            .expect("the call ends by the limit")
             .expect_err("hanging BN must time out");
-        let elapsed = started.elapsed();
         assert!(
             matches!(
                 err,
@@ -11730,10 +11653,11 @@ mod tests {
             ),
             "{err:?}"
         );
-        assert!(
-            elapsed <= budget + epsilon,
-            "elapsed {elapsed:?} exceeded block_publication budget+ε ({:?})",
-            budget + epsilon
+        assert_ends_at_deadline(start.elapsed(), budget);
+        assert_eq!(
+            bn_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the BN must receive the request"
         );
     }
 
