@@ -2682,11 +2682,11 @@ fn executor_reads_the_detached_marker_from_a_comment_token() {
 
 #[test]
 fn executor_names_the_literal_the_mask_does_not_cover() {
-    let src = "fn f() {\n    let _ = c\"x\";\n    executor.spawn(\"t\", tier, async {});\n}\n";
+    let src = "fn f() {\n    let _ = 'é';\n    executor.spawn(\"t\", tier, async {});\n}\n";
     let err = site_error(src);
     assert!(err.contains("a.rs") && err.contains("lexer mask disagreed"), "{err}");
-    assert!(err.contains("line 2: `c\"x\"`"), "{err}");
-    let byte = "fn f() { let _ = (b\"x\", br#\"y\"#, cr#\"z\"#); executor.spawn(\"t\", tier, async {}); }\n";
+    assert!(err.contains("line 2: `'é'`"), "{err}");
+    let byte = "fn f() { let _ = (b\"x\", br#\"y\"#, c\"w\", cr#\"z\"#); executor.spawn(\"t\", tier, async {}); }\n";
     assert_eq!(site_tasks(byte), ["t"]);
 }
 

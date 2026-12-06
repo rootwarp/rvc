@@ -27,7 +27,9 @@
 //! does not parse gives failing hits (fail closed).
 
 use ra_ap_rustc_lexer::{strip_shebang, tokenize, FrontmatterAllowed, LiteralKind, TokenKind};
-use rvc_architecture_tests::{byte_in_code, is_rust_ws, non_code_spans, ResolveError, SourceItems};
+use rvc_architecture_tests::{
+    byte_in_code, is_rust_ws, non_code_spans, tracked_repo, ResolveError, SourceItems, TrackedFile,
+};
 use syn::buffer::Cursor;
 use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
@@ -112,7 +114,7 @@ struct Inv {
     item: &'static str,
     class: Class,
     wildcard: bool,
-    /// Normalised full source line: trim, then collapse ASCII whitespace to one space.
+    /// Normalised full source line: trim, then collapse each `is_rust_ws` run to one space.
     fp: &'static str,
     verdict: Verdict,
     issue: &'static str,
@@ -132,7 +134,7 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 64),
+    (Class::GeForkName, 68),
     (Class::IndexZero, 8),
     (Class::MatchForkName, 14),
     (Class::StringDispatch, 12),
@@ -387,6 +389,24 @@ const INVENTORY: &[Inv] = &[
     ),
     inv(
         "crates/eth-types/src/fork.rs",
+        "ForkName::pre_deneb_body_fixed_len",
+        Class::GeForkName,
+        false,
+        "if self == Self::Bellatrix {",
+        Verdict::InheritIntentionally,
+        "781",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
+        "ForkName::pre_deneb_body_fixed_len",
+        Class::GeForkName,
+        false,
+        "} else if self == Self::Capella {",
+        Verdict::InheritIntentionally,
+        "781",
+    ),
+    inv(
+        "crates/eth-types/src/fork.rs",
         "tests::test_fork_name_gloas_identity",
         Class::GeForkName,
         false,
@@ -456,6 +476,15 @@ const INVENTORY: &[Inv] = &[
         "assert!(ForkName::Fulu < ForkName::Gloas);",
         Verdict::TestOnly,
         "—",
+    ),
+    inv(
+        "crates/eth-types/src/hex_fixed.rs",
+        "macro_rules!bytes_hex_mod",
+        Class::GeForkName,
+        false,
+        "if decoded.len() != BYTES_LEN {",
+        Verdict::InheritIntentionally,
+        "781",
     ),
     inv(
         "crates/eth-types/src/networks.rs",
@@ -537,6 +566,15 @@ const INVENTORY: &[Inv] = &[
         "< ForkName::Gloas",
         Verdict::TestOnly,
         "—",
+    ),
+    inv(
+        "crates/rvc/src/liveness_loop.rs",
+        "macro_rules!refresh_indices_from_pubkey_map_impl",
+        Class::GeForkName,
+        false,
+        "if after > before {",
+        Verdict::InheritIntentionally,
+        "781",
     ),
     inv(
         "crates/rvc/src/orchestrator/aggregation.rs",
@@ -1169,34 +1207,89 @@ fn workspace_root() -> PathBuf {
 }
 
 fn is_scanner_path(rel: &str) -> bool {
-    rel.ends_with("architecture-tests/tests/fork_hazard_inventory.rs")
+    rel == SCANNER_REL
 }
 
-fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+/// `path` at token `i` is the key of a `#[path = …]` attribute, or of a
+/// `path = …` in a `cfg_attr(…)` of one.
+fn path_attribute(src: &str, toks: &[CodeTok], i: usize) -> bool {
+    let punct = |j: usize, c: u8| toks.get(j).is_some_and(|t| is_punct(src, t, c));
+    let attr = |open: usize| {
+        punct(open, b'[')
+            && open > 0
+            && (punct(open - 1, b'#')
+                || (punct(open - 1, b'!') && open > 1 && punct(open - 2, b'#')))
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name == "target" || name.starts_with('.') {
-                continue;
-            }
-            collect_rs(&path, out);
-        } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
-            out.push(path);
+    let mut j = i;
+    while j > 0 && punct(j - 1, b',') {
+        let Some(open) = enclosing_open(src, toks, j - 1) else {
+            return false;
+        };
+        if !(punct(open, b'(') && open > 0 && is_word(src, &toks[open - 1], "cfg_attr")) {
+            return false;
+        }
+        j = open - 1;
+        if j > 0 && attr(j - 1) {
+            return true;
         }
     }
+    j == i && j > 0 && attr(j - 1)
 }
 
-/// `crates/**` + `bin/**` `*.rs` (src + tests + benches + examples).
-fn crates_and_bin_rs(root: &Path) -> Vec<PathBuf> {
+/// Index of the open token of the innermost group around token `i`.
+fn enclosing_open(src: &str, toks: &[CodeTok], i: usize) -> Option<usize> {
+    let mut depth = 0;
+    for j in (0..i).rev() {
+        if is_close(src, &toks[j]) {
+            depth += 1;
+        } else if is_open(src, &toks[j]) {
+            if depth == 0 {
+                return Some(j);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// `rel` joined to the directory of `from`, with `.` and `..` resolved.
+fn join_rel(from: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            seg => parts.push(seg),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Files that a code `include!` or a `path = …` attribute item loads, as
+/// written. `None` is a load whose argument is not one string literal
+/// (`include!(concat!(…))`, `#[path = $p]`): the walk fails on it.
+fn loaded_paths(src: &str, toks: &[CodeTok]) -> Vec<Option<String>> {
+    let lit = |j: usize| {
+        toks.get(j)
+            .filter(|t| t.kind == CodeKind::Lit)
+            .and_then(|t| syn::parse_str::<LitStr>(&src[t.start..t.end]).ok())
+            .map(|l| l.value())
+    };
     let mut out = Vec::new();
-    for base in ["crates", "bin"] {
-        let dir = root.join(base);
-        if dir.is_dir() {
-            collect_rs(&dir, &mut out);
+    for (i, t) in toks.iter().enumerate() {
+        let punct = |j: usize, c: u8| toks.get(j).is_some_and(|n| is_punct(src, n, c));
+        if is_name(src, t, "include")
+            && punct(i + 1, b'!')
+            && toks.get(i + 2).is_some_and(|n| is_open(src, n))
+        {
+            let closed = toks.get(i + 4).is_some_and(|n| is_close(src, n));
+            out.push(lit(i + 3).filter(|_| closed));
+        } else if is_name(src, t, "path") && punct(i + 1, b'=') && path_attribute(src, toks, i) {
+            let closed = toks.get(i + 3).is_some_and(|n| is_close(src, n));
+            out.push(lit(i + 2).filter(|_| closed));
         }
     }
     out
@@ -2218,8 +2311,9 @@ struct Scan<'a> {
     non_code: &'a [(usize, usize)],
     hand: &'a [(usize, usize)],
     uncertain: bool,
-    covered: bool,
     toks: &'a [(u32, u32, u8)],
+    /// See [`lex_views`].
+    views: &'a [Vec<CodeTok>],
 }
 
 fn push_hit(out: &mut Vec<Hit>, scan: &Scan<'_>, at: usize, class: Class, wildcard: bool) {
@@ -2261,7 +2355,6 @@ struct Lex {
     non_code: Vec<(usize, usize)>,
     hand: Vec<(usize, usize)>,
     uncertain: bool,
-    covered: bool,
     toks: Vec<(u32, u32, u8)>,
 }
 
@@ -2284,21 +2377,20 @@ fn shebang_untrusted(src: &str) -> bool {
     line.starts_with("#!") && !line.starts_with("#![")
 }
 
+/// rustc drops a UTF-8 byte-order mark at the start of a file.
+const BOM: &str = "\u{feff}";
+
 fn lex_file(src: &str) -> Lex {
-    let skip = strip_shebang(src).unwrap_or(0);
+    let bom = if src.starts_with(BOM) { BOM.len() } else { 0 };
+    let skip = bom + strip_shebang(&src[bom..]).unwrap_or(0);
     let mut non_code = Vec::new();
     let mut toks = Vec::new();
-    let mut uncertain = shebang_untrusted(src);
-    let mut broke = false;
+    let mut uncertain = shebang_untrusted(&src[bom..]);
     let mut pos = skip;
     for tok in tokenize(&src[skip..], FrontmatterAllowed::No) {
         let len = tok.len as usize;
-        let end = pos.saturating_add(len);
-        if len == 0 || end > src.len() {
-            uncertain = true;
-            broke = true;
-            break;
-        }
+        let end = pos + len;
+        assert!(len > 0 && end <= src.len(), "lexer token {pos}+{len} is outside the source");
         let (mask, bad, class) = match tok.kind {
             TokenKind::LineComment { .. } => (true, false, T_COM),
             TokenKind::BlockComment { terminated, .. } => (true, !terminated, T_COM),
@@ -2325,10 +2417,7 @@ fn lex_file(src: &str) -> Lex {
         toks.push((pos as u32, end as u32, class));
         pos = end;
     }
-    let covered = !broke && pos == src.len();
-    if !covered {
-        uncertain = true;
-    }
+    assert_eq!(pos, src.len(), "the lexer stopped before the end of the source");
     let mut hand = non_code_spans(&src[skip..]);
     for span in &mut hand {
         span.0 += skip;
@@ -2337,7 +2426,7 @@ fn lex_file(src: &str) -> Lex {
     if non_code != hand {
         uncertain = true;
     }
-    Lex { non_code, hand, uncertain, covered, toks }
+    Lex { non_code, hand, uncertain, toks }
 }
 
 fn tok_at(toks: &[(u32, u32, u8)], pos: usize) -> Option<(usize, u8)> {
@@ -2369,13 +2458,19 @@ fn gap_end(src: &str, mut i: usize) -> Result<usize, ()> {
     Ok(i)
 }
 
+/// A non-ASCII byte anywhere in the operand token: a confusable `ForkName`
+/// fails closed.
+fn non_ascii(token: &str) -> bool {
+    token.bytes().any(|b| b >= 0x80)
+}
+
 /// Gap rule for a broken token stream: do not skip comments.
 fn broken_ge(src: &str, at: usize) -> bool {
     let Ok(mut i) = gap_end(src, at + 2) else {
         return true;
     };
     if !src[i..].starts_with("ForkName") || !ident_boundary_after(src, i + 8) {
-        return src.as_bytes().get(i).is_some_and(|b| *b >= 0x80);
+        return non_ascii(&src[i..word_end(src, i)]);
     }
     i += 8;
     for _ in 0..2 {
@@ -2383,7 +2478,7 @@ fn broken_ge(src: &str, at: usize) -> bool {
             return true;
         };
         if !src[j..].starts_with(':') {
-            return src.as_bytes().get(j).is_some_and(|b| *b >= 0x80);
+            return false;
         }
         i = j + 1;
     }
@@ -2398,7 +2493,7 @@ fn token_ge(src: &str, toks: &[(u32, u32, u8)], at: usize) -> bool {
         return false;
     };
     if class != T_ID || &src[pos..end] != "ForkName" {
-        return src.as_bytes().get(pos).is_some_and(|b| *b >= 0x80);
+        return non_ascii(&src[pos..end]);
     }
     let mut pos = end;
     for _ in 0..2 {
@@ -2416,12 +2511,19 @@ fn token_ge(src: &str, toks: &[(u32, u32, u8)], at: usize) -> bool {
     true
 }
 
-/// `ForkName::X` or `<ForkName>::X` in the operand that starts at token `i`,
-/// where `X` is a fork variant.
-fn fork_operand_after(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
+/// `ForkName`, or `Self` when the file names `ForkName` (`self_fork`).
+fn is_fork_owner(src: &str, t: &CodeTok, self_fork: bool) -> bool {
+    is_name(src, t, "ForkName") || (self_fork && is_word(src, t, "Self"))
+}
+
+/// `ForkName::X` or `<ForkName>::X` (or `Self::X`, see [`is_fork_owner`]) in
+/// the operand that starts at token `i`, where `X` is a fork variant.
+fn fork_operand_after(src: &str, toks: &[CodeTok], mut i: usize, self_fork: bool) -> bool {
     let punct = |j: usize, c: u8| toks.get(j).is_some_and(|t| is_punct(src, t, c));
     let mut qualified = false;
-    while b"&(*<:".iter().any(|c| punct(i, *c)) {
+    while b"&(*<:$".iter().any(|c| punct(i, *c))
+        || toks.get(i).is_some_and(|t| is_word(src, t, "mut"))
+    {
         qualified |= punct(i, b'<');
         i += 1;
     }
@@ -2430,7 +2532,7 @@ fn fork_operand_after(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
         if !punct(next, b':') || !punct(next + 1, b':') {
             return false;
         }
-        if is_name(src, t, "ForkName") {
+        if is_fork_owner(src, t, self_fork) {
             return toks.get(next + 2).is_some_and(|v| is_variant_token(src, v));
         }
         i = next + 2;
@@ -2438,9 +2540,9 @@ fn fork_operand_after(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
     false
 }
 
-/// `ForkName::X` or `<ForkName>::X` in the operand that ends before token `i`,
-/// where `X` is a fork variant.
-fn fork_operand_before(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
+/// `ForkName::X` or `<ForkName>::X` (or `Self::X`, see [`is_fork_owner`]) in
+/// the operand that ends before token `i`, where `X` is a fork variant.
+fn fork_operand_before(src: &str, toks: &[CodeTok], mut i: usize, self_fork: bool) -> bool {
     while i > 0 && is_punct(src, &toks[i - 1], b')') {
         i -= 1;
     }
@@ -2450,16 +2552,19 @@ fn fork_operand_before(src: &str, toks: &[CodeTok], mut i: usize) -> bool {
     back(1).is_some_and(|t| is_variant_token(src, t))
         && punct(2, b':')
         && punct(3, b':')
-        && back(owner).is_some_and(|t| is_name(src, t, "ForkName"))
+        && back(owner).is_some_and(|t| is_fork_owner(src, t, self_fork))
 }
 
 fn is_variant_token(src: &str, t: &CodeTok) -> bool {
     fork_variants().iter().any(|v| is_name(src, t, v))
 }
 
-/// Byte offset of each `<`, `<=`, `>`, `>=`, `==` and `!=` that has a fork
-/// variant as an operand. A shift, `->` and `=>` are not comparisons.
-fn fork_comparisons(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+/// Comparison methods of `PartialEq`, `PartialOrd` and `Ord`.
+const COMPARE_METHODS: &[&str] = &["eq", "ne", "lt", "le", "gt", "ge", "cmp", "partial_cmp"];
+
+/// Token index of each `<`, `<=`, `>`, `>=`, `==` and `!=`, with the token
+/// index where its right operand starts. A shift, `->` and `=>` are not comparisons.
+fn comparison_operators(src: &str, toks: &[CodeTok]) -> Vec<(usize, usize)> {
     let joined = |j: usize, c: u8| {
         toks.get(j).is_some_and(|t| is_punct(src, t, c) && toks[j - 1].end == t.start)
     };
@@ -2475,12 +2580,398 @@ fn fork_comparisons(src: &str, toks: &[CodeTok]) -> Vec<usize> {
                         && !(c == b'>' && (after(b'-') || after(b'=')))
                 })
         })
-        .filter(|&i| {
-            let right = i + 1 + usize::from(joined(i + 1, b'='));
-            fork_operand_after(src, toks, right) || fork_operand_before(src, toks, i)
-        })
-        .map(|i| toks[i].start)
+        .map(|i| (i, i + 1 + usize::from(joined(i + 1, b'='))))
         .collect()
+}
+
+/// Token index of each `.ge(`-style call of a comparison method, see [`COMPARE_METHODS`].
+fn comparison_methods(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+    (1..toks.len())
+        .filter(|&i| {
+            COMPARE_METHODS.iter().any(|m| is_name(src, &toks[i], m))
+                && is_punct(src, &toks[i - 1], b'.')
+                && toks.get(i + 1).is_some_and(|t| is_punct(src, t, b'('))
+        })
+        .collect()
+}
+
+/// Each `Path::ge(…)`-style call of a comparison method (`PartialOrd::ge`,
+/// `Ord::cmp`, `ForkName::eq`): the token index of the method name and the
+/// token range of each argument. When the `(` has no matching `)`, one
+/// argument runs to the end of the file (fail closed).
+fn path_comparison_calls(src: &str, toks: &[CodeTok]) -> Vec<(usize, Vec<(usize, usize)>)> {
+    let punct = |j: usize, c: u8| toks.get(j).is_some_and(|t| is_punct(src, t, c));
+    (2..toks.len())
+        .filter(|&i| {
+            COMPARE_METHODS.iter().any(|m| is_name(src, &toks[i], m))
+                && punct(i - 1, b':')
+                && punct(i - 2, b':')
+                && punct(i + 1, b'(')
+        })
+        .map(|i| {
+            let close = close_group(src, toks, i + 1).unwrap_or(toks.len());
+            (i, arg_ranges(src, toks, i + 1, close))
+        })
+        .collect()
+}
+
+/// Token ranges of the comma-separated arguments between `open` and `close`.
+fn arg_ranges(src: &str, toks: &[CodeTok], open: usize, close: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut start = open + 1;
+    for (j, t) in toks.iter().enumerate().take(close).skip(open + 1) {
+        if is_open(src, t) {
+            depth += 1;
+        } else if is_close(src, t) {
+            depth -= 1;
+        } else if depth == 0 && is_punct(src, t, b',') {
+            out.push((start, j));
+            start = j + 1;
+        }
+    }
+    if start < close {
+        out.push((start, close));
+    }
+    out
+}
+
+/// Byte offset of each comparison operator not in `skip`, comparison method
+/// call and path comparison call with an operand that `after` (at the token
+/// where the operand starts) or `before` (at the token after it ends) accepts.
+fn comparison_sites(
+    src: &str,
+    toks: &[CodeTok],
+    skip: &HashSet<usize>,
+    after: impl Fn(usize) -> bool,
+    before: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let operators = comparison_operators(src, toks)
+        .into_iter()
+        .filter(|&(i, right)| !skip.contains(&i) && (after(right) || before(i)))
+        .map(|(i, _)| i);
+    let methods =
+        comparison_methods(src, toks).into_iter().filter(|&i| after(i + 2) || before(i - 1));
+    let calls = path_comparison_calls(src, toks)
+        .into_iter()
+        .filter(|(_, args)| args.iter().any(|&(start, end)| after(start) || before(end)))
+        .map(|(i, _)| i);
+    operators.chain(methods).chain(calls).map(|i| toks[i].start).collect()
+}
+
+/// Byte offset of each comparison that has a fork variant as an operand.
+fn fork_comparisons(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+    let self_fork = toks.iter().any(|t| is_name(src, t, "ForkName"));
+    comparison_sites(
+        src,
+        toks,
+        &HashSet::new(),
+        |i| fork_operand_after(src, toks, i, self_fork),
+        |i| fork_operand_before(src, toks, i, self_fork),
+    )
+}
+
+/// Byte offset of each comparison with an operand that the caller of a macro
+/// can make a fork: an operand whose root is a `$x` metavariable, and in a
+/// `macro_rules!` body also an operand whose root is a lower-case local name
+/// (`let (a, b) = ($a, $b); a >= b`), a capitalised name that a `let` in a
+/// body binds, or a block, because the scan does not follow bindings or
+/// block values. See [`operand_root_before`] and [`operand_root_after`]. A
+/// generic `<…>` (see [`generic_angles`]) is not a comparison.
+fn macro_comparisons(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+    let bodies = macro_rules_bodies(src, toks);
+    let bound = let_bound_names(src, toks, &bodies);
+    let in_body = |i: usize| bodies.iter().any(|&(open, close)| open < i && i < close);
+    let dynamic = |i: usize, root: Root| match root {
+        Root::Metavar | Root::Unknown => true,
+        Root::Local | Root::Block => in_body(i),
+        Root::Capital(j) => in_body(i) && bound.contains(token_name(src, &toks[j])),
+        Root::Other => false,
+    };
+    comparison_sites(
+        src,
+        toks,
+        &generic_angles(src, toks),
+        |i| dynamic(i, operand_root_after(src, toks, i)),
+        |i| dynamic(i, operand_root_before(src, toks, i)),
+    )
+}
+
+/// Token ranges of each `macro_rules! name { … }` body. A body with no
+/// matching closer runs to the end of the file (fail closed).
+fn macro_rules_bodies(src: &str, toks: &[CodeTok]) -> Vec<(usize, usize)> {
+    (0..toks.len())
+        .filter(|&i| {
+            is_word(src, &toks[i], "macro_rules")
+                && toks.get(i + 1).is_some_and(|t| is_punct(src, t, b'!'))
+        })
+        .map(|i| (i + 3, close_group(src, toks, i + 3).unwrap_or(toks.len())))
+        .collect()
+}
+
+fn token_name<'s>(src: &'s str, t: &CodeTok) -> &'s str {
+    src[t.start..t.end].trim_start_matches("r#")
+}
+
+/// Each name that a `let` pattern in a `macro_rules!` body binds, of any case.
+fn let_bound_names<'s>(
+    src: &'s str,
+    toks: &[CodeTok],
+    bodies: &[(usize, usize)],
+) -> HashSet<&'s str> {
+    let mut out = HashSet::new();
+    for &(open, close) in bodies {
+        let end = close.min(toks.len());
+        let lets = (open..end).filter(|&j| is_word(src, &toks[j], "let"));
+        for start in lets {
+            let mut depth = 0;
+            for t in &toks[start + 1..end] {
+                if is_open(src, t) {
+                    depth += 1;
+                } else if is_close(src, t) {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                } else if depth == 0 && b"=:;".iter().any(|c| is_punct(src, t, *c)) {
+                    break;
+                } else if t.kind == CodeKind::Ident {
+                    out.insert(token_name(src, t));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What an operand starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Root {
+    /// A `$x` metavariable (`$crate` is not one).
+    Metavar,
+    /// A lower-case value name: a local binding, a parameter or `self`.
+    Local,
+    /// A capitalised value name at this token: a constant, or a binding
+    /// with a non-snake-case name.
+    Capital(usize),
+    /// A block expression (`{ $x }`): the scan does not read its value.
+    Block,
+    /// A literal, a path, or a function or macro call.
+    Other,
+    /// A group with no matching opener: the scan cannot read it (fail closed).
+    Unknown,
+}
+
+fn is_metavar(src: &str, toks: &[CodeTok], dollar: usize) -> bool {
+    is_punct(src, &toks[dollar], b'$')
+        && toks
+            .get(dollar + 1)
+            .is_some_and(|t| t.kind == CodeKind::Ident && !is_word(src, t, "crate"))
+}
+
+/// The root class of the name at token `i`.
+fn root_at(src: &str, toks: &[CodeTok], i: usize) -> Root {
+    if i > 0 && is_metavar(src, toks, i - 1) {
+        return Root::Metavar;
+    }
+    let t = &toks[i];
+    let next = |n: usize, c: u8| toks.get(i + n).is_some_and(|t| is_punct(src, t, c));
+    let name = token_name(src, t);
+    let value = t.kind == CodeKind::Ident
+        && !["true", "false", "crate", "super", "mut", "ref", "as", "in", "let"].contains(&name)
+        && !next(1, b'(')
+        && !next(1, b'!')
+        && !(next(1, b':') && next(2, b':'));
+    match name.chars().next() {
+        Some(c) if value && (c.is_lowercase() || c == '_') => Root::Local,
+        Some(c) if value && c.is_uppercase() => Root::Capital(i),
+        _ => Root::Other,
+    }
+}
+
+/// Root of the operand that starts at token `i`, after `&`, `&mut`, `*`,
+/// `(`, `<`, `-` and `!`. A `{` starts a block.
+fn operand_root_after(src: &str, toks: &[CodeTok], mut i: usize) -> Root {
+    while toks
+        .get(i)
+        .is_some_and(|t| b"&*(<:-!".iter().any(|c| is_punct(src, t, *c)) || is_word(src, t, "mut"))
+    {
+        i += 1;
+    }
+    match toks.get(i) {
+        Some(_) if is_metavar(src, toks, i) => Root::Metavar,
+        Some(t) if t.kind == CodeKind::Ident => root_at(src, toks, i),
+        Some(t) if is_punct(src, t, b'{') => Root::Block,
+        _ => Root::Other,
+    }
+}
+
+/// Root of the operand that ends before token `i`. The walk goes back over a
+/// field, path, index and method chain (`$x.a[0].f()`, `$x.f::<T>()`) and
+/// into a paren group (`($x)`). A block (`{ … }`) is its own root. A free call or a macro call (`f($x)`, `m!($x)`) is its own
+/// root, so a name in its arguments does not count.
+fn operand_root_before(src: &str, toks: &[CodeTok], mut i: usize) -> Root {
+    let chain = |j: usize| is_punct(src, &toks[j], b'.') || is_punct(src, &toks[j], b':');
+    let arrow = |gt: usize| {
+        gt > 0
+            && toks[gt - 1].end == toks[gt].start
+            && (is_punct(src, &toks[gt - 1], b'=') || is_punct(src, &toks[gt - 1], b'-'))
+    };
+    let mut root = None;
+    while i > 0 {
+        let t = &toks[i - 1];
+        if t.kind == CodeKind::Ident {
+            if i >= 2 && is_metavar(src, toks, i - 2) {
+                return Root::Metavar;
+            }
+            i -= 1;
+            root = Some(i);
+            if !(i > 0 && chain(i - 1)) {
+                break;
+            }
+        } else if chain(i - 1) {
+            i -= 1;
+        } else if is_punct(src, t, b']') {
+            let Some(open) = open_group(src, toks, i - 1) else {
+                return Root::Unknown;
+            };
+            i = open;
+        } else if is_punct(src, t, b')') {
+            let Some(open) = open_group(src, toks, i - 1) else {
+                return Root::Unknown;
+            };
+            let callee = open.checked_sub(1).map(|j| &toks[j]);
+            let name = match callee {
+                Some(c) if is_punct(src, c, b'>') && !arrow(open - 1) => {
+                    match turbofish_name(src, toks, open - 1) {
+                        Some(name) => Some(name),
+                        None => return Root::Unknown,
+                    }
+                }
+                Some(c) if c.kind == CodeKind::Ident || is_punct(src, c, b'!') => Some(open - 1),
+                _ => None,
+            };
+            match name {
+                Some(n) if toks[n].kind == CodeKind::Ident && n > 0 && chain(n - 1) => i = n + 1,
+                Some(_) => return Root::Other,
+                None => return operand_root_before(src, toks, i - 1),
+            }
+        } else if is_punct(src, t, b'}') {
+            return Root::Block;
+        } else {
+            break;
+        }
+    }
+    root.map_or(Root::Other, |r| root_at(src, toks, r))
+}
+
+/// The name token of a turbofish call whose generic list ends at the `>` at
+/// `gt` (`name::<T>`), or `None` when the `<` or the `::` is missing.
+fn turbofish_name(src: &str, toks: &[CodeTok], gt: usize) -> Option<usize> {
+    let mut depth = 0;
+    for j in (0..=gt).rev() {
+        if is_punct(src, &toks[j], b'>') {
+            depth += 1;
+        } else if is_punct(src, &toks[j], b'<') {
+            depth -= 1;
+            if depth == 0 {
+                let colons = j >= 3 && is_punct(src, &toks[j - 1], b':');
+                let colons = colons && is_punct(src, &toks[j - 2], b':');
+                return colons.then_some(j - 3).filter(|&n| toks[n].kind == CodeKind::Ident);
+            }
+        }
+    }
+    None
+}
+
+/// Index of the open token of the group that the close token `close` ends.
+fn open_group(src: &str, toks: &[CodeTok], close: usize) -> Option<usize> {
+    let mut depth = 0;
+    for j in (0..=close).rev() {
+        if is_close(src, &toks[j]) {
+            depth += 1;
+        } else if is_open(src, &toks[j]) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// Token indices of each generic `<` and its `>`. Only a `<` and a `>` at the
+/// same group depth pair. A `<` is generic when no operand is before it
+/// (`<$t as Tr>`, `::<$t>`, `if <$t as Tr>::f()`, `impl<T>`), or when it
+/// follows the name of an item (`fn f<T>`, `struct S<T>`). After a capitalised name
+/// (`Vec<$t>`) it is generic when a matching `>` closes it before `;`, `{`,
+/// `}`, `&&`, `||`, `=` or a closer it did not open, and no value follows that
+/// `>` (`(F < $b, $b > F)` is two comparisons). Any other `<` is a comparison.
+fn generic_angles(src: &str, toks: &[CodeTok]) -> HashSet<usize> {
+    let punct = |j: usize, c: u8| toks.get(j).is_some_and(|t| is_punct(src, t, c));
+    let joined = |j: usize| j > 0 && j < toks.len() && toks[j - 1].end == toks[j].start;
+    let value_follows = |k: usize| {
+        toks.get(k).is_some_and(|t| match t.kind {
+            CodeKind::Lit => true,
+            CodeKind::Ident => !["as", "where", "for"].iter().any(|w| is_word(src, t, w)),
+            CodeKind::Punct => b"$([!-*&".iter().any(|c| is_punct(src, t, *c)),
+        })
+    };
+    let keyword =
+        ["if", "while", "match", "return", "in", "else", "break", "let", "mut", "impl", "for"];
+    let item = ["fn", "struct", "enum", "union", "trait", "type"];
+    let mut out = HashSet::new();
+    for open in (0..toks.len()).filter(|&i| punct(i, b'<') && !punct(i + 1, b'=')) {
+        let before = open.checked_sub(1).map(|j| &toks[j]);
+        let header = open > 1 && item.iter().any(|k| is_word(src, &toks[open - 2], k));
+        let operand = !header
+            && before.is_some_and(|t| {
+                (t.kind != CodeKind::Punct && !keyword.iter().any(|k| is_word(src, t, k)))
+                    || b")]".iter().any(|c| is_punct(src, t, *c))
+            });
+        let typed = before.is_some_and(|t| {
+            t.kind == CodeKind::Ident
+                && src[t.start..].starts_with(|c: char| c.is_ascii_uppercase())
+                && !(open > 1 && is_punct(src, &toks[open - 2], b'$'))
+        });
+        if operand && !typed {
+            continue;
+        }
+        let (mut angle, mut group) = (1, 0i32);
+        for j in open + 1..toks.len().min(open + 256) {
+            let stop = (group == 0
+                && (b";{}="
+                    .iter()
+                    .any(|c| punct(j, *c) && !(joined(j + 1) && punct(j + 1, b'>')))
+                    || (punct(j, b'&') && punct(j + 1, b'&'))
+                    || (punct(j, b'|') && punct(j + 1, b'|'))))
+                || (punct(j, b'>') && punct(j + 1, b'=') && joined(j + 1));
+            if stop {
+                break;
+            }
+            if punct(j, b'(') || punct(j, b'[') {
+                group += 1;
+            } else if punct(j, b')') || punct(j, b']') {
+                group -= 1;
+                if group < 0 {
+                    break;
+                }
+            } else if group > 0 {
+                continue;
+            } else if punct(j, b'<') {
+                angle += 1;
+            } else if punct(j, b'>') && !(joined(j) && (punct(j - 1, b'-') || punct(j - 1, b'='))) {
+                angle -= 1;
+                if angle == 0 {
+                    if !operand || !value_follows(j + 1) {
+                        out.extend([open, j]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn scan_ge_fork_name(scan: &Scan<'_>, out: &mut Vec<Hit>) {
@@ -2490,7 +2981,7 @@ fn scan_ge_fork_name(scan: &Scan<'_>, out: &mut Vec<Hit>) {
     while let Some(rel) = src[from..].find(">=") {
         let at = from + rel;
         from = at + 2;
-        let hit = if scan.covered && tok_at(scan.toks, at).is_some() {
+        let hit = if tok_at(scan.toks, at).is_some() {
             token_ge(src, scan.toks, at)
         } else {
             broken_ge(src, at)
@@ -2500,15 +2991,70 @@ fn scan_ge_fork_name(scan: &Scan<'_>, out: &mut Vec<Hit>) {
             push_hit(out, scan, at, Class::GeForkName, false);
         }
     }
-    for at in fork_comparisons(src, &code_tokens(src, scan.non_code)) {
-        if seen.insert(at) {
-            push_hit(out, scan, at, Class::GeForkName, false);
+    for toks in scan.views {
+        for at in fork_comparisons(src, toks).into_iter().chain(macro_comparisons(src, toks)) {
+            if seen.insert(at) {
+                push_hit(out, scan, at, Class::GeForkName, false);
+            }
         }
     }
 }
 
+/// Code-token views of a lexed file: the lexer mask, and for an uncertain
+/// file also the hand mask and no mask (fail closed).
+fn lex_views(src: &str, lexed: &Lex) -> Vec<Vec<CodeTok>> {
+    let masks: Vec<&[(usize, usize)]> = if lexed.uncertain {
+        vec![&lexed.non_code, &lexed.hand, &[]]
+    } else {
+        vec![&lexed.non_code]
+    };
+    masks.into_iter().map(|mask| code_tokens(src, mask)).collect()
+}
+
+/// An integer literal whose value is zero (`0`, `00`, `0_0`, `0u64`, `0x0`), or `"0"`.
+fn zero_literal(text: &str) -> bool {
+    syn::parse_str::<syn::LitInt>(text).is_ok_and(|l| l.base10_digits() == "0")
+        || syn::parse_str::<LitStr>(text).is_ok_and(|l| l.value() == "0")
+}
+
+/// `.` of each `.index = <zero>`. Comments and whitespace in the gaps do not count.
+fn index_zero_sites(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+    (1..toks.len())
+        .filter(|&i| {
+            is_punct(src, &toks[i - 1], b'.')
+                && is_name(src, &toks[i], "index")
+                && toks.get(i + 1).is_some_and(|t| is_punct(src, t, b'='))
+                && toks.get(i + 2).is_some_and(|t| zero_literal(&src[t.start..t.end]))
+        })
+        .map(|i| toks[i - 1].start)
+        .collect()
+}
+
+/// `.entries(…)` (at the `.`) and `Path::entries(…)` (at `entries`).
+fn entries_sites(src: &str, toks: &[CodeTok]) -> Vec<usize> {
+    let punct = |j: usize, c: u8| toks.get(j).is_some_and(|t| is_punct(src, t, c));
+    (1..toks.len())
+        .filter(|&i| is_name(src, &toks[i], "entries") && punct(i + 1, b'('))
+        .filter_map(|i| match () {
+            _ if punct(i - 1, b'.') => Some(toks[i - 1].start),
+            _ if i >= 2 && punct(i - 1, b':') && punct(i - 2, b':') => Some(toks[i].start),
+            _ => None,
+        })
+        .collect()
+}
+
 fn scan_index_zero(scan: &Scan<'_>, out: &mut Vec<Hit>) {
     let src = scan.src;
+    let mut seen = HashSet::new();
+    for toks in scan.views {
+        for at in index_zero_sites(src, toks) {
+            if seen.insert(at) {
+                push_hit(out, scan, at, Class::IndexZero, false);
+            }
+        }
+    }
+    // The no-mask view splits `"0"` into three tokens, so the byte scan
+    // still reads `.index = "0"` in an uncertain file (fail closed).
     let mut from = 0;
     while let Some(rel) = src[from..].find(".index") {
         let at = from + rel;
@@ -2516,18 +3062,14 @@ fn scan_index_zero(scan: &Scan<'_>, out: &mut Vec<Hit>) {
         if !ident_boundary_after(src, at + 6) {
             continue;
         }
-        let mut i = skip_ws(src, at + 6);
-        if i >= src.len() || src.as_bytes()[i] != b'=' {
+        let i = skip_ws(src, at + 6);
+        if src.as_bytes().get(i) != Some(&b'=') {
             continue;
         }
-        i = skip_ws(src, i + 1);
-        if i >= src.len() {
-            continue;
-        }
-        let b = src.as_bytes();
-        let is_int_zero = b[i] == b'0' && ident_boundary_after(src, i + 1);
-        let is_str_zero = src[i..].starts_with("\"0\"");
-        if is_int_zero || is_str_zero {
+        let i = skip_ws(src, i + 1);
+        let int_zero = src[i..].starts_with(|c: char| c.is_ascii_digit())
+            && zero_literal(&src[i..word_end(src, i)]);
+        if (int_zero || src[i..].starts_with("\"0\"")) && seen.insert(at) {
             push_hit(out, scan, at, Class::IndexZero, false);
         }
     }
@@ -2535,15 +3077,21 @@ fn scan_index_zero(scan: &Scan<'_>, out: &mut Vec<Hit>) {
 
 fn scan_entries(scan: &Scan<'_>, out: &mut Vec<Hit>) {
     let src = scan.src;
+    let mut seen = HashSet::new();
+    for toks in scan.views {
+        for at in entries_sites(src, toks) {
+            if seen.insert(at) {
+                push_hit(out, scan, at, Class::Entries, false);
+            }
+        }
+    }
     let mut from = 0;
     while let Some(rel) = src[from..].find(".entries") {
         let at = from + rel;
         from = at + 8;
-        if !ident_boundary_after(src, at + 8) {
-            continue;
-        }
         let i = skip_ws(src, at + 8);
-        if i < src.len() && src.as_bytes()[i] == b'(' {
+        let call = ident_boundary_after(src, at + 8) && src.as_bytes().get(i) == Some(&b'(');
+        if call && seen.insert(at) {
             push_hit(out, scan, at, Class::Entries, false);
         }
     }
@@ -2688,12 +3236,20 @@ impl<'ast> Visit<'ast> for MetavarPattern {
 fn scan_match_sites(scan: &Scan<'_>, out: &mut Vec<Hit>) {
     let src = scan.src;
     let parsed = !scan.uncertain && syn::parse_file(src).is_ok();
-    let masks = if parsed { vec![scan.non_code] } else { vec![scan.non_code, scan.hand, &[]] };
+    let extra = if parsed || scan.uncertain {
+        Vec::new()
+    } else {
+        vec![code_tokens(src, scan.hand), code_tokens(src, &[])]
+    };
+    let views: Vec<&[CodeTok]> = if parsed {
+        vec![&scan.views[0]]
+    } else {
+        scan.views.iter().chain(&extra).map(Vec::as_slice).collect()
+    };
     let crude_fork = src.contains("ForkName");
     let crude_string = body_has_fork_string(src);
     let mut seen = HashSet::new();
-    for mask in masks {
-        let toks = code_tokens(src, mask);
+    for toks in views {
         let names_fork = toks.iter().any(|t| is_name(src, t, "ForkName"));
         for (i, t) in toks.iter().enumerate() {
             let is_macro = is_name(src, t, "matches")
@@ -2702,9 +3258,9 @@ fn scan_match_sites(scan: &Scan<'_>, out: &mut Vec<Hit>) {
             if !is_macro && !is_word(src, t, "match") && !(is_name(src, t, "matches") && !parsed) {
                 continue;
             }
-            let range = site_range(src, &toks, i, is_macro).filter(|_| parsed);
+            let range = site_range(src, toks, i, is_macro).filter(|_| parsed);
             let site = range.and_then(|(from, to)| {
-                let text = site_text(src, &toks, from, to);
+                let text = site_text(src, toks, from, to);
                 if is_macro {
                     syn_macro_hits(&text, names_fork)
                 } else {
@@ -2713,7 +3269,7 @@ fn scan_match_sites(scan: &Scan<'_>, out: &mut Vec<Hit>) {
             });
             let digest = site.as_ref().map(|s| s.digest.clone()).unwrap_or_default();
             // syn cannot read a site that a macro builds from its arguments.
-            let metavar = range.is_some_and(|(from, to)| has_metavar(src, &toks, from, to))
+            let metavar = range.is_some_and(|(from, to)| has_metavar(src, toks, from, to))
                 && site.as_ref().is_none_or(|s| s.metavar);
             let why = match (parsed, metavar) {
                 (false, _) => "syn rejected the file",
@@ -2758,7 +3314,12 @@ fn hit_ord(hit: &Hit) -> (Class, &str, &str, &str) {
 /// All five classes in `src` attributed to workspace-relative `path`.
 fn scan_source(path: &str, src: &str) -> Vec<Hit> {
     let lexed = lex_file(src);
-    let parsed = SourceItems::parse(src);
+    scan_lexed(path, src, &lexed, &lex_views(src, &lexed))
+}
+
+/// [`scan_source`] of a file that is already lexed, with its [`lex_views`].
+fn scan_lexed(path: &str, src: &str, lexed: &Lex, views: &[Vec<CodeTok>]) -> Vec<Hit> {
+    let parsed = SourceItems::with_non_code(src, &lexed.non_code);
     let scan = Scan {
         path,
         src,
@@ -2766,8 +3327,8 @@ fn scan_source(path: &str, src: &str) -> Vec<Hit> {
         non_code: &lexed.non_code,
         hand: &lexed.hand,
         uncertain: lexed.uncertain,
-        covered: lexed.covered,
         toks: &lexed.toks,
+        views,
     };
     let mut out = Vec::new();
     scan_ge_fork_name(&scan, &mut out);
@@ -2783,20 +3344,85 @@ struct WorkspaceScan {
     files: usize,
 }
 
-fn scan_workspace() -> WorkspaceScan {
-    let root = workspace_root();
-    let files = crates_and_bin_rs(&root);
-    let mut hits = Vec::new();
-    for file in &files {
-        let rel = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        if is_scanner_path(&rel) {
-            continue;
+/// One tracked Rust source, read, lexed and tokenized once.
+struct SourceFile {
+    rel: String,
+    src: String,
+    lexed: Lex,
+    views: Vec<Vec<CodeTok>>,
+}
+
+/// Every tracked `*.rs` file under `root`, and each tracked file that one of
+/// them loads with `include!` or `#[path]`. The loads are read in each token
+/// view. In an uncertain file the no-mask view has no literal tokens, so a
+/// load there is `None` and fails the walk (fail closed). The loads of
+/// this scanner are not followed. A file that does not read, a load that
+/// names no tracked file, and a load that is not one string literal are errors.
+fn rust_sources(root: &Path) -> Result<Vec<SourceFile>, String> {
+    let tracked = tracked_repo(root, "fork-hazard")?;
+    let by_path: HashMap<&str, &TrackedFile> = tracked.iter().map(|f| (f.path(), f)).collect();
+    let mut queue: Vec<&str> =
+        tracked.iter().map(|f| f.path()).filter(|p| p.ends_with(".rs")).collect();
+    let mut seen: HashSet<&str> = queue.iter().copied().collect();
+    let mut errors = Vec::new();
+    let mut out = Vec::new();
+    while let Some(rel) = queue.pop() {
+        let src = match by_path[rel].read() {
+            Ok(src) => src,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        let lexed = lex_file(&src);
+        let views = lex_views(&src, &lexed);
+        let mut loads = Vec::new();
+        for toks in views.iter().filter(|_| !is_scanner_path(rel)) {
+            for load in loaded_paths(&src, toks) {
+                if !loads.contains(&load) {
+                    loads.push(load);
+                }
+            }
         }
-        let src = std::fs::read_to_string(file).unwrap_or_default();
-        hits.extend(scan_source(&rel, &src));
+        for load in loads {
+            let target = load.as_deref().and_then(|l| join_rel(rel, l));
+            match target.as_deref().and_then(|t| by_path.get(t)) {
+                Some(f) => {
+                    if seen.insert(f.path()) {
+                        queue.push(f.path());
+                    }
+                }
+                None => errors.push(format!("{rel}: loads {load:?}, which is not a tracked file")),
+            }
+        }
+        out.push(SourceFile { rel: rel.to_string(), src, lexed, views });
     }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(out)
+}
+
+/// The five classes in every file of [`rust_sources`] except this scanner.
+fn scan_tree(root: &Path) -> Result<WorkspaceScan, String> {
+    let sources = rust_sources(root)?;
+    let scanned: Vec<&SourceFile> = sources.iter().filter(|f| !is_scanner_path(&f.rel)).collect();
+    let mut hits: Vec<Hit> =
+        scanned.iter().flat_map(|f| scan_lexed(&f.rel, &f.src, &f.lexed, &f.views)).collect();
     hits.sort_by(|a, b| hit_ord(a).cmp(&hit_ord(b)));
-    WorkspaceScan { hits, files: files.len() }
+    Ok(WorkspaceScan { hits, files: scanned.len() })
+}
+
+/// The alias gate of the files of [`rust_sources`]: the same list as the scan.
+fn alias_gate_of_tree(root: &Path) -> Result<(usize, Vec<String>), String> {
+    let files: Vec<(String, String)> =
+        rust_sources(root)?.into_iter().map(|f| (f.rel, f.src)).collect();
+    let tests = files.iter().filter(|(rel, _)| rel.contains("/tests/")).count();
+    Ok((tests, alias_gate(&files)))
+}
+
+fn scan_workspace() -> WorkspaceScan {
+    scan_tree(&workspace_root()).unwrap_or_else(|e| panic!("fork-hazard walk:\n{e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2903,26 +3529,39 @@ fn split_table_row(line: &str) -> Vec<String> {
     cells.into_iter().filter(|c| !c.is_empty()).collect()
 }
 
-fn parse_kind_wildcard(kind: &str) -> Option<bool> {
-    match kind.trim() {
-        "_" | "wildcard" => Some(true),
+/// Kind cell: `_` or `exhaustive` for classes 3 and 4, `—` for the others.
+fn parse_kind_wildcard(kind: &str, class: Class) -> Result<Option<bool>, String> {
+    let wildcard = match kind {
+        "_" => Some(true),
         "exhaustive" => Some(false),
-        "—" | "-" | "–" => None,
-        _ => None,
+        "—" => None,
+        _ => return Err(format!("unknown Kind `{kind}`")),
+    };
+    let needs = matches!(class, Class::MatchForkName | Class::StringDispatch);
+    if needs != wildcard.is_some() {
+        return Err(format!("class {} cannot have Kind `{kind}`", class.n()));
     }
+    Ok(wildcard)
 }
+
+const INVENTORY_HEADER: [&str; 6] = ["Site", "Class", "Kind", "Verdict", "Rationale", "Issue"];
 
 fn parse_inventory_table(doc: &str) -> Result<Vec<DocRow>, String> {
     let start = doc.find(BEGIN_INVENTORY).ok_or("missing BEGIN INVENTORY marker")?;
     let rest = &doc[start + BEGIN_INVENTORY.len()..];
     let end = rest.find(END_INVENTORY).ok_or("missing END INVENTORY marker")?;
-    let table = &rest[..end];
+    let mut lines = rest[..end].lines().map(str::trim).filter(|l| l.starts_with('|'));
+    let header = lines.next().map(split_table_row).unwrap_or_default();
+    if header != INVENTORY_HEADER {
+        return Err(format!("inventory header must be {INVENTORY_HEADER:?}, got {header:?}"));
+    }
+    let rule = lines.next().map(split_table_row).unwrap_or_default();
+    let dashes = |c: &String| c.contains('-') && c.trim_matches(':').bytes().all(|b| b == b'-');
+    if rule.len() != INVENTORY_HEADER.len() || !rule.iter().all(dashes) {
+        return Err(format!("inventory header rule expected, got {rule:?}"));
+    }
     let mut rows = Vec::new();
-    for raw in table.lines() {
-        let line = raw.trim();
-        if !line.starts_with('|') || line.contains("---") || line.contains("Site") {
-            continue;
-        }
+    for line in lines {
         let cells = split_table_row(line);
         if cells.len() != 6 {
             return Err(format!("inventory row needs 6 cells, got {}: {line}", cells.len()));
@@ -2931,7 +3570,7 @@ fn parse_inventory_table(doc: &str) -> Result<Vec<DocRow>, String> {
             parse_site_cell(&cells[0]).ok_or_else(|| format!("bad Site cell: {}", cells[0]))?;
         let class_n: u8 = cells[1].parse().map_err(|_| format!("bad Class cell: {}", cells[1]))?;
         let class = Class::from_n(class_n).ok_or_else(|| format!("unknown class {class_n}"))?;
-        let wildcard = parse_kind_wildcard(&cells[2]);
+        let wildcard = parse_kind_wildcard(&cells[2], class).map_err(|e| format!("{e}: {line}"))?;
         let verdict = Verdict::parse(&cells[3])
             .ok_or_else(|| format!("unclassified or unknown verdict '{}'", cells[3]))?;
         let issue = cells[5].clone();
@@ -3056,7 +3695,7 @@ fn fork_hazard_inventory_matches_workspace() {
     let scan = scan_workspace();
     assert!(
         scan.files > 100,
-        "scanned only {} files under crates/ and bin/; workspace walk likely broke",
+        "scanned only {} tracked Rust files; the workspace walk likely broke",
         scan.files
     );
     assert!(
@@ -3157,7 +3796,7 @@ fn new_ge_fork_name_site_is_detected_outside_inventory() {
 #[test]
 fn scanner_path_is_self_excluded() {
     assert!(is_scanner_path(SCANNER_REL));
-    assert!(is_scanner_path("foo/architecture-tests/tests/fork_hazard_inventory.rs"));
+    assert!(!is_scanner_path("foo/architecture-tests/tests/fork_hazard_inventory.rs"));
     assert!(!is_scanner_path("crates/architecture-tests/tests/kat_policy.rs"));
 
     let root = workspace_root();
@@ -3623,18 +4262,23 @@ fn nested_comment_in_the_ge_gap_is_a_hit() {
     assert_rustc_lib_accepts("nest-other", &other);
     assert_eq!(ge_count(&other), 0);
 
+    // A `c""` literal and a leading BOM are trusted: a clean hit in `f`. A
+    // confusable literal and a non-ASCII gap still fail closed.
     let cases = [
-        ("c", "pub fn f(s: ForkName) -> bool { let _ = c\"\"; s >= /* a /* b */ c */ ForkName::Gloas }\n"),
-        ("bom", "pub fn f(s: ForkName) -> bool { s >= /* a /* b */ c */ ForkName::Gloas }\n"),
-        ("str", "pub fn f(s: ForkName) -> bool { let _ = stringify!(0'\"'); s >= /* a /* b */ c */ ForkName::Gloas }\n"),
-        ("ls", "pub fn f(s: ForkName) -> bool { let _ = c\"\"; s >= ForkName\u{2028}::Gloas }\n"),
+        ("c", "pub fn f(s: ForkName) -> bool { let _ = c\"\"; s >= /* a /* b */ c */ ForkName::Gloas }\n", true),
+        ("bom", "pub fn f(s: ForkName) -> bool { s >= /* a /* b */ c */ ForkName::Gloas }\n", true),
+        ("str", "pub fn f(s: ForkName) -> bool { let _ = stringify!(0'\"'); s >= /* a /* b */ c */ ForkName::Gloas }\n", false),
+        ("ls", "pub fn f(s: ForkName) -> bool { let _ = c\"\"; s >= ForkName\u{2028}::Gloas }\n", false),
     ];
-    for (name, body) in cases {
+    for (name, body, clean) in cases {
         let src =
             if name == "bom" { format!("\u{feff}{}", fork_prog(body)) } else { fork_prog(body) };
         assert_rustc_lib_accepts(name, &src);
         let hit = assert_one_ge(name, &src);
-        assert!(hit.resolve_error.is_some(), "{name}: {hit:?}");
+        assert_eq!(hit.resolve_error.is_none(), clean, "{name}: {hit:?}");
+        if clean {
+            assert_eq!(hit.item, "f", "{name}");
+        }
     }
     let no =
         fork_prog("pub fn f(s: ForkName) -> bool { let _ = c\"\"; s >= /* a /* b */ c */ s }\n");
@@ -4092,19 +4736,8 @@ fn fork_name_alias_finder_sees_glob_alias_and_rename() {
 
 #[test]
 fn source_has_no_fork_name_alias_or_variant_import() {
-    let root = workspace_root();
-    let files: Vec<(String, String)> = crates_and_bin_rs(&root)
-        .into_iter()
-        .map(|file| {
-            let rel = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-            (rel, std::fs::read_to_string(&file).unwrap_or_default())
-        })
-        .collect();
-    assert!(
-        files.iter().filter(|(rel, _)| rel.contains("/tests/")).count() > 10,
-        "scan tests/ too"
-    );
-    let errors = alias_gate(&files);
+    let (tests, errors) = alias_gate_of_tree(&workspace_root()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(tests > 10, "scan tests/ too");
     assert!(
         errors.is_empty(),
         "a ForkName alias, rename, variant import or fork constant hides class 3 arms:\n{}",
@@ -4748,4 +5381,378 @@ fn shifts_and_fork_counts_are_not_orderings() {
         bad.push("broken stream panics".into());
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// #781: operand shapes, class 2/5 tokens, lexer trust, walk and doc parser
+// ---------------------------------------------------------------------------
+
+const ORD_FORK_PROG: &str =
+    "#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]\npub enum ForkName { Fulu, Gloas }\n";
+
+#[test]
+fn self_and_method_comparisons_are_class_one() {
+    for (name, expr, n) in [
+        ("self-ge", "self >= Self::Gloas", 1),
+        ("self-eq", "self == Self::Fulu", 1),
+        ("self-left", "Self::Gloas <= self", 1),
+        ("self-method", "self.ge(&Self::Gloas)", 1),
+        ("self-method-mut", "self.eq(&mut Self::Fulu)", 1),
+        ("self-count", "self as usize >= Self::COUNT", 0),
+    ] {
+        let src = format!(
+            "{ORD_FORK_PROG}impl ForkName {{\n    pub const COUNT: usize = 2;\n    pub fn f(self) -> bool {{\n        {expr}\n    }}\n}}\n"
+        );
+        assert_hits(name, &src, Class::GeForkName, n);
+    }
+    for (name, expr, n) in [
+        ("method-ge", "fork.ge(&ForkName::Gloas)", 1),
+        ("method-receiver", "ForkName::Gloas.le(&fork)", 1),
+        ("method-cmp", "fork.cmp(&ForkName::Gloas).is_ge()", 1),
+        ("method-partial", "fork.partial_cmp(&crate::ForkName::Gloas).is_some()", 1),
+        ("method-qself", "fork.eq(&<ForkName>::Fulu)", 1),
+        ("method-value", "fork.ge(&fork)", 0),
+        ("method-mut", "fork.ge(&mut ForkName::Gloas)", 1),
+        ("path-call", "PartialOrd::ge(&fork, &ForkName::Gloas)", 1),
+        ("path-cmp", "Ord::cmp(&ForkName::Gloas, &fork).is_le()", 1),
+        ("path-qself", "<ForkName as PartialEq>::eq(&fork, &ForkName::Fulu)", 1),
+        ("path-value", "PartialOrd::ge(&fork, &fork)", 0),
+        ("method-other", "{ let m = fork.max(ForkName::Gloas); m.ge(&fork) }", 0),
+    ] {
+        let src = format!("{ORD_FORK_PROG}pub fn f(fork: ForkName) -> bool {{\n    {expr}\n}}\n");
+        assert_hits(name, &src, Class::GeForkName, n);
+    }
+    let other = "#[derive(Clone, Copy, PartialEq)]\npub enum Layout { Gloas }\nimpl Layout {\n    pub fn f(self) -> bool {\n        self == Self::Gloas\n    }\n}\n";
+    assert_hits("self-no-fork-name", other, Class::GeForkName, 0);
+}
+
+#[test]
+fn macro_comparison_on_a_metavariable_is_class_one() {
+    for (name, body, n) in [
+        ("ge", "$a >= $b", 1),
+        ("le-right", "ForkName::Fulu <= $b", 1),
+        ("field", "$a.clone() == $b", 1),
+        ("paren", "($a) != ForkName::Gloas", 1),
+        ("ref", "*&$a > *&$b", 1),
+        ("method", "$a.ge(&$b)", 1),
+        ("cmp", "$a.cmp(&$b).is_ge()", 1),
+        ("no-compare", "{ let _ = ($a, $b); true }", 0),
+        ("lt-after-metavar", "$a < $b", 1),
+        ("lt-lower", "{ let x = $a; x < $b }", 1),
+        ("gt-pair", "$a < $b && $b > $a", 2),
+        ("method-receiver", "$a.clone() > ForkName::Fulu.min($b)", 1),
+        ("qself-generic", "{ let _ = <$t as Clone>::clone; true }", 0),
+        ("qself-after-if", "if <$t as Clone>::clone(&$a) == $b { true } else { false }", 1),
+        ("turbofish", "{ let _ = Vec::<$t>::new; true }", 0),
+        ("type-generic", "{ let _: Option<$t> = Some($a); true }", 0),
+        ("call-arg", "stringify!($a) == \"fork\"", 0),
+        ("fn-arg", "core::convert::identity($a) == ForkName::Fulu", 1),
+        ("left-only", "{ let x = $b; $a.clone() > x }", 1),
+        ("left-paren", "{ let x = $b; ($a) != x }", 1),
+        (
+            "left-call-arg",
+            "{ const F: ForkName = ForkName::Fulu; core::convert::identity($a) == F }",
+            0,
+        ),
+        ("local-binding", "{ let (a, b) = ($a, $b); a >= b }", 1),
+        ("capital-binding", "{ #[allow(non_snake_case)] let (A, B) = ($a, $b); A >= B }", 1),
+        (
+            "capital-const",
+            "{ const A: ForkName = ForkName::Fulu; const B: ForkName = ForkName::Fulu; A >= B }",
+            0,
+        ),
+        ("block", "{ $a } >= { $b }", 1),
+        ("block-left", "{ const F: ForkName = ForkName::Fulu; let r = { $a } >= F; r }", 1),
+        ("block-right", "{ const F: ForkName = ForkName::Fulu; F <= { $a } }", 1),
+        ("block-let", "{ let a = $a; a } >= { let b = $b; b }", 1),
+        ("arm-paren", "match $a { ForkName::Fulu => (1 - 1) < (2 - 1), _ => false }", 0),
+        (
+            "typed-ref-pair",
+            "{ #[allow(non_snake_case)] let F = &$a; let p = (F < &$b, F > &$b); p.0 }",
+            2,
+        ),
+        ("group-in-generic", "{ const G: bool = true; G < ($a > $b) }", 2),
+        ("typed-pair", "{ #[allow(non_snake_case)] let F = $a; let p = (F < $b, $b > F); p.0 }", 2),
+        ("mut-arg", "{ const F: ForkName = ForkName::Fulu; F.le(&mut $b) }", 1),
+        ("path-call", "{ const F: ForkName = ForkName::Fulu; PartialOrd::ge(&F, &$b) }", 1),
+        (
+            "item-generic",
+            "{ fn same<T: PartialEq>(_: T) -> bool { true } same::<ForkName>($a) }",
+            0,
+        ),
+        ("lower-pair", "{ let x = $a; let p = (x < $b, $b > x); p.0 }", 2),
+        ("crate-path", "$crate::ForkName::Fulu.clone() == $crate::ForkName::Fulu", 1),
+    ] {
+        let src = format!(
+            "{ORD_FORK_PROG}macro_rules! at_least {{\n    ($a:expr, $b:expr, $t:ty) => {{\n        {body}\n    }};\n}}\npub fn f(fork: ForkName) -> bool {{\n    at_least!(fork, ForkName::Gloas, ForkName)\n}}\n"
+        );
+        let hits = assert_hits(name, &src, Class::GeForkName, n);
+        if let [hit] = hits.as_slice() {
+            assert_eq!(hit.item, "macro_rules!at_least", "{name}: {hit:?}");
+            assert!(hit.resolve_error.is_none(), "{name}: {hit:?}");
+        }
+    }
+    let index = format!("{ORD_FORK_PROG}const F: ForkName = ForkName::Fulu;\nmacro_rules! first_at_least {{\n    ($a:expr) => {{\n        $a[0] >= F\n    }};\n}}\npub fn f(fork: ForkName) -> bool {{\n    first_at_least!([fork])\n}}\n");
+    assert_hits("index", &index, Class::GeForkName, 1);
+    let sized = "macro_rules! sized {\n    ($a:expr, $b:expr) => {\n        Vec::<[u8; ($a > $b) as usize]>::new().is_empty()\n    };\n}\npub fn f() -> bool {\n    sized!(2, 1)\n}\n";
+    assert_hits("comparison-in-a-generic-group", sized, Class::GeForkName, 1);
+    let turbofish = format!("{ORD_FORK_PROG}pub trait Conv: Sized {{\n    fn conv<T: From<Self>>(self) -> T {{\n        T::from(self)\n    }}\n}}\nimpl<X> Conv for X {{}}\nconst F: ForkName = ForkName::Fulu;\nmacro_rules! m {{\n    ($a:expr) => {{\n        $a.conv::<ForkName>() >= F\n    }};\n}}\npub fn f(fork: ForkName) -> bool {{\n    m!(fork)\n}}\n");
+    assert_hits("turbofish-method", &turbofish, Class::GeForkName, 1);
+    let crate_only = "macro_rules! m {\n    () => {\n        $crate::X >= 1\n    };\n}\npub const X: u8 = 2;\npub fn f() -> bool {\n    m!()\n}\n";
+    assert_hits("crate-only", crate_only, Class::GeForkName, 0);
+    let hit = &assert_hits("ge", &format!("{ORD_FORK_PROG}macro_rules! at_least {{\n    ($a:expr, $b:expr) => {{\n        $a >= $b\n    }};\n}}\npub fn f(fork: ForkName) -> bool {{\n    at_least!(fork, ForkName::Gloas)\n}}\n"), Class::GeForkName, 1)[0];
+    let row = inv(
+        "crates/t/src/x.rs",
+        "macro_rules!at_least",
+        Class::GeForkName,
+        false,
+        "$a >= $b",
+        Verdict::InheritIntentionally,
+        "781",
+    );
+    reconcile(std::slice::from_ref(hit), &[row]).expect("an inventory row covers the macro");
+    assert!(reconcile(std::slice::from_ref(hit), &[]).is_err(), "no row fails the gate");
+}
+
+#[test]
+fn uncertain_file_reads_comparisons_and_loads_in_every_view() {
+    for (name, code) in [
+        ("operator", "fork < ForkName::Gloas"),
+        ("method", "fork.ge(&ForkName::Gloas)"),
+        ("path-call", "PartialOrd::ge(&fork, &ForkName::Gloas)"),
+        ("macro", "macro_rules! m { ($a:expr) => { $a < 1 }; }"),
+    ] {
+        let src = format!("fn f() {{\n    let _ = \"{code}\";\n}}\n\\\n");
+        assert!(lex_file(&src).uncertain, "{name}");
+        let hits = class_hits(&scan_source("crates/t/src/x.rs", &src), Class::GeForkName);
+        assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+        assert!(hits[0].resolve_error.is_some(), "{name}: {hits:?}");
+    }
+    for src in ["fn f() {}\n/*\ns.index = \"0\";\n", "fn f() {}\n\\\n// s.index = \"0\";\n"] {
+        assert!(lex_file(src).uncertain, "{src}");
+        let hits = class_hits(&scan_source("crates/t/src/x.rs", src), Class::IndexZero);
+        assert_eq!(hits.len(), 1, "{src}: {hits:?}");
+        assert!(hits[0].resolve_error.is_some(), "{src}: {hits:?}");
+    }
+    let lib = "fn f() {\n    let _ = \"include!(\\\"hidden.inc\\\")\";\n}\n\\\n";
+    let hidden = "pub fn g(f: ForkName) -> bool { f >= ForkName::Gloas }\n";
+    let repo = rvc_architecture_tests::FixtureRepo::new(&[
+        ("crates/a/src/lib.rs", lib),
+        ("crates/a/src/hidden.inc", hidden),
+    ]);
+    let err = scan_tree(repo.root()).err().expect("a load in an uncertain file fails the walk");
+    assert!(err.contains("crates/a/src/lib.rs: loads None"), "{err}");
+}
+
+#[test]
+fn alias_gate_reads_each_loaded_file() {
+    let repo = rvc_architecture_tests::FixtureRepo::new(&[
+        ("crates/a/src/lib.rs", "include!(\"alias.inc\");\n"),
+        ("crates/a/src/alias.inc", "use crate::ForkName::*;\n"),
+    ]);
+    let (_, errors) = alias_gate_of_tree(repo.root()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(errors.iter().any(|e| e.starts_with("crates/a/src/alias.inc: ")), "{errors:?}");
+}
+
+#[test]
+fn confusable_operand_token_fails_closed() {
+    for name in ["ForkNаme", "Fоrk", "éForkName"] {
+        let src = format!("fn f() -> bool {{ s >= {name}::Gloas }}\n");
+        let at = src.find(">=").unwrap();
+        assert!(token_ge(&src, &lex_file(&src).toks, at), "{name}: token stream");
+        assert!(broken_ge(&src, at), "{name}: broken stream");
+        assert_eq!(ge_count(&src), 1, "{name}");
+    }
+    let plain = "fn f() -> bool { s >= Other::Gloas }\n";
+    assert!(!token_ge(plain, &lex_file(plain).toks, plain.find(">=").unwrap()));
+}
+
+#[test]
+fn ge_matcher_needs_two_colons_after_fork_name() {
+    for (tail, hit) in
+        [("::Gloas", true), (" :: Gloas", true), (":Gloas", false), (" Gloas", false), ("", false)]
+    {
+        let src = format!("fn f() {{ m!(s >= ForkName{tail}) }}\n");
+        let at = src.find(">=").unwrap();
+        assert_eq!(token_ge(&src, &lex_file(&src).toks, at), hit, "token stream: {tail:?}");
+        assert_eq!(broken_ge(&src, at), hit, "broken stream: {tail:?}");
+    }
+}
+
+#[test]
+fn comment_before_the_colons_in_a_broken_stream_is_a_hit() {
+    // An uncertain file keeps a hit in a string, and only `broken_ge` reads it.
+    let src = "fn f() {\n    let _ = \"s >= ForkName /* c */ ::Gloas\";\n}\n\\\n";
+    let at = src.find(">=").unwrap();
+    assert!(lex_file(src).uncertain, "the unknown `\\` token makes the file uncertain");
+    assert!(tok_at(&lex_file(src).toks, at).is_none(), "the >= is inside a literal");
+    assert!(broken_ge(src, at));
+    let hits = class_hits(&scan_source("crates/t/src/e02.rs", src), Class::GeForkName);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].resolve_error.is_some(), "{:?}", hits[0]);
+}
+
+#[test]
+fn lexer_trust_rules_are_pinned() {
+    assert_eq!(ge_count("fn f() -> bool { x >=\u{2028}y }\n"), 1, "non-ASCII gap");
+    for src in ["fn f() {}\n\\\n// x >= ForkName::Gloas\n", "fn f() {}\n/* x >= ForkName::Gloas\n"]
+    {
+        assert!(lex_file(src).uncertain, "{src:?}");
+        assert_eq!(ge_count(src), 1, "a comment hit in an uncertain file stays: {src:?}");
+    }
+    let bom = "\u{feff}fn f() {}\n// x >= ForkName::Gloas\n";
+    assert!(!lex_file(bom).uncertain, "the BOM shifts both masks");
+    assert_eq!(ge_count(bom), 0);
+}
+
+#[test]
+fn resolver_reads_the_lexer_mask() {
+    let src = fork_prog("pub fn f(slot_fork: ForkName) {\n    let _ = stringify!(0'\"');\n    if slot_fork >= ForkName::Gloas {}\n    let _ = stringify!(\"'\" );\n}\n");
+    assert_rustc_lib_accepts("lexer-mask", &src);
+    assert!(SourceItems::parse(&src).is_err(), "the hand mask breaks on this file");
+    let hit = assert_one_ge("lexer-mask", &src);
+    assert_eq!(hit.item, "f");
+    assert_eq!(hit.resolve_error.as_deref(), Some("lexer mask disagreed"));
+}
+
+#[test]
+fn index_zero_reads_tokens_not_bytes() {
+    let prog = |stmt: &str| {
+        format!("pub struct C {{ pub index: u64 }}\npub struct S {{ pub index: &'static str }}\npub fn f(mut c: C, mut s: S) -> bool {{\n    {stmt}\n    c.index == 1 && s.index.is_empty()\n}}\n")
+    };
+    for (stmt, n) in [
+        ("c.index = 0;", 1),
+        ("c. index = 0;", 1),
+        ("c.index = 0u64;", 1),
+        ("c.index = 0x0;", 1),
+        ("c.index = 0_u64;", 1),
+        ("c.index = 00;", 1),
+        ("c.index = 0_0;", 1),
+        ("c.index = 00u64;", 1),
+        ("c.index = 0o0;", 1),
+        ("c.index /* c */ = 0;", 1),
+        ("c.index = // c\n 0;", 1),
+        ("s.index = \"0\";", 1),
+        ("s.index = r\"0\";", 1),
+        ("c.index = 1;", 0),
+        ("c.index = 10;", 0),
+        ("let _ = c.index == 0;", 0),
+        ("s.index = \"00\";", 0),
+    ] {
+        assert_hits(stmt, &prog(stmt), Class::IndexZero, n);
+    }
+    let hits = assert_hits("index-ls", &prog("c.index\u{2028}= 0;"), Class::IndexZero, 1);
+    assert!(hits[0].resolve_error.as_deref().unwrap_or("").contains("non-ascii"), "{hits:?}");
+}
+
+#[test]
+fn entries_call_forms_are_class_five() {
+    let prog = |expr: &str| {
+        format!("pub struct Q;\nimpl Q {{\n    pub fn entries(&self) -> u8 {{ 0 }}\n}}\npub fn f(q: Q) -> u8 {{\n    {expr}\n}}\n")
+    };
+    for (expr, n) in [
+        ("q.entries()", 1),
+        ("Q::entries(&q)", 1),
+        ("<Q>::entries(&q)", 1),
+        ("q.entries /* c */ ()", 1),
+        ("q . entries()", 1),
+        ("{ let e = Q::entries; e(&q) }", 0),
+    ] {
+        assert_hits(expr, &prog(expr), Class::Entries, n);
+    }
+}
+
+#[test]
+fn walk_reads_every_tracked_rust_file_and_each_loaded_file() {
+    let hit =
+        |name: &str| format!("pub fn {name}(f: ForkName) -> bool {{ f >= ForkName::Gloas }}\n");
+    let owned = [
+        (
+            "crates/a/src/lib.rs",
+            format!(
+                "{}include!(\"gen.inc\");\n#[path = \"../../../extra/b.txt\"]\nmod b;\n#[cfg_attr(all(), cfg_attr(unix, path = \"../../../extra/c.txt\"))]\nmod c;\nfn log(p: u8) {{ m!(x, path = p); }}\n",
+                hit("lib_hit")
+            ),
+        ),
+        ("crates/a/src/gen.inc", hit("inc_hit")),
+        ("extra/b.txt", hit("path_hit")),
+        ("extra/c.txt", hit("cfg_path_hit")),
+        ("target/t.rs", hit("target_hit")),
+        (".hidden/h.rs", hit("dot_hit")),
+        ("scripts/s.rs", hit("script_hit")),
+        ("build.rs", hit("root_hit")),
+        ("foo/architecture-tests/tests/fork_hazard_inventory.rs", hit("suffix_hit")),
+        (SCANNER_REL, hit("scanner_hit")),
+        ("docs/note.md", hit("doc_hit")),
+    ];
+    let files: Vec<(&str, &str)> = owned.iter().map(|(p, s)| (*p, s.as_str())).collect();
+    let repo = rvc_architecture_tests::FixtureRepo::new(&files);
+    repo.write("crates/a/src/untracked.rs", &hit("untracked_hit"));
+    let scan = scan_tree(repo.root()).unwrap_or_else(|e| panic!("{e}"));
+    let mut items: Vec<&str> = scan.hits.iter().map(|h| h.item.as_str()).collect();
+    items.sort_unstable();
+    let want = [
+        "cfg_path_hit",
+        "dot_hit",
+        "inc_hit",
+        "lib_hit",
+        "path_hit",
+        "root_hit",
+        "script_hit",
+        "suffix_hit",
+        "target_hit",
+    ];
+    assert_eq!(items, want);
+    assert_eq!(scan.files, want.len());
+
+    std::fs::remove_file(repo.root().join("scripts/s.rs")).unwrap();
+    let err = scan_tree(repo.root()).err().expect("a file that does not read fails the walk");
+    assert!(err.contains("scripts/s.rs"), "{err}");
+
+    let bad = rvc_architecture_tests::FixtureRepo::new(&[(
+        "crates/a/src/lib.rs",
+        "include!(\"missing.rs\");\ninclude!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n",
+    )]);
+    let err = scan_tree(bad.root()).err().expect("an unknown load fails the walk");
+    assert!(err.contains("loads Some(\"missing.rs\")"), "{err}");
+    assert!(err.contains("loads None"), "{err}");
+
+    let macro_path = rvc_architecture_tests::FixtureRepo::new(&[
+        (
+            "crates/a/src/lib.rs",
+            "macro_rules! load { ($p:literal) => { #[path = $p] mod hidden; }; }\nload!(\"hidden.inc\");\n",
+        ),
+        ("crates/a/src/hidden.inc", &hit("hidden_hit")),
+    ]);
+    let err = scan_tree(macro_path.root()).err().expect("a non-literal path fails the walk");
+    assert!(err.contains("crates/a/src/lib.rs: loads None"), "{err}");
+}
+
+#[test]
+fn doc_parser_reads_every_data_row_and_checks_the_kind() {
+    let table = |rows: &str| {
+        format!("<!-- BEGIN INVENTORY -->\n| Site | Class | Kind | Verdict | Rationale | Issue |\n|---|---|---|---|---|---|\n{rows}<!-- END INVENTORY -->\n")
+    };
+    let site = "| `crates/t.rs` `Site::f` `let x = a --- b;` | 1 | — | test-only | r | — |\n";
+    let rows = parse_inventory_table(&table(&site.repeat(2))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rows.len(), 2, "a row with `Site` or `---` is a data row");
+    for (kind, class, ok) in [
+        ("—", 3, false),
+        ("exhaustve", 3, false),
+        ("_", 1, false),
+        ("-", 1, false),
+        ("exhaustive", 3, true),
+        ("_", 4, true),
+        ("—", 5, true),
+    ] {
+        let row = format!("| `crates/t.rs` `f` `x` | {class} | {kind} | test-only | r | — |\n");
+        let got = parse_inventory_table(&table(&row));
+        assert_eq!(got.is_ok(), ok, "Kind {kind} class {class}: {got:?}");
+    }
+    let headless = "<!-- BEGIN INVENTORY -->\n| `crates/t.rs` `f` `x` | 1 | — | test-only | r | — |\n<!-- END INVENTORY -->\n";
+    assert!(parse_inventory_table(headless).is_err());
+    let colons = "<!-- BEGIN INVENTORY -->\n| Site | Class | Kind | Verdict | Rationale | Issue |\n| : | : | : | : | : | : |\n<!-- END INVENTORY -->\n";
+    assert!(parse_inventory_table(colons).is_err(), "a rule cell needs a `-`");
+    let aligned = "<!-- BEGIN INVENTORY -->\n| Site | Class | Kind | Verdict | Rationale | Issue |\n|:--|--:|:-:|---|---|---|\n<!-- END INVENTORY -->\n";
+    assert!(parse_inventory_table(aligned).is_ok());
 }

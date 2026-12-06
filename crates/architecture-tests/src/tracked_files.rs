@@ -18,8 +18,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A tracked regular file at index stage 0. Only [`tracked_files`] and
-/// [`tracked_file`] make one, so a scan cannot read a path that the index did
+/// A tracked regular file at index stage 0. Only [`tracked_files`],
+/// [`tracked_file`] and [`tracked_repo`] make one, so a scan cannot read a path that the index did
 /// not approve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedFile {
@@ -116,13 +116,15 @@ impl IndexEntry {
     }
 }
 
-/// The index entries at `path` and under it (`:(literal)<path>`).
-fn ls_files(root: &Path, label: &str, path: &str) -> Result<Vec<IndexEntry>, String> {
-    let spec = format!(":(literal){path}");
-    let output = git_command(root)
-        .args(["-c", "core.quotePath=false", "ls-files", "-z", "-s", "--", &spec])
-        .output()
-        .map_err(|err| format!("{label}: git ls-files: {err}"))?;
+/// The index entries at `path` and under it (`:(literal)<path>`), or every
+/// index entry when `path` is `None`.
+fn ls_files(root: &Path, label: &str, path: Option<&str>) -> Result<Vec<IndexEntry>, String> {
+    let mut command = git_command(root);
+    command.args(["-c", "core.quotePath=false", "ls-files", "-z", "-s"]);
+    if let Some(path) = path {
+        command.args(["--", &format!(":(literal){path}")]);
+    }
+    let output = command.output().map_err(|err| format!("{label}: git ls-files: {err}"))?;
     if !output.status.success() {
         return Err(format!(
             "{label}: git ls-files failed: {}",
@@ -164,7 +166,7 @@ pub fn tracked_files(root: &Path, label: &str, dirs: &[&str]) -> Result<Vec<Trac
     let mut files = Vec::new();
     for dir in dirs {
         repo_rel(dir)?;
-        let entries = ls_files(root, label, dir)?;
+        let entries = ls_files(root, label, Some(dir))?;
         let not_tree =
             |why: &str| format!("{label} scan directory {dir}: not a tracked tree ({why})");
         if let Some(entry) = entries.iter().find(|entry| entry.path == *dir) {
@@ -181,6 +183,35 @@ pub fn tracked_files(root: &Path, label: &str, dirs: &[&str]) -> Result<Vec<Trac
     Ok(files)
 }
 
+/// Every tracked file of the repository at `root`, in index order, from one
+/// `git ls-files` call. Each entry is a regular file at stage 0, as in
+/// [`tracked_files`]: a symlink, a submodule or an unmerged entry anywhere in
+/// the index is an error.
+///
+/// # Examples
+///
+/// ```
+/// use rvc_architecture_tests::{tracked_repo, workspace_root};
+///
+/// let files = tracked_repo(&workspace_root(), "repo").unwrap();
+/// assert!(files.iter().any(|file| file.path() == "Cargo.toml"));
+/// assert!(files.iter().any(|file| file.path() == "docs/forks.md"));
+/// ```
+pub fn tracked_repo(root: &Path, label: &str) -> Result<Vec<TrackedFile>, String> {
+    let entries = ls_files(root, label, None)?;
+    if entries.is_empty() {
+        return Err(format!("{label}: no tracked entry"));
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            entry.check_regular()?;
+            repo_rel(&entry.path)?;
+            Ok(TrackedFile { root: root.to_path_buf(), path: entry.path })
+        })
+        .collect()
+}
+
 /// The tracked file at `rel`: one index entry at stage 0 with a regular-file
 /// mode.
 ///
@@ -195,7 +226,7 @@ pub fn tracked_files(root: &Path, label: &str, dirs: &[&str]) -> Result<Vec<Trac
 /// ```
 pub fn tracked_file(root: &Path, rel: &str) -> Result<TrackedFile, String> {
     repo_rel(rel)?;
-    let entries = ls_files(root, rel, rel)?;
+    let entries = ls_files(root, rel, Some(rel))?;
     if entries.is_empty() || entries.iter().any(|entry| entry.path != rel) {
         return Err(format!("{rel}: not a tracked regular file"));
     }
@@ -408,6 +439,19 @@ mod tests {
         let files = tracked_files(repo.root(), "fixture", &["a", "b"]).unwrap();
         assert_eq!(paths(&files), ["a/one.rs", "a/sub/two.md", "b/four.rs"]);
         assert_eq!(files[0].read().unwrap(), "1\n");
+    }
+
+    #[test]
+    fn tracked_repo_lists_every_file_and_refuses_a_symlink() {
+        let repo =
+            FixtureRepo::new(&[("top.rs", "0\n"), ("a/one.rs", "1\n"), ("b/c/two.md", "2\n")]);
+        let files = tracked_repo(repo.root(), "fixture").unwrap();
+        assert_eq!(paths(&files), ["a/one.rs", "b/c/two.md", "top.rs"]);
+        assert_eq!(files[2].read().unwrap(), "0\n");
+        repo.symlink(Path::new("top.rs"), "d/link.rs");
+        repo.add_all();
+        let err = tracked_repo(repo.root(), "fixture").unwrap_err();
+        assert!(err.contains("d/link.rs") && err.contains("120000"), "{err}");
     }
 
     #[test]

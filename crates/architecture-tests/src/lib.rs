@@ -17,10 +17,11 @@ mod tracked_files;
 pub use rust_source::{
     byte_in_code, enclosing_item, ident_boundary_before, is_rust_ws, mask_comments_and_strings,
     mask_cooked_string, non_code_spans, try_mask_char_literal, try_mask_raw_string, ItemId,
-    ItemSpan, ResolveError, SourceItems,
+    ResolveError, SourceItems,
 };
 pub use tracked_files::{
-    git_command, read_tracked_file, repo_rel, tracked_file, tracked_files, FixtureRepo, TrackedFile,
+    git_command, read_tracked_file, repo_rel, tracked_file, tracked_files, tracked_repo,
+    FixtureRepo, TrackedFile,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

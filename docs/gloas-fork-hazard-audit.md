@@ -4,14 +4,18 @@ Issue 2.2 / #216. Every site whose behaviour can change when a `ForkName` arm is
 appended, classified before `ForkName::Gloas` lands.
 
 The CI twin is `crates/architecture-tests/tests/fork_hazard_inventory.rs`. That
-scan walks `crates/**` and `bin/**` (not `plan/` or `docs/`), skips its own
-source, and fails on any hit missing from the inventory below — or on a count
-mismatch. Adding a site means adding a row here **and** in the scanner
+scan reads every tracked `*.rs` file and each tracked file that one of them
+loads with `include!`, `#[path]` or a `path` in `cfg_attr`. It skips its own
+source. A file that does not read, a load that names no tracked file, and a
+load that is not one string literal (`#[path = $p]`, `include!(concat!(…))`)
+fail the scan. In a file that the lexer and the hand mask disagree on, the
+scan also reads the hand-masked and the unmasked text (fail closed). It fails on any
+hit missing from the inventory below — or on a count mismatch. Adding a site means adding a row here **and** in the scanner
 inventory, with one of the four verdicts. There is no `unclassified`.
 
 Each site cell is three backtick spans: workspace path, qualified item
-(`enclosing_item`), and the normalised source line (trim, ASCII whitespace
-collapsed to one space). The line of a `match` or `matches!` site ends in a
+(`enclosing_item`), and the normalised source line (trim, each run of Rust
+whitespace collapsed to one space). The line of a `match` or `matches!` site ends in a
 digest of the arm patterns and guards (`#1f2e3d4c`), so a fork that moves to
 another arm fails the gate. The gate error prints the new digest. A span that itself contains a backtick uses a
 longer fence. `docs_freshness.rs` treats a colon inside `` `…` `` as a path
@@ -21,11 +25,11 @@ token, so the path span is only the path.
 
 | # | Pattern | Why it is a fork-addition hazard |
 |---|---------|----------------------------------|
-| 1 | `>= ForkName::X` | Open-ended ordering: a new last variant inherits the branch. Each `<`, `<=`, `>`, `>=`, `==` and `!=` with a `ForkName` variant on one side counts. A shift does not. A later fork does not take the branch of an `==`, so check the `else` branch. |
-| 2 | `.index = 0` / `.index = "0"` | EIP-7549 zeroing assignments driven by class-1 guards. |
+| 1 | `>= ForkName::X` | Open-ended ordering: a new last variant inherits the branch. Each `<`, `<=`, `>`, `>=`, `==` and `!=`, each `.eq`, `.ne`, `.lt`, `.le`, `.gt`, `.ge`, `.cmp` and `.partial_cmp` call, and each path call of these methods (`PartialOrd::ge(&a, &b)`, `Ord::cmp`), with a `ForkName` variant as an operand counts (also after `&mut`). The variant path can be `ForkName::X`, `crate::ForkName::X`, `$crate::ForkName::X`, `<ForkName>::X` or `r#ForkName::X`, and `Self::X` in a file that names `ForkName`. A comparison with an operand whose root is a `$x` metavariable (`$x`, `$x.f`, `$x[0]`, `$x.m()`, `$x.m::<T>()`, `($x)`) also counts, because the caller of the macro can pass a fork. In a `macro_rules!` body, an operand whose root is a lower-case local name, a name that a `let` binds (any case), or a block (`{ $a } >= { $b }`) counts too, because the scan does not follow bindings or block values. Such a macro needs an inventory row (lead decision 2026-12-06). A generic `<…>` does not count: `Vec<$t>` when no value follows the `>`, `<$t as Tr>`, `::<$t>`, `impl<T>` and `fn f<T>`. A free call or macro call is its own operand root, so a name in its arguments (`f($x)`, `m!($x)`) does not count. An alias, a rename or a glob import of the variants fails the alias gate (class 3). A shift does not count. A later fork does not take the branch of an `==`, so check the `else` branch. |
+| 2 | `.index = 0` / `.index = "0"` | EIP-7549 zeroing assignments driven by class-1 guards. Any integer literal with the value zero counts (`0u64`, `0x0`). Whitespace and comments between the tokens do not change a hit. A byte scan also reads the text, so a site in a file that the lexer and the hand mask disagree on fails closed. |
 | 3 | `match` on `ForkName` | Exhaustive → compile error (desired). A catch-all arm → silent. |
 | 4 | String-literal fork dispatch | `consensus_version` / `Eth-Consensus-Version` strings, including `_ =>`. |
-| 5 | `.entries()` call sites | Greppable proxy for version → `ForkName` reverse lookup. |
+| 5 | `.entries()` call sites | Greppable proxy for version → `ForkName` reverse lookup. A `Path::entries(…)` call counts too. |
 
 ## Verdicts
 
@@ -40,12 +44,12 @@ token, so the path span is only the path.
 
 | Class | Count |
 |-------|------:|
-| 1 `>= ForkName::X` | 64 |
+| 1 `>= ForkName::X` | 68 |
 | 2 `.index = 0` | 8 |
 | 3 `match ForkName` | 14 |
 | 4 string-literal dispatch | 12 |
 | 5 `.entries()` | 9 |
-| **Total** | **107** |
+| **Total** | **111** |
 
 Kind `exhaustive` / `_` applies to classes 3 and 4. Other classes use `—`.
 
@@ -99,8 +103,10 @@ These shapes are not in any class. Each deferred item is tracked in a
 follow-up issue.
 
 - A pattern test outside a `match`: `if let`, `let … else`, and `fork as u8`.
-- A comparison with a `Self::` path in `impl ForkName`.
-- Files outside `crates/` and `bin/` that `include!` or `#[path]` loads.
+- A range of forks: `(Self::Bellatrix..Self::Gloas).contains(&self)`.
+- Code that a build script writes to `OUT_DIR` (`tonic::include_proto!` in
+  `crates/signer-proto`). That crate has no workspace dependency, so it
+  cannot name `ForkName`.
 
 <!-- BEGIN INVENTORY -->
 | Site | Class | Kind | Verdict | Rationale | Issue |
@@ -132,6 +138,8 @@ follow-up issue.
 | `crates/crypto/src/signing_root.rs` `tests::legacy_voluntary_exit_root` `let capped = if fork_name >= ForkName::Capella { ForkName::Capella } else { fork_name };` | 1 | — | inherit-intentionally | Test mirror of 301 (`legacy_voluntary_exit_root`). Same Capella-cap inherit. | — |
 | `crates/crypto/src/typed_signer.rs` `<LocalSigner as TypedSigner>::sign_aggregate_and_proof` `if ctx.fork_name >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Pre-Electra aggregate signing fails closed at `>= Gloas` so a later fork does not sign `AggregateAndProof`. | — |
 | `crates/crypto/src/typed_signer.rs` `<LocalSigner as TypedSigner>::sign_electra_aggregate_and_proof` `if ctx.fork_name >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Electra aggregate signing fails closed at `>= Gloas` so a later fork does not sign `ElectraAggregateAndProof`. | — |
+| `crates/eth-types/src/fork.rs` `ForkName::pre_deneb_body_fixed_len` `if self == Self::Bellatrix {` | 1 | — | inherit-intentionally | Pre-Deneb body length by fork equality. A later fork gets `None` and uses `body_layout`. | 781 |
+| `crates/eth-types/src/fork.rs` `ForkName::pre_deneb_body_fixed_len` `} else if self == Self::Capella {` | 1 | — | inherit-intentionally | Pre-Deneb body length by fork equality. A later fork gets `None` and uses `body_layout`. | 781 |
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_gloas_identity` `assert!(ForkName::Fulu < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Altair < ForkName::Bellatrix);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Bellatrix < ForkName::Capella);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
@@ -140,6 +148,7 @@ follow-up issue.
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering` `assert!(ForkName::Phase0 < ForkName::Altair);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering_fulu` `assert!(ForkName::Electra < ForkName::Fulu);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
 | `crates/eth-types/src/fork.rs` `tests::test_fork_name_ordering_fulu` `assert!(ForkName::Fulu < ForkName::Gloas);` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/eth-types/src/hex_fixed.rs` `macro_rules!bytes_hex_mod` `if decoded.len() != BYTES_LEN {` | 1 | — | inherit-intentionally | A local name in a macro body (byte length check). It is not a fork value. | 781 |
 | `crates/eth-types/src/networks.rs` `tests::preset_forks_match_the_official_network_configs` `let (version_key, want_epoch) = if fork == ForkName::Phase0 {` | 1 | — | test-only | Phase0 has no epoch key in the network config. A later fork has one. | — |
 | `crates/grpc-signer/src/client.rs` `<GrpcRemoteSigner as TypedSigner>::sign_aggregate_and_proof` `if ctx.fork_name >= ForkName::Electra {` | 1 | — | inherit-intentionally | Legacy `SignAggregateAndProof` signs the pre-Electra root, so the gRPC client refuses it from Electra on. Later forks stay refused. | 762 |
 | `crates/grpc-signer/src/client.rs` `<GrpcRemoteSigner as TypedSigner>::sign_electra_aggregate_and_proof` `if ctx.fork_name < ForkName::Electra {` | 1 | — | inherit-intentionally | `SignElectraAggregateAndProof` serves Electra and Fulu; the client refuses it before Electra. A later fork is `>= Gloas` and takes `SignRoot` first. | 1288 |
@@ -149,6 +158,7 @@ follow-up issue.
 | `crates/rvc/benches/deadline_rebenchmark.rs` `main` `assert!(fork >= ForkName::Gloas, "6.14 must resolve a Gloas-epoch slot; got {}", fork.as_ref());` | 1 | — | test-only | Bench asserts the slot resolved `>= Gloas`. Not a production guard. | — |
 | `crates/rvc/src/config/builder.rs` `tests::resolve_with_forks` `if fork == ForkName::Phase0 {` | 1 | — | test-only | Phase0 has no epoch key in the beacon node spec. A later fork has one. | — |
 | `crates/rvc/src/config/builder.rs` `tests::test_attestation_due_bps_gloas_toml_moves_benchmark_deadline_without_rebuild` `< ForkName::Gloas` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |
+| `crates/rvc/src/liveness_loop.rs` `macro_rules!refresh_indices_from_pubkey_map_impl` `if after > before {` | 1 | — | inherit-intentionally | A local name in a macro body (index-map size). It is not a fork value. | 781 |
 | `crates/rvc/src/orchestrator/aggregation.rs` `AggregationService::fetch_sign_aggregate` `if fork_name >= ForkName::Gloas {` | 1 | — | inherit-intentionally | Aggregate wrap: open-ended `>= Gloas` uses the island root so a later fork does not fall back to tree_hash 0.9. | — |
 | `crates/rvc/src/orchestrator/aggregation.rs` `aggregate_fork_matches` `VersionedAggregateAttestation::Fulu(_) => fork == ForkName::Fulu,` | 1 | — | decided-not-inherited | A Fulu aggregate is for a Fulu slot only. A later fork must not accept it. | — |
 | `crates/rvc/src/orchestrator/aggregation.rs` `aggregate_fork_matches` `VersionedAggregateAttestation::Gloas(_) => fork >= ForkName::Gloas,` | 1 | — | inherit-intentionally | Aggregate body: open-ended `>= Gloas` accepts the Gloas variant so a later fork is not rejected as a fork mismatch. | — |

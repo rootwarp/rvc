@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 const MAX_NESTING: usize = 256;
 const MAX_ITEMS: usize = 20_000;
 const MAX_ANGLE_SCAN: usize = 100_000;
+/// rustc drops a UTF-8 byte-order mark at the start of a file.
+const BOM: &str = "\u{feff}";
 
 /// Whitespace rustc accepts between tokens: space, tab, LF, VT (`0x0B`), FF, CR.
 /// `u8::is_ascii_whitespace` omits VT. A byte `>= 0x80` is not whitespace.
@@ -80,10 +82,10 @@ pub fn try_mask_raw_string(bytes: &[u8], out: &mut Vec<u8>, i: &mut usize) -> bo
     try_mask_raw_string_closed(bytes, out, i).is_some()
 }
 
-/// Cooked `"…"` or `b"…"`, including escapes. The opener is at `i`.
+/// Cooked `"…"`, `b"…"` or `c"…"`, including escapes. The opener is at `i`.
 /// False when the closing quote is missing.
 pub fn mask_cooked_string(bytes: &[u8], out: &mut Vec<u8>, i: &mut usize) -> bool {
-    if matches!(bytes.get(*i), Some(b'b' | b'B')) && bytes.get(*i + 1) == Some(&b'"') {
+    if matches!(bytes.get(*i), Some(b'b' | b'B' | b'c')) && bytes.get(*i + 1) == Some(&b'"') {
         push_masked(out, bytes[*i]);
         *i += 1;
     }
@@ -159,8 +161,9 @@ pub fn mask_comments_and_strings(src: &str) -> String {
     mask_source(src).0
 }
 
-/// Half-open ranges the masker treated as a comment or a string or char literal.
-/// Sorted, non-overlapping. The hazard scanner drops hits inside these ranges.
+/// Half-open ranges the masker treated as a comment, a string or char literal,
+/// or a leading UTF-8 BOM. Sorted, non-overlapping. The hazard scanner drops
+/// hits inside these ranges.
 pub fn non_code_spans(src: &str) -> Vec<(usize, usize)> {
     mask_source(src).2
 }
@@ -187,6 +190,11 @@ fn mask_source(src: &str) -> (String, bool, Vec<(usize, usize)>) {
     let mut non_code = Vec::new();
     let mut i = 0;
     let mut closed = true;
+    if src.starts_with(BOM) {
+        out.extend_from_slice(b"   ");
+        non_code.push((0, BOM.len()));
+        i = BOM.len();
+    }
     while i < bytes.len() {
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             let start = i;
@@ -229,7 +237,7 @@ fn mask_source(src: &str) -> (String, bool, Vec<(usize, usize)>) {
             closed &= ok;
             continue;
         }
-        if matches!(bytes.get(i), Some(b'b' | b'B'))
+        if matches!(bytes.get(i), Some(b'b' | b'B' | b'c'))
             && bytes.get(i + 1) == Some(&b'"')
             && ident_boundary_before(bytes, i)
         {
@@ -276,10 +284,10 @@ impl std::fmt::Display for ItemId {
 
 /// One function or `macro_rules!` span. `end` is the closing delimiter's byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ItemSpan {
-    pub qualified: String,
-    pub start: usize,
-    pub end: usize,
+struct ItemSpan {
+    qualified: String,
+    start: usize,
+    end: usize,
 }
 
 /// Why a byte offset could not be given a single item.
@@ -302,11 +310,21 @@ pub enum ResolveError {
     AngleScanTooLong {
         limit: usize,
     },
-    /// `r#` plus an ASCII ident start, on a word this scanner reads (a name or
-    /// a body ident). A raw ident inside a header is not read. `r#é` is
+    /// `r#` plus an ASCII ident start at `offset`, on any word this scanner
+    /// reads: an item name, or a word in a body, an attribute-free item
+    /// position or a macro argument. A raw ident inside a header (`fn f(r#type:
+    /// u8)`) is not read there; its first use in the body is. `r#é` is
     /// [`ResolveError::NonAscii`]: the non-ASCII byte is rejected in
     /// [`SourceItems::parse`] before this arm runs.
-    RawIdent,
+    RawIdent {
+        offset: usize,
+    },
+    /// A `fn` item or `macro_rules!` at `offset`, inside a `{ … }` block of an
+    /// item header (`-> F<{ fn g() {} … }>`, `[u8; { … }]`). The scanner does
+    /// not register it, so it fails closed instead of naming the outer item.
+    ItemInHeader {
+        offset: usize,
+    },
     /// The file declared more items than `MAX_ITEMS`.
     TooManyItems {
         limit: usize,
@@ -346,7 +364,10 @@ impl std::fmt::Display for ResolveError {
             Self::AngleScanTooLong { limit } => {
                 write!(f, "angle-bracket scan exceeds {limit} bytes")
             }
-            Self::RawIdent => write!(f, "raw identifier"),
+            Self::RawIdent { offset } => write!(f, "raw identifier `r#…` at byte {offset}"),
+            Self::ItemInHeader { offset } => {
+                write!(f, "item inside a header const block at byte {offset}")
+            }
             Self::TooManyItems { limit } => write!(f, "rust item count exceeds {limit}"),
             Self::Unclosed { depth } => write!(f, "unclosed brace at depth {depth}"),
             Self::Unterminated => write!(f, "unclosed string, comment, or attribute"),
@@ -374,6 +395,8 @@ pub struct SourceItems {
 }
 
 impl SourceItems {
+    /// Items in `src`, with comments and literals found by
+    /// [`mask_comments_and_strings`].
     pub fn parse(src: &str) -> Result<Self, ResolveError> {
         let (masked, closed, _) = mask_source(src);
         if !closed {
@@ -382,17 +405,41 @@ impl SourceItems {
         if masked.len() != src.len() {
             return Err(ResolveError::MaskLength { masked: masked.len(), source: src.len() });
         }
+        Self::from_masked(src, masked.into_bytes())
+    }
+
+    /// Items in `src`, with the bytes of each `non_code` span and a leading
+    /// UTF-8 BOM blanked (newlines stay). A caller that has a lexer passes its
+    /// comment and literal spans here, so the scan and the resolver read one
+    /// mask. The caller decides what an unterminated span means.
+    pub fn with_non_code(src: &str, non_code: &[(usize, usize)]) -> Result<Self, ResolveError> {
+        let mut masked = src.as_bytes().to_vec();
+        if src.starts_with(BOM) {
+            masked[..BOM.len()].fill(b' ');
+        }
+        for &(start, end) in non_code {
+            if start > end || end > src.len() {
+                return Err(ResolveError::OffsetOutOfRange { offset: end, len: src.len() });
+            }
+            masked[start..end].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+        }
+        Self::from_masked(src, masked)
+    }
+
+    fn from_masked(src: &str, masked: Vec<u8>) -> Result<Self, ResolveError> {
         // One check, after comments and strings are blanked. Macro bodies and
         // attributes are included; they are not special-cased below.
-        if masked.bytes().any(|b| b >= 0x80) {
+        if masked.iter().any(|&b| b >= 0x80) {
             return Err(ResolveError::NonAscii);
         }
+        let masked = String::from_utf8(masked).expect("ASCII is UTF-8");
         let mut parser = Parser { src: &masked, i: 0, depth: 0, items: Vec::new() };
         parser.parse_until(&Ctx::default(), false)?;
+        let lines = LineIndex::new(src);
         let mut name_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut spans = Vec::with_capacity(parser.items.len());
         for item in parser.items {
-            name_lines.entry(item.name.clone()).or_default().push(line_of(src, item.start));
+            name_lines.entry(item.name.clone()).or_default().push(lines.line(item.start));
             spans.push(ItemSpan { qualified: item.name, start: item.start, end: item.end });
         }
         for lines in name_lines.values_mut() {
@@ -448,8 +495,18 @@ pub fn enclosing_item(src: &str, offset: usize) -> Result<ItemId, ResolveError> 
     SourceItems::parse(src)?.enclosing(offset)
 }
 
-fn line_of(src: &str, byte: usize) -> usize {
-    src[..byte.min(src.len())].bytes().filter(|&b| b == b'\n').count() + 1
+/// Byte offsets of each newline, so a line lookup is a binary search.
+struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        Self(src.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i).collect())
+    }
+
+    /// 1-based line of `byte`. A byte past the end is on the last line.
+    fn line(&self, byte: usize) -> usize {
+        self.0.partition_point(|&nl| nl < byte) + 1
+    }
 }
 
 #[derive(Clone, Default)]
@@ -516,6 +573,9 @@ struct Parser<'a> {
 enum Stop {
     Brace,
     Semi,
+    /// A `)`, `]` or `}` that no header delimiter opened: the word was not an
+    /// item keyword (`m!(fn foo)`).
+    Closer,
 }
 
 impl<'a> Parser<'a> {
@@ -539,7 +599,7 @@ impl<'a> Parser<'a> {
         if bytes.get(self.i) == Some(&b'r') && bytes.get(self.i + 1) == Some(&b'#') {
             let next = bytes.get(self.i + 2).copied();
             if next.is_some_and(is_ident_start) {
-                return Err(ResolveError::RawIdent);
+                return Err(ResolveError::RawIdent { offset: self.i });
             }
         }
         let start = self.i;
@@ -811,7 +871,11 @@ impl<'a> Parser<'a> {
                 });
             }
             let before = i;
-            scan.bump(bytes, &mut i);
+            scan.bump(bytes, &mut i)?;
+            if scan.stray_close {
+                self.i = before;
+                return Ok(Stop::Closer);
+            }
             if i <= before {
                 self.i = i;
                 return Err(ResolveError::Stalled { offset: before });
@@ -824,7 +888,7 @@ impl<'a> Parser<'a> {
     fn advance_header(&mut self, scan: &mut HeaderScan) -> Result<(), ResolveError> {
         let mut i = self.i;
         let before = i;
-        scan.bump(self.src.as_bytes(), &mut i);
+        scan.bump(self.src.as_bytes(), &mut i)?;
         self.i = i;
         if i <= before {
             Err(ResolveError::Stalled { offset: before })
@@ -833,6 +897,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The impl's name prefix, or `None` for an `impl` with no body (`;`), or
+    /// for an `impl` word that a closer it did not open ends (`m!(impl Foo)`).
     fn read_impl_prefix(&mut self) -> Result<Option<String>, ResolveError> {
         self.skip_impl_generics()?;
         self.skip_ws();
@@ -866,7 +932,12 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            let before = self.i;
             self.advance_header(&mut scan)?;
+            if scan.stray_close {
+                self.i = before;
+                return Ok(None);
+            }
         }
         if self.peek() == Some(b';') {
             self.i += 1;
@@ -895,23 +966,12 @@ impl<'a> Parser<'a> {
 
     fn skip_impl_generics(&mut self) -> Result<(), ResolveError> {
         self.skip_ws();
-        if self.peek() != Some(b'<') {
+        if self.peek() != Some(b'<') || !impl_generics_ahead(self.bytes(), self.i) {
             return Ok(());
         }
-        let save = self.i;
-        let Some(end) = self.find_matching_angle(self.i)? else {
-            return Ok(());
-        };
-        let bytes = self.bytes();
-        let mut j = end;
-        while bytes.get(j).is_some_and(|b| is_rust_ws(*b)) {
-            j += 1;
+        if let Some(end) = self.find_matching_angle(self.i)? {
+            self.i = end;
         }
-        if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b':') {
-            self.i = save;
-            return Ok(());
-        }
-        self.i = end;
         Ok(())
     }
 
@@ -924,7 +984,7 @@ impl<'a> Parser<'a> {
         let mut i = start;
         while i < bytes.len() {
             let before = i;
-            scan.bump(bytes, &mut i);
+            scan.bump(bytes, &mut i)?;
             if i <= before {
                 return Err(ResolveError::Stalled { offset: before });
             }
@@ -942,69 +1002,64 @@ impl<'a> Parser<'a> {
 /// Angle brackets in an impl/fn header. `<` and `>` are generic delimiters only
 /// when no `()`, `[]`, or `{}` is open. Inside those, and in a `const` default,
 /// they are operators.
+///
+/// On valid Rust a const default is braced or one token, so the const-default
+/// state (`saw_const`, `const_expr`, `const_param`) changes no result. It only
+/// changes unbraced defaults that rustc rejects. Mutants of that state (#777:
+/// K5, K7, K8, J1) are equivalent on valid code.
 #[derive(Default)]
 struct HeaderScan {
     angle: i32,
     paren: i32,
-    bracket: i32,
+    /// One entry per open `[`: true when `#` comes before it (an attribute).
+    brackets: Vec<bool>,
     brace: i32,
     const_expr: bool,
     saw_const: Option<i32>,
+    /// The `]` that last closed an attribute.
+    attr_close: Option<usize>,
+    /// A `)`, `]` or `}` came with no open delimiter of its kind.
+    stray_close: bool,
 }
 
 impl HeaderScan {
     fn nested(&self) -> bool {
-        self.paren > 0 || self.bracket > 0 || self.brace > 0
+        self.paren > 0 || !self.brackets.is_empty() || self.brace > 0
     }
 
     fn at_header_end(&self) -> bool {
         !self.const_expr && !self.nested() && self.angle == 0
     }
 
-    fn bump(&mut self, bytes: &[u8], i: &mut usize) {
+    fn bump(&mut self, bytes: &[u8], i: &mut usize) -> Result<(), ResolveError> {
+        if self.brace > 0 && item_keyword_at(bytes, *i) {
+            return Err(ResolveError::ItemInHeader { offset: *i });
+        }
         match bytes[*i] {
-            b'(' => {
-                self.paren += 1;
-                *i += 1;
-                return;
+            b'(' => self.paren += 1,
+            b')' => self.stray_close |= !close(&mut self.paren),
+            b'[' => self.brackets.push(prev_non_ws_at(bytes, *i) == Some(b'#')),
+            b']' => match self.brackets.pop() {
+                Some(attr) => self.attr_close = attr.then_some(*i).or(self.attr_close),
+                None => self.stray_close = true,
+            },
+            b'{' => self.brace += 1,
+            b'}' => self.stray_close |= !close(&mut self.brace),
+            _ if self.nested() || self.const_expr => {
+                self.bump_operator(bytes, i);
+                return Ok(());
             }
-            b')' => {
-                if self.paren > 0 {
-                    self.paren -= 1;
-                }
-                *i += 1;
-                return;
+            _ => {
+                self.bump_generic(bytes, i);
+                return Ok(());
             }
-            b'[' => {
-                self.bracket += 1;
-                *i += 1;
-                return;
-            }
-            b']' => {
-                if self.bracket > 0 {
-                    self.bracket -= 1;
-                }
-                *i += 1;
-                return;
-            }
-            b'{' => {
-                self.brace += 1;
-                *i += 1;
-                return;
-            }
-            b'}' => {
-                if self.brace > 0 {
-                    self.brace -= 1;
-                }
-                *i += 1;
-                return;
-            }
-            _ => {}
         }
-        if self.nested() || self.const_expr {
-            self.bump_operator(bytes, i);
-            return;
-        }
+        *i += 1;
+        Ok(())
+    }
+
+    /// One byte at generic depth, outside every `()`, `[]` and `{}`.
+    fn bump_generic(&mut self, bytes: &[u8], i: &mut usize) {
         match bytes[*i] {
             b'<' => {
                 self.angle += 1;
@@ -1035,11 +1090,26 @@ impl HeaderScan {
             }
             _ => {
                 // `<const`, `, const`, or `#[…] const`. `*const` is a type.
-                if word_at(bytes, *i, b"const") && self.angle > 0 && const_param(bytes, *i) {
+                if word_at(bytes, *i, b"const") && self.angle > 0 && self.const_param(bytes, *i) {
                     self.saw_const = Some(self.angle);
                 }
                 *i += 1;
             }
+        }
+    }
+
+    /// `const` at `i` is a const generic: after `<`, `,`, or the `]` of an
+    /// attribute. Only the whitespace before `i` is read again, so a header
+    /// scan stays linear.
+    fn const_param(&self, bytes: &[u8], i: usize) -> bool {
+        let mut j = i;
+        while j > 0 && is_rust_ws(bytes[j - 1]) {
+            j -= 1;
+        }
+        match j.checked_sub(1).map(|p| (p, bytes[p])) {
+            Some((_, b'<' | b',')) => true,
+            Some((p, b']')) => self.attr_close == Some(p),
+            _ => false,
         }
     }
 
@@ -1081,31 +1151,60 @@ fn angle_closer_is_operator(bytes: &[u8], index: usize) -> bool {
     index > 0 && matches!(bytes[index - 1], b'-' | b'=')
 }
 
-/// `const` at `i` is a const generic: after `<`, `,`, or `]` whose `[` follows `#`.
-fn const_param(bytes: &[u8], i: usize) -> bool {
-    let mut j = i;
-    let mut depth = 0i32;
-    while j > 0 {
-        j -= 1;
-        match bytes[j] {
-            b if is_rust_ws(b) => {}
-            b'<' | b',' if depth == 0 => return true,
-            b']' => depth += 1,
-            b'[' => {
-                depth -= 1;
-                if depth == 0 {
-                    return prev_non_ws_at(bytes, j) == Some(b'#');
-                }
-            }
-            _ if depth == 0 => return false,
-            _ => {}
-        }
+/// Close one level of `depth`. False when none is open.
+fn close(depth: &mut i32) -> bool {
+    let open = *depth > 0;
+    if open {
+        *depth -= 1;
     }
-    false
+    open
+}
+
+/// `fn name` or `macro_rules!` at `i`: an item, not a `fn(…)` pointer type.
+fn item_keyword_at(bytes: &[u8], i: usize) -> bool {
+    let next_non_ws = |mut j: usize| {
+        while bytes.get(j).is_some_and(|b| is_rust_ws(*b)) {
+            j += 1;
+        }
+        bytes.get(j).copied()
+    };
+    (word_at(bytes, i, b"fn") && next_non_ws(i + 2).is_some_and(is_ident_start))
+        || (word_at(bytes, i, b"macro_rules") && next_non_ws(i + 11) == Some(b'!'))
+}
+
+/// rustc reads `impl<` as generics when `>`, `#` or `const` follows the `<`, or
+/// a name or lifetime followed by `>`, `,`, `:` or `=`. Any other `impl <…>`
+/// starts a qualified path (`impl <T as Tr>::X`).
+fn impl_generics_ahead(bytes: &[u8], lt: usize) -> bool {
+    let skip = |mut j: usize| {
+        while bytes.get(j).is_some_and(|b| is_rust_ws(*b)) {
+            j += 1;
+        }
+        j
+    };
+    let j = skip(lt + 1);
+    if matches!(bytes.get(j), Some(b'>' | b'#')) || word_at(bytes, j, b"const") {
+        return true;
+    }
+    let start = j + usize::from(bytes.get(j) == Some(&b'\''));
+    if !bytes.get(start).is_some_and(|b| is_ident_start(*b)) {
+        return false;
+    }
+    let mut k = start + 1;
+    while bytes.get(k).is_some_and(|b| is_ident_continue(*b)) {
+        k += 1;
+    }
+    let k = skip(k);
+    match bytes.get(k) {
+        Some(b'>' | b',' | b'=') => true,
+        Some(b':') => bytes.get(k + 1) != Some(&b':'),
+        _ => false,
+    }
 }
 
 fn word_at(bytes: &[u8], i: usize, word: &[u8]) -> bool {
-    ident_boundary_before(bytes, i)
+    i <= bytes.len()
+        && ident_boundary_before(bytes, i)
         && bytes[i..].starts_with(word)
         && bytes.get(i + word.len()).is_none_or(|b| !is_ident_continue(*b))
 }
@@ -1150,9 +1249,12 @@ fn normalize_type(raw: &str) -> String {
         if *c == ' ' {
             let prev = i.checked_sub(1).map(|p| chars[p]);
             let next = chars.get(i + 1).copied();
-            // Keep the space after a comma (`Service<C, S>`). Drop the rest.
-            let drop = matches!(next, Some('<' | '>' | ',' | ':' | '\''))
-                || matches!(prev, Some('<' | '(' | ':' | '\''));
+            // Keep the space after a comma (`Service<C, S>`) and around `>=`
+            // and `<=` (`Foo<{ 2 >= 1 }>`). Drop the rest.
+            let comparison = matches!(next, Some('<' | '>')) && chars.get(i + 2) == Some(&'=');
+            let drop = !comparison
+                && (matches!(next, Some('<' | '>' | ',' | ':' | '\''))
+                    || matches!(prev, Some('<' | '(' | ':' | '\'')));
             if drop {
                 continue;
             }
@@ -1315,7 +1417,7 @@ mod tests {
             ),
             (
                 "struct Foo<const N: bool>;\nimpl Foo<{ 1 >= 2 }> {\n    fn method() { let ANCHOR = 1; }\n}\nfn later() { let NEXT = 1; }\n",
-                "Foo<{ 1>= 2 }>::method",
+                "Foo<{ 1 >= 2 }>::method",
             ),
             (
                 "trait Keep<const N: usize = { 1 << 2 }> {\n    fn method() { let ANCHOR = 1; }\n}\nfn later() { let NEXT = 1; }\n",
@@ -1415,7 +1517,7 @@ mod tests {
             ),
             (
                 "struct Foo<const N: bool>;\nimpl Foo<{ 1 <= 2 }> {\n    fn method() { let ANCHOR = 1; }\n}\nfn later() { let NEXT = 1; }\n",
-                "Foo<{ 1<= 2 }>::method",
+                "Foo<{ 1 <= 2 }>::method",
             ),
         ];
         for (src, expect) in cases {
@@ -1878,7 +1980,7 @@ mod tests {
             "struct r#for;\nimpl r#for { fn method() { let ANCHOR = 1; } }\n",
         ] {
             let err = enclosing_item(src, at(src, "ANCHOR")).unwrap_err();
-            assert!(matches!(err, ResolveError::RawIdent), "{src} -> {err}");
+            assert!(matches!(err, ResolveError::RawIdent { .. }), "{src} -> {err}");
         }
     }
 
@@ -1936,6 +2038,198 @@ mod tests {
         let too_many = repeated_fns(20_001);
         let err = SourceItems::parse(&too_many).unwrap_err();
         assert!(matches!(err, ResolveError::TooManyItems { limit: 20_000 }), "{err}");
+    }
+
+    #[test]
+    fn duplicate_lines_are_counted_from_one_newline_index() {
+        let src = repeated_fns(20_000);
+        let err = enclosing_item(&src, src.len() - 2).unwrap_err();
+        let ResolveError::Ambiguous { qualified, lines } = err else {
+            panic!("expected Ambiguous, got {err}");
+        };
+        assert_eq!(qualified, "f");
+        assert_eq!(lines, (1..=20_000).collect::<Vec<_>>());
+        let crlf = "fn a() {}\r\n\r\nfn a() { let ANCHOR = 1; }\n";
+        let err = enclosing_item(crlf, at(crlf, "ANCHOR")).unwrap_err();
+        assert!(matches!(err, ResolveError::Ambiguous { ref lines, .. } if lines == &[1, 3]));
+    }
+
+    #[test]
+    fn line_index_counts_newlines_before_the_byte() {
+        let index = LineIndex::new("a\nbc\n\nd");
+        let lines: Vec<usize> = (0..7).map(|b| index.line(b)).collect();
+        assert_eq!(lines, [1, 1, 2, 2, 2, 3, 4]);
+        assert_eq!(index.line(100), 4);
+    }
+
+    #[test]
+    fn spaced_trait_path_after_impl_generics_is_the_trait() {
+        let cases = [
+            "struct W<T>(T);\nimpl<T> ::core::fmt::Debug for W<T> {\n    fn fmt(&self, _: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { let ANCHOR = 1; Ok(()) }\n}\n",
+            "struct W<T>(T);\nimpl<T>::core::fmt::Debug for W<T> {\n    fn fmt(&self, _: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { let ANCHOR = 1; Ok(()) }\n}\n",
+            "struct W<T>(T);\nimpl<T: Clone> ::core::fmt::Debug for W<T> {\n    fn fmt(&self, _: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { let ANCHOR = 1; Ok(()) }\n}\n",
+        ];
+        for src in cases {
+            let got = enclosing_item(src, at(src, "ANCHOR")).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(got.as_str(), "<W<T> as ::core::fmt::Debug>::fmt", "{src}");
+            rustc_lib(src).unwrap_or_else(|e| panic!("rustc rejected\n{src}\n{e}"));
+        }
+        let qpath = "trait Tr { type X; }\nimpl Tr for u8 { type X = u8; }\nimpl <u8 as Tr>::X {\n    fn m() { let ANCHOR = 1; }\n}\n";
+        let got = enclosing_item(qpath, at(qpath, "ANCHOR")).unwrap();
+        assert_eq!(got.as_str(), "<u8 as Tr>::X::m", "`impl <T as Tr>` is a path, not generics");
+        assert!(rustc_lib(qpath).is_err(), "rustc rejects an inherent impl on a projection");
+        let lifetime = "struct W<'a>(&'a u8);\nimpl<'a> ::core::fmt::Debug for W<'a> {\n    fn fmt(&self, _: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { let ANCHOR = 1; Ok(()) }\n}\n";
+        let got = enclosing_item(lifetime, at(lifetime, "ANCHOR")).unwrap();
+        assert_eq!(got.as_str(), "<W<'a> as ::core::fmt::Debug>::fmt");
+        rustc_lib(lifetime).unwrap_or_else(|e| panic!("rustc rejected\n{lifetime}\n{e}"));
+    }
+
+    #[test]
+    fn impl_angle_is_generics_only_in_the_rustc_shapes() {
+        let generics = [
+            "<>",
+            "<#[a] T>",
+            "<const N: usize>",
+            "<T>",
+            "<T, U>",
+            "<T: Tr>",
+            "<T = u8>",
+            "<'a>",
+            "<'a, T>",
+            "<'a: 'b>",
+        ];
+        for head in generics {
+            let src = format!("impl{head} X");
+            assert!(impl_generics_ahead(src.as_bytes(), 4), "{head}");
+        }
+        for head in ["<T as Tr>", "<T::A>", "<Vec<u8>>", "<[u8; 2]>", "<(A, B)>", "<&T>"] {
+            let src = format!("impl{head} X");
+            assert!(!impl_generics_ahead(src.as_bytes(), 4), "{head}");
+        }
+    }
+
+    #[test]
+    fn fn_word_in_a_macro_call_argument_is_not_an_item() {
+        let cases = [
+            "macro_rules! m { ($($t:tt)*) => { 0 }; }\nfn run(_: i32, _: impl Fn()) {}\nfn outer() {\n    run(m!(fn foo), || { let ANCHOR = 1; });\n}\n",
+            "macro_rules! m { ($($t:tt)*) => { 0 }; }\nfn outer() {\n    let _ = [m!(fn foo)]; { let ANCHOR = 1; }\n}\n",
+            "macro_rules! m { ($($t:tt)*) => { 0 }; }\nfn outer() {\n    let _ = { m!(fn foo) }; { let ANCHOR = 1; }\n}\n",
+            "macro_rules! m { ($($t:tt)*) => { 0 }; }\nfn run(_: i32, _: impl Fn()) {}\nfn outer() {\n    run(m!(impl Foo), || { let ANCHOR = 1; });\n}\n",
+            "macro_rules! m { ($($t:tt)*) => { 0 }; }\nfn outer() {\n    let _ = [m!(impl Foo)]; { let ANCHOR = 1; }\n}\n",
+        ];
+        for src in cases {
+            let got = enclosing_item(src, at(src, "ANCHOR")).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(got.as_str(), "outer", "{src}");
+            rustc_lib(src).unwrap_or_else(|e| panic!("rustc rejected\n{src}\n{e}"));
+        }
+        let next = "macro_rules! m { ($($t:tt)*) => { 0 }; }\nfn outer() -> i32 {\n    m!(impl Foo)\n}\nfn next() {\n    let ANCHOR = 1;\n}\n";
+        let got = enclosing_item(next, at(next, "ANCHOR")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.as_str(), "next", "an `impl` word in a call does not take the next fn");
+        rustc_lib(next).unwrap_or_else(|e| panic!("rustc rejected\n{next}\n{e}"));
+    }
+
+    #[test]
+    fn item_inside_a_header_const_block_fails_closed() {
+        let cases = [
+            "struct F<const B: bool>;\nfn outer() -> F<{ const fn inner() -> bool { let HAZ = 1; true } inner() }> { F }\n",
+            "fn outer(_: [u8; { const fn g() -> usize { let HAZ = 1; 1 } g() }]) {}\n",
+            "struct Foo<const B: bool>;\nimpl Foo<{ const fn g() -> bool { let HAZ = 1; true } g() }> {\n    fn m() {}\n}\n",
+            "trait T<const C: usize = { const fn g() -> usize { let HAZ = 1; 1 } g() }> {\n    fn m() {}\n}\n",
+            "struct F<const B: bool>;\nfn outer() -> F<{ macro_rules! k { () => { true }; } let HAZ = 1; k!() }> { F }\n",
+        ];
+        for src in cases {
+            let err = SourceItems::parse(src).unwrap_err();
+            let offset = match err {
+                ResolveError::ItemInHeader { offset } => offset,
+                other => panic!("{src} -> {other}"),
+            };
+            assert!(src[offset..].starts_with("fn ") || src[offset..].starts_with("macro_rules"));
+            assert!(err.to_string().contains(&format!("byte {offset}")), "{err}");
+            rustc_lib(src).unwrap_or_else(|e| panic!("rustc rejected\n{src}\n{e}"));
+        }
+        let fn_type = "struct F<const B: bool>;\nfn f() -> F<{ let _g: fn() -> u8 = || 1; true }> { let ANCHOR = 1; F }\n";
+        assert_eq!(enclosing_item(fn_type, at(fn_type, "ANCHOR")).unwrap().as_str(), "f");
+        rustc_lib(fn_type).unwrap_or_else(|e| panic!("rustc rejected\n{fn_type}\n{e}"));
+    }
+
+    #[test]
+    fn raw_ident_error_names_its_byte() {
+        let src = "fn r#impl() { let ANCHOR = 1; }\n";
+        let err = enclosing_item(src, at(src, "ANCHOR")).unwrap_err();
+        assert_eq!(err, ResolveError::RawIdent { offset: 3 });
+        assert_eq!(err.to_string(), "raw identifier `r#…` at byte 3");
+        let body = "fn f() { let r#type = 1; let ANCHOR = r#type; }\n";
+        let err = enclosing_item(body, at(body, "ANCHOR")).unwrap_err();
+        assert_eq!(err, ResolveError::RawIdent { offset: at(body, "r#type") });
+        let header = "fn f(r#type: u8) { let ANCHOR = r#type; }\n";
+        let err = enclosing_item(header, at(header, "ANCHOR")).unwrap_err();
+        assert_eq!(err, ResolveError::RawIdent { offset: at(header, "r#type;") });
+    }
+
+    #[test]
+    fn comparison_operators_keep_their_space_in_names() {
+        let cases = [
+            ("impl Foo<{ 2 >= 1 }>", "Foo<{ 2 >= 1 }>::m"),
+            ("impl Foo<{ 1 <= 2 }>", "Foo<{ 1 <= 2 }>::m"),
+            ("impl Foo<{ 1 < 2 }>", "Foo<{ 1<2 }>::m"),
+        ];
+        for (head, expect) in cases {
+            let src = format!(
+                "struct Foo<const B: bool>;\n{head} {{\n    fn m() {{ let ANCHOR = 1; }}\n}}\n"
+            );
+            let got = enclosing_item(&src, at(&src, "ANCHOR")).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(got.as_str(), expect, "{src}");
+        }
+    }
+
+    #[test]
+    fn non_code_spans_parse_like_the_hand_mask() {
+        let src = "fn outer() {\n    let _ = \"{\"; /* } */ let _ = '}';\n    let ANCHOR = 1;\n}\nfn later() { let NEXT = 1; }\n";
+        let items = SourceItems::with_non_code(src, &non_code_spans(src)).unwrap();
+        assert_eq!(items.enclosing(at(src, "ANCHOR")).unwrap().as_str(), "outer");
+        assert_eq!(items.enclosing(at(src, "NEXT")).unwrap().as_str(), "later");
+        let none = SourceItems::with_non_code(src, &[]).unwrap_err();
+        assert!(matches!(none, ResolveError::Unbalanced | ResolveError::Unclosed { .. }), "{none}");
+        let mut spans = non_code_spans(src);
+        spans.push((src.len(), src.len() + 1));
+        assert_eq!(
+            SourceItems::with_non_code(src, &spans).unwrap_err(),
+            ResolveError::OffsetOutOfRange { offset: src.len() + 1, len: src.len() }
+        );
+    }
+
+    #[test]
+    fn c_string_and_bom_are_masked() {
+        let c = "fn f() { let _ = c\"}\"; let ANCHOR = 1; }\nfn g() {}\n";
+        assert_eq!(enclosing_item(c, at(c, "ANCHOR")).unwrap().as_str(), "f");
+        let start = at(c, "c\"");
+        assert!(non_code_spans(c).contains(&(start, start + 4)), "{:?}", non_code_spans(c));
+        let bom = "\u{feff}fn f() { let ANCHOR = 1; }\n";
+        assert_eq!(enclosing_item(bom, at(bom, "ANCHOR")).unwrap().as_str(), "f");
+        assert!(non_code_spans(bom).contains(&(0, 3)), "{:?}", non_code_spans(bom));
+        let inner = "fn f() { let _ = 1; }\n\u{feff}\n";
+        assert_eq!(SourceItems::parse(inner).unwrap_err(), ResolveError::NonAscii);
+        let ident = "fn f() { let abc\"x\" = 1; }\n";
+        assert!(!non_code_spans(ident).contains(&(at(ident, "c\""), at(ident, "c\"") + 4)));
+    }
+
+    /// develop took 14 s (20k items: `line_of`) and 24-41 s (`] const`: the
+    /// backward walk) in a debug build. Each input now parses in milliseconds.
+    #[test]
+    fn large_inputs_parse_in_linear_time() {
+        // `impl<T, ] const…>` keeps the angle scan going past the stray `]`, so
+        // `const_param` runs at each `const` (the old walk went back to byte 0).
+        let cases = [
+            (repeated_fns(20_000), true),
+            (format!("impl<T, {}> X {{}}\n", "] const".repeat(50_000)), false),
+            ("impl<T, ] const> X {}\n".repeat(20_000), true),
+        ];
+        for (src, ok) in cases {
+            let start = std::time::Instant::now();
+            assert_eq!(SourceItems::parse(&src).is_ok(), ok, "{}", &src[..40]);
+            let took = start.elapsed();
+            assert!(took < std::time::Duration::from_secs(5), "{took:?}: {}", &src[..40]);
+        }
     }
 
     fn nested_fn(depth: usize) -> String {
