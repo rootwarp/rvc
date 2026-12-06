@@ -9,6 +9,8 @@
 //! - A change before the backend starts stops the sign with no backend call.
 //! - A change during the backend sign lets the backend finish. The caller
 //!   gets the refusal error and no signature. A slashable row stays.
+//! - A doppelganger detection takes priority over an admission refusal at
+//!   each check of the gate (#1312).
 
 mod common;
 
@@ -19,6 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use crypto::{PublicKey, SecretKey, Signature, Signer, SigningError};
+use doppelganger::SigningEnablement;
 use eth_types::{ForkSchedule, Root};
 use rvc_signer::{
     with_beacon_admission, BeaconAdmission, PreReserveBarrier, SignerError, SignerService,
@@ -26,7 +29,7 @@ use rvc_signer::{
 };
 use slashing::{SigningRoot, SlashingDb};
 use tokio::{runtime::Handle, sync::Notify};
-use Event::{Check, Disable, Enable, End, Revoke, Start};
+use Event::{Check, Detect, Disable, Enable, End, Revoke, Start};
 
 const GVR: Root = [0x5c; 32];
 const SLOT: u64 = 70;
@@ -89,11 +92,12 @@ impl PreReserveBarrier for DisableAfterStartCheck {
 }
 
 /// One entry of the event record: a store check of a duty (`Check`), a change
-/// of the test (`Disable`, `Enable`, `Revoke`), or the start or the end of a
-/// backend call (`Start`, `End`).
+/// of the test (`Detect`, `Disable`, `Enable`, `Revoke`), or the start or the
+/// end of a backend call (`Start`, `End`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
     Check(SigningDuty),
+    Detect,
     Disable,
     Enable,
     Revoke,
@@ -101,11 +105,13 @@ enum Event {
     End,
 }
 
-/// The store flag, the admission generation and the event record. The store
-/// gate, the backend and the test changes share it.
+/// The store flag, the detection latch, the admission generation and the event
+/// record. The store gate, the enablement, the backend and the test changes
+/// share it.
 #[derive(Default)]
 struct Record {
     disabled: AtomicBool,
+    detected: AtomicBool,
     generation: Arc<AtomicU64>,
     events: Mutex<Vec<Event>>,
     checks: AtomicUsize,
@@ -127,6 +133,28 @@ impl Record {
     fn revoke_admission(&self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.push(Revoke);
+    }
+
+    fn detect(&self) {
+        self.detected.store(true, Ordering::SeqCst);
+        self.push(Detect);
+    }
+}
+
+/// The doppelganger enablement: open until the test stores a detection.
+struct DetectionLatch(Arc<Record>);
+
+impl SigningEnablement for DetectionLatch {
+    fn is_signing_enabled(&self, _pubkey: &PublicKey) -> bool {
+        !self.0.detected.load(Ordering::SeqCst)
+    }
+
+    fn voluntary_exit_only(&self) -> bool {
+        false
+    }
+
+    fn blocked_by_doppelganger(&self, _pubkey: &PublicKey) -> bool {
+        self.0.detected.load(Ordering::SeqCst)
     }
 }
 
@@ -196,7 +224,7 @@ impl Fixture {
         };
         let db = common::open_db();
         let service = SignerService::new(composite, Arc::clone(&db))
-            .with_enablement(common::always_allowed())
+            .with_enablement(Arc::new(DetectionLatch(Arc::clone(&record))))
             .with_sign_backend(Arc::clone(&backend) as Arc<dyn Signer>)
             .with_sign_timeout(JOIN_GUARD);
         let service =
@@ -214,6 +242,11 @@ impl Fixture {
 
     fn disable_and_revoke(&self) {
         self.set_store(false);
+        self.revoke_admission();
+    }
+
+    fn detect_and_revoke(&self) {
+        self.record.detect();
         self.revoke_admission();
     }
 
@@ -586,5 +619,124 @@ async fn an_admission_revoked_during_a_store_read_gets_no_signature() {
             (1, BLOCK, vec![Check(BLOCK), Start, End, Revoke, Check(BLOCK)], true, 1),
         ],
         "The signer must read the admission again after each store read."
+    );
+}
+
+/// #1312: a doppelganger detection and an admission move land during the
+/// backend sign. The backend finishes, and the caller gets no signature. The
+/// detection takes priority, so the caller gets `BlockedByDoppelganger`. The
+/// block row stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detection_with_a_revoked_admission_during_the_backend_sign_gets_the_doppelganger_refusal(
+) {
+    for duty in [PROOF, BLOCK] {
+        let fx = Fixture::new();
+        let park = fx.hold_backend();
+        let sign = if duty == PROOF { fx.selection_proof() } else { fx.block() };
+        let result = park.change_then_join(sign, || fx.detect_and_revoke()).await;
+
+        fx.record_is(&[Check(duty), Start, Detect, Revoke, End], "The started sign must end.");
+        assert!(
+            matches!(result, Err(SignerError::BlockedByDoppelganger)),
+            "{duty:?}: the detection must win over the admission refusal, with no signature. \
+             The result was {result:?}."
+        );
+        if duty == BLOCK {
+            let reserved = reserved_block_row().await;
+            assert_eq!(
+                fx.block_rows(),
+                reserved,
+                "A dropped signature must keep the reserved row."
+            );
+        }
+    }
+}
+
+/// #1312: a doppelganger detection and an admission move land after the
+/// entry check of a non-slashable sign and before the backend starts. The
+/// backend gets no call, and the detection takes priority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detection_with_a_revoked_admission_before_the_backend_starts_gets_the_doppelganger_refusal(
+) {
+    let fx = Fixture::new();
+    let park = fx.park_before_the_start();
+    let result = park.change_then_join(fx.selection_proof(), || fx.detect_and_revoke()).await;
+
+    fx.record_is(&[Detect, Revoke], "The backend must not start after both changes.");
+    assert!(
+        matches!(result, Err(SignerError::BlockedByDoppelganger)),
+        "The detection must win over the admission refusal. The result was {result:?}."
+    );
+}
+
+/// #1312: a doppelganger detection and an admission move land while a store
+/// check waits for the store lock. The gate sees the move only on its second
+/// admission read. The caller gets no signature, the detection takes
+/// priority, and each block row stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detection_with_an_admission_revoked_during_a_store_read_gets_the_doppelganger_refusal() {
+    let mut seen = Vec::new();
+    for (at, duty) in [(0, PROOF), (0, BLOCK), (1, PROOF), (1, BLOCK)] {
+        let (fx, park) = (Fixture::new(), Arc::new(Park::default()));
+        *fx.record.store_lock.lock().expect("lock") = Some((at, Arc::clone(&park)));
+        let sign = if duty == PROOF { fx.selection_proof() } else { fx.block() };
+        let result = park.change_then_join(sign, || fx.detect_and_revoke()).await;
+        let refused = matches!(result, Err(SignerError::BlockedByDoppelganger));
+        let events = fx.record.events.lock().expect("events").clone();
+        seen.push((at, duty, events, refused, fx.block_rows().len()));
+    }
+    assert_eq!(
+        seen,
+        [
+            (0, PROOF, vec![Detect, Revoke, Check(PROOF)], true, 0),
+            (0, BLOCK, vec![Detect, Revoke, Check(BLOCK)], true, 1),
+            (1, PROOF, vec![Check(PROOF), Start, End, Detect, Revoke, Check(PROOF)], true, 0),
+            (1, BLOCK, vec![Check(BLOCK), Start, End, Detect, Revoke, Check(BLOCK)], true, 1),
+        ],
+        "The detection must win over an admission refusal after each store read."
+    );
+}
+
+/// #1312: a doppelganger detection latches during the backend sign, and the
+/// admission and the store hold. The backend finishes, and the check after it
+/// returns drops the signature. The block row stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detection_during_the_backend_sign_gets_no_signature() {
+    for duty in [PROOF, BLOCK] {
+        let fx = Fixture::new();
+        let park = fx.hold_backend();
+        let sign = if duty == PROOF { fx.selection_proof() } else { fx.block() };
+        let result = park.change_then_join(sign, || fx.record.detect()).await;
+
+        fx.record_is(&[Check(duty), Start, Detect, End, Check(duty)], "The started sign must end.");
+        assert!(
+            matches!(result, Err(SignerError::BlockedByDoppelganger)),
+            "{duty:?}: the caller must get the doppelganger refusal and no signature. \
+             The result was {result:?}."
+        );
+        if duty == BLOCK {
+            let reserved = reserved_block_row().await;
+            assert_eq!(
+                fx.block_rows(),
+                reserved,
+                "A dropped signature must keep the reserved row."
+            );
+        }
+    }
+}
+
+/// #1312: a doppelganger detection latches after the entry check of a
+/// non-slashable sign and before the backend starts. The start check refuses,
+/// and the backend gets no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detection_before_the_backend_starts_gets_no_selection_proof() {
+    let fx = Fixture::new();
+    let park = fx.park_before_the_start();
+    let result = park.change_then_join(fx.selection_proof(), || fx.record.detect()).await;
+
+    fx.record_is(&[Detect, Check(PROOF)], "The backend must not start after a detection.");
+    assert!(
+        matches!(result, Err(SignerError::BlockedByDoppelganger)),
+        "The caller must get the doppelganger refusal. The result was {result:?}."
     );
 }

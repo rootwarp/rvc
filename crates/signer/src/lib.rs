@@ -1063,8 +1063,9 @@ impl SignerService {
     ///
     /// The process detection latch is read inside `signing_allowed`. Once it
     /// is stored, every later check point refuses with
-    /// [`SignerError::BlockedByDoppelganger`] before it reads admission, so a
-    /// detected key reports doppelganger even when its admission also moved.
+    /// [`SignerError::BlockedByDoppelganger`]. A detection takes priority over
+    /// an admission refusal, so a detected key reports doppelganger even when
+    /// its admission also moved.
     ///
     /// Slashable signs check both again, in the same order, under the
     /// per-validator lock (after the lock wait) and after the slashing
@@ -1077,25 +1078,30 @@ impl SignerService {
     /// # Sign-start gate
     ///
     /// With a store gate ([`Self::with_store_gate`]), the signer checks the
-    /// admission and then the store gate just before the backend call, with no
-    /// await between them. A slashable sign runs them after the reservation
-    /// and the doppelganger check, so an admission refusal deletes the row that
-    /// this call inserted. A store refusal keeps the row, as a doppelganger
-    /// refusal does. With no store gate, and in `SigningGate` (signer-server),
-    /// there is no sign-start gate.
+    /// admission, the store gate, the admission again and the doppelganger
+    /// detection latch just before the backend call, with no await between
+    /// them. A detection refuses first, then a moved admission, then a store
+    /// refusal. A slashable sign runs the checks after the reservation and the
+    /// doppelganger check, so an admission refusal deletes the row that this
+    /// call inserted. A detection or a store refusal keeps the row. With no
+    /// store gate, and in `SigningGate` (signer-server), there is no
+    /// sign-start gate.
     ///
     /// - This synchronous check is the start boundary. When the store disables
-    ///   the key or the admission moves before it, the backend gets no call.
+    ///   the key, the admission moves or a detection latches before it, the
+    ///   backend gets no call.
     /// - A change that completes after this check is a change during the
     ///   backend call. The check holds no lock, so the backend can get the
     ///   call. A request that the client has queued or sent is a backend call
     ///   in progress, also when it waits for the channel or for a retry. That
     ///   call finishes or hits the sign timeout.
-    /// - When the backend returns a signature, the signer checks both again
-    ///   and reads the store flag at that time. A refusal drops the signature,
-    ///   returns the refusal error and keeps a reserved row, because the
-    ///   backend can have signed. A disable and an enable of the key before the
-    ///   backend returns do not drop the signature.
+    /// - When the backend returns a signature, the signer runs the same checks
+    ///   again and reads the store flag and the detection latch at that time.
+    ///   A refusal drops the signature, returns the refusal error and keeps a
+    ///   reserved row, because the backend can have signed. A disable and an
+    ///   enable of the key before the backend returns do not drop the
+    ///   signature. The detection latch does not open again, so a detection
+    ///   during the backend call always drops the signature.
     /// - The use boundary is the time when the signer returns the signature. A
     ///   change after the second check is after the sign.
     ///
