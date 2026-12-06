@@ -1,6 +1,8 @@
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::{atomic::AtomicU64, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use metrics::{define_int_gauge_vec, IntGaugeVec};
@@ -249,7 +251,8 @@ pub struct BeaconClient {
     config: BeaconClientConfig,
     /// Logs the node-version v1 fallback once per BN (D25).
     node_version_v1_fallback_logged: Arc<AtomicBool>,
-    /// Set by [`Self::hold_admission`]. Unset means `duty_fence` stays open.
+    /// Set by `hold_admission`. Unset means [`Self::raw_duty_fence`] stays open.
+    #[cfg(any(test, feature = "test-utils"))]
     admission_generation: Arc<Mutex<Option<Arc<AtomicU64>>>>,
 }
 
@@ -282,6 +285,7 @@ impl BeaconClient {
             fenced_client,
             config,
             node_version_v1_fallback_logged: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-utils"))]
             admission_generation: Arc::new(Mutex::new(None)),
         })
     }
@@ -299,18 +303,29 @@ impl BeaconClient {
             .map_err(|e| BeaconError::HttpError(transport_error_text(e)))
     }
 
+    /// Duty fence of a client that no admission manager owns.
+    ///
+    /// `BnManager` owns admission. A raw client's fence is open, so builder
+    /// preferences do not sign against it. Only a test build can hold one.
+    pub fn raw_duty_fence(&self) -> crate::DutyFence {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(current) = self.admission_generation() {
+            return crate::DutyFence::at(current.load(Ordering::Acquire), current);
+        }
+        crate::DutyFence::open()
+    }
+
     /// Install a holding duty-fence generation on this client.
     ///
-    /// `BnManager` owns admission. A raw client stays open until a test calls
-    /// this, so builder preferences do not sign against an open fence.
-    #[doc(hidden)]
+    /// A test-only hook: a held raw client gives a fence that never revokes.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn hold_admission(&self) -> Arc<AtomicU64> {
         let mut slot = self.admission_generation.lock().unwrap_or_else(|err| err.into_inner());
         slot.get_or_insert_with(|| Arc::new(AtomicU64::new(0))).clone()
     }
 
     /// Generation installed by [`Self::hold_admission`], if any.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn admission_generation(&self) -> Option<Arc<AtomicU64>> {
         self.admission_generation.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
@@ -2635,6 +2650,18 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// A raw client fence is open. A held client follows its generation.
+    #[test]
+    fn raw_duty_fence_is_open_until_a_test_holds_admission() {
+        let client = BeaconClient::new(BeaconClientConfig::new("http://127.0.0.1:9")).unwrap();
+        assert!(client.raw_duty_fence().generation().is_none(), "a raw client fence is open");
+        let generation = client.hold_admission();
+        let fence = client.raw_duty_fence();
+        assert!(fence.generation().is_some() && fence.holds(), "a held fence holds");
+        generation.fetch_add(1, Ordering::Release);
+        assert!(!fence.holds(), "a held fence revokes when its generation moves");
+    }
 
     #[test]
     fn hex_ids_equal_ignores_case_and_prefix() {

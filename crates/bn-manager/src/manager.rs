@@ -564,6 +564,10 @@ pub struct BnManager {
     /// Arms [`Self::after_selection`] for one node selection.
     #[cfg(test)]
     regrant_after_selection: AtomicBool,
+    /// Counts broadcast attempts that answered `Ok` and passed the
+    /// per-attempt admission check.
+    #[cfg(test)]
+    attempts_past_fence: Arc<tokio::sync::watch::Sender<usize>>,
     /// Fires after each sync-monitor admission re-check.
     #[cfg(any(test, feature = "test-utils"))]
     sync_polled: Arc<tokio::sync::Notify>,
@@ -915,6 +919,8 @@ impl BnManager {
             subscription_gauge: Arc::default(),
             #[cfg(test)]
             regrant_after_selection: AtomicBool::new(false),
+            #[cfg(test)]
+            attempts_past_fence: Arc::new(tokio::sync::watch::Sender::new(0)),
             #[cfg(any(test, feature = "test-utils"))]
             sync_polled: Arc::new(tokio::sync::Notify::new()),
         })
@@ -2856,10 +2862,16 @@ impl BnManager {
                 self.after_selection(index);
                 let admitted = Arc::clone(&admitted);
                 let generations = Arc::clone(&generations);
+                #[cfg(test)]
+                let past_fence = Arc::clone(&self.attempts_past_fence);
                 let wrapped = Box::pin(async move {
                     let result = fut.await;
                     if !crate::admission::stamp_still_holds(&admitted, &generations, stamp) {
                         return Err(BeaconError::RevokedInFlight);
+                    }
+                    #[cfg(test)]
+                    if result.is_ok() {
+                        past_fence.send_modify(|count| *count += 1);
                     }
                     result
                 });
@@ -2972,9 +2984,10 @@ impl BnManager {
         F: Fn(&BeaconClient) -> BoxFut<'static, T>,
     {
         self.ensure_duty_admission()?;
+        let stamps = self.admission_stamps();
         let attempts = self.fan_attempts(role, &op);
         tracing::Span::current().record("tried", attempts.len());
-        fan_out::all_bounded(
+        let broadcast = fan_out::all_bounded(
             op_name,
             &role.to_string(),
             attempts,
@@ -2982,7 +2995,8 @@ impl BnManager {
             &self.health_trackers,
             &self.inflight,
         )
-        .await
+        .await?;
+        Ok(self.still_held(&stamps, broadcast))
     }
 
     /// [`Self::broadcast_all`] to every admitted node, whatever its role.
@@ -3000,9 +3014,10 @@ impl BnManager {
         F: Fn(&BeaconClient) -> BoxFut<'static, T>,
     {
         self.ensure_duty_admission()?;
+        let stamps = self.admission_stamps();
         let attempts = self.fan_attempts_at(self.admitted_indices(), &op);
         tracing::Span::current().record("tried", attempts.len());
-        fan_out::all_bounded(
+        let broadcast = fan_out::all_bounded(
             op_name,
             "admitted",
             attempts,
@@ -3010,7 +3025,30 @@ impl BnManager {
             &self.health_trackers,
             &self.inflight,
         )
-        .await
+        .await?;
+        Ok(self.still_held(&stamps, broadcast))
+    }
+
+    /// The admission stamp of every client, read before a fan-out.
+    fn admission_stamps(&self) -> Vec<AdmissionStamp> {
+        (0..self.clients.len()).map(|index| self.admission_stamp(index)).collect()
+    }
+
+    /// Each outcome of a node whose stamp no longer holds becomes
+    /// [`BeaconError::RevokedInFlight`], as in the query fan-out. A node
+    /// revoked while another node is still pending gives no answer.
+    fn still_held<T>(
+        &self,
+        stamps: &[AdmissionStamp],
+        mut broadcast: BroadcastResult<T>,
+    ) -> BroadcastResult<T> {
+        for outcome in &mut broadcast.outcomes {
+            let answer = std::mem::replace(&mut outcome.result, Err(BeaconError::RevokedInFlight));
+            if let Some(stamp) = stamps.get(outcome.index) {
+                outcome.result = self.unless_revoked(*stamp, answer);
+            }
+        }
+        broadcast
     }
 
     /// Head and sync state of every admitted node, whatever its role.
@@ -3870,19 +3908,21 @@ struct LivenessAttempt {
 
 /// OR-merge `is_live` per validator index across broadcast outcomes.
 ///
-/// Live from any admitted node wins. Not-live counts only from an outcome
-/// that is its own witness: its sync sample is a synced witness, and
-/// `admitted_at_merge` still holds for its client index. The witness is
-/// matched by client index, never by URL. Anything else is omitted, so the
-/// epoch stays unobserved for that index. Errors contribute nothing.
-/// All-fail returns `Err` so the observation loop stays fail-closed.
+/// An outcome counts only when `admitted_at_merge` still holds for its
+/// client index. Live from any such node wins. Not-live counts only from an
+/// outcome that is its own witness: its sync sample is a synced witness. The
+/// witness is matched by client index, never by URL. Anything else is
+/// omitted, so the epoch stays unobserved for that index. Errors contribute
+/// nothing. All-fail returns `Err`, and an answer only from revoked nodes
+/// returns `RevokedInFlight`, so the observation loop stays fail-closed.
 ///
 /// Each dropped answer is counted for its endpoint: a not-live answer that
-/// is not its own witness, and a result that the pool dropped as
-/// [`BeaconError::RevokedInFlight`]. A live answer from a node revoked in
-/// flight is dropped too (`docs/decisions/doppelganger-revoked-live-answer.md`).
+/// is not its own witness or whose admission moved before the merge, and a
+/// result that the pool dropped as [`BeaconError::RevokedInFlight`]. A live
+/// answer from a node revoked in flight is dropped too
+/// (`docs/decisions/doppelganger-revoked-live-answer.md`).
 fn merge_liveness_broadcast(
-    broadcast: BroadcastResult<LivenessAttempt>,
+    mut broadcast: BroadcastResult<LivenessAttempt>,
     admitted_at_merge: impl Fn(usize) -> bool,
 ) -> Result<ValidatorLivenessResponse, BeaconError> {
     for outcome in &broadcast.outcomes {
@@ -3892,7 +3932,27 @@ fn merge_liveness_broadcast(
                 .inc();
         }
     }
+    // A node revoked after its answer is no evidence, live or not live, as in
+    // the query fan-out.
+    let answered = broadcast.any_success();
+    broadcast.outcomes.retain(|outcome| {
+        let Ok(attempt) = &outcome.result else {
+            return true;
+        };
+        if admitted_at_merge(outcome.index) {
+            return true;
+        }
+        if attempt.response.data.iter().any(|entry| !entry.is_live) {
+            crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
+                .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
+                .inc();
+        }
+        false
+    });
     if !broadcast.any_success() {
+        if answered {
+            return Err(BeaconError::RevokedInFlight);
+        }
         return broadcast.into_result().map(|attempt| attempt.response);
     }
 
@@ -3907,7 +3967,7 @@ fn merge_liveness_broadcast(
         let Ok(attempt) = outcome.result else {
             continue;
         };
-        let witness = attempt.synced_witness && admitted_at_merge(outcome.index);
+        let witness = attempt.synced_witness;
         if !witness && attempt.response.data.iter().any(|entry| !entry.is_live) {
             crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
                 .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
@@ -4336,6 +4396,10 @@ fn grant_at(
     }
 }
 
+/// Bound on each identity read of an admission re-check. A timeout is no
+/// evidence, so the admission of that node does not change.
+const IDENTITY_RECHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 struct AdmissionWatch {
     clients: Vec<BeaconClient>,
@@ -4356,6 +4420,46 @@ impl AdmissionWatch {
         self.admitted.get(index).is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
+    async fn recheck_node(&self, index: usize, client: &BeaconClient, identity: &ChainIdentity) {
+        let observed = self
+            .admission_generation
+            .get(index)
+            .map(|generation| generation.load(Ordering::Acquire))
+            .unwrap_or(0);
+        let (spec, genesis) = tokio::join!(
+            bounded_identity_read(client.get_config_spec()),
+            bounded_identity_read(client.get_genesis()),
+        );
+        match classify_identity(&spec, &genesis, identity) {
+            IdentityClass::Match => {
+                grant_at(
+                    &self.admitted,
+                    &self.admission_generation,
+                    &self.admission_gate,
+                    index,
+                    observed,
+                );
+            }
+            IdentityClass::Mismatch(field) => {
+                log_runtime_mismatch(index, field);
+                revoke_at(
+                    &self.admitted,
+                    &self.admission_generation,
+                    &self.admission_gate,
+                    &self.revocation_generation,
+                    &self.revocation_commit,
+                    index,
+                );
+            }
+            IdentityClass::Transient => {
+                warn!(
+                    bn_index = index,
+                    "beacon node identity re-check had no evidence; admission unchanged"
+                );
+            }
+        }
+    }
+
     async fn recheck(&self) {
         let identity = self.chain_identity.read().await.clone();
         let snapshot = self.sync_statuses.read().await.clone();
@@ -4363,46 +4467,15 @@ impl AdmissionWatch {
             // Unreachable and Unknown stay in the last-resort fallback while
             // they are still admitted, so this pass still asks them for spec
             // and genesis. A sync failure alone is not identity evidence.
-            for (index, _detail) in snapshot.iter().enumerate() {
-                let Some(client) = self.clients.get(index) else {
-                    continue;
-                };
-                let observed = self
-                    .admission_generation
-                    .get(index)
-                    .map(|generation| generation.load(Ordering::Acquire))
-                    .unwrap_or(0);
-                let spec = client.get_config_spec().await;
-                let genesis = client.get_genesis().await;
-                match classify_identity(&spec, &genesis, identity) {
-                    IdentityClass::Match => {
-                        grant_at(
-                            &self.admitted,
-                            &self.admission_generation,
-                            &self.admission_gate,
-                            index,
-                            observed,
-                        );
-                    }
-                    IdentityClass::Mismatch(field) => {
-                        log_runtime_mismatch(index, field);
-                        revoke_at(
-                            &self.admitted,
-                            &self.admission_generation,
-                            &self.admission_gate,
-                            &self.revocation_generation,
-                            &self.revocation_commit,
-                            index,
-                        );
-                    }
-                    IdentityClass::Transient => {
-                        warn!(
-                            bn_index = index,
-                            "beacon node identity re-check had no evidence; admission unchanged"
-                        );
-                    }
-                }
-            }
+            // Nodes are probed at the same time, so a slow node does not
+            // delay the decision on the others.
+            let probes = self
+                .clients
+                .iter()
+                .take(snapshot.len())
+                .enumerate()
+                .map(|(index, client)| self.recheck_node(index, client, identity));
+            futures::future::join_all(probes).await;
         }
         let mut any_admitted = false;
         for (index, detail) in snapshot.iter().enumerate() {
@@ -4418,6 +4491,17 @@ impl AdmissionWatch {
             }
         }
     }
+}
+
+async fn bounded_identity_read<T>(
+    read: impl std::future::Future<Output = Result<T, BeaconError>>,
+) -> Result<T, BeaconError> {
+    tokio::time::timeout(IDENTITY_RECHECK_TIMEOUT, read).await.unwrap_or_else(|_| {
+        Err(BeaconError::OperationTimeout {
+            operation: "identity_recheck".to_string(),
+            timeout: IDENTITY_RECHECK_TIMEOUT,
+        })
+    })
 }
 
 /// The schedule is fixed at boot, so a node that schedules a new fork stays
@@ -5617,8 +5701,7 @@ impl LivenessApi for BnManager {
     ) -> Result<ValidatorLivenessResponse, BeaconError> {
         // Read before the attempts take their own stamps, so a stamp here is
         // never newer than the stamp of the attempt.
-        let stamps: Vec<AdmissionStamp> =
-            (0..self.clients.len()).map(|index| self.admission_stamp(index)).collect();
+        let stamps = self.admission_stamps();
         let broadcast = self
             .broadcast_admitted(
                 "post_validator_liveness_merged",
@@ -6015,13 +6098,7 @@ pub(crate) const BEACON_CLIENT_BLOCK_PRODUCER_METHODS: &[&str] = &[
 
 impl BeaconNodeClient for BeaconClient {
     fn duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
-        match self.admission_generation() {
-            Some(current) => Ok(beacon::DutyFence::at(
-                current.load(std::sync::atomic::Ordering::Acquire),
-                current,
-            )),
-            None => Ok(beacon::DutyFence::open()),
-        }
+        Ok(self.raw_duty_fence())
     }
 }
 
@@ -12356,18 +12433,36 @@ mod tests {
         mount_liveness_body(&server, NOT_LIVE_ONE).await;
         let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         manager.regrant_before_liveness_merge.store(true, Ordering::SeqCst);
-        let response = manager
-            .post_validator_liveness_merged(1, &["1".to_string()])
-            .await
-            .expect("the liveness body was accepted");
+        let response = manager.post_validator_liveness_merged(1, &["1".to_string()]).await;
         assert!(
             !manager.regrant_before_liveness_merge.load(Ordering::SeqCst),
             "the hook must run between the broadcast and the merge"
         );
         assert!(manager.is_admitted(0), "the node is admitted again at the merge");
         assert!(
-            !counts_not_live(&response),
+            matches!(response, Err(BeaconError::RevokedInFlight)),
             "a moved admission generation must not witness: {response:?}"
+        );
+    }
+
+    /// The node is revoked and admitted again after a live answer and before
+    /// the merge. Its live answer must not count, so it cannot arm the
+    /// detection latch.
+    #[tokio::test]
+    async fn merged_liveness_drops_a_live_answer_when_the_generation_moves_before_the_merge() {
+        let server = wiremock::MockServer::start().await;
+        mount_sync_body(&server, SYNCED_SAMPLE).await;
+        mount_liveness_body(&server, r#"{"data":[{"index":"1","is_live":true}]}"#).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        manager.regrant_before_liveness_merge.store(true, Ordering::SeqCst);
+        let response = manager.post_validator_liveness_merged(1, &["1".to_string()]).await;
+        assert!(
+            !manager.regrant_before_liveness_merge.load(Ordering::SeqCst),
+            "the hook must run between the broadcast and the merge"
+        );
+        assert!(
+            matches!(response, Err(BeaconError::RevokedInFlight)),
+            "a live answer from a moved generation must not count: {response:?}"
         );
     }
 
@@ -12506,26 +12601,45 @@ mod tests {
         );
     }
 
-    /// A witness whose admission does not hold at the merge counts nothing
-    /// not-live. Its live answer still counts.
+    /// An answer from a node whose admission does not hold at the merge
+    /// counts nothing: not its not-live entries, and not its live entries.
     #[test]
     fn merge_liveness_checks_the_admission_of_each_client_index_at_the_merge() {
         let merged = merge_liveness_broadcast(
             BroadcastResult {
                 outcomes: vec![
                     liveness_outcome(0, "http://a", &[("1", false)], true),
-                    liveness_outcome(1, "http://b", &[("2", false), ("3", true)], true),
+                    liveness_outcome(
+                        1,
+                        "http://b",
+                        &[("1", true), ("2", false), ("3", true)],
+                        true,
+                    ),
                 ],
             },
             |index| index == 0,
         )
-        .expect("both answered");
+        .expect("node 0 still holds");
         assert_eq!(
             merged.data,
-            vec![
-                ValidatorLiveness { index: "1".to_string(), is_live: false },
-                ValidatorLiveness { index: "3".to_string(), is_live: true },
-            ]
+            vec![ValidatorLiveness { index: "1".to_string(), is_live: false }],
+            "the revoked node must not add a live or a not-live entry"
+        );
+    }
+
+    /// When every answer came from a node revoked before the merge, the
+    /// merge has no evidence. It fails as the query fan-out does.
+    #[test]
+    fn merge_liveness_with_only_revoked_answers_is_revoked_in_flight() {
+        let merged = merge_liveness_broadcast(
+            BroadcastResult {
+                outcomes: vec![liveness_outcome(0, "http://a", &[("1", true)], false)],
+            },
+            |_| false,
+        );
+        assert!(
+            matches!(merged, Err(BeaconError::RevokedInFlight)),
+            "an answer of a revoked node is no evidence: {merged:?}"
         );
     }
 
@@ -13198,6 +13312,153 @@ mod tests {
         assert_eq!(liveness_hits(&wrong_b).await, 0);
     }
 
+    /// HTTP node that answers only while its gate is open. A request that
+    /// comes while the gate is closed waits until the test opens it. Each
+    /// answer closes the connection. `requests` counts the requests read.
+    struct GatedNode {
+        url: String,
+        gate: tokio::sync::watch::Sender<bool>,
+        requests: tokio::sync::watch::Receiver<usize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl GatedNode {
+        /// `routes` maps a path to `(status, body)`. Other paths get 404.
+        async fn start(routes: Vec<(&'static str, u16, String)>, open: bool) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port());
+            let (gate, gate_rx) = tokio::sync::watch::channel(open);
+            let (requests_tx, requests) = tokio::sync::watch::channel(0usize);
+            let routes = std::sync::Arc::new(routes);
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let routes = std::sync::Arc::clone(&routes);
+                    let mut gate_rx = gate_rx.clone();
+                    let requests_tx = requests_tx.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let head_end = loop {
+                            let Ok(read) = stream.read(&mut buf).await else { return };
+                            if read == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buf[..read]);
+                            if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while request.len() < head_end + length {
+                            let Ok(read) = stream.read(&mut buf).await else { return };
+                            if read == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buf[..read]);
+                        }
+                        requests_tx.send_modify(|count| *count += 1);
+                        if gate_rx.wait_for(|open| *open).await.is_err() {
+                            return;
+                        }
+                        let path = head.split_whitespace().nth(1).unwrap_or("");
+                        let path = path.split('?').next().unwrap_or("");
+                        let (status, body) = routes
+                            .iter()
+                            .find(|(route, _, _)| *route == path)
+                            .map(|(_, status, body)| (*status, body.clone()))
+                            .unwrap_or((404, String::new()));
+                        let response = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            });
+            Self { url, gate, requests, server }
+        }
+
+        fn open(&self) {
+            self.gate.send_replace(true);
+        }
+
+        fn close(&self) {
+            self.gate.send_replace(false);
+        }
+
+        async fn until_requests(&mut self, count: usize) {
+            let _ = self.requests.wait_for(|seen| *seen >= count).await;
+        }
+    }
+
+    impl Drop for GatedNode {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// Node 0 answers, then it is revoked while node 1 is still pending. Its
+    /// head must not be returned: the call fails as the doc says.
+    #[tokio::test]
+    async fn admitted_heads_fail_when_a_node_is_revoked_while_another_is_pending() {
+        let routes = || vec![("/eth/v1/node/syncing", 200, SYNCED_SAMPLE.to_string())];
+        let mut answered = GatedNode::start(routes(), true).await;
+        let mut pending = GatedNode::start(routes(), false).await;
+        let manager =
+            BnManager::new(BnManagerConfig::new(vec![answered.url.clone(), pending.url.clone()]))
+                .expect("manager");
+        let mut past_fence = manager.attempts_past_fence.subscribe();
+        let (heads, ()) = tokio::join!(manager.admitted_heads(), async {
+            answered.until_requests(1).await;
+            pending.until_requests(1).await;
+            // Node 0's answer has passed the per-attempt check, so only the
+            // broadcast filter can drop it.
+            let _ = past_fence.wait_for(|count| *count >= 1).await;
+            manager.testing_revoke_admission(0);
+            pending.open();
+        });
+        assert!(
+            matches!(heads, Err(BeaconError::RevokedInFlight)),
+            "a revoked node's head must not be used: {heads:?}"
+        );
+    }
+
+    /// Node 0 accepts the preferences and is revoked while node 1 is still
+    /// pending. Node 1 then rejects them. No admitted node accepted, so the
+    /// broadcast must not report success.
+    #[tokio::test]
+    async fn builder_preferences_ignore_a_success_from_a_node_revoked_in_flight() {
+        let path = beacon::BUILDER_PREFERENCES_PATH;
+        let mut answered = GatedNode::start(vec![(path, 200, String::new())], true).await;
+        let rejection = r#"{"code":400,"message":"rejected"}"#.to_string();
+        let mut pending = GatedNode::start(vec![(path, 400, rejection)], false).await;
+        let manager =
+            BnManager::new(BnManagerConfig::new(vec![answered.url.clone(), pending.url.clone()]))
+                .expect("manager");
+        let mut past_fence = manager.attempts_past_fence.subscribe();
+        let (result, ()) = tokio::join!(manager.submit_builder_preferences(&[]), async {
+            answered.until_requests(1).await;
+            pending.until_requests(1).await;
+            // Node 0's answer has passed the per-attempt check, so only the
+            // broadcast filter can drop it.
+            let _ = past_fence.wait_for(|count| *count >= 1).await;
+            manager.testing_revoke_admission(0);
+            pending.open();
+        });
+        assert!(result.is_err(), "a success from a revoked node is no success: {result:?}");
+    }
+
     async fn sse_head_server(
         slot: &str,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -13419,6 +13680,76 @@ mod tests {
         manager.check_sync_status().await;
         assert!(!manager.is_admitted(1));
         assert!(manager.is_admitted(0));
+    }
+
+    /// Polls `fut` until `stop` holds, and yields in between. The runtime is
+    /// never idle, so paused time does not move. The wall clock is only a
+    /// hang guard: a passing run never waits for it.
+    async fn poll_busy<F: std::future::Future + Unpin>(
+        fut: &mut F,
+        finished: &mut bool,
+        mut stop: impl FnMut(bool) -> bool,
+    ) -> bool {
+        let hang_guard = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < hang_guard {
+            if *finished {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut *fut => *finished = true,
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            if stop(*finished) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Node 0 holds its identity answers behind a closed gate. With paused
+    /// time that does not move, node 1 must be revoked: the re-check does not
+    /// wait for node 0. After `IDENTITY_RECHECK_TIMEOUT` of paused time the
+    /// re-check must end, so each node's two reads run at the same time
+    /// under one bound, not one after the other.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn identity_recheck_probes_nodes_concurrently_with_a_short_timeout() {
+        let spec = identity_spec("12000", "32");
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        let held = GatedNode::start(
+            vec![
+                ("/eth/v1/config/spec", 200, spec.clone()),
+                ("/eth/v1/beacon/genesis", 200, genesis.clone()),
+                ("/eth/v1/node/syncing", 200, SYNCED_SAMPLE.to_string()),
+            ],
+            true,
+        )
+        .await;
+        let other = wiremock::MockServer::start().await;
+        mount_identity(&other, &spec, &genesis).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![held.url.clone(), other.uri()]))
+            .expect("manager");
+        let mut boot =
+            std::pin::pin!(manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc"));
+        let mut booted = false;
+        assert!(poll_busy(&mut boot, &mut booted, |done| done).await, "boot must end");
+        assert!(manager.is_admitted(0) && manager.is_admitted(1));
+
+        held.close();
+        swap_identity(&other, "12000", "0xdef", "0x00000000").await;
+        let started = tokio::time::Instant::now();
+        let mut recheck = std::pin::pin!(manager.recheck_admission());
+        let mut finished = false;
+        let revoked = poll_busy(&mut recheck, &mut finished, |_| !manager.is_admitted(1)).await;
+        assert!(revoked, "node 1 must be revoked while node 0 still holds its answers");
+        assert_eq!(started.elapsed(), Duration::ZERO, "paused time must not have moved");
+        assert!(!finished, "node 0 still holds its answers");
+
+        tokio::time::advance(IDENTITY_RECHECK_TIMEOUT).await;
+        let ended = poll_busy(&mut recheck, &mut finished, |done| done).await;
+        assert!(ended, "the re-check must end after one short probe timeout");
+        assert!(manager.is_admitted(0), "a timed-out probe is no identity evidence");
     }
 
     #[tokio::test]

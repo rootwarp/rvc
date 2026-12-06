@@ -432,6 +432,12 @@ async fn subscribe_events_admitted_inner<F>(
     let generation_of = |index: usize| {
         generations.get(index).map(|generation| generation.load(Ordering::Acquire)).unwrap_or(0)
     };
+    // `revoke_at` moves the generation before it clears the flag. A connect
+    // between the two records the new generation with the flag still set, so
+    // a cleared flag alone must also leave the socket.
+    let still_held = |index: usize, connected_generation: u64| {
+        generation_of(index) == connected_generation && endpoint_admitted(index)
+    };
     let note_chunk = |progress: &mut Option<tokio::sync::watch::Sender<usize>>| {
         if let Some(progress) = progress {
             progress.send_modify(|count| *count += 1);
@@ -626,11 +632,10 @@ async fn subscribe_events_admitted_inner<F>(
                 }
                 chunk = resp.chunk() => Some(chunk),
                 _ = tokio::time::sleep(SILENT_ADMISSION_POLL) => {
-                    if generation_of(current_idx) != connected_generation {
-                        None
-                    } else {
+                    if still_held(current_idx, connected_generation) {
                         continue;
                     }
+                    None
                 }
             };
             let Some(chunk) = chunk else {
@@ -640,16 +645,11 @@ async fn subscribe_events_admitted_inner<F>(
             let reconnect = match chunk {
                 Ok(Some(bytes)) => {
                     note_chunk(&mut chunk_progress);
-                    // Generation first: a revoke bumps the epoch and clears the
-                    // flag. Checking the flag first drops the chunk and stays
-                    // on the revoked socket, so a later admitted node is never
-                    // reached. A generation move reconnects (and fails over
-                    // when this endpoint is no longer admitted).
-                    let generation_moved = generation_of(current_idx) != connected_generation;
-                    if generation_moved {
+                    // A revoke reconnects, and the loop fails over when this
+                    // endpoint is no longer admitted. Dropping the chunk and
+                    // staying would never reach a later admitted node.
+                    if !still_held(current_idx, connected_generation) {
                         true
-                    } else if !endpoint_admitted(current_idx) {
-                        false
                     } else {
                         match framer.push(&bytes, |msg| {
                             forward_sse_message(
@@ -679,9 +679,7 @@ async fn subscribe_events_admitted_inner<F>(
                     note_chunk(&mut chunk_progress);
                     // Flush a line that ended with a lone `\r` at EOF before
                     // treating the stream as closed.
-                    if endpoint_admitted(current_idx)
-                        && generation_of(current_idx) == connected_generation
-                    {
+                    if still_held(current_idx, connected_generation) {
                         if let Err(err) = framer.finish(|msg| {
                             forward_sse_message(
                                 endpoint,
@@ -1875,6 +1873,8 @@ mod tests {
     struct SseProbe {
         release: tokio::sync::mpsc::Sender<()>,
         written: tokio::sync::watch::Receiver<usize>,
+        /// Set when the subscriber closes the socket after the last frame.
+        closed: tokio::sync::watch::Receiver<bool>,
         progress: tokio::sync::watch::Receiver<usize>,
         decided: tokio::sync::watch::Receiver<usize>,
         events: Arc<std::sync::Mutex<Vec<SseEvent>>>,
@@ -1895,6 +1895,7 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let (release, mut release_rx) = tokio::sync::mpsc::channel::<()>(4);
             let (written_tx, written) = tokio::sync::watch::channel(0usize);
+            let (closed_tx, closed) = tokio::sync::watch::channel(false);
             let server = tokio::spawn(async move {
                 let Ok((mut stream, _)) = listener.accept().await else { return };
                 let mut buf = [0u8; 1024];
@@ -1910,7 +1911,13 @@ mod tests {
                     let _ = stream.flush().await;
                     written_tx.send_modify(|count| *count += 1);
                 }
-                let _ = release_rx.recv().await;
+                let mut tail = [0u8; 64];
+                tokio::select! {
+                    _ = release_rx.recv() => {}
+                    _ = tokio::io::AsyncReadExt::read(&mut stream, &mut tail) => {
+                        closed_tx.send_replace(true);
+                    }
+                }
             });
             let admitted = Arc::new(vec![AtomicBool::new(true)]);
             let generations = Arc::new(vec![AtomicU64::new(0)]);
@@ -1941,6 +1948,7 @@ mod tests {
             Self {
                 release,
                 written,
+                closed,
                 progress,
                 decided,
                 events,
@@ -1973,22 +1981,31 @@ mod tests {
         }
     }
 
+    /// The chunk after a revoke is not delivered. The stream leaves the
+    /// socket either on that chunk or on the admission poll, whichever comes
+    /// first, so the test waits for the chunk decision or the close.
     #[tokio::test(flavor = "current_thread")]
     async fn sse_drops_the_first_chunk_after_admission_is_revoked() {
-        let mut probe =
-            SseProbe::start(vec![head_frame("1"), head_frame("2"), head_frame("3")], false).await;
+        let mut probe = SseProbe::start(vec![head_frame("1"), head_frame("2")], false).await;
         probe.until(1, 1).await;
         probe.revoke(false);
         probe.release.send(()).await.unwrap();
-        probe.until(2, 2).await;
-        probe.release.send(()).await.unwrap();
-        probe.until(3, 3).await;
+        let _ = probe.written.wait_for(|count| *count >= 2).await;
+        tokio::select! {
+            _ = probe.progress.wait_for(|count| *count >= 2) => {}
+            _ = probe.closed.wait_for(|closed| *closed) => {}
+        }
         let delivered = probe.finish().await;
         assert!(
             delivered.iter().any(|event| matches!(event, SseEvent::Head(head) if head.slot == "1")),
             "{delivered:?}"
         );
-        assert!(delivered.iter().all(|event| !matches!(event, SseEvent::Head(head) if head.slot == "2" || head.slot == "3")), "{delivered:?}");
+        assert!(
+            delivered
+                .iter()
+                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot == "2")),
+            "{delivered:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2191,6 +2208,103 @@ mod tests {
         );
 
         stop_subscriber(shutdown_tx, handle);
+        revoked_server.abort();
+        next_server.abort();
+    }
+
+    struct TwoNodes {
+        admitted: Arc<Vec<AtomicBool>>,
+        events: Arc<std::sync::Mutex<Vec<SseEvent>>>,
+        shutdown: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    /// Subscribes to `[revoked_url, next_url]`, both admitted at generation 0.
+    fn subscribe_two(revoked_url: String, next_url: String) -> TwoNodes {
+        let admitted = Arc::new(vec![AtomicBool::new(true), AtomicBool::new(true)]);
+        let generations = Arc::new(vec![AtomicU64::new(0), AtomicU64::new(0)]);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn({
+            let admitted = Arc::clone(&admitted);
+            async move {
+                subscribe_events_admitted(
+                    vec![SseConfig::new(revoked_url), SseConfig::new(next_url)],
+                    admitted,
+                    generations,
+                    move |event| events_cb.lock().unwrap().push(event),
+                    shutdown_rx,
+                )
+                .await;
+            }
+        });
+        TwoNodes { admitted, events, shutdown, handle }
+    }
+
+    fn has_head(events: &std::sync::Mutex<Vec<SseEvent>>, slot: &str) -> bool {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, SseEvent::Head(head) if head.slot == slot))
+    }
+
+    /// `revoke_at` moves the generation before it clears the flag. A connect
+    /// between the two samples the new generation with the flag still set.
+    /// The flag then clears with no generation move. A silent stream must
+    /// still leave the node on the admission poll.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_flag_cleared_at_the_connected_generation_fails_over_on_a_silent_stream() {
+        let (revoked_url, _release, written, revoked_server) =
+            one_shot_sse(vec![head_frame("1")]).await;
+        let (next_url, next_server) = status_then_head(0, "9").await;
+        let TwoNodes { admitted, events, shutdown, handle } = subscribe_two(revoked_url, next_url);
+
+        let saw_first = spin_until(|| *written.borrow() >= 1 && has_head(&events, "1")).await;
+        assert!(saw_first, "the first head must arrive before the flag clears");
+        admitted[0].store(false, Ordering::Release);
+
+        let saw_failover = spin_until(|| has_head(&events, "9")).await;
+        let delivered = events.lock().unwrap().clone();
+        assert!(saw_failover, "a cleared flag must fail over: {delivered:?}");
+
+        stop_subscriber(shutdown, handle);
+        revoked_server.abort();
+        next_server.abort();
+    }
+
+    /// The same race, with chunks that come faster than the admission poll.
+    /// The chunk path must leave the node, not drop the chunk and stay.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_flag_cleared_at_the_connected_generation_fails_over_on_a_busy_stream() {
+        let mut frames = vec![head_frame("1")];
+        frames.extend(std::iter::repeat_n(": ping\n\n".to_string(), 2_000));
+        let (revoked_url, release, written, revoked_server) = one_shot_sse(frames).await;
+        let (next_url, next_server) = status_then_head(0, "9").await;
+        let TwoNodes { admitted, events, shutdown, handle } = subscribe_two(revoked_url, next_url);
+
+        let saw_first = spin_until(|| *written.borrow() >= 1 && has_head(&events, "1")).await;
+        assert!(saw_first, "the first head must arrive before the flag clears");
+        admitted[0].store(false, Ordering::Release);
+
+        let step = SILENT_ADMISSION_POLL / 10;
+        let mut saw_failover = false;
+        for _ in 0..1_000 {
+            let _ = release.try_send(());
+            for _ in 0..25 {
+                tokio::task::yield_now().await;
+            }
+            if has_head(&events, "9") {
+                saw_failover = true;
+                break;
+            }
+            tokio::time::advance(step).await;
+        }
+        let delivered = events.lock().unwrap().clone();
+        assert!(saw_failover, "a chunk on a cleared flag must fail over: {delivered:?}");
+
+        stop_subscriber(shutdown, handle);
         revoked_server.abort();
         next_server.abort();
     }

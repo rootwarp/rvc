@@ -12,6 +12,12 @@ categories = ["cryptography::cryptocurrencies", "api-bindings"]
 [lints]
 workspace = true
 
+[features]
+default = []
+# Exposes `BeaconClient::hold_admission` for cross-crate tests. Do not enable
+# on production dependency lines.
+test-utils = []
+
 [dependencies]
 bytes = { workspace = true }
 observability = { workspace = true }
