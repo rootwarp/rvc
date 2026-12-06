@@ -85,7 +85,10 @@ These calls are outside the executor scan (`crates/rvc` + `bin/rvc`) and outside
 | `crates/bn-manager/src/fan_out.rs` | `spawn_detached` | `tokio::spawn` |
 | `crates/bn-manager/src/fan_out.rs` | `health_sender` | `tokio::spawn` |
 | `crates/bn-manager/src/manager.rs` | `BnManager::start_sse` | `tokio::spawn` |
+| `crates/bn-manager/src/manager.rs` | `AdmissionWatch::arm_local_fork_revoke_at` | `tokio::spawn` |
 | `crates/bn-manager/src/sse.rs` | `subscribe_events_admitted_inner` | `tokio::spawn` |
 | `crates/bn-manager/src/sync_status.rs` | `start_sync_monitor_publishing` | `tokio::spawn` |
+
+`AdmissionWatch::arm_local_fork_revoke_at` starts one task for each local-only fork, at the first re-check in the last day before the fork (#1099). The task waits until the first slot of that fork (no wait when it already started), or until shutdown, revokes each node whose last evidence did not show the fork, runs one re-check, and ends.
 
 `spawn_detached` and `wait_for_complete_detached` stay raw `tokio::spawn` calls. They are not executor tasks. Each one is counted, and `BnManager::wait_for_broadcast_drains` joins them after the Orchestrator tier for up to `block_publication`. A zero budget waits until the drains finish. A positive budget does not cancel a send that is still running. `health_sender` is not counted. Process shutdown can still drop the recorder, so a sample that is only queued is not kept. The drain does not use the caller's slot deadline. It ends at the attempt budget.

@@ -13,7 +13,7 @@ use builder::BuilderService;
 use duty_tracker::DutyTracker;
 use signer::SignerService;
 use slashing::SlashingDb;
-use timing::SystemSlotClock;
+use timing::{SlotClock, SystemSlotClock};
 use tracing::{error, info, warn};
 use validator_store::ValidatorStore;
 
@@ -192,7 +192,7 @@ pub async fn build_services(
         }
     };
 
-    let fork_schedule = match builder.build_agreed_fork_schedule(&beacon.bn_manager).await {
+    let bn_fork_schedule = match builder.build_agreed_fork_schedule(&beacon.bn_manager).await {
         Ok(schedule) => schedule,
         Err(e) => {
             error!("Failed to get the agreed fork schedule: {}", e);
@@ -201,12 +201,21 @@ pub async fn build_services(
     };
 
     // D12: local `[fork_schedule]` vs BN `/eth/v1/config/spec`. Not opt-outable.
-    if let Err(e) =
-        startup::reconcile_gloas_fork_schedule(&config.fork_schedule, fork_schedule.as_ref())
-    {
-        error!(error = %e, "Gloas fork schedule reconciliation failed");
-        return Err(e.into());
-    }
+    // #1099: a future Gloas pair that only the local config has is the
+    // schedule rvc signs with, and admission accepts a node with that pair.
+    let current_epoch = slot_clock.current_slot().unwrap_or(0) / slot_clock.slots_per_epoch();
+    let fork_schedule = match startup::reconcile_gloas_fork_schedule(
+        &config.fork_schedule,
+        bn_fork_schedule.as_ref(),
+        current_epoch,
+    ) {
+        Ok(schedule) => Arc::new(schedule),
+        Err(e) => {
+            error!(error = %e, "Gloas fork schedule reconciliation failed");
+            return Err(e.into());
+        }
+    };
+    beacon.bn_manager.accept_local_fork_schedule(fork_schedule.as_ref().clone()).await;
 
     // ADR-R06: registry ∩ PubkeyMap, one snapshot per fetch. The registry has
     // no remove, so a deleted key leaves the effective set through this read.
@@ -717,6 +726,50 @@ mod tests {
         let schedule = handles.orchestrator_config.fork_schedule.as_ref();
         assert_eq!(schedule.gloas_fork_epoch, 600_000);
         assert_eq!(ForkName::from_epoch(600_000, schedule), ForkName::Gloas);
+    }
+
+    /// #1099: `[fork_schedule]` is set before the beacon nodes schedule Gloas.
+    /// rvc signs with the local pair, and admission accepts a node with it.
+    #[tokio::test]
+    async fn test_build_services_gloas_local_only_future_pair_is_the_signing_schedule() {
+        let dir = TempDir::new().unwrap();
+        let server = mock_bn_server_gloas("0x05000000", None, None).await;
+        let mut config = base_config(&dir, &server.uri());
+        config.fork_schedule = ForkScheduleConfig {
+            gloas_fork_epoch: Some(10_000_000),
+            gloas_fork_version: Some("0x07000000".into()),
+        };
+        let beacon = agreed_beacon_handles(&server).await;
+        let keys = loaded_keys(pubkey_map_with(&[]));
+
+        let handles = run_phase(&config, &keys, &beacon).await.expect("a future local pair starts");
+        let schedule = handles.orchestrator_config.fork_schedule.as_ref();
+        assert_eq!(schedule.gloas_fork_epoch, 10_000_000);
+        assert_eq!(schedule.gloas_fork_version, [0x07, 0, 0, 0]);
+        let identity = beacon.bn_manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(identity.local_fork_schedule.as_ref(), Some(schedule));
+        assert_eq!(identity.fork_schedule.gloas_fork_epoch, u64::MAX, "the boot schedule stays");
+    }
+
+    #[tokio::test]
+    async fn test_build_services_gloas_local_only_past_pair_fails() {
+        let dir = TempDir::new().unwrap();
+        let server = mock_bn_server_gloas("0x05000000", None, None).await;
+        let mut config = base_config(&dir, &server.uri());
+        config.fork_schedule = ForkScheduleConfig {
+            gloas_fork_epoch: Some(411_393),
+            gloas_fork_version: Some("0x07000000".into()),
+        };
+        let beacon = agreed_beacon_handles(&server).await;
+        let keys = loaded_keys(pubkey_map_with(&[]));
+
+        let result = run_phase(&config, &keys, &beacon).await;
+        assert!(
+            matches!(result, Err(BootstrapError::Startup(StartupError::ForkScheduleMismatch(_)))),
+            "a node without a Gloas epoch that passed is on another chain"
+        );
+        let identity = beacon.bn_manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(identity.local_fork_schedule, None);
     }
 
     #[tokio::test]

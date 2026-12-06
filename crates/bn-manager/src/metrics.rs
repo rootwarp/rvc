@@ -257,12 +257,28 @@ pub static RVC_BN_BROADCAST_OVERFLOW_DRAINS: LazyLock<IntGaugeVec> = LazyLock::n
 /// Labels: `endpoint` ([`endpoint_label`]) and `pool` (`main` or
 /// `proposer`). A re-check pass whose spec or genesis read fails, times out,
 /// or does not parse adds one. A pass or a reconnect probe that matches, or
-/// that finds a mismatch, sets it to zero. The admission of the node does
-/// not change on an unverified pass.
+/// that finds a mismatch, sets it to zero. The third pass revokes an admitted
+/// node ([`RVC_BN_TRANSIENT_REVOCATIONS_TOTAL`]).
 pub static RVC_BN_IDENTITY_UNVERIFIED_PASSES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     define_int_gauge_vec(
         "rvc_bn_identity_unverified_passes",
-        "Consecutive admission re-check passes of the beacon node with no chain identity evidence. Zero after a pass or a reconnect probe that verified the identity. The admission does not change on an unverified pass",
+        "Consecutive admission re-check passes of the beacon node with no chain identity evidence. Zero after a pass or a reconnect probe that verified the identity. The third pass revokes an admitted node",
+        &["endpoint", "pool"],
+    )
+});
+
+/// Beacon nodes that the re-check revoked after
+/// consecutive passes with no identity evidence (SEC-005).
+///
+/// One increment when a node that is admitted is revoked because its spec
+/// and genesis reads gave no evidence (a timeout, an HTTP error, or a value
+/// that does not parse) for 3 consecutive re-check passes. Labels: `endpoint`
+/// ([`endpoint_label`]) and `pool` (`main` or `proposer`). A matching
+/// re-check admits the node again.
+pub static RVC_BN_TRANSIENT_REVOCATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    define_int_counter_vec(
+        "rvc_bn_transient_revocations_total",
+        "Beacon nodes revoked after consecutive identity re-check passes with no evidence (timeout, HTTP error, or unparsable value). Labels endpoint (redacted) and pool. A matching re-check admits the node again",
         &["endpoint", "pool"],
     )
 });
@@ -283,6 +299,7 @@ pub fn init() {
     LazyLock::force(&RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL);
     LazyLock::force(&RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL);
     LazyLock::force(&RVC_BN_IDENTITY_UNVERIFIED_PASSES);
+    LazyLock::force(&RVC_BN_TRANSIENT_REVOCATIONS_TOTAL);
 }
 
 #[cfg(test)]

@@ -22,8 +22,9 @@ use beacon::{
     WireBody,
 };
 use eth_types::{
-    ForkName, ForkSchedule, PayloadAttestationMessage, SignedBeaconBlock, SignedBlindedBeaconBlock,
-    SignedBlockContentsJson, SignedProposerPreferences, SignedValidatorRegistration, Slot,
+    Epoch, ForkName, ForkSchedule, PayloadAttestationMessage, SignedBeaconBlock,
+    SignedBlindedBeaconBlock, SignedBlockContentsJson, SignedProposerPreferences,
+    SignedValidatorRegistration, Slot,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
 use tracing::Instrument;
@@ -35,7 +36,8 @@ use observability::logging::RedactedUrl;
 use crate::sync_status::BnSyncStatus;
 
 use crate::admission::{
-    classify_identity, AdmissionStamp, ChainIdentity, IdentityClass, IdentityField, LinkWatch,
+    classify_identity_at, schedules_signing_forks, AdmissionStamp, ChainIdentity, IdentityClass,
+    IdentityField, LinkWatch, RecheckEvidence,
 };
 use crate::block_sends::BlockSends;
 use crate::broadcast::BroadcastResult;
@@ -547,8 +549,6 @@ pub struct BnManager {
     revocation_generation: Arc<AtomicU64>,
     /// Held around each `revocation_generation` bump; see [`RevocationCommit`].
     revocation_commit: Arc<RevocationCommit>,
-    /// Consecutive re-check passes of each node with no identity evidence.
-    unverified_passes: Arc<Vec<AtomicU64>>,
     /// Link losses after the last identity evidence. Such a node serves no
     /// duty until a probe gives evidence again.
     link: LinkWatch,
@@ -556,6 +556,8 @@ pub struct BnManager {
     slot_duration_ms: AtomicU64,
     /// Identity from the beacon nodes that completed spec and genesis.
     chain_identity: Arc<tokio::sync::RwLock<Option<ChainIdentity>>>,
+    /// Per-node evidence of the identity reads, shared by every re-check.
+    recheck_evidence: Arc<RecheckEvidence>,
     /// When true, an empty admitted set logs that duties halted.
     /// The proposer pool sets this false and falls back to the main pool.
     halt_when_empty: AtomicBool,
@@ -911,7 +913,7 @@ impl BnManager {
         let admission_generation =
             Arc::new((0..clients.len()).map(|_| AtomicU64::new(0)).collect());
         let admission_gate = Arc::new((0..clients.len()).map(|_| Mutex::new(())).collect());
-        let unverified_passes = Arc::new((0..clients.len()).map(|_| AtomicU64::new(0)).collect());
+        let recheck_evidence = Arc::new(RecheckEvidence::new(clients.len()));
         let link = LinkWatch::new(&clients);
         let subscription_attempts =
             Arc::new(tokio::sync::Semaphore::new(SUBSCRIPTION_ATTEMPTS_IN_FLIGHT));
@@ -932,10 +934,10 @@ impl BnManager {
             admission_gate,
             revocation_generation: Arc::new(AtomicU64::new(0)),
             revocation_commit: Arc::new(RevocationCommit::default()),
-            unverified_passes,
             link,
             slot_duration_ms: AtomicU64::new(0),
             chain_identity: Arc::new(tokio::sync::RwLock::new(None)),
+            recheck_evidence,
             halt_when_empty: AtomicBool::new(true),
             metric_pool: crate::metrics::METRIC_POOL_MAIN,
             #[cfg(test)]
@@ -1171,14 +1173,19 @@ impl BnManager {
             Box::pin(async move { prober.probe_reconnects_until(next_poll).await })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         });
+        let fork_shutdown = shutdown.clone();
         #[cfg(any(test, feature = "test-utils"))]
         let sync_polled = Arc::clone(&self.sync_polled);
         let after_poll: AfterSyncPoll = Arc::new(move || {
             let watch = watch.clone();
             #[cfg(any(test, feature = "test-utils"))]
             let sync_polled = Arc::clone(&sync_polled);
+            let fork_shutdown = fork_shutdown.clone();
             Box::pin(async move {
                 watch.recheck().await;
+                if let Some(identity) = watch.chain_identity.read().await.clone() {
+                    watch.arm_local_fork_revoke(&identity, fork_shutdown);
+                }
                 #[cfg(any(test, feature = "test-utils"))]
                 sync_polled.notify_one();
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -1243,8 +1250,8 @@ impl BnManager {
             .saturating_mul(chain.slot_duration_ms)
             .saturating_add(chain.genesis_time.saturating_mul(1000));
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        let before_fork =
-            epoch == chain.fork_schedule.gloas_fork_epoch && now.as_millis() < u128::from(fork_ms);
+        let before_fork = epoch == chain.effective_fork_schedule().gloas_fork_epoch
+            && now.as_millis() < u128::from(fork_ms);
         before_fork.then(|| {
             format!("PTC duties for the Gloas fork epoch {epoch} are not available until the fork")
         })
@@ -1352,9 +1359,9 @@ impl BnManager {
             admission_gate: Arc::clone(&self.admission_gate),
             revocation_generation: Arc::clone(&self.revocation_generation),
             revocation_commit: Arc::clone(&self.revocation_commit),
-            unverified_passes: Arc::clone(&self.unverified_passes),
             link: self.link.clone(),
             chain_identity: Arc::clone(&self.chain_identity),
+            recheck_evidence: Arc::clone(&self.recheck_evidence),
             tier_thresholds: self.tier_thresholds.clone(),
             halt_when_empty: self.halt_when_empty.load(Ordering::Acquire),
             metric_pool: self.metric_pool,
@@ -4230,6 +4237,7 @@ impl BnManager {
                     genesis_validators_root: configured_root.to_string(),
                     genesis_fork_version,
                     fork_schedule,
+                    local_fork_schedule: None,
                 });
                 Ok((duration_ms, slots_per_epoch, genesis_time))
             }
@@ -4255,6 +4263,7 @@ impl BnManager {
             &self.revocation_generation,
             &self.revocation_commit,
             &self.chain_identity,
+            &self.recheck_evidence,
             index,
         )
         .await
@@ -4263,6 +4272,22 @@ impl BnManager {
     /// Chain identity stored by [`Self::agreed_spec_and_genesis`].
     pub async fn agreed_chain_identity(&self) -> Option<ChainIdentity> {
         self.chain_identity.read().await.clone()
+    }
+
+    /// Sign with `schedule`, which has a future fork that the local config
+    /// schedules and the beacon nodes did not schedule at boot.
+    ///
+    /// A node that schedules that fork stays admitted only with the same
+    /// epoch and version. A node that does not schedule it is revoked from
+    /// the first epoch of the fork. Returns `false`, and changes nothing,
+    /// when no chain identity is established.
+    pub async fn accept_local_fork_schedule(&self, schedule: ForkSchedule) -> bool {
+        let mut identity = self.chain_identity.write().await;
+        let Some(identity) = identity.as_mut() else {
+            return false;
+        };
+        identity.local_fork_schedule = (schedule != identity.fork_schedule).then_some(schedule);
+        true
     }
 
     /// Admit this pool against an identity another pool already agreed.
@@ -4284,9 +4309,12 @@ impl BnManager {
             let mark = self.link.mark(index);
             let spec = client.get_config_spec().await;
             let genesis = client.get_genesis().await;
-            let class = classify_identity(&spec, &genesis, &identity);
+            let epoch = self.recheck_evidence.epoch(&identity);
+            let class = classify_identity_at(&spec, &genesis, &identity, epoch);
             if class != IdentityClass::Transient {
                 self.link.record_evidence(index, mark);
+                self.recheck_evidence
+                    .note_evidence(index, schedules_signing_forks(&spec, &identity));
             }
             match class {
                 IdentityClass::Match => {}
@@ -4389,7 +4417,8 @@ fn agree_hex(prev: Option<String>, next: &str, field: &str) -> Result<Option<Str
 }
 
 /// Revoke node `index`, and bump the process-wide `revocation` generation if
-/// the node was admitted.
+/// the node was admitted. Returns `true` when this call revoked an admitted
+/// node.
 ///
 /// Lock order: the node's admission gate, then `commit` (see
 /// [`RevocationCommit`]). The bump happens under `commit`, so it cannot land
@@ -4401,9 +4430,9 @@ fn revoke_at(
     revocation: &AtomicU64,
     commit: &RevocationCommit,
     index: usize,
-) {
+) -> bool {
     let Some(gate) = gates.get(index) else {
-        return;
+        return false;
     };
     let _guard = gate.lock().unwrap_or_else(|err| err.into_inner());
     let was = admitted.get(index).is_some_and(|flag| flag.load(Ordering::Acquire));
@@ -4416,7 +4445,7 @@ fn revoke_at(
         generation.fetch_add(1, Ordering::Release);
     }
     if !was {
-        return;
+        return false;
     }
     if let Some(flag) = admitted.get(index) {
         flag.store(false, Ordering::Release);
@@ -4425,6 +4454,7 @@ fn revoke_at(
     revocation.fetch_add(1, Ordering::Release);
     drop(held);
     warn!(bn_index = index, "beacon node admission revoked");
+    true
 }
 
 /// `seen` was loaded before `any_admitted`.
@@ -4467,11 +4497,19 @@ fn grant_at(
 }
 
 /// Bound on each identity read of an admission re-check. A timeout is no
-/// evidence, so the admission of that node does not change.
+/// evidence.
 const IDENTITY_RECHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Consecutive re-check passes without identity evidence before one warning.
-const UNVERIFIED_RECHECK_WARN_PASSES: u32 = 3;
+/// Consecutive re-check passes with no identity evidence that revoke an
+/// admitted beacon node (SEC-005). The re-check runs one time each epoch. A
+/// revoked node is admitted again when a later re-check matches.
+const TRANSIENT_RECHECK_REVOKE_PASSES: u32 = 3;
+
+/// The longest wait of a fork-start revoke task. The re-check runs one time
+/// each epoch, so it starts the task in time. A far-future fork gets no
+/// task: the timer would overflow `Instant`, or the tokio timer would cut
+/// the wait (about 2.2 years) and revoke early.
+const FORK_REVOKE_ARM_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How often the sync monitor looks for a node with a new link loss between
 /// two polls.
@@ -4493,9 +4531,9 @@ struct AdmissionWatch {
     admission_gate: Arc<Vec<Mutex<()>>>,
     revocation_generation: Arc<AtomicU64>,
     revocation_commit: Arc<RevocationCommit>,
-    unverified_passes: Arc<Vec<AtomicU64>>,
     link: LinkWatch,
     chain_identity: Arc<tokio::sync::RwLock<Option<ChainIdentity>>>,
+    recheck_evidence: Arc<RecheckEvidence>,
     tier_thresholds: TierThresholds,
     halt_when_empty: bool,
     metric_pool: &'static str,
@@ -4510,13 +4548,30 @@ impl AdmissionWatch {
 
     async fn recheck_node(&self, index: usize, client: &BeaconClient, identity: &ChainIdentity) {
         let class = self.probe_identity(index, client, identity).await;
-        if class == IdentityClass::Transient {
+        let passes = self.record_evidence(index, client, class != IdentityClass::Transient);
+        if class != IdentityClass::Transient {
+            return;
+        }
+        if passes < TRANSIENT_RECHECK_REVOKE_PASSES {
             warn!(
                 bn_index = index,
-                "beacon node identity re-check had no evidence; admission unchanged"
+                passes, "beacon node identity re-check had no evidence; admission unchanged"
+            );
+        } else if self.revoke(index) {
+            crate::metrics::RVC_BN_TRANSIENT_REVOCATIONS_TOTAL
+                .with_label_values(&[
+                    crate::metrics::endpoint_label(client.endpoint()).as_str(),
+                    self.metric_pool,
+                ])
+                .inc();
+            warn!(
+                bn_index = index,
+                endpoint = %RedactedUrl(client.endpoint()),
+                passes,
+                "beacon node identity re-check had no evidence for consecutive passes; \
+                 node revoked; a matching re-check admits it again"
             );
         }
-        self.record_evidence(index, client, class != IdentityClass::Transient);
     }
 
     /// Reads spec and genesis of one node, and grants or revokes on evidence.
@@ -4536,9 +4591,11 @@ impl AdmissionWatch {
             bounded_identity_read(client.get_config_spec()),
             bounded_identity_read(client.get_genesis()),
         );
-        let class = classify_identity(&spec, &genesis, identity);
+        let class =
+            classify_identity_at(&spec, &genesis, identity, self.evidence().epoch(identity));
         if class != IdentityClass::Transient {
             self.link.record_evidence(index, mark);
+            self.evidence().note_evidence(index, schedules_signing_forks(&spec, identity));
         }
         match class {
             IdentityClass::Match => {
@@ -4552,46 +4609,23 @@ impl AdmissionWatch {
             }
             IdentityClass::Mismatch(field) => {
                 log_runtime_mismatch(index, field);
-                revoke_at(
-                    &self.admitted,
-                    &self.admission_generation,
-                    &self.admission_gate,
-                    &self.revocation_generation,
-                    &self.revocation_commit,
-                    index,
-                );
+                self.revoke(index);
             }
             IdentityClass::Transient => {}
         }
         class
     }
 
-    /// Sets the unverified-pass gauge of one node. An unverified pass adds
-    /// one, and the pass that reaches [`UNVERIFIED_RECHECK_WARN_PASSES`]
-    /// logs one warning. Evidence sets the count to zero.
-    fn record_evidence(&self, index: usize, client: &BeaconClient, verified: bool) {
-        let Some(count) = self.unverified_passes.get(index) else {
-            return;
-        };
-        let passes = if verified {
-            count.store(0, Ordering::Release);
-            0
-        } else {
-            count.fetch_add(1, Ordering::AcqRel).saturating_add(1)
-        };
+    /// Sets the unverified-pass gauge of one node, and returns the count of
+    /// consecutive passes with no evidence. An unverified pass adds one.
+    /// Evidence set the count to zero in [`Self::probe_identity`].
+    fn record_evidence(&self, index: usize, client: &BeaconClient, verified: bool) -> u32 {
+        let passes = if verified { 0 } else { self.evidence().note_transient(index) };
         let endpoint = crate::metrics::endpoint_label(client.endpoint());
         crate::metrics::RVC_BN_IDENTITY_UNVERIFIED_PASSES
             .with_label_values(&[endpoint.as_str(), self.metric_pool])
-            .set(i64::try_from(passes).unwrap_or(i64::MAX));
-        if passes == u64::from(UNVERIFIED_RECHECK_WARN_PASSES) {
-            warn!(
-                bn_index = index,
-                endpoint = %RedactedUrl(client.endpoint()),
-                passes,
-                "beacon node identity not verified for consecutive re-check passes; \
-                 admission unchanged; check that the node still follows this chain"
-            );
-        }
+            .set(i64::from(passes));
+        passes
     }
 
     /// Probes the identity of each node with a link loss or a probe request
@@ -4700,6 +4734,101 @@ impl AdmissionWatch {
         }
     }
 
+    fn evidence(&self) -> &RecheckEvidence {
+        &self.recheck_evidence
+    }
+
+    /// Starts one task that revokes, at the start of the first epoch of a
+    /// local-only fork, each node whose last evidence did not show that fork.
+    ///
+    /// The once-per-epoch re-check is not aligned to the epoch, so it can
+    /// see the fork up to one epoch late. The sync monitor calls this after
+    /// each re-check, so the task reads the evidence of that re-check. A
+    /// second call for the same fork does nothing. When the fork already
+    /// started, for example while the re-check ran, the task revokes at
+    /// once. A fork more than [`FORK_REVOKE_ARM_WINDOW`] away gets no task
+    /// yet: a later re-check starts it.
+    fn arm_local_fork_revoke(
+        &self,
+        identity: &ChainIdentity,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_millis());
+        self.arm_local_fork_revoke_at(
+            identity,
+            u64::try_from(now_ms).unwrap_or(u64::MAX),
+            shutdown,
+        );
+    }
+
+    /// [`Self::arm_local_fork_revoke`] at the Unix time `now_ms`.
+    fn arm_local_fork_revoke_at(
+        &self,
+        identity: &ChainIdentity,
+        now_ms: u64,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Some(fork_epoch) = identity.local_fork_activation() else {
+            return;
+        };
+        let wait =
+            Duration::from_millis(identity.epoch_start_ms(fork_epoch).saturating_sub(now_ms));
+        if wait > FORK_REVOKE_ARM_WINDOW {
+            return;
+        }
+        let Some(at) = tokio::time::Instant::now().checked_add(wait) else {
+            return;
+        };
+        if !self.evidence().arm_fork(fork_epoch) {
+            return;
+        }
+        let watch = self.clone();
+        // detached: one-shot; ends at the fork start or at shutdown.
+        tokio::spawn(async move { watch.revoke_at_fork_start(fork_epoch, at, shutdown).await });
+    }
+
+    async fn revoke_at_fork_start(
+        &self,
+        fork_epoch: Epoch,
+        at: tokio::time::Instant,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        if tokio::time::Instant::now() < at {
+            tokio::select! {
+                () = tokio::time::sleep_until(at) => {}
+                _ = shutdown.changed() => return,
+            }
+        } else if *shutdown.borrow() {
+            return;
+        }
+        // The floor goes first. A re-check that reads after the revoke below
+        // then cannot admit the node again on a wall clock that lags.
+        self.evidence().raise_epoch_floor(fork_epoch);
+        for (index, client) in self.clients.iter().enumerate() {
+            if !self.evidence().fork_ready(index) && self.revoke(index) {
+                warn!(
+                    bn_index = index,
+                    endpoint = %RedactedUrl(client.endpoint()),
+                    fork_epoch,
+                    "beacon node did not schedule the fork that starts now; node revoked"
+                );
+            }
+        }
+        // A node that got the upgrade after its last re-check is admitted again.
+        self.recheck().await;
+    }
+
+    fn revoke(&self, index: usize) -> bool {
+        revoke_at(
+            &self.admitted,
+            &self.admission_generation,
+            &self.admission_gate,
+            &self.revocation_generation,
+            &self.revocation_commit,
+            index,
+        )
+    }
+
     async fn recheck(&self) {
         let identity = self.chain_identity.read().await.clone();
         let snapshot = self.sync_statuses.read().await.clone();
@@ -4740,15 +4869,16 @@ async fn bounded_identity_read<T>(
     })
 }
 
-/// The schedule is fixed at boot, so a node that schedules a new fork stays
-/// revoked until rvc restarts and agrees the new schedule.
+/// The schedule is fixed at boot. A node that schedules a new fork stays
+/// admitted only when `[fork_schedule]` gave rvc the same fork at boot.
+/// Otherwise it stays revoked until rvc restarts with the new fork.
 fn log_runtime_mismatch(index: usize, field: IdentityField) {
     if field == IdentityField::ForkSchedule {
         warn!(
             bn_index = index,
             %field,
             "beacon node fork schedule disagrees with the schedule loaded at boot; node revoked; \
-             restart rvc to load the new fork schedule"
+             restart rvc to load the new fork schedule, with a new fork in [fork_schedule]"
         );
     } else {
         warn!(bn_index = index, %field, "beacon node chain identity mismatch; node revoked");
@@ -4796,6 +4926,7 @@ async fn admit_client(
     revocation: &AtomicU64,
     commit: &RevocationCommit,
     identity: &tokio::sync::RwLock<Option<ChainIdentity>>,
+    evidence: &RecheckEvidence,
     index: usize,
 ) -> Result<(), BeaconError> {
     let Some(client) = clients.get(index) else {
@@ -4812,9 +4943,10 @@ async fn admit_client(
     // error on one field cannot hide a definite mismatch on another field.
     let spec = client.get_config_spec().await;
     let genesis = client.get_genesis().await;
-    let class = classify_identity(&spec, &genesis, &agreed);
+    let class = classify_identity_at(&spec, &genesis, &agreed, evidence.epoch(&agreed));
     if class != IdentityClass::Transient {
         link.record_evidence(index, mark);
+        evidence.note_evidence(index, schedules_signing_forks(&spec, &agreed));
     }
     match class {
         IdentityClass::Match => {}
@@ -10667,6 +10799,7 @@ mod tests {
             genesis_validators_root: String::new(),
             genesis_fork_version: String::new(),
             fork_schedule,
+            local_fork_schedule: None,
         });
         manager
     }
@@ -10693,6 +10826,22 @@ mod tests {
         assert_eq!(refuses.received_requests().await.unwrap().len(), 4, "each call asks again");
         assert!(!logs_contain("BN failover triggered"));
         assert!(!logs_contain("BN query failed, no more BNs to try"));
+    }
+
+    /// #1099: the Gloas epoch can come from the local config only. The beacon
+    /// nodes did not schedule it at boot.
+    #[tokio::test]
+    async fn ptc_duties_refused_before_a_local_only_fork_are_not_a_health_error() {
+        let refuses = answering_node(400, PTC_REFUSAL).await;
+        let pool = gloas_at_epoch_2(&[&refuses], BEFORE_GLOAS).await;
+        {
+            let mut identity = pool.chain_identity.write().await;
+            let identity = identity.as_mut().expect("identity");
+            identity.local_fork_schedule = Some(identity.fork_schedule.clone());
+            identity.fork_schedule.gloas_fork_epoch = u64::MAX;
+        }
+        pool.post_ptc_duties(2, &["1".into()]).await.expect_err("refused");
+        assert_eq!(error_rates(&pool).await, vec![0.0]);
     }
 
     #[tokio::test]
@@ -14075,64 +14224,29 @@ mod tests {
             .map(|(_, value)| value)
     }
 
-    fn unverified_warnings(lines: &[&str]) -> usize {
-        lines
-            .iter()
-            .filter(|line| line.contains("identity not verified for consecutive re-check passes"))
-            .count()
-    }
-
     async fn mount_unavailable_spec(server: &wiremock::MockServer) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, ResponseTemplate};
-        server.reset().await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/config/spec"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/beacon/genesis"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(identity_genesis(
-                "1606824023",
-                "0xabc",
-                "0x00000000",
-            )))
-            .mount(server)
-            .await;
-        mount_synced(server).await;
+        mount_transient_spec(server, unavailable_spec()).await;
     }
 
-    /// Each re-check pass without identity evidence raises the gauge by one.
-    /// The pass that reaches [`UNVERIFIED_RECHECK_WARN_PASSES`] logs one
-    /// warning, and later passes do not log it again. A verified pass sets
-    /// the gauge to zero.
+    /// Each re-check pass without identity evidence raises the gauge by one,
+    /// also after the pass at [`TRANSIENT_RECHECK_REVOKE_PASSES`] revoked
+    /// the node (#1099). A verified pass sets the gauge to zero and admits
+    /// the node again.
     #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn unverified_recheck_passes_raise_the_gauge_and_warn_once() {
+    async fn unverified_recheck_passes_raise_the_gauge() {
         let server = wiremock::MockServer::start().await;
         let manager = boot_matching(std::slice::from_ref(&server)).await;
         mount_unavailable_spec(&server).await;
-        for pass in 1..UNVERIFIED_RECHECK_WARN_PASSES {
+        for pass in 1..=TRANSIENT_RECHECK_REVOKE_PASSES + 1 {
             manager.check_sync_status().await;
             assert_eq!(unverified_passes(&server), Some(i64::from(pass)));
         }
-        logs_assert(|lines| match unverified_warnings(lines) {
-            0 => Ok(()),
-            n => Err(format!("no warning before the threshold, got {n}")),
-        });
-        manager.check_sync_status().await;
-        manager.check_sync_status().await;
-        assert_eq!(unverified_passes(&server), Some(i64::from(UNVERIFIED_RECHECK_WARN_PASSES) + 1));
-        logs_assert(|lines| match unverified_warnings(lines) {
-            1 => Ok(()),
-            n => Err(format!("one warning at the threshold, got {n}")),
-        });
-        assert!(manager.is_admitted(0), "unverified passes do not revoke");
+        assert!(!manager.is_admitted(0), "the pass at the limit revoked the node");
 
         swap_identity(&server, "12000", "0xabc", "0x00000000").await;
         manager.check_sync_status().await;
         assert_eq!(unverified_passes(&server), Some(0), "a verified pass resets the gauge");
+        assert!(manager.is_admitted(0));
     }
 
     const HEAD_HEADER: &str = "/eth/v1/beacon/headers/head";
@@ -14487,24 +14601,54 @@ mod tests {
         assert_eq!(unverified_passes(&server), Some(0));
     }
 
-    #[tokio::test]
-    async fn transient_recheck_errors_keep_the_node_admitted() {
+    async fn mount_transient_spec(server: &wiremock::MockServer, spec: wiremock::ResponseTemplate) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
-        let server = wiremock::MockServer::start().await;
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/config/spec"))
+            .respond_with(spec)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/beacon/genesis"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(identity_genesis(
+                "1606824023",
+                "0xabc",
+                "0x00000000",
+            )))
+            .mount(server)
+            .await;
+        mount_synced(server).await;
+    }
+
+    fn unavailable_spec() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(503).set_body_string("unavailable")
+    }
+
+    async fn transient_boot(server: &wiremock::MockServer) -> BnManager {
         let mut config = BnManagerConfig::new(vec![server.uri()]);
         config.timeout = Duration::from_millis(40);
         mount_identity(
-            &server,
+            server,
             &identity_spec("12000", "32"),
             &identity_genesis("1606824023", "0xabc", "0x00000000"),
         )
         .await;
         let manager = BnManager::new(config).expect("manager");
         manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await.expect("boot");
-        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        manager
+    }
+
+    /// Each kind of transient error, below the limit, keeps the node. A
+    /// matching pass between two errors sets the count to zero.
+    #[tokio::test]
+    async fn transient_recheck_errors_below_the_limit_keep_the_node_admitted() {
+        use wiremock::ResponseTemplate;
+        let server = wiremock::MockServer::start().await;
+        let manager = transient_boot(&server).await;
         for (label, spec) in [
-            ("503", ResponseTemplate::new(503).set_body_string("unavailable")),
+            ("503", unavailable_spec()),
             ("truncated", ResponseTemplate::new(200).set_body_string("{")),
             (
                 "timeout",
@@ -14513,21 +14657,74 @@ mod tests {
                     .set_delay(Duration::from_secs(2)),
             ),
         ] {
-            server.reset().await;
-            Mock::given(method("GET"))
-                .and(path("/eth/v1/config/spec"))
-                .respond_with(spec)
-                .mount(&server)
-                .await;
-            Mock::given(method("GET"))
-                .and(path("/eth/v1/beacon/genesis"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(&genesis))
-                .mount(&server)
-                .await;
-            mount_synced(&server).await;
+            for _ in 1..TRANSIENT_RECHECK_REVOKE_PASSES {
+                mount_transient_spec(&server, spec.clone()).await;
+                manager.check_sync_status().await;
+                assert!(manager.is_admitted(0), "{label} must not revoke below the limit");
+            }
+            swap_identity(&server, "12000", "0xabc", "0x00000000").await;
             manager.check_sync_status().await;
-            assert!(manager.is_admitted(0), "{label} must not revoke");
+            assert!(manager.is_admitted(0), "{label}: a match keeps the node");
         }
+    }
+
+    /// SEC-005: the pass that reaches the limit revokes, counts one
+    /// revocation, and logs it. A matching re-check admits the node again.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn consecutive_transient_rechecks_revoke_at_the_limit() {
+        let server = wiremock::MockServer::start().await;
+        let manager = transient_boot(&server).await;
+        let label = crate::metrics::endpoint_label(&server.uri());
+        let revocations = || {
+            crate::metrics::RVC_BN_TRANSIENT_REVOCATIONS_TOTAL
+                .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_MAIN])
+                .get()
+        };
+        let before = revocations();
+        mount_transient_spec(&server, unavailable_spec()).await;
+        for pass in 1..TRANSIENT_RECHECK_REVOKE_PASSES {
+            manager.check_sync_status().await;
+            assert!(manager.is_admitted(0), "pass {pass} is below the limit");
+        }
+        assert_eq!(revocations(), before);
+        manager.check_sync_status().await;
+        assert!(!manager.is_admitted(0), "the pass at the limit revokes");
+        assert_eq!(revocations(), before + 1);
+        assert!(logs_contain("no evidence for consecutive passes; node revoked"));
+        assert!(logs_contain("no admitted beacon node; duties halted"));
+
+        manager.check_sync_status().await;
+        assert!(!manager.is_admitted(0), "a further pass with no evidence keeps it revoked");
+        assert_eq!(revocations(), before + 1, "a node already revoked is not counted again");
+
+        swap_identity(&server, "12000", "0xabc", "0x00000000").await;
+        manager.check_sync_status().await;
+        assert!(manager.is_admitted(0), "a matching re-check admits the node again");
+        mount_transient_spec(&server, unavailable_spec()).await;
+        manager.check_sync_status().await;
+        assert!(manager.is_admitted(0), "the match set the count to zero");
+    }
+
+    #[tokio::test]
+    async fn transient_limit_applies_to_the_proposer_pool() {
+        let server = wiremock::MockServer::start().await;
+        let main = boot_matching(std::slice::from_ref(&server)).await;
+        let identity = main.agreed_chain_identity().await.expect("identity");
+        let proposer = BnManager::new(BnManagerConfig::new(vec![server.uri()]))
+            .expect("proposer")
+            .with_metric_pool(crate::metrics::METRIC_POOL_PROPOSER);
+        assert_eq!(proposer.admit_against_identity(identity).await, 1);
+        let label = crate::metrics::endpoint_label(&server.uri());
+        let counter = crate::metrics::RVC_BN_TRANSIENT_REVOCATIONS_TOTAL
+            .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_PROPOSER]);
+        let before = counter.get();
+        mount_transient_spec(&server, unavailable_spec()).await;
+        for _ in 0..TRANSIENT_RECHECK_REVOKE_PASSES {
+            proposer.check_sync_status().await;
+        }
+        assert!(!proposer.is_admitted(0));
+        assert_eq!(counter.get(), before + 1);
     }
 
     #[tokio::test]
@@ -14585,6 +14782,243 @@ mod tests {
         assert!(!manager.is_admitted(0));
         assert!(logs_contain("field=fork schedule") || logs_contain("field=\"fork schedule\""));
         assert!(logs_contain("restart rvc to load the new fork schedule"));
+        assert!(logs_contain("with a new fork in [fork_schedule]"));
+    }
+
+    /// Mainnet test spec with `GLOAS_FORK_EPOCH` and `GLOAS_FORK_VERSION` set.
+    fn identity_spec_with_gloas(epoch: &str, version: &str) -> String {
+        let mut data = crate::mock::mainnet_fork_spec();
+        data.insert("SLOT_DURATION_MS".to_string(), serde_json::json!("12000"));
+        data.insert("SLOTS_PER_EPOCH".to_string(), serde_json::json!("32"));
+        data.insert("GLOAS_FORK_EPOCH".to_string(), serde_json::json!(epoch));
+        data.insert("GLOAS_FORK_VERSION".to_string(), serde_json::json!(version));
+        serde_json::json!({ "data": data }).to_string()
+    }
+
+    /// Far after the wall clock on the mainnet genesis of the test spec.
+    const FUTURE_GLOAS_EPOCH: u64 = 10_000_000;
+
+    fn local_gloas_at(epoch: u64) -> ForkSchedule {
+        let mut schedule = crate::mock::mainnet_fork_schedule();
+        schedule.gloas_fork_epoch = epoch;
+        schedule.gloas_fork_version = [0x07, 0x00, 0x00, 0x00];
+        schedule
+    }
+
+    async fn mount_gloas(server: &wiremock::MockServer, epoch: &str, version: &str) {
+        server.reset().await;
+        mount_identity(
+            server,
+            &identity_spec_with_gloas(epoch, version),
+            &identity_genesis("1606824023", "0xabc", "0x00000000"),
+        )
+        .await;
+    }
+
+    /// #1099 option C: rvc booted before the nodes scheduled Gloas, with the
+    /// pair in `[fork_schedule]`. A node keeps its admission when it does not
+    /// schedule Gloas yet, and when it schedules the same pair.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn local_future_fork_keeps_only_nodes_with_its_pair_at_runtime() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        assert!(manager.accept_local_fork_schedule(local_gloas_at(FUTURE_GLOAS_EPOCH)).await);
+        let epoch = FUTURE_GLOAS_EPOCH.to_string();
+
+        manager.check_sync_status().await;
+        assert!(manager.is_admitted(0), "no Gloas yet, before the fork");
+        mount_gloas(&server, &epoch, "0x07000000").await;
+        manager.check_sync_status().await;
+        assert!(manager.is_admitted(0), "the same Gloas pair as [fork_schedule]");
+
+        mount_gloas(&server, &epoch, "0x07000001").await;
+        manager.check_sync_status().await;
+        assert!(!manager.is_admitted(0), "another Gloas version");
+        assert!(logs_contain("with a new fork in [fork_schedule]"));
+        mount_gloas(&server, &epoch, "0x07000000").await;
+        manager.check_sync_status().await;
+        assert!(manager.is_admitted(0), "the same pair admits the node again");
+
+        mount_gloas(&server, &(FUTURE_GLOAS_EPOCH + 1).to_string(), "0x07000000").await;
+        manager.check_sync_status().await;
+        assert!(!manager.is_admitted(0), "another Gloas epoch");
+    }
+
+    /// From the first epoch of the local fork, a node without it is on the
+    /// old chain.
+    #[tokio::test]
+    async fn node_without_the_local_fork_is_revoked_after_its_activation() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        let past = identity.current_epoch() - 1;
+        assert!(manager.accept_local_fork_schedule(local_gloas_at(past)).await);
+        manager.check_sync_status().await;
+        assert!(!manager.is_admitted(0));
+    }
+
+    /// #1099 review: the once-per-epoch re-check is not aligned to the epoch.
+    /// A node without the local fork is revoked at the first slot of the
+    /// fork, before any later re-check. A node with the fork stays admitted,
+    /// and a re-check after the fork start does not admit the first node
+    /// again, also with a wall clock before the fork.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn node_without_the_local_fork_is_revoked_at_the_fork_start() {
+        let servers = [wiremock::MockServer::start().await, wiremock::MockServer::start().await];
+        let manager = boot_matching(&servers).await;
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        let fork_epoch = identity.current_epoch() + 2;
+        mount_gloas(&servers[1], &fork_epoch.to_string(), "0x07000000").await;
+        assert!(manager.accept_local_fork_schedule(local_gloas_at(fork_epoch)).await);
+
+        tokio::time::pause();
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let polled = manager.testing_sync_polled();
+        let monitor = manager.start_sync_monitor(Some(Duration::from_secs(3_840)), shutdown_rx);
+        let mut first_poll = std::pin::pin!(polled.notified());
+        let mut done = false;
+        assert!(poll_busy(&mut first_poll, &mut done, |done| done).await, "first re-check");
+        assert!(manager.is_admitted(0) && manager.is_admitted(1));
+
+        let now_ms =
+            u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis())
+                .expect("ms");
+        let to_fork = Duration::from_millis(identity.epoch_start_ms(fork_epoch) - now_ms);
+        tokio::time::advance(to_fork - Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(manager.is_admitted(0), "one second before the fork");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut idle = std::pin::pin!(std::future::pending::<()>());
+        let mut never = false;
+        let revoked = poll_busy(&mut idle, &mut never, |_| !manager.is_admitted(0)).await;
+        assert!(revoked, "revoked at the fork start, with no re-check of the monitor");
+        assert!(manager.is_admitted(1), "the node with the fork stays admitted");
+        assert!(logs_contain("did not schedule the fork that starts now; node revoked"));
+
+        let mut recheck = std::pin::pin!(manager.recheck_admission());
+        let mut finished = false;
+        assert!(poll_busy(&mut recheck, &mut finished, |done| done).await, "re-check ends");
+        assert!(!manager.is_admitted(0), "the wall clock before the fork does not admit it");
+        assert!(manager.is_admitted(1));
+
+        shutdown.send(true).expect("shutdown");
+        let mut stopped = std::pin::pin!(monitor);
+        let mut ended = false;
+        assert!(poll_busy(&mut stopped, &mut ended, |done| done).await, "monitor stops");
+    }
+
+    /// #1099 review 2: the first re-check can classify before the fork and
+    /// end after the fork start. The arm call that follows it sees no wait
+    /// left, and it still revokes the node without the fork at once.
+    #[tokio::test]
+    async fn node_without_the_local_fork_is_revoked_when_the_re_check_ends_at_the_fork_start() {
+        let servers = [wiremock::MockServer::start().await, wiremock::MockServer::start().await];
+        let manager = boot_matching(&servers).await;
+        let fork_epoch =
+            manager.agreed_chain_identity().await.expect("identity").current_epoch() + 1;
+        mount_gloas(&servers[1], &fork_epoch.to_string(), "0x07000000").await;
+        assert!(manager.accept_local_fork_schedule(local_gloas_at(fork_epoch)).await);
+        manager.recheck_admission().await;
+        assert!(manager.is_admitted(0) && manager.is_admitted(1), "before the fork");
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+
+        tokio::time::pause();
+        let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let watch = manager.admission_watch();
+        watch.arm_local_fork_revoke_at(&identity, identity.epoch_start_ms(fork_epoch), shutdown_rx);
+        assert_eq!(manager.recheck_evidence.armed_fork(), fork_epoch);
+        let mut idle = std::pin::pin!(std::future::pending::<()>());
+        let mut never = false;
+        let revoked = poll_busy(&mut idle, &mut never, |_| !manager.is_admitted(0)).await;
+        assert!(revoked, "revoked at once when the fork started during the re-check");
+        assert!(manager.is_admitted(1), "the node with the fork stays admitted");
+
+        let mut recheck = std::pin::pin!(manager.recheck_admission());
+        let mut finished = false;
+        assert!(poll_busy(&mut recheck, &mut finished, |done| done).await, "re-check ends");
+        assert!(!manager.is_admitted(0), "the floor holds after the fork start");
+    }
+
+    /// #1099 review 2: a fork past [`FORK_REVOKE_ARM_WINDOW`] gets no task.
+    /// The deadline would overflow `Instant`, or the tokio timer would cut
+    /// the wait (about 2.2 years) and revoke years early. A fork within the
+    /// window gets its task.
+    #[tokio::test]
+    async fn a_local_fork_past_the_arm_window_starts_no_revoke_task() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        let current = manager.agreed_chain_identity().await.expect("identity").current_epoch();
+        let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let watch = manager.admission_watch();
+        let three_years = current + 250_000;
+        for fork_epoch in [three_years, 100_000_000, Epoch::MAX - 1] {
+            assert!(manager.accept_local_fork_schedule(local_gloas_at(fork_epoch)).await);
+            let identity = manager.agreed_chain_identity().await.expect("identity");
+            watch.arm_local_fork_revoke(&identity, shutdown_rx.clone());
+            assert_eq!(manager.recheck_evidence.armed_fork(), Epoch::MAX, "epoch {fork_epoch}");
+        }
+        assert!(manager.is_admitted(0));
+
+        assert!(manager.accept_local_fork_schedule(local_gloas_at(current + 2)).await);
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        watch.arm_local_fork_revoke(&identity, shutdown_rx);
+        assert_eq!(manager.recheck_evidence.armed_fork(), current + 2, "within the window");
+    }
+
+    /// #1099 review: an admission outside the re-check also sets the count
+    /// of passes with no evidence to zero.
+    #[tokio::test]
+    async fn admit_skipped_beacon_sets_the_transient_count_to_zero() {
+        let server = wiremock::MockServer::start().await;
+        let manager = transient_boot(&server).await;
+        mount_transient_spec(&server, unavailable_spec()).await;
+        for _ in 1..TRANSIENT_RECHECK_REVOKE_PASSES {
+            manager.check_sync_status().await;
+        }
+        assert!(manager.is_admitted(0));
+        swap_identity(&server, "12000", "0xabc", "0x00000000").await;
+        manager.admit_skipped_beacon(0).await.expect("matching identity");
+        mount_transient_spec(&server, unavailable_spec()).await;
+        manager.check_sync_status().await;
+        assert!(manager.is_admitted(0), "one pass with no evidence after a match");
+    }
+
+    #[tokio::test]
+    async fn accept_local_fork_schedule_needs_a_chain_identity() {
+        let manager = BnManager::new(BnManagerConfig::new(vec!["http://127.0.0.1:1".to_string()]))
+            .expect("manager");
+        assert!(!manager.accept_local_fork_schedule(local_gloas_at(FUTURE_GLOAS_EPOCH)).await);
+        assert!(manager.agreed_chain_identity().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn accepting_the_boot_schedule_keeps_no_local_schedule() {
+        let server = wiremock::MockServer::start().await;
+        let manager = boot_matching(std::slice::from_ref(&server)).await;
+        assert!(manager.accept_local_fork_schedule(local_gloas_at(FUTURE_GLOAS_EPOCH)).await);
+        assert!(manager.accept_local_fork_schedule(crate::mock::mainnet_fork_schedule()).await);
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(identity.local_fork_schedule, None);
+    }
+
+    /// The proposer pool admits against the identity of the main pool, so it
+    /// takes the local fork too.
+    #[tokio::test]
+    async fn proposer_pool_admits_the_local_fork_pair_of_the_main_pool() {
+        let main_node = wiremock::MockServer::start().await;
+        let main = boot_matching(std::slice::from_ref(&main_node)).await;
+        assert!(main.accept_local_fork_schedule(local_gloas_at(FUTURE_GLOAS_EPOCH)).await);
+        let proposer_node = wiremock::MockServer::start().await;
+        mount_gloas(&proposer_node, &FUTURE_GLOAS_EPOCH.to_string(), "0x07000000").await;
+        let proposer =
+            BnManager::new(BnManagerConfig::new(vec![proposer_node.uri()])).expect("proposer");
+        let identity = main.agreed_chain_identity().await.expect("identity");
+        assert_eq!(proposer.admit_against_identity(identity).await, 1);
     }
 
     #[tokio::test]
@@ -14905,6 +15339,7 @@ mod tests {
             genesis_validators_root: "0xabc".to_string(),
             genesis_fork_version: "0x00000000".to_string(),
             fork_schedule: crate::mock::mainnet_fork_schedule(),
+            local_fork_schedule: None,
         };
         let cases = [
             (

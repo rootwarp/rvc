@@ -67,16 +67,20 @@ rvc start [OPTIONS]
 
 If every configured beacon node disagrees with the chain identity agreed at
 startup — genesis validators root, genesis time, genesis fork version, slot
-duration, or slots per epoch — duties stop and the process stays up. The log
-line is `no admitted beacon node; duties halted`. A timeout or an HTTP 5xx
-does not revoke a node. Duties resume when a node matches that identity again.
+duration, slots per epoch, or fork schedule — duties stop and the process
+stays up. The log line is `no admitted beacon node; duties halted`. One
+timeout or HTTP 5xx does not revoke a node. The third consecutive re-check
+pass (one each epoch) with no evidence revokes it, logs `beacon node identity
+re-check had no evidence for consecutive passes; node revoked`, and adds one
+to `rvc_bn_transient_revocations_total`. Duties resume when a node matches
+that identity again. For a new fork that a node schedules, see
+[gloas-upgrade.md](gloas-upgrade.md).
 
 rvc reads the spec and genesis of each node again once per epoch. When such a
 pass has no identity evidence (a timeout, a connect error, an HTTP error, or a
 body that does not parse), `rvc_bn_identity_unverified_passes{endpoint,pool}`
-increases by one. After 3 such passes in sequence, rvc logs one warning:
-`beacon node identity not verified for consecutive re-check passes`. A pass
-that matches, or that finds a mismatch, sets the gauge to 0.
+increases by one. The third such pass in sequence revokes the node, as above.
+A pass or a probe that matches, or that finds a mismatch, sets the gauge to 0.
 
 A link loss is a failed connect to a node, or an event stream that broke with a
 transport error. After a link loss, the node may have restarted on another
@@ -99,7 +103,8 @@ block production uses the main pool`. A later parsed mismatch revokes the
 node, including the last one, and proposals use the main pool. A monitor
 pass that finds no admitted proposer node logs that same sentence, and does
 not log `no admitted beacon node; duties halted`. A timeout or an HTTP 5xx
-leaves admission unchanged when neither response parses a disagreement. A
+leaves admission unchanged when neither response parses a disagreement, until
+the third consecutive re-check pass with no evidence revokes the node. A
 revoked node is still probed and is admitted again when it matches. Block
 duties fail closed when the main pool has no admitted node, even if a
 proposer node is admitted. When a proposer pool is configured, the block

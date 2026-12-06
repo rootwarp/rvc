@@ -43,7 +43,8 @@ const BAN_LIST: &[&str] = &["tokio::spawn", "tokio::task::spawn"];
 
 /// Production `crates/bn-manager` spawns classified by a preceding `// detached:` comment.
 /// Shrinking this means a spawn was removed. Growing it means a new raw spawn landed.
-const DETACHED_BN_SPAWNS: usize = 6;
+/// #1099 adds the one-shot fork-start revoke (`AdmissionWatch::arm_local_fork_revoke_at`).
+const DETACHED_BN_SPAWNS: usize = 7;
 
 /// Nesting limit for braces, items, and header parentheses, brackets, and angles.
 /// Past this the file is one untrusted hit.
@@ -1254,8 +1255,8 @@ fn no_raw_spawns_outside_executor_and_allowlist() {
         detached, DETACHED_BN_SPAWNS,
         "expected {DETACHED_BN_SPAWNS} bn-manager spawns classified by a preceding // detached: \
          comment (fan_out wait_for_complete_detached, spawn_detached, health_sender; \
-         manager start_sse; sse subscribe_events_admitted_inner; sync_status \
-         start_sync_monitor_publishing)"
+         manager start_sse, arm_local_fork_revoke_at; sse subscribe_events_admitted_inner; \
+         sync_status start_sync_monitor_publishing)"
     );
 
     // Stale allow-list rows (site migrated or line moved) fail deliberately.

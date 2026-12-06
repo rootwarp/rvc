@@ -942,8 +942,32 @@ The Keymanager API lists a key that the refresh loads with `readonly: true`, as 
 
 Before this change, rvc read the spec and genesis of each admitted beacon node only once per epoch (#753). A node that restarted on another chain could serve duties and events until the next epoch re-check. A node whose identity reads failed stayed admitted with no signal except one log line per pass.
 
-New gauge `rvc_bn_identity_unverified_passes{endpoint,pool}`: the number of re-check passes in sequence that gave no identity evidence for that node. At 3, rvc logs one warning: `beacon node identity not verified for consecutive re-check passes; admission unchanged; check that the node still follows this chain`. A pass or a probe that matches, or that finds a mismatch, sets the gauge to 0.
+New gauge `rvc_bn_identity_unverified_passes{endpoint,pool}`: the number of re-check passes in sequence that gave no identity evidence for that node. The third pass revokes the node (#1099, below in this file). A pass or a probe that matches, or that finds a mismatch, sets the gauge to 0.
 
 A link loss is a request attempt that could not connect to the node or could not send, or an event stream that broke with a transport error. rvc now gives such a node no duty and does not open its event stream until it reads the spec and genesis of the node again. The sync monitor starts this read less than one second after the loss. Each read has a 5 s limit. A match lets the node serve again. A mismatch revokes the node, as the epoch re-check does. The probe also sets `rvc_bn_admitted` of the probed node at once, and when it revokes the last admitted node it logs `no admitted beacon node; duties halted` at once. A read with no evidence keeps the node out of duties, does not revoke it, and does not count as a re-check pass; rvc tries again after 1 s, then 2 s, 4 s, 8 s and 16 s. An event stream that is open stays open when a different connection to the same node has a link loss. When every node is held out, a duty fails with `NoEligibleBn` until a probe matches. An event stream that the node ends itself is not a link loss: the node keeps serving duties, and rvc probes its identity in the same way. A mismatch revokes it.
 
 When no node is admitted, rvc still halts duties and stays up (`no admitted beacon node; duties halted`). It does not exit. A node that matches again is admitted on the next pass.
+
+## Beacon nodes: a new Gloas fork that agrees with `[fork_schedule]`, and a limit for re-checks with no evidence
+
+**Gloas before the beacon nodes upgrade (#1099).** Before this change, rvc refused to start when `[fork_schedule]` scheduled Gloas and the beacon nodes did not. A running rvc revoked each beacon node that started to schedule Gloas, so duties stopped when all the nodes got the upgrade. The operator had to upgrade all the nodes, set `[fork_schedule]` and restart rvc.
+
+Now rvc starts when only `[fork_schedule]` schedules Gloas, if the Gloas epoch is after the current epoch. rvc signs with the Gloas epoch and version of `[fork_schedule]`. The log line `beacon nodes do not schedule Gloas yet; using [fork_schedule]` shows this. At each re-check:
+
+- A node that schedules the same Gloas epoch and version stays admitted.
+- A node that schedules a different Gloas epoch or version is revoked, as before.
+- A node that does not schedule Gloas yet stays admitted until the Gloas epoch. It is revoked at the first slot of the Gloas epoch, with the log line `beacon node did not schedule the fork that starts now; node revoked`. The once-per-epoch re-check is not aligned to the epoch, so rvc does not wait for it. A node that got the upgrade after its last re-check is admitted again by the re-check that runs at that slot.
+
+The proposer pool uses the same rule. A new fork that does not agree with `[fork_schedule]` still revokes the node, and the log line now tells the operator to put the new fork in `[fork_schedule]` and restart rvc. For a node that has already passed the Gloas epoch without Gloas, startup fails as before. Startup also fails when the Gloas epoch of `[fork_schedule]` is before the `FULU_FORK_EPOCH` of the beacon nodes, or when they do not schedule Fulu.
+
+**Operators on Hoodi:** Gloas is at epoch 143616 (2026-12-15 19:12:24 UTC). Set this table and restart rvc before or after you upgrade the beacon nodes:
+
+```toml
+[fork_schedule]
+gloas_fork_epoch = 143616
+gloas_fork_version = "0x80000910"
+```
+
+Startup still fails when the beacon nodes disagree with each other at boot, for example when only some of them have the upgrade. Do not restart rvc during the upgrade of the beacon nodes.
+
+**Re-checks with no evidence (SEC-005).** Before this change, a beacon node kept its admission for an unlimited time while each re-check of its spec and genesis gave no evidence (a timeout, an HTTP error, or a value that does not parse). Now the third consecutive re-check pass with no evidence revokes the node. An admission of the node outside the re-check also sets the count to zero. The re-check runs one time each epoch, thus this takes about 3 epochs. The log line is `beacon node identity re-check had no evidence for consecutive passes; node revoked`, and the new counter `rvc_bn_transient_revocations_total` (labels `endpoint` and `pool`) adds one. A pass with evidence sets the count to zero. A revoked node is admitted again at the first re-check that matches. When all the nodes of the main pool are revoked, duties stop, and they start again at the first matching re-check.

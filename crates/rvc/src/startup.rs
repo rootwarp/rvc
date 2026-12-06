@@ -104,6 +104,12 @@ pub enum StartupError {
     #[error(transparent)]
     ForkScheduleMismatch(Box<GloasForkScheduleMismatch>),
 
+    #[error(
+        "[fork_schedule] gloas_fork_epoch {gloas_epoch} is before the FULU_FORK_EPOCH \
+         {fulu_epoch} of /eth/v1/config/spec"
+    )]
+    GloasBeforeFulu { gloas_epoch: u64, fulu_epoch: u64 },
+
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
 
@@ -284,18 +290,23 @@ pub fn apply_builder_settings(
     Ok(())
 }
 
-/// Reconcile the local `[fork_schedule]` Gloas pair against the BN spec-derived schedule.
+/// Reconcile the local `[fork_schedule]` Gloas pair against the BN spec-derived schedule,
+/// and return the schedule that rvc signs with.
 ///
-/// Both unscheduled (unset or `u64::MAX` / `[0xFF; 4]`) → start. Either scheduled → both
-/// sources must supply equal epoch and version. Not opt-outable via `allow_unsupported_fork`.
+/// Both unscheduled (unset or `u64::MAX` / `[0xFF; 4]`) → start. BN scheduled → both
+/// sources must supply equal epoch and version. Only the local pair scheduled, with an
+/// epoch after `current_epoch` and at or after the BN Fulu epoch → start with the local
+/// pair: the beacon nodes did not get the upgrade yet. Not opt-outable via
+/// `allow_unsupported_fork`.
 pub fn reconcile_gloas_fork_schedule(
     local: &ForkScheduleConfig,
     bn: &ForkSchedule,
-) -> Result<(), StartupError> {
+    current_epoch: u64,
+) -> Result<ForkSchedule, StartupError> {
     let local_scheduled = local.gloas_fork_epoch.is_some_and(epoch_is_scheduled);
     let bn_scheduled = epoch_is_scheduled(bn.gloas_fork_epoch);
     if !local_scheduled && !bn_scheduled {
-        return Ok(());
+        return Ok(bn.clone());
     }
 
     let local_epoch = local.gloas_fork_epoch.filter(|&epoch| epoch_is_scheduled(epoch));
@@ -312,7 +323,30 @@ pub fn reconcile_gloas_fork_schedule(
         (Some(le), Some(be), Some(lv), Some(bv)) if le == be && lv == bv
     );
     if agreed {
-        return Ok(());
+        return Ok(bn.clone());
+    }
+    if let (Some(epoch), None, Some(version)) = (local_epoch, bn_epoch, local_version) {
+        if epoch < bn.fulu_fork_epoch {
+            return Err(StartupError::GloasBeforeFulu {
+                gloas_epoch: epoch,
+                fulu_epoch: bn.fulu_fork_epoch,
+            });
+        }
+        if current_epoch < epoch {
+            info!(
+                gloas_epoch = epoch,
+                gloas_version = %render_version_bytes(version),
+                current_epoch,
+                "beacon nodes do not schedule Gloas yet; using [fork_schedule]; a node that \
+                 schedules another Gloas pair is revoked, and a node without Gloas is revoked \
+                 from the Gloas epoch"
+            );
+            return Ok(ForkSchedule {
+                gloas_fork_epoch: epoch,
+                gloas_fork_version: version,
+                ..bn.clone()
+            });
+        }
     }
 
     Err(StartupError::ForkScheduleMismatch(Box::new(GloasForkScheduleMismatch {
@@ -1181,6 +1215,14 @@ builder_boost_factor = 80
         spec
     }
 
+    /// [`spec_without_gloas`] with Fulu at epoch 500000, before each Gloas
+    /// epoch of these tests.
+    fn spec_with_fulu() -> HashMap<String, serde_json::Value> {
+        let mut spec = spec_without_gloas();
+        spec.insert("FULU_FORK_EPOCH".into(), json!("500000"));
+        spec
+    }
+
     fn spec_with_gloas(epoch: &str, version: &str) -> HashMap<String, serde_json::Value> {
         let mut spec = spec_without_gloas();
         spec.insert("GLOAS_FORK_EPOCH".into(), json!(epoch));
@@ -1195,8 +1237,13 @@ builder_boost_factor = 80
         }
     }
 
+    /// An epoch before every fork epoch of these tests.
+    const BOOT_EPOCH: u64 = 1_000;
+
     fn mismatch_msg(local: &ForkScheduleConfig, bn: &ForkSchedule) -> String {
-        reconcile_gloas_fork_schedule(local, bn).expect_err("expected mismatch").to_string()
+        reconcile_gloas_fork_schedule(local, bn, BOOT_EPOCH)
+            .expect_err("expected mismatch")
+            .to_string()
     }
 
     #[tokio::test]
@@ -1208,7 +1255,8 @@ builder_boost_factor = 80
             move || Ok(schedule.clone())
         });
         let fetched = beacon.get_fork_schedule().await.unwrap();
-        reconcile_gloas_fork_schedule(&ForkScheduleConfig::default(), &fetched).unwrap();
+        reconcile_gloas_fork_schedule(&ForkScheduleConfig::default(), &fetched, BOOT_EPOCH)
+            .unwrap();
         assert_eq!(fetched.gloas_fork_epoch, u64::MAX);
         assert_eq!(fetched.gloas_fork_version, [0xFF; 4]);
     }
@@ -1217,7 +1265,7 @@ builder_boost_factor = 80
     fn test_gloas_explicit_sentinel_epoch_matches_unset() {
         let bn = parse_fork_schedule(&spec_without_gloas()).unwrap();
         let local = local_gloas(Some(18_446_744_073_709_551_615), None);
-        reconcile_gloas_fork_schedule(&local, &bn).unwrap();
+        reconcile_gloas_fork_schedule(&local, &bn, BOOT_EPOCH).unwrap();
         assert_eq!(bn.gloas_fork_epoch, u64::MAX);
     }
 
@@ -1227,7 +1275,7 @@ builder_boost_factor = 80
         spec.insert("FULU_FORK_EPOCH".into(), json!("500000"));
         let bn = parse_fork_schedule(&spec).unwrap();
         let local = local_gloas(Some(600_000), Some("0X07000000"));
-        reconcile_gloas_fork_schedule(&local, &bn).unwrap();
+        reconcile_gloas_fork_schedule(&local, &bn, BOOT_EPOCH).unwrap();
         assert_eq!(ForkName::from_epoch(600_000, &bn), ForkName::Gloas);
         assert_eq!(ForkName::from_epoch(599_999, &bn), ForkName::Fulu);
     }
@@ -1243,11 +1291,66 @@ builder_boost_factor = 80
         assert!(msg.contains("unset"), "{msg}");
     }
 
+    /// #1099: the operator sets `[fork_schedule]` before the beacon nodes get
+    /// the upgrade. rvc signs with the local pair.
     #[test]
-    fn test_gloas_local_only_scheduled_fails() {
-        let bn = parse_fork_schedule(&spec_without_gloas()).unwrap();
+    fn test_gloas_local_only_scheduled_in_the_future_starts_with_the_local_pair() {
+        let bn = parse_fork_schedule(&spec_with_fulu()).unwrap();
         let local = local_gloas(Some(600_000), Some("0x07000000"));
-        let msg = mismatch_msg(&local, &bn);
+        for current_epoch in [0, 599_999] {
+            let schedule = reconcile_gloas_fork_schedule(&local, &bn, current_epoch).unwrap();
+            assert_eq!(schedule.gloas_fork_epoch, 600_000);
+            assert_eq!(schedule.gloas_fork_version, [0x07, 0, 0, 0]);
+            assert_eq!(
+                ForkSchedule {
+                    gloas_fork_epoch: u64::MAX,
+                    gloas_fork_version: [0xFF; 4],
+                    ..schedule
+                },
+                bn,
+                "only Gloas comes from the local config"
+            );
+        }
+    }
+
+    /// Hoodi: `GLOAS_FORK_EPOCH: 143616`, `GLOAS_FORK_VERSION: 0x80000910`
+    /// (eth-clients/hoodi `metadata/config.yaml`).
+    #[test]
+    fn test_gloas_hoodi_pair_before_the_beacon_nodes_upgrade() {
+        let preset = eth_types::NetworkPreset::HOODI;
+        let mut spec = HashMap::new();
+        spec.insert("GENESIS_FORK_VERSION".to_string(), json!(preset.genesis_fork_version_hex()));
+        // Each fork after Phase0 has an epoch key and a version key.
+        for (fork, epoch, version) in preset.forks().into_iter().skip(1) {
+            let name = fork.as_ref().to_ascii_uppercase();
+            spec.insert(format!("{name}_FORK_EPOCH"), json!(epoch.to_string()));
+            spec.insert(
+                format!("{name}_FORK_VERSION"),
+                json!(format!("0x{}", hex::encode(version))),
+            );
+        }
+        let bn = parse_fork_schedule(&spec).unwrap();
+        let local = local_gloas(Some(143_616), Some("0x80000910"));
+        let schedule = reconcile_gloas_fork_schedule(&local, &bn, 143_615).unwrap();
+        assert_eq!(ForkName::from_epoch(143_615, &schedule), ForkName::Fulu);
+        assert_eq!(ForkName::from_epoch(143_616, &schedule), ForkName::Gloas);
+        assert_eq!(schedule.gloas_fork_version, [0x80, 0x00, 0x09, 0x10]);
+        let msg = reconcile_gloas_fork_schedule(&local, &bn, 143_616)
+            .expect_err("the beacon nodes missed the fork")
+            .to_string();
+        assert!(msg.contains("143616") && msg.contains("0x80000910"), "{msg}");
+    }
+
+    #[test]
+    fn test_gloas_local_only_scheduled_at_or_after_its_epoch_fails() {
+        let bn = parse_fork_schedule(&spec_with_fulu()).unwrap();
+        let local = local_gloas(Some(600_000), Some("0x07000000"));
+        for current_epoch in [600_000, 600_001] {
+            reconcile_gloas_fork_schedule(&local, &bn, current_epoch).expect_err("fork passed");
+        }
+        let msg = reconcile_gloas_fork_schedule(&local, &bn, 600_000)
+            .expect_err("expected mismatch")
+            .to_string();
         assert!(msg.contains("rvc-config"), "{msg}");
         assert!(msg.contains("/eth/v1/config/spec"), "{msg}");
         assert!(msg.contains("600000"), "{msg}");
@@ -1263,6 +1366,44 @@ builder_boost_factor = 80
         assert!(msg.contains("/eth/v1/config/spec"), "{msg}");
         assert!(msg.contains("0x07000000"), "{msg}");
         assert!(msg.contains("0x08000000"), "{msg}");
+    }
+
+    /// #1099 review: Gloas cannot start before Fulu. An unscheduled BN Fulu
+    /// (`u64::MAX`) is after each Gloas epoch.
+    #[test]
+    fn test_gloas_local_only_before_the_bn_fulu_epoch_fails() {
+        let mut spec = spec_without_gloas();
+        spec.insert("FULU_FORK_EPOCH".into(), json!("500000"));
+        let bn = parse_fork_schedule(&spec).unwrap();
+        let early = local_gloas(Some(499_999), Some("0x07000000"));
+        let err = reconcile_gloas_fork_schedule(&early, &bn, BOOT_EPOCH).expect_err("before Fulu");
+        assert!(
+            matches!(
+                err,
+                StartupError::GloasBeforeFulu { gloas_epoch: 499_999, fulu_epoch: 500_000 }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("FULU_FORK_EPOCH 500000"), "{err}");
+        let same = local_gloas(Some(500_000), Some("0x07000000"));
+        let schedule = reconcile_gloas_fork_schedule(&same, &bn, BOOT_EPOCH).expect("same epoch");
+        assert_eq!(schedule.gloas_fork_epoch, 500_000);
+
+        let unscheduled_fulu = parse_fork_schedule(&spec_without_gloas()).unwrap();
+        assert_eq!(unscheduled_fulu.fulu_fork_epoch, u64::MAX);
+        let local = local_gloas(Some(600_000), Some("0x07000000"));
+        let err = reconcile_gloas_fork_schedule(&local, &unscheduled_fulu, BOOT_EPOCH)
+            .expect_err("Fulu unscheduled");
+        assert!(matches!(err, StartupError::GloasBeforeFulu { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_gloas_local_only_scheduled_without_a_version_fails() {
+        let bn = parse_fork_schedule(&spec_without_gloas()).unwrap();
+        for version in [None, Some("0xffffffff"), Some("not hex")] {
+            let local = local_gloas(Some(600_000), version);
+            reconcile_gloas_fork_schedule(&local, &bn, BOOT_EPOCH).expect_err("no local version");
+        }
     }
 
     #[test]
@@ -1298,7 +1439,7 @@ builder_boost_factor = 80
     #[test]
     fn test_gloas_mismatch_names_sources_and_values() {
         let bn = parse_fork_schedule(&spec_with_gloas("600000", "0x07000000")).unwrap();
-        let err = reconcile_gloas_fork_schedule(&ForkScheduleConfig::default(), &bn)
+        let err = reconcile_gloas_fork_schedule(&ForkScheduleConfig::default(), &bn, BOOT_EPOCH)
             .expect_err("BN-only scheduled");
         assert_eq!(err.exit_code(), 1);
         let msg = err.to_string();

@@ -7,8 +7,9 @@ Linked from [running-guide.md](running-guide.md) (Configuration File). Dispatch
 sites and the add-a-fork checklist live in [forks.md](forks.md). The class
 inventory is [gloas-fork-hazard-audit.md](gloas-fork-hazard-audit.md).
 
-No fork date is named here. Read `GLOAS_FORK_EPOCH` and every `*_DUE_BPS*` from
-the network's own config at run time.
+The only fork date here is the Gloas fork of Hoodi ([Hoodi](#hoodi)). For each
+other network, read `GLOAS_FORK_EPOCH` and every `*_DUE_BPS*` from the
+network's own config at run time.
 
 ---
 
@@ -31,27 +32,73 @@ The BN half is `/eth/v1/config/spec` keys `GLOAS_FORK_EPOCH` /
 `GLOAS_FORK_VERSION` is a parse error. A present but malformed value is a parse
 error that names that key.
 
-rvc loads the BN fork schedule one time, at boot. When the BNs start to
-schedule Gloas, a running rvc revokes them. Upgrade all the BNs, set this
-table, and then restart rvc.
+rvc loads the fork schedule one time, at boot. Set this table before the
+Gloas epoch. You can set it before or after the BNs get the upgrade.
 
 Startup reconciles the two sources (`crates/rvc/src/startup.rs`
 `reconcile_gloas_fork_schedule`, applied from `crates/rvc/src/bootstrap/services.rs`):
 
 - both unscheduled → start
-- either scheduled → both sources must supply the same epoch **and** version
+- BN scheduled → both sources must supply the same epoch **and** version
+- only the table scheduled, with an epoch after the current epoch → start, and
+  sign with the pair of the table. The log line is `beacon nodes do not
+  schedule Gloas yet; using [fork_schedule]`.
+- only the table scheduled, at or after its epoch → mismatch: the BNs missed
+  the fork
 - mismatch names `rvc-config` and `/eth/v1/config/spec` plus both epoch and
   version values
 - not opt-outable via `--allow-unsupported-fork`
 
-On a Gloas-scheduled network, set the local pair to the same values the BN
-advertises. Leaving the table unset while the BN has a real epoch is a
-fail-closed mismatch.
+Leaving the table unset while the BN has a real epoch is a fail-closed
+mismatch. A Gloas epoch before the Fulu epoch of the BN, or with Fulu
+unscheduled, also fails startup.
+
+The shape of the table, with placeholder values. Do not copy these numbers.
+Use the values of your network (for Hoodi, see [Hoodi](#hoodi)):
 
 ```toml
 [fork_schedule]
 gloas_fork_epoch = 600000
 gloas_fork_version = "0x07000000"
+```
+
+### Beacon nodes that get the upgrade while rvc runs
+
+The admission re-check (one time each epoch, main and proposer pools) compares
+each BN with the schedule of rvc (`classify_identity`,
+`crates/bn-manager/src/admission.rs`):
+
+| The BN schedules | Before the Gloas epoch | From the Gloas epoch |
+|------------------|------------------------|----------------------|
+| The same Gloas epoch and version as the table | admitted | admitted |
+| No Gloas | admitted | revoked |
+| Another Gloas epoch or version | revoked | revoked |
+
+A BN without Gloas is revoked at the first slot of the Gloas epoch, also when
+the last re-check was before it. A task starts at the first re-check in the last
+day before the Gloas epoch. At that slot (at once when the slot already
+started during the re-check) it revokes each BN whose last re-check did not show the
+Gloas pair, logs `beacon node did not schedule the fork that starts now; node
+revoked`, and runs one re-check. From then on, a BN without Gloas cannot be
+admitted again, also when the local clock is late.
+
+Without the table, a BN that starts to schedule a fork is revoked, as before.
+The log line tells you to put the new fork in `[fork_schedule]` and to restart
+rvc. A revoked BN is admitted again at the first re-check that matches.
+
+Startup needs the BNs to agree with each other. If only some BNs have the
+upgrade, startup fails with `beacon nodes disagree on the fork schedule`. Do
+not restart rvc in that window.
+
+### Hoodi
+
+Gloas on Hoodi is at epoch 143616 (2026-12-15 19:12:24 UTC), version
+`0x80000910` (eth-clients/hoodi `metadata/config.yaml`):
+
+```toml
+[fork_schedule]
+gloas_fork_epoch = 143616
+gloas_fork_version = "0x80000910"
 ```
 
 ### `[timing]` — six Gloas `*_DUE_BPS*` keys
@@ -130,7 +177,8 @@ to agree. Use rvc's must-agree rule for the validator client, and see
 
 The presets (`mainnet`, `hoodi`, `holesky`, `sepolia`) hold the forks up to
 Fulu. They do not hold Gloas. If a preset network schedules Gloas, set
-`[fork_schedule]` as above. A Glamsterdam / Gloas devnet is
+`[fork_schedule]` as above. A BN that changes a fork of the preset is
+revoked. A Glamsterdam / Gloas devnet is
 `network = "custom"` plus genesis overrides.
 
 `scripts/devnet_preflight.py` emits the genesis fragment after it has

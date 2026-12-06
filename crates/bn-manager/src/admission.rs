@@ -1,15 +1,15 @@
 //! Chain-identity classification shared with the proposer pool (FU-A6).
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beacon::{
     hex_ids_equal, BeaconClient, BeaconError, ConfigSpecResponse, ForkScheduleAgreement,
     GenesisResponse,
 };
-use eth_types::ForkSchedule;
+use eth_types::{Epoch, ForkName, ForkSchedule};
 
 /// Boot-agreed chain identity. Re-admission compares against this value.
 ///
@@ -23,7 +23,61 @@ pub struct ChainIdentity {
     pub genesis_time: u64,
     pub genesis_validators_root: String,
     pub genesis_fork_version: String,
+    /// The fork schedule that the beacon nodes agreed at boot.
     pub fork_schedule: ForkSchedule,
+    /// The fork schedule that rvc signs with, when the local config schedules
+    /// a future fork that the beacon nodes did not schedule at boot. `None`
+    /// when rvc signs with [`Self::fork_schedule`].
+    ///
+    /// A node that schedules this fork matches only with the same epoch and
+    /// version. A node that does not schedule it yet matches
+    /// [`Self::fork_schedule`] only before the first epoch of the fork.
+    pub local_fork_schedule: Option<ForkSchedule>,
+}
+
+impl ChainIdentity {
+    /// The fork schedule that rvc signs with.
+    pub fn effective_fork_schedule(&self) -> &ForkSchedule {
+        self.local_fork_schedule.as_ref().unwrap_or(&self.fork_schedule)
+    }
+
+    /// The epoch at `unix_ms`. Before genesis, the epoch is `0`.
+    pub fn epoch_at(&self, unix_ms: u64) -> Epoch {
+        let epoch_ms = self.slot_duration_ms.saturating_mul(self.slots_per_epoch);
+        unix_ms
+            .saturating_sub(self.genesis_time.saturating_mul(1000))
+            .checked_div(epoch_ms)
+            .unwrap_or(Epoch::MAX)
+    }
+
+    /// The epoch of the wall clock.
+    pub fn current_epoch(&self) -> Epoch {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        self.epoch_at(u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// The Unix time in milliseconds at the start of `epoch`.
+    pub(crate) fn epoch_start_ms(&self, epoch: Epoch) -> u64 {
+        epoch
+            .saturating_mul(self.slots_per_epoch)
+            .saturating_mul(self.slot_duration_ms)
+            .saturating_add(self.genesis_time.saturating_mul(1000))
+    }
+
+    /// The first epoch of the earliest fork that only the local schedule has.
+    pub(crate) fn local_fork_activation(&self) -> Option<Epoch> {
+        let local = self.local_fork_schedule.as_ref()?;
+        let boot = &self.fork_schedule;
+        ForkName::ALL
+            .into_iter()
+            .filter(|fork| {
+                fork.activation_epoch(local) != fork.activation_epoch(boot)
+                    || fork.fork_version(local) != fork.fork_version(boot)
+            })
+            .map(|fork| fork.activation_epoch(local))
+            .filter(|&epoch| epoch != Epoch::MAX)
+            .min()
+    }
 }
 
 /// Result of comparing one node's spec and genesis to [`ChainIdentity`].
@@ -74,11 +128,25 @@ impl fmt::Display for IdentityField {
 /// The fork keys of the spec are compared one key at a time with
 /// [`beacon::compare_fork_schedule`]. A missing `FULU_FORK_EPOCH` or
 /// `GLOAS_FORK_EPOCH` reads as unscheduled. A scheduled epoch with no version
-/// key is not evidence.
+/// key is not evidence. [`ChainIdentity::local_fork_schedule`] gives the
+/// rule for a fork that the beacon nodes did not schedule at boot.
+///
+/// The epoch is the epoch of the wall clock. [`classify_identity_at`] takes
+/// the epoch as an argument.
 pub fn classify_identity(
     spec: &Result<ConfigSpecResponse, BeaconError>,
     genesis: &Result<GenesisResponse, BeaconError>,
     expected: &ChainIdentity,
+) -> IdentityClass {
+    classify_identity_at(spec, genesis, expected, expected.current_epoch())
+}
+
+/// [`classify_identity`] at `epoch`.
+pub fn classify_identity_at(
+    spec: &Result<ConfigSpecResponse, BeaconError>,
+    genesis: &Result<GenesisResponse, BeaconError>,
+    expected: &ChainIdentity,
+    epoch: Epoch,
 ) -> IdentityClass {
     let spec = spec.as_ref().ok().map(|spec| &spec.data);
     let genesis = genesis.as_ref().ok().map(|genesis| &genesis.data);
@@ -103,13 +171,7 @@ pub fn classify_identity(
         ),
         (
             IdentityField::ForkSchedule,
-            spec.and_then(|data| {
-                match beacon::compare_fork_schedule(data, &expected.fork_schedule) {
-                    ForkScheduleAgreement::Match => Some(true),
-                    ForkScheduleAgreement::Mismatch => Some(false),
-                    ForkScheduleAgreement::Incomplete => None,
-                }
-            }),
+            spec.and_then(|data| fork_schedule_agrees(data, expected, epoch)),
         ),
         (
             IdentityField::SlotDuration,
@@ -129,6 +191,124 @@ pub fn classify_identity(
         IdentityClass::Match
     } else {
         IdentityClass::Transient
+    }
+}
+
+/// A node agrees when its schedule is the schedule that rvc signs with. Before
+/// the first epoch of a local-only fork, the boot schedule of the beacon nodes
+/// also agrees: that node did not get the upgrade yet.
+fn fork_schedule_agrees(
+    spec: &std::collections::HashMap<String, serde_json::Value>,
+    expected: &ChainIdentity,
+    epoch: Epoch,
+) -> Option<bool> {
+    let upgraded = beacon::compare_fork_schedule(spec, expected.effective_fork_schedule());
+    let before_fork = expected.local_fork_activation().is_some_and(|fork| epoch < fork);
+    let not_upgraded =
+        before_fork.then(|| beacon::compare_fork_schedule(spec, &expected.fork_schedule));
+    match (upgraded, not_upgraded) {
+        (ForkScheduleAgreement::Match, _) | (_, Some(ForkScheduleAgreement::Match)) => Some(true),
+        (ForkScheduleAgreement::Mismatch, None | Some(ForkScheduleAgreement::Mismatch)) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// `true` when `spec` schedules each fork of the schedule that rvc signs
+/// with, with the same epoch and version.
+pub(crate) fn schedules_signing_forks(
+    spec: &Result<ConfigSpecResponse, BeaconError>,
+    identity: &ChainIdentity,
+) -> bool {
+    spec.as_ref().is_ok_and(|spec| {
+        beacon::compare_fork_schedule(&spec.data, identity.effective_fork_schedule())
+            == ForkScheduleAgreement::Match
+    })
+}
+
+/// The per-node evidence of the identity reads of one pool. Each re-check of
+/// the pool, and each admission of one node, shares it.
+pub(crate) struct RecheckEvidence {
+    /// Consecutive re-check passes with no identity evidence.
+    transient_passes: Vec<AtomicU32>,
+    /// `true` when the last evidence showed each fork that rvc signs with.
+    fork_ready: Vec<AtomicBool>,
+    /// The first epoch of a local-only fork after that epoch started, else 0.
+    /// The classification epoch is never lower, whatever the wall clock says.
+    epoch_floor: AtomicU64,
+    /// The local-only fork epoch that has a revoke task, else `Epoch::MAX`.
+    armed_fork: AtomicU64,
+}
+
+impl RecheckEvidence {
+    pub(crate) fn new(nodes: usize) -> Self {
+        Self {
+            transient_passes: (0..nodes).map(|_| AtomicU32::new(0)).collect(),
+            fork_ready: (0..nodes).map(|_| AtomicBool::new(false)).collect(),
+            epoch_floor: AtomicU64::new(0),
+            armed_fork: AtomicU64::new(Epoch::MAX),
+        }
+    }
+
+    /// Adds one pass with no evidence, and returns the consecutive count.
+    /// The count stops at `u32::MAX`.
+    pub(crate) fn note_transient(&self, index: usize) -> u32 {
+        let Some(count) = self.transient_passes.get(index) else {
+            return 0;
+        };
+        let mut current = count.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(1);
+            match count.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return next,
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Records evidence: the count of passes with no evidence is zero again.
+    pub(crate) fn note_evidence(&self, index: usize, fork_ready: bool) {
+        if let Some(count) = self.transient_passes.get(index) {
+            count.store(0, Ordering::Release);
+        }
+        if let Some(ready) = self.fork_ready.get(index) {
+            ready.store(fork_ready, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn fork_ready(&self, index: usize) -> bool {
+        self.fork_ready.get(index).is_some_and(|ready| ready.load(Ordering::Acquire))
+    }
+
+    /// The epoch to classify at: the wall-clock epoch, or the floor when it
+    /// is higher.
+    pub(crate) fn epoch(&self, identity: &ChainIdentity) -> Epoch {
+        identity.current_epoch().max(self.epoch_floor.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn raise_epoch_floor(&self, epoch: Epoch) {
+        self.epoch_floor.fetch_max(epoch, Ordering::AcqRel);
+    }
+
+    /// `true` one time for each new `epoch`: the caller then arms its revoke.
+    pub(crate) fn arm_fork(&self, epoch: Epoch) -> bool {
+        self.armed_fork.swap(epoch, Ordering::AcqRel) != epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transient_passes(&self, index: usize, passes: u32) {
+        self.transient_passes[index].store(passes, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn armed_fork(&self) -> Epoch {
+        self.armed_fork.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transient_passes(&self, index: usize) -> u32 {
+        self.transient_passes[index].load(Ordering::Acquire)
     }
 }
 
@@ -262,6 +442,7 @@ mod tests {
             genesis_validators_root: "0xabc".to_string(),
             genesis_fork_version: "0x00000000".to_string(),
             fork_schedule: crate::mock::mainnet_fork_schedule(),
+            local_fork_schedule: None,
         }
     }
 
@@ -448,5 +629,173 @@ mod tests {
         let spec = Err(unavailable());
         let genesis = Ok(genesis("0xabc"));
         assert_eq!(classify_identity(&spec, &genesis, &expected()), IdentityClass::Transient);
+    }
+
+    // Hoodi Gloas: eth-clients/hoodi `metadata/config.yaml` (`GLOAS_FORK_EPOCH:
+    // 143616`, `GLOAS_FORK_VERSION: 0x80000910`) and its README (Amsterdam time
+    // `1797361944`, 15 December 2026 19:12:24 UTC).
+    const HOODI_GLOAS_EPOCH: Epoch = 143_616;
+    const HOODI_GLOAS_VERSION: &str = "0x80000910";
+    const HOODI_GLOAS_UNIX_SECS: u64 = 1_797_361_944;
+
+    fn hoodi_spec(gloas: Option<(&str, &str)>) -> ConfigSpecResponse {
+        let preset = eth_types::NetworkPreset::HOODI;
+        let mut data = std::collections::HashMap::new();
+        data.insert(
+            "GENESIS_FORK_VERSION".to_string(),
+            serde_json::json!(preset.genesis_fork_version_hex()),
+        );
+        // Each fork after Phase0 has an epoch key and a version key.
+        for (fork, epoch, version) in preset.forks().into_iter().skip(1) {
+            let name = fork.as_ref().to_ascii_uppercase();
+            let version = serde_json::json!(format!("0x{}", hex::encode(version)));
+            data.insert(format!("{name}_FORK_EPOCH"), serde_json::json!(epoch.to_string()));
+            data.insert(format!("{name}_FORK_VERSION"), version);
+        }
+        data.insert("SLOT_DURATION_MS".to_string(), serde_json::json!("12000"));
+        data.insert("SLOTS_PER_EPOCH".to_string(), serde_json::json!("32"));
+        if let Some((epoch, version)) = gloas {
+            data.insert("GLOAS_FORK_EPOCH".to_string(), serde_json::json!(epoch));
+            data.insert("GLOAS_FORK_VERSION".to_string(), serde_json::json!(version));
+        }
+        ConfigSpecResponse { data }
+    }
+
+    fn hoodi_genesis() -> Result<GenesisResponse, BeaconError> {
+        let preset = eth_types::NetworkPreset::HOODI;
+        Ok(GenesisResponse {
+            data: beacon::GenesisData {
+                genesis_time: preset.genesis_time.to_string(),
+                genesis_validators_root: preset.genesis_validators_root_hex(),
+                genesis_fork_version: preset.genesis_fork_version_hex(),
+            },
+        })
+    }
+
+    /// Booted on Hoodi before the beacon nodes scheduled Gloas, with the
+    /// Hoodi Gloas pair in `[fork_schedule]`.
+    fn hoodi_identity_before_gloas() -> ChainIdentity {
+        let preset = eth_types::NetworkPreset::HOODI;
+        let fork_schedule = beacon::parse_fork_schedule(&hoodi_spec(None).data).expect("hoodi");
+        let mut local = fork_schedule.clone();
+        local.gloas_fork_epoch = HOODI_GLOAS_EPOCH;
+        local.gloas_fork_version = [0x80, 0x00, 0x09, 0x10];
+        ChainIdentity {
+            slot_duration_ms: 12_000,
+            slots_per_epoch: 32,
+            genesis_time: preset.genesis_time,
+            genesis_validators_root: preset.genesis_validators_root_hex(),
+            genesis_fork_version: preset.genesis_fork_version_hex(),
+            fork_schedule,
+            local_fork_schedule: Some(local),
+        }
+    }
+
+    fn hoodi_class(gloas: Option<(&str, &str)>, epoch: Epoch) -> IdentityClass {
+        classify_identity_at(
+            &Ok(hoodi_spec(gloas)),
+            &hoodi_genesis(),
+            &hoodi_identity_before_gloas(),
+            epoch,
+        )
+    }
+
+    #[test]
+    fn hoodi_node_that_schedules_the_local_gloas_pair_matches() {
+        let upgraded = Some(("143616", HOODI_GLOAS_VERSION));
+        for epoch in [0, HOODI_GLOAS_EPOCH - 1, HOODI_GLOAS_EPOCH, HOODI_GLOAS_EPOCH + 100] {
+            assert_eq!(hoodi_class(upgraded, epoch), IdentityClass::Match, "epoch {epoch}");
+        }
+    }
+
+    #[test]
+    fn hoodi_node_with_another_gloas_pair_is_a_mismatch() {
+        for gloas in [("143616", "0x80000911"), ("143617", HOODI_GLOAS_VERSION)] {
+            assert_eq!(
+                hoodi_class(Some(gloas), HOODI_GLOAS_EPOCH - 1),
+                IdentityClass::Mismatch(IdentityField::ForkSchedule),
+                "{gloas:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hoodi_node_without_gloas_matches_only_before_the_fork() {
+        assert_eq!(hoodi_class(None, HOODI_GLOAS_EPOCH - 1), IdentityClass::Match);
+        assert_eq!(
+            hoodi_class(None, HOODI_GLOAS_EPOCH),
+            IdentityClass::Mismatch(IdentityField::ForkSchedule)
+        );
+    }
+
+    #[test]
+    fn new_fork_without_a_local_pair_is_a_mismatch() {
+        let mut identity = hoodi_identity_before_gloas();
+        identity.local_fork_schedule = None;
+        let upgraded = Ok(hoodi_spec(Some(("143616", HOODI_GLOAS_VERSION))));
+        assert_eq!(
+            classify_identity_at(&upgraded, &hoodi_genesis(), &identity, HOODI_GLOAS_EPOCH - 1),
+            IdentityClass::Mismatch(IdentityField::ForkSchedule)
+        );
+    }
+
+    #[test]
+    fn fork_check_with_a_missing_key_stays_transient() {
+        let mut spec = hoodi_spec(None);
+        spec.data.remove("ALTAIR_FORK_EPOCH");
+        assert_eq!(
+            classify_identity_at(
+                &Ok(spec),
+                &hoodi_genesis(),
+                &hoodi_identity_before_gloas(),
+                HOODI_GLOAS_EPOCH - 1
+            ),
+            IdentityClass::Transient
+        );
+    }
+
+    #[test]
+    fn hoodi_gloas_starts_at_the_published_fork_time() {
+        let identity = hoodi_identity_before_gloas();
+        let fork_ms = HOODI_GLOAS_UNIX_SECS * 1000;
+        assert_eq!(identity.epoch_at(fork_ms), HOODI_GLOAS_EPOCH);
+        assert_eq!(identity.epoch_at(fork_ms - 1), HOODI_GLOAS_EPOCH - 1);
+        assert_eq!(identity.epoch_at(0), 0, "before genesis");
+    }
+
+    #[test]
+    fn effective_fork_schedule_is_the_local_schedule_when_set() {
+        let identity = hoodi_identity_before_gloas();
+        assert_eq!(identity.effective_fork_schedule().gloas_fork_epoch, HOODI_GLOAS_EPOCH);
+        let boot = ChainIdentity { local_fork_schedule: None, ..identity };
+        assert_eq!(boot.effective_fork_schedule().gloas_fork_epoch, Epoch::MAX);
+    }
+
+    #[test]
+    fn transient_count_stops_at_the_maximum() {
+        let evidence = RecheckEvidence::new(1);
+        evidence.set_transient_passes(0, u32::MAX - 1);
+        assert_eq!(evidence.note_transient(0), u32::MAX);
+        assert_eq!(evidence.note_transient(0), u32::MAX, "the count does not wrap to zero");
+        assert_eq!(evidence.transient_passes(0), u32::MAX);
+        evidence.note_evidence(0, true);
+        assert_eq!(evidence.transient_passes(0), 0);
+        assert!(evidence.fork_ready(0));
+    }
+
+    #[test]
+    fn epoch_floor_holds_the_classification_epoch() {
+        let identity = hoodi_identity_before_gloas();
+        let evidence = RecheckEvidence::new(1);
+        assert_eq!(evidence.epoch(&identity), identity.current_epoch());
+        evidence.raise_epoch_floor(Epoch::MAX - 1);
+        assert_eq!(evidence.epoch(&identity), Epoch::MAX - 1);
+    }
+
+    #[test]
+    fn hoodi_gloas_epoch_starts_at_the_published_fork_time_in_ms() {
+        let identity = hoodi_identity_before_gloas();
+        assert_eq!(identity.epoch_start_ms(HOODI_GLOAS_EPOCH), HOODI_GLOAS_UNIX_SECS * 1000);
+        assert_eq!(identity.local_fork_activation(), Some(HOODI_GLOAS_EPOCH));
     }
 }
