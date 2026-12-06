@@ -10693,126 +10693,152 @@ mod tests {
         assert_ends_at_deadline(elapsed, budget);
     }
 
+    /// BN 1 got the request at `switched_at`, and its stub answers `latency`
+    /// later. Move the paused clock one tick at a time while `call` is polled,
+    /// up to one tick before that answer. Thus an attempt bound shorter than
+    /// `latency` ends the call first, and the test fails. Then move the last
+    /// two ticks (the answer, and the tick that the stub timer can round up
+    /// to), and wait for the answer with no clock move. Thus loopback I/O time
+    /// adds no elapsed time.
+    async fn answer_after_latency<T: std::fmt::Debug>(
+        call: &mut (impl Future<Output = T> + Unpin),
+        manager: &BnManager,
+        hits: &[&std::sync::atomic::AtomicUsize],
+        start: tokio::time::Instant,
+        switched_at: Duration,
+        latency: Duration,
+    ) -> T {
+        let answer_at = switched_at + latency;
+        let held = answer_at - G7_TICK;
+        let early =
+            tick_until(call, manager, hits, start, answer_at, || start.elapsed() >= held).await;
+        assert!(
+            early.is_none(),
+            "call ended at {:?}, before BN 1's answer at {answer_at:?}: {early:?}",
+            start.elapsed()
+        );
+        tokio::time::advance(2 * G7_TICK).await;
+        poll_without_clock(call, "the secondary answer", || false)
+            .await
+            .expect("an ended call has an output")
+    }
+
     /// Budget above the production floor, so a hung primary's slice leaves time
-    /// for the secondary. Real elapsed time; the test floor override stays unset.
-    #[tokio::test]
+    /// for the secondary. The test floor override stays unset. The clock is
+    /// paused, and only the test moves it, so a stalled runner cannot spend the
+    /// budget (#1273). The secondary answers after a short latency on the
+    /// paused clock, so the call cannot end before the test sees the switch.
+    #[tokio::test(flavor = "current_thread")]
     async fn get_payload_attestation_data_hung_primary_secondary_answers() {
-        use wiremock::matchers::{method, path, query_param};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
 
         let budget = Duration::from_millis(600);
-        let epsilon = Duration::from_millis(150);
+        let secondary_delay = Duration::from_millis(40);
         let hang = Duration::from_secs(2);
         assert!(budget > ATTEMPT_TIMEOUT_FLOOR);
         assert_eq!(current_attempt_floor(), ATTEMPT_TIMEOUT_FLOOR);
-        assert!(hang > budget);
+        assert!(hang > budget + secondary_delay);
 
         let root = "11".repeat(32);
         let body = format!(
             r#"{{"data":{{"beacon_block_root":"0x{root}","slot":"7","payload_present":true,"blob_data_available":false}}}}"#
         );
-
-        let primary = MockServer::start().await;
-        let secondary = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/validator/payload_attestation_data"))
-            .and(query_param("slot", "7"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(&body).set_delay(hang))
-            .mount(&primary)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/eth/v1/validator/payload_attestation_data"))
-            .and(query_param("slot", "7"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(&body))
-            .expect(1)
-            .mount(&secondary)
-            .await;
-
-        let manager = BnManager::new(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
+        let (primary, primary_hits) = paused_produce_server(200, body.clone(), hang).await;
+        let (secondary, secondary_hits) = paused_produce_server(200, body, secondary_delay).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![primary, secondary]))
             .unwrap()
             .with_operation_timeouts(OperationTimeouts {
                 attestation_fetch: budget,
                 ..OperationTimeouts::default()
             });
+        let hits = [&*primary_hits, &*secondary_hits];
+        let secondary_reached = || secondary_hits.load(Ordering::SeqCst) >= 1;
 
-        let started = std::time::Instant::now();
-        let data = manager
-            .get_payload_attestation_data(7)
-            .await
-            .expect("hung primary must fail over")
-            .expect("secondary has payload attestation data");
-        let elapsed = started.elapsed();
+        let start = tokio::time::Instant::now();
+        let call = manager.get_payload_attestation_data(7);
+        tokio::pin!(call);
+
+        let ended = tick_until(&mut call, &manager, &hits, start, budget, secondary_reached).await;
+        assert!(ended.is_none(), "call ended before the switch to the secondary: {ended:?}");
+        let switched_at = start.elapsed();
+        assert_split_switch(switched_at, budget);
+        let data =
+            answer_after_latency(&mut call, &manager, &hits, start, switched_at, secondary_delay)
+                .await
+                .expect("hung primary must fail over")
+                .expect("secondary has payload attestation data");
+        let elapsed = start.elapsed();
 
         assert!(data.data.payload_present);
-        assert!(
-            !secondary.received_requests().await.unwrap().is_empty(),
-            "the healthy secondary must be contacted"
+        assert_eq!(
+            secondary_hits.load(Ordering::SeqCst),
+            1,
+            "the secondary must be contacted once"
         );
         assert!(
             manager.health_trackers().read().await[0].error_rate() > 0.0,
             "the hung primary must record an error"
         );
-        assert!(
-            elapsed <= budget + epsilon,
-            "elapsed {elapsed:?} exceeded budget+ε ({:?})",
-            budget + epsilon
-        );
+        assert!(elapsed <= budget, "elapsed {elapsed:?} exceeded the budget {budget:?}");
         assert!(elapsed < hang, "elapsed {elapsed:?} waited for the primary hang {hang:?}");
     }
 
     /// BN-1 stalls `blocks/{slot}/root`. BN-2's root is returned inside one
-    /// `attestation_fetch` budget plus BN-2's own latency.
-    #[tokio::test]
+    /// `attestation_fetch` budget plus BN-2's own latency. The clock is paused,
+    /// and only the test moves it, so a stalled runner cannot spend the budget
+    /// (#1273).
+    #[tokio::test(flavor = "current_thread")]
     async fn get_block_root_hung_primary_secondary_answers_within_attestation_fetch() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use std::sync::atomic::Ordering;
+        tokio::time::pause();
 
         let budget = Duration::from_millis(600);
         let secondary_delay = Duration::from_millis(40);
-        let epsilon = Duration::from_millis(150);
         let hang = Duration::from_secs(2);
         let slot = "33";
         assert!(budget > ATTEMPT_TIMEOUT_FLOOR);
         assert_eq!(current_attempt_floor(), ATTEMPT_TIMEOUT_FLOOR);
+        assert!(hang > budget + secondary_delay);
 
         let primary_root = "11".repeat(32);
         let secondary_root = "22".repeat(32);
         let primary_body = format!(r#"{{"data":{{"root":"0x{primary_root}"}}}}"#);
         let secondary_body = format!(r#"{{"data":{{"root":"0x{secondary_root}"}}}}"#);
-
-        let primary = MockServer::start().await;
-        let secondary = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path(format!("/eth/v1/beacon/blocks/{slot}/root")))
-            .respond_with(ResponseTemplate::new(200).set_body_string(&primary_body).set_delay(hang))
-            .mount(&primary)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/eth/v1/beacon/blocks/{slot}/root")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(&secondary_body)
-                    .set_delay(secondary_delay),
-            )
-            .expect(1)
-            .mount(&secondary)
-            .await;
-
-        let manager = BnManager::new(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
+        let (primary, primary_hits) = paused_produce_server(200, primary_body, hang).await;
+        let (secondary, secondary_hits) =
+            paused_produce_server(200, secondary_body, secondary_delay).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![primary, secondary]))
             .unwrap()
             .with_operation_timeouts(OperationTimeouts {
                 attestation_fetch: budget,
                 ..OperationTimeouts::default()
             });
+        let hits = [&*primary_hits, &*secondary_hits];
+        let secondary_reached = || secondary_hits.load(Ordering::SeqCst) >= 1;
 
-        let started = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
+        let call = manager.get_block_root(slot);
+        tokio::pin!(call);
+
+        let ended = tick_until(&mut call, &manager, &hits, start, budget, secondary_reached).await;
+        assert!(ended.is_none(), "call ended before the switch to the secondary: {ended:?}");
+        let switched_at = start.elapsed();
+        assert_split_switch(switched_at, budget);
         let response =
-            manager.get_block_root(slot).await.expect("secondary answers the block root");
-        let elapsed = started.elapsed();
+            answer_after_latency(&mut call, &manager, &hits, start, switched_at, secondary_delay)
+                .await
+                .expect("secondary answers the block root");
+        let elapsed = start.elapsed();
 
         assert_eq!(response.data.root, format!("0x{secondary_root}"));
         assert_ne!(response.data.root, format!("0x{primary_root}"));
-        let limit = budget + secondary_delay + epsilon;
+        assert_eq!(
+            secondary_hits.load(Ordering::SeqCst),
+            1,
+            "the secondary must be contacted once"
+        );
+        let limit = budget + secondary_delay;
         assert!(
             elapsed <= limit,
             "elapsed {elapsed:?} exceeded one attestation_fetch plus BN-2 latency ({limit:?})"
