@@ -2918,16 +2918,14 @@ mod tests {
     ///
     /// The spawn passes the task name as a literal: the census scan rejects a
     /// path argument such as `epoch_boundary::TASK_NAME`.
+    ///
+    /// The test reads the body of `run_with_clock` with no comments
+    /// ([`boot_body`]), so a commented-out spawn does not satisfy it.
     #[test]
     fn runner_is_spawned_on_the_orchestrator_tier() {
         let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let src = include_str!("run.rs");
-        let prod = src.split("#[cfg(test)]").next().expect("production body before tests");
-        let start =
-            prod.find("async fn run_with_clock<").expect("run.rs must define run_with_clock.");
-        let rest = &prod[start..];
-        let end = rest.find("pub(crate) struct ShutdownInputs").expect("end of run");
-        let run_fn = squash(&rest[..end]);
+        let body = boot_body(include_str!("run.rs")).expect("run.rs must define run_with_clock.");
+        let run_fn = squash(&body);
 
         let take = squash(
             "let Some(boundary) = orchestrator.take_epoch_boundary_runner() else {

@@ -6,7 +6,7 @@ use beacon::{
     ProposerDuty,
 };
 use block_service::{BeaconBlockClient, BlockServiceError, BuilderConfig, ProduceBlockResponse};
-use bn_manager::MockBeaconNodeClient;
+use bn_manager::{MockBeaconNodeClient, MockMethod};
 use eth_types::{SignedBeaconBlock, SignedBlindedBeaconBlock, SyncCommitteeDuty};
 use parking_lot::Mutex as ParkingMutex;
 use timing::SLOTS_PER_EPOCH;
@@ -203,18 +203,23 @@ struct ProposalFirstOpts {
     seed_proposer: bool,
     seed_attester: bool,
     seed_sync: bool,
+    /// With `seed_attester`: the attester duty is an aggregator duty, and the
+    /// mock holds each `get_aggregate_attestation` call for this long.
+    aggregate_hold: Option<Duration>,
 }
 
 fn hex_root(byte: u8) -> String {
     format!("0x{}", hex::encode([byte; 32]))
 }
 
-fn attester_duty(pubkey_hex: &str, slot: Slot) -> AttesterDuty {
+/// A committee of one makes the duty an aggregator duty: the selection
+/// modulo is then 1.
+fn attester_duty(pubkey_hex: &str, slot: Slot, aggregator: bool) -> AttesterDuty {
     AttesterDuty {
         pubkey: pubkey_hex.to_string(),
         validator_index: "1".to_string(),
         committee_index: "0".to_string(),
-        committee_length: "128".to_string(),
+        committee_length: if aggregator { "1" } else { "128" }.to_string(),
         committees_at_slot: "1".to_string(),
         validator_committee_index: "0".to_string(),
         slot: slot.to_string(),
@@ -232,11 +237,16 @@ async fn build_proposal_first(opts: ProposalFirstOpts) -> ProposalFirstParts {
     let log: CallLog = Arc::new(ParkingMutex::new(Vec::new()));
 
     let attester_log = log.clone();
-    let attester_body = attester_duty(&pubkey_hex, slot);
+    let attester_body = attester_duty(&pubkey_hex, slot, opts.aggregate_hold.is_some());
     let proposer_hex = pubkey_hex.clone();
+    let mock = match opts.aggregate_hold {
+        Some(hold) => {
+            MockBeaconNodeClient::new().with_method_delay(MockMethod::GetAggregateAttestation, hold)
+        }
+        None => MockBeaconNodeClient::new(),
+    };
     let beacon = Arc::new(
-        MockBeaconNodeClient::new()
-            .with_slot_aware_block_root(slot, &[], |_| PARENT_HEX.to_string())
+        mock.with_slot_aware_block_root(slot, &[], |_| PARENT_HEX.to_string())
             .with_get_attester_duties(move |_epoch, _indices| {
                 attester_log.lock().push(GET_ATTESTER_DUTIES);
                 Ok(DependentRootResponse {
@@ -413,18 +423,37 @@ where
 
 const EPOCH_BOUNDARY: &str = "epoch.boundary";
 
+/// What [`drive_boundary_opts`] saw.
+struct BoundaryRun {
+    spans: Vec<SpanRecord>,
+    /// The aggregate deadline: the last phase of a pre-Gloas slot.
+    aggregate_due: Duration,
+    /// The instant that `SpanRecord::created` counts from.
+    start: tokio::time::Instant,
+    beacon: Arc<MockBeaconNodeClient>,
+}
+
 /// Boots at the start of `slot` with the runner task spawned beside `run`,
 /// and stops once a runner pass has closed, or after one slot of virtual time.
 ///
 /// Also returns the aggregate deadline: the last phase of a pre-Gloas slot.
 async fn drive_boundary(slot: Slot) -> (Vec<SpanRecord>, Duration) {
-    let parts = build_proposal_first(ProposalFirstOpts {
+    let run = drive_boundary_opts(ProposalFirstOpts {
         slot,
         seed_proposer: true,
         seed_attester: false,
         seed_sync: true,
+        aggregate_hold: None,
     })
     .await;
+    (run.spans, run.aggregate_due)
+}
+
+/// [`drive_boundary`] over `opts`.
+async fn drive_boundary_opts(opts: ProposalFirstOpts) -> BoundaryRun {
+    let slot = opts.slot;
+    let parts = build_proposal_first(opts).await;
+    let beacon = parts.beacon;
     let handle = parts.handle;
     let mut orchestrator = parts.orchestrator;
     // From the slot start the phases wait, so a pass that started before
@@ -436,7 +465,8 @@ async fn drive_boundary(slot: Slot) -> (Vec<SpanRecord>, Duration) {
     let aggregate_due = Duration::from_millis(timing::due_ms(aggregate_bps, slot_ms));
 
     let spans = Arc::new(ParkingMutex::new(Vec::new()));
-    let layer = SpanNames { spans: spans.clone(), start: tokio::time::Instant::now() };
+    let start = tokio::time::Instant::now();
+    let layer = SpanNames { spans: spans.clone(), start };
     let subscriber = tracing_subscriber::registry::Registry::default().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -444,17 +474,20 @@ async fn drive_boundary(slot: Slot) -> (Vec<SpanRecord>, Duration) {
     let run = tokio::spawn(async move { orchestrator.run().await });
     let pass_closed =
         |spans: &[SpanRecord]| spans.iter().any(|s| s.name == EPOCH_BOUNDARY && s.closed);
+    // A sleep, not `advance`: the paused clock then auto-advances only while
+    // no `spawn_blocking` task (a slashable sign) runs, so the slot clock
+    // does not pass the deadlines during wall-clock work.
     let mut waited_ms = 0u64;
     while !pass_closed(&spans.lock()) && waited_ms < slot_ms {
         waited_ms += 10;
-        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     handle.shutdown();
     let result = run.await.expect("run task");
     assert!(result.is_ok(), "shutdown ends the slot loop: {result:?}");
     runner.await.expect("runner task");
     let recorded = spans.lock().clone();
-    (recorded, aggregate_due)
+    BoundaryRun { spans: recorded, aggregate_due, start, beacon }
 }
 
 /// `produceBlock` must be entered before the first `get_attester_duties`.
@@ -469,6 +502,7 @@ async fn test_proposal_is_attempted_before_any_epoch_duty_fetch() {
         seed_proposer: true,
         seed_attester: false,
         seed_sync: true,
+        aggregate_hold: None,
     })
     .await;
     let log = parts.log.clone();
@@ -647,6 +681,50 @@ async fn test_epoch_boundary_prep_runs_in_the_post_duty_window() {
     }
 }
 
+/// The runner pass waits for the slot's phases to finish, not for their
+/// scheduled deadlines. The boot slot has an aggregator duty, and the mock
+/// holds the aggregate fetch of the last phase past the aggregate deadline.
+/// The pass opens only after the held fetch returns.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn test_epoch_boundary_pass_waits_for_a_held_final_phase() {
+    // Below the 200 ms `aggregate_fetch` bound of `fast_timeouts`, so the
+    // hold, not the bound, ends the fetch.
+    const HOLD: Duration = Duration::from_millis(150);
+    let _metrics = m2_metric_lock().await;
+    let run = drive_boundary_opts(ProposalFirstOpts {
+        slot: 64,
+        seed_proposer: true,
+        seed_attester: true,
+        seed_sync: true,
+        aggregate_hold: Some(HOLD),
+    })
+    .await;
+
+    let held: Vec<Duration> = run
+        .beacon
+        .call_stamps()
+        .iter()
+        .filter(|stamp| stamp.method == MockMethod::GetAggregateAttestation)
+        .map(|stamp| stamp.at.saturating_duration_since(run.start))
+        .collect();
+    assert_eq!(held.len(), 1, "the aggregation phase fetches one aggregate: {held:?}");
+    let released = held[0] + HOLD;
+    assert!(
+        released > run.aggregate_due,
+        "the hold ends after the aggregate deadline (released {released:?}, due {:?})",
+        run.aggregate_due
+    );
+
+    let passes: Vec<&SpanRecord> = run.spans.iter().filter(|s| s.name == EPOCH_BOUNDARY).collect();
+    assert_eq!(passes.len(), 1, "one runner pass; spans={:?}", run.spans);
+    assert!(
+        passes[0].created >= released,
+        "the pass opens after the held final phase returns \
+         (created {:?}, released {released:?})",
+        passes[0].created
+    );
+}
+
 /// Which duties run is unchanged by the reorder — only when they run.
 #[tokio::test(flavor = "current_thread")]
 async fn test_duties_performed_are_unchanged_by_the_reorder() {
@@ -656,6 +734,7 @@ async fn test_duties_performed_are_unchanged_by_the_reorder() {
         seed_proposer: true,
         seed_attester: true,
         seed_sync: true,
+        aggregate_hold: None,
     })
     .await;
     let produce_calls = parts.block_beacon.produce_calls.clone();

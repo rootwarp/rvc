@@ -97,7 +97,9 @@ fn find_parent_name(spans: &SpanMap<u64, SpanEntry>, child_name: &str) -> Option
     None
 }
 
-#[tokio::test(flavor = "current_thread")]
+/// Paused time over a mock beacon node: the test waits at most 2,000
+/// virtual ms for the phase spans, and no wall-clock time.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_slot_processing_creates_root_and_phase_spans() {
     let _metrics = m2_metric_lock().await;
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
@@ -105,11 +107,7 @@ async fn test_slot_processing_creates_root_and_phase_spans() {
                         // Advance past 2/3 of slot so all phases run without waiting
     clock.advance_time(9);
 
-    // Use 0 retries so that failed HTTP calls (localhost:5052 unavailable) return
-    // immediately, keeping the test well within its 5-second window even after
-    // SlotContext::capture adds a get_block_root call to the slot loop.
-    let beacon_config = BeaconClientConfig::new("http://localhost:5052").with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
 
@@ -142,13 +140,16 @@ async fn test_slot_processing_creates_root_and_phase_spans() {
     let subscriber = tracing_subscriber::registry::Registry::default().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    // Shutdown after enough time for all phases (HTTP failures are fast)
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        handle.shutdown();
-    });
-
-    let _ = orchestrator.run().await;
+    let run = tokio::spawn(async move { orchestrator.run().await });
+    let phases_opened = || captured.lock().iter().any(|name| name == "slot.phase.aggregation");
+    let mut waited_ms = 0u64;
+    while !phases_opened() && waited_ms < 2_000 {
+        waited_ms += 1;
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    handle.shutdown();
+    let result = run.await.expect("run task");
+    assert!(result.is_ok(), "shutdown ends the slot loop: {result:?}");
 
     let span_names = captured.lock();
     assert!(
@@ -173,15 +174,16 @@ async fn test_slot_processing_creates_root_and_phase_spans() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+/// Paused time: the test waits at most 2,000 virtual ms for the pass span,
+/// and no wall-clock time.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_epoch_boundary_creates_epoch_span() {
     let _metrics = m2_metric_lock().await;
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(32); // slot 32 = epoch 1, IS at epoch boundary (32 % 32 == 0)
     clock.advance_time(9);
 
-    let beacon_config = BeaconClientConfig::new("http://localhost:5052").with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
 
@@ -213,13 +215,18 @@ async fn test_epoch_boundary_creates_epoch_span() {
     let subscriber = tracing_subscriber::registry::Registry::default().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        handle.shutdown();
-    });
-
-    tokio::spawn(orchestrator.take_epoch_boundary_runner().expect("runner").run());
-    let _ = orchestrator.run().await;
+    let runner = tokio::spawn(orchestrator.take_epoch_boundary_runner().expect("runner").run());
+    let run = tokio::spawn(async move { orchestrator.run().await });
+    let pass_opened = || captured.lock().iter().any(|name| name == "epoch.boundary");
+    let mut waited_ms = 0u64;
+    while !pass_opened() && waited_ms < 2_000 {
+        waited_ms += 1;
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    handle.shutdown();
+    let result = run.await.expect("run task");
+    assert!(result.is_ok(), "shutdown ends the slot loop: {result:?}");
+    runner.await.expect("runner task");
 
     let span_names = captured.lock();
     assert!(
@@ -395,18 +402,17 @@ async fn test_aggregation_non_aggregator_creates_produce_span_without_submit() {
 
 // --- H-14: End-to-end span hierarchy integration tests ---
 
-#[tokio::test(flavor = "current_thread")]
+/// Paused time over a mock beacon node. The test takes the span map when
+/// the phase spans open (a closed span's id can be reused), after at most
+/// 2,000 virtual ms, and waits no wall-clock time.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_phase_spans_are_children_of_slot_process() {
     let _metrics = m2_metric_lock().await;
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(65); // non-boundary slot
     clock.advance_time(9);
 
-    // Use 0 retries so that failed HTTP calls (localhost:5052 unavailable) return
-    // immediately, keeping the test well within its 5-second window even after
-    // SlotContext::capture adds a get_block_root call to the slot loop.
-    let beacon_config = BeaconClientConfig::new("http://localhost:5052").with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
 
@@ -437,14 +443,26 @@ async fn test_phase_spans_are_children_of_slot_process() {
     let subscriber = tracing_subscriber::registry::Registry::default().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        handle.shutdown();
-    });
-
-    let _ = orchestrator.run().await;
-
-    let span_map = spans.lock();
+    let run = tokio::spawn(async move { orchestrator.run().await });
+    let mut waited_ms = 0u64;
+    let span_map = loop {
+        {
+            let map = spans.lock();
+            let opened = |name: &str| map.values().any(|entry| entry.name == name);
+            if ["slot.phase.block", "slot.phase.attestation", "slot.phase.aggregation"]
+                .into_iter()
+                .all(opened)
+                || waited_ms >= 2_000
+            {
+                break map.clone();
+            }
+        }
+        waited_ms += 1;
+        tokio::time::advance(Duration::from_millis(1)).await;
+    };
+    handle.shutdown();
+    let result = run.await.expect("run task");
+    assert!(result.is_ok(), "shutdown ends the slot loop: {result:?}");
 
     // Verify phase spans are children of slot.process
     let block_parent = find_parent_name(&span_map, "slot.phase.block");

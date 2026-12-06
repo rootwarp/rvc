@@ -8,9 +8,10 @@
 //! `submit_aggregate_and_proofs_completions`, taken when that future returns.
 //!
 //! Slots 33 through 64 stay pre-Electra (Electra is epoch 50 in the fixture).
-//! The epoch boundary runner runs on its own task beside the slot loop. It
-//! sends committee subscriptions for the boot epoch at slot 33 and for epoch 2
-//! at slot 64, the only epoch boundary.
+//! The epoch boundary runner runs on its own task beside the slot loop, as in
+//! production, so its beacon calls at slot 33 and at slot 64 (the only epoch
+//! boundary) are part of the load. The test checks only the aggregate load
+//! and timing. The `epoch_boundary` unit tests check the runner's steps.
 
 mod common;
 

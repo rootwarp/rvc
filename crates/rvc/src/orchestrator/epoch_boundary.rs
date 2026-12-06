@@ -97,6 +97,7 @@ use eth_types::{ForkName, ForkSchedule, Root, Slot};
 use signer::CircuitBreakerState;
 use timing::{SlotClock, TimingError, SLOTS_PER_EPOCH};
 use tokio::sync::watch;
+use tokio::task::coop::cooperative;
 use tracing::{debug, info, info_span, warn, Instrument, Span};
 use validator_store::ValidatorStore;
 
@@ -149,58 +150,63 @@ impl EpochBoundaryTask {
     /// when the processed-slot sender is dropped (the slot loop is gone). A
     /// wake reads the latest slot, so wakes during a pass coalesce. A pass in
     /// flight is raced against shutdown and dropped when shutdown wins; the
-    /// step it was in stays pending. Shutdown wins ties in both waits.
+    /// step it was in stays pending. Shutdown wins ties in both waits. The
+    /// task logs one line with the reason when it returns.
+    ///
+    /// The slot wait and the shutdown wait use the tokio coop budget, so a
+    /// ready wait that does not end the loop still yields to the runtime.
     pub async fn run(mut self) {
         let loop_span = info_span!(parent: None, "epoch.boundary.runner");
-        if !self.run_before_genesis(&loop_span).await {
-            return;
-        }
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown_requested(&mut self.shutdown) => return,
-                changed = self.slots.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    let Some(slot) = *self.slots.borrow_and_update() else {
-                        continue;
-                    };
-                    if !self.runner.has_pending(slot) {
-                        continue;
-                    }
-                    let epoch = slot / SLOTS_PER_EPOCH;
-                    let pass = info_span!(parent: None, "epoch.boundary", epoch, slot);
-                    pass.follows_from(&loop_span);
-                    tokio::select! {
-                        biased;
-                        () = shutdown_requested(&mut self.shutdown) => return,
-                        () = self.runner.run_pending(slot).instrument(pass) => {}
+        let exit = match self.run_before_genesis(&loop_span).await {
+            Some(exit) => exit,
+            None => loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown_requested(&mut self.shutdown) => break shutdown_exit(&self.shutdown),
+                    changed = cooperative(self.slots.changed()) => {
+                        if changed.is_err() {
+                            break RunnerExit::SlotLoopEnded;
+                        }
+                        let Some(slot) = *self.slots.borrow_and_update() else {
+                            continue;
+                        };
+                        if !self.runner.has_pending(slot) {
+                            continue;
+                        }
+                        let epoch = slot / SLOTS_PER_EPOCH;
+                        let pass = info_span!(parent: None, "epoch.boundary", epoch, slot);
+                        pass.follows_from(&loop_span);
+                        tokio::select! {
+                            biased;
+                            () = shutdown_requested(&mut self.shutdown) => break shutdown_exit(&self.shutdown),
+                            () = self.runner.run_pending(slot).instrument(pass) => {}
+                        }
                     }
                 }
-            }
-        }
+            },
+        };
+        exit.log();
     }
 
     /// Until a slot is processed, runs epoch 0's pending steps once per tick
     /// while the clock reads before genesis (see [`pre_genesis_tick`]). Any
     /// other clock error is warned and read again after [`CLOCK_RETRY`]. A
     /// pass is raced against shutdown, and each wait against shutdown and
-    /// the processed slots. `false` when the task must end.
-    async fn run_before_genesis(&mut self, loop_span: &Span) -> bool {
+    /// the processed slots. `Some` with the reason when the task must end.
+    async fn run_before_genesis(&mut self, loop_span: &Span) -> Option<RunnerExit> {
         loop {
             if self.slots.borrow().is_some() {
-                return true;
+                return None;
             }
             let wait = match self.clock.current_slot() {
-                Ok(_) => return true,
+                Ok(_) => return None,
                 Err(TimingError::BeforeGenesis { .. }) => {
                     if self.runner.has_pending(0) {
                         let pass = info_span!(parent: None, "epoch.boundary", epoch = 0_u64);
                         pass.follows_from(loop_span);
                         tokio::select! {
                             biased;
-                            () = shutdown_requested(&mut self.shutdown) => return false,
+                            () = shutdown_requested(&mut self.shutdown) => return Some(shutdown_exit(&self.shutdown)),
                             () = self.runner.run_pending_for_epoch(0).instrument(pass) => {}
                         }
                     }
@@ -213,15 +219,60 @@ impl EpochBoundaryTask {
             };
             tokio::select! {
                 biased;
-                () = shutdown_requested(&mut self.shutdown) => return false,
+                () = shutdown_requested(&mut self.shutdown) => return Some(shutdown_exit(&self.shutdown)),
                 changed = self.slots.changed() => {
+                    if changed.is_err() {
+                        return Some(RunnerExit::SlotLoopEnded);
+                    }
                     // `run` takes the slot from here.
                     self.slots.mark_changed();
-                    return changed.is_ok();
+                    return None;
                 }
                 () = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+/// Why [`EpochBoundaryTask::run`] returned.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RunnerExit {
+    /// The shutdown watch read `true`.
+    Shutdown,
+    /// The shutdown watch lost its sender before it read `true`.
+    ShutdownSenderDropped,
+    /// The processed-slot sender was dropped: the slot loop is gone.
+    SlotLoopEnded,
+}
+
+impl RunnerExit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::ShutdownSenderDropped => "shutdown_sender_dropped",
+            Self::SlotLoopEnded => "slot_loop_ended",
+        }
+    }
+
+    /// One line: info for a requested shutdown, warn for a lost sender.
+    fn log(self) {
+        let reason = self.as_str();
+        match self {
+            Self::Shutdown => info!(reason, "Epoch boundary runner stopped"),
+            Self::ShutdownSenderDropped | Self::SlotLoopEnded => {
+                warn!(reason, "Epoch boundary runner stopped")
+            }
+        }
+    }
+}
+
+/// The reason after [`shutdown_requested`] resolved: `true` was read, or the
+/// sender was dropped first.
+fn shutdown_exit(shutdown: &watch::Receiver<bool>) -> RunnerExit {
+    if *shutdown.borrow() {
+        RunnerExit::Shutdown
+    } else {
+        RunnerExit::ShutdownSenderDropped
     }
 }
 
@@ -236,8 +287,14 @@ fn pre_genesis_tick(clock: &dyn SlotClock) -> Duration {
 }
 
 /// Resolves once `shutdown` reads `true` or loses its sender.
+///
+/// The wait uses the tokio coop budget, as the slot wait of
+/// [`EpochBoundaryTask::run`] does: a lost sender makes it ready at once on
+/// each poll, so a loop that does not end on it still yields. Tokio 1.53.3's
+/// `wait_for` already uses the budget. The wrapper keeps that behavior if a
+/// tokio update changes it.
 async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
-    let _ = shutdown.wait_for(|stop| *stop).await;
+    let _ = cooperative(shutdown.wait_for(|stop| *stop)).await;
 }
 
 /// Declares [`BoundaryStep`] and [`BoundaryStep::ALL`] from one list, so
@@ -1718,6 +1775,21 @@ mod tests {
         logs_assert(|lines| expect_summaries(lines, 2));
     }
 
+    /// A slot of an epoch before the progress epoch has nothing pending, also
+    /// when that epoch ended with a step pending.
+    #[tokio::test(flavor = "current_thread")]
+    async fn has_pending_is_false_for_an_epoch_before_the_progress_epoch() {
+        let _metrics = m2_metric_lock().await;
+        let f = fixture(proposer_duties_at(ROOT_A)).await;
+        *f.failing_prepare.lock() = 1;
+        f.runner.run_pending(32).await;
+        assert!(f.runner.has_pending(33), "epoch 1 keeps the failed PrepareProposers pending");
+
+        f.runner.run_pending(64).await;
+        assert!(!f.runner.has_pending(33), "epoch 1 is before the progress epoch 2");
+        assert!(!f.runner.has_pending(0), "epoch 0 is before the progress epoch 2");
+    }
+
     /// Publishes, then checks the trip and both gauges at the consecutive limit.
     fn assert_breaker_tripped(breaker: &CircuitBreakerState) {
         publish_circuit_breaker_metrics(breaker);
@@ -2579,32 +2651,213 @@ mod tests {
         (orchestrator, handle, runner)
     }
 
+    /// The runner must end within 1,000 scheduler turns. The bound counts
+    /// turns, not time: a loop that yields on each turn stops paused time
+    /// from advancing, so a timeout would never fire.
     async fn assert_ends(runner: JoinHandle<()>, arm: &str) {
-        tokio::time::timeout(Duration::from_secs(1), runner)
-            .await
-            .unwrap_or_else(|_| panic!("{arm}: the runner task must end"))
-            .expect("runner task");
+        for _ in 0..1_000 {
+            if runner.is_finished() {
+                return runner.await.expect("runner task");
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{arm}: the runner task must end within 1,000 scheduler turns");
+    }
+
+    const STOPPED: &str = "Epoch boundary runner stopped";
+
+    /// Records the level and the `reason` of each runner stop line.
+    #[derive(Clone, Default)]
+    struct Stops(Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    #[derive(Default)]
+    struct StopLine {
+        message: String,
+        reason: String,
+    }
+
+    impl tracing::field::Visit for StopLine {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "reason" {
+                self.reason = value.to_string();
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Stops {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut line = StopLine::default();
+            event.record(&mut line);
+            if line.message == STOPPED {
+                self.0.lock().push((*event.metadata().level(), line.reason));
+            }
+        }
+    }
+
+    impl Stops {
+        /// Captures this thread's events until the guard drops.
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        /// The stop lines since the last call.
+        fn take(&self) -> Vec<(tracing::Level, String)> {
+            std::mem::take(&mut *self.0.lock())
+        }
+    }
+
+    fn stop(level: tracing::Level, reason: &str) -> (tracing::Level, String) {
+        (level, reason.to_string())
     }
 
     /// The runner task cannot outlive `run`: it ends when the orchestrator
     /// (the processed-slot sender) is dropped, and when the shutdown watch
-    /// flips or loses its sender while the runner is idle.
+    /// flips or loses its sender while the runner is idle. Each end logs one
+    /// stop line with its reason.
+    ///
+    /// The idle wait uses the coop budget. A loop that does not end on a
+    /// dropped sender thus yields, and `assert_ends` fails. Without the
+    /// budget, such a loop never yields, and the test hangs.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn runner_exits_when_run_returns() {
+        use tracing::Level;
+        let stops = Stops::default();
+        let _stops = stops.install();
+
         let (orchestrator, handle, runner) = spawn_idle_runner().await;
         drop(orchestrator);
         assert_ends(runner, "processed-slot sender dropped").await;
+        assert_eq!(stops.take(), [stop(Level::WARN, "slot_loop_ended")]);
         drop(handle);
 
         let (orchestrator, handle, runner) = spawn_idle_runner().await;
         handle.shutdown();
         assert_ends(runner, "shutdown requested").await;
+        assert_eq!(stops.take(), [stop(Level::INFO, "shutdown")]);
         drop(orchestrator);
 
         let (orchestrator, handle, runner) = spawn_idle_runner().await;
         drop(handle);
         assert_ends(runner, "shutdown sender dropped").await;
+        assert_eq!(stops.take(), [stop(Level::WARN, "shutdown_sender_dropped")]);
         drop(orchestrator);
+    }
+
+    /// Polls `run`, 1 ms apart, until the pre-genesis pass has recorded its
+    /// last step, and then a few times more: the runner then waits in the
+    /// pre-genesis wait select, a 12 s tick from genesis.
+    async fn poll_past_the_pre_genesis_pass(
+        f: &Fixture,
+        run: &mut Pin<Box<dyn Future<Output = ()>>>,
+    ) {
+        let last = BoundaryStep::ALL[BoundaryStep::COUNT - 1];
+        for _ in 0..5_000 {
+            assert!(futures::poll!(run.as_mut()).is_pending(), "only an exit ends the runner");
+            if step_state(&f.runner, last).0.is_some() {
+                for _ in 0..10 {
+                    tokio::time::advance(Duration::from_millis(1)).await;
+                    assert!(futures::poll!(run.as_mut()).is_pending(), "the runner waits");
+                }
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        panic!("the pre-genesis pass did not reach {last:?} within 5,000 virtual ms");
+    }
+
+    async fn ends(run: &mut Pin<Box<dyn Future<Output = ()>>>, arm: &str) {
+        for _ in 0..5_000 {
+            if futures::poll!(run.as_mut()).is_ready() {
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        panic!("{arm}: the runner must end within 5,000 virtual ms");
+    }
+
+    /// Before genesis, each arm that ends the runner logs one stop line with
+    /// its reason. The pass select ends on shutdown or on a lost shutdown
+    /// sender. The wait select ends on these two and on a lost processed-slot
+    /// sender.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn runner_logs_the_exit_reason_before_genesis() {
+        use tracing::Level;
+        let stops = Stops::default();
+        let _stops = stops.install();
+
+        let f = held_fixture(MockMethod::PrepareBeaconProposer, &[]).await;
+        f.clock.set_current_time_ms(GENESIS_MS - 50);
+        let mut runner = LocalRunner::new(&f, f.clock.clone());
+        runner.poll_until_prepare(&f.mock, 1).await;
+        runner.shutdown.send_replace(true);
+        ends(&mut runner.run, "pass select: shutdown").await;
+        assert_eq!(stops.take(), [stop(Level::INFO, "shutdown")]);
+
+        let mut runner = LocalRunner::new(&f, f.clock.clone());
+        runner.poll_until_prepare(&f.mock, 2).await;
+        let LocalRunner { slots, shutdown, mut run } = runner;
+        drop(shutdown);
+        ends(&mut run, "pass select: shutdown sender dropped").await;
+        assert_eq!(stops.take(), [stop(Level::WARN, "shutdown_sender_dropped")]);
+        drop(slots);
+
+        let f = fixture_seeded(proposer_duties_at(ROOT_A), SecretKey::generate(), false, &[]).await;
+        f.clock.set_current_time_ms(GENESIS_MS - 50_000);
+        let mut runner = LocalRunner::new(&f, f.clock.clone());
+        poll_past_the_pre_genesis_pass(&f, &mut runner.run).await;
+        runner.shutdown.send_replace(true);
+        ends(&mut runner.run, "wait select: shutdown").await;
+        assert_eq!(stops.take(), [stop(Level::INFO, "shutdown")]);
+
+        let LocalRunner { slots, shutdown, mut run } = LocalRunner::new(&f, f.clock.clone());
+        poll_past_the_pre_genesis_pass(&f, &mut run).await;
+        drop(shutdown);
+        ends(&mut run, "wait select: shutdown sender dropped").await;
+        assert_eq!(stops.take(), [stop(Level::WARN, "shutdown_sender_dropped")]);
+        drop(slots);
+
+        let LocalRunner { slots, shutdown, mut run } = LocalRunner::new(&f, f.clock.clone());
+        poll_past_the_pre_genesis_pass(&f, &mut run).await;
+        drop(slots);
+        ends(&mut run, "wait select: processed-slot sender dropped").await;
+        assert_eq!(stops.take(), [stop(Level::WARN, "slot_loop_ended")]);
+        drop(shutdown);
+    }
+
+    /// With a pass in flight after genesis, the in-flight select ends on
+    /// shutdown or on a lost shutdown sender, and logs the reason of each.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn runner_logs_the_exit_reason_with_a_pass_in_flight() {
+        use tracing::Level;
+        let stops = Stops::default();
+        let _stops = stops.install();
+        let f = held_fixture(MockMethod::PrepareBeaconProposer, &[1, 2]).await;
+
+        let mut runner = LocalRunner::new(&f, f.clock.clone());
+        runner.slots.send_replace(Some(32));
+        runner.poll_until_prepare(&f.mock, 1).await;
+        runner.shutdown.send_replace(true);
+        ends(&mut runner.run, "in-flight select: shutdown").await;
+        assert_eq!(stops.take(), [stop(Level::INFO, "shutdown")]);
+
+        let mut runner = LocalRunner::new(&f, f.clock.clone());
+        runner.slots.send_replace(Some(32));
+        runner.poll_until_prepare(&f.mock, 2).await;
+        let LocalRunner { slots, shutdown, mut run } = runner;
+        drop(shutdown);
+        ends(&mut run, "in-flight select: shutdown sender dropped").await;
+        assert_eq!(stops.take(), [stop(Level::WARN, "shutdown_sender_dropped")]);
+        drop(slots);
     }
 
     /// `shutdown_requested` resolves on a `true` value, also when the
@@ -2800,11 +3053,15 @@ mod tests {
     /// pass starts.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn runner_exits_on_shutdown_within_tier_budget() {
+        let stops = Stops::default();
+        let stops_guard = stops.install();
         let f = held_fixture(MockMethod::PrepareBeaconProposer, &[1, 2]).await;
         let runner = spawn_runner(&f);
         runner.slots.send_replace(Some(32));
         await_arrivals(&f.mock, MockMethod::PrepareBeaconProposer, 1).await;
         shut_down_within_budget(runner, "prepare in flight").await;
+        assert_eq!(stops.take(), [stop(tracing::Level::INFO, "shutdown")]);
+        drop(stops_guard);
         assert!(f.mock.prepare_beacon_proposer_calls().is_empty(), "dropped, not finished");
         assert!(f.subscription_slots.lock().is_empty(), "no step after the cancelled one ran");
         f.runner.run_pending(32).await;
@@ -3365,7 +3622,7 @@ mod tests {
         let helpers = blocks(
             &code,
             tasks[0].clone(),
-            "asyncfnrun_before_genesis(&mutself,loop_span:&Span)->bool{",
+            "asyncfnrun_before_genesis(&mutself,loop_span:&Span)->Option<RunnerExit>{",
         );
         assert_eq!(helpers.len(), 1, "There must be one `run_before_genesis` method.");
         let helper = &code[helpers[0].clone()];

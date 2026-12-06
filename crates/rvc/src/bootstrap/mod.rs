@@ -221,6 +221,7 @@ mod tests {
                 },
                 EXIT_LISTENER_BIND,
             ),
+            (BootstrapError::EpochBoundaryRunnerMissing, 1),
         ];
         for (err, want) in cases {
             assert_eq!(err.exit_code(), *want, "exit_code for {err}");
