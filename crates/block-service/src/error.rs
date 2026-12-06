@@ -14,6 +14,13 @@ pub enum BlockServiceError {
     #[error("parse error: {0}")]
     Parse(String),
 
+    /// No beacon node is admitted, or its admission was revoked in flight.
+    ///
+    /// The duty stops on the VC side. It is not a builder failure, so it never
+    /// counts as a builder miss.
+    #[error("beacon admission: {0}")]
+    Admission(String),
+
     #[error("slot mismatch: requested {requested}, got {got}")]
     SlotMismatch { requested: u64, got: u64 },
 
@@ -95,7 +102,22 @@ impl From<BeaconError> for BlockServiceError {
     fn from(err: BeaconError) -> Self {
         match err {
             BeaconError::ParseError(msg) => Self::Parse(msg),
-            other => Self::Beacon(other.to_string()),
+            BeaconError::NoAdmittedNode | BeaconError::RevokedInFlight => {
+                Self::Admission(err.to_string())
+            }
+            // No catch-all: a new variant must be placed here. `Beacon` counts
+            // as a builder miss on a builder path.
+            BeaconError::HttpError(_)
+            | BeaconError::ApiError { .. }
+            | BeaconError::Timeout
+            | BeaconError::OperationTimeout { .. }
+            | BeaconError::InvalidUrl(_)
+            | BeaconError::BodyTooLarge { .. }
+            | BeaconError::NoEligibleBn { .. }
+            | BeaconError::GenesisValidatorsRootMismatch { .. }
+            | BeaconError::PtcDutiesBeforeFork
+            | BeaconError::Unsupported(_)
+            | BeaconError::Produce(_) => Self::Beacon(err.to_string()),
         }
     }
 }

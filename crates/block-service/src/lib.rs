@@ -14,5 +14,5 @@ pub use beacon::{BuilderConfig, ProduceBlockResponse, RankedBlock, WireBody};
 pub use error::BlockServiceError;
 pub use service::{BlockProposalResult, BlockService};
 pub use traits::{BeaconBlockClient, BuilderConfigProvider, ProduceDuty, ShapeConstraint};
-pub use types::{BlockSelectionMode, CandidateShape};
+pub use types::{BlockSelectionMode, CandidateShape, ProposalDeadlines};
 pub use validation::ExpectedParents;

@@ -418,6 +418,13 @@ pub(crate) struct MockBeaconClient {
     pub(crate) fail_produce: bool,
     pub(crate) fail_publish: bool,
     pub(crate) fail_publish_parse: bool,
+    /// Error every publish returns. It wins over `fail_publish_parse` and
+    /// `fail_publish`; `publish_hangs` wins over it.
+    pub(crate) publish_error: Option<BlockServiceError>,
+    /// Every publish waits forever.
+    pub(crate) publish_hangs: bool,
+    /// Error every produce returns in place of the `fail_produce` beacon error.
+    pub(crate) produce_error: Option<BlockServiceError>,
     pub(crate) envelope_delay: Duration,
     pub(crate) publish_calls: Mutex<Vec<String>>,
     pub(crate) publish_blinded_calls: Mutex<Vec<String>>,
@@ -452,6 +459,9 @@ impl MockBeaconClient {
             fail_produce: false,
             fail_publish: false,
             fail_publish_parse: false,
+            publish_error: None,
+            publish_hangs: false,
+            produce_error: None,
             envelope_delay: Duration::ZERO,
             publish_calls: Mutex::new(Vec::new()),
             publish_blinded_calls: Mutex::new(Vec::new()),
@@ -616,7 +626,38 @@ impl MockBeaconClient {
         self
     }
 
-    fn publish_failure(&self) -> Result<(), BlockServiceError> {
+    /// Every publish returns `err`.
+    pub(crate) fn with_publish_failure(mut self, err: BlockServiceError) -> Self {
+        self.publish_error = Some(err);
+        self
+    }
+
+    /// Every publish waits forever.
+    pub(crate) fn with_publish_hang(mut self) -> Self {
+        self.publish_hangs = true;
+        self
+    }
+
+    /// Every produce returns `err`.
+    pub(crate) fn with_produce_failure(mut self, err: BlockServiceError) -> Self {
+        self.produce_error = Some(err);
+        self
+    }
+
+    fn produce_failure(&self) -> Option<BlockServiceError> {
+        if let Some(err) = &self.produce_error {
+            return Some(err.clone());
+        }
+        self.fail_produce.then(|| BlockServiceError::Beacon("beacon down".to_string()))
+    }
+
+    async fn publish_failure(&self) -> Result<(), BlockServiceError> {
+        if self.publish_hangs {
+            std::future::pending::<()>().await;
+        }
+        if let Some(err) = &self.publish_error {
+            return Err(err.clone());
+        }
         if self.fail_publish_parse {
             return Err(BlockServiceError::Parse("publish body".to_string()));
         }
@@ -743,7 +784,9 @@ impl MockBeaconClient {
 impl BeaconBlockClient for MockBeaconClient {
     fn duty_fence(&self) -> Result<beacon::DutyFence, BlockServiceError> {
         if self.refuse_admission {
-            return Err(BlockServiceError::Beacon("no admitted beacon node; duties halted".into()));
+            return Err(BlockServiceError::Admission(
+                "no admitted beacon node; duties halted".into(),
+            ));
         }
         let mut fence = beacon::DutyFence::at(0, Arc::clone(&self.revocation));
         if let Some(also) = &self.also_revocation {
@@ -770,8 +813,8 @@ impl BeaconBlockClient for MockBeaconClient {
         };
         self.produce_v3_calls.lock().unwrap().push(call.clone());
         self.produce_full_calls.lock().unwrap().push(call);
-        if self.fail_produce {
-            return Err(BlockServiceError::Beacon("beacon down".to_string()));
+        if let Some(err) = self.produce_failure() {
+            return Err(err);
         }
         Ok(self.next_produce_response())
     }
@@ -794,8 +837,8 @@ impl BeaconBlockClient for MockBeaconClient {
             };
             self.produce_v3_calls.lock().unwrap().push(call.clone());
             self.produce_full_calls.lock().unwrap().push(call);
-            if self.fail_produce {
-                return Err(BlockServiceError::Beacon("beacon down".to_string()));
+            if let Some(err) = self.produce_failure() {
+                return Err(err);
             }
             return Ok(list
                 .into_iter()
@@ -841,8 +884,8 @@ impl BeaconBlockClient for MockBeaconClient {
             graffiti: graffiti.map(|s| s.to_string()),
             builder_boost_factor: Some(builder_config.builder_boost_factor),
         });
-        if self.fail_produce {
-            return Err(BlockServiceError::Beacon("beacon down".to_string()));
+        if let Some(err) = self.produce_failure() {
+            return Err(err);
         }
         self.take_produce_response()
             .ok_or_else(|| BlockServiceError::Beacon("produce_block_v4 not configured".to_string()))
@@ -877,7 +920,7 @@ impl BeaconBlockClient for MockBeaconClient {
             signature_bytes: signed_block.signature.clone(),
             builder_url: builder_url.map(str::to_string),
         });
-        self.publish_failure()
+        self.publish_failure().await
     }
 
     async fn publish_blinded_block(
@@ -893,7 +936,7 @@ impl BeaconBlockClient for MockBeaconClient {
             signature_bytes: signed_block.signature.clone(),
             builder_url: None,
         });
-        self.publish_failure()
+        self.publish_failure().await
     }
 
     async fn publish_block_ssz(
@@ -910,7 +953,7 @@ impl BeaconBlockClient for MockBeaconClient {
             is_blinded,
             builder_url: builder_url.map(str::to_string),
         });
-        self.publish_failure()
+        self.publish_failure().await
     }
 
     async fn publish_block_contents(
@@ -933,7 +976,7 @@ impl BeaconBlockClient for MockBeaconClient {
             consensus_version: consensus_version.to_string(),
             builder_url: builder_url.map(str::to_string),
         });
-        self.publish_failure()
+        self.publish_failure().await
     }
 
     async fn publish_execution_payload_envelope(
@@ -954,7 +997,7 @@ impl BeaconBlockClient for MockBeaconClient {
         if !self.envelope_delay.is_zero() {
             tokio::time::sleep(self.envelope_delay).await;
         }
-        self.publish_failure()
+        self.publish_failure().await
     }
 
     async fn produce_block_v3_for_duty(
@@ -1807,4 +1850,9 @@ pub(crate) async fn test_assert_last_sign_block_domain_fails_on_wrong_gvr() {
 
     let wrong_gvr: Root = [0xbb; 32];
     signer_arc.assert_last_sign_block_domain(&fork, &wrong_gvr);
+}
+
+/// Deadlines that cap only the produce call.
+pub(crate) fn produce_by(at: tokio::time::Instant) -> crate::ProposalDeadlines {
+    crate::ProposalDeadlines { produce: Some(at), ..Default::default() }
 }

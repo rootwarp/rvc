@@ -203,7 +203,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         self.route()
             .publish_block(signed_block, consensus_version, builder_url)
             .await
-            .map_err(|e| BlockServiceError::Beacon(e.to_string()))
+            .map_err(BlockServiceError::from)
     }
 
     async fn publish_block_contents(
@@ -215,7 +215,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         self.route()
             .publish_block_contents(contents, consensus_version, builder_url)
             .await
-            .map_err(|e| BlockServiceError::Beacon(e.to_string()))
+            .map_err(BlockServiceError::from)
     }
 
     async fn publish_blinded_block(
@@ -226,7 +226,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         self.route()
             .publish_blinded_block(signed_block, consensus_version)
             .await
-            .map_err(|e| BlockServiceError::Beacon(e.to_string()))
+            .map_err(BlockServiceError::from)
     }
 
     async fn publish_block_ssz(
@@ -239,7 +239,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         self.route()
             .publish_block_ssz(ssz_bytes, consensus_version, is_blinded, builder_url)
             .await
-            .map_err(|e| BlockServiceError::Beacon(e.to_string()))
+            .map_err(BlockServiceError::from)
     }
 
     async fn publish_execution_payload_envelope(
@@ -859,5 +859,57 @@ mod tests {
         let trackers = manager.health_trackers().read().await;
         assert_eq!(trackers[0].endpoint(), primary.uri());
         assert!(trackers[0].error_rate() > 0.0, "BN-1's health tracker must record the 503");
+    }
+
+    /// #771 (RSA P3-1): a block publish keeps the kind of its beacon error.
+    ///
+    /// An admission error and a VC-side parse error must stay apart from a
+    /// beacon-node error. The block service counts only the last as a
+    /// builder miss.
+    #[tokio::test]
+    async fn a_block_publish_keeps_admission_and_parse_errors_apart_from_beacon_errors() {
+        type Kind = fn(&BlockServiceError) -> bool;
+        let cases: [(fn() -> beacon::BeaconError, Kind); 4] = [
+            (
+                || beacon::BeaconError::NoAdmittedNode,
+                |e| matches!(e, BlockServiceError::Admission(_)),
+            ),
+            (
+                || beacon::BeaconError::RevokedInFlight,
+                |e| matches!(e, BlockServiceError::Admission(_)),
+            ),
+            (
+                || beacon::BeaconError::ParseError("encode signed block".into()),
+                |e| matches!(e, BlockServiceError::Parse(_)),
+            ),
+            (
+                || beacon::BeaconError::HttpError("relay hung up".into()),
+                |e| matches!(e, BlockServiceError::Beacon(_)),
+            ),
+        ];
+        let blinded = SignedBlindedBeaconBlock {
+            message: eth_types::external_vector_deneb_blinded_block(),
+            signature: vec![0xaa; 96],
+        };
+        for (error, expected) in cases {
+            let mock = MockBeaconNodeClient::new()
+                .with_publish_block(move |_, _, _| Err(error()))
+                .with_publish_blinded_block(move |_, _| Err(error()))
+                .with_publish_block_ssz(move |_, _, _, _| Err(error()))
+                .with_publish_block_contents(move |_, _, _| Err(error()));
+            let adapter = BeaconBlockAdapter::new(Arc::new(mock));
+            let results = [
+                adapter.publish_block(&sample_signed_block(), "deneb", None).await,
+                adapter.publish_blinded_block(&blinded, "deneb").await,
+                adapter.publish_block_ssz(&[0u8; 4], "deneb", true, None).await,
+                adapter
+                    .publish_block_contents(&electra_signed_block_contents(), "electra", None)
+                    .await,
+            ];
+            for (method, result) in ["block", "blinded", "ssz", "contents"].iter().zip(results) {
+                let err = result.expect_err("publish fails");
+                assert!(expected(&err), "{method}: {:?} became {err:?}", error());
+            }
+        }
     }
 }

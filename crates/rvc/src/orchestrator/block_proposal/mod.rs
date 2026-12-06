@@ -159,8 +159,12 @@ where
         // time left in the slot when that is shorter. `proposal_deadline` is
         // forwarded only into proposer-pool block production. The coordinator
         // arms it at the slot end before parent capture; this function does
-        // not recompute it. Publication inside the proposal uses its own
-        // budget. Attestation, sync, and aggregate publication are not capped
+        // not recompute it. Each block publish keeps the `block_publication`
+        // budget of the pool, and it also stops `PUBLISH_DEADLINE_MARGIN`
+        // before the outer timeout. A builder publish still in flight is then
+        // a builder miss, not an outer timeout. A publish that starts after
+        // that deadline runs without it, and only the outer timeout can end
+        // it. Attestation, sync, and aggregate publication are not capped
         // here; they keep slot end plus 500 ms. When `proposal_deadline` is
         // set, V3 produce arms its fallback and its outer wait at the earlier
         // of (produce start + budget + 250 ms) and that instant. The cap is a
@@ -171,14 +175,19 @@ where
         let remaining =
             self.clock.time_until_slot(slot.saturating_add(1)).unwrap_or(std::time::Duration::ZERO);
         let allowance = block_proposal_allowance(&self.config.timeouts).min(remaining);
-        match tokio::time::timeout(
-            allowance,
+        let start = tokio::time::Instant::now();
+        let deadlines = block_service::ProposalDeadlines {
+            produce: proposal_deadline,
+            publish: Some(start + allowance.saturating_sub(PUBLISH_DEADLINE_MARGIN)),
+        };
+        match tokio::time::timeout_at(
+            start + allowance,
             self.block_service.propose_block_until(
                 slot,
                 &pubkey,
                 expected_proposer_index,
                 ctx.expected_parents,
-                proposal_deadline,
+                deadlines,
                 &ctx.fence,
             ),
         )
@@ -232,10 +241,11 @@ where
                 );
             }
             Err(_) => {
-                // Outer timeout: we cannot determine whether the builder relay
-                // was involved.  Do not record a miss — a transient BN or
-                // network slowdown that fires the outer timeout should not
-                // disable MEV for a full epoch (H-3).
+                // Outer timeout. Produce or signing was still running, or a
+                // publish started after its publish deadline had passed, so
+                // `publish_until` did not arm that deadline. Do not record a
+                // miss: a slow produce or signer, or a publish with no time
+                // left, should not disable MEV for a full epoch (H-3).
                 inc_proposal_outcome(proposal_outcome::FAILED);
                 error!(
                     slot,
@@ -248,6 +258,13 @@ where
         }
     }
 }
+
+/// The publish deadline ends this long before the outer proposal timeout.
+///
+/// A builder publish still in flight then fails inside the proposal as a
+/// builder failure, and the breaker counts it. The outer timeout cannot tell
+/// which step was in flight, so it records no miss.
+const PUBLISH_DEADLINE_MARGIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Produce budget, plus the beacon-node backstop, plus publish.
 ///

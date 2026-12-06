@@ -25,6 +25,7 @@ mod mocks;
 pub(crate) use mocks::*;
 
 mod boost;
+mod breaker_miss;
 mod deadline;
 mod envelope;
 mod json;

@@ -872,7 +872,14 @@ async fn stale_parent_capture_fence_signs_no_randao() {
         [0xaa; 32],
     );
     let err = service
-        .propose_block_until(slot, &pubkey, proposer, None, None, &beacon::DutyFence::closed())
+        .propose_block_until(
+            slot,
+            &pubkey,
+            proposer,
+            None,
+            crate::ProposalDeadlines::default(),
+            &beacon::DutyFence::closed(),
+        )
         .await
         .expect_err("stale parent capture");
     assert!(err.to_string().contains("admission revoked"), "{err}");

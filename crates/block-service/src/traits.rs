@@ -42,6 +42,11 @@ pub struct ProduceDuty {
 ///
 /// Defined locally for testability; the real `beacon::BeaconClient`
 /// can be adapted to implement this trait.
+///
+/// Error kinds: a beacon-node or relay failure is [`BlockServiceError::Beacon`],
+/// a VC-side encode or decode failure is [`BlockServiceError::Parse`], and no
+/// admitted node is [`BlockServiceError::Admission`]. Only the first counts as
+/// a builder miss.
 #[async_trait]
 pub trait BeaconBlockClient: Send + Sync {
     fn duty_fence(&self) -> Result<beacon::DutyFence, BlockServiceError> {

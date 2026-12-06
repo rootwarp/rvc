@@ -26,7 +26,7 @@ use crate::metrics::{
 use crate::traits::{
     BeaconBlockClient, BuilderConfig, BuilderConfigProvider, ProduceBlockResponse, ProduceDuty,
 };
-use crate::types::{BlockSelectionMode, CandidateShape};
+use crate::types::{BlockSelectionMode, CandidateShape, ProposalDeadlines};
 use crate::validation::{
     check_mode_shape, constraint_for_mode, BlockResponseValidator, ExpectedParents,
 };
@@ -218,7 +218,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         }
         if fences.iter().any(|fence| Self::admission_blocks(SigningDuty::Block, fence)) {
             warn!("beacon node admission revoked; block candidate discarded");
-            Err(BlockServiceError::Beacon(
+            Err(BlockServiceError::Admission(
                 "beacon node response dropped: admission revoked in flight".into(),
             ))
         } else {
@@ -309,16 +309,17 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             pubkey,
             expected_proposer_index,
             expected_parents,
-            None,
+            ProposalDeadlines::default(),
             &beacon::DutyFence::open(),
         )
         .await
     }
 
-    /// [`Self::propose_block`] with a per-call block-production deadline.
+    /// [`Self::propose_block`] with per-call produce and publish deadlines.
     ///
-    /// `deadline` caps only the proposer-pool produce call. Publication keeps
-    /// its own budget. `None` uses the configured block-production timeout.
+    /// [`ProposalDeadlines::produce`] caps only the proposer-pool produce
+    /// call. [`ProposalDeadlines::publish`] ends each block publish; on the
+    /// builder path its expiry is a [`BlockServiceError::BuilderFailure`].
     #[tracing::instrument(
         name = "block.propose",
         level = "debug",
@@ -336,12 +337,13 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         pubkey: &PublicKey,
         expected_proposer_index: u64,
         expected_parents: Option<ExpectedParents>,
-        deadline: Option<tokio::time::Instant>,
+        deadlines: ProposalDeadlines,
         capture_fence: &beacon::DutyFence,
     ) -> Result<BlockProposalResult, BlockServiceError> {
         let mode = self.validator_store.effective_block_selection_mode(&pubkey.to_bytes());
         let validator = BlockResponseValidator { expected_proposer_index, expected_parents };
-        self.propose_block_impl(slot, pubkey, mode, Some(&validator), deadline, capture_fence).await
+        self.propose_block_impl(slot, pubkey, mode, Some(&validator), deadlines, capture_fence)
+            .await
     }
 
     /// Mode-override entry point for tests. Not part of the public API —
@@ -355,7 +357,15 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         pubkey: &PublicKey,
         mode: BlockSelectionMode,
     ) -> Result<BlockProposalResult, BlockServiceError> {
-        self.propose_block_impl(slot, pubkey, mode, None, None, &beacon::DutyFence::open()).await
+        self.propose_block_impl(
+            slot,
+            pubkey,
+            mode,
+            None,
+            ProposalDeadlines::default(),
+            &beacon::DutyFence::open(),
+        )
+        .await
     }
 
     async fn propose_block_impl(
@@ -364,9 +374,10 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         pubkey: &PublicKey,
         mode: BlockSelectionMode,
         validator: Option<&BlockResponseValidator>,
-        deadline: Option<tokio::time::Instant>,
+        deadlines: ProposalDeadlines,
         capture_fence: &beacon::DutyFence,
     ) -> Result<BlockProposalResult, BlockServiceError> {
+        let deadline = deadlines.produce;
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let proposal_start = Instant::now();
 
@@ -379,11 +390,13 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         let fence = self.beacon.duty_fence()?;
         if Self::admission_blocks(SigningDuty::RandaoReveal, &fence) {
             warn!(slot, "no admitted beacon node; duties halted");
-            return Err(BlockServiceError::Beacon("no admitted beacon node; duties halted".into()));
+            return Err(BlockServiceError::Admission(
+                "no admitted beacon node; duties halted".into(),
+            ));
         }
         if Self::admission_blocks(SigningDuty::RandaoReveal, capture_fence) {
             warn!(slot, "beacon node admission revoked; block candidate discarded");
-            return Err(BlockServiceError::Beacon(
+            return Err(BlockServiceError::Admission(
                 "beacon node response dropped: admission revoked in flight".into(),
             ));
         }
@@ -524,6 +537,11 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         // can apply H-3 circuit-breaker scoping.
         let produced = match produce_result {
             Ok(produced) => produced,
+            Err(e) if !is_beacon_node_error(&e) => {
+                // A VC-side or admission error says nothing about the relay.
+                error!(slot = slot, error = %e, "Block production failed");
+                return Err(e);
+            }
             Err(e) => {
                 if mode == BlockSelectionMode::BuilderOnly {
                     // BuilderOnly: never fall back; always fail the proposal.
@@ -583,6 +601,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 fork,
                 effective_mode,
                 &mut payload_deadline,
+                deadlines.publish,
                 &fence,
                 capture_fence,
             )
@@ -607,6 +626,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 validator,
                 fork,
                 effective_mode,
+                deadlines.publish,
                 &fence,
                 capture_fence,
                 duty_fee,
@@ -668,6 +688,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         fork: ForkName,
         mode: BlockSelectionMode,
         payload_deadline: &mut PayloadDeadline,
+        publish_deadline: Option<tokio::time::Instant>,
         fence: &beacon::DutyFence,
         capture_fence: &beacon::DutyFence,
     ) -> Result<(Root, bool, bool), BlockServiceError> {
@@ -697,6 +718,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         .await
         .map_err(|e| BlockServiceError::Signer(e.to_string()))?;
         payload_deadline.mark("sign_block");
+        let builder_path = !self_build;
         let published = async {
             let builder_url =
                 if envelope.is_some() { None } else { response.builder_url.as_deref() };
@@ -706,19 +728,21 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     &sig.to_bytes(),
                 )
                 .map_err(|e| BlockServiceError::Parse(e.to_string()))?;
-                self.beacon
+                let publish = self
+                    .beacon
                     .publish_block_ssz(&signed_ssz, fork.as_ref(), false, builder_url)
-                    .instrument(tracing::info_span!("beacon.publish_block"))
-                    .await?;
+                    .instrument(tracing::info_span!("beacon.publish_block"));
+                publish_until(publish, publish_deadline, builder_path).await?;
             } else {
                 let signed = eth_types::SignedBeaconBlock {
                     message: block,
                     signature: sig.to_bytes().to_vec(),
                 };
-                self.beacon
+                let publish = self
+                    .beacon
                     .publish_block(&signed, fork.as_ref(), builder_url)
-                    .instrument(tracing::info_span!("beacon.publish_block"))
-                    .await?;
+                    .instrument(tracing::info_span!("beacon.publish_block"));
+                publish_until(publish, publish_deadline, builder_path).await?;
             }
             payload_deadline.mark("publish_block");
             if let Some(envelope) = envelope {
@@ -738,13 +762,10 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     return Err(BlockServiceError::EnvelopeAfterPublish(e.to_string()));
                 }
             }
-            Ok((block_root, false, !self_build))
+            Ok((block_root, false, builder_path))
         }
         .await;
-        let builder_path = !self_build;
-        published
-            .map_err(demote_post_sign)
-            .map_err(|err| builder_publish_failure(err, builder_path))
+        published.map_err(demote_post_sign)
     }
 
     /// The bid and envelope checks that `BnManager` also ran to select this block.
@@ -860,6 +881,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         validator: Option<&BlockResponseValidator>,
         fork: ForkName,
         mode: BlockSelectionMode,
+        publish_deadline: Option<tokio::time::Instant>,
         fence: &beacon::DutyFence,
         capture_fence: &beacon::DutyFence,
         expected_fee: Option<[u8; 20]>,
@@ -887,6 +909,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                             prepared,
                             slot,
                             pubkey,
+                            publish_deadline,
                             fence,
                             capture_fence,
                             candidate.bn_index,
@@ -1172,6 +1195,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         prepared: PreparedProposal,
         slot: Slot,
         pubkey: &PublicKey,
+        publish_deadline: Option<tokio::time::Instant>,
         fence: &beacon::DutyFence,
         capture_fence: &beacon::DutyFence,
         bn_index: usize,
@@ -1216,15 +1240,16 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     let signed_ssz =
                         beacon::ssz_deser::serialize_signed_beacon_block_ssz(&bytes, &signature)
                             .map_err(|e| BlockServiceError::Parse(e.to_string()))?;
-                    self.beacon
+                    let publish = self
+                        .beacon
                         .publish_block_ssz(
                             &signed_ssz,
                             &prepared.consensus_version,
                             prepared.is_blinded,
                             prepared.builder_url.as_deref(),
                         )
-                        .instrument(tracing::info_span!("beacon.publish_block"))
-                        .await?;
+                        .instrument(tracing::info_span!("beacon.publish_block"));
+                    publish_until(publish, publish_deadline, builder_path).await?;
                 }
                 PreparedPayload::SszContents { block_ssz, kzg_proofs, blobs } => {
                     let signed_block = beacon::ssz_deser::serialize_signed_beacon_block_ssz(
@@ -1236,15 +1261,16 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         &kzg_proofs,
                         &blobs,
                     );
-                    self.beacon
+                    let publish = self
+                        .beacon
                         .publish_block_ssz(
                             &signed_ssz,
                             &prepared.consensus_version,
                             false,
                             prepared.builder_url.as_deref(),
                         )
-                        .instrument(tracing::info_span!("beacon.publish_block"))
-                        .await?;
+                        .instrument(tracing::info_span!("beacon.publish_block"));
+                    publish_until(publish, publish_deadline, builder_path).await?;
                     crate::metrics::RVC_BLOB_SIDECARS_PUBLISHED_TOTAL
                         .with_label_values(&[prepared.consensus_version.as_str()])
                         .inc();
@@ -1264,14 +1290,15 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         blobs,
                         layout,
                     )?;
-                    self.beacon
+                    let publish = self
+                        .beacon
                         .publish_block_contents(
                             &contents,
                             &prepared.consensus_version,
                             prepared.builder_url.as_deref(),
                         )
-                        .instrument(tracing::info_span!("beacon.publish_block_contents"))
-                        .await?;
+                        .instrument(tracing::info_span!("beacon.publish_block_contents"));
+                    publish_until(publish, publish_deadline, builder_path).await?;
                     crate::metrics::RVC_BLOB_SIDECARS_PUBLISHED_TOTAL
                         .with_label_values(&[prepared.consensus_version.as_str()])
                         .inc();
@@ -1281,10 +1308,11 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         message: block,
                         signature: signature.to_vec(),
                     };
-                    self.beacon
+                    let publish = self
+                        .beacon
                         .publish_blinded_block(&signed, &prepared.consensus_version)
-                        .instrument(tracing::info_span!("beacon.publish_block"))
-                        .await?;
+                        .instrument(tracing::info_span!("beacon.publish_block"));
+                    publish_until(publish, publish_deadline, builder_path).await?;
                 }
             }
             Ok(SignedProposal {
@@ -1296,9 +1324,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             })
         }
         .await;
-        published
-            .map_err(demote_post_sign)
-            .map_err(|err| builder_publish_failure(err, builder_path))
+        published.map_err(demote_post_sign)
     }
 }
 
@@ -1390,31 +1416,82 @@ fn local_only_because_builder_flag_off(
 /// Max-profit and builder-always behave as execution-only while the breaker is tripped.
 ///
 /// Builder-only is unchanged: the caller misses the slot before this runs.
+/// Each mode has its own arm, so a new builder mode must choose here.
 fn selection_effective_mode(mode: BlockSelectionMode, breaker_tripped: bool) -> BlockSelectionMode {
     match mode {
-        BlockSelectionMode::MaxProfit | BlockSelectionMode::BuilderAlways if breaker_tripped => {
-            BlockSelectionMode::ExecutionOnly
+        BlockSelectionMode::MaxProfit | BlockSelectionMode::BuilderAlways => {
+            if breaker_tripped {
+                BlockSelectionMode::ExecutionOnly
+            } else {
+                mode
+            }
         }
-        other => other,
+        BlockSelectionMode::ExecutionOnly | BlockSelectionMode::BuilderOnly => mode,
     }
 }
 
-/// A builder-path publish failure counts as a builder miss.
+/// True when a beacon node, or the relay behind it, made the error.
 ///
-/// A local publish, a signer error, and an envelope failure after a self-build
-/// stay on their own variants. Over-counting a beacon-node error on a blinded
-/// publish is the safe direction: the breaker falls back to local blocks.
-fn builder_publish_failure(err: BlockServiceError, builder_path: bool) -> BlockServiceError {
-    if !builder_path {
-        return err;
-    }
+/// Only this kind of error on a builder attempt is a builder miss. A VC-side
+/// parse or encode error, an admission error, a signer error, and a duty check
+/// are not. Under builder-only a false miss can trip the breaker and miss each
+/// later proposal of the epoch, so over-counting is not safe. Each variant has
+/// its own arm, so a new variant must choose here.
+fn is_beacon_node_error(err: &BlockServiceError) -> bool {
     match err {
-        BlockServiceError::BuilderFailure(_)
+        BlockServiceError::Beacon(_) => true,
+        BlockServiceError::Signer(_)
+        | BlockServiceError::Parse(_)
+        | BlockServiceError::Admission(_)
+        | BlockServiceError::SlotMismatch { .. }
         | BlockServiceError::BuilderOnly(_)
-        | BlockServiceError::Signer(_)
-        | BlockServiceError::EnvelopeAfterPublish(_) => err,
-        other => BlockServiceError::BuilderFailure(other.to_string()),
+        | BlockServiceError::ModeShapeMismatch { .. }
+        | BlockServiceError::BuilderFailure(_)
+        | BlockServiceError::ProposerIndexMismatch { .. }
+        | BlockServiceError::ParentRootMismatch { .. }
+        | BlockServiceError::UnknownSszConsensusVersion(_)
+        | BlockServiceError::BlindedNotSupportedAtGloas { .. }
+        | BlockServiceError::ConsensusVersionMismatch { .. }
+        | BlockServiceError::Gloas(_)
+        | BlockServiceError::EnvelopeAfterPublish(_)
+        | BlockServiceError::Unsupported(_) => false,
     }
+}
+
+/// A beacon-node error on a builder-path publish counts as a builder miss.
+///
+/// Every other error keeps its variant. See [`is_beacon_node_error`].
+fn builder_publish_failure(err: BlockServiceError, builder_path: bool) -> BlockServiceError {
+    if builder_path && is_beacon_node_error(&err) {
+        BlockServiceError::BuilderFailure(err.to_string())
+    } else {
+        err
+    }
+}
+
+/// Run one block publish, and stop it at `deadline`.
+///
+/// A publish still in flight at `deadline` is a beacon-node error. On the
+/// builder path that error, and each other beacon-node error, is a builder miss.
+///
+/// A deadline that has passed when the publish starts is not armed. The relay
+/// got no time, so the signed block still goes out, and only the caller's
+/// outer timeout can stop it.
+async fn publish_until(
+    publish: impl std::future::Future<Output = Result<(), BlockServiceError>>,
+    deadline: Option<tokio::time::Instant>,
+    builder_path: bool,
+) -> Result<(), BlockServiceError> {
+    let armed = deadline.filter(|at| tokio::time::Instant::now() < *at);
+    let result = match armed {
+        Some(at) => tokio::time::timeout_at(at, publish).await.unwrap_or_else(|_| {
+            Err(BlockServiceError::Beacon(
+                "block publish still in flight at the publish deadline".to_string(),
+            ))
+        }),
+        None => publish.await,
+    };
+    result.map_err(|err| builder_publish_failure(err, builder_path))
 }
 
 fn record_produced_response(slot: Slot, response: &ProduceBlockResponse, slot_fork: ForkName) {

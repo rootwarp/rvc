@@ -160,11 +160,11 @@ async fn propose_block_until_forwards_the_deadline_to_produce_v3() {
     let second = tokio::time::Instant::now() + Duration::from_millis(400);
     let fence = beacon::DutyFence::open();
     assert!(service
-        .propose_block_until(slot, &pubkey, 42, None, Some(first), &fence)
+        .propose_block_until(slot, &pubkey, 42, None, produce_by(first), &fence)
         .await
         .is_err());
     assert!(service
-        .propose_block_until(slot, &pubkey, 42, None, Some(second), &fence)
+        .propose_block_until(slot, &pubkey, 42, None, produce_by(second), &fence)
         .await
         .is_err());
     assert!(service.propose_block(slot, &pubkey, 42, None).await.is_err());

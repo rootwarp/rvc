@@ -27,3 +27,15 @@ impl std::fmt::Display for CandidateShape {
         })
     }
 }
+
+/// Per-call deadlines of one block proposal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProposalDeadlines {
+    /// Caps the proposer-pool produce call. `None` uses the configured
+    /// block-production timeout.
+    pub produce: Option<tokio::time::Instant>,
+    /// Ends each block publish. A builder-path publish that is still in flight
+    /// at this instant is a builder miss. `None` keeps only the publish
+    /// timeout of the beacon-node pool.
+    pub publish: Option<tokio::time::Instant>,
+}

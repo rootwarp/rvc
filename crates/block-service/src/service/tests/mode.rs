@@ -446,7 +446,7 @@ async fn test_mode_shape_restart_signs_only_the_later_blinded_proposal() {
     assert!(beacon.publish_full_calls.lock().expect("full").is_empty());
 }
 
-fn gloas_ssz_win(slot: Slot) -> ProduceBlockResponse {
+pub(super) fn gloas_ssz_win(slot: Slot) -> ProduceBlockResponse {
     let ssz_bytes = build_gloas_beacon_block_ssz(
         slot,
         42,

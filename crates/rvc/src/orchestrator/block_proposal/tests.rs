@@ -882,6 +882,10 @@ enum PublishStep {
     LocalOk,
     LocalFail,
     BlindedHang,
+    /// The blinded publish fails with no admitted beacon node.
+    BlindedNotAdmitted,
+    /// Produce never answers.
+    ProduceHang,
 }
 
 struct ScriptedBeacon {
@@ -948,9 +952,11 @@ impl ScriptedBeacon {
         match step {
             Some(PublishStep::BlindedOk | PublishStep::LocalOk) => Ok(()),
             Some(PublishStep::BlindedHang) => std::future::pending().await,
-            Some(PublishStep::BlindedFail | PublishStep::LocalFail) | None => {
-                Err(block_service::BlockServiceError::Beacon("publish failed".to_string()))
-            }
+            Some(PublishStep::BlindedNotAdmitted) => Err(
+                block_service::BlockServiceError::Admission("no admitted beacon node".to_string()),
+            ),
+            Some(PublishStep::BlindedFail | PublishStep::LocalFail | PublishStep::ProduceHang)
+            | None => Err(block_service::BlockServiceError::Beacon("publish failed".to_string())),
         }
     }
 }
@@ -964,10 +970,14 @@ impl block_service::BeaconBlockClient for ScriptedBeacon {
         _graffiti: Option<&str>,
         _builder_boost_factor: Option<u64>,
     ) -> Result<block_service::ProduceBlockResponse, block_service::BlockServiceError> {
-        let blinded = matches!(
-            self.take(),
-            PublishStep::BlindedFail | PublishStep::BlindedOk | PublishStep::BlindedHang
-        );
+        let blinded = match self.take() {
+            PublishStep::ProduceHang => std::future::pending().await,
+            PublishStep::BlindedFail
+            | PublishStep::BlindedOk
+            | PublishStep::BlindedHang
+            | PublishStep::BlindedNotAdmitted => true,
+            PublishStep::LocalOk | PublishStep::LocalFail => false,
+        };
         self.block(slot, blinded)
     }
 
@@ -1240,31 +1250,90 @@ async fn test_local_publish_failure_does_not_move_the_breaker() {
     assert!(!rig.breaker.is_tripped());
 }
 
-/// The outer proposal timeout cannot classify the publish, so it records nothing.
+/// A publish error from admission is not a builder miss.
+#[tokio::test]
+async fn test_blinded_publish_admission_error_does_not_move_the_breaker() {
+    let rig = proposal_rig(3, vec![PublishStep::BlindedNotAdmitted], &[124]).await;
+    propose_at(&rig, 124).await;
+    assert_eq!(rig.breaker.consecutive_misses(), 0);
+    assert_eq!(rig.breaker.epoch_misses(), 0);
+}
+
+/// Elapsed is the armed duration, or one millisecond more when the paused
+/// instant is not on a millisecond (`deadline_to_tick` adds 999_999 ns).
+fn assert_within_one_tick(actual: Duration, armed: Duration) {
+    let tick = Duration::from_millis(1);
+    assert!(
+        actual == armed || actual == armed.saturating_add(tick),
+        "elapsed {actual:?}, armed {armed:?}"
+    );
+}
+
+/// #771 (RSA I-2): a blinded publish still in flight is a builder miss.
+///
+/// The publish deadline ends `PUBLISH_DEADLINE_MARGIN` before the outer
+/// allowance, so the proposal returns a builder failure and the outer timeout
+/// does not fire.
 #[tokio::test(flavor = "current_thread")]
-async fn test_proposal_timeout_does_not_record_a_miss() {
+async fn test_hung_blinded_publish_is_a_builder_miss_before_the_outer_timeout() {
     let rig = proposal_rig(3, vec![PublishStep::BlindedHang], &[121]).await;
     tokio::time::pause();
-    rig.clock.set_slot(121);
     let allowance = super::block_proposal_allowance(&rig.orchestrator.config.timeouts);
+    let start = tokio::time::Instant::now();
+    propose_at(&rig, 121).await;
+    assert_within_one_tick(start.elapsed(), allowance - super::PUBLISH_DEADLINE_MARGIN);
+    assert_eq!(rig.breaker.consecutive_misses(), 1);
+    assert_eq!(rig.breaker.epoch_misses(), 1);
+}
+
+/// #771: with `PUBLISH_DEADLINE_MARGIN` or less left, the publish deadline has
+/// passed before the publish starts, so it is not armed.
+///
+/// A hung publish ends at the outer timeout and records no miss. A publish
+/// that answers goes out and resets the miss count.
+#[tokio::test(flavor = "current_thread")]
+async fn test_publish_with_no_time_before_the_publish_deadline_is_not_a_miss() {
+    let rig = proposal_rig(
+        3,
+        vec![PublishStep::BlindedFail, PublishStep::BlindedHang, PublishStep::BlindedOk],
+        &[125, 126, 127],
+    )
+    .await;
+    tokio::time::pause();
     let epoch = rig.epoch;
-    let orch = rig.orchestrator;
-    let task = tokio::spawn(async move {
-        let ctx = SlotContext::bare(121, epoch);
-        orch.maybe_propose_block(121, epoch, &ctx, None).await;
-    });
-    tokio::time::sleep(allowance).await;
-    tokio::time::timeout(Duration::from_millis(1), task)
-        .await
-        .expect("the outer timeout ends the proposal")
-        .expect("proposal task");
+    let slot_ms = 12_000u64;
+    let left = super::PUBLISH_DEADLINE_MARGIN - Duration::from_millis(10);
+    propose_at(&rig, 125).await;
+    assert_eq!(rig.breaker.consecutive_misses(), 1);
+
+    rig.clock.set_slot_with_offset_ms(126, slot_ms - left.as_millis() as u64);
+    let start = tokio::time::Instant::now();
+    rig.orchestrator.maybe_propose_block(126, epoch, &SlotContext::bare(126, epoch), None).await;
+    assert_within_one_tick(start.elapsed(), left);
+    assert_eq!(rig.breaker.consecutive_misses(), 1, "the hung publish is not a miss");
+
+    rig.clock.set_slot_with_offset_ms(127, slot_ms - left.as_millis() as u64);
+    rig.orchestrator.maybe_propose_block(127, epoch, &SlotContext::bare(127, epoch), None).await;
+    assert_eq!(rig.breaker.consecutive_misses(), 0, "the publish went out");
+    assert_eq!(rig.breaker.epoch_misses(), 1);
+}
+
+/// An outer timeout before publish, here in produce, records nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn test_outer_timeout_before_publish_does_not_record_a_miss() {
+    let rig = proposal_rig(3, vec![PublishStep::ProduceHang], &[121]).await;
+    tokio::time::pause();
+    let allowance = super::block_proposal_allowance(&rig.orchestrator.config.timeouts);
+    let start = tokio::time::Instant::now();
+    propose_at(&rig, 121).await;
+    assert_within_one_tick(start.elapsed(), allowance);
     assert_eq!(rig.breaker.consecutive_misses(), 0);
-    assert!(!rig.breaker.is_tripped());
+    assert_eq!(rig.breaker.epoch_misses(), 0);
 }
 
 /// The outer allowance is `min(block proposal allowance, time left in the slot)`.
 ///
-/// A hang returns at the shorter of those two. Tokio's timer wheel rounds a
+/// A produce hang returns at the shorter of those two. Tokio's timer wheel rounds a
 /// deadline up by at most one millisecond, so under pause the measured elapsed
 /// is that shorter duration or one millisecond more. A slot that is already
 /// over does not wait out the allowance.
@@ -1272,7 +1341,7 @@ async fn test_proposal_timeout_does_not_record_a_miss() {
 async fn test_proposal_outer_timeout_is_clamped_to_slot_end() {
     let rig = proposal_rig(
         3,
-        vec![PublishStep::BlindedHang, PublishStep::BlindedHang, PublishStep::BlindedHang],
+        vec![PublishStep::ProduceHang, PublishStep::ProduceHang, PublishStep::ProduceHang],
         &[121, 122, 123],
     )
     .await;
@@ -1281,15 +1350,7 @@ async fn test_proposal_outer_timeout_is_clamped_to_slot_end() {
     let slot_ms = 12_000u64;
     assert!(Duration::from_millis(slot_ms) > allowance);
     let epoch = rig.epoch;
-    // `deadline_to_tick` adds 999_999 ns. Elapsed is the armed duration, or
-    // one millisecond more when the paused instant is not on a millisecond.
-    let within_one_tick = |actual: Duration, armed: Duration| {
-        let tick = Duration::from_millis(1);
-        assert!(
-            actual == armed || actual == armed.saturating_add(tick),
-            "elapsed {actual:?}, armed {armed:?}"
-        );
-    };
+    let within_one_tick = assert_within_one_tick;
 
     // Slot already over: remaining is zero, shorter than the allowance.
     rig.clock.set_slot_with_offset_ms(121, slot_ms);
