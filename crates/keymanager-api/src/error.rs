@@ -207,6 +207,7 @@ pub fn map_import_keystore_item_error(err: ImportKeystoreError) -> String {
 pub fn map_delete_keystore_item_error(err: &DeleteKeystoreError) -> String {
     match err {
         DeleteKeystoreError::RemoteKey
+        | DeleteKeystoreError::ReadOnlyRemoteKey
         | DeleteKeystoreError::GrpcRemoteKey
         | DeleteKeystoreError::NotInThisExport => err.to_string(),
         DeleteKeystoreError::Io(_) => {

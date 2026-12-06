@@ -113,6 +113,8 @@ struct RemoteAndKeystore {
     admissions: Arc<crate::key_admission::KeyAdmissionService>,
     keystore: KeystoreManagerAdapter,
     remote: Arc<RemoteKeyManagerAdapter>,
+    /// The Web3Signer keys that `remote` lists as read-only.
+    web3signer: Arc<crate::web3signer_keys::Web3SignerKeys>,
     /// Runs once in the DELETE teardown's cancel, right after its backing check.
     after_backing_check: AfterBackingCheck,
     lifecycle: Arc<keymanager_api::DoppelgangerLifecycle>,
@@ -165,10 +167,12 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
     .with_tracked_keys(Arc::clone(&tracked_keys))
     .with_denylist(denylist)
     .with_admission_service(Arc::clone(&admissions));
+    let web3signer = Arc::new(crate::web3signer_keys::Web3SignerKeys::default());
     let remote = Arc::new(
         RemoteKeyManagerAdapter::new(Arc::clone(&composite), None, pubkey_map.clone(), key_gen_tx)
             .with_tracked_keys(Arc::clone(&tracked_keys))
-            .with_window_cancel(Arc::clone(&admissions)),
+            .with_window_cancel(Arc::clone(&admissions))
+            .with_web3signer_keys("https://web3signer.example", Arc::clone(&web3signer)),
     );
 
     let epoch: Arc<dyn Fn() -> Epoch + Send + Sync> = Arc::new(|| 5);
@@ -198,6 +202,7 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
         admissions,
         keystore,
         remote,
+        web3signer,
         after_backing_check,
         lifecycle,
         pubkey_map,

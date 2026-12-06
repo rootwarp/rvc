@@ -35,6 +35,7 @@ use crate::keymanager_adapters::{spawn_keymanager_api, KeymanagerApiDeps};
 use crate::liveness_loop::spawn_liveness_loop;
 use crate::orchestrator::OrchestratorHandle;
 use crate::startup;
+use crate::web3signer_keys::{spawn_web3signer_key_refresh, Web3SignerKeys};
 
 /// Binary-owned flags that are not part of [`Config`].
 pub struct RunOptions {
@@ -283,6 +284,18 @@ async fn run_with_clock<C: SlotClock + 'static>(
         local_pubkeys,
         Arc::clone(&deletion_denylist),
         Arc::clone(&admissions),
+        &executor,
+    );
+
+    // #1309: list the Web3Signer keys again, and admit a key added after boot
+    // through the same admission (Background; first list after one interval).
+    let web3signer_keys = Arc::new(Web3SignerKeys::new(web3signer_keys));
+    spawn_web3signer_key_refresh(
+        &config,
+        composite_signer.clone(),
+        Arc::clone(&deletion_denylist),
+        Arc::clone(&admissions),
+        Arc::clone(&web3signer_keys),
         &executor,
     );
 
@@ -4331,6 +4344,23 @@ mod tests {
         let deps = src.split("KeymanagerApiDeps {").nth(1).expect("keymanager deps");
         let deps = deps.split("listeners.keymanager").next().expect("deps literal");
         assert!(deps.contains("web3signer_keys,"), "the keymanager gets the Web3Signer keys");
+    }
+
+    /// #1309: `run` starts the Web3Signer key refresh with the registry that
+    /// the keymanager lists, and with the shared admissions.
+    #[test]
+    fn run_starts_the_web3signer_key_refresh_with_the_listed_registry() {
+        let src = include_str!("run.rs");
+        let body = src.split("fn run_with_clock").nth(1).expect("run_with_clock");
+        let body = body.split("\n}\n").next().expect("run_with_clock body");
+        assert!(body.contains("spawn_web3signer_key_refresh("), "run starts the refresh");
+        let call = body.split("spawn_web3signer_key_refresh(").nth(1).unwrap_or_default();
+        let call = call.split(");").next().unwrap_or_default();
+        assert!(call.contains("Arc::clone(&admissions)"), "the shared admissions");
+        assert!(call.contains("Arc::clone(&web3signer_keys)"), "the listed registry");
+        let refresh_at = body.find("spawn_web3signer_key_refresh(");
+        let deps_at = body.find("KeymanagerApiDeps {");
+        assert!(refresh_at < deps_at, "the registry is shared before the keymanager takes it");
     }
 
     /// ARCH-2c: DELETE then refresh skips the denylisted key via admit.

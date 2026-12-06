@@ -121,7 +121,7 @@ interval. An empty list builds no proposer pool.
 | `--no-keymanager` | false | Disable Keymanager API (overrides config file) |
 | `--keymanager-address <ADDR>` | `127.0.0.1:5062` | Keymanager API listen address |
 | `--keymanager-token-file <PATH>` | `./keymanager-api-token.txt` | Bearer token file |
-| `--remote-signer-url <URL>` | none | Web3Signer URL. At startup, rvc loads the keys that this Web3Signer lists. See [With Remote Signer (Web3Signer)](#with-remote-signer-web3signer) |
+| `--remote-signer-url <URL>` | none | Web3Signer URL. At startup and then every 384 s, rvc loads the keys that this Web3Signer lists. See [With Remote Signer (Web3Signer)](#with-remote-signer-web3signer) |
 
 #### gRPC Remote Signer Options
 
@@ -518,7 +518,7 @@ Requires bearer token authentication.
 12. Load keys from secret providers (if `--secret-provider` configured)
 13. Start periodic key refresh (if `--secret-refresh-interval` > 0)
 14. Connect gRPC remote signer (if `--grpc-signer-url` configured). Failure is non-fatal and is not retried until the next process start.
-    Then load the keys of the Web3Signer (if `--remote-signer-url` configured). Failure is non-fatal and is not retried until the next process start.
+    Then load the keys of the Web3Signer (if `--remote-signer-url` configured). Failure is non-fatal. The Web3Signer key refresh lists the keys again every 384 s.
 15. Run doppelganger detection (if enabled, ~2 epochs)
 16. Build services (signer, propagator, duty tracker, builder)
 17. Start Keymanager API server (if enabled)
@@ -923,16 +923,46 @@ protection. rvc does not load a listed key in these cases:
 - The entry is not a valid BLS public key.
 
 The list request times out after 12 s, and rvc does not follow a redirect. If the list request fails, rvc logs `Failed to list the keys of the Web3Signer; no Web3Signer key is
-loaded` at `error` level and starts without these keys. rvc does not send the request again until the
-next start. The line `Loaded the keys of the Web3Signer` gives the counts when the list succeeds.
+loaded` at `error` level and starts without these keys. The line `Loaded the keys of the Web3Signer`
+gives the counts when the list succeeds.
+
+#### Keys added to the Web3Signer after startup
+
+rvc lists the keys of the Web3Signer again every 384 s (one epoch of 32 slots of 12 s). The first
+list of this refresh is 384 s after startup. You do not have to restart rvc for a key that you add to
+the Web3Signer. The refresh loads each listed key that no keystore, secret provider, gRPC signer or
+Keymanager import gives, with these steps:
+
+- Doppelganger detection (when it is on): the key does not sign until its doppelganger window
+  ends. In this run, the window has no restart skip and no epoch-0 bypass, as for a key that the
+  Keymanager API imports. rvc writes no doppelganger hold for the key, so a restart during the
+  window does not keep it: the next start registers the key as a boot key, with the restart skip
+  for a key that has a recent attestation in this slashing database. To keep the full window, do
+  not restart rvc until the window of the key ends.
+- The validator-store registration and slashing protection, as at startup.
+
+The refresh does not load a key that is on the deletion denylist, a key that `DELETE
+/eth/v1/remotekeys` removed after rvc started, or an entry that is not a BLS public key. Thus a key
+that you delete through the Keymanager API does not come back until the next start, also when the
+Web3Signer still lists it. The line `Loaded new keys of the Web3Signer` gives the number of keys
+that a refresh loaded. If a list request fails, rvc logs `Failed to list the keys of the Web3Signer; the next refresh tries
+again` at `warn` level and keeps the keys that it has. Thus, when the list failed at startup, the
+next successful refresh loads the keys.
+
+The refresh does not remove a key. A key that you remove from the Web3Signer stays in rvc until the
+next start, and its sign requests fail.
 
 An `http://` URL needs `RVC_REMOTE_SIGNER_ALLOW_INSECURE=true`, as for a Web3Signer key that the
 Keymanager API imports. The host allowlist (`--remote-signer-allowed-hosts`) and the private-address
 check apply only to `POST /eth/v1/remotekeys`, not to this operator-set URL.
 
 The Keymanager API lists these keys with `readonly: true` and refuses to delete them, because the
-next start loads them again. To stop signing for such a key, remove the key from the Web3Signer and
-restart rvc. Keys that `POST /eth/v1/remotekeys` imports are not affected.
+next start loads them again. This applies also to the keys that the refresh loads. `DELETE
+/eth/v1/remotekeys` and `DELETE /eth/v1/keystores` give the message `read-only: loaded from the
+Web3Signer of --remote-signer-url; remove the key from that Web3Signer, or remove the flag, and
+restart the validator client`. To stop signing for such a key, remove the key from the Web3Signer
+(or remove `--remote-signer-url`) and restart rvc. Keys that `POST /eth/v1/remotekeys` imports are
+not affected.
 
 ### With GCP Secret Manager
 

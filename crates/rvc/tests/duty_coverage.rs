@@ -127,7 +127,7 @@ impl Harness {
                 local_pubkeys: HashSet::new(),
                 pubkey_map: Arc::new(parking_lot::RwLock::new(HashMap::new())),
                 secret_providers: vec![],
-                web3signer_keys: Vec::new(),
+                web3signer_keys: Default::default(),
                 grpc_signer: None,
             }
         });

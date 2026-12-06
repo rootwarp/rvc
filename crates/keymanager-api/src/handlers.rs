@@ -505,9 +505,14 @@ async fn delete_exported_keystores(
                         status = "error",
                         "refusing a remote-only key on keystores DELETE"
                     );
+                    let refusal = if state.remote_key_manager.is_readonly_remote_key(pubkey) {
+                        DeleteKeystoreError::ReadOnlyRemoteKey
+                    } else {
+                        DeleteKeystoreError::RemoteKey
+                    };
                     results.push(DeleteKeystoreResult {
                         status: DeleteStatus::Error,
-                        message: DeleteKeystoreError::RemoteKey.to_string(),
+                        message: refusal.to_string(),
                     });
                     continue;
                 }
@@ -1154,6 +1159,7 @@ fn keystore_delete_touch(result: &Result<bool, DeleteKeystoreError>) -> ConfigTo
         // that import.
         Err(
             DeleteKeystoreError::RemoteKey
+            | DeleteKeystoreError::ReadOnlyRemoteKey
             | DeleteKeystoreError::GrpcRemoteKey
             | DeleteKeystoreError::NotInThisExport,
         ) => ConfigTouch::Refused,

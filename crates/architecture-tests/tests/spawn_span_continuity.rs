@@ -110,7 +110,7 @@
 //!
 //! A window around the spawn line is not classification (2). `monitoring_push` and
 //! `proposer_config_refresh` are spawned in `bootstrap/tasks.rs`; their loops live
-//! in other files. The allow-list is empty. The pin is 17 (6 shape B, 11 detached,
+//! in other files. The allow-list is empty. The pin is 18 (6 shape B, 12 detached,
 //! shape A = 0).
 //!
 //! Census rows are content anchors. A production site is `(file, enclosing
@@ -229,10 +229,10 @@ use rvc_architecture_tests::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Production-site pin. 6 shape B + 11 detached + shape A = 0.
-const PIN: usize = 17;
+/// Production-site pin. 6 shape B + 12 detached + shape A = 0.
+const PIN: usize = 18;
 const SHAPE_B_PIN: usize = 6;
-const DETACHED_PIN: usize = 11;
+const DETACHED_PIN: usize = 12;
 const SHAPE_A_PIN: usize = 0;
 
 const CENSUS: &str = "plan/tracing-2026-08-06/spawn-census.md";
@@ -3638,8 +3638,8 @@ fn census_value_checks_name_the_cell() {
         assert!(census.contains(from), "census no longer holds {from:?}");
         census_anchors_match(&census.replacen(from, to, 1), &root).unwrap_err()
     };
-    let err = edit("## Production sites (17)", "## Production sites (16)");
-    assert!(err.contains("production-sites heading must name the pin 17"), "{err}");
+    let err = edit("## Production sites (18)", "## Production sites (17)");
+    assert!(err.contains("production-sites heading must name the pin 18"), "{err}");
     let epoch = "| `epoch.boundary.runner` | `crates/rvc/src/bootstrap/run.rs` | `run_with_clock` | `crates/rvc/src/orchestrator/epoch_boundary.rs` | `EpochBoundaryTask::run` |\n";
     let err = edit(epoch, "");
     assert!(err.contains("shape-B table has 5 rows, pin is 6"), "{err}");

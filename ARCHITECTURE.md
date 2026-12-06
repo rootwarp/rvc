@@ -744,7 +744,7 @@ The validator client is configured via a TOML file (`config.toml`) or CLI flags:
 - Builder preferences (enabled, boost factor)
 - Doppelganger detection (`--no-doppelganger` to disable)
 - Keymanager API (`--keymanager-enabled`, address, token file)
-- Web3Signer URL (`--remote-signer-url`): its keys are loaded at startup, and the Keymanager API lists them as read-only
+- Web3Signer URL (`--remote-signer-url`): its keys are loaded at startup and by a refresh every 384 s (`web3signer_keys`), and the Keymanager API lists them as read-only
 - Metrics port (default 8080) with `/metrics`, `/health`, `/livez`, and `/readyz`
 - gRPC port (default 50051) with `Healthz` RPC
 - Network preset or custom genesis parameters

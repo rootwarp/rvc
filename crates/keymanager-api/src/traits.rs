@@ -34,6 +34,12 @@ pub enum ImportKeystoreError {
     DeleteInProgress,
 }
 
+/// The refusal of a key that rvc loaded from the Web3Signer of
+/// `--remote-signer-url`. Both DELETE endpoints use it.
+const WEB3SIGNER_KEY_IS_READ_ONLY: &str = "read-only: loaded from the Web3Signer of \
+     --remote-signer-url; remove the key from that Web3Signer, or remove the flag, and restart \
+     the validator client";
+
 #[derive(Debug, Error)]
 pub enum DeleteKeystoreError {
     #[error("I/O error: {0}")]
@@ -46,6 +52,10 @@ pub enum DeleteKeystoreError {
     /// was changed.
     #[error("held by the gRPC remote signer; remove it from the remote signer configuration")]
     GrpcRemoteKey,
+    /// The key was loaded from the Web3Signer of `--remote-signer-url`, and
+    /// the next start loads it again. Nothing was changed.
+    #[error("{}", WEB3SIGNER_KEY_IS_READ_ONLY)]
+    ReadOnlyRemoteKey,
     /// The key was loaded after the snapshot of this DELETE, so the export of
     /// this DELETE does not have its history. Nothing was changed.
     #[error("not in the slashing-protection export; not deleted")]
@@ -338,12 +348,9 @@ pub enum ImportRemoteKeyError {
 pub enum DeleteRemoteKeyError {
     #[error("not found")]
     NotFound,
-    /// The key was loaded at startup from the Web3Signer of
-    /// `--remote-signer-url`. Nothing was changed.
-    #[error(
-        "read-only: loaded at startup from --remote-signer-url; remove the key from the \
-         Web3Signer and restart the validator client"
-    )]
+    /// The key was loaded from the Web3Signer of `--remote-signer-url`, at
+    /// startup or by the refresh. Nothing was changed.
+    #[error("{}", WEB3SIGNER_KEY_IS_READ_ONLY)]
     ReadOnly,
     /// Internal/backend failure. Detail is never echoed to HTTP clients.
     #[error("{0}")]

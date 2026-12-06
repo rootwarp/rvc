@@ -1604,7 +1604,8 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
             }
             fail_import!(ImportKeystoreError::Duplicate);
         }
-        AdmissionOutcome::SkippedDenylisted { .. } => {
+        // `SkippedRemoved` comes only from a Web3Signer admit.
+        AdmissionOutcome::SkippedDenylisted { .. } | AdmissionOutcome::SkippedRemoved { .. } => {
             notify_disable.set(rollback_failed_keystore(
                 &admissions,
                 &keystore_dir,

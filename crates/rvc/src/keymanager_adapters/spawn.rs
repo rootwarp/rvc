@@ -22,6 +22,7 @@ use crate::deletion_denylist::DeletionDenylist;
 use crate::key_admission::KeyAdmissionService;
 use crate::orchestrator::PubkeyMap;
 use crate::quiesce::{QuiesceRegistry, SigningQuiesceAdapter};
+use crate::web3signer_keys::Web3SignerKeys;
 
 use timing::SlotClock;
 
@@ -64,9 +65,9 @@ pub struct KeymanagerApiDeps {
     pub slot_clock: Arc<dyn SlotClock>,
     /// Same lock the liveness loop uses for Safe sidecar cleanup.
     pub tracked_keys: Arc<crate::quiesce::TrackedKeys>,
-    /// Keys that boot loaded from the Web3Signer of
-    /// `keymanager.remote_signer_url`. The API lists them as read-only.
-    pub web3signer_keys: Vec<[u8; 48]>,
+    /// Keys loaded from the Web3Signer of `keymanager.remote_signer_url`, at
+    /// boot and by the refresh. The API lists them as read-only.
+    pub web3signer_keys: Arc<Web3SignerKeys>,
 }
 
 /// Which doppelganger monitor was selected when assembling the keymanager API.
@@ -281,7 +282,7 @@ pub fn build_keymanager_api(
         )
         .with_tracked_keys(Arc::clone(&deps.tracked_keys))
         .with_window_cancel(window_cancel)
-        .with_startup_keys(&web3signer_url, deps.web3signer_keys),
+        .with_web3signer_keys(&web3signer_url, deps.web3signer_keys),
     );
 
     let config_mgr =

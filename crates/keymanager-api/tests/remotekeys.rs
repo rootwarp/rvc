@@ -15,11 +15,11 @@ use rvc_keymanager_api::handlers::{
 };
 use rvc_keymanager_api::lifecycle::ConfigTouch;
 use rvc_keymanager_api::traits::{
-    DeleteRemoteKeyError, ImportRemoteKeyError, Pubkey, RemoteKeyManager,
+    DeleteKeystoreError, DeleteRemoteKeyError, ImportRemoteKeyError, Pubkey, RemoteKeyManager,
 };
 use rvc_keymanager_api::types::{
-    DeleteRemoteKeyResult, DeleteRemoteKeyStatus, DeleteRemoteKeysRequest,
-    DeleteRemoteKeysResponse, ImportRemoteKeyResult, ImportRemoteKeyStatus,
+    DeleteKeystoresResponse, DeleteRemoteKeyResult, DeleteRemoteKeyStatus, DeleteRemoteKeysRequest,
+    DeleteRemoteKeysResponse, DeleteStatus, ImportRemoteKeyResult, ImportRemoteKeyStatus,
     ImportRemoteKeysRequest, ImportRemoteKeysResponse, ListKeystoresResponse,
     ListRemoteKeysResponse, RemoteKeyImport,
 };
@@ -130,6 +130,40 @@ async fn test_delete_readonly_remote_key_is_an_error_item() {
     assert_eq!(resp.data[0].status, DeleteRemoteKeyStatus::Error);
     assert_eq!(resp.data[0].message, DeleteRemoteKeyError::ReadOnly.to_string());
     assert!(resp.data[0].message.contains("--remote-signer-url"), "{}", resp.data[0].message);
+    assert!(app.remote_key_manager.has_remote_key(&test_pubkey(1)), "the key stays");
+}
+
+/// `DELETE /eth/v1/keystores` refuses a read-only key with its own message:
+/// where the key comes from and how to remove it. An imported remote key
+/// keeps the remotekeys message.
+#[tokio::test]
+async fn test_keystore_delete_of_a_readonly_remote_key_says_how_to_remove_it() {
+    let app = TestApp::with_remote_keys(vec![
+        (test_pubkey(1), "https://8.8.8.8:9000".into()),
+        (test_pubkey(2), "https://8.8.8.8:9000".into()),
+    ]);
+    app.remote_key_manager.readonly.lock().push(test_pubkey(1));
+    let pubkeys = [1, 2].map(|id| format!("0x{}", test_pubkey_hex(id)));
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/eth/v1/keystores")
+        .header("Authorization", format!("Bearer {}", common::DEFAULT_TEST_TOKEN))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(serde_json::json!({ "pubkeys": pubkeys }).to_string()))
+        .unwrap();
+
+    let response = app.router().oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let resp: DeleteKeystoresResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.data[0].status, DeleteStatus::Error);
+    assert_eq!(resp.data[0].message, DeleteKeystoreError::ReadOnlyRemoteKey.to_string());
+    for part in ["--remote-signer-url", "Web3Signer", "restart"] {
+        assert!(resp.data[0].message.contains(part), "{part}: {}", resp.data[0].message);
+    }
+    assert_eq!(resp.data[1].status, DeleteStatus::Error);
+    assert_eq!(resp.data[1].message, DeleteKeystoreError::RemoteKey.to_string());
     assert!(app.remote_key_manager.has_remote_key(&test_pubkey(1)), "the key stays");
 }
 

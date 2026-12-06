@@ -1,6 +1,5 @@
 //! Remote key manager adapter for the Keymanager API.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -17,6 +16,7 @@ use tracing::{info, warn};
 use crate::key_admission::KeyAdmissionService;
 use crate::orchestrator::PubkeyMap;
 use crate::quiesce::TrackedKeys;
+use crate::web3signer_keys::Web3SignerKeys;
 
 use super::notifier::{pubkey_hex, KeyChangeNotifier};
 
@@ -30,6 +30,7 @@ use super::notifier::{pubkey_hex, KeyChangeNotifier};
 /// which takes the doppelganger `state_lock`. An import's `on_import` reads
 /// `remote_keys` under `state_lock`, so `remote_keys` is never held while
 /// `state_lock` is taken. The keystore adapter's DELETE uses the same order.
+/// The [`Web3SignerKeys`] lock is taken alone, after `tracked_keys`.
 /// Import and delete hold `tracked_keys` for the whole section, so the
 /// cross-backend duplicate check and the insert cannot interleave with a
 /// keystore import or a secret-provider admit, and a DELETE's window cancel
@@ -45,12 +46,14 @@ use super::notifier::{pubkey_hex, KeyChangeNotifier};
 /// not do this for a gRPC signer's key: it refuses the DELETE.
 pub struct RemoteKeyManagerAdapter {
     composite_signer: Arc<CompositeSigner>,
-    /// Keymanager-imported remote keys and their URLs, after the read-only
-    /// startup keys. Changed only while `tracked_keys` is held.
+    /// Keymanager-imported remote keys and their URLs. Changed only while
+    /// `tracked_keys` is held.
     remote_keys: Mutex<Vec<(Pubkey, String)>>,
-    /// Keys loaded at startup from `--remote-signer-url`. DELETE refuses them.
-    /// Set only at construction.
-    readonly: HashSet<Pubkey>,
+    /// Keys loaded from `--remote-signer-url`, at boot and by the refresh.
+    /// They are listed before the imported keys, and DELETE refuses them.
+    web3signer: Arc<Web3SignerKeys>,
+    /// The listed URL of the `web3signer` keys, without its credentials.
+    web3signer_url: String,
     /// The key-set lock shared with the keystore adapter. Used only as a lock:
     /// remote pubkeys are not pushed into it.
     tracked_keys: Arc<TrackedKeys>,
@@ -78,7 +81,8 @@ impl RemoteKeyManagerAdapter {
         Self {
             composite_signer,
             remote_keys: Mutex::new(Vec::new()),
-            readonly: HashSet::new(),
+            web3signer: Arc::default(),
+            web3signer_url: String::new(),
             tracked_keys: Arc::new(TrackedKeys::new()),
             allowed_hosts,
             warned_no_allowlist: AtomicBool::new(false),
@@ -99,22 +103,19 @@ impl RemoteKeyManagerAdapter {
         self
     }
 
-    /// List `keys`, which boot loaded from the Web3Signer at `url`
+    /// List the keys of `keys`, which rvc loaded from the Web3Signer at `url`
     /// (`--remote-signer-url`), as read-only remote keys.
     ///
-    /// They are listed with `readonly: true`. `DELETE /eth/v1/remotekeys`
-    /// refuses them, because the next start loads them again from the
-    /// Web3Signer. `DELETE /eth/v1/keystores` refuses them as remote keys.
-    /// Boot registered them on the composite signer and in `PubkeyMap`, so
-    /// this adds them to neither.
+    /// They are listed with `readonly: true`, and both DELETE endpoints
+    /// refuse them, because the next start loads them again from the
+    /// Web3Signer. Boot and the refresh register them on the composite signer
+    /// and in `PubkeyMap`, so this adds them to neither. A successful DELETE
+    /// of an imported key is recorded in `keys`, so the refresh does not load
+    /// that key again in this run.
     #[must_use]
-    pub fn with_startup_keys(mut self, url: &str, keys: Vec<Pubkey>) -> Self {
-        let listed = self.remote_keys.get_mut();
-        for pubkey in keys {
-            if self.readonly.insert(pubkey) {
-                listed.push((pubkey, url.to_string()));
-            }
-        }
+    pub fn with_web3signer_keys(mut self, url: &str, keys: Arc<Web3SignerKeys>) -> Self {
+        self.web3signer = keys;
+        self.web3signer_url = url.to_string();
         self
     }
 
@@ -161,11 +162,19 @@ impl RemoteKeyManagerAdapter {
 
 impl RemoteKeyManager for RemoteKeyManagerAdapter {
     fn list_remote_keys(&self) -> Vec<(Pubkey, String)> {
-        self.remote_keys.lock().clone()
+        let mut listed: Vec<(Pubkey, String)> = self
+            .web3signer
+            .keys()
+            .into_iter()
+            .map(|pubkey| (pubkey, self.web3signer_url.clone()))
+            .collect();
+        listed.extend(self.remote_keys.lock().iter().cloned());
+        listed
     }
 
     fn has_remote_key(&self, pubkey: &Pubkey) -> bool {
-        self.remote_keys.lock().iter().any(|(pk, _)| pk == pubkey)
+        self.web3signer.contains(pubkey)
+            || self.remote_keys.lock().iter().any(|(pk, _)| pk == pubkey)
     }
 
     fn has_grpc_remote_key(&self, pubkey: &Pubkey) -> bool {
@@ -173,7 +182,7 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
     }
 
     fn is_readonly_remote_key(&self, pubkey: &Pubkey) -> bool {
-        self.readonly.contains(pubkey)
+        self.web3signer.contains(pubkey)
     }
 
     fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError> {
@@ -212,6 +221,7 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
         self.run_section_hook("before_change");
         self.composite_signer.add_remote_key(pubkey, Arc::new(remote_signer));
         keys.push((pubkey, url));
+        self.web3signer.clear_removed(&pubkey);
 
         // Update shared pubkey_map and notify under the same locks as the
         // registry mutation. Invalid BLS bytes skip the map entry but still
@@ -265,7 +275,7 @@ impl RemoteKeyManagerAdapter {
     /// The removal of [`RemoteKeyManager::delete_remote_key_then`]. The caller
     /// holds `tracked_keys`.
     fn delete_under_key_set(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
-        if self.readonly.contains(pubkey) {
+        if self.web3signer.contains(pubkey) {
             return Err(DeleteRemoteKeyError::ReadOnly);
         }
         let mut keys = self.remote_keys.lock();
@@ -274,6 +284,7 @@ impl RemoteKeyManagerAdapter {
             self.run_section_hook("before_change");
             keys.remove(pos);
             self.composite_signer.remove_remote_key(pubkey);
+            self.web3signer.record_removed(*pubkey);
 
             // Still under `tracked_keys`, and before K leaves `PubkeyMap`. A
             // key that another backend holds keeps its window. The cancel never

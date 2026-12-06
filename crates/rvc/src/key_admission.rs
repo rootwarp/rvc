@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crypto::{CompositeSigner, SecretKey};
+use crypto::{CompositeSigner, PublicKey, SecretKey, Signer, TypedSigner};
 use doppelganger::{ForwardWindowMachine, MonotonicEpochClock};
 use observability::logging::TruncatedPubkey;
 use thiserror::Error;
@@ -22,6 +22,7 @@ use crate::deletion_denylist::DeletionDenylist;
 use crate::keymanager_adapters::KeyChangeNotifier;
 use crate::orchestrator::PubkeyMap;
 use crate::quiesce::TrackedKeys;
+use crate::web3signer_keys::Web3SignerKeys;
 
 /// Where an admitted key came from.
 ///
@@ -55,6 +56,9 @@ pub enum AdmissionOutcome {
     SkippedDenylisted { pubkey: [u8; 48] },
     /// Already present in `PubkeyMap`; idempotent no-op (no generation bump).
     AlreadyPresent { pubkey: [u8; 48] },
+    /// A Web3Signer key that `DELETE /eth/v1/remotekeys` removed in this run.
+    /// See [`KeyAdmissionService::admit_web3signer_key`]. Not an error.
+    SkippedRemoved { pubkey: [u8; 48] },
 }
 
 /// Fallible admission failures.
@@ -340,6 +344,97 @@ impl KeyAdmissionService {
         );
 
         Ok(AdmissionOutcome::Admitted { pubkey, key_gen, inserted_row })
+    }
+
+    /// Admit `public_key`, which the Web3Signer `signer` signs for, as a
+    /// read-only key of `web3signer`.
+    ///
+    /// The Web3Signer key refresh calls this for a key that the Web3Signer
+    /// lists and no backend holds. The key gets the checks of a
+    /// [`AdmissionSource::RawSecret`] admit, in the same order: the denylist
+    /// check before and after the change, the signer, `PubkeyMap`, the
+    /// validators row, the forward window (when doppelganger detection is on),
+    /// and the generation bump last. Slashing protection applies to the key
+    /// on the typed request path, as to a boot key.
+    ///
+    /// It holds the [`Self::with_tracked_keys`] lock for every step. Thus a
+    /// key that `DELETE /eth/v1/remotekeys` removed in this run is skipped
+    /// ([`AdmissionOutcome::SkippedRemoved`]), and a key that another backend
+    /// holds is [`AdmissionOutcome::AlreadyPresent`]. Like [`Self::admit`],
+    /// it can wait for the lock, so a runtime worker must not call it.
+    pub fn admit_web3signer_key<S>(
+        &self,
+        public_key: PublicKey,
+        signer: Arc<S>,
+        web3signer: &Web3SignerKeys,
+    ) -> Result<AdmissionOutcome, AdmissionError>
+    where
+        S: Signer + TypedSigner + 'static,
+    {
+        const SOURCE: &str = "web3signer";
+        let pubkey = public_key.to_bytes();
+        let _key_set = self.tracked_keys.as_ref().map(|keys| keys.lock());
+
+        if self.denylist.contains(&pubkey) {
+            return Ok(Self::skipped_denylisted(pubkey, SOURCE));
+        }
+        if web3signer.was_removed(&pubkey) {
+            return Ok(AdmissionOutcome::SkippedRemoved { pubkey });
+        }
+        if self.composite_signer.has_any_backend(&pubkey) || self.pubkey_is_present(&pubkey) {
+            return Ok(AdmissionOutcome::AlreadyPresent { pubkey });
+        }
+
+        self.composite_signer.add_remote_key(pubkey, signer);
+        web3signer.insert(pubkey);
+        self.notifier.pubkey_map().write().insert(pubkey, public_key.clone());
+
+        #[cfg(test)]
+        if let Some(hook) =
+            self.after_map_insert.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+        {
+            hook();
+        }
+
+        let inserted_row =
+            match self.validator_store.add_validator_durable(ValidatorConfig::new(pubkey)) {
+                Ok(inserted) => inserted,
+                Err(e) => {
+                    self.unpublish_web3signer_key(&pubkey, web3signer);
+                    return Err(AdmissionError::Persist(e.to_string()));
+                }
+            };
+
+        if self.denylist.contains(&pubkey) {
+            self.unpublish_web3signer_key(&pubkey, web3signer);
+            if inserted_row {
+                self.remove_inserted_row(&pubkey);
+            }
+            return Ok(Self::skipped_denylisted(pubkey, SOURCE));
+        }
+
+        if let Some(ref machine) = self.machine {
+            machine.register_for_import(&public_key, self.epoch_clock.current_epoch());
+        }
+        self.notifier.notify();
+        let key_gen = *self.key_gen_tx.borrow();
+        info!(
+            pubkey = %TruncatedPubkey::new(&format!("0x{}", hex::encode(pubkey))),
+            source = SOURCE,
+            key_gen,
+            "Admitted key"
+        );
+        Ok(AdmissionOutcome::Admitted { pubkey, key_gen, inserted_row })
+    }
+
+    /// Undo the signer, read-only and map steps of a Web3Signer admit, and
+    /// bump the generation so duty caches drop the key.
+    fn unpublish_web3signer_key(&self, pubkey: &[u8; 48], web3signer: &Web3SignerKeys) {
+        self.composite_signer.remove_remote_key(pubkey);
+        web3signer.remove(pubkey);
+        self.notifier.pubkey_map().write().remove(pubkey);
+        self.cancel_forward_window(pubkey);
+        self.notifier.notify();
     }
 
     /// Drop signer and map state. Does not change the validators row.

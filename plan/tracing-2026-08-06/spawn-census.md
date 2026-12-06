@@ -1,6 +1,6 @@
 # TRC-6a — executor spawn census
 
-Production executor sites. Shape A = 0. Shape B = 6. Detached = 11. Total = 17.
+Production executor sites. Shape A = 0. Shape B = 6. Detached = 12. Total = 18.
 
 `register_opt(..., None)` is not a site. A `// detached:` comment sits on the line immediately above each detached call. The six shape B calls have no such comment.
 
@@ -10,7 +10,7 @@ Rows are content anchors. A line number is not a key. `census_anchors_match_sour
 
 Production sites are `(file, enclosing item, task, call)`. Shape B loops are `(loop file, item containing the loop)`. Not-sites are `(file, enclosing item, task)`. The task is the whole first argument: a plain string literal, or a `const` item in the production prefix, outside every `()` `[]` `{}`, with no `#[cfg]` or `#[cfg_attr]`, whose initializer is a plain string followed by `;`. A const generic parameter is not a declaration. A twin `const` at any depth, or any other ident of that name in the prefix (`let`, `static`, `use`, a parameter, a pattern), fails the call; the lookup is lexical, not a scope resolver. The next token is a comma. The scan reads lexer tokens. `enclosing_item` resolves the item on the production prefix, the source above the first `#[cfg(test)]` followed by `mod`. A `mod`, `impl`, `trait`, or `macro_rules!` inside a function keeps that function as a prefix (`first::L::run`). A hit inside an item whose name is declared twice, an untrusted token stream, or a hit outside every fn and `macro_rules!` fails the file. A path cell is repo-relative. Each table has one heading, the expected header, and one separator; an indented row, a code fence, or a second table fails the check.
 
-## Production sites (17)
+## Production sites (18)
 
 | File | Item | Task | Call | Bucket | Reason |
 |---|---|---|---|---|---|
@@ -31,8 +31,9 @@ Production sites are `(file, enclosing item, task, call)`. Shape B loops are `(l
 | `crates/rvc/src/keymanager_adapters/spawn.rs` | `spawn_keymanager_api` | `keymanager_api` | spawn | detached | Keymanager API server; serve loop is `KeymanagerServer::serve_on` in `crates/keymanager-api`, out of scope. |
 | `crates/rvc/src/liveness_loop.rs` | `spawn_liveness_loop` | `liveness_loop` | spawn | B | Iteration loop in `LivenessObservationLoop::run`. TRC-6b owns the per-iteration root. |
 | `crates/rvc/src/slashing_monitor.rs` | `spawn_with_interval` | `slashing_monitor` | spawn | B | Iteration loop in `spawn_with_interval`. TRC-6b owns the per-iteration root. |
+| `crates/rvc/src/web3signer_keys.rs` | `spawn_web3signer_key_refresh` | `web3signer_key_refresh` | spawn | detached | `Web3SignerKeyRefresh::run`: one Web3Signer key list per interval; each refresh logs its own result. |
 
-Shape A = 0. None of the 17 inherit a caller trace as a shape A root.
+Shape A = 0. None of the 18 inherit a caller trace as a shape A root.
 
 ## Shape B loop sites
 
@@ -64,7 +65,7 @@ The first bare `#[cfg(test)]` in `crates/rvc/src/liveness_loop.rs` sits on a fun
 
 Truncating the file at the first bare `#[cfg(test)]` hides that spawn. The gate ends the production region at the first token `#[cfg(test)]` followed by `mod`, not at the first bare attribute.
 
-`crates/architecture-tests/tests/spawn_span_continuity.rs` pins this census at 17 under tracing ADR-009. The gate treats `///` and `//!` as comments, and does not count `register_opt(..., None)`. A site passes only when the preceding non-empty line is a `// detached:` comment, or it is one of the six shape-B rows and the loop file contains `follows_from` and one `parent: None,` whose next argument is that task. The item that holds the root is the census loop item. The first `loop {` after the root inside the root's block must be provably in place, or the row fails: the loop opens a statement, is a match arm value, or is a statement `let NAME =` value, and every opener between it and the root's block is a `{` in one exact shape (a bare or labeled block, `else {` after an accepted `if`, `loop {`, or an `if`/`while`/`for`/`match` head of plain tokens with no closure, `async`, `move`, `const`, `unsafe`, or macro). A `(` or `[` group or any other block on that path fails the row. The allow-list is empty.
+`crates/architecture-tests/tests/spawn_span_continuity.rs` pins this census at 18 under tracing ADR-009. The gate treats `///` and `//!` as comments, and does not count `register_opt(..., None)`. A site passes only when the preceding non-empty line is a `// detached:` comment, or it is one of the six shape-B rows and the loop file contains `follows_from` and one `parent: None,` whose next argument is that task. The item that holds the root is the census loop item. The first `loop {` after the root inside the root's block must be provably in place, or the row fails: the loop opens a statement, is a match arm value, or is a statement `let NAME =` value, and every opener between it and the root's block is a `{` in one exact shape (a bare or labeled block, `else {` after an accepted `if`, `loop {`, or an `if`/`while`/`for`/`match` head of plain tokens with no closure, `async`, `move`, `const`, `unsafe`, or macro). A `(` or `[` group or any other block on that path fails the row. The allow-list is empty.
 
 ## A-12 pin
 

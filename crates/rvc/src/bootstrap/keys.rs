@@ -19,6 +19,7 @@ use super::BootstrapError;
 use crate::config::{redact_url, Config, ConfigError, ServiceBuilder};
 use crate::deletion_denylist::DeletionDenylist;
 use crate::orchestrator::PubkeyMap;
+use crate::web3signer_keys::parse_listed_pubkey;
 
 /// Handles produced by [`load_signing_keys`].
 ///
@@ -289,12 +290,6 @@ fn insert_remote_pubkeys(
     bytes
 }
 
-/// Parse a `publicKeys` entry (`0x` and 96 hex digits).
-fn parse_listed_pubkey(entry: &str) -> Option<[u8; 48]> {
-    let digits = entry.strip_prefix("0x").unwrap_or(entry);
-    hex::decode(digits).ok()?.try_into().ok()
-}
-
 /// Register the keys of the Web3Signer at `keymanager.remote_signer_url`.
 ///
 /// Lists `GET /api/v1/eth2/publicKeys` once. Entries that do not parse,
@@ -304,8 +299,9 @@ fn parse_listed_pubkey(entry: &str) -> Option<[u8; 48]> {
 /// validator-store registration and slashing protection apply to them as to
 /// the other startup keys.
 ///
-/// A failed listing is logged and is terminal for this startup: no Web3Signer
-/// key is loaded, and the listing is not retried. Returns the keys loaded.
+/// A failed listing is logged, and boot loads no Web3Signer key. The
+/// Web3Signer key refresh ([`crate::web3signer_keys`]) lists the keys again
+/// later. Returns the keys loaded.
 async fn load_web3signer_keys(
     config: &Config,
     composite_signer: &CompositeSigner,

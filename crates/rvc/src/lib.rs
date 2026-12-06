@@ -28,6 +28,7 @@ pub mod pubkey_index;
 pub mod quiesce;
 pub mod slashing_monitor;
 pub mod startup;
+pub mod web3signer_keys;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_metrics;

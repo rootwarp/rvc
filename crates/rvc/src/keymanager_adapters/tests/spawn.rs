@@ -81,7 +81,7 @@ fn spawn_test_deps(
             clock
         },
         tracked_keys: Arc::new(crate::quiesce::TrackedKeys::new()),
-        web3signer_keys: Vec::new(),
+        web3signer_keys: Default::default(),
     }
 }
 
@@ -546,7 +546,7 @@ async fn build_keymanager_api_lists_startup_web3signer_keys_read_only() {
     config.keymanager.remote_signer_url = Some("https://operator:hunter2@signer:9000".into());
     let mut deps = spawn_test_deps(dir.path(), None);
     let pk = SecretKey::generate().public_key().to_bytes();
-    deps.web3signer_keys = vec![pk];
+    deps.web3signer_keys = Arc::new(crate::web3signer_keys::Web3SignerKeys::new([pk]));
 
     let built = build_keymanager_api(&config, deps).expect("build").expect("enabled");
     let token = std::fs::read_to_string(&built.token_path).expect("token file");

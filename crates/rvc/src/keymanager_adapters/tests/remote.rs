@@ -5,6 +5,9 @@ use keymanager_api::lifecycle::ConfigTouch;
 use keymanager_api::traits::DeleteRemoteKeyError;
 use keymanager_api::ImportKind;
 
+use crate::key_admission::AdmissionOutcome;
+use crate::web3signer_keys::Web3SignerKeys;
+
 // --- RemoteKeyManagerAdapter tests ---
 
 #[test]
@@ -944,7 +947,7 @@ fn boot_web3signer_key() -> (Arc<CompositeSigner>, PubkeyMap, RemoteKeyManagerAd
     let (tx, _rx) = watch::channel(0u64);
     let adapter =
         RemoteKeyManagerAdapter::new(Arc::clone(&composite), None, pubkey_map.clone(), tx)
-            .with_startup_keys(REMOTE_URL, vec![pk]);
+            .with_web3signer_keys(REMOTE_URL, Arc::new(Web3SignerKeys::new([pk])));
     (composite, pubkey_map, adapter, pk)
 }
 
@@ -987,4 +990,49 @@ fn startup_web3signer_key_import_is_a_duplicate() {
 
     assert!(matches!(result, Err(ImportRemoteKeyError::Duplicate)), "got {result:?}");
     assert_eq!(adapter.list_remote_keys().len(), 1);
+}
+
+// --- Keys that the refresh loads from `--remote-signer-url` (#1309) ---
+
+/// Admit `pk` as the Web3Signer key refresh does.
+fn refresh_admit(f: &RemoteAndKeystore, pk: Pubkey) -> AdmissionOutcome {
+    let public = crypto::PublicKey::from_bytes(&pk).expect("point");
+    let config = remote_signer_client::RemoteSignerConfig::new(REMOTE_URL);
+    let signer = Arc::new(remote_signer_client::RemoteSigner::new(config, vec![pk]).unwrap());
+    f.admissions.admit_web3signer_key(public, signer, &f.web3signer).expect("admit")
+}
+
+#[test]
+fn refresh_loaded_key_is_listed_read_only_and_remote_delete_refuses_it() {
+    let f = remote_and_keystore_fixture();
+    let pk = SecretKey::generate().public_key().to_bytes();
+
+    let outcome = refresh_admit(&f, pk);
+
+    assert!(matches!(outcome, AdmissionOutcome::Admitted { .. }), "got {outcome:?}");
+    assert_eq!(f.remote.list_remote_keys(), vec![(pk, "https://web3signer.example".to_string())]);
+    assert!(f.remote.is_readonly_remote_key(&pk));
+    let result = f.remote.delete_remote_key(&pk);
+    assert!(matches!(result, Err(DeleteRemoteKeyError::ReadOnly)), "got {result:?}");
+    assert!(f.composite.has_typed_remote(&pk), "the key keeps signing");
+}
+
+/// A key that `DELETE /eth/v1/remotekeys` removed does not come back from the
+/// Web3Signer in this run. A `POST` import of it ends that, and is the only
+/// way back.
+#[test]
+fn remote_delete_keeps_the_refresh_from_loading_the_key_again() {
+    let f = remote_and_keystore_fixture();
+    let pk = SecretKey::generate().public_key().to_bytes();
+    import_remote_only(&f, pk);
+
+    let deleted = f.remote.delete_remote_key(&pk);
+    let after_delete = refresh_admit(&f, pk);
+    f.remote.import_remote_key(pk, REMOTE_URL.to_string()).expect("re-import");
+
+    assert!(matches!(deleted, Ok(true)), "got {deleted:?}");
+    assert!(matches!(after_delete, AdmissionOutcome::SkippedRemoved { .. }), "{after_delete:?}");
+    assert!(!f.web3signer.was_removed(&pk), "the re-import ends the removal");
+    assert!(!f.remote.is_readonly_remote_key(&pk), "the re-imported key stays writable");
+    assert_eq!(f.web3signer.removed_len(), 0);
 }

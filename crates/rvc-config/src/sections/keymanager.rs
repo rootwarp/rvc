@@ -87,8 +87,9 @@ pub struct KeymanagerArgs {
     #[arg(id = "keymanager_token_file", long = "keymanager-token-file")]
     pub token_file: Option<PathBuf>,
 
-    /// Web3Signer URL. At startup, rvc loads the keys that this Web3Signer
-    /// lists, behind doppelganger detection and slashing protection
+    /// Web3Signer URL. At startup and then every 384 s, rvc loads the keys
+    /// that this Web3Signer lists, behind doppelganger detection and slashing
+    /// protection
     #[arg(long = "remote-signer-url")]
     pub remote_signer_url: Option<String>,
 

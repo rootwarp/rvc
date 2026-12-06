@@ -164,7 +164,19 @@ impl DeletionDenylist {
     /// write ends. While the set is locked, this returns `true` for each key.
     /// The caller must skip the key then, and ask again later.
     pub fn contains_or_busy(&self, pubkey: &[u8; 48]) -> bool {
-        self.keys.try_lock().is_none_or(|keys| keys.contains(pubkey))
+        self.try_contains(pubkey).unwrap_or(true)
+    }
+
+    /// Whether `pubkey` is denylisted, or `None` while [`Self::insert`] or
+    /// [`Self::remove`] writes the file. This does not wait.
+    pub fn try_contains(&self, pubkey: &[u8; 48]) -> Option<bool> {
+        self.keys.try_lock().map(|keys| keys.contains(pubkey))
+    }
+
+    /// Lock the set as a file write does, until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_busy(&self) -> impl Drop + '_ {
+        self.keys.lock()
     }
 
     /// Snapshot of all denylisted pubkeys (for loaders that need a `HashSet`).
@@ -628,10 +640,12 @@ mod tests {
         denylist.insert(&denied).unwrap();
         let answers = || [&denied, &other].map(|key| denylist.contains_or_busy(key));
 
-        let write = denylist.keys.lock();
+        let write = denylist.hold_busy();
         assert_eq!(answers(), [true, true], "A locked set must deny each key.");
+        assert_eq!(denylist.try_contains(&other), None, "busy is not a denial");
         drop(write);
         assert_eq!(answers(), [true, false], "A free set must deny only its keys.");
+        assert_eq!(denylist.try_contains(&other), Some(false));
     }
 
     #[test]
