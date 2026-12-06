@@ -12,9 +12,9 @@
 //! `#[cfg(test)] mod` is skipped: it is test code.
 //!
 //! - Call sites: each call of `beacon_admission_revoked`,
-//!   `admission_revoked_by` and `capture_admission`, each `.refusal(..)` call
-//!   (the `StartGate` check), and each call of a local closure that wraps one
-//!   of them. No gate may enclose a call site. The set of
+//!   `admission_revoked_by`, `capture_admission` and `start_check` (the
+//!   sign-start check), each `.refusal(..)` call (the `StartGate` check), and
+//!   each call of a local closure that wraps one of them. No gate may enclose a call site. The set of
 //!   (file, function, callee) sites is exact, so a new or moved site must be
 //!   added to `EXPECTED_SITES`, and each new check gets a review here.
 //! - Definitions: each function in `LEAF_DEFINITIONS` is defined exactly once
@@ -73,7 +73,7 @@ use syn::{
 };
 
 const ADMISSION_CALLS: &[&str] =
-    &["beacon_admission_revoked", "admission_revoked_by", "capture_admission"];
+    &["beacon_admission_revoked", "admission_revoked_by", "capture_admission", "start_check"];
 
 /// Method calls that run an admission check (`StartGate::refusal`).
 const ADMISSION_METHODS: &[&str] = &["refusal"];
@@ -86,12 +86,13 @@ const EXPECTED_SITES: &[(&str, &str, &str)] = &[
     ("core.rs", "refusal", "revoked"),
     ("core.rs", "reserve_then_sign", "admission_revoked_by"),
     ("core.rs", "reserve_then_sign", "refusal"),
-    ("core.rs", "reserve_then_sign", "refusal"),
+    ("core.rs", "reserve_then_sign", "start_check"),
     ("core.rs", "sign_nonslashable_inner", "check"),
     ("core.rs", "sign_nonslashable_inner", "check"),
-    ("core.rs", "sign_nonslashable_inner", "refusal"),
+    ("core.rs", "sign_nonslashable_inner", "start_check"),
     ("core.rs", "sign_slashable_with_body", "beacon_admission_revoked"),
     ("core.rs", "sign_slashable_with_body", "capture_admission"),
+    ("core.rs", "start_check", "refusal"),
     ("gate.rs", "gate_decision", "beacon_admission_revoked"),
     ("lib.rs", "beacon_admission_revoked", "admission_revoked_by"),
     ("lib.rs", "beacon_admission_revoked", "capture_admission"),
@@ -109,6 +110,7 @@ fn admission_name(name: &str) -> bool {
 /// admission.
 const LEAF_DEFINITIONS: &[(&str, Option<&str>, &str)] = &[
     ("core.rs", Some("StartGate"), "refusal"),
+    ("core.rs", None, "start_check"),
     ("lib.rs", Some("BeaconAdmission"), "holds"),
     ("lib.rs", None, "admission_revoked_by"),
     ("lib.rs", None, "beacon_admission_revoked"),

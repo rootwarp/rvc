@@ -20,7 +20,9 @@
 //!      timeout) → reconcile. A detection refusal there keeps the row. An
 //!      admission refusal there deletes the row this call inserted; if that
 //!      delete fails, the row is kept. A row from an earlier sign is never
-//!      deleted;
+//!      deleted. When BLS returns a signature, read the detection latch
+//!      again: a detection during the BLS call drops the signature and keeps
+//!      the row;
 //!    - record the standard RVC slashable metric families via
 //!      [`crate::core::StandardSlashableHooks`].
 //!
@@ -45,7 +47,10 @@
 //!    return that error immediately. For these duties it is the last
 //!    admission check before BLS.
 //! 2. Delegate to [`crate::core::sign_nonslashable_core`] (same duration as slashable),
-//!    which re-checks doppelganger only, then signs. No slashing-DB staging or
+//!    which re-checks doppelganger only, then signs. When the backend returns
+//!    a signature, the core reads the doppelganger detection latch again. A
+//!    detection that latched during the backend call drops the signature
+//!    ([`SigningGateError::BlockedByDoppelganger`]). No slashing-DB staging or
 //!    committing occurs — these operations are not slashable by the Ethereum
 //!    consensus spec.
 //!
@@ -436,7 +441,10 @@ impl SigningGate {
     /// Facade wrapper: `gate_decision` then [`sign_nonslashable_core`].
     ///
     /// Maps the core's neutral [`NonSlashableFailure`] onto [`SigningGateError`].
-    /// The no-lock invariant lives on the core helper.
+    /// A sign-start refusal before the backend call and a signature dropped
+    /// after it each log one WARN that names the [`crate::StartRefusal`]
+    /// cause, and return [`crate::StartRefusal::error`]. The no-lock
+    /// invariant lives on the core helper.
     async fn sign_nonslashable(
         &self,
         pubkey: &PublicKey,
@@ -469,8 +477,25 @@ impl SigningGate {
         .await
         {
             Ok(sig) => Ok(sig.to_bytes().to_vec()),
-            // The gate passes no start gate, so the core does not return these.
-            Err(NonSlashableFailure::Refused(e) | NonSlashableFailure::Dropped(e)) => Err(e),
+            // With no store gate, the start check reads only the detection latch.
+            Err(NonSlashableFailure::Refused(refusal)) => {
+                warn!(
+                    pubkey = %TruncatedPubkey::new(&pubkey_hex),
+                    op = op_name,
+                    refusal = %refusal,
+                    "SigningGate: the sign-start check refused the sign before the backend call"
+                );
+                Err(refusal.error())
+            }
+            Err(NonSlashableFailure::Dropped(refusal)) => {
+                warn!(
+                    pubkey = %TruncatedPubkey::new(&pubkey_hex),
+                    op = op_name,
+                    refusal = %refusal,
+                    "SigningGate: the signer dropped the signature after the backend returned"
+                );
+                Err(refusal.error())
+            }
             Err(NonSlashableFailure::Blocked) => {
                 warn!(
                     pubkey = %TruncatedPubkey::new(&pubkey_hex),

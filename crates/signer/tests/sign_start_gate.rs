@@ -740,3 +740,160 @@ async fn a_detection_before_the_backend_starts_gets_no_selection_proof() {
         "The caller must get the doppelganger refusal. The result was {result:?}."
     );
 }
+
+/// #1316: with no store gate, a doppelganger detection latches after the entry
+/// check of a non-slashable sign and before the backend starts. The start check
+/// reads the detection latch, and the backend gets no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_store_gate_a_detection_before_the_backend_starts_gets_no_selection_proof() {
+    let fx = Fixture::without_store_gate();
+    let park = fx.park_before_the_start();
+    let result = park.change_then_join(fx.selection_proof(), || fx.record.detect()).await;
+
+    fx.record_is(&[Detect], "With no store gate, the backend must not start after a detection.");
+    assert!(
+        matches!(result, Err(SignerError::BlockedByDoppelganger)),
+        "The caller must get the doppelganger refusal. The result was {result:?}."
+    );
+}
+
+/// #1316: with no store gate, a doppelganger detection latches during the
+/// backend sign. The backend finishes, and the check after it returns drops
+/// the signature. The block row stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_store_gate_a_detection_during_the_backend_sign_gets_no_signature() {
+    for duty in [PROOF, BLOCK] {
+        let fx = Fixture::without_store_gate();
+        let park = fx.hold_backend();
+        let sign = if duty == PROOF { fx.selection_proof() } else { fx.block() };
+        let result = park.change_then_join(sign, || fx.record.detect()).await;
+
+        fx.record_is(&[Start, Detect, End], "The started sign must end.");
+        assert!(
+            matches!(result, Err(SignerError::BlockedByDoppelganger)),
+            "{duty:?}: the caller must get the doppelganger refusal and no signature. \
+             The result was {result:?}."
+        );
+        if duty == BLOCK {
+            let reserved = reserved_block_row().await;
+            assert_eq!(
+                fx.block_rows(),
+                reserved,
+                "A dropped signature must keep the reserved row."
+            );
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The WARN lines of the process that name `pubkey`.
+///
+/// The slashable sign logs on a blocking thread, so a thread-local subscriber
+/// does not see it. The first call installs one global WARN subscriber. The
+/// filter on the truncated pubkey keeps the lines of one fixture.
+fn warns_of(pubkey: &PublicKey) -> Vec<String> {
+    static LOGS: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    let logs = LOGS.get_or_init(|| {
+        let logs = LogBuf::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        logs
+    });
+    let truncated =
+        observability::logging::TruncatedPubkey::new(&hex::encode(pubkey.to_bytes())).to_string();
+    let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+    text.lines()
+        .filter(|line| line.contains("WARN") && line.contains(&truncated))
+        .map(str::to_string)
+        .collect()
+}
+
+/// #1312 review: a doppelganger detection latches while the start check of a
+/// block sign waits for the store lock, and the store and the admission hold.
+/// The signer refuses with `BlockedByDoppelganger` and keeps the row. Its WARN
+/// names the doppelganger refusal, not the validator store. A store refusal at
+/// the same point still gets the store WARN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detection_during_the_store_read_before_bls_gets_the_doppelganger_warn() {
+    const STORE: &str = "the validator store refused the key";
+    const DOPPELGANGER: &str = "blocked by doppelganger gate after reserve, before BLS";
+    let cases = [
+        ("detection", Detect, DOPPELGANGER, STORE),
+        ("store refusal", Disable, STORE, DOPPELGANGER),
+    ];
+    warns_of(&SecretKey::generate().public_key());
+    for (case, event, want, other) in cases {
+        let (fx, park) = (Fixture::new(), Arc::new(Park::default()));
+        *fx.record.store_lock.lock().expect("lock") = Some((0, Arc::clone(&park)));
+        let change = || match event {
+            Detect => fx.record.detect(),
+            _ => fx.set_store(false),
+        };
+        let result = park.change_then_join(fx.block(), change).await;
+
+        fx.record_is(&[event, Check(BLOCK)], "The backend must not start.");
+        assert!(
+            matches!(result, Err(SignerError::BlockedByDoppelganger)),
+            "{case}: the caller must get the doppelganger refusal. The result was {result:?}."
+        );
+        assert_eq!(fx.block_rows().len(), 1, "{case}: the refusal must keep the reserved row.");
+        let warns = warns_of(&fx.pubkey);
+        assert!(
+            warns.iter().any(|line| line.contains(want))
+                && !warns.iter().any(|line| line.contains(other)),
+            "{case}: the WARN must name {want:?} and not {other:?}: {warns:?}"
+        );
+    }
+}
+
+/// #1316 review: the store disables the key, or a detection latches, during
+/// the backend sign. The WARN of the dropped signature names that cause, for
+/// a non-slashable and a slashable sign. Both give `BlockedByDoppelganger`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_dropped_after_the_backend_gets_a_warn_that_names_the_cause() {
+    warns_of(&SecretKey::generate().public_key());
+    for (event, cause) in
+        [(Disable, "the validator store refused the key"), (Detect, "doppelganger detection")]
+    {
+        for duty in [PROOF, BLOCK] {
+            let fx = Fixture::new();
+            let park = fx.hold_backend();
+            let sign = if duty == PROOF { fx.selection_proof() } else { fx.block() };
+            let change = || match event {
+                Detect => fx.record.detect(),
+                _ => fx.set_store(false),
+            };
+            let result = park.change_then_join(sign, change).await;
+
+            assert!(
+                matches!(result, Err(SignerError::BlockedByDoppelganger)),
+                "{event:?} {duty:?}: the caller must get no signature. The result was {result:?}."
+            );
+            let warns = warns_of(&fx.pubkey);
+            let dropped: Vec<_> =
+                warns.iter().filter(|line| line.contains("dropped the signature")).collect();
+            assert!(
+                dropped.len() == 1 && dropped[0].contains(&format!("refusal={cause}")),
+                "{event:?} {duty:?}: one WARN must name {cause:?}: {warns:?}"
+            );
+        }
+    }
+}
