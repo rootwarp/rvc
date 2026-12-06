@@ -19,6 +19,7 @@ not inspect those merged default entries.
 
 from __future__ import annotations
 
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -242,6 +243,18 @@ _WorkflowLoader.add_constructor("tag:yaml.org,2002:bool", _construct_loose_bool)
 
 def test_no_line_fingerprint_file():
     assert not IGNORE_PATH.exists(), ".gitleaksignore line fingerprints must be gone"
+    tracked = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z"], check=True, capture_output=True
+    ).stdout.decode("utf-8", "surrogateescape").split("\0")
+    named = [path for path in tracked if path.rsplit("/", 1)[-1] == IGNORE_PATH.name]
+    assert named == [], f"gitleaks loads an ignore file from each scanned directory: {named}"
+
+
+def test_config_records_the_utf16_blind_spot_as_an_accepted_risk():
+    header = CONFIG_PATH.read_text(encoding="utf-8").split("\ntitle = ", 1)[0]
+    assert "RISK-ACCEPT (UTF-16):" in header
+    record = header.split("RISK-ACCEPT (UTF-16):", 1)[1].split("\n#\n", 1)[0]
+    assert "UTF-16" in record and "--text" in record and "8.21.2" in record
 
 
 def unescape_anchored(pattern: str) -> str:
@@ -418,6 +431,32 @@ def test_condition_or_case_variant_is_rejected():
         "regexes": ["^0xpubkey_1234$"],
     }
     assert allowlist_problems(entry)
+
+
+def test_fold_keys_keeps_the_first_spelling_and_reports_the_second():
+    folded, problems = fold_keys({"condition": "AND", "Condition": "OR"})
+    assert folded == {"condition": "AND"}
+    assert problems == ["case-only duplicate key Condition"]
+
+
+@pytest.mark.parametrize("key", ["Condition", "PATHS", "Regexes"])
+def test_case_only_duplicate_entry_key_with_valid_values_is_rejected(key: str):
+    """Both spellings hold valid values. Only the duplicate can fail the entry."""
+    entry = {
+        "condition": "AND",
+        "paths": [r"^crates/duty\-tracker/src/tracker\.rs$"],
+        "regexes": ["^0xpubkey_1234$"],
+    }
+    entry[key] = entry[key.lower()]
+    assert allowlist_problems(entry) == [f"case-only duplicate key {key}"]
+
+
+def test_case_only_duplicate_global_table_with_valid_values_is_rejected():
+    paths = ", ".join(f"'''{path}'''" for path in _GLOBAL_PATHS)
+    text = CONFIG_PATH.read_text(encoding="utf-8") + f"\n[Allowlist]\npaths = [{paths}]\n"
+    document = tomllib.loads(text)
+    assert document["Allowlist"] == {"paths": _GLOBAL_PATHS}
+    assert config_problems(document) == ["case-only duplicate key Allowlist"]
 
 
 def test_second_allowlist_table_is_rejected():

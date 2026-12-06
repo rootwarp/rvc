@@ -28,7 +28,11 @@ GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
 }
-FULL_HISTORY = "--log-opts=-m --text --all --full-history"
+GIT_OPTS = (
+    "--no-color --diff-merges=separate --text --no-textconv "
+    "--src-prefix=a/ --dst-prefix=b/ --pretty=medium"
+)
+FULL_HISTORY = f"--log-opts={GIT_OPTS} --all --full-history"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -111,7 +115,7 @@ def test_ancestor_base_scans_the_range_with_merge_diffs_and_text(repo, tmp_path)
         "detect",
         "--source",
         ".",
-        f"--log-opts=-m --text {repo['base']}..HEAD",
+        f"--log-opts={GIT_OPTS} {repo['base']}..HEAD",
         *COMMON,
     ]
 
@@ -119,7 +123,7 @@ def test_ancestor_base_scans_the_range_with_merge_diffs_and_text(repo, tmp_path)
 def test_force_pushed_base_scans_from_the_merge_base(repo, tmp_path):
     proc, args = _stub_run(repo["path"], tmp_path, repo["side"])
     assert proc.returncode == 0, proc.stderr
-    assert args[3] == f"--log-opts=-m --text {repo['base']}..HEAD"
+    assert args[3] == f"--log-opts={GIT_OPTS} {repo['base']}..HEAD"
 
 
 @pytest.mark.parametrize("base", [ZERO, "1234567" * 5 + "89abc", "--history"])
@@ -234,3 +238,51 @@ def test_a_git_error_with_no_finding_fails_the_scan(repo, fake_gitleaks, strict_
     assert "failed to scan Git repository" in proc.stderr
     assert "no leaks found" in proc.stderr
     assert proc.returncode == 1
+
+
+def _git_config_env(key: str, value: str) -> dict[str, str]:
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}
+
+
+def _merge_resolution_secret(path: Path) -> None:
+    _git(path, "merge", "-q", "--no-ff", "--no-commit", "side")
+    _commit(path, "merge", {"merge.rs": _key_line()})
+
+
+def _plain_secret(path: Path) -> None:
+    _commit(path, "add", {"plain.rs": _key_line()})
+
+
+def _textconv_secret(path: Path) -> None:
+    _commit(path, "attr", {".gitattributes": "*.rs diff=hide\n"})
+    _commit(path, "add", {"hidden.rs": _key_line()})
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "setup"),
+    [
+        ("log.diffMerges", "off", _merge_resolution_secret),
+        ("color.diff", "always", _plain_secret),
+        ("color.ui", "always", _plain_secret),
+        ("diff.hide.textconv", "true", _textconv_secret),
+        ("diff.noprefix", "true", _plain_secret),
+        ("diff.dstPrefix", "x/", _plain_secret),
+    ],
+    ids=[
+        "log-diff-merges-off",
+        "color-diff-always",
+        "color-ui-always",
+        "textconv",
+        "noprefix",
+        "dst-prefix",
+    ],
+)
+def test_git_config_cannot_hide_a_secret_from_the_scan(
+    repo, fake_gitleaks, strict_gitleaks_config, key, value, setup
+):
+    path = repo["path"]
+    setup(path)
+    env = _git_config_env(key, value)
+    for base in (repo["base"], "--history"):
+        proc = _run(path, fake_gitleaks, str(strict_gitleaks_config), base, **env)
+        assert proc.returncode == 1, (base, proc.stderr)

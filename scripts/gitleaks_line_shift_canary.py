@@ -16,7 +16,9 @@ from the real file.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +26,12 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from gitleaks_strict_config import drops_digitless_generic, installed_version, require_strict_config
+from gitleaks_strict_config import (
+    drops_digitless_generic,
+    installed_version,
+    require_strict_config,
+    synthetic_pem,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Path(os.environ.get("RVC_GITLEAKS_CONFIG") or str(ROOT / ".gitleaks.toml")).resolve()
@@ -35,6 +42,9 @@ OTHER_FILE = "crates/beacon/src/lib.rs"
 # Allowlisted file used for the smuggle and graft cases.
 GRAFT_FILE = "crates/beacon/src/types.rs"
 REMOVED = "^__removed__$"
+# The global path allowlist that .gitleaks.toml documents. The probe does not
+# read it from the config, because the probe checks that config.
+GLOBAL_ALLOWED_PATH = re.compile(r"(^|/)(target|tests)/")
 
 
 def unescape_anchored(pattern: str) -> str:
@@ -105,7 +115,26 @@ def copy_without_regex(text: str, path_regex: str, secret_regex: str) -> str:
     return text[:block_start] + replaced + text[end:]
 
 
-def scan(source: Path, config: Path) -> int:
+def anchored_strings(value: object) -> int:
+    """Count the strings in a parsed TOML value that start with ``^``."""
+    if isinstance(value, str):
+        return int(value.startswith("^"))
+    if isinstance(value, dict):
+        return sum(anchored_strings(item) for item in value.values())
+    if isinstance(value, list):
+        return sum(anchored_strings(item) for item in value)
+    return 0
+
+
+def tracked_files() -> list[str]:
+    out = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z"], check=True, capture_output=True
+    ).stdout
+    return [rel for rel in out.decode("utf-8", "surrogateescape").split("\0") if rel]
+
+
+def scan(source: Path, config: Path, report: Path | None = None) -> int:
+    report_args = ["--report-format", "json", "--report-path", str(report)] if report else []
     proc = subprocess.run(
         [
             GITLEAKS,
@@ -120,6 +149,7 @@ def scan(source: Path, config: Path) -> int:
             "--no-banner",
             "--exit-code",
             "1",
+            *report_args,
         ],
         cwd=source,
         check=False,
@@ -146,6 +176,7 @@ REQUIRED_LABELS = frozenset(
         "graft-prefix",
         "graft-suffix",
         "graft-both",
+        "global-allowlist",
     }
 )
 seen_labels: set[str] = set()
@@ -184,23 +215,6 @@ def shifted(rel: str) -> bytes:
     return b"\n\n\n" + (ROOT / rel).read_bytes()
 
 
-def pem_marker(kind: str) -> str:
-    """Return a PEM marker. A call, so no .pyc holds a folded header."""
-    return "-----" + kind + " RSA PRIVATE KEY-----"
-
-
-def synthetic_pem() -> bytes:
-    """A private-key match that is not an allowlisted fixture.
-
-    The begin marker is assembled so this source file does not itself contain
-    the private-key keyword.
-    """
-    begin = pem_marker("BEGIN")
-    end = pem_marker("END")
-    body = "MIIB" + "OgIB" + "AAJB" + "AL7s" + "ynth" + "etic" + "CANA" + "RYKe" + "yMat" + "eria" + "l99"
-    return f"{begin}\n{body}\n{end}\n".encode()
-
-
 def main() -> None:
     if shutil.which(GITLEAKS) is None and not Path(GITLEAKS).is_file():
         raise SystemExit(f"gitleaks is not runnable ({GITLEAKS})")
@@ -224,11 +238,13 @@ def main() -> None:
     suffix = graft_suffix()
     if fresh in config_text or prefix in config_text or suffix in config_text:
         raise SystemExit("fixed canary token collides with the allowlist")
+    # Each anchored literal in the parsed config must be one that the
+    # mutation loop reads. The parsed count does not change with the layout.
     parsed_regexes = sum(len(regexes) for _, _, regexes in rows)
-    raw_literals = sum(1 for line in config_text.splitlines() if line.strip().startswith("'''^"))
-    if raw_literals != parsed_regexes + len(rows):
+    literals = anchored_strings(tomllib.loads(config_text))
+    if literals != parsed_regexes + len(rows):
         raise SystemExit(
-            f"anchored literals {raw_literals}, expected {parsed_regexes} regexes plus {len(rows)} paths"
+            f"anchored literals {literals}, expected {parsed_regexes} regexes plus {len(rows)} paths"
         )
 
     with tempfile.TemporaryDirectory(prefix="gitleaks-canary-") as tmp:
@@ -242,16 +258,12 @@ def main() -> None:
         if len(present) < 16:
             raise SystemExit(f"only {len(present)} allowlisted files exist in the tree")
         write_tree(line_root, present)
-        shifted_files = 0
         for rel, data in present.items():
             original = (ROOT / rel).read_bytes()
             written = (line_root / rel).read_bytes()
             if written != data or written != b"\n\n\n" + original or written == original:
                 raise SystemExit(f"shift did not apply to {rel}")
-            shifted_files += 1
-        if shifted_files != len(present):
-            raise SystemExit(f"shifted {shifted_files}, copied {len(present)}")
-        print(f"line-shift-files: {shifted_files}")
+        print(f"line-shift-files: {len(present)}")
         expect("line-shift", scan(line_root, CONFIG), 0)
 
         smuggle = root / "smuggle-fresh"
@@ -331,8 +343,6 @@ def main() -> None:
                         f"mutation {rule} {rel} regex {regex_index}: exit {code}, want 1"
                     )
                 mutations += 1
-        if mutations != parsed_regexes:
-            raise SystemExit(f"mutation count {mutations}, expected {parsed_regexes}")
         print(f"mutation: {mutations - unchecked} removed entries still detected")
         if unchecked:
             print(
@@ -340,6 +350,34 @@ def main() -> None:
                 f"gitleaks {version} drops such a secret. Gitleaks 8.24.0 or later checks them. "
                 f"A fresh token at each of their {len(probed)} paths is detected."
             )
+
+        # A fresh token at each tracked path must be a finding, except under
+        # the documented global paths. This finds a wider global allowlist in
+        # any spelling that gitleaks reads, and a default entry that a
+        # strict base did not remove.
+        tracked = tracked_files()
+        global_root = root / "global-allowlist"
+        write_tree(global_root, {rel: f'api_key = "{fresh}"\n'.encode() for rel in tracked})
+        report = root / "global-allowlist.json"
+        global_code = scan(global_root, CONFIG, report)
+        reported = {finding["File"] for finding in json.loads(report.read_text(encoding="utf-8"))}
+        allowed = {rel for rel in tracked if GLOBAL_ALLOWED_PATH.search(rel)}
+        if not allowed:
+            raise SystemExit("global-allowlist: no tracked file is under target/ or tests/")
+        hidden = sorted(set(tracked) - allowed - reported)
+        if hidden:
+            raise SystemExit(f"global-allowlist: {len(hidden)} files hide a fresh token: {hidden[:5]}")
+        unexpected = sorted(reported & allowed)
+        if unexpected:
+            raise SystemExit(
+                f"global-allowlist: {len(unexpected)} files under target/ or tests/ are "
+                f"reported, so the global paths changed: {unexpected[:5]}"
+            )
+        print(
+            f"global-allowlist: {len(tracked) - len(allowed)} files report a fresh token, "
+            f"{len(allowed)} under target/ or tests/ do not"
+        )
+        expect("global-allowlist", global_code, 1)
 
     require_expected_labels()
     print("gitleaks line-shift canary: line moves allowed; new and grafted values caught")

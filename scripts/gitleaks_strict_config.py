@@ -160,21 +160,70 @@ def write_strict_configs(default_text: str, configs: list[Path], out_dir: Path) 
     return written
 
 
-def require_strict_config(config: Path) -> None:
-    """Exit unless ``config`` is a strict copy that extends a base by path.
-
-    A canary that scans with a ``useDefault`` config passes or fails for the
-    wrong reason, because the default allowlist hides some probes.
-    """
+def _load_toml(path: Path) -> dict | None:
     try:
-        extend = tomllib.loads(config.read_text(encoding="utf-8")).get("extend", {})
-    except (OSError, tomllib.TOMLDecodeError):
-        extend = {}
-    if "path" not in extend:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _folded(table: object) -> dict[str, object] | None:
+    """Return ``table`` with lowercase keys, as Viper reads it.
+
+    Return None if ``table`` is not a table, if a key is not ASCII, or if
+    two keys differ only in case. For an ASCII key, the lowercase of Python
+    and of Go are the same.
+    """
+    if not isinstance(table, dict):
+        return None
+    folded: dict[str, object] = {}
+    for key, value in table.items():
+        if not key.isascii() or key.lower() in folded:
+            return None
+        folded[key.lower()] = value
+    return folded
+
+
+BASE_KEYS = frozenset({"title", "allowlist", "rules"})
+
+
+def _strict_problem(config: Path) -> str | None:
+    loaded = _folded(_load_toml(config))
+    if loaded is None:
+        return "it is not a readable TOML file with one spelling of each key"
+    extend = _folded(loaded.get("extend"))
+    if extend is None or set(extend) != {"path"}:
+        return "its [extend] table must hold only a path"
+    if not isinstance(extend["path"], str):
+        return "its [extend] path is not a string"
+    base_path = Path(extend["path"])
+    if not base_path.is_absolute():
+        return "its [extend] path is not absolute"
+    base = _folded(_load_toml(base_path))
+    if base is None:
+        return f"its base {base_path} is not a readable TOML file with one spelling of each key"
+    if not set(base) <= BASE_KEYS:
+        return f"its base {base_path} has a key other than {', '.join(sorted(BASE_KEYS))}"
+    if _folded(base.get("allowlist")) != tomllib.loads(STRICT_ALLOWLIST)["allowlist"]:
+        return f"its base {base_path} does not have the strict global allowlist"
+    return None
+
+
+def require_strict_config(config: Path) -> None:
+    """Exit unless ``config`` extends, by an absolute path, a strict base.
+
+    The base must hold ``STRICT_ALLOWLIST`` as its global allowlist, and
+    only the title, that allowlist and the rules. Keys are compared without
+    regard to case, as gitleaks reads them. A canary that scans with a ``useDefault``
+    config, or with a config that extends a weak base, passes or fails for
+    the wrong reason, because the default allowlist hides some probes.
+    """
+    problem = _strict_problem(config)
+    if problem is not None:
         raise SystemExit(
-            f"{config} is not a strict config. Run 'python3 scripts/gitleaks_strict_config.py "
-            "--out-dir target/gitleaks' and set RVC_GITLEAKS_CONFIG to the absolute path of "
-            "target/gitleaks/gitleaks.toml"
+            f"{config} is not a strict config: {problem}. Run 'python3 "
+            "scripts/gitleaks_strict_config.py --out-dir target/gitleaks' and set "
+            "RVC_GITLEAKS_CONFIG to the absolute path of target/gitleaks/gitleaks.toml"
         )
 
 
@@ -230,6 +279,23 @@ def version_warning(reported: str | None, pinned: str = GITLEAKS_VERSION) -> str
         f"warning: local gitleaks {version} is not gitleaks {pinned}, the release that "
         "scripts/install_gitleaks.sh installs in CI. Its findings can differ from CI."
     )
+
+
+def pem_marker(kind: str) -> str:
+    """Return a PEM marker. A call, so no .pyc holds a folded header."""
+    return "-----" + kind + " RSA PRIVATE KEY-----"
+
+
+def synthetic_pem() -> bytes:
+    """Return a private-key block that no allowlist entry matches.
+
+    The canaries use it as a probe. The markers are assembled, so this file
+    does not itself contain the private-key keyword.
+    """
+    begin = pem_marker("BEGIN")
+    end = pem_marker("END")
+    body = "MIIB" + "OgIB" + "AAJB" + "AL7s" + "ynth" + "etic" + "CANA" + "RYKe" + "yMat" + "eria" + "l99"
+    return f"{begin}\n{body}\n{end}\n".encode()
 
 
 def fetch_default(url: str = DEFAULT_CONFIG_URL) -> bytes:

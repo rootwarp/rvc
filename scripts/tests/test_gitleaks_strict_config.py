@@ -7,7 +7,9 @@ small default-shaped document. The real default file is not in the tree.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -192,6 +194,170 @@ def test_require_strict_config_accepts_only_a_copy_that_extends_by_path(gsc, tmp
     for config in (ROOT / ".gitleaks.toml", tmp_path / "absent.toml", broken):
         with pytest.raises(SystemExit, match="RVC_GITLEAKS_CONFIG"):
             gsc.require_strict_config(config)
+
+
+def _repointed(strict: Path, extend: str, out: Path) -> Path:
+    """Return a copy of ``strict`` whose ``[extend]`` table is ``extend``."""
+    lines = strict.read_text(encoding="utf-8").splitlines(keepends=True)
+    index = next(i for i, line in enumerate(lines) if line.startswith("path = '"))
+    lines[index] = extend
+    out.write_text("".join(lines), encoding="utf-8")
+    return out
+
+
+def _base_text(gsc, case: str) -> str:
+    strict_base = gsc.replace_global_allowlist(MINI_DEFAULT)
+    return {
+        "weak-default-allowlist": MINI_DEFAULT,
+        "no-global-allowlist": MINI_DEFAULT.split("[allowlist]", 1)[0]
+        + "[[rules]]" + MINI_DEFAULT.split("[[rules]]", 1)[1],
+        "strict-base-extends-the-default": strict_base + "\n[extend]\nuseDefault = true\n",
+        "strict-base-extends-a-path": strict_base + "\n[extend]\npath = '/abs/weak.toml'\n",
+        "broken-toml": "[allowlist\n",
+        "strict-base-extends-by-case-variant": strict_base + "\n[Extend]\nuseDefault = true\n",
+        "strict-base-has-a-second-allowlist-spelling": strict_base
+        + "\n[Allowlist]\nregexes = ['.*']\n",
+        "strict-base-has-an-allowlists-array": strict_base + "\n[[allowlists]]\nregexes = ['.*']\n",
+        "strict-base-has-a-non-ascii-key": strict_base + '\n["allowlİst"]\nregexes = [".*"]\n',
+    }[case]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "weak-default-allowlist",
+        "no-global-allowlist",
+        "strict-base-extends-the-default",
+        "strict-base-extends-a-path",
+        "broken-toml",
+        "strict-base-extends-by-case-variant",
+        "strict-base-has-a-second-allowlist-spelling",
+        "strict-base-has-an-allowlists-array",
+        "strict-base-has-a-non-ascii-key",
+    ],
+)
+def test_require_strict_config_rejects_a_base_without_only_the_strict_allowlist(
+    gsc, tmp_path, case
+):
+    strict = gsc.write_strict_configs(MINI_DEFAULT, [ROOT / ".gitleaks.toml"], tmp_path)[0]
+    base = tmp_path / "other-base.toml"
+    base.write_text(_base_text(gsc, case), encoding="utf-8")
+    config = _repointed(strict, f"path = '{base}'\n", tmp_path / "config.toml")
+    with pytest.raises(SystemExit, match="RVC_GITLEAKS_CONFIG"):
+        gsc.require_strict_config(config)
+
+
+def test_require_strict_config_rejects_a_base_path_that_is_absent_or_relative(gsc, tmp_path):
+    strict = gsc.write_strict_configs(MINI_DEFAULT, [ROOT / ".gitleaks.toml"], tmp_path)[0]
+    base = tmp_path / gsc.BASE_NAME
+    relative = os.path.relpath(base)
+    assert Path(relative).is_file() and not Path(relative).is_absolute()
+    for extend in (f"path = '{tmp_path / 'absent.toml'}'\n", f"path = '{relative}'\n"):
+        config = _repointed(strict, extend, tmp_path / "config.toml")
+        with pytest.raises(SystemExit, match="RVC_GITLEAKS_CONFIG"):
+            gsc.require_strict_config(config)
+
+
+def test_require_strict_config_rejects_another_extend_key_beside_the_path(gsc, tmp_path):
+    strict = gsc.write_strict_configs(MINI_DEFAULT, [ROOT / ".gitleaks.toml"], tmp_path)[0]
+    base = tmp_path / gsc.BASE_NAME
+    for extra in ('disabledRules = ["private-key"]\n', "useDefault = true\n"):
+        config = _repointed(strict, f"path = '{base}'\n{extra}", tmp_path / "config.toml")
+        with pytest.raises(SystemExit, match="RVC_GITLEAKS_CONFIG"):
+            gsc.require_strict_config(config)
+
+
+def _refusal(gsc, config: Path) -> str:
+    """Return the SystemExit message. Any other exception fails the test."""
+    try:
+        gsc.require_strict_config(config)
+    except SystemExit as refused:
+        return str(refused)
+    except Exception as crash:  # noqa: BLE001 - the claim is "no crash"
+        pytest.fail(f"require_strict_config crashed: {type(crash).__name__}")
+    pytest.fail("require_strict_config accepted the config")
+
+
+@pytest.mark.parametrize(
+    "extend",
+    [
+        "path = '{base}'\n\n[Extend]\nuseDefault = true\n",
+        "Path = '{base}'\npath = '{base}'\n",
+        "path = 123\n",
+    ],
+    ids=["case-variant-table", "case-variant-key", "path-not-a-string"],
+)
+def test_require_strict_config_rejects_a_second_spelling_or_a_wrong_type(gsc, tmp_path, extend):
+    strict = gsc.write_strict_configs(MINI_DEFAULT, [ROOT / ".gitleaks.toml"], tmp_path)[0]
+    text = extend.format(base=tmp_path / gsc.BASE_NAME)
+    config = _repointed(strict, text, tmp_path / "config.toml")
+    assert "RVC_GITLEAKS_CONFIG" in _refusal(gsc, config)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['extend = ["path"]\n', "extend = 1\n", "[extend\n"],
+    ids=["extend-array", "extend-integer", "broken"],
+)
+def test_require_strict_config_rejects_an_extend_that_is_not_a_table(gsc, tmp_path, text):
+    config = tmp_path / "config.toml"
+    config.write_text(text, encoding="utf-8")
+    assert "RVC_GITLEAKS_CONFIG" in _refusal(gsc, config)
+
+
+@pytest.mark.parametrize("target", ["config", "base"])
+def test_require_strict_config_rejects_bytes_that_are_not_utf8(gsc, tmp_path, target):
+    strict = gsc.write_strict_configs(MINI_DEFAULT, [ROOT / ".gitleaks.toml"], tmp_path)[0]
+    victim = strict if target == "config" else tmp_path / gsc.BASE_NAME
+    victim.write_bytes(victim.read_bytes() + b"\n# \xff\xfe\n")
+    assert "RVC_GITLEAKS_CONFIG" in _refusal(gsc, strict)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["[Extend]\nuseDefault = true\n\n", '["allowl\u0130st"]\npaths = [".*"]\n\n'],
+    ids=["weak-spelling-before-the-strict-one", "non-ascii-global-allowlist"],
+)
+def test_require_strict_config_rejects_a_config_key_that_viper_folds_onto_another(
+    gsc, tmp_path, extra
+):
+    """Viper reads one of the two spellings. Go folds ``\u0130`` to ``i``."""
+    strict = gsc.write_strict_configs(MINI_DEFAULT, [ROOT / ".gitleaks.toml"], tmp_path)[0]
+    text = strict.read_text(encoding="utf-8")
+    assert text.count("\n[extend]\n") == 1
+    strict.write_text(text.replace("\n[extend]\n", "\n" + extra + "[extend]\n"), encoding="utf-8")
+    assert "RVC_GITLEAKS_CONFIG" in _refusal(gsc, strict)
+
+
+CANARIES = ("gitleaks_scope_canary", "gitleaks_line_shift_canary")
+
+
+def test_synthetic_pem_is_one_rsa_private_key_block(gsc):
+    dashes = "-" * 5
+    lines = gsc.synthetic_pem().decode("ascii").split("\n")
+    assert lines[0] == gsc.pem_marker("BEGIN") == dashes + "BEGIN RSA PRIVATE KEY" + dashes
+    assert lines[2] == gsc.pem_marker("END") == dashes + "END RSA PRIVATE KEY" + dashes
+    assert lines[3:] == [""]
+    assert re.fullmatch(r"[A-Za-z0-9]{40,}", lines[1])
+
+
+@pytest.mark.parametrize("name", CANARIES)
+def test_each_canary_takes_the_pem_helper_from_the_shared_module(name):
+    tree = ast.parse((ROOT / "scripts" / f"{name}.py").read_text(encoding="utf-8"))
+    defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert defined.isdisjoint({"pem_marker", "synthetic_pem", "_pem"}), name
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "gitleaks_strict_config"
+        for alias in node.names
+    }
+    assert "synthetic_pem" in imported, name
+
+
+def test_scope_canary_puts_the_shared_pem_across_the_chunk_boundary(gsc):
+    canary = load_script("gitleaks_scope_canary")
+    assert gsc.synthetic_pem() in canary.chunk_boundary_files()["pem.rs"]
 
 
 def test_agents_md_names_only_the_pinned_gitleaks_release(gsc):

@@ -8,8 +8,10 @@ a strict config are present.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -40,6 +42,7 @@ def test_main_passes_with_the_strict_config(faked, capsys):
     assert "removed entries still detected" in out
     assert "generic entries without a digit are not checked" in out
     assert "A fresh token at each of their 2 paths is detected" in out
+    assert re.search(r"global-allowlist: \d+ files report a fresh token, \d+ under", out)
     assert faked.seen_labels == faked.REQUIRED_LABELS
 
 
@@ -64,6 +67,49 @@ def test_default_config_hides_a_removed_entry_so_the_strict_config_is_required(
     monkeypatch.setattr(faked, "CONFIG", ROOT / ".gitleaks.toml")
     with pytest.raises(SystemExit, match=r"scripts/create_validator_keys\.sh regex 0: exit 0, want 1"):
         faked.main()
+
+
+def _global_paths(config: Path, old: str, new: str) -> None:
+    text = config.read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    config.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_a_wider_global_path_allowlist_fails_the_canary(faked, strict_gitleaks_config):
+    _global_paths(
+        strict_gitleaks_config,
+        "'''(^|/)tests/''',\n",
+        "'''(^|/)tests/''',\n  '''scripts/devnet/''',\n",
+    )
+    with pytest.raises(SystemExit, match=r"global-allowlist: \d+ files hide a fresh token"):
+        faked.main()
+
+
+def test_a_narrower_global_path_allowlist_fails_the_canary(faked, strict_gitleaks_config):
+    _global_paths(strict_gitleaks_config, "  '''(^|/)tests/''',\n", "")
+    with pytest.raises(SystemExit, match=r"files under target/ or tests/ are reported"):
+        faked.main()
+
+
+def test_regexes_joined_with_their_first_literal_still_pass(faked, strict_gitleaks_config):
+    """The literal count reads the parsed TOML, not one literal per line."""
+    text = strict_gitleaks_config.read_text(encoding="utf-8")
+    joined = re.sub(r"regexes = \[\n\s*", "regexes = [", text)
+    assert joined != text and tomllib.loads(joined) == tomllib.loads(text)
+    strict_gitleaks_config.write_text(joined, encoding="utf-8")
+    faked.main()
+    assert faked.seen_labels == faked.REQUIRED_LABELS
+
+
+def test_a_literal_outside_the_rule_allowlists_fails_the_count(faked, strict_gitleaks_config):
+    _global_paths(
+        strict_gitleaks_config,
+        "'''(^|/)tests/''',\n",
+        "'''(^|/)tests/''',\n  '''^scripts/devnet/''',\n",
+    )
+    with pytest.raises(SystemExit, match=r"anchored literals \d+, expected"):
+        faked.main()
+
 
 
 def test_main_fails_when_gitleaks_does_not_finish(faked, monkeypatch, capsys):

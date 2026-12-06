@@ -4089,6 +4089,7 @@ dependencies = [
  "rvc-telemetry",
  "serde_json",
  "syn 2.0.117",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

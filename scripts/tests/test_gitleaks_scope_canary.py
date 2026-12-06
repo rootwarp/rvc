@@ -114,6 +114,10 @@ def test_main_fails_when_the_strict_base_keeps_the_faulty_regex(faked, monkeypat
     base = faked.CONFIG.parent / "gitleaks-default-8.21.2.toml"
     text = base.read_text(encoding="utf-8")
     base.write_text(text.replace("(?i)^(?:true|false|null)$", "(?i)^true|false|null$"), encoding="utf-8")
+    with pytest.raises(SystemExit, match="does not have the strict global allowlist"):
+        faked.main()
+    # The probes find the weak base too, without the config check.
+    monkeypatch.setattr(faked, "require_strict_config", lambda config: None)
     with pytest.raises(SystemExit, match="strict-contains-false: exit 0, want 1"):
         faked.main()
 

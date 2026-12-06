@@ -7,7 +7,13 @@
 # The scan covers merge-base(<base-sha>, HEAD)..HEAD, so a force push still
 # scans the pushed commits. A base that the clone does not have (a new branch
 # sends all zeros) scans the full history of all refs, as --history does.
-# -m shows merge resolutions, and --text shows files marked -diff.
+# --diff-merges=separate shows merge resolutions, and --text shows files
+# marked -diff. A git config can change the plain log output: log.diffMerges
+# changes what -m shows, color.diff or color.ui adds color codes that
+# gitleaks cannot parse, diff.<driver>.textconv rewrites the added lines,
+# diff.noprefix or diff.srcPrefix/dstPrefix changes the file headers, and
+# format.pretty changes the commit headers. Each of these options sets an
+# explicit value, so those configs do not apply.
 # Gitleaks 8.21.2 can exit 0 after "failed to scan Git repository", so this
 # script fails on that message or on a "[git] " error line.
 set -euo pipefail
@@ -20,7 +26,8 @@ config=$1
 base=$2
 shift 2
 gitleaks=${GITLEAKS_BIN:-gitleaks}
-git_opts="-m --text"
+git_opts="--no-color --diff-merges=separate --text --no-textconv"
+git_opts+=" --src-prefix=a/ --dst-prefix=b/ --pretty=medium"
 full_history="--all --full-history"
 
 if [[ "$base" == "--history" ]]; then

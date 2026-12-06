@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,69 @@ GITLEAKS_JOBS = {"ci": (CI, "secret-scan"), "history": (HISTORY, "history-scan")
 
 def _gitleaks_job(label: str) -> dict:
     return _job(*GITLEAKS_JOBS[label])
+
+
+IGNORE_FILE = ".gitleaksignore"
+
+
+def _ignore_guard(job: dict) -> dict:
+    steps = [step for step in job["steps"] if IGNORE_FILE in step.get("run", "")]
+    assert len(steps) == 1
+    return steps[0]
+
+
+@pytest.mark.parametrize("label", GITLEAKS_JOBS)
+def test_ignore_file_guard_runs_before_gitleaks_is_installed(label):
+    job = _gitleaks_job(label)
+    guard = _ignore_guard(job)
+    checkout = next(
+        step for step in iter_use_steps(job) if action_name(step["uses"]) == "actions/checkout"
+    )
+    assert job["steps"].index(checkout) < job["steps"].index(guard), label
+    assert job["steps"].index(guard) < _index(job, INSTALL), label
+    assert "if" not in guard and "continue-on-error" not in guard, label
+
+
+def test_both_gitleaks_jobs_use_the_same_ignore_file_guard():
+    runs = {label: _ignore_guard(_gitleaks_job(label))["run"] for label in GITLEAKS_JOBS}
+    assert len(set(runs.values())) == 1, runs
+
+
+@pytest.mark.parametrize(
+    "kind", ["file", "directory", "dangling-symlink", "nested", "only-in-git-dir", "absent"]
+)
+def test_ignore_file_guard_fails_when_the_ignore_file_exists(kind, tmp_path):
+    target = tmp_path / IGNORE_FILE
+    if kind == "nested":
+        # The emitted-sample scan uses --source emitted-sample, so gitleaks
+        # loads emitted-sample/.gitleaksignore.
+        target = tmp_path / "emitted-sample" / IGNORE_FILE
+        target.parent.mkdir()
+        kind = "file"
+    elif kind == "only-in-git-dir":
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".git" / IGNORE_FILE).write_text("x\n", encoding="utf-8")
+        kind = "absent"
+    if kind == "file":
+        target.write_text("0123456789abcdef:crates/x.rs:generic-api-key:1\n", encoding="utf-8")
+    elif kind == "directory":
+        target.mkdir()
+    elif kind == "dangling-symlink":
+        target.symlink_to(tmp_path / "missing")
+    run = _ignore_guard(_job(CI, "secret-scan"))["run"]
+    # The default shell of a run step: bash --noprofile --norc -eo pipefail {0}.
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if kind == "absent":
+        assert proc.returncode == 0, proc.stderr
+    else:
+        assert proc.returncode == 1, proc.stderr
+        assert IGNORE_FILE in proc.stdout + proc.stderr
 
 
 def test_secret_scan_runs_on_pull_requests_and_on_pushes_to_develop_and_main():
@@ -153,7 +217,9 @@ def test_history_scan_reads_every_commit_with_the_develop_config_on_schedule():
     )
     scans = [run for run in _runs(job) if "gitleaks" in run and "install" not in run]
     scans = [run for run in scans if "gitleaks_strict_config.py" not in run]
-    # The script adds -m, --text, --all and --full-history, and fails on a git error.
+    scans = [run for run in scans if IGNORE_FILE not in run]
+    # The script fixes the git log output format, adds --all and --full-history,
+    # and fails on a git error.
     assert [run.strip() for run in scans] == [
         './scripts/gitleaks_range_scan.sh "$RUNNER_TEMP/gitleaks/gitleaks.toml" --history'
     ]

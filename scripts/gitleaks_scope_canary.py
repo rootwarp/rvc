@@ -21,7 +21,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from gitleaks_strict_config import require_strict_config
+from gitleaks_strict_config import require_strict_config, synthetic_pem
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / ".gitleaks.toml"
@@ -64,23 +64,11 @@ def _filler(size: int) -> bytes:
     return bytes(out)
 
 
-def pem_marker(kind: str) -> str:
-    """Return a PEM marker. A call, so no .pyc holds a folded header."""
-    return "-----" + kind + " RSA PRIVATE KEY-----"
-
-
-def _pem() -> bytes:
-    begin = pem_marker("BEGIN")
-    end = pem_marker("END")
-    body = "MIIB" + "OgIB" + "AAJB" + "AL7s" + "ynth" + "etic" + "CANA" + "RYKe" + "yMat" + "eria" + "l99"
-    return f"{begin}\n{body}\n{end}\n".encode()
-
-
 def chunk_boundary_files() -> dict[str, bytes]:
     """Return ``file name -> content`` for each chunk-boundary blind spot."""
     line = _key_line(token())
     cut = line.index(token().encode()) + GENERIC_CUT
-    pem = _pem()
+    pem = synthetic_pem()
     begin_end = pem.index(b"\n")
     return {
         "generic.rs": _filler(CHUNK_SIZE - cut) + line,

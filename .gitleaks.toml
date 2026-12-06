@@ -65,11 +65,14 @@
 # text. Do not add a path-wide or repo-wide value allow. Do not set a regex
 # target on these blocks: the default target is the captured secret.
 # scripts/tests/test_gitleaks_allowlist.py compares keys without regard to
-# case, rejects unknown keys and case-only duplicates, and requires condition
-# AND. line and match targets are rejected in any case because the key is
-# unknown. That guard reads only this file. It does not inspect allowlists
-# that useDefault merges in from the default rules. The architecture gate
-# that reads this file also rejects a regex-target key in any case.
+# ASCII letter case, rejects unknown keys and case-only duplicates, and
+# requires condition AND. A regex-target key is rejected in any ASCII letter
+# case because the key is unknown. That guard reads only this file. It does
+# not inspect allowlists that useDefault merges in from the default rules.
+# The architecture gate parses this file as TOML. It rejects a non-ASCII key,
+# a regex-target key in any ASCII letter case, and a condition that is not
+# AND. The line-shift canary reads the parsed literals, so the layout of a
+# list does not matter to it.
 #
 # Inline allow comments are not a baseline. CI passes --ignore-gitleaks-allow
 # so a comment cannot suppress a finding. Do not put an inline allow token
@@ -85,6 +88,12 @@
 # creds, PATs, `key/secret/token = <high-entropy>`). It does NOT catch a *bare* 64-hex literal
 # with no adjacent keyword (`const X = "…"`) — that residual is covered by Gate 1 (clippy
 # disallowed-methods) + the secrecy/Zeroizing type layer + Gate 3 (captured-subscriber tests).
+#
+# RISK-ACCEPT (UTF-16): gitleaks 8.21.2 does not find a secret in a UTF-16
+# file, with or without --text, in a tree scan or a git-mode scan. No rule or
+# flag of this release closes that gap. Review is the only check for a secret
+# in a UTF-16 file.
+#
 # The emitted-`trace`-sample scan uses a separate `.gitleaks-emitted.toml` (the only place the
 # `0x{10}...{8}` redaction shape is allow-listed, and only over our own generated output).
 

@@ -304,6 +304,18 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # Gitleaks 8.21.2 always loads .gitleaksignore from each scanned
+      # directory (for example emitted-sample), and no flag stops it. An entry
+      # in that file hides a finding. A pytest test blocks the file only on a
+      # pull request, so this step also fails a direct push that adds one.
+      - name: Refuse a gitleaks ignore file
+        run: |
+          found=$(find . -path ./.git -prune -o -name .gitleaksignore -print)
+          if [ -n "$found" ]; then
+            echo "::error::A .gitleaksignore file is not allowed. Gitleaks loads it in each scan, so an entry hides a finding: $found"
+            exit 1
+          fi
+
       - name: Install gitleaks
         run: ./scripts/install_gitleaks.sh
 
@@ -340,6 +352,7 @@ jobs:
       # Prepend blank lines to every allowlisted file, then append a fresh key,
       # the same value on a non-allowlisted path, and prefix/suffix grafts.
       # Each of those must still fail. Removing any one allowlist entry must fail too.
+      # A fresh key at each tracked path outside target/ and tests/ must fail.
       - name: Gitleaks — line-shift canary
         run: python3 scripts/gitleaks_line_shift_canary.py
 
