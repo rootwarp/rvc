@@ -33,7 +33,7 @@ pub mod types;
 
 pub use error::BnManagerError;
 pub use header_quorum::CheckedHeader;
-pub use manager::{shared_labels, BnManager, SpecAgreement, ATTEMPT_TIMEOUT_FLOOR};
+pub use manager::{shared_labels, AdmittedHead, BnManager, SpecAgreement, ATTEMPT_TIMEOUT_FLOOR};
 pub use metrics::{METRIC_POOL_MAIN, METRIC_POOL_PROPOSER};
 #[cfg(any(test, feature = "test-utils"))]
 pub use mock::{

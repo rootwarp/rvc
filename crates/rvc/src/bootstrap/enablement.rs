@@ -268,24 +268,27 @@ async fn wire_signing_enablement_body(
     })
 }
 
-/// `true` when every admitted beacon node in the All role reports a head in epoch 0.
+/// `true` when every admitted beacon node, whatever its role, is synced and
+/// reports a head in epoch 0.
 ///
-/// All means a role set that contains [`bn_manager::BnRole::All`]
-/// ([`bn_manager::BnRole::matches`]). An error, an empty set, a missing slot,
-/// or a slot that does not parse closes the bypass. `head_slot` is the decimal
-/// slot from `/eth/v1/node/syncing`.
+/// Synced is [`bn_manager::AdmittedHead::synced`]. An error, an empty set, a
+/// missing slot, or a slot that does not parse closes the bypass. `head_slot`
+/// is the decimal slot from `/eth/v1/node/syncing`.
 async fn admitted_heads_in_epoch_zero(manager: &BnManager) -> bool {
-    match manager.admitted_head_slots().await {
-        Ok(slots)
-            if !slots.is_empty()
-                && slots.iter().all(|head_slot| *head_slot < eth_types::SLOTS_PER_EPOCH) =>
+    match manager.admitted_heads().await {
+        Ok(heads)
+            if !heads.is_empty()
+                && heads
+                    .iter()
+                    .all(|head| head.synced && head.head_slot < eth_types::SLOTS_PER_EPOCH) =>
         {
             true
         }
-        Ok(slots) => {
+        Ok(heads) => {
             info!(
-                head_slots = ?slots,
-                "epoch-0 doppelganger bypass closed: a beacon head is missing or outside epoch 0"
+                heads = ?heads,
+                "epoch-0 doppelganger bypass closed: a beacon head is missing, not synced, or \
+                 outside epoch 0"
             );
             false
         }
@@ -701,7 +704,7 @@ mod tests {
             &[(early, Some(syncing_body("0"))), (far, Some(syncing_body("40")))],
         )
         .await;
-        assert!(!epoch0_enabled(&split).await, "every admitted All-role head must be in epoch 0");
+        assert!(!epoch0_enabled(&split).await, "every admitted head must be in epoch 0");
 
         let head_zero = MockServer::start().await;
         let head_error = MockServer::start().await;
@@ -711,6 +714,37 @@ mod tests {
         )
         .await;
         assert!(!epoch0_enabled(&mixed).await, "one head error closes the epoch-0 bypass");
+    }
+
+    /// A head inside epoch 0 opens the bypass only when the node is synced:
+    /// not syncing, not optimistic, execution online, and a sync distance in
+    /// the Synced tier. One node that is not synced closes it.
+    #[tokio::test]
+    async fn test_epoch0_bypass_requires_every_head_synced() {
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let genesis = now.saturating_sub(30);
+        let sample = |is_syncing: bool, distance: &str, is_optimistic: bool| {
+            format!(
+                r#"{{"data":{{"head_slot":"31","sync_distance":"{distance}","is_syncing":{is_syncing},"is_optimistic":{is_optimistic},"el_offline":false}}}}"#
+            )
+        };
+        let cases = [
+            ("a syncing node", sample(true, "0", false)),
+            ("a SmallLag sync distance", sample(false, "9", false)),
+            ("a large sync distance", sample(false, "64", false)),
+            ("an optimistic node", sample(false, "0", true)),
+        ];
+        for (label, body) in cases {
+            let synced = MockServer::start().await;
+            let stuck = MockServer::start().await;
+            let beacon = beacon_with_syncing(
+                genesis,
+                &[(synced, Some(syncing_body("31"))), (stuck, Some(body))],
+            )
+            .await;
+            assert!(!epoch0_enabled(&beacon).await, "{label} closes the epoch-0 bypass");
+        }
     }
 
     /// The pre-genesis log is emitted only when the clock is in epoch 0.

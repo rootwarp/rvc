@@ -22,7 +22,9 @@
 //! `is_live` is OR-merged — any admitted BN reporting live wins (fail-safe: a
 //! lagging primary that answers all-not-live cannot suppress a secondary that
 //! saw activity). A not-live answer counts only when a synced witness reported
-//! it. Errors and non-responses contribute nothing (they are not treated as
+//! it: a node in the Synced tier that is not syncing. Only `BnManager` applies that rule, so production builds this loop only
+//! on `BnManager` (`crates/architecture-tests/tests/liveness_witness_client.rs`
+//! checks this). Errors and non-responses contribute nothing (they are not treated as
 //! "not live"). If every BN fails the call returns `Err` and this loop still
 //! fail-closes on errors/incomplete samples. The epoch is read again under the
 //! machine lock; if it moved since the queries, live answers still detect and

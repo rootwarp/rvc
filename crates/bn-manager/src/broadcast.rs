@@ -5,6 +5,8 @@ use beacon::BeaconError;
 /// Outcome of a single BN attempt during a broadcast operation.
 #[derive(Debug)]
 pub struct BnOutcome<T = ()> {
+    /// Position of this beacon node in the manager's client list.
+    pub index: usize,
     pub endpoint: String,
     pub result: Result<T, BeaconError>,
     /// Wall-clock duration of this BN attempt (used in partial-failure logs).
@@ -68,6 +70,7 @@ mod tests {
 
     fn ok_outcome(endpoint: &str) -> BnOutcome {
         BnOutcome {
+            index: 0,
             endpoint: endpoint.to_string(),
             result: Ok(()),
             latency: Duration::from_millis(50),
@@ -76,6 +79,7 @@ mod tests {
 
     fn err_outcome(endpoint: &str) -> BnOutcome {
         BnOutcome {
+            index: 0,
             endpoint: endpoint.to_string(),
             result: Err(BeaconError::ApiError { status: 400, message: "bad request".to_string() }),
             latency: Duration::from_millis(30),
@@ -148,6 +152,7 @@ mod tests {
         let br = BroadcastResult {
             outcomes: vec![
                 BnOutcome {
+                    index: 0,
                     endpoint: "http://bn1".to_string(),
                     result: Err(BeaconError::ApiError {
                         status: 500,
@@ -156,6 +161,7 @@ mod tests {
                     latency: Duration::from_millis(10),
                 },
                 BnOutcome {
+                    index: 1,
                     endpoint: "http://bn2".to_string(),
                     result: Ok(42u64),
                     latency: Duration::from_millis(20),
@@ -180,6 +186,7 @@ mod tests {
         let br = BroadcastResult {
             outcomes: vec![
                 BnOutcome {
+                    index: 0,
                     endpoint: "http://bn1".to_string(),
                     result: Ok(SubmitAttestationResult::PartialFailure {
                         failures: vec![IndexedAttestationError {
@@ -190,6 +197,7 @@ mod tests {
                     latency: Duration::from_millis(10),
                 },
                 BnOutcome {
+                    index: 1,
                     endpoint: "http://bn2".to_string(),
                     result: Ok(SubmitAttestationResult::Success),
                     latency: Duration::from_millis(20),

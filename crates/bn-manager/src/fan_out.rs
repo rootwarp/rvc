@@ -1639,7 +1639,7 @@ async fn run_attempt<T: Send + 'static>(env: AttemptEnv, attempt: BnAttempt<T>) 
                 );
                 return Finished {
                     index,
-                    outcome: BnOutcome { endpoint, result: Err(err), latency: elapsed },
+                    outcome: BnOutcome { index, endpoint, result: Err(err), latency: elapsed },
                 };
             }
         }
@@ -1654,6 +1654,7 @@ async fn run_attempt<T: Send + 'static>(env: AttemptEnv, attempt: BnAttempt<T>) 
             Err(_) => Finished {
                 index,
                 outcome: BnOutcome {
+                    index,
                     endpoint,
                     result: Err(BeaconError::HttpError(
                         "broadcast lost the detached attempt".to_string(),
@@ -1723,7 +1724,7 @@ async fn finish_accepted<T: Send>(env: AttemptEnv, attempt: BnAttempt<T>) -> Fin
             SkipFamily::Broadcast,
         );
     }
-    Finished { index, outcome: BnOutcome { endpoint, result, latency: elapsed } }
+    Finished { index, outcome: BnOutcome { index, endpoint, result, latency: elapsed } }
 }
 
 /// One fast partial and one caller-supplied attempt, through `first_ok_with`.

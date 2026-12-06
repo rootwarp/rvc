@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use beacon::BeaconClient;
+use beacon::{BeaconClient, SyncingData};
 use futures::future::join_all;
 use observability::logging::RedactedUrl;
 use tokio::sync::RwLock;
@@ -58,6 +58,25 @@ impl BnSyncDetail {
             head_slot: None,
             is_optimistic: false,
             el_offline: false,
+        }
+    }
+
+    /// The detail of one `/eth/v1/node/syncing` answer. A field that does not
+    /// parse is `None`.
+    pub(crate) fn from_syncing(data: &SyncingData) -> Self {
+        let status = if data.is_syncing || data.is_optimistic {
+            BnSyncStatus::Syncing
+        } else if data.el_offline {
+            BnSyncStatus::ElOffline
+        } else {
+            BnSyncStatus::Synced
+        };
+        Self {
+            status,
+            sync_distance: data.sync_distance.parse::<u64>().ok(),
+            head_slot: data.head_slot.parse::<u64>().ok(),
+            is_optimistic: data.is_optimistic,
+            el_offline: data.el_offline,
         }
     }
 
@@ -197,21 +216,7 @@ pub async fn check_all_sync_statuses_publishing(
 /// Stores sync_distance and flags for health tier computation.
 async fn check_single_sync_status(client: &BeaconClient) -> BnSyncDetail {
     match client.get_node_syncing().await {
-        Ok(response) => {
-            let data = &response.data;
-            let sync_distance = data.sync_distance.parse::<u64>().ok();
-            let head_slot = data.head_slot.parse::<u64>().ok();
-            let is_optimistic = data.is_optimistic;
-            let el_offline = data.el_offline;
-            let status = if data.is_syncing || data.is_optimistic {
-                BnSyncStatus::Syncing
-            } else if data.el_offline {
-                BnSyncStatus::ElOffline
-            } else {
-                BnSyncStatus::Synced
-            };
-            BnSyncDetail { status, sync_distance, head_slot, is_optimistic, el_offline }
-        }
+        Ok(response) => BnSyncDetail::from_syncing(&response.data),
         Err(_) => BnSyncDetail {
             status: BnSyncStatus::Unreachable,
             sync_distance: None,

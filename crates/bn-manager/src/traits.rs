@@ -536,8 +536,10 @@ pub trait LivenessApi: Send + Sync {
     ///
     /// Any admitted success reporting live wins (fail-safe). A not-live answer
     /// counts only under the witness rule, and that rule is enforced in
-    /// [`crate::BnManager`]: only an admitted node whose last sync sample is
-    /// Synced or SmallLag, not optimistic, and not execution-offline can
+    /// [`crate::BnManager`]: it asks every admitted node, whatever its role,
+    /// and reads each node's sync sample after a not-live answer. Only a node
+    /// whose sample is in the Synced tier, not syncing, not optimistic, and not
+    /// execution-offline, and whose admission still holds at the merge, can
     /// contribute `is_live = false`. Errors and non-responses contribute
     /// nothing. Returns `Err` only when every BN fails, so callers can stay
     /// fail-closed.

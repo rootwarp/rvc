@@ -817,3 +817,15 @@ The end of the in-flight DELETE count does not wait for the key lock any more. B
 ## Proposer config URL: a document with only `default_config` is one state write
 
 A proposer-config URL document that has `default_config` and no `proposer_config` is now applied in one state write, like a document with `proposer_config` (#768). Before, rvc set the new defaults and released the omitted owned defaults in two steps, and a reader could see a new remote fee recipient together with an old remote gas limit for a short time. Such a document now logs the info line `proposer config url document applied` with `rows=0`. A default-only document still does not release the validators of an earlier `proposer_config`.
+
+## Doppelganger: a not-live answer counts only from a synced beacon node that is not syncing
+
+With more than one beacon node, the liveness check of the doppelganger window now asks each admitted beacon node, whatever its role (#758). Before, it asked only the nodes with the `all` role. A live answer from any node still wins. A not-live answer counts only when that node is a witness: after the not-live answer, rvc reads `/eth/v1/node/syncing` from the same node, and that answer must show `is_syncing: false`, `is_optimistic: false`, `el_offline: false`, and a `sync_distance` in the Synced tier (at most 8 slots). The node must also still be admitted when rvc merges the answers.
+
+Before, a node in the SmallLag tier (9 to 16 slots behind), or a node that reported `is_syncing: true`, could close the window with a not-live answer. Such a node may not have seen the last attestations of the epoch. Before, rvc also used the sync state from its last poll, which could be up to one poll old, and matched it to the answer by URL.
+
+Effects:
+
+- When no admitted node is a witness, a not-live answer does not count. The epoch stays unobserved, and the window stays open longer. A live answer still detects a doppelganger.
+- Each liveness check with a not-live answer makes one more `GET /eth/v1/node/syncing` request to that node. An answer that is all live makes no extra request.
+- The epoch-0 bypass of the doppelganger check needs each admitted node, whatever its role, to be a witness by the same rule, with a head in epoch 0.

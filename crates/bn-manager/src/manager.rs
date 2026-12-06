@@ -16,9 +16,10 @@ use beacon::{
     ProposerPreparation, PtcDutiesResponse, RankedBlock, ShapeConstraint,
     SignedContributionAndProof, StateForkResponse, SubmitAttestationResult,
     SubmitBuilderPreferencesResult, SyncCommitteeContributionResponse, SyncCommitteeDutiesResponse,
-    SyncCommitteeMessage, SyncCommitteeSubscription, SyncingResponse, ValidatorLiveness,
-    ValidatorLivenessResponse, ValidatorsResponse, VersionedAggregateAttestation,
-    VersionedAttestation, VersionedSignedAggregateAndProof, WireBody,
+    SyncCommitteeMessage, SyncCommitteeSubscription, SyncingData, SyncingResponse,
+    ValidatorLiveness, ValidatorLivenessResponse, ValidatorsResponse,
+    VersionedAggregateAttestation, VersionedAttestation, VersionedSignedAggregateAndProof,
+    WireBody,
 };
 use eth_types::{
     ForkName, ForkSchedule, PayloadAttestationMessage, SignedBeaconBlock, SignedBlindedBeaconBlock,
@@ -555,9 +556,9 @@ pub struct BnManager {
     halt_when_empty: AtomicBool,
     /// `pool` label on `rvc_bn_admitted` and `rvc_bn_health_tier`.
     metric_pool: &'static str,
-    /// Fires after the liveness stamp re-check and before the witness read.
+    /// Arms [`Self::before_liveness_merge`] for one liveness merge.
     #[cfg(test)]
-    after_stamp_recheck: tokio::sync::Notify,
+    regrant_before_liveness_merge: AtomicBool,
     #[cfg(test)]
     subscription_gauge: Arc<AttemptGauge>,
     /// Arms [`Self::after_selection`] for one node selection.
@@ -908,7 +909,7 @@ impl BnManager {
             halt_when_empty: AtomicBool::new(true),
             metric_pool: crate::metrics::METRIC_POOL_MAIN,
             #[cfg(test)]
-            after_stamp_recheck: tokio::sync::Notify::new(),
+            regrant_before_liveness_merge: AtomicBool::new(false),
             #[cfg(test)]
             subscription_gauge: Arc::default(),
             #[cfg(test)]
@@ -1268,6 +1269,25 @@ impl BnManager {
         }
     }
 
+    /// Revokes and admits again every admitted node, one time when armed.
+    /// The generation of each node then moves, and each node is admitted.
+    #[cfg(test)]
+    fn before_liveness_merge(&self) {
+        if self.regrant_before_liveness_merge.swap(false, Ordering::SeqCst) {
+            for index in self.admitted_indices() {
+                self.revoke_admission(index);
+                let seen = self.admission_stamp(index).generation;
+                grant_at(
+                    &self.admitted,
+                    &self.admission_generation,
+                    &self.admission_gate,
+                    index,
+                    seen,
+                );
+            }
+        }
+    }
+
     fn admission_watch(&self) -> AdmissionWatch {
         AdmissionWatch {
             clients: self.clients.clone(),
@@ -1378,6 +1398,11 @@ impl BnManager {
         (0..self.clients.len())
             .filter(|&i| self.is_admitted(i) && self.roles[i].contains(&BnRole::All))
             .collect()
+    }
+
+    /// Every admitted beacon node, whatever its role.
+    fn admitted_indices(&self) -> Vec<usize> {
+        (0..self.clients.len()).filter(|&index| self.is_admitted(index)).collect()
     }
 
     /// Returns indices of BNs matching the given role and meeting the minimum health tier,
@@ -2795,9 +2820,18 @@ impl BnManager {
         T: Send + 'static,
         F: Fn(&BeaconClient) -> BoxFut<'static, T>,
     {
+        self.fan_attempts_at(self.role_matching_indices(role), op)
+    }
+
+    /// One attempt for each node of `indices` whose admission still holds.
+    fn fan_attempts_at<T, F>(&self, indices: Vec<usize>, op: &F) -> Vec<BnAttempt<T>>
+    where
+        T: Send + 'static,
+        F: Fn(&BeaconClient) -> BoxFut<'static, T>,
+    {
         let admitted = Arc::clone(&self.admitted);
         let generations = Arc::clone(&self.admission_generation);
-        self.role_matching_indices(role)
+        indices
             .into_iter()
             .filter_map(|index| {
                 let client = &self.clients[index];
@@ -2941,50 +2975,57 @@ impl BnManager {
         .await
     }
 
-    /// Endpoints that may witness a not-live liveness answer.
+    /// [`Self::broadcast_all`] to every admitted node, whatever its role.
     ///
-    /// Read after the admission fence. A node that is no longer admitted is
-    /// not a witness. Unknown, unreachable, optimistic, execution-offline, and
-    /// a missing or unreadable sync distance are not witnesses. Synced and
-    /// SmallLag are.
-    async fn synced_witness_endpoints(&self) -> HashSet<String> {
-        let details = self.sync_statuses.read().await;
-        let mut synced_witness = HashSet::new();
-        for (index, detail) in details.iter().enumerate() {
-            if !self.is_admitted(index) || !detail_is_synced_witness(detail, &self.tier_thresholds)
-            {
-                continue;
-            }
-            if let Some(client) = self.clients.get(index) {
-                synced_witness.insert(client.endpoint().to_string());
-            }
-        }
-        synced_witness
+    /// The liveness merge and the epoch-0 head check use it: these safety
+    /// reads must hear each admitted node, not only nodes in the All role.
+    /// Attempts are not bounded.
+    async fn broadcast_admitted<T, F>(
+        &self,
+        op_name: &str,
+        op: F,
+    ) -> Result<BroadcastResult<T>, BeaconError>
+    where
+        T: Send + 'static,
+        F: Fn(&BeaconClient) -> BoxFut<'static, T>,
+    {
+        self.ensure_duty_admission()?;
+        let attempts = self.fan_attempts_at(self.admitted_indices(), &op);
+        tracing::Span::current().record("tried", attempts.len());
+        fan_out::all_bounded(
+            op_name,
+            "admitted",
+            attempts,
+            None,
+            &self.health_trackers,
+            &self.inflight,
+        )
+        .await
     }
 
-    /// Head slot from every admitted node in the All role ([`BnRole::matches`]).
+    /// Head and sync state of every admitted node, whatever its role.
     ///
-    /// `Self::broadcast_all` takes the duty fence before the calls. A node
-    /// revoked while the call is in flight, a missing `head_slot`, or a value
-    /// that is not a base-10 slot number fails the call.
-    pub async fn admitted_head_slots(&self) -> Result<Vec<u64>, BeaconError> {
+    /// The duty fence is taken before the calls. A node revoked while the
+    /// call is in flight, a missing `head_slot`, or a value that is not a
+    /// base-10 slot number fails the call.
+    pub async fn admitted_heads(&self) -> Result<Vec<AdmittedHead>, BeaconError> {
+        let thresholds = self.tier_thresholds.clone();
         let broadcast = self
-            .broadcast_all("admitted_head_slots", BnRole::All, None, |client| {
+            .broadcast_admitted("admitted_heads", |client| {
                 let client = client.clone();
+                let thresholds = thresholds.clone();
                 Box::pin(async move {
                     let syncing = client.get_node_syncing().await?;
-                    parse_head_slot(&syncing.data.head_slot)
+                    let head_slot = parse_head_slot(&syncing.data.head_slot)?;
+                    let synced = sample_is_synced_witness(&syncing.data, &thresholds);
+                    Ok(AdmittedHead { head_slot, synced })
                 })
             })
             .await?;
         if broadcast.outcomes.is_empty() {
             return Err(BeaconError::NoAdmittedNode);
         }
-        let mut head_slots = Vec::with_capacity(broadcast.outcomes.len());
-        for outcome in broadcast.outcomes {
-            head_slots.push(outcome.result?);
-        }
-        Ok(head_slots)
+        broadcast.outcomes.into_iter().map(|outcome| outcome.result).collect()
     }
 }
 
@@ -3808,24 +3849,20 @@ fn json_fixed_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// `true` when this node's last sync sample can witness a not-live answer.
+/// `true` when this sync sample can witness a not-live answer.
 ///
-/// A missing distance is not a witness: an unreadable sync sample must not
-/// open the gate.
-fn detail_is_synced_witness(detail: &BnSyncDetail, thresholds: &TierThresholds) -> bool {
-    if detail.is_optimistic || detail.el_offline {
-        return false;
-    }
-    if matches!(
-        detail.status,
-        BnSyncStatus::Unknown | BnSyncStatus::Unreachable | BnSyncStatus::ElOffline
-    ) {
-        return false;
-    }
-    let Some(distance) = detail.sync_distance else {
-        return false;
-    };
-    matches!(thresholds.tier_for_distance(distance), HealthTier::Synced | HealthTier::SmallLag)
+/// Only a node in the Synced tier that is not syncing, not optimistic, and
+/// has its execution client online is a witness. A SmallLag node can miss up
+/// to `synced + small` slots of the epoch it answers for. A missing distance
+/// is not a witness: an unreadable sync sample must not open the gate.
+fn sample_is_synced_witness(sample: &SyncingData, thresholds: &TierThresholds) -> bool {
+    !sample.is_syncing
+        && !sample.is_optimistic
+        && !sample.el_offline
+        && sample
+            .sync_distance
+            .parse::<u64>()
+            .is_ok_and(|distance| thresholds.tier_for_distance(distance) == HealthTier::Synced)
 }
 
 fn parse_head_slot(text: &str) -> Result<u64, BeaconError> {
@@ -3836,18 +3873,41 @@ fn parse_head_slot(text: &str) -> Result<u64, BeaconError> {
         .map_err(|_| BeaconError::ParseError("head_slot is not a slot number".into()))
 }
 
+/// The head of one admitted beacon node, read for the epoch-0 bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmittedHead {
+    /// `head_slot` from `/eth/v1/node/syncing`.
+    pub head_slot: u64,
+    /// `true` when the same answer can witness a not-live liveness answer:
+    /// not syncing, not optimistic, execution online, and a sync distance in
+    /// the Synced tier.
+    pub synced: bool,
+}
+
+/// One node's liveness answer, with the sync sample read after that answer.
+#[derive(Debug)]
+struct LivenessAttempt {
+    response: ValidatorLivenessResponse,
+    /// The sample can witness a not-live answer ([`sample_is_synced_witness`]).
+    /// A failed sync read is `false`. An answer with no not-live entry reads no
+    /// sample and is `false`: the merge uses the witness only for not-live.
+    synced_witness: bool,
+}
+
 /// OR-merge `is_live` per validator index across broadcast outcomes.
 ///
-/// Live from any admitted node wins. Not-live counts only when `synced_witness`
-/// contains that outcome's endpoint. Anything else is omitted, so the epoch
-/// stays unobserved for that index. Errors contribute nothing. All-fail
-/// returns `Err` so the observation loop stays fail-closed.
+/// Live from any admitted node wins. Not-live counts only from an outcome
+/// that is its own witness: its sync sample is a synced witness, and
+/// `admitted_at_merge` still holds for its client index. The witness is
+/// matched by client index, never by URL. Anything else is omitted, so the
+/// epoch stays unobserved for that index. Errors contribute nothing.
+/// All-fail returns `Err` so the observation loop stays fail-closed.
 fn merge_liveness_broadcast(
-    broadcast: BroadcastResult<ValidatorLivenessResponse>,
-    synced_witness: &HashSet<String>,
+    broadcast: BroadcastResult<LivenessAttempt>,
+    admitted_at_merge: impl Fn(usize) -> bool,
 ) -> Result<ValidatorLivenessResponse, BeaconError> {
     if !broadcast.any_success() {
-        return broadcast.into_result();
+        return broadcast.into_result().map(|attempt| attempt.response);
     }
 
     struct Fold {
@@ -3858,11 +3918,11 @@ fn merge_liveness_broadcast(
     let mut by_index: HashMap<String, Fold> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for outcome in broadcast.outcomes {
-        let Ok(resp) = outcome.result else {
+        let Ok(attempt) = outcome.result else {
             continue;
         };
-        let witness = synced_witness.contains(&outcome.endpoint);
-        for entry in resp.data {
+        let witness = attempt.synced_witness && admitted_at_merge(outcome.index);
+        for entry in attempt.response.data {
             match by_index.entry(entry.index) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     order.push(slot.key().clone());
@@ -5562,21 +5622,35 @@ impl LivenessApi for BnManager {
         epoch: u64,
         validator_indices: &[String],
     ) -> Result<ValidatorLivenessResponse, BeaconError> {
+        // Read before the attempts take their own stamps, so a stamp here is
+        // never newer than the stamp of the attempt.
+        let stamps: Vec<AdmissionStamp> =
+            (0..self.clients.len()).map(|index| self.admission_stamp(index)).collect();
         let broadcast = self
-            .broadcast_all(
+            .broadcast_admitted(
                 "post_validator_liveness_merged",
-                BnRole::All,
-                None,
-                owned_attempt!((epoch, validator_indices.to_vec()), |client, payload| client
-                    .post_validator_liveness(payload.0, &payload.1)
-                    .await),
+                owned_attempt!(
+                    (epoch, validator_indices.to_vec(), self.tier_thresholds.clone()),
+                    |client, payload| {
+                        let response =
+                            client.post_validator_liveness(payload.0, &payload.1).await?;
+                        // Read after the answer: a sample older than the answer
+                        // cannot show that the node went blind before it.
+                        let synced_witness = response.data.iter().any(|entry| !entry.is_live)
+                            && client.get_node_syncing().await.is_ok_and(|sample| {
+                                sample_is_synced_witness(&sample.data, &payload.2)
+                            });
+                        Ok(LivenessAttempt { response, synced_witness })
+                    }
+                ),
             )
             .await?;
         #[cfg(test)]
-        self.after_stamp_recheck.notify_one();
+        self.before_liveness_merge();
         Self::log_partial_failure("post_validator_liveness_merged", &broadcast);
-        let synced_witness = self.synced_witness_endpoints().await;
-        merge_liveness_broadcast(broadcast, &synced_witness)
+        merge_liveness_broadcast(broadcast, |index| {
+            stamps.get(index).is_some_and(|stamp| self.stamp_holds(*stamp))
+        })
     }
 }
 
@@ -6199,7 +6273,12 @@ mod tests {
         endpoint: &str,
         result: Result<SubmitBuilderPreferencesResult, BeaconError>,
     ) -> BnOutcome<SubmitBuilderPreferencesResult> {
-        BnOutcome { endpoint: endpoint.to_string(), result, latency: Duration::from_millis(1) }
+        BnOutcome {
+            index: 0,
+            endpoint: endpoint.to_string(),
+            result,
+            latency: Duration::from_millis(1),
+        }
     }
 
     #[test]
@@ -12058,7 +12137,6 @@ mod tests {
         sync_body: &str,
         liveness_body: &str,
     ) -> ValidatorLivenessResponse {
-        use crate::traits::LivenessApi;
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, sync_body).await;
         mount_liveness_body(&server, liveness_body).await;
@@ -12137,54 +12215,298 @@ mod tests {
         }
     }
 
-    /// SmallLag is a synced witness. Its not-live answer counts.
+    /// Only a node in the Synced tier that is not syncing can witness
+    /// not-live. A SmallLag node can miss up to 16 slots of the epoch it
+    /// answers for, and a node that reports `is_syncing` has not caught up.
     #[tokio::test]
-    async fn merged_liveness_counts_not_live_from_a_small_lag_witness() {
-        let response = merged_liveness_after_sync(
-            r#"{"data":{"head_slot":"100","sync_distance":"9","is_syncing":true,"is_optimistic":false,"el_offline":false}}"#,
-            r#"{"data":[{"index":"1","is_live":false}]}"#,
-        )
-        .await;
-        assert!(counts_not_live(&response), "SmallLag is a synced witness: {response:?}");
+    async fn merged_liveness_ignores_not_live_from_a_small_lag_or_syncing_node() {
+        let cases = [
+            (
+                "SmallLag, not syncing",
+                r#"{"data":{"head_slot":"100","sync_distance":"9","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+            ),
+            (
+                "SmallLag at its top, syncing",
+                r#"{"data":{"head_slot":"100","sync_distance":"16","is_syncing":true,"is_optimistic":false,"el_offline":false}}"#,
+            ),
+            (
+                "Synced distance, syncing",
+                r#"{"data":{"head_slot":"100","sync_distance":"0","is_syncing":true,"is_optimistic":false,"el_offline":false}}"#,
+            ),
+        ];
+        for (label, sync_body) in cases {
+            let response = merged_liveness_after_sync(sync_body, NOT_LIVE_ONE).await;
+            assert!(!counts_not_live(&response), "{label} must not witness: {response:?}");
+        }
     }
 
-    /// The liveness body is accepted, then the node is revoked before the
-    /// witness read. That not-live answer must be omitted. Dropping the
-    /// admission check in `synced_witness_endpoints` lets it count.
-    #[tokio::test(flavor = "current_thread")]
-    async fn merged_liveness_omits_not_live_when_revoked_before_the_witness_read() {
+    /// The top of the Synced tier, not syncing, still witnesses not-live.
+    #[tokio::test]
+    async fn merged_liveness_counts_not_live_at_the_top_of_the_synced_tier() {
+        let response = merged_liveness_after_sync(
+            r#"{"data":{"head_slot":"100","sync_distance":"8","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+            NOT_LIVE_ONE,
+        )
+        .await;
+        assert!(counts_not_live(&response), "Synced, not syncing, witnesses: {response:?}");
+    }
+
+    const SYNCED_SAMPLE: &str = r#"{"data":{"head_slot":"100","sync_distance":"0","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#;
+    const LAGGING_SAMPLE: &str = r#"{"data":{"head_slot":"10","sync_distance":"1000","is_syncing":true,"is_optimistic":false,"el_offline":false}}"#;
+    const NOT_LIVE_ONE: &str = r#"{"data":[{"index":"1","is_live":false}]}"#;
+
+    /// The sync monitor cached Synced. The node then reports a large lag in
+    /// the sample read after its answer. That not-live answer must not count.
+    #[tokio::test]
+    async fn merged_liveness_ignores_not_live_when_the_fresh_sample_lags() {
         let server = wiremock::MockServer::start().await;
-        mount_liveness_body(&server, r#"{"data":[{"index":"1","is_live":false}]}"#).await;
-        let manager =
-            Arc::new(BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager"));
-        let mut guard = manager.sync_statuses().write().await;
-        guard[0] = BnSyncDetail {
-            status: BnSyncStatus::Synced,
-            sync_distance: Some(0),
-            head_slot: Some(1000),
-            is_optimistic: false,
-            el_offline: false,
-        };
-        // Register the waiter before the call. The permit is raised only after
-        // the stamp re-check, and the write lock keeps the witness read parked.
-        let cleared = manager.after_stamp_recheck.notified();
-        let task_manager = Arc::clone(&manager);
-        let task = tokio::spawn(async move {
-            task_manager.post_validator_liveness_merged(1, &["1".to_string()]).await
-        });
-        cleared.await;
-        assert!(
-            !task.is_finished(),
-            "the witness read must still be waiting on the sync-status lock"
-        );
-        manager.revoke_admission(0);
-        assert!(!manager.is_admitted(0));
-        assert!(!task.is_finished(), "revoke must land before the witness read");
-        drop(guard);
-        let response = task.await.expect("task").expect("the body was accepted before revoke");
+        mount_sync_body(&server, SYNCED_SAMPLE).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        manager.check_sync_status().await;
+        assert_eq!(manager.sync_statuses().read().await[0].status, BnSyncStatus::Synced);
+        server.reset().await;
+        mount_sync_body(&server, LAGGING_SAMPLE).await;
+        mount_liveness_body(&server, NOT_LIVE_ONE).await;
+        let response = manager
+            .post_validator_liveness_merged(1, &["1".to_string()])
+            .await
+            .expect("admitted node answered");
         assert!(
             !counts_not_live(&response),
-            "a node revoked before the witness read must not count as not-live: {response:?}"
+            "a stale cached Synced sample must not witness: {response:?}"
+        );
+    }
+
+    /// The sync monitor has not polled yet. The sample read after the answer
+    /// is Synced, so that not-live answer counts.
+    #[tokio::test]
+    async fn merged_liveness_counts_not_live_from_a_fresh_synced_sample() {
+        let server = wiremock::MockServer::start().await;
+        mount_sync_body(&server, SYNCED_SAMPLE).await;
+        mount_liveness_body(&server, NOT_LIVE_ONE).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        assert_eq!(manager.sync_statuses().read().await[0].status, BnSyncStatus::Unknown);
+        let response = manager
+            .post_validator_liveness_merged(1, &["1".to_string()])
+            .await
+            .expect("admitted node answered");
+        assert!(counts_not_live(&response), "a fresh Synced sample witnesses: {response:?}");
+        let syncing_reads = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == "/eth/v1/node/syncing")
+            .count();
+        assert_eq!(syncing_reads, 1, "each attempt reads one sync sample");
+    }
+
+    /// The sync read after the answer fails. The node is no witness, so its
+    /// not-live answer is omitted. Its live answer still counts.
+    #[tokio::test]
+    async fn merged_liveness_needs_a_readable_fresh_sample_to_count_not_live() {
+        let server = wiremock::MockServer::start().await;
+        mount_sync_body(&server, SYNCED_SAMPLE).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        manager.check_sync_status().await;
+        server.reset().await;
+        mount_status(&server, "/eth/v1/node/syncing", 500).await;
+        mount_liveness_body(
+            &server,
+            r#"{"data":[{"index":"1","is_live":false},{"index":"2","is_live":true}]}"#,
+        )
+        .await;
+        let response = manager
+            .post_validator_liveness_merged(1, &["1".to_string(), "2".to_string()])
+            .await
+            .expect("the liveness body was accepted");
+        assert!(!counts_not_live(&response), "no sample, no witness: {response:?}");
+        assert!(
+            response.data.iter().any(|entry| entry.index == "2" && entry.is_live),
+            "live still counts without a sample: {response:?}"
+        );
+    }
+
+    /// The node is revoked and admitted again after its answer and before the
+    /// merge. It is admitted at the merge, but its generation moved, so its
+    /// not-live answer must be omitted.
+    #[tokio::test]
+    async fn merged_liveness_omits_not_live_when_the_generation_moves_before_the_merge() {
+        let server = wiremock::MockServer::start().await;
+        mount_sync_body(&server, SYNCED_SAMPLE).await;
+        mount_liveness_body(&server, NOT_LIVE_ONE).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        manager.regrant_before_liveness_merge.store(true, Ordering::SeqCst);
+        let response = manager
+            .post_validator_liveness_merged(1, &["1".to_string()])
+            .await
+            .expect("the liveness body was accepted");
+        assert!(
+            !manager.regrant_before_liveness_merge.load(Ordering::SeqCst),
+            "the hook must run between the broadcast and the merge"
+        );
+        assert!(manager.is_admitted(0), "the node is admitted again at the merge");
+        assert!(
+            !counts_not_live(&response),
+            "a moved admission generation must not witness: {response:?}"
+        );
+    }
+
+    /// The liveness merge asks every admitted node, not only nodes in the
+    /// All role. An Attestation-only node that reports live must win.
+    #[tokio::test]
+    async fn merged_liveness_asks_every_admitted_node_whatever_its_role() {
+        let attestation_only = wiremock::MockServer::start().await;
+        let all_role = wiremock::MockServer::start().await;
+        for server in [&attestation_only, &all_role] {
+            mount_sync_body(server, SYNCED_SAMPLE).await;
+        }
+        mount_liveness_body(&attestation_only, r#"{"data":[{"index":"1","is_live":true}]}"#).await;
+        mount_liveness_body(&all_role, NOT_LIVE_ONE).await;
+        let mut config = BnManagerConfig::new(vec![attestation_only.uri(), all_role.uri()]);
+        config.roles = vec![HashSet::from([BnRole::Attestation]), HashSet::from([BnRole::All])];
+        let manager = BnManager::new(config).expect("manager");
+        let response = manager
+            .post_validator_liveness_merged(1, &["1".to_string()])
+            .await
+            .expect("admitted nodes answered");
+        assert_eq!(liveness_hits(&attestation_only).await, 1);
+        assert!(counts_live(&response), "live from any admitted node wins: {response:?}");
+    }
+
+    /// One not-live entry among live ones is enough to read the sync sample,
+    /// so a Synced node can witness that entry.
+    #[tokio::test]
+    async fn merged_liveness_reads_the_sync_sample_for_a_mixed_answer() {
+        let response = merged_liveness_after_sync(
+            SYNCED_SAMPLE,
+            r#"{"data":[{"index":"1","is_live":false},{"index":"2","is_live":true}]}"#,
+        )
+        .await;
+        assert!(counts_not_live(&response), "a Synced node witnesses: {response:?}");
+    }
+
+    /// A node that answers live for every index needs no sync sample: only a
+    /// not-live entry uses the witness. A stalled sync endpoint must not delay
+    /// or drop that live answer.
+    #[tokio::test]
+    async fn merged_liveness_reads_no_sync_sample_when_every_answer_is_live() {
+        let server = wiremock::MockServer::start().await;
+        mount_liveness_body(&server, r#"{"data":[{"index":"1","is_live":true}]}"#).await;
+        wiremock::Mock::given(wiremock::matchers::path("/eth/v1/node/syncing"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(SYNCED_SAMPLE))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let response = manager
+            .post_validator_liveness_merged(1, &["1".to_string()])
+            .await
+            .expect("admitted node answered");
+        assert!(counts_live(&response), "the live answer counts: {response:?}");
+        server.verify().await;
+    }
+
+    /// The epoch-0 head read covers every admitted node, whatever its role,
+    /// and marks a node synced only when it is not syncing and its distance
+    /// makes it a witness.
+    #[tokio::test]
+    async fn admitted_heads_reads_every_admitted_node_and_its_sync_state() {
+        let bodies = [
+            r#"{"data":{"head_slot":"10","sync_distance":"0","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+            r#"{"data":{"head_slot":"11","sync_distance":"0","is_syncing":true,"is_optimistic":false,"el_offline":false}}"#,
+            r#"{"data":{"head_slot":"12","sync_distance":"64","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+            r#"{"data":{"head_slot":"13","sync_distance":"0","is_syncing":false,"is_optimistic":true,"el_offline":false}}"#,
+            r#"{"data":{"head_slot":"14","sync_distance":"nope","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+            r#"{"data":{"head_slot":"15","sync_distance":"9","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+        ];
+        let mut servers = Vec::new();
+        for body in bodies {
+            let server = wiremock::MockServer::start().await;
+            mount_sync_body(&server, body).await;
+            servers.push(server);
+        }
+        let mut config = BnManagerConfig::new(servers.iter().map(|s| s.uri()).collect());
+        config.roles = vec![HashSet::from([BnRole::Attestation]); servers.len()];
+        let manager = BnManager::new(config).expect("manager");
+        let heads = manager.admitted_heads().await.expect("every node answered");
+        assert_eq!(
+            heads,
+            vec![
+                AdmittedHead { head_slot: 10, synced: true },
+                AdmittedHead { head_slot: 11, synced: false },
+                AdmittedHead { head_slot: 12, synced: false },
+                AdmittedHead { head_slot: 13, synced: false },
+                AdmittedHead { head_slot: 14, synced: false },
+                AdmittedHead { head_slot: 15, synced: false },
+            ]
+        );
+    }
+
+    fn liveness_outcome(
+        index: usize,
+        endpoint: &str,
+        body: &[(&str, bool)],
+        synced_witness: bool,
+    ) -> BnOutcome<LivenessAttempt> {
+        let response = ValidatorLivenessResponse {
+            data: body
+                .iter()
+                .map(|(index, is_live)| ValidatorLiveness {
+                    index: (*index).to_string(),
+                    is_live: *is_live,
+                })
+                .collect(),
+        };
+        BnOutcome {
+            index,
+            endpoint: endpoint.to_string(),
+            result: Ok(LivenessAttempt { response, synced_witness }),
+            latency: Duration::from_millis(1),
+        }
+    }
+
+    /// Two outcomes share one URL. Only the outcome that carries the witness
+    /// flag may count not-live. A match by URL would let the other one count.
+    #[test]
+    fn merge_liveness_takes_the_witness_from_its_own_outcome_not_the_url() {
+        let merged = merge_liveness_broadcast(
+            BroadcastResult {
+                outcomes: vec![
+                    liveness_outcome(0, "http://same", &[("1", false)], false),
+                    liveness_outcome(1, "http://same", &[("2", false)], true),
+                ],
+            },
+            |_| true,
+        )
+        .expect("both answered");
+        assert_eq!(
+            merged.data,
+            vec![ValidatorLiveness { index: "2".to_string(), is_live: false }],
+            "index 1 has no witness of its own"
+        );
+    }
+
+    /// A witness whose admission does not hold at the merge counts nothing
+    /// not-live. Its live answer still counts.
+    #[test]
+    fn merge_liveness_checks_the_admission_of_each_client_index_at_the_merge() {
+        let merged = merge_liveness_broadcast(
+            BroadcastResult {
+                outcomes: vec![
+                    liveness_outcome(0, "http://a", &[("1", false)], true),
+                    liveness_outcome(1, "http://b", &[("2", false), ("3", true)], true),
+                ],
+            },
+            |index| index == 0,
+        )
+        .expect("both answered");
+        assert_eq!(
+            merged.data,
+            vec![
+                ValidatorLiveness { index: "1".to_string(), is_live: false },
+                ValidatorLiveness { index: "3".to_string(), is_live: true },
+            ]
         );
     }
 
