@@ -6767,7 +6767,7 @@ mod tests {
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
         for pubkey in &pubkeys {
-            composite.add_remote_key(pubkey.to_bytes(), remote.clone());
+            composite.add_raw_remote_key(pubkey.to_bytes(), remote.clone());
             validator_store
                 .add_validator(ValidatorConfig::new(pubkey.to_bytes()))
                 .expect("The store must add each key.");

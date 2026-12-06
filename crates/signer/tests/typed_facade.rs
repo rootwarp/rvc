@@ -1237,13 +1237,11 @@ fn attestation_services(
         km.insert(SecretKey::from_bytes(&sk_bytes).unwrap());
         Arc::new(CompositeSigner::new(LocalSigner::new(km)))
     };
+    // A raw HTTP remote for the policy. The typed Web3Signer path is covered
+    // end to end in `web3signer_http_duties.rs`.
     let mk_http = || {
         let c = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
-        let remote = remote_signer_client::RemoteSigner::new_for_tests(
-            remote_signer_client::RemoteSignerConfig::new("https://127.0.0.1:1"),
-            vec![pk],
-        );
-        c.add_remote_key(pk, Arc::new(remote));
+        c.add_raw_remote_key(pk, local_bls_backend(sk_bytes));
         c
     };
     let mk_grpc = || {
@@ -1266,9 +1264,7 @@ fn attestation_services(
             BackendKind::Remote,
             BackendKind::Remote,
             TimeoutPolicy::RetainStagedRow,
-            SignerService::new(mk_http(), Arc::clone(&http_db))
-                .with_enablement(always_enabled())
-                .with_sign_backend(local_bls_backend(sk_bytes)),
+            SignerService::new(mk_http(), Arc::clone(&http_db)).with_enablement(always_enabled()),
             http_db,
         ),
         (

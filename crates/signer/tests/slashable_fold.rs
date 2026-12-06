@@ -892,12 +892,13 @@ async fn test_vc_attestation_fork_label_follows_the_target_epoch() {
 
 // ── W4-S3a: the shared classifier feeds the policy at sign time ─────────────
 
+/// A raw HTTP remote: it has no typed view, so the backend override signs for it.
 fn register_http_remote(composite: &CompositeSigner, pk: [u8; 48]) {
     let remote = remote_signer_client::RemoteSigner::new_for_tests(
         remote_signer_client::RemoteSignerConfig::new("https://127.0.0.1:1"),
         vec![pk],
     );
-    composite.add_remote_key(pk, Arc::new(remote));
+    composite.add_raw_remote_key(pk, Arc::new(remote));
 }
 
 /// Registers an HTTP remote for the key while the sign is parked under the

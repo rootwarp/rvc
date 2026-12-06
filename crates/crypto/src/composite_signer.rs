@@ -17,8 +17,17 @@ pub struct CompositeSigner {
     /// gRPC remote signers implement `TypedSigner` only (no raw-root path).
     /// The key is the BLS public key; the value is a `TypedSigner` handle.
     grpc_remote: RwLock<HashMap<[u8; PUBLIC_KEY_BYTES_LEN], Arc<dyn TypedSigner + Send + Sync>>>,
-    remote: RwLock<HashMap<[u8; PUBLIC_KEY_BYTES_LEN], Arc<dyn Signer + Send + Sync>>>,
+    remote: RwLock<HashMap<[u8; PUBLIC_KEY_BYTES_LEN], HttpRemote>>,
     dynamic_local: RwLock<HashMap<[u8; PUBLIC_KEY_BYTES_LEN], SecretKey>>,
+}
+
+/// An HTTP (Web3Signer) remote key. A Web3Signer request carries the typed
+/// object, so duties go through `typed`. Only a test registration has no
+/// typed view.
+#[derive(Clone)]
+struct HttpRemote {
+    raw: Arc<dyn Signer>,
+    typed: Option<Arc<dyn TypedSigner + Send + Sync>>,
 }
 
 impl CompositeSigner {
@@ -77,14 +86,44 @@ impl CompositeSigner {
         self.remote.read().contains_key(pubkey)
     }
 
-    pub fn add_remote_key(
+    /// The typed signer of a remote key: the gRPC remote, else the HTTP remote.
+    pub fn get_typed_remote(
         &self,
-        pubkey: [u8; PUBLIC_KEY_BYTES_LEN],
-        signer: Arc<dyn Signer + Send + Sync>,
-    ) {
+        pubkey: &[u8; PUBLIC_KEY_BYTES_LEN],
+    ) -> Option<Arc<dyn TypedSigner + Send + Sync>> {
+        self.get_grpc_remote(pubkey)
+            .or_else(|| self.remote.read().get(pubkey).and_then(|remote| remote.typed.clone()))
+    }
+
+    /// Returns true if a gRPC remote or a typed HTTP remote holds the pubkey.
+    pub fn has_typed_remote(&self, pubkey: &[u8; PUBLIC_KEY_BYTES_LEN]) -> bool {
+        self.has_grpc_remote(pubkey)
+            || self.remote.read().get(pubkey).is_some_and(|remote| remote.typed.is_some())
+    }
+
+    /// Register an HTTP (Web3Signer) remote signer for `pubkey`.
+    ///
+    /// The VC signs each duty of the key through the [`TypedSigner`] view.
+    pub fn add_remote_key<S>(&self, pubkey: [u8; PUBLIC_KEY_BYTES_LEN], signer: Arc<S>)
+    where
+        S: Signer + TypedSigner + 'static,
+    {
+        let typed: Arc<dyn TypedSigner + Send + Sync> = signer.clone();
+        self.insert_remote(pubkey, HttpRemote { raw: signer, typed: Some(typed) });
+    }
+
+    /// Test only: register a remote key with a raw-root signer and no typed
+    /// view. The VC then signs the key with raw roots, which a Web3Signer
+    /// cannot do.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn add_raw_remote_key(&self, pubkey: [u8; PUBLIC_KEY_BYTES_LEN], signer: Arc<dyn Signer>) {
+        self.insert_remote(pubkey, HttpRemote { raw: signer, typed: None });
+    }
+
+    fn insert_remote(&self, pubkey: [u8; PUBLIC_KEY_BYTES_LEN], remote: HttpRemote) {
         let pubkey_hex = hex::encode(pubkey);
         info!(pubkey = %TruncatedPubkey::new(&pubkey_hex), "Added remote signer key");
-        self.remote.write().insert(pubkey, signer);
+        self.remote.write().insert(pubkey, remote);
     }
 
     pub fn remove_remote_key(&self, pubkey: &[u8; PUBLIC_KEY_BYTES_LEN]) -> bool {
@@ -181,12 +220,26 @@ impl Signer for CompositeSigner {
             }
         }
 
-        // Check HTTP remote signers — clone Arc to release the lock before await
+        // Check HTTP remote signers — clone Arc to release the lock before await.
+        // A key with a typed view fails closed like a gRPC key: it signs only
+        // typed requests, never a bare root.
         let remote_signer = {
             let remote = self.remote.read();
-            remote.get(pubkey).cloned()
+            remote.get(pubkey).map(|remote| (Arc::clone(&remote.raw), remote.typed.is_some()))
         };
-        if let Some(signer) = remote_signer {
+        if let Some((_, true)) = remote_signer {
+            let pk_hex = hex::encode(pubkey);
+            tracing::error!(
+                pubkey = %TruncatedPubkey::new(&pk_hex),
+                "raw-root Signer::sign called for a Web3Signer key — use TypedSigner instead"
+            );
+            return Err(SigningError::LocalRejected(
+                "raw-root signing is not supported for Web3Signer remote signers; \
+                 use TypedSigner::sign_block / sign_attestation / etc."
+                    .to_string(),
+            ));
+        }
+        if let Some((signer, false)) = remote_signer {
             let result = signer.sign(signing_root, pubkey).await;
             match &result {
                 Ok(_) => debug!(backend = "remote", "Signing succeeded"),
@@ -220,8 +273,8 @@ impl Signer for CompositeSigner {
         keys.extend(dynamic.keys());
 
         let remote = self.remote.read();
-        for signer in remote.values() {
-            keys.extend(signer.public_keys());
+        for remote in remote.values() {
+            keys.extend(remote.raw.public_keys());
         }
 
         let grpc = self.grpc_remote.read();
@@ -271,7 +324,8 @@ mod tests {
         let signing_root: Root = [0xab; 32];
 
         let composite = CompositeSigner::new(create_empty_local_signer());
-        composite.add_remote_key(pk_bytes, Arc::new(FakeUnsupportedRemote { pubkey: pk_bytes }));
+        composite
+            .add_raw_remote_key(pk_bytes, Arc::new(FakeUnsupportedRemote { pubkey: pk_bytes }));
 
         let result = composite.sign(&signing_root, &pk_bytes).await;
         match result.unwrap_err() {
@@ -306,7 +360,7 @@ mod tests {
         let pk2 = sk2.public_key().to_bytes();
 
         let composite = CompositeSigner::new(create_local_signer_with_key(sk1));
-        composite.add_remote_key(pk2, Arc::new(FakeUnsupportedRemote { pubkey: pk2 }));
+        composite.add_raw_remote_key(pk2, Arc::new(FakeUnsupportedRemote { pubkey: pk2 }));
 
         let keys = composite.public_keys();
         assert_eq!(keys.len(), 2);
@@ -336,7 +390,7 @@ mod tests {
         let pk = [0xaa; PUBLIC_KEY_BYTES_LEN];
 
         let composite = CompositeSigner::new(create_empty_local_signer());
-        composite.add_remote_key(pk, Arc::new(FakeUnsupportedRemote { pubkey: pk }));
+        composite.add_raw_remote_key(pk, Arc::new(FakeUnsupportedRemote { pubkey: pk }));
         assert_eq!(composite.public_keys().len(), 1);
 
         let removed = composite.remove_remote_key(&pk);
@@ -396,7 +450,8 @@ mod tests {
         // Same key in both local and remote — remote is consulted first and
         // refuses raw-root (SEC-8). Local is never reached for this pubkey.
         let composite = CompositeSigner::new(create_local_signer_with_key(sk));
-        composite.add_remote_key(pk_bytes, Arc::new(FakeUnsupportedRemote { pubkey: pk_bytes }));
+        composite
+            .add_raw_remote_key(pk_bytes, Arc::new(FakeUnsupportedRemote { pubkey: pk_bytes }));
 
         let result = composite.sign(&signing_root, &pk_bytes).await;
         match result.unwrap_err() {
@@ -419,8 +474,8 @@ mod tests {
         assert_eq!(signer.public_keys().len(), 1);
     }
 
-    /// In-test `Signer` that is not a concrete HTTP client. ARCH-6e RED: `add_remote_key`
-    /// must accept any `Signer` impl so `crypto` can drop the concrete type.
+    /// In-test `Signer` that is not a concrete HTTP client. ARCH-6e RED: a remote
+    /// key accepts any `Signer` impl so `crypto` can drop the concrete type.
     struct FakeRemote {
         pubkey: [u8; PUBLIC_KEY_BYTES_LEN],
         signature: Signature,
@@ -471,10 +526,44 @@ mod tests {
         let fixed = sk.sign(&signing_root);
 
         let composite = CompositeSigner::new(create_empty_local_signer());
-        composite.add_remote_key(pk, Arc::new(FakeRemote { pubkey: pk, signature: fixed.clone() }));
+        composite
+            .add_raw_remote_key(pk, Arc::new(FakeRemote { pubkey: pk, signature: fixed.clone() }));
 
         let sig = composite.sign(&signing_root, &pk).await.unwrap();
         assert_eq!(sig.to_bytes(), fixed.to_bytes());
+    }
+
+    #[test]
+    fn typed_remote_is_the_typed_view_of_an_http_key_and_never_of_a_raw_one() {
+        let typed_pk = SecretKey::generate().public_key().to_bytes();
+        let raw_pk = SecretKey::generate().public_key().to_bytes();
+        let composite = CompositeSigner::new(create_empty_local_signer());
+        composite.add_remote_key(typed_pk, Arc::new(create_empty_local_signer()));
+        composite.add_raw_remote_key(raw_pk, Arc::new(FakeUnsupportedRemote { pubkey: raw_pk }));
+
+        assert!(composite.has_typed_remote(&typed_pk));
+        assert!(composite.get_typed_remote(&typed_pk).is_some());
+        assert!(composite.has_remote_key(&raw_pk));
+        assert!(!composite.has_typed_remote(&raw_pk));
+        assert!(composite.get_typed_remote(&raw_pk).is_none());
+        assert!(composite.remove_remote_key(&typed_pk));
+        assert!(!composite.has_typed_remote(&typed_pk));
+    }
+
+    /// The raw view of a typed HTTP key would sign this root, so only the
+    /// fail-closed check stops it.
+    #[tokio::test]
+    async fn raw_sign_of_a_typed_http_key_is_rejected_before_its_backend() {
+        let sk = SecretKey::generate();
+        let pk = sk.public_key().to_bytes();
+        let composite = CompositeSigner::new(create_empty_local_signer());
+        composite.add_remote_key(pk, Arc::new(create_local_signer_with_key(sk)));
+
+        let err = composite.sign(&[0xab; 32], &pk).await.expect_err("typed HTTP key: no raw sign");
+        assert!(
+            matches!(&err, SigningError::LocalRejected(m) if m.contains("Web3Signer")),
+            "{err:?}"
+        );
     }
 
     // --- gRPC remote signer tests ---
@@ -926,7 +1015,8 @@ mod tests {
         composite.add_local_key(dynamic);
 
         let remote_pk = SecretKey::generate().public_key().to_bytes();
-        composite.add_remote_key(remote_pk, Arc::new(FakeUnsupportedRemote { pubkey: remote_pk }));
+        composite
+            .add_raw_remote_key(remote_pk, Arc::new(FakeUnsupportedRemote { pubkey: remote_pk }));
 
         let grpc = SecretKey::generate();
         let grpc_pk = grpc.public_key().to_bytes();

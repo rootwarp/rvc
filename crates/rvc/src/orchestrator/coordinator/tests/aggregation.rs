@@ -976,7 +976,7 @@ pub(super) async fn orchestrator_with_counting_remote_key(
     let remote = CountingRemote::new(secret);
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
-    composite.add_remote_key(pubkey.to_bytes(), Arc::new(remote.clone()));
+    composite.add_raw_remote_key(pubkey.to_bytes(), Arc::new(remote.clone()));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
     let signer =
         Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
@@ -1709,7 +1709,7 @@ impl TwoKeys {
 
         let healthy_remote = CountingRemote::new(healthy_secret);
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
-        composite.add_remote_key(healthy.to_bytes(), Arc::new(healthy_remote.clone()));
+        composite.add_raw_remote_key(healthy.to_bytes(), Arc::new(healthy_remote.clone()));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
         let signer = Arc::new(
             SignerService::new(Arc::clone(&composite), slashing_db)
@@ -1772,7 +1772,7 @@ async fn a_signer_error_skips_only_its_duty() {
     let first = k.subscribe_bounded().await;
     let posted_first = k.posted_slots();
     let entries_first = (cache.len(), cache.in_flight_len());
-    k.composite.add_remote_key(k.failing, Arc::new(k.failing_remote.clone()));
+    k.composite.add_raw_remote_key(k.failing, Arc::new(k.failing_remote.clone()));
     let retry = k.subscribe_bounded().await;
 
     assert!(first, "a failed sign of one duty does not fail the call");

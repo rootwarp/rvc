@@ -40,12 +40,12 @@ token, so the path span is only the path.
 
 | Class | Count |
 |-------|------:|
-| 1 `>= ForkName::X` | 62 |
+| 1 `>= ForkName::X` | 64 |
 | 2 `.index = 0` | 8 |
 | 3 `match ForkName` | 14 |
 | 4 string-literal dispatch | 12 |
 | 5 `.entries()` | 9 |
-| **Total** | **105** |
+| **Total** | **107** |
 
 Kind `exhaustive` / `_` applies to classes 3 and 4. Other classes use `—`.
 
@@ -144,6 +144,8 @@ follow-up issue.
 | `crates/grpc-signer/src/client.rs` `<GrpcRemoteSigner as TypedSigner>::sign_aggregate_and_proof` `if ctx.fork_name >= ForkName::Electra {` | 1 | — | inherit-intentionally | Legacy `SignAggregateAndProof` signs the pre-Electra root, so the gRPC client refuses it from Electra on. Later forks stay refused. | 762 |
 | `crates/grpc-signer/src/client.rs` `<GrpcRemoteSigner as TypedSigner>::sign_electra_aggregate_and_proof` `if ctx.fork_name < ForkName::Electra {` | 1 | — | inherit-intentionally | `SignElectraAggregateAndProof` serves Electra and Fulu; the client refuses it before Electra. A later fork is `>= Gloas` and takes `SignRoot` first. | 1288 |
 | `crates/grpc-signer/src/client.rs` `GrpcRemoteSigner::uses_gloas_rpc` `ctx.fork_name >= ForkName::Gloas` | 1 | — | inherit-intentionally | `uses_gloas_rpc`: open-ended `>= Gloas` so later forks keep the Gloas-safe header/root RPCs rather than silently falling back to decoder-bound legacy RPCs. | 4.20c |
+| `crates/remote-signer-client/src/wire.rs` `build_aggregate_and_proof_v2_request` `if version < ForkName::Electra {` | 1 | — | inherit-intentionally | `AGGREGATE_AND_PROOF_V2` carries an Electra aggregate. A fork before Electra has none. Gloas and later are refused first by `reject_gloas_http_wire` (D19). | 1292 |
+| `crates/remote-signer-client/src/wire.rs` `build_block_header_v2_request` `if version < ForkName::Bellatrix {` | 1 | — | inherit-intentionally | `BLOCK_V2` carries a `block_header` from Bellatrix; Phase0 and Altair carry the full block. Gloas and later are refused first by `reject_gloas_http_wire` (D19). | 1292 |
 | `crates/rvc/benches/deadline_rebenchmark.rs` `main` `assert!(fork >= ForkName::Gloas, "6.14 must resolve a Gloas-epoch slot; got {}", fork.as_ref());` | 1 | — | test-only | Bench asserts the slot resolved `>= Gloas`. Not a production guard. | — |
 | `crates/rvc/src/config/builder.rs` `tests::resolve_with_forks` `if fork == ForkName::Phase0 {` | 1 | — | test-only | Phase0 has no epoch key in the beacon node spec. A later fork has one. | — |
 | `crates/rvc/src/config/builder.rs` `tests::test_attestation_due_bps_gloas_toml_moves_benchmark_deadline_without_rebuild` `< ForkName::Gloas` | 1 | — | test-only | Test assertion on the fork order. It is not production behaviour. | — |

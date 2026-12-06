@@ -50,7 +50,9 @@ rvc-signer = { path = ".", features = ["test-utils"] }
 serde_json.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry", "fmt"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+# Mock Web3Signer for the HTTP-remote duty tests (#1292).
+wiremock.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 criterion.workspace = true
 rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 

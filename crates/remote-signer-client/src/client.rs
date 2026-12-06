@@ -9,9 +9,10 @@ use crypto::{
     TypedSigner, PUBLIC_KEY_BYTES_LEN,
 };
 use eth_types::{
-    AggregateAndProof, AttestationData, BeaconBlock, BlindedBeaconBlock, BuilderRequestAuth,
-    ContributionAndProof, Epoch, PayloadAttestationData, ProposerPreferences, Root, Slot,
-    ValidatorRegistrationV1, VoluntaryExit,
+    AggregateAndProof, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock,
+    BuilderRequestAuth, ContributionAndProof, ElectraAggregateAndProof, Epoch,
+    PayloadAttestationData, ProposerPreferences, Root, Slot, ValidatorRegistrationV1,
+    VoluntaryExit,
 };
 use observability::logging::{RedactedUrl, TruncatedPubkey};
 use reqwest::{Client, StatusCode};
@@ -20,8 +21,9 @@ use tracing::Instrument;
 use web3signer_wire::SignRequest;
 
 use crate::wire::{
-    build_aggregate_and_proof_request, build_attestation_request, build_blinded_block_v2_request,
-    build_block_v2_request, build_builder_request_auth_request,
+    build_aggregate_and_proof_request, build_aggregate_and_proof_v2_request,
+    build_aggregation_slot_request, build_attestation_request, build_blinded_block_v2_request,
+    build_block_header_v2_request, build_block_v2_request, build_builder_request_auth_request,
     build_contribution_and_proof_request, build_payload_attestation_request,
     build_proposer_preferences_request, build_randao_reveal_request,
     build_sync_committee_message_request, build_sync_selection_proof_request,
@@ -263,6 +265,9 @@ impl Signer for RemoteSigner {
     }
 }
 
+/// Each duty is one typed Web3Signer request. The Gloas execution payload
+/// envelope root and aggregate-and-proof root have no Web3Signer type (D19),
+/// so they keep the [`SigningError::UnsupportedDuty`] defaults.
 #[async_trait]
 impl TypedSigner for RemoteSigner {
     async fn sign_block(
@@ -272,6 +277,16 @@ impl TypedSigner for RemoteSigner {
     ) -> Result<Signature, SigningError> {
         let pk = ctx.pubkey.to_bytes();
         let (req, signing_root) = build_block_v2_request(block, ctx)?;
+        self.sign_request(&pk, &req, &signing_root).await
+    }
+
+    async fn sign_block_header(
+        &self,
+        header: &BeaconBlockHeader,
+        ctx: &SignContext,
+    ) -> Result<Signature, SigningError> {
+        let pk = ctx.pubkey.to_bytes();
+        let (req, signing_root) = build_block_header_v2_request(header, ctx)?;
         self.sign_request(&pk, &req, &signing_root).await
     }
 
@@ -302,6 +317,26 @@ impl TypedSigner for RemoteSigner {
     ) -> Result<Signature, SigningError> {
         let pk = ctx.pubkey.to_bytes();
         let (req, signing_root) = build_aggregate_and_proof_request(agg, ctx)?;
+        self.sign_request(&pk, &req, &signing_root).await
+    }
+
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        agg: &ElectraAggregateAndProof,
+        ctx: &SignContext,
+    ) -> Result<Signature, SigningError> {
+        let pk = ctx.pubkey.to_bytes();
+        let (req, signing_root) = build_aggregate_and_proof_v2_request(agg, ctx)?;
+        self.sign_request(&pk, &req, &signing_root).await
+    }
+
+    async fn sign_selection_proof(
+        &self,
+        slot: Slot,
+        ctx: &SignContext,
+    ) -> Result<Signature, SigningError> {
+        let pk = ctx.pubkey.to_bytes();
+        let (req, signing_root) = build_aggregation_slot_request(slot, ctx);
         self.sign_request(&pk, &req, &signing_root).await
     }
 

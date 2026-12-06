@@ -789,9 +789,9 @@ pub fn always_enabled() -> Arc<dyn SigningEnablement> {
 type TypedSignFut = Pin<Box<dyn Future<Output = Result<Signature, SigningError>> + Send>>;
 type TypedSignFactory = Box<dyn FnOnce() -> TypedSignFut + Send>;
 
-/// Adapts a typed gRPC sign into [`Signer::sign`] so slashable/non-slashable
-/// cores keep their lock / stage / timeout path. Verifies the signature against
-/// the staged `signing_root` before returning (HTTP remote already does this).
+/// Adapts a typed gRPC or Web3Signer sign into [`Signer::sign`] so
+/// slashable/non-slashable cores keep their lock / stage / timeout path.
+/// Verifies the signature against the staged `signing_root` before returning.
 struct TypedSignAdapter {
     factory: parking_lot::Mutex<Option<TypedSignFactory>>,
     expected_root: Root,
@@ -825,11 +825,11 @@ impl Signer for TypedSignAdapter {
     }
 }
 
-fn grpc_raw_root_rejected() -> TypedSignFactory {
+fn typed_remote_raw_root_rejected() -> TypedSignFactory {
     Box::new(|| {
         Box::pin(async {
             Err(SigningError::LocalRejected(
-                "raw-root signing is not supported for gRPC remote signers; \
+                "raw-root signing is not supported for gRPC or Web3Signer remote signers; \
                  use TypedSigner::sign_block / sign_attestation / etc."
                     .to_string(),
             ))
@@ -1136,17 +1136,21 @@ impl SignerService {
         result
     }
 
-    /// Raw-root [`Self::sign_backend`] for local/HTTP keys; typed adapter for gRPC.
+    /// Typed adapter for a gRPC or Web3Signer key; raw-root
+    /// [`Self::sign_backend`] for a local key.
+    ///
+    /// A typed remote never reaches `sign_backend`, so a backend override
+    /// cannot sign for it.
     fn bls_backend_for_duty(
         &self,
         pubkey: &PublicKey,
         signing_root: Root,
         typed: Option<TypedSignFactory>,
     ) -> Arc<dyn Signer> {
-        if self.signer.has_grpc_remote(&pubkey.to_bytes()) {
+        if self.signer.has_typed_remote(&pubkey.to_bytes()) {
             Arc::new(TypedSignAdapter {
                 factory: parking_lot::Mutex::new(Some(
-                    typed.unwrap_or_else(grpc_raw_root_rejected),
+                    typed.unwrap_or_else(typed_remote_raw_root_rejected),
                 )),
                 expected_root: signing_root,
                 pubkey: pubkey.clone(),
@@ -1156,13 +1160,14 @@ impl SignerService {
         }
     }
 
-    fn grpc_typed_factory<F, Fut>(&self, pubkey: &PublicKey, f: F) -> Option<TypedSignFactory>
+    /// The typed sign of a gRPC or Web3Signer key; `None` for a local key.
+    fn typed_remote_factory<F, Fut>(&self, pubkey: &PublicKey, f: F) -> Option<TypedSignFactory>
     where
         F: FnOnce(Arc<dyn TypedSigner + Send + Sync>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Signature, SigningError>> + Send + 'static,
     {
-        let grpc = self.signer.get_grpc_remote(&pubkey.to_bytes())?;
-        Some(Box::new(move || Box::pin(f(grpc))))
+        let remote = self.signer.get_typed_remote(&pubkey.to_bytes())?;
+        Some(Box::new(move || Box::pin(f(remote))))
     }
 
     /// Map shared-core [`SigningGateError`] into the VC [`SignerError`] surface.
@@ -1525,8 +1530,8 @@ impl ValidatorSigner for SignerService {
         let gvr = *genesis_validators_root;
         let data_owned = data.clone();
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, data.target.epoch);
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_attestation(&data_owned, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_attestation(&data_owned, &sign_ctx).await
         });
 
         let req = VcSlashable {
@@ -1588,8 +1593,9 @@ impl ValidatorSigner for SignerService {
     /// Signs a block from five header leaves after slashing protection.
     ///
     /// Raw-root keys hash the header into [`DutyRef::BlockRoot`] (byte-identical
-    /// to [`Self::sign_block`] for the same object root). gRPC keys call
-    /// [`TypedSigner::sign_block_header`].
+    /// to [`Self::sign_block`] for the same object root). gRPC and Web3Signer
+    /// keys call [`TypedSigner::sign_block_header`] on Gloas or with no body
+    /// bytes, else the full or blinded block call.
     #[tracing::instrument(name = "sign.block", skip_all, fields(slot = header.slot, duty = %Duty::Block.as_str(), slashing_result = tracing::field::Empty))]
     async fn sign_block_header(
         &self,
@@ -1622,12 +1628,12 @@ impl ValidatorSigner for SignerService {
         let fork_name = sign_ctx.fork_name;
         // `reserve_then_sign` commits the slashing row before a signer sees the body.
         check_body_layout(header, fork_name)?;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
             // Gloas: always SignBlockHeader so Gloas body SSZ never enters a
             // legacy decoder RPC. Pre-Gloas: legacy SSZ RPCs when body bytes
             // remain; header-only callers still use sign_block_header.
             if sign_ctx.fork_name >= ForkName::Gloas || header_owned.body_ssz.is_empty() {
-                grpc.sign_block_header(&header_owned.spec_header(), &sign_ctx).await
+                remote.sign_block_header(&header_owned.spec_header(), &sign_ctx).await
             } else if header_owned.is_blinded {
                 let blinded = BlindedBeaconBlock {
                     slot: header_owned.slot,
@@ -1636,7 +1642,7 @@ impl ValidatorSigner for SignerService {
                     state_root: header_owned.state_root,
                     body: header_owned.body_ssz,
                 };
-                grpc.sign_blinded_block(&blinded, &sign_ctx).await
+                remote.sign_blinded_block(&blinded, &sign_ctx).await
             } else {
                 let block = BeaconBlock {
                     slot: header_owned.slot,
@@ -1645,7 +1651,7 @@ impl ValidatorSigner for SignerService {
                     state_root: header_owned.state_root,
                     body: header_owned.body_ssz,
                 };
-                grpc.sign_block(&block, &sign_ctx).await
+                remote.sign_block(&block, &sign_ctx).await
             }
         });
 
@@ -1678,8 +1684,8 @@ impl ValidatorSigner for SignerService {
         let epoch_c = epoch;
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, epoch);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_randao_reveal(epoch_c, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_randao_reveal(epoch_c, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -1711,8 +1717,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_sync_committee_message(slot, root, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_sync_committee_message(slot, root, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -1745,8 +1751,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, data.slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_payload_attestation(&data_owned, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_payload_attestation(&data_owned, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -1787,8 +1793,8 @@ impl ValidatorSigner for SignerService {
             prefs.proposal_slot / SLOTS_PER_EPOCH,
         );
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_proposer_preferences(&prefs_owned, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_proposer_preferences(&prefs_owned, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -1831,8 +1837,8 @@ impl ValidatorSigner for SignerService {
             },
             ForkName::Phase0,
         );
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_builder_request_auth(&auth_owned, fv, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_builder_request_auth(&auth_owned, fv, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -1871,8 +1877,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_execution_payload_envelope_root(&root, slot, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_execution_payload_envelope_root(&root, slot, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
 
@@ -1915,8 +1921,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_selection_proof(slot, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_selection_proof(slot, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -1966,8 +1972,8 @@ impl ValidatorSigner for SignerService {
         let agg = aggregate_and_proof.clone();
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, epoch);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_aggregate_and_proof(&agg, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_aggregate_and_proof(&agg, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -2002,8 +2008,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_aggregate_and_proof_root(&root, slot, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_aggregate_and_proof_root(&root, slot, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -2049,8 +2055,9 @@ impl ValidatorSigner for SignerService {
         let agg = aggregate_and_proof.clone();
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, epoch);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_electra_aggregate_and_proof(&agg, &sign_ctx).await
+        // gRPC: SignElectraAggregateAndProof. Web3Signer: AGGREGATE_AND_PROOF_V2.
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_electra_aggregate_and_proof(&agg, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -2092,8 +2099,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_for_exit(pubkey.clone(), fork_schedule, gvr, voluntary_exit.epoch);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_voluntary_exit(&exit, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_voluntary_exit(&exit, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -2136,8 +2143,8 @@ impl ValidatorSigner for SignerService {
             },
             ForkName::Phase0,
         );
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_builder_registration(&reg, fv, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_builder_registration(&reg, fv, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -2168,8 +2175,8 @@ impl ValidatorSigner for SignerService {
         let sign_ctx =
             sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, slot / SLOTS_PER_EPOCH);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_sync_aggregator_selection(slot, subcommittee_index, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_sync_aggregator_selection(slot, subcommittee_index, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -2200,8 +2207,8 @@ impl ValidatorSigner for SignerService {
         let epoch = contribution_and_proof.contribution.slot / SLOTS_PER_EPOCH;
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, epoch);
         let fork_name = sign_ctx.fork_name;
-        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
-            grpc.sign_contribution_and_proof(&cap, &sign_ctx).await
+        let typed = self.typed_remote_factory(pubkey, move |remote| async move {
+            remote.sign_contribution_and_proof(&cap, &sign_ctx).await
         });
         let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
         self.sign_nonslashable(
@@ -6486,14 +6493,15 @@ mod tests {
         Arc::new(SlowSigner { inner: LocalSigner::new(km), sleep })
     }
 
-    /// Register pubkey as HTTP-remote in the composite (no live dial) so
-    /// `backend_kind == Remote` for policy tests.
+    /// Register pubkey as a raw HTTP-remote in the composite (no live dial) so
+    /// `backend_kind == Remote` for policy tests. It has no typed view, so the
+    /// `with_sign_backend` override of the test signs for it.
     fn register_http_remote_marker(composite: &CompositeSigner, pk: [u8; 48]) {
         let remote = remote_signer_client::RemoteSigner::new_for_tests(
             remote_signer_client::RemoteSignerConfig::new("https://127.0.0.1:1"),
             vec![pk],
         );
-        composite.add_remote_key(pk, Arc::new(remote));
+        composite.add_raw_remote_key(pk, Arc::new(remote));
     }
 
     /// Times out once, then signs promptly (same-root retry after retain).

@@ -907,3 +907,13 @@ Two new counters, each with the label `endpoint`, show why a doppelganger window
 - `rvc_doppelganger_liveness_revoked_in_flight_total` counts each liveness result that rvc dropped because the node was revoked while the request was in flight.
 
 The behavior does not change. A live answer from a node that is revoked while its request is in flight is still dropped, and a not-live answer from a witness can then close that epoch. The decision record `docs/decisions/doppelganger-revoked-live-answer.md` gives the reasons: a revoked node showed a different chain identity, and a false detection stops the validator until an operator clears it. The running guide links it from "Doppelganger liveness metrics".
+
+## Web3Signer keys: each duty is a typed Web3Signer request
+
+Before this change, a key imported with `POST /eth/v1/remotekeys` signed no duty (#1292). rvc gave the Web3Signer client a bare signing root, and the client refused it with `unsupported remote signing type`. The key missed attestations, blocks, RANDAO reveals, sync-committee messages, aggregation and exits.
+
+rvc now sends each duty of such a key as a typed Web3Signer request: `ATTESTATION`, `BLOCK_V2` (from Bellatrix), `RANDAO_REVEAL`, `AGGREGATION_SLOT`, `AGGREGATE_AND_PROOF`, `AGGREGATE_AND_PROOF_V2` (Electra and Fulu), `SYNC_COMMITTEE_MESSAGE`, `SYNC_COMMITTEE_SELECTION_PROOF`, `SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF`, `VOLUNTARY_EXIT`, `VALIDATOR_REGISTRATION`, `PAYLOAD_ATTESTATION`, `PROPOSER_PREFERENCES` and `BUILDER_REQUEST_AUTH`. rvc verifies each signature against the signing root that it computes.
+
+The `SYNC_COMMITTEE_MESSAGE` body now has only `beacon_block_root` and `slot`, as the Remote Signing API defines it. Before, it also had a `validator_index` of `0` and a zero `signature`, which a strict Web3Signer can refuse. The rvc signer server still accepts a body with those fields.
+
+The Web3Signer wire has no Gloas type for a block, an aggregate or an execution payload envelope (D19). On Gloas, rvc refuses these duties for a Web3Signer key and sends no request. A block fails with `BLOCK_V2 with version GLOAS is deferred on the Web3Signer HTTP wire`. An aggregate or an envelope fails as an unsupported duty.

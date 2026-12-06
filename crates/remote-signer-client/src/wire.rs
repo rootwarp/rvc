@@ -11,17 +11,17 @@ use std::time::Duration;
 use eth_types::{
     blinded_body_tree_hash_root_for_layout, body_tree_hash_root_for_layout, AggregateAndProof,
     AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock, BodyForkLayout,
-    BuilderRequestAuth, ContributionAndProof, Epoch, Fork, ForkName, PayloadAttestationData,
-    ProposerPreferences, Root, Slot, SyncCommitteeMessage, ValidatorRegistrationV1, VoluntaryExit,
-    DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER,
+    BuilderRequestAuth, ContributionAndProof, ElectraAggregateAndProof, Epoch, Fork, ForkName,
+    PayloadAttestationData, ProposerPreferences, Root, Slot, ValidatorRegistrationV1,
+    VoluntaryExit, DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER,
     DOMAIN_BEACON_PROPOSER, DOMAIN_BUILDER_REQUEST_AUTH, DOMAIN_CONTRIBUTION_AND_PROOF,
     DOMAIN_PROPOSER_PREFERENCES, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SYNC_COMMITTEE,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, DOMAIN_VOLUNTARY_EXIT,
 };
 // Re-export wire types under the historical crypto names (stable public paths).
 pub use web3signer_wire::{
-    AggregationSlotPayload, BeaconBlockEnvelope, RandaoRevealPayload, SyncSelectionPayload,
-    WireForkInfo,
+    AggregationSlotPayload, BeaconBlockEnvelope, RandaoRevealPayload, SyncCommitteeMessagePayload,
+    SyncSelectionPayload, WireForkInfo,
 };
 pub use web3signer_wire::{SignPayload as Web3SignerPayload, SignRequest as Web3SignerSignRequest};
 
@@ -144,13 +144,12 @@ fn header_from_blinded_block(
     })
 }
 
-/// Build a `BLOCK_V2` request for a full beacon block.
-pub fn build_block_v2_request(
-    block: &BeaconBlock,
+/// The `BLOCK_V2` request for `header` at `version`.
+fn block_v2_request(
+    header: BeaconBlockHeader,
+    version: ForkName,
     ctx: &SignContext,
-) -> Result<(SignRequest, Root), SigningError> {
-    let version = http_wire_fork_name(ctx, "BLOCK_V2")?;
-    let header = header_from_beacon_block(block, version)?;
+) -> (SignRequest, Root) {
     let signing_root = signing_root_with_fork_version(
         &header,
         DOMAIN_BEACON_PROPOSER,
@@ -164,7 +163,35 @@ pub fn build_block_v2_request(
             beacon_block: BeaconBlockEnvelope { version, block_header: header },
         },
     );
-    Ok((req, signing_root))
+    (req, signing_root)
+}
+
+/// Build a `BLOCK_V2` request for a full beacon block.
+pub fn build_block_v2_request(
+    block: &BeaconBlock,
+    ctx: &SignContext,
+) -> Result<(SignRequest, Root), SigningError> {
+    let version = http_wire_fork_name(ctx, "BLOCK_V2")?;
+    let header = header_from_beacon_block(block, version)?;
+    Ok(block_v2_request(header, version, ctx))
+}
+
+/// Build a `BLOCK_V2` request from the five leaves of a block header.
+///
+/// `BLOCK_V2` carries a `block_header` from Bellatrix; Phase0 and Altair carry
+/// the full block, so they are refused. Gloas is deferred (D19).
+pub fn build_block_header_v2_request(
+    header: &BeaconBlockHeader,
+    ctx: &SignContext,
+) -> Result<(SignRequest, Root), SigningError> {
+    let version = http_wire_fork_name(ctx, "BLOCK_V2")?;
+    if version < ForkName::Bellatrix {
+        return Err(SigningError::LocalRejected(format!(
+            "BLOCK_V2 carries a block header only from Bellatrix, not {}",
+            version.as_ref()
+        )));
+    }
+    Ok(block_v2_request(header.clone(), version, ctx))
 }
 
 /// Build a `BLOCK_V2` request for a blinded beacon block.
@@ -174,20 +201,7 @@ pub fn build_blinded_block_v2_request(
 ) -> Result<(SignRequest, Root), SigningError> {
     let version = http_wire_fork_name(ctx, "BLOCK_V2")?;
     let header = header_from_blinded_block(block, version)?;
-    let signing_root = signing_root_with_fork_version(
-        &header,
-        DOMAIN_BEACON_PROPOSER,
-        ctx.fork_info.current_version,
-        ctx.fork_info.genesis_validators_root,
-    );
-    let req = SignRequest::with_fork(
-        WireForkInfo::from_sign_context(ctx),
-        signing_root,
-        SignPayload::BlockV2 {
-            beacon_block: BeaconBlockEnvelope { version, block_header: header },
-        },
-    );
-    Ok((req, signing_root))
+    Ok(block_v2_request(header, version, ctx))
 }
 
 /// Build an `ATTESTATION` request.
@@ -244,6 +258,40 @@ pub fn build_aggregate_and_proof_request(
         WireForkInfo::from_sign_context(ctx),
         signing_root,
         SignPayload::AggregateAndProof { aggregate_and_proof: agg.clone() },
+    );
+    Ok((req, signing_root))
+}
+
+/// Build an `AGGREGATE_AND_PROOF_V2` request for an Electra or Fulu aggregate.
+///
+/// Gloas is deferred (D19). A fork before Electra has no Electra aggregate.
+/// An aggregate with no valid tree-hash root is `LocalRejected`.
+pub fn build_aggregate_and_proof_v2_request(
+    agg: &ElectraAggregateAndProof,
+    ctx: &SignContext,
+) -> Result<(SignRequest, Root), SigningError> {
+    let version = http_wire_fork_name(ctx, "AGGREGATE_AND_PROOF_V2")?;
+    if version < ForkName::Electra {
+        return Err(SigningError::LocalRejected(format!(
+            "AGGREGATE_AND_PROOF_V2 carries an Electra aggregate, not one of {}",
+            version.as_ref()
+        )));
+    }
+    agg.try_tree_hash_root().map_err(|e| {
+        SigningError::LocalRejected(format!("invalid electra aggregate and proof: {e}"))
+    })?;
+    let signing_root = signing_root_with_fork_version(
+        agg,
+        DOMAIN_AGGREGATE_AND_PROOF,
+        ctx.fork_info.current_version,
+        ctx.fork_info.genesis_validators_root,
+    );
+    let req = SignRequest::with_fork(
+        WireForkInfo::from_sign_context(ctx),
+        signing_root,
+        SignPayload::AggregateAndProofV2 {
+            aggregate_and_proof: VersionedPayload { version, data: agg.clone() },
+        },
     );
     Ok((req, signing_root))
 }
@@ -338,13 +386,7 @@ pub fn build_sync_committee_message_request(
         ctx.fork_info.current_version,
         ctx.fork_info.genesis_validators_root,
     );
-    let msg = SyncCommitteeMessage {
-        slot,
-        beacon_block_root,
-        // Not part of the signed object; placeholder for the wire envelope.
-        validator_index: 0,
-        signature: vec![0u8; 96],
-    };
+    let msg = SyncCommitteeMessagePayload { beacon_block_root, slot };
     let req = SignRequest::with_fork(
         WireForkInfo::from_sign_context(ctx),
         signing_root,
@@ -566,6 +608,16 @@ mod tests {
             let (req, root) = build_block_v2_request(&block, &ctx).expect("BLOCK_V2");
             v.push(("BLOCK_V2", req, root));
 
+            let (req, root) =
+                build_block_header_v2_request(&sample_header(), &ctx).expect("header BLOCK_V2");
+            v.push(("BLOCK_V2", req, root));
+
+            let electra = SignContext { fork_name: ForkName::Electra, ..test_ctx(&sk) };
+            let (req, root) =
+                build_aggregate_and_proof_v2_request(&sample_electra_aggregate(1), &electra)
+                    .expect("AGGREGATE_AND_PROOF_V2");
+            v.push(("AGGREGATE_AND_PROOF_V2", req, root));
+
             let ptc = PayloadAttestationData {
                 beacon_block_root: [0x11; 32],
                 slot: 1,
@@ -594,7 +646,7 @@ mod tests {
             v
         };
 
-        assert_eq!(checks.len(), 13, "thirteen client-reachable types");
+        assert_eq!(checks.len(), 15, "fifteen client-reachable builders");
         for (name, req, root) in checks {
             assert_eq!(
                 req.signing_root,
@@ -844,6 +896,87 @@ mod tests {
                 builds,
                 "blinded {fork_name:?}"
             );
+        }
+    }
+
+    fn sample_header() -> BeaconBlockHeader {
+        BeaconBlockHeader {
+            slot: 3_000_000,
+            proposer_index: 42,
+            parent_root: [0x11; 32],
+            state_root: [0x22; 32],
+            body_root: [0x33; 32],
+        }
+    }
+
+    fn sample_electra_aggregate(bits_len: usize) -> ElectraAggregateAndProof {
+        ElectraAggregateAndProof {
+            aggregator_index: 1,
+            aggregate: eth_types::ElectraAttestation {
+                aggregation_bits: vec![0xff; bits_len],
+                data: sample_attestation(),
+                signature: vec![0xab; 96],
+                committee_bits: vec![0x01, 0, 0, 0, 0, 0, 0, 0],
+            },
+            selection_proof: vec![0xcd; 96],
+        }
+    }
+
+    #[test]
+    fn block_header_v2_needs_a_fork_from_bellatrix_and_before_gloas() {
+        let sk = SecretKey::generate();
+        for (fork_name, builds) in [
+            (ForkName::Phase0, false),
+            (ForkName::Altair, false),
+            (ForkName::Bellatrix, true),
+            (ForkName::Fulu, true),
+            (ForkName::Gloas, false),
+        ] {
+            let ctx = SignContext { fork_name, ..test_ctx(&sk) };
+            match build_block_header_v2_request(&sample_header(), &ctx) {
+                Ok((req, _)) => {
+                    assert!(builds, "{fork_name:?}");
+                    let body = sign_request_to_json(&req).expect("JSON");
+                    let version = fork_name.as_ref().to_ascii_uppercase();
+                    assert_eq!(body["beacon_block"]["version"], version.as_str());
+                    assert_eq!(
+                        body["beacon_block"]["block_header"]["body_root"],
+                        root_hex(&[0x33; 32])
+                    );
+                }
+                Err(err) => {
+                    assert!(!builds, "{fork_name:?}: {err}");
+                    assert!(matches!(err, SigningError::LocalRejected(_)), "{err:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_and_proof_v2_needs_a_valid_electra_or_fulu_aggregate() {
+        let sk = SecretKey::generate();
+        for (fork_name, bits_len, builds) in [
+            (ForkName::Deneb, 1, false),
+            (ForkName::Electra, 1, true),
+            (ForkName::Fulu, 1, true),
+            (ForkName::Gloas, 1, false),
+            (ForkName::Electra, 20_000, false),
+        ] {
+            let ctx = SignContext { fork_name, ..test_ctx(&sk) };
+            let agg = sample_electra_aggregate(bits_len);
+            match build_aggregate_and_proof_v2_request(&agg, &ctx) {
+                Ok((req, _)) => {
+                    assert!(builds, "{fork_name:?} {bits_len}");
+                    let body = sign_request_to_json(&req).expect("JSON");
+                    let version = fork_name.as_ref().to_ascii_uppercase();
+                    assert_eq!(body["type"], "AGGREGATE_AND_PROOF_V2");
+                    assert_eq!(body["aggregate_and_proof"]["version"], version.as_str());
+                }
+                Err(err) => {
+                    assert!(!builds, "{fork_name:?} {bits_len}: {err}");
+                    assert!(matches!(err, SigningError::LocalRejected(_)), "{err:?}");
+                }
+            }
         }
     }
 

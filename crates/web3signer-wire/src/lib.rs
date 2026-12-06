@@ -24,13 +24,12 @@
 //! | `SYNC_COMMITTEE_SELECTION_PROOF` | yes | yes |
 //! | `VALIDATOR_REGISTRATION` | yes | yes |
 //! | `VOLUNTARY_EXIT` | yes | yes |
-//! | `AGGREGATE_AND_PROOF_V2` | **no** (not yet on TypedSigner builders) | yes (FROZEN FR-31) |
+//! | `AGGREGATE_AND_PROOF_V2` | yes (Electra / Fulu) | yes (FROZEN FR-31) |
 //! | `PAYLOAD_ATTESTATION` | yes (4.10) | yes (provisional: remote-signing-api PR #28) |
 //! | `PROPOSER_PREFERENCES` | yes (4.16) | yes (provisional: remote-signing-api PR #28) |
 //! | `BUILDER_REQUEST_AUTH` | yes (6.16) | yes (provisional: remote-signing-api PR #28) |
 //!
-//! All fourteen variants serialize and deserialize here. Adding a client *serialize*
-//! path for `AGGREGATE_AND_PROOF_V2` is a deliberate follow-up (not silent).
+//! All fourteen variants serialize and deserialize here.
 //!
 //! # Server leniency (preserved)
 //!
@@ -60,7 +59,7 @@ use std::str::FromStr;
 use eth_types::{
     AggregateAndProof, AttestationData, BeaconBlockHeader, BuilderRequestAuth,
     ContributionAndProof, ElectraAggregateAndProof, Fork, ForkName, PayloadAttestationData, Root,
-    SyncCommitteeMessage, ValidatorRegistrationV1, VoluntaryExit,
+    ValidatorRegistrationV1, VoluntaryExit,
 };
 use serde::{Deserialize, Serialize};
 
@@ -214,6 +213,18 @@ pub struct AggregationSlotPayload {
     pub slot: u64,
 }
 
+/// `sync_committee_message` payload: `{beacon_block_root, slot}`, the
+/// Remote Signing API schema. It has no `validator_index` and no `signature`.
+/// Decoding ignores unknown fields, so the server still accepts a client that
+/// sends them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCommitteeMessagePayload {
+    #[serde(with = "hex32")]
+    pub beacon_block_root: Root,
+    #[serde(with = "quoted_u64")]
+    pub slot: u64,
+}
+
 /// `sync_aggregator_selection_data` payload: `{slot, subcommittee_index}`.
 ///
 /// A request-side wrapper because `eth_types::SyncAggregatorSelectionData`
@@ -245,7 +256,7 @@ pub enum SignPayload {
     #[serde(rename = "AGGREGATE_AND_PROOF")]
     AggregateAndProof { aggregate_and_proof: AggregateAndProof },
     #[serde(rename = "SYNC_COMMITTEE_MESSAGE")]
-    SyncCommitteeMessage { sync_committee_message: SyncCommitteeMessage },
+    SyncCommitteeMessage { sync_committee_message: SyncCommitteeMessagePayload },
     #[serde(rename = "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF")]
     SyncCommitteeContributionAndProof { contribution_and_proof: ContributionAndProof },
     #[serde(rename = "SYNC_COMMITTEE_SELECTION_PROOF")]
@@ -255,9 +266,10 @@ pub enum SignPayload {
     ValidatorRegistration { validator_registration: ValidatorRegistrationV1 },
     #[serde(rename = "VOLUNTARY_EXIT")]
     VoluntaryExit { voluntary_exit: VoluntaryExit },
-    /// Electra sibling of `AGGREGATE_AND_PROOF` (FR-14 / FR-31 FROZEN).
-    /// Server-reachable today; client builders not yet (see module doc table).
-    /// Inner object is the Consensys `{version, data}` wrapper.
+    /// Electra sibling of `AGGREGATE_AND_PROOF` (FR-14 / FR-31 FROZEN), for
+    /// Electra and Fulu. The server decodes it and the client builds it (see
+    /// the module doc table). Inner object is the Consensys `{version, data}`
+    /// wrapper.
     #[serde(rename = "AGGREGATE_AND_PROOF_V2")]
     AggregateAndProofV2 { aggregate_and_proof: VersionedPayload<ElectraAggregateAndProof> },
     /// Gloas PTC (`DOMAIN_PTC_ATTESTER`). Discriminator `PAYLOAD_ATTESTATION` and
@@ -462,12 +474,20 @@ mod tests {
 
         // SYNC_COMMITTEE_MESSAGE
         let scm = format!(
+            r#"{{"type":"SYNC_COMMITTEE_MESSAGE","fork_info":{fi},"sync_committee_message":{{"beacon_block_root":"0x{r}","slot":"5"}}}}"#,
+            fi = fork_info_compact(),
+            r = "22".repeat(32),
+        );
+        assert_roundtrip(&scm);
+        // A client that still sends the placeholder fields is accepted.
+        let legacy = format!(
             r#"{{"type":"SYNC_COMMITTEE_MESSAGE","fork_info":{fi},"sync_committee_message":{{"slot":"5","beacon_block_root":"0x{r}","validator_index":"0","signature":"0x{sig}"}}}}"#,
             fi = fork_info_compact(),
             r = "22".repeat(32),
             sig = "ab".repeat(96),
         );
-        assert_roundtrip(&scm);
+        let legacy: SignRequest = serde_json::from_str(&legacy).expect("legacy body decodes");
+        assert_eq!(legacy, serde_json::from_str::<SignRequest>(&scm).expect("decode"));
 
         // SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF
         let cap = format!(
@@ -576,11 +596,9 @@ mod tests {
                 },
             },
             SignPayload::SyncCommitteeMessage {
-                sync_committee_message: SyncCommitteeMessage {
-                    slot: 1,
+                sync_committee_message: SyncCommitteeMessagePayload {
                     beacon_block_root: [0x22; 32],
-                    validator_index: 0,
-                    signature: vec![0xab; 96],
+                    slot: 1,
                 },
             },
             SignPayload::SyncCommitteeContributionAndProof {

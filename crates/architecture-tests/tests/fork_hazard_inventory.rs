@@ -132,7 +132,7 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 62),
+    (Class::GeForkName, 64),
     (Class::IndexZero, 8),
     (Class::MatchForkName, 14),
     (Class::StringDispatch, 12),
@@ -492,6 +492,24 @@ const INVENTORY: &[Inv] = &[
         "ctx.fork_name >= ForkName::Gloas",
         Verdict::InheritIntentionally,
         "4.20c",
+    ),
+    inv(
+        "crates/remote-signer-client/src/wire.rs",
+        "build_aggregate_and_proof_v2_request",
+        Class::GeForkName,
+        false,
+        "if version < ForkName::Electra {",
+        Verdict::InheritIntentionally,
+        "1292",
+    ),
+    inv(
+        "crates/remote-signer-client/src/wire.rs",
+        "build_block_header_v2_request",
+        Class::GeForkName,
+        false,
+        "if version < ForkName::Bellatrix {",
+        Verdict::InheritIntentionally,
+        "1292",
     ),
     inv(
         "crates/rvc/benches/deadline_rebenchmark.rs",
