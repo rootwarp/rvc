@@ -33,6 +33,18 @@ const REQUEST_DELAY: Duration = Duration::from_millis(50);
 const AGGREGATE_DEADLINE: Duration = Duration::from_millis(8_000);
 /// First slot of the run. 33..=64 is 32 slots; only slot 64 is an epoch boundary.
 const FIRST_SLOT: u64 = 33;
+/// Paused-time bound of the release loop. A run uses 652 s of paused time
+/// (1.38x headroom). Load does not change this use: the paused clock
+/// auto-advances only when no task and no `spawn_blocking` job can run, so CPU
+/// contention adds wall time only. Measured on 2026-12-06: 652 s idle, and
+/// 652 s in each of 6 concurrent runs at load average 105 on 18 cores. Thus a
+/// breach is a change in the dispatch path, not a slow host: do not raise this
+/// bound to make a breach pass.
+const PAUSED_BUDGET: Duration = Duration::from_secs(15 * 60);
+/// Wall-time bound of the release loop. The same runs took 49 s idle and
+/// 117 s each under that load. Under nextest, `terminate-after` (300 s) stops
+/// the test before this bound.
+const WALL_BUDGET: Duration = Duration::from_secs(10 * 60);
 
 struct PhaseMark {
     at: tokio::time::Instant,
@@ -126,7 +138,7 @@ async fn aggregations_are_dispatched_concurrently() {
 
     let mut released = 0usize;
     let mut shutdown_sent = false;
-    let wall_deadline = std::time::Instant::now() + Duration::from_secs(10 * 60);
+    let wall_deadline = std::time::Instant::now() + WALL_BUDGET;
     let paused_start = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -139,12 +151,15 @@ async fn aggregations_are_dispatched_concurrently() {
                 // Paused time. This arm advances the slot clock; it is not a wall bound.
                 if std::time::Instant::now() >= wall_deadline {
                     panic!(
-                        "aggregate proofs did not reach {SLOT_COUNT} slots within 10m wall time (released {released})"
+                        "aggregate proofs did not reach {SLOT_COUNT} slots within {WALL_BUDGET:?} \
+                         wall time (released {released}, paused {:?})",
+                        paused_start.elapsed()
                     );
                 }
-                if paused_start.elapsed() > Duration::from_secs(15 * 60) {
+                if paused_start.elapsed() > PAUSED_BUDGET {
                     panic!(
-                        "aggregate proofs did not reach {SLOT_COUNT} slots within 15m of paused time (released {released})"
+                        "aggregate proofs did not reach {SLOT_COUNT} slots within {PAUSED_BUDGET:?} \
+                         of paused time (released {released})"
                     );
                 }
                 let proofs = aggregate_proof_count(&client.submit_aggregate_and_proofs_calls());
