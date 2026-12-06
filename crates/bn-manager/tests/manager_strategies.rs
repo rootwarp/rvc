@@ -5833,22 +5833,6 @@ async fn paused_bn_with(
     (format!("http://{addr}"), armed_rx)
 }
 
-/// Block sleeps are already registered. Step the two arrivals, then the rest
-/// of a 3s budget's soft deadline (1.5s). Auto-advance stays off until both
-/// receivers fire, so the sleeps are armed at virtual t = 0.
-async fn drive_to_soft_deadline(armed: Vec<std::sync::mpsc::Receiver<()>>) {
-    tokio::task::spawn_blocking(move || {
-        for rx in armed {
-            rx.recv().expect("block response armed on the paused clock");
-        }
-    })
-    .await
-    .expect("arm wait");
-    step_paused(50).await;
-    step_paused(1_150).await;
-    step_paused(300).await;
-}
-
 /// Virtual steps. `sleep` under a paused clock fires each earlier timer first.
 /// One `advance` across both arrivals would deliver them together.
 async fn step_paused(ms: u64) {
@@ -6062,6 +6046,9 @@ fn any_duty(version: ForkName, parent: Option<[u8; 32]>, fee: Option<[u8; 20]>) 
 }
 
 /// Fast `early` is unpreparable. The 1.2s block is the only candidate.
+///
+/// The clock stops on the 1.2s tick until the round returns. A free clock
+/// could jump to the 3s budget before the late answer crosses loopback.
 async fn late_preparable(
     early: (String, bool, &'static str),
     late: (String, bool, &'static str),
@@ -6089,12 +6076,30 @@ async fn late_preparable(
     )
     .await;
     tokio::time::pause();
+    let started = tokio::time::Instant::now();
     let manager = manager_with_block_budget(&[&bn_a, &bn_b], Duration::from_secs(3));
-    let produce = tokio::spawn(async move {
-        manager.produce_block_v3_ranked(1, "0xrandao", None, None, Some(duty)).await
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let ranked = manager.produce_block_v3_ranked(1, "0xrandao", None, None, Some(duty)).await;
+        let _ = done_tx.send(ranked);
     });
-    drive_to_soft_deadline(vec![armed_a, armed_b]).await;
-    produce.await.expect("task").expect("late block")
+    // A blocking wait holds auto-advance off, so both block sleeps start at `started`.
+    tokio::task::spawn_blocking(move || {
+        for rx in [armed_a, armed_b] {
+            rx.recv().expect("block response armed on the paused clock");
+        }
+    })
+    .await
+    .expect("arm wait");
+    step_paused(50).await;
+    // Same deadline as BN-B's sleep, so both fire on the same timer tick.
+    tokio::time::sleep_until(started + Duration::from_millis(1_200)).await;
+    tokio::task::spawn_blocking(move || {
+        done_rx.recv_timeout(Duration::from_secs(30)).expect("round ended")
+    })
+    .await
+    .expect("result wait")
+    .expect("late block")
 }
 
 /// BN-A's extra KZG proof must not close the soft window. BN-B is the block.
