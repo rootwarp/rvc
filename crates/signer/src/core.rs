@@ -95,12 +95,12 @@ pub enum NonSlashableFailure {
     Backend(SigningError),
     /// [`SigningEnablement::is_signing_enabled`] returned `false`.
     Blocked,
-    /// The sign-start gate refused just before the backend call. The backend
-    /// was not called.
-    Refused(SigningGateError),
-    /// The backend returned a signature, and then the sign-start gate
-    /// refused. The signature is dropped.
-    Dropped(SigningGateError),
+    /// The sign-start check refused just before the backend call, for this
+    /// cause. The backend was not called.
+    Refused(StartRefusal),
+    /// The backend returned a signature, and then the sign-start check
+    /// refused for this cause. The signature is dropped.
+    Dropped(StartRefusal),
 }
 
 /// The sign-start gate: the checks just before the backend call and again
@@ -125,8 +125,9 @@ pub enum NonSlashableFailure {
 /// detection that latches during the backend call while the admission and the
 /// store hold.
 ///
-/// Only a `SignerService` with a store gate has one. `SigningGate`
-/// (signer-server) passes none.
+/// Only a `SignerService` with a store gate has one. With no store gate
+/// (`SigningGate`, signer-server), [`start_check`] reads only the detection
+/// latch at the same two points.
 pub(crate) struct StartGate<'a> {
     /// The store gate of the service.
     pub(crate) store: &'a crate::StoreGate,
@@ -143,19 +144,73 @@ impl StartGate<'_> {
         pubkey: &[u8; 48],
         duty: doppelganger::SigningDuty,
         detected: impl FnOnce() -> bool,
-    ) -> Option<SigningGateError> {
+    ) -> Option<StartRefusal> {
         let revoked = || crate::admission_revoked_by(self.admission, duty);
         let refused = revoked() || !(self.store)(pubkey, duty);
         let revoked = revoked();
         if detected() {
-            Some(SigningGateError::BlockedByDoppelganger)
+            Some(StartRefusal::Detected)
         } else if revoked {
-            Some(SigningGateError::BeaconAdmissionRevoked)
+            Some(StartRefusal::AdmissionRevoked)
         } else if refused {
-            Some(SigningGateError::BlockedByDoppelganger)
+            Some(StartRefusal::StoreRefused)
         } else {
             None
         }
+    }
+}
+
+/// The cause of a refusal of the sign-start check.
+///
+/// The logs name the cause. [`Self::error`] gives the error of the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartRefusal {
+    /// The doppelganger detection latch of the key is set.
+    Detected,
+    /// The beacon admission of the caller task moved.
+    AdmissionRevoked,
+    /// The store gate refused the key.
+    StoreRefused,
+}
+
+impl StartRefusal {
+    /// The error that the caller gets. A store refusal follows the
+    /// doppelganger rule.
+    #[must_use]
+    pub fn error(self) -> SigningGateError {
+        match self {
+            Self::Detected | Self::StoreRefused => SigningGateError::BlockedByDoppelganger,
+            Self::AdmissionRevoked => SigningGateError::BeaconAdmissionRevoked,
+        }
+    }
+}
+
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Detected => "doppelganger detection",
+            Self::AdmissionRevoked => "beacon node admission revoked",
+            Self::StoreRefused => "the validator store refused the key",
+        })
+    }
+}
+
+/// The sign-start check, just before the backend call and again when the
+/// backend returns a signature.
+///
+/// With a [`StartGate`], it runs that gate. With no store gate (`SigningGate`,
+/// signer-server), it reads only the doppelganger detection latch. So a
+/// detection that latches during the backend call drops the signature on both
+/// paths.
+pub(crate) fn start_check(
+    gate: Option<&StartGate<'_>>,
+    pubkey: &[u8; 48],
+    duty: doppelganger::SigningDuty,
+    detected: impl FnOnce() -> bool,
+) -> Option<StartRefusal> {
+    match gate {
+        Some(gate) => gate.refusal(pubkey, duty, detected),
+        None => detected().then_some(StartRefusal::Detected),
     }
 }
 
@@ -188,9 +243,9 @@ impl StartGate<'_> {
 /// detection latch, the beacon admission and the store gate just before the
 /// backend call and again when the backend returns. A refusal after the
 /// backend returned drops the signature ([`NonSlashableFailure::Dropped`]).
-/// With no store gate (`SigningGate`, signer-server), a non-slashable sign
-/// that passed the enablement check finishes and returns its signature,
-/// bounded by `sign_timeout`.
+/// With no store gate (`SigningGate`, signer-server), [`start_check`] reads
+/// only the detection latch at the same two points. So on both paths, a
+/// detection during the backend call drops the signature.
 ///
 /// [`signing_allowed`]: doppelganger::signing_allowed
 pub(crate) async fn sign_nonslashable_core(
@@ -277,7 +332,7 @@ async fn sign_nonslashable_inner(
     let pubkey_bytes = pubkey.to_bytes();
     // There is no await between this check and the backend call below.
     let detected = || enablement.blocked_by_doppelganger(pubkey);
-    let check = || gate.as_ref().and_then(|gate| gate.refusal(&pubkey_bytes, duty, detected));
+    let check = || start_check(gate.as_ref(), &pubkey_bytes, duty, detected);
     if let Some(refusal) = check() {
         return Err(NonSlashableFailure::Refused(refusal));
     }
@@ -536,8 +591,9 @@ pub struct SlashableSignSession {
     admission: crate::CapturedAdmission,
     /// Duty `admission` is checked for.
     duty: doppelganger::SigningDuty,
-    /// The VC store gate. `None` (`SigningGate`, or a `SignerService` with no
-    /// store gate) has no sign-start gate.
+    /// The VC store gate. With `None` (`SigningGate`, or a `SignerService`
+    /// with no store gate), the sign-start check reads only the detection
+    /// latch.
     store: Option<crate::StoreGate>,
 }
 
@@ -705,9 +761,11 @@ impl SlashableSignSession {
     /// [`SigningGateError::BeaconAdmissionRevoked`]. `on_tx_hold_ms` keeps the
     /// ARCH-5b window (reserve-start → sign-return, or → the admission
     /// refusal). The reserve-only series is observed at reserve return.
-    /// With a store gate (the VC), the session runs the start gate again when
-    /// BLS returns a signature. A detection, an admission move or a store
-    /// refusal drops the signature and keeps the row (the backend has signed).
+    /// When BLS returns a signature, the session runs the sign-start check
+    /// again (`start_check`). A detection drops the signature and keeps the
+    /// row (the backend has signed), with or without a store gate. With a
+    /// store gate (the VC), an admission move or a store refusal does the
+    /// same.
     pub fn reserve_then_sign<F>(mut self, reserve: F) -> Result<Vec<u8>, SigningGateError>
     where
         F: FnOnce() -> Result<CommittedReservation, SlashingError>,
@@ -750,9 +808,9 @@ impl SlashableSignSession {
         // The row is committed. This check is the admission boundary for a
         // slashable sign that has not called BLS. It is not atomic with the
         // backend: detection can land after it passes, and a BLS call that
-        // has already started still finishes inside the sign timeout. With a
-        // store gate, the start gate reads detection again before BLS and
-        // drops the signature when detection landed during BLS. If
+        // has already started still finishes inside the sign timeout. The
+        // sign-start check reads detection again before BLS and drops the
+        // signature when detection landed during BLS. If
         // detection has closed signing, do not call BLS. Leave the row so a
         // later process cannot sign this duty. Delete quiesce is not this
         // check: a sign that already passed `is_signing_enabled` still signs
@@ -768,7 +826,9 @@ impl SlashableSignSession {
             gate.as_ref().and_then(|gate| gate.refusal(&self.pubkey_bytes, self.duty, detected));
         // The admission check before BLS, after the store read of the start gate (the VC).
         // No backend has seen the root, so the row this call inserted is deleted.
-        if crate::admission_revoked_by(&self.admission, self.duty) {
+        if refusal == Some(StartRefusal::AdmissionRevoked)
+            || crate::admission_revoked_by(&self.admission, self.duty)
+        {
             // A detection that landed after the doppelganger check above
             // still wins here: keep the row, as that check does.
             if self.blocked_by_doppelganger() {
@@ -786,14 +846,22 @@ impl SlashableSignSession {
             return Err(SigningGateError::BeaconAdmissionRevoked);
         }
 
-        // Then a store refusal. It follows the doppelganger row rule: keep the row.
-        if refusal.is_some() {
-            warn!(
-                pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
-                op = self.op_name,
-                "reserve_then_sign: the validator store refused the key after the signer reserved the row, before BLS"
-            );
-            return Err(SigningGateError::BlockedByDoppelganger);
+        // Then a detection or a store refusal of the start check. Both keep
+        // the row, and the WARN names the cause. The admission check above
+        // has returned for an admission refusal.
+        match refusal {
+            Some(StartRefusal::Detected) => {
+                return Err(self.doppelganger_refusal_after_reserve());
+            }
+            Some(StartRefusal::StoreRefused) => {
+                warn!(
+                    pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
+                    op = self.op_name,
+                    "reserve_then_sign: the validator store refused the key after the signer reserved the row, before BLS"
+                );
+                return Err(SigningGateError::BlockedByDoppelganger);
+            }
+            Some(StartRefusal::AdmissionRevoked) | None => {}
         }
 
         let sign_result = self.handle.block_on(tokio::time::timeout(
@@ -809,17 +877,18 @@ impl SlashableSignSession {
             // Sign succeeded — the row is already committed; nothing to persist.
             Ok(Ok(sig)) => {
                 self.hooks.on_tx_hold_ms(tx_hold_ms);
-                let refusal = gate.and_then(|gate| {
-                    gate.refusal(&self.pubkey_bytes, self.duty, || self.blocked_by_doppelganger())
+                let refusal = start_check(gate.as_ref(), &self.pubkey_bytes, self.duty, || {
+                    self.blocked_by_doppelganger()
                 });
                 if let Some(refusal) = refusal {
                     warn!(
                         pubkey = %TruncatedPubkey::new(&self.pubkey_hex),
                         op = self.op_name,
-                        error = %refusal,
+                        refusal = %refusal,
+                        error = %refusal.error(),
                         "reserve_then_sign: the signer dropped the signature after BLS and kept the reserved row"
                     );
-                    return Err(refusal);
+                    return Err(refusal.error());
                 }
                 Ok(sig.to_bytes().to_vec())
             }
@@ -1215,7 +1284,9 @@ pub async fn sign_slashable(req: SignSlashableRequest<'_>) -> Result<Vec<u8>, Si
 
 /// [`sign_slashable`] with the VC store gate in step 4: after the reservation,
 /// the start gate reads it before the admission check and BLS, and again when
-/// BLS returns. The gate passes `None` and keeps the old checks.
+/// BLS returns. `SigningGate` passes `None`: then the check when BLS returns
+/// reads only the doppelganger detection latch, and a detection drops the
+/// signature and keeps the row.
 pub(crate) async fn sign_slashable_with_store_gate(
     req: SignSlashableRequest<'_>,
     store: Option<crate::StoreGate>,

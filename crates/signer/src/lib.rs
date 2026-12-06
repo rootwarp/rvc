@@ -34,7 +34,7 @@ pub use core::{
 };
 pub use core::{
     sign_slashable, NonSlashableFailure, NoopSignHooks, SignHooks, SignSlashableRequest,
-    SlashableKind, SlashableSignSession, StandardSlashableHooks, TimeoutPolicy,
+    SlashableKind, SlashableSignSession, StandardSlashableHooks, StartRefusal, TimeoutPolicy,
     TimeoutPolicySource, DEFAULT_SIGN_TIMEOUT,
 };
 pub use doppelganger::{duty_requires_beacon_admission, SigningDuty, SigningEnablement};
@@ -236,8 +236,8 @@ pub fn missing_admission_scope_refuses() -> bool {
 /// The VC installs the `enabled` flag of its `ValidatorStore` with
 /// [`SignerService::with_store_gate`]. The signer calls it just before each
 /// backend sign and again when the backend returns. A service with no store
-/// gate (test fixtures) has no sign-start gate and keeps the checks of the
-/// base. `SigningGate` has no store gate.
+/// gate (test fixtures) and `SigningGate` read only the doppelganger
+/// detection latch at those two points.
 pub type StoreGate = std::sync::Arc<dyn Fn(&[u8; 48], SigningDuty) -> bool + Send + Sync>;
 
 pub use error::{classify, GateErrClass, SigningGateError};
@@ -524,8 +524,8 @@ pub struct SignerService {
     /// Test-only park after the non-slashable enablement check, before the backend.
     #[cfg(any(test, feature = "test-utils"))]
     nonslashable_barrier: parking_lot::Mutex<Option<Arc<dyn core::PreReserveBarrier>>>,
-    /// The validator store gate. With `None` (the default), the service has
-    /// no sign-start gate.
+    /// The validator store gate. With `None` (the default), the sign-start
+    /// check reads only the doppelganger detection latch.
     store_gate: Option<StoreGate>,
 }
 
@@ -983,8 +983,8 @@ impl SignerService {
     /// The sign-start gate calls it just before each backend sign, and again
     /// when the backend returns. A refusal is
     /// [`SignerError::BlockedByDoppelganger`], the error of the other
-    /// enablement gates. With no store gate, the service has no sign-start
-    /// gate.
+    /// enablement gates. With no store gate, the sign-start check reads only
+    /// the doppelganger detection latch.
     #[must_use]
     pub fn with_store_gate(mut self, gate: StoreGate) -> Self {
         self.store_gate = Some(gate);
@@ -1084,8 +1084,9 @@ impl SignerService {
     /// refusal. A slashable sign runs the checks after the reservation and the
     /// doppelganger check, so an admission refusal deletes the row that this
     /// call inserted. A detection or a store refusal keeps the row. With no
-    /// store gate, and in `SigningGate` (signer-server), there is no
-    /// sign-start gate.
+    /// store gate, and in `SigningGate` (signer-server), the check reads only
+    /// the detection latch, at the same two points. So a detection during the
+    /// backend call drops the signature on each path.
     ///
     /// - This synchronous check is the start boundary. When the store disables
     ///   the key, the admission moves or a detection latches before it, the
@@ -1373,23 +1374,25 @@ impl SignerService {
                 Ok(sig)
             }
             Err(NonSlashableFailure::Blocked) => Err(SignerError::BlockedByDoppelganger),
-            Err(NonSlashableFailure::Refused(e)) => {
+            Err(NonSlashableFailure::Refused(refusal)) => {
                 warn!(
                     pubkey = %TruncatedPubkey::new(&pubkey_hex),
                     signing_type = op_name,
-                    error = %e,
+                    refusal = %refusal,
+                    error = %refusal.error(),
                     "SignerService: the sign-start gate refused the sign before the backend call"
                 );
-                Err(Self::map_gate_error(e, &pubkey_hex))
+                Err(Self::map_gate_error(refusal.error(), &pubkey_hex))
             }
-            Err(NonSlashableFailure::Dropped(e)) => {
+            Err(NonSlashableFailure::Dropped(refusal)) => {
                 warn!(
                     pubkey = %TruncatedPubkey::new(&pubkey_hex),
                     signing_type = op_name,
-                    error = %e,
+                    refusal = %refusal,
+                    error = %refusal.error(),
                     "SignerService: the signer dropped the signature after the backend returned"
                 );
-                Err(Self::map_gate_error(e, &pubkey_hex))
+                Err(Self::map_gate_error(refusal.error(), &pubkey_hex))
             }
             Err(NonSlashableFailure::TimedOut { after }) => {
                 error!(

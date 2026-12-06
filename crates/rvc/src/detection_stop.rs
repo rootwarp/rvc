@@ -201,7 +201,10 @@ mod tests {
         signer.sign_block(&[0x22; 32], 3, pubkey, &schedule(), &GVR).await
     }
 
-    /// Order A: the check runs, then the latch is stored, then the sign finishes.
+    /// Order A: the entry check runs, then the latch is stored, then the sign
+    /// ends. The sign-start check reads the latch before the backend call, so
+    /// the admitted sign gets `BlockedByDoppelganger` and no backend call
+    /// (#1316).
     async fn order_a(world: &World, after: Arc<Park>) {
         world.signer.set_nonslashable_barrier(Some(after.clone()));
         let signer = world.signer.clone();
@@ -210,8 +213,9 @@ mod tests {
         after.entered.notified().await;
         detect(&world.machine, &world.pending);
         after.release();
-        task.await.expect("sign task").expect("admitted sign completes");
-        assert_eq!(world.hits.load(Ordering::SeqCst), 1, "the admitted sign is recorded once");
+        let err = task.await.expect("sign task").expect_err("the start check reads the latch");
+        assert!(matches!(err, SignerError::BlockedByDoppelganger), "{err:?}");
+        assert_eq!(world.hits.load(Ordering::SeqCst), 0, "the admitted sign calls no backend");
     }
 
     /// Order B: the latch is stored before the check. Nothing is signed.
@@ -317,7 +321,7 @@ mod tests {
         order_a(&world, park).await;
         let err = sign_randao(&world.signer, &world.other).await.expect_err("later key");
         assert!(matches!(err, SignerError::BlockedByDoppelganger), "{err:?}");
-        assert_eq!(world.hits.load(Ordering::SeqCst), 1, "the later check records nothing");
+        assert_eq!(world.hits.load(Ordering::SeqCst), 0, "the later check records nothing");
         world.oracle.assert_no_admission_after_latch();
     }
 
