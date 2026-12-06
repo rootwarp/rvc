@@ -358,10 +358,13 @@ impl BuilderService {
             }
         };
 
-        // Fee recipient, gas limit, timestamp, and pubkey are local
-        // config under the configured genesis fork version, not a
-        // beacon-node body. The scope is `BeaconAdmission::unbound`.
-        // A missing scope still fails closed.
+        // Fee recipient, gas limit, and pubkey are local config, and the
+        // timestamp is the local clock (`SystemTime::now()`). The fork
+        // version is `genesis_fork_version` of the fork schedule that the
+        // main beacon pool agreed at boot from `/config/spec`; it does not
+        // change after boot. No field is a beacon-node duty body, so the
+        // scope is `BeaconAdmission::unbound`. A missing scope still fails
+        // closed.
         match signer::with_beacon_admission(
             signer::BeaconAdmission::unbound(),
             self.signer.sign_builder_registration(&registration, &pk, self.genesis_fork_version),
@@ -3476,8 +3479,9 @@ mod tests {
     }
 
     /// Registration installs `BeaconAdmission::unbound`. Removing that scope
-    /// makes the submit empty, because `require_beacon_admission_scope` runs
-    /// the production missing-scope branch.
+    /// makes the submit empty: `require_beacon_admission_scope` opts this
+    /// `test-utils` build into the missing-scope rule of a production build,
+    /// which refuses. It does not run the production code path.
     #[tokio::test]
     async fn registration_signs_under_unbound_scope_and_is_refused_without_one() {
         let (service, pubkey, signer) = production_signer();
@@ -3513,8 +3517,9 @@ mod tests {
     }
 
     /// The preferences gate installs the beacon scope before the sign.
-    /// Removing `preference_admission` leaves the production branch with no
-    /// scope, so nothing is submitted.
+    /// Removing `preference_admission` leaves the sign with no scope. The
+    /// `test-utils` opt-in of `require_beacon_admission_scope` applies the
+    /// production missing-scope rule, so nothing is submitted.
     #[tokio::test]
     async fn proposer_preferences_sign_under_the_gate_and_are_refused_without_a_scope() {
         let (service, pubkey, signer) = production_signer();
