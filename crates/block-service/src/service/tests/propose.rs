@@ -2174,6 +2174,36 @@ async fn fresh_block_duty_with_no_admitted_node_signs_no_randao() {
     assert!(signer.header_calls.lock().unwrap().is_empty());
 }
 
+/// #767 (RSA P3-5): a fence that the client gives with a generation that moved
+/// while it was taken (a proposer revoke between the watch sample and the
+/// proposer fence) is a revocation, not "no admitted beacon node". The duty
+/// still fails closed before RANDAO.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn fresh_block_duty_with_a_fence_moved_at_duty_start_is_a_revocation_not_a_halt() {
+    use std::sync::atomic::Ordering;
+    let pubkey = test_pubkey();
+    let slot = 64;
+    let beacon = MockBeaconClient::unblinded(test_block(slot));
+    beacon.revocation.fetch_add(1, Ordering::Release);
+    let signer = Arc::new(MockSigner::new());
+    let service = BlockService::new(
+        signer.clone(),
+        Arc::new(beacon),
+        Arc::new(test_validator_store(&pubkey)),
+        Arc::new(test_fork_schedule()),
+        [0xaa; 32],
+    );
+    let err = service.propose_block(slot, &pubkey, 42, None).await.expect_err("revoked");
+    assert!(matches!(err, BlockServiceError::Admission(_)), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("admission revoked at duty start"), "{text}");
+    assert!(!text.contains("no admitted beacon node"), "{text}");
+    assert!(logs_contain("beacon node admission revoked at duty start; block duty dropped"));
+    assert!(!logs_contain("duties halted"));
+    assert!(signer.randao_calls.lock().unwrap().is_empty(), "no RANDAO after the revoke");
+}
+
 #[tokio::test]
 async fn block_candidate_captured_before_revocation_is_not_signed() {
     use std::sync::atomic::Ordering;

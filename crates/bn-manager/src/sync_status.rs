@@ -250,14 +250,23 @@ pub fn start_sync_monitor(
     after_poll: Option<AfterSyncPoll>,
 ) -> tokio::task::JoinHandle<()> {
     start_sync_monitor_publishing(
-        clients, statuses, thresholds, interval, shutdown, after_poll, None, true,
+        clients,
+        statuses,
+        thresholds,
+        interval,
+        shutdown,
+        after_poll,
+        None,
+        true,
+        crate::metrics::METRIC_POOL_MAIN,
     )
 }
 
 /// [`start_sync_monitor`] with control over tier and synced-log publication.
 ///
 /// `between_polls` runs in the wait after each poll. The next poll starts
-/// `interval` after the previous poll ended, as without it.
+/// `interval` after the previous poll ended, as without it. With `publish`,
+/// the tier gauge carries `pool` as its `pool` label.
 #[allow(clippy::too_many_arguments)]
 pub fn start_sync_monitor_publishing(
     clients: Vec<BeaconClient>,
@@ -268,20 +277,15 @@ pub fn start_sync_monitor_publishing(
     after_poll: Option<AfterSyncPoll>,
     between_polls: Option<BetweenSyncPolls>,
     publish: bool,
+    pool: &'static str,
 ) -> tokio::task::JoinHandle<()> {
     // detached: sync monitor; bootstrap registers the JoinHandle.
     tokio::spawn(async move {
         loop {
             // `publish` is the free-function path. `BnManager` passes false and
             // writes `pool` from its own re-check.
-            check_all_sync_statuses_publishing(
-                &clients,
-                &statuses,
-                &thresholds,
-                publish,
-                crate::metrics::METRIC_POOL_MAIN,
-            )
-            .await;
+            check_all_sync_statuses_publishing(&clients, &statuses, &thresholds, publish, pool)
+                .await;
             if let Some(after_poll) = &after_poll {
                 after_poll().await;
             }
@@ -1108,6 +1112,55 @@ mod tests {
             HealthTier::Unsynced.as_metric_value(),
             "syncing BN (large sync_distance) must set rvc_bn_health_tier=4"
         );
+    }
+
+    /// #767 (RSA P3-7): the monitor writes the tier gauge under the pool it
+    /// gets, not under `main`.
+    #[tokio::test]
+    async fn sync_monitor_publishes_the_tier_under_its_pool() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/node/syncing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SYNCED_RESPONSE))
+            .mount(&server)
+            .await;
+        let clients = vec![make_client(&server.uri())];
+        let label = crate::metrics::endpoint_label(clients[0].endpoint());
+        let polled = Arc::new(tokio::sync::Notify::new());
+        let after_poll: AfterSyncPoll = {
+            let polled = Arc::clone(&polled);
+            Arc::new(move || {
+                let polled = Arc::clone(&polled);
+                Box::pin(async move { polled.notify_one() })
+            })
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let handle = start_sync_monitor_publishing(
+            clients,
+            new_shared_sync_statuses(1),
+            TierThresholds::default(),
+            Duration::from_secs(3600),
+            shutdown_rx,
+            Some(after_poll),
+            None,
+            true,
+            crate::metrics::METRIC_POOL_PROPOSER,
+        );
+        polled.notified().await;
+        shutdown_tx.send(true).expect("monitor running");
+        handle.await.expect("monitor stops");
+
+        let tier = |pool: &str| {
+            metrics::definitions::RVC_BN_HEALTH_TIER
+                .with_label_values(&[label.as_str(), pool])
+                .get()
+        };
+        assert_eq!(
+            tier(crate::metrics::METRIC_POOL_PROPOSER),
+            HealthTier::Synced.as_metric_value()
+        );
+        assert_eq!(tier(crate::metrics::METRIC_POOL_MAIN), 0, "no main-pool series for this node");
     }
 
     #[tokio::test]

@@ -1200,6 +1200,7 @@ impl BnManager {
             Some(after_poll),
             Some(between_polls),
             false,
+            self.metric_pool,
         )
     }
 
@@ -7204,6 +7205,83 @@ mod tests {
             .expect("block at 2s");
         assert_eq!(start.elapsed(), Duration::from_secs(2));
         assert_eq!(result.execution_payload_value.as_deref(), Some("1000"));
+    }
+
+    /// #767 (M13): BN-A is revoked while its request is in flight and answers
+    /// at 300 ms. Its answer must not close the soft window. The round waits
+    /// for BN-B at 2 s. Without the per-node stamp check, the round returns
+    /// BN-A's block at the 1.5 s soft deadline, and the last check drops it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn best_of_answer_of_a_node_revoked_in_flight_does_not_close_the_soft_window() {
+        let manager = Arc::new(manager_with_endpoints(&["bn-a", "bn-b"]));
+        let revoker = Arc::clone(&manager);
+        let start = tokio::time::Instant::now();
+        let result = manager
+            .query_best(
+                "produce_block_v3",
+                BnRole::Proposal,
+                HealthTier::Synced,
+                Some(Duration::from_secs(3)),
+                move |client| {
+                    let endpoint = client.endpoint().to_string();
+                    let revoker = Arc::clone(&revoker);
+                    Box::pin(async move {
+                        if endpoint.contains("bn-a") {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            revoker.testing_revoke_admission(0);
+                            Ok(block_with_value("9000"))
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            Ok(block_with_value("1000"))
+                        }
+                    })
+                },
+                block_value_rank,
+            )
+            .await;
+        assert_eq!(
+            result.as_ref().ok().and_then(|block| block.execution_payload_value.as_deref()),
+            Some("1000"),
+            "BN-B's block, not BN-A's revoked one: {result:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    /// #767 (M13): fallback node A is revoked while its request is in flight
+    /// and answers with a block in hand. That answer must not stop the
+    /// fallback search. Node B answers next. Without the per-node stamp
+    /// check, node A's block ends the search, and the last check drops it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fallback_answer_of_a_node_revoked_in_flight_does_not_stop_the_search() {
+        let manager = Arc::new(
+            manager_with_endpoints(&["synced", "fallback-a", "fallback-b"])
+                .with_operation_timeouts(huge_pool_timeouts()),
+        );
+        set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
+        set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
+        set_sync(&manager, 2, BnSyncStatus::Syncing, 9).await;
+        let revoker = Arc::clone(&manager);
+        let op = move |client: &BeaconClient| -> BoxFut<'static, ProduceBlockResponse> {
+            let endpoint = client.endpoint().to_string();
+            let revoker = Arc::clone(&revoker);
+            Box::pin(async move {
+                if endpoint.contains("fallback-a") {
+                    revoker.testing_revoke_admission(1);
+                    Ok(block_with_value("9000"))
+                } else if endpoint.contains("fallback-b") {
+                    Ok(block_with_value("1000"))
+                } else {
+                    Err(BeaconError::ApiError { status: 500, message: "down".to_string() })
+                }
+            })
+        };
+        let result = best_inner(&manager, Some(Duration::from_secs(3)), None, &op).await;
+        let picked = result
+            .as_ref()
+            .ok()
+            .and_then(|ranked| ranked.first())
+            .map(|(index, block)| (*index, block.execution_payload_value.as_deref()));
+        assert_eq!(picked, Some((2, Some("1000"))), "node B's block: {result:?}");
     }
 
     /// Both blocks arrive before the soft deadline. The higher payload value

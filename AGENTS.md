@@ -34,6 +34,8 @@ Guidance for coding agents (Cursor, Claude Code, Codex) working in rvc. `CLAUDE.
 ## Tests
 `cargo nextest run --workspace --all-features` is the gate, and the pre-PR line above names it. Plain `cargo test` is best-effort: it shares one process per test binary, so process-global metrics can race. Timing tests use paused tokio time. Do not synchronize a test on a wall-clock sleep.
 
+A stress or flake run that a pull request reports is at 2× CPU load: at least two CPU hogs for each core (for example `stress-ng --cpu $((2 * $(nproc)))`), and a full `cargo nextest run --workspace --all-features` in a loop at the same time. One hog for each core is 1× load, which is not a stress run. The pull request gives `nproc`, the hog count, the concurrent nextest and the number of rounds.
+
 ## Coding
 Follow `.cursor/rules/rust-code.mdc` (TDD, idiomatic Rust, conventions) and `CLAUDE.md`.
 

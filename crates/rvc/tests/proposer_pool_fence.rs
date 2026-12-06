@@ -492,6 +492,13 @@ async fn empty_proposer_pool_uses_the_main_fence() {
     let _ = adapter.produce_block_v3(7, "0xrandao", None, None).await;
     assert!(produce_hits(&main).await > 0, "an empty proposer pool uses the main pool");
     assert_eq!(produce_hits(&proposer).await, 0);
+    proposer_mgr.testing_grant_admission(0);
+    assert!(fence.holds(), "a proposer grant alone does not drop the fence");
+    proposer_mgr.testing_revoke_admission(0);
+    assert!(!fence.holds(), "a proposer revoke after the fence drops that fence");
+
+    let fence = adapter.duty_fence().expect("main fence");
+    assert!(fence.holds());
     main_mgr.testing_revoke_admission(0);
     assert!(!fence.holds(), "a later main-pool revocation drops that fence");
 }

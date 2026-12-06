@@ -85,7 +85,11 @@ mod tests {
             DutyFence::at(2, Arc::clone(&extra)).and_fence(DutyFence::at(3, Arc::clone(&third)));
         let fence = DutyFence::at(1, Arc::clone(&primary)).and_fence(nested);
         assert!(fence.holds());
-        third.fetch_add(1, Ordering::Release);
-        assert!(!fence.holds(), "combining must keep a generation that was already attached");
+        for (position, generation) in [&primary, &extra, &third].into_iter().enumerate() {
+            generation.fetch_add(1, Ordering::Release);
+            assert!(!fence.holds(), "a move of generation {position} must drop the fence");
+            generation.fetch_sub(1, Ordering::Release);
+            assert!(fence.holds(), "generation {position} is back");
+        }
     }
 }

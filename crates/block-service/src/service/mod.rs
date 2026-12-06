@@ -388,10 +388,12 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             None => self.beacon.as_ref(),
         };
         let fence = beacon.duty_fence()?;
+        // No admitted node is the `Err` above. A fence that does not hold here
+        // saw a revocation while it was taken.
         if Self::admission_blocks(SigningDuty::RandaoReveal, &fence) {
-            warn!(slot, "no admitted beacon node; duties halted");
+            warn!(slot, "beacon node admission revoked at duty start; block duty dropped");
             return Err(BlockServiceError::Admission(
-                "no admitted beacon node; duties halted".into(),
+                "beacon node admission revoked at duty start; block duty dropped".into(),
             ));
         }
         if Self::admission_blocks(SigningDuty::RandaoReveal, capture_fence) {

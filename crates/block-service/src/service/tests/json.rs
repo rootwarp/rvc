@@ -890,11 +890,14 @@ async fn stale_parent_capture_fence_signs_no_randao() {
     );
 }
 
-/// A revoke of the third fence generation during `sign_block_header` is visible
-/// in the admission scope. A scope of the first two generations leaves `holds` true.
+/// A revoke of any of three fence generations during `sign_block_header` is
+/// visible in the admission scope. The hook moves each generation in turn, so
+/// a scope that drops the first, the middle or the last one leaves `holds`
+/// true for that position. The scope must hold before each move, so a scope
+/// that never holds does not pass.
 #[tokio::test]
-async fn sign_block_header_sees_the_third_admission_generation() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+async fn sign_block_header_sees_each_of_three_admission_generations() {
+    use std::sync::atomic::Ordering;
 
     let pubkey = test_pubkey();
     let response = contents_response(DENEB_CONTENTS_JSON);
@@ -911,15 +914,22 @@ async fn sign_block_header_sees_the_third_admission_generation() {
     beacon.third_revocation = Some(Arc::clone(&third));
     let beacon = Arc::new(beacon);
     let signer = Arc::new(MockSigner::new());
-    let saw_third = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(std::sync::Mutex::new(Vec::new()));
     {
-        let third = Arc::clone(&third);
-        let saw_third = Arc::clone(&saw_third);
+        let generations = [Arc::clone(&primary), Arc::clone(&also), Arc::clone(&third)];
+        let drops = Arc::clone(&drops);
         *signer.before_header.lock().unwrap() = Some(Arc::new(move || {
-            third.fetch_add(1, Ordering::Release);
-            let drops = signer::testing_beacon_admission_holds() == Some(false);
-            third.fetch_sub(1, Ordering::Release);
-            saw_third.store(drops, Ordering::Release);
+            let seen = generations
+                .iter()
+                .map(|generation| {
+                    let held_before = signer::testing_beacon_admission_holds() == Some(true);
+                    generation.fetch_add(1, Ordering::Release);
+                    let dropped = signer::testing_beacon_admission_holds() == Some(false);
+                    generation.fetch_sub(1, Ordering::Release);
+                    held_before && dropped
+                })
+                .collect::<Vec<_>>();
+            *drops.lock().unwrap() = seen;
             false
         }));
     }
@@ -931,7 +941,11 @@ async fn sign_block_header_sees_the_third_admission_generation() {
         [0xaa; 32],
     );
     let err = service.propose_block(slot, &pubkey, proposer, None).await.expect_err("refused");
-    assert!(saw_third.load(Ordering::Acquire), "the third generation must be installed, got {err}");
+    assert_eq!(
+        *drops.lock().unwrap(),
+        [true, true, true],
+        "the scope must hold, then drop on a move of each generation (first, middle, last), got {err}"
+    );
     assert!(signer.header_calls.lock().unwrap().is_empty(), "no signature is completed");
 }
 
