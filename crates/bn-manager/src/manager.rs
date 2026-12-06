@@ -3870,6 +3870,7 @@ fn sample_is_synced_witness(sample: &SyncingData, thresholds: &TierThresholds) -
 }
 
 fn parse_head_slot(text: &str) -> Result<u64, BeaconError> {
+    // `u64::from_str` also takes a leading `+`. A slot is base-10 digits only.
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(BeaconError::ParseError("head_slot is not a slot number".into()));
     }
@@ -12514,6 +12515,21 @@ mod tests {
                 ValidatorLiveness { index: "3".to_string(), is_live: true },
             ]
         );
+    }
+
+    /// `u64::from_str` takes `+31`. The digit check in `parse_head_slot` refuses it.
+    #[test]
+    fn parse_head_slot_accepts_only_base_10_digits() {
+        for (text, slot) in [("0", 0), ("31", 31), ("0031", 31), ("18446744073709551615", u64::MAX)]
+        {
+            assert_eq!(parse_head_slot(text).ok(), Some(slot), "{text:?} is a base-10 slot");
+        }
+        for text in ["+31", "", "-1", " 31", "0x1f", "31 ", "18446744073709551616"] {
+            assert!(
+                matches!(parse_head_slot(text), Err(BeaconError::ParseError(_))),
+                "{text:?} is not a base-10 slot"
+            );
+        }
     }
 
     #[test]
