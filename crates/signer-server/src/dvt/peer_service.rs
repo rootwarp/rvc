@@ -356,6 +356,10 @@ impl PeerSignerService for PeerSignerServiceImpl {
     ///
     /// Enforcement: `GateRouting::SlashingScopedShare` via `stage_attestation`.
     /// Not `SigningGate`-routed.
+    ///
+    /// `fork_id` does not change the partial signature: the handler does not read it.
+    /// The domain comes from `fork_info` only, and `AttestationData` has one layout in
+    /// each fork. Thus `decode_fork_info` is sufficient.
     #[tracing::instrument(
         name = "signer.dvt.partial_sign_attestation_data",
         skip_all,
@@ -464,6 +468,10 @@ impl PeerSignerService for PeerSignerServiceImpl {
     ///
     /// Enforcement: `GateRouting::NonSlashable` (FR-P0-3 / DOMAIN_SYNC_COMMITTEE).
     /// No `SLASHING_STAGE_METHODS` member — sync is not slashable.
+    ///
+    /// `fork_id` does not change the partial signature: the handler does not read it.
+    /// The domain comes from `fork_info` only, and the message is a root. Thus
+    /// `decode_fork_info` is sufficient.
     #[tracing::instrument(
         name = "signer.dvt.partial_sign_sync_committee",
         skip_all,
@@ -542,6 +550,11 @@ impl PeerSignerService for PeerSignerServiceImpl {
     ///
     /// Agreement: re-hash decoded `PayloadAttestationData` against the requester's
     /// planned `object_root`. `fork_version` / `gvr` come from `fork_info` (no BN).
+    ///
+    /// `fork_id` does not change the partial signature: the handler checks only its
+    /// range with `validate_transport_fork_id`, before `fork_info` and the share
+    /// lookup. The domain comes from `fork_info` only, and `PayloadAttestationData`
+    /// has one layout. Thus `decode_fork_info` is sufficient.
     #[tracing::instrument(
         name = "signer.dvt.partial_sign_payload_attestation",
         skip_all,
@@ -567,8 +580,8 @@ impl PeerSignerService for PeerSignerServiceImpl {
         };
         Span::current().record("share_index", share_index);
 
-        // 2. Validate pubkey, then fork_info — reject a malformed fork_version
-        // before the share map is consulted.
+        // 2. Validate pubkey, then fork_id and fork_info — reject a malformed
+        // fork_version before the share map is consulted.
         let pubkey = validate_pubkey(&r.pubkey)?;
         let pubkey_hex_str = pubkey_hex(&pubkey);
         record_display(
@@ -577,6 +590,7 @@ impl PeerSignerService for PeerSignerServiceImpl {
             TruncatedPubkey::new(pubkey_hex_str.as_str()),
         );
 
+        validate_transport_fork_id(r.fork_id)?;
         let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
 
         // 3. Decode data; planned object_root must match the re-hash (4.11b agreement).
@@ -714,6 +728,11 @@ impl PeerSignerService for PeerSignerServiceImpl {
     ///
     /// Non-slashable: no `PubkeyScopedDb` stage/commit. Same duty mapping as
     /// `SignRoot`.
+    ///
+    /// `fork_id` does not change the partial signature: the handler checks only its
+    /// range. The requester hashed the object, thus the peer signs a root and has no
+    /// layout to select. The domain comes from `fork_info`, or from the genesis fork
+    /// version for a builder request. Thus `decode_fork_info` is sufficient.
     #[tracing::instrument(
         name = "signer.dvt.partial_sign_root",
         skip_all,
@@ -786,6 +805,10 @@ impl PeerSignerService for PeerSignerServiceImpl {
     /// `signer.v2.PeerSignerService/PartialSignTypedDuty` (#1127).
     ///
     /// Non-slashable. Computes the signing root from the fields of the duty.
+    ///
+    /// The request has no `fork_id`. The domain comes from `fork_info`, or from the
+    /// genesis fork version for a builder registration. A voluntary exit must not get a
+    /// fork check: EIP-7044 caps its `current_version` at Capella.
     #[tracing::instrument(
         name = "signer.dvt.partial_sign_typed_duty",
         skip_all,
@@ -1780,6 +1803,38 @@ mod tests {
         );
     }
 
+    /// With a valid request, the unchecked handler signs an out-of-range `fork_id`.
+    /// With no share, or with a bad `current_version`, the range error must come
+    /// first: a check after the share lookup or after `decode_fork_info` gives
+    /// another error.
+    #[tokio::test]
+    async fn test_dvt_ptc_out_of_range_fork_id_refused() {
+        let (pk, share) = make_share(1);
+        let allow_list = make_allow_list(vec![("unknown", 1)]);
+        let loaded = make_service(vec![(pk, share)], Arc::clone(&allow_list), Some(make_db()));
+        let empty = make_service(vec![], allow_list, Some(make_db()));
+        let mut bad_fork_info = sample_fork_info();
+        bad_fork_info.current_version = vec![0x04, 0x00, 0x00];
+        for (svc, fork_info, fork_id) in [
+            (&loaded, sample_fork_info(), 8),
+            (&loaded, sample_fork_info(), u32::MAX),
+            (&empty, sample_fork_info(), 8),
+            (&empty, bad_fork_info.clone(), 8),
+            (&empty, bad_fork_info, u32::MAX),
+        ] {
+            let mut req =
+                sample_ptc_request(1, pk, fork_info, sample_payload_attestation_object_root());
+            req.get_mut().fork_id = fork_id;
+            let result = svc.partial_sign_payload_attestation(req).await;
+            let refusal = result.as_ref().err().map(|e| (e.code(), e.message().to_string()));
+            assert_eq!(
+                refusal,
+                Some((tonic::Code::InvalidArgument, format!("unknown fork id: {fork_id}"))),
+                "fork_id {fork_id}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_dvt_ptc_writes_no_slashing_row() {
         let (pk, share) = make_share(1);
@@ -2050,5 +2105,120 @@ mod tests {
             .expect_err("legacy SSZ path must keep rejecting Gloas");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("unknown fork_id: 7"));
+    }
+
+    /// The partial-sign handlers take the domain from `fork_info` only. A `fork_id`
+    /// that disagrees with the mainnet Deneb `current_version` must give the same
+    /// partial signature as the `fork_id` that agrees with it.
+    #[tokio::test]
+    async fn partial_sign_handlers_sign_the_same_message_for_each_fork_id() {
+        async fn signatures(
+            pk: [u8; 48],
+            share: &ShareInfo,
+            fork_id: u32,
+        ) -> Vec<(&'static str, Result<Vec<u8>, String>)> {
+            let fork_info = Some(crate::proto::signer_v2::ForkInfo {
+                previous_version: vec![4, 0, 0, 0],
+                current_version: vec![4, 0, 0, 0],
+                epoch: 0,
+                genesis_validators_root: eth_types::NetworkPreset::MAINNET
+                    .genesis_validators_root
+                    .to_vec(),
+            });
+            let svc = || {
+                make_service(
+                    vec![(pk, share.clone())],
+                    make_allow_list(vec![("unknown", 1)]),
+                    Some(make_db()),
+                )
+            };
+            let results = [
+                (
+                    "attestation_data",
+                    svc()
+                        .partial_sign_attestation_data(Request::new(
+                            PartialSignAttestationDataRequest {
+                                requester_index: 1,
+                                pubkey: pk.to_vec(),
+                                fork_info: fork_info.clone(),
+                                data: Some(sample_attestation_data_proto()),
+                                fork_id,
+                            },
+                        ))
+                        .await,
+                ),
+                (
+                    "sync_committee",
+                    svc()
+                        .partial_sign_sync_committee(Request::new(
+                            PartialSignSyncCommitteeRequest {
+                                requester_index: 1,
+                                pubkey: pk.to_vec(),
+                                fork_info: fork_info.clone(),
+                                slot: 100,
+                                beacon_block_root: vec![0xAB; 32],
+                                fork_id,
+                            },
+                        ))
+                        .await,
+                ),
+                (
+                    "payload_attestation",
+                    svc()
+                        .partial_sign_payload_attestation(Request::new(
+                            PartialSignPayloadAttestationRequest {
+                                requester_index: 1,
+                                pubkey: pk.to_vec(),
+                                fork_info: fork_info.clone(),
+                                data: Some(sample_payload_attestation_data_proto()),
+                                fork_id,
+                                object_root: sample_payload_attestation_object_root(),
+                            },
+                        ))
+                        .await,
+                ),
+                (
+                    "root",
+                    svc()
+                        .partial_sign_root(Request::new(PartialSignRootRequest {
+                            requester_index: 1,
+                            pubkey: pk.to_vec(),
+                            fork_info: fork_info.clone(),
+                            object_root: vec![0x11; 32],
+                            duty: crate::proto::signer_v2::Duty::ContributionAndProof as i32,
+                            fork_id,
+                        }))
+                        .await,
+                ),
+            ];
+            results
+                .into_iter()
+                .map(|(rpc, result)| {
+                    (
+                        rpc,
+                        result.map(|r| r.into_inner().partial_signature).map_err(|e| e.to_string()),
+                    )
+                })
+                .collect()
+        }
+
+        let (pk, share) = make_share(1);
+        let agreeing = signatures(pk, &share, 4).await;
+        assert_eq!(agreeing.len(), 4);
+        for (rpc, result) in &agreeing {
+            assert!(result.is_ok(), "{rpc}, fork_id 4: {result:?}");
+        }
+        for fork_id in [5, 6, 7] {
+            let differing: Vec<_> = agreeing
+                .iter()
+                .zip(signatures(pk, &share, fork_id).await)
+                .filter(|((_, want), (_, got))| want != got)
+                .map(|((rpc, _), _)| *rpc)
+                .collect();
+            assert!(
+                differing.is_empty(),
+                "fork_id {fork_id} changes the partial signature of {differing:?}"
+            );
+        }
     }
 }
