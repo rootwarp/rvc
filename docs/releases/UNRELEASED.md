@@ -884,3 +884,12 @@ rvc keeps less beacon-node text in its errors and logs (#775).
 The error of such a rejection names the two modes too: `mode execution-only (configured max-profit) rejects shape blinded`. When the two modes are the same, the text is unchanged: `mode execution-only rejects shape blinded`.
 
 A query that adds the series of each `configured_mode` together, for example `sum by (mode, shape)`, gives the same result as before. A query that does not aggregate, or that matches two vectors on `(mode, shape)`, can now get up to three series for `mode="execution-only"`: one for each `configured_mode` (`execution-only`, `max-profit`, `builder-always`). A vector match on `(mode, shape)` can then fail with "many-to-many matching not allowed". Add `sum by (mode, shape)` to such a query, or select one `configured_mode`.
+
+## Doppelganger: counters for liveness answers that did not count, and a decision record for a revoked live answer
+
+Two new counters, each with the label `endpoint`, show why a doppelganger window stays open (#759):
+
+- `rvc_doppelganger_not_live_unwitnessed_total` counts each liveness answer with a not-live entry that did not count, because the node was not a synced witness or its admission moved before the merge. Before, only the warning "doppelganger liveness unobserved" showed these answers.
+- `rvc_doppelganger_liveness_revoked_in_flight_total` counts each liveness result that rvc dropped because the node was revoked while the request was in flight.
+
+The behavior does not change. A live answer from a node that is revoked while its request is in flight is still dropped, and a not-live answer from a witness can then close that epoch. The decision record `docs/decisions/doppelganger-revoked-live-answer.md` gives the reasons: a revoked node showed a different chain identity, and a false detection stops the validator until an operator clears it. The running guide links it from "Doppelganger liveness metrics".

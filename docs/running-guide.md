@@ -441,6 +441,23 @@ The gRPC healthz / DutyTracker listener is gone. Leftover `grpc_port` /
 `grpc_address` keys fail startup. Point probes at `/health`, `/livez`, and
 `/readyz` on this metrics port.
 
+### Doppelganger liveness metrics
+
+During the doppelganger window, rvc asks each admitted beacon node for the
+liveness of each pending key. A live answer from any node wins. A not-live
+answer counts only from a synced witness. Two counters show the answers that
+did not count. Each has the label `endpoint`:
+
+| Family | One increment for |
+|--------|-------------------|
+| `rvc_doppelganger_not_live_unwitnessed_total` | A liveness answer with a not-live entry from a node that was not a synced witness, or whose admission moved before the merge. A live entry in the same answer still counts. |
+| `rvc_doppelganger_liveness_revoked_in_flight_total` | A liveness result that was dropped because the node was revoked while the request was in flight. A live answer is also dropped. |
+
+A live answer from a node revoked in flight does not detect a doppelganger.
+The decision record
+[doppelganger-revoked-live-answer.md](decisions/doppelganger-revoked-live-answer.md)
+gives the reasons.
+
 ### Container health check
 
 The images do not install `curl`. Each `HEALTHCHECK` runs the `health`

@@ -3876,10 +3876,22 @@ struct LivenessAttempt {
 /// matched by client index, never by URL. Anything else is omitted, so the
 /// epoch stays unobserved for that index. Errors contribute nothing.
 /// All-fail returns `Err` so the observation loop stays fail-closed.
+///
+/// Each dropped answer is counted for its endpoint: a not-live answer that
+/// is not its own witness, and a result that the pool dropped as
+/// [`BeaconError::RevokedInFlight`]. A live answer from a node revoked in
+/// flight is dropped too (`docs/decisions/doppelganger-revoked-live-answer.md`).
 fn merge_liveness_broadcast(
     broadcast: BroadcastResult<LivenessAttempt>,
     admitted_at_merge: impl Fn(usize) -> bool,
 ) -> Result<ValidatorLivenessResponse, BeaconError> {
+    for outcome in &broadcast.outcomes {
+        if matches!(outcome.result, Err(BeaconError::RevokedInFlight)) {
+            crate::metrics::RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL
+                .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
+                .inc();
+        }
+    }
     if !broadcast.any_success() {
         return broadcast.into_result().map(|attempt| attempt.response);
     }
@@ -3896,6 +3908,11 @@ fn merge_liveness_broadcast(
             continue;
         };
         let witness = attempt.synced_witness && admitted_at_merge(outcome.index);
+        if !witness && attempt.response.data.iter().any(|entry| !entry.is_live) {
+            crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
+                .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
+                .inc();
+        }
         for entry in attempt.response.data {
             match by_index.entry(entry.index) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -12263,6 +12280,7 @@ mod tests {
         server.reset().await;
         mount_sync_body(&server, LAGGING_SAMPLE).await;
         mount_liveness_body(&server, NOT_LIVE_ONE).await;
+        let unwitnessed_before = not_live_unwitnessed(&server.uri());
         let response = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
             .await
@@ -12270,6 +12288,11 @@ mod tests {
         assert!(
             !counts_not_live(&response),
             "a stale cached Synced sample must not witness: {response:?}"
+        );
+        assert_eq!(
+            not_live_unwitnessed(&server.uri()) - unwitnessed_before,
+            1,
+            "the dropped not-live answer is counted for its endpoint"
         );
     }
 
@@ -12519,6 +12542,107 @@ mod tests {
                 "{text:?} is not a base-10 slot"
             );
         }
+    }
+
+    fn not_live_unwitnessed(endpoint: &str) -> u64 {
+        crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
+            .with_label_values(&[crate::metrics::endpoint_label(endpoint).as_str()])
+            .get()
+    }
+
+    fn liveness_revoked_in_flight(endpoint: &str) -> u64 {
+        crate::metrics::RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL
+            .with_label_values(&[crate::metrics::endpoint_label(endpoint).as_str()])
+            .get()
+    }
+
+    fn failed_outcome(
+        index: usize,
+        endpoint: &str,
+        err: BeaconError,
+    ) -> BnOutcome<LivenessAttempt> {
+        BnOutcome {
+            index,
+            endpoint: endpoint.to_string(),
+            result: Err(err),
+            latency: Duration::from_millis(1),
+        }
+    }
+
+    /// Each answer whose not-live entries do not count adds one to the
+    /// counter of its endpoint: an answer with no synced witness, and an
+    /// answer from a node whose admission moved before the merge. Two
+    /// not-live entries in one answer add one. A witnessed answer and an
+    /// answer that is all live add nothing.
+    /// The URLs hold credentials and a path, so the series must use the
+    /// redacted `endpoint_label`, not the raw URL.
+    #[test]
+    fn merge_liveness_counts_each_unwitnessed_not_live_answer_by_endpoint() {
+        let unsynced = "http://user:secret@unwitnessed-unsynced.test:5052/token";
+        let moved = "http://user:secret@unwitnessed-moved.test:5052/token";
+        let witness = "http://user:secret@unwitnessed-witness.test:5052/token";
+        let all_live = "http://user:secret@unwitnessed-all-live.test:5052/token";
+        let endpoints = [unsynced, moved, witness, all_live];
+        let before = endpoints.map(not_live_unwitnessed);
+        merge_liveness_broadcast(
+            BroadcastResult {
+                outcomes: vec![
+                    liveness_outcome(
+                        0,
+                        unsynced,
+                        &[("1", false), ("2", false), ("3", true)],
+                        false,
+                    ),
+                    liveness_outcome(1, moved, &[("1", false)], true),
+                    liveness_outcome(2, witness, &[("4", false)], true),
+                    liveness_outcome(3, all_live, &[("5", true)], false),
+                ],
+            },
+            |index| index != 1,
+        )
+        .expect("every node answered");
+        let added: Vec<u64> =
+            endpoints.iter().zip(before).map(|(e, b)| not_live_unwitnessed(e) - b).collect();
+        assert_eq!(added, vec![1, 1, 0, 0], "unsynced, moved, witness, all live");
+    }
+
+    /// Each result that the pool dropped as `RevokedInFlight` adds one to the
+    /// counter of its endpoint, when every node failed and when another node
+    /// answered. Any other error adds nothing.
+    /// The URLs hold credentials and a path, so the series must use the
+    /// redacted `endpoint_label`, not the raw URL.
+    #[test]
+    fn merge_liveness_counts_each_result_dropped_as_revoked_in_flight_by_endpoint() {
+        let revoked_alone = "http://user:secret@revoked-alone.test:5052/token";
+        let failed = "http://user:secret@revoked-other-error.test:5052/token";
+        let revoked_beside = "http://user:secret@revoked-beside-answer.test:5052/token";
+        let answered = "http://user:secret@revoked-answered.test:5052/token";
+        let endpoints = [revoked_alone, failed, revoked_beside, answered];
+        let before = endpoints.map(liveness_revoked_in_flight);
+        let err = merge_liveness_broadcast(
+            BroadcastResult {
+                outcomes: vec![
+                    failed_outcome(0, revoked_alone, BeaconError::RevokedInFlight),
+                    failed_outcome(1, failed, BeaconError::Timeout),
+                ],
+            },
+            |_| true,
+        )
+        .expect_err("no node answered");
+        assert!(matches!(err, BeaconError::Timeout | BeaconError::RevokedInFlight), "{err}");
+        merge_liveness_broadcast(
+            BroadcastResult {
+                outcomes: vec![
+                    failed_outcome(0, revoked_beside, BeaconError::RevokedInFlight),
+                    liveness_outcome(1, answered, &[("1", true)], false),
+                ],
+            },
+            |_| true,
+        )
+        .expect("one node answered");
+        let added: Vec<u64> =
+            endpoints.iter().zip(before).map(|(e, b)| liveness_revoked_in_flight(e) - b).collect();
+        assert_eq!(added, vec![1, 0, 1, 0], "alone, other error, beside an answer, answered");
     }
 
     #[test]
@@ -13564,6 +13688,7 @@ mod tests {
 
     /// The only liveness body belongs to a node revoked while the request was
     /// in flight. That body must not come back as an observed live epoch.
+    /// `docs/decisions/doppelganger-revoked-live-answer.md` records why.
     #[tokio::test(flavor = "current_thread")]
     async fn liveness_from_a_node_revoked_mid_request_is_not_a_live_sample() {
         use std::sync::{Condvar, Mutex};
@@ -13603,11 +13728,17 @@ mod tests {
             *lock.lock().unwrap_or_else(|err| err.into_inner()) = true;
             cv.notify_one();
         });
+        let revoked_before = liveness_revoked_in_flight(&server.uri());
         let err = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
             .await
             .expect_err("a revoked in-flight liveness body is not an observed epoch");
         assert!(matches!(err, BeaconError::RevokedInFlight), "{err}");
+        assert_eq!(
+            liveness_revoked_in_flight(&server.uri()) - revoked_before,
+            1,
+            "the dropped live answer is counted for its endpoint"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

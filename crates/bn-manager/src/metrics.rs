@@ -99,6 +99,41 @@ pub static RVC_BN_CAPABILITY_STATE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     )
 });
 
+/// Doppelganger liveness answers whose not-live entries did not count.
+///
+/// One increment for each answer to the merged doppelganger liveness query
+/// that has a not-live entry and is not a witness: the sync sample read
+/// after the answer is not in the Synced tier, or the admission of the node
+/// moved before the merge. Labelled by [`endpoint_label`]. A live entry in
+/// the same answer still counts. An index that no witness answered stays
+/// unobserved for that epoch, and the doppelganger window stays open.
+pub static RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(
+    || {
+        define_int_counter_vec(
+            "rvc_doppelganger_not_live_unwitnessed_total",
+            "Doppelganger liveness answers with a not-live entry that did not count, because the beacon node was not a synced witness or its admission moved before the merge. Label endpoint is the redacted beacon endpoint. A live entry in the same answer still counts",
+            &["endpoint"],
+        )
+    },
+);
+
+/// Doppelganger liveness results dropped because the node was revoked in flight.
+///
+/// One increment for each attempt of the merged doppelganger liveness query
+/// whose result the pool replaced with `RevokedInFlight`: the admission of
+/// the node moved while the request was in flight. The pool does not read
+/// the dropped result, thus a live answer is also dropped. Labelled by
+/// [`endpoint_label`]. `docs/decisions/doppelganger-revoked-live-answer.md`
+/// records why.
+pub static RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        define_int_counter_vec(
+            "rvc_doppelganger_liveness_revoked_in_flight_total",
+            "Doppelganger liveness results dropped because the admission of the beacon node moved while the request was in flight. The result is not read, thus a live answer is also dropped. Label endpoint is the redacted beacon endpoint",
+            &["endpoint"],
+        )
+    });
+
 /// Health samples not applied because a success was skipped while the
 /// health-sample cap was full, or because the recorder queue did not accept
 /// the sample.
@@ -230,6 +265,8 @@ pub fn init() {
     LazyLock::force(&RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL);
     LazyLock::force(&RVC_BN_BROADCAST_OVERFLOW_DRAINS);
     LazyLock::force(&RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL);
+    LazyLock::force(&RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL);
+    LazyLock::force(&RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL);
 }
 
 #[cfg(test)]
@@ -284,6 +321,47 @@ mod tests {
     fn init_twice_does_not_panic() {
         super::init();
         super::init();
+    }
+
+    /// `init` registers the two doppelganger liveness counters at boot. A
+    /// conflicting descriptor then fails at boot, not at the first dropped
+    /// answer. The registry refuses a second family with the same name only
+    /// when the first is already registered.
+    #[test]
+    fn init_registers_the_doppelganger_liveness_counters() {
+        super::init();
+        for name in [
+            "rvc_doppelganger_not_live_unwitnessed_total",
+            "rvc_doppelganger_liveness_revoked_in_flight_total",
+        ] {
+            let probe =
+                metrics::IntCounterVec::new(metrics::Opts::new(name, "probe"), &["endpoint"])
+                    .expect("probe counter");
+            assert!(
+                metrics::REGISTRY.register(Box::new(probe)).is_err(),
+                "init must register {name}"
+            );
+        }
+    }
+
+    /// Each family of this file is forced in `init`, so a new family cannot
+    /// skip the boot registration.
+    #[test]
+    fn init_forces_every_family_of_this_file() {
+        let src = include_str!("metrics.rs");
+        let body_start = src.find("pub fn init() {").expect("init");
+        let body = &src[body_start..body_start + src[body_start..].find("\n}\n").expect("end")];
+        let families: Vec<&str> = src
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub static "))
+            .filter_map(|rest| rest.split(':').next())
+            .collect();
+        assert!(families.len() >= 14, "the scan finds the families: {families:?}");
+        let missing: Vec<&&str> = families
+            .iter()
+            .filter(|name| !body.contains(&format!("LazyLock::force(&{name});")))
+            .collect();
+        assert!(missing.is_empty(), "init does not force {missing:?}");
     }
 
     #[test]

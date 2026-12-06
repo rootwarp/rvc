@@ -172,6 +172,15 @@
 //! #1107 adds `rvc_slot_context_head_fallback_total` (family delta +1): slots
 //! whose sync committee duties use the parent root. `reason="head_event"`
 //! counts slots that had a head event, so an operator can alert on it.
+//! #759 adds `rvc_doppelganger_not_live_unwitnessed_total` and
+//! `rvc_doppelganger_liveness_revoked_in_flight_total` (family delta +2),
+//! both labelled by `endpoint`. The first counts doppelganger liveness answers
+//! whose not-live entries did not count, because the node was not a synced
+//! witness or its admission moved before the merge. The second counts
+//! liveness results that the pool dropped because the admission of the node
+//! moved while the request was in flight; a live answer is also dropped.
+//! Dashboards that watch a doppelganger window that stays open should bind
+//! these names.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -234,7 +243,9 @@ const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_builder_epoch_misses",
     "rvc_doppelganger_detection_durable", // operator-facing: 1 after a detection write and its fsync returned Ok; not served during the shutdown drain (#896)
     "rvc_doppelganger_detection_latch", // operator-facing: 1 after this process stores the detection latch (#705)
+    "rvc_doppelganger_liveness_revoked_in_flight_total", // operator-facing: liveness results dropped because the node was revoked in flight, by endpoint (#759)
     "rvc_doppelganger_marker_write_failures_total", // operator-facing: failed durable marker writes while the latch stays set (#705)
+    "rvc_doppelganger_not_live_unwitnessed_total", // operator-facing: not-live liveness answers that did not count, by endpoint (#759)
     "rvc_duties_fetched_total",
     "rvc_duty_index_set_size", // operator-facing: pubkey-index registry size (RR-2.2)
     "rvc_duty_rejected_total", // operator-facing: per-duty malformed numeric field (RR3-04 / #533)
@@ -390,7 +401,7 @@ fn expected_metric_names_is_sorted_and_unique() {
         sorted.as_slice(),
         "EXPECTED_METRIC_NAMES must be sorted and unique (edit-only list)"
     );
-    assert_eq!(EXPECTED_METRIC_NAMES.len(), 76, "#1236 adds rvc_signer_refusals_total");
+    assert_eq!(EXPECTED_METRIC_NAMES.len(), 78, "#759 adds two doppelganger liveness counters");
 }
 
 #[test]
