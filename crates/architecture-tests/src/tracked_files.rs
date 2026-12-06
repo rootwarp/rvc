@@ -73,9 +73,20 @@ const GIT_LOCAL_ENV_VARS: [&str; 15] = [
     "GIT_COMMON_DIR",
 ];
 
-/// `git` in `root`, without the variables of [`GIT_LOCAL_ENV_VARS`], so git
-/// finds the repository and the index from `root` only.
-fn git_command(root: &Path) -> Command {
+/// `git` in `root`, without the variables that select a repository, an index
+/// or repository config (`git rev-parse --local-env-vars`, for example
+/// `GIT_DIR` and `GIT_INDEX_FILE`), so git finds the repository and the index
+/// from `root` only.
+///
+/// # Examples
+///
+/// ```
+/// use rvc_architecture_tests::{git_command, workspace_root};
+///
+/// let out = git_command(&workspace_root()).args(["rev-parse", "--git-dir"]).output().unwrap();
+/// assert!(out.status.success());
+/// ```
+pub fn git_command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(root);
     for name in GIT_LOCAL_ENV_VARS {

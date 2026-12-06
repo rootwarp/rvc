@@ -20,7 +20,7 @@ pub use rust_source::{
     ItemSpan, ResolveError, SourceItems,
 };
 pub use tracked_files::{
-    read_tracked_file, repo_rel, tracked_file, tracked_files, FixtureRepo, TrackedFile,
+    git_command, read_tracked_file, repo_rel, tracked_file, tracked_files, FixtureRepo, TrackedFile,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

@@ -8,24 +8,61 @@
 //! a directory symlink without `.rs`), a submodule, an unmerged entry, a file
 //! reached through a symlinked directory, or a file that cannot be read is an
 //! error. The census and each loop file are read through
-//! [`rvc_architecture_tests::read_tracked_file`], with the same checks. A path
-//! is kept when it ends in `.rs` and does not contain
-//! `/tests/`. A site is a call whose receiver ident ends in `executor` and
-//! whose method is `spawn`, `spawn_result`, `register`, `register_result`, or
-//! `register_opt`. `register_opt` is a site unless its last argument is `None`,
-//! or `None::<...>` whose `>` closes inside that argument and nothing follows
-//! it. `None::<fn() -> u8>` is a site, because `->` supplies that `>`. A last
-//! argument wrapped in `{}`, `()`, or `[]` is still that argument. Commas split
-//! the list on `()` `[]` `{}` depth only; `<` and `>` do not nest.
+//! [`rvc_architecture_tests::read_tracked_file`], with the same checks.
+//! A path is kept when it ends in `.rs`, unless it is under a `/tests/`
+//! segment that is a crate's integration-test directory, or a `src/`
+//! directory whose parent module files (`dir.rs` and `dir/mod.rs`, or
+//! `lib.rs` and `main.rs` for `src/tests/`) declare `mod tests` at their top
+//! level only with `#[cfg(test)]`. An ungated or other-cfg top-level
+//! `mod tests` in any of them, or a parent that does not lex, keeps the path.
+//! A `mod tests` inside a delimiter group does not count. `mod r#tests` is
+//! `mod tests`. Any other `/tests/`
+//! path is scanned as production code.
+//!
+//! A site is an executor call whose method is `spawn`, `spawn_result`,
+//! `register`, `register_result`, or `register_opt`. The receiver is an ident
+//! that ends in `executor`, ASCII case ignored, followed by any number of `?`,
+//! `)`, `()` calls, or `.clone()`, then `.method`. A call with arguments in
+//! that chain (`get_executor(x).spawn(..)`) fails the file: the scan would
+//! have to read a call inside the receiver. So `(executor).spawn`,
+//! `executor?.spawn`, `executor().spawn`, `Arc::clone(&executor).spawn` and
+//! `EXECUTOR.spawn` count. UFCS `TaskExecutor::spawn(&executor, ..)` counts
+//! when the ident before `::method` ends in `Executor`; its task is the second
+//! argument. In a macro body, `$executor.spawn(..)` is read like
+//! `executor.spawn(..)`. Any other `$name` receiver of those methods in the
+//! production prefix fails the file, because the scan cannot tell what the
+//! metavariable holds. An alias (`let ex = &executor`), another adapter
+//! (`.as_ref()`), a `<T>::method` path, or a method value
+//! (`let f = TaskExecutor::spawn`) is not seen: that needs types, not tokens.
 //! `spawn_blocking` is not a site. `RawIdent` on a receiver or a method is that
-//! ident with `r#` removed. `r#None` is not the `None` sentinel. Comments and
-//! strings are not idents. The scan keeps reading inside a call's arguments, so
-//! a nested call is visited too. A `::<` with no `>` inside the enclosing call
-//! does not consume tokens past that call. In a macro body, `$executor.spawn(..)`
-//! is read like `executor.spawn(..)`. Any other `$name` receiver of those
-//! methods in the production prefix fails the file, because the scan cannot
-//! tell what the metavariable holds. Other receivers that do not end in
-//! `executor` (UFCS, `.clone()`, `executor()`) are not seen.
+//! ident with `r#` removed. Comments and strings are not idents.
+//!
+//! `register_opt` is a site unless its last argument is the `None` sentinel:
+//! `None`, `Option::None`, or `std::option::Option::None` (also `core`, with a
+//! leading `::`), each segment with an optional `::<...>`, and nothing after
+//! it. One wrapped in `()` or `{}` is still the sentinel. `r#None` is `None`,
+//! but the item resolver refuses a raw ident, so that file fails. Anything
+//! else is a site and fails closed: `[None][0]`, `{ x; None }`,
+//! `None::<()> as X`, `None.or(..)`. Commas split the argument list on `()`
+//! `[]` `{}` depth only; `<` and `>` do not nest there.
+//!
+//! A turbofish `::<` skip treats `()` `[]` `{}` groups as opaque, and the `>`
+//! of `->` does not close it, so `::<fn() -> u8>` and `::<{1 > 0}>` close on
+//! their own `>`. An unmatched `)` `]` `}` or a `;` ends the skip without a
+//! match (inside a recognized call, its own `)` is such a closer): that `::<`
+//! is macro text, not a call, and the scan goes on at the next token. A `::<`
+//! with no closer before the end of the file is `unclosed turbofish`. After a
+//! call, the scan goes on from the method token, so a call nested in the
+//! turbofish or the arguments is visited too. The input of a bare
+//! `stringify!` is text and is skipped, but only in a file where the ident
+//! `stringify` appears as nothing else (no path such as `std::stringify!`, no
+//! `macro_rules! stringify`, no `use` of it) and with no glob import. In any
+//! other file, `stringify!` input is read as code. A `use` tree that the scan
+//! does not fully parse fails the file, and the error names its line and text:
+//! the scan reads plain idents, `::`, `{ .. }` groups, `as name`, and one
+//! `*` at the end outside a group. So a `*` in a group (`use m::{*}`), a `$`
+//! metavariable, or a raw ident in the path is an error. Other macro input is read
+//! as code.
 //!
 //! The production cut is the first token `#[cfg(test)]` followed by `mod`
 //! (`bn_test_cut`). A bare `#[cfg(test)]` does not end the region.
@@ -35,16 +72,22 @@
 //! it recognizes starts at or after the module end, including one nested in an
 //! earlier call's arguments. A tail with no such call still uses the cut. The
 //! production prefix is checked with the lexer mask, so a multibyte
-//! char literal there fails the file. One inside the test module is outside
-//! that prefix. A `///` or `//!` line is a comment, not a call, so the `run`
-//! doc comment in `liveness_loop.rs` ("Spawns no tasks") is not a spawn. A call
-//! under a bare `#[cfg(test)]` above the module, on a statement or on a
-//! function, is still a production site. That over-counts and fails closed;
-//! a cut at the bare attribute would drop the liveness spawn.
+//! char literal or a `c"…"` literal there fails the file, and the error names
+//! the line and the literal. One inside the test module is outside that
+//! prefix. The `#[cfg(test)] mod` of the cut is at the file's top level, or the
+//! file fails: a macro that hides the test module (`m!(#[cfg(test)] mod t {})`,
+//! with `()`, `[]` or `{}`) or a test module inside another item cannot hide
+//! the code after it.
+//! A `///` or `//!` line is a comment, not a call, so the `run` doc comment in
+//! `liveness_loop.rs` ("Spawns no tasks") is not a spawn. A call under a bare
+//! `#[cfg(test)]` above the module, on a statement or on a function, is still
+//! a production site. That over-counts and fails closed; a cut at the bare
+//! attribute would drop the liveness spawn.
 //!
 //! A site passes only when:
 //!
-//! 1. the immediately preceding non-empty line is a `// detached:` comment, or
+//! 1. the immediately preceding non-empty line is a `// detached:` line
+//!    comment token (that text in a string or a block comment is not), or
 //! 2. it is one of the six shape-B spawns in
 //!    `plan/tracing-2026-08-06/spawn-census.md`, and the loop **file** named there
 //!    contains `follows_from` and one `parent: None,` whose next argument is the
@@ -72,7 +115,7 @@
 //! Census rows are content anchors. A production site is `(file, enclosing
 //! item, task, call)`. A shape-B loop is `(loop file, item containing the
 //! loop)`. A not-site is `(file, enclosing item, task)`. The task is the whole
-//! first argument: a plain string literal, or the name of a `const` in the
+//! first argument (the second for UFCS): a plain string literal, or the name of a `const` in the
 //! production prefix. That const is an item outside every `()` `[]` `{}` (not
 //! in an `impl`, `trait`, `mod`, function body, attribute, or macro call), has
 //! no `#[cfg]` or `#[cfg_attr]`, and its initializer is a plain string
@@ -100,12 +143,12 @@
 //! census path cell is repo-relative.
 //!
 //! Physical lines still decide three things: the `// detached:` rule (the
-//! preceding non-empty line), the liveness column-0 module attribute, and the
-//! diagnostic line in a failure. `SourceItems` parses bytes, not lexer tokens.
+//! preceding non-empty line, which must start with a line comment token), the
+//! liveness column-0 module attribute, and the diagnostic line in a failure.
+//! `SourceItems` parses bytes, not lexer tokens.
 //!
 //! Known gaps. Each one needs more than a token rule:
-//! - A receiver that does not end in `executor` (UFCS, `.clone()`, an alias,
-//!   `executor()`) is not seen. #793 tracks it.
+//! - An alias receiver (`let ex = &executor; ex.spawn(..)`) is not seen.
 //! - The scan does not prove that a shape-B loop is reached: a `return;` above
 //!   it or an `if false` around it still passes. That needs control flow, not
 //!   tokens. A block the shape list does not name fails the row, so a
@@ -115,6 +158,9 @@
 //!   or a top-level glob import brings in where a call resolves it.
 //! - `SourceItems` refuses a raw or non-ASCII ident in the prefix. That fails
 //!   the file; resolving those idents needs a change to the shared resolver.
+//! - A `macro_rules! stringify` from another file (`#[macro_use]`) is not
+//!   seen, so a bare `stringify!` there is still skipped. Macro scope crosses
+//!   files, and this scan reads one file at a time.
 //!
 //! `census_anchors_match_sources` checks those rows, the liveness content
 //! shape, and the bn-manager section. The liveness shape is token order: the
@@ -123,17 +169,19 @@
 //! spawn is after that first attribute and before the module attribute.
 //!
 //! The bn-manager section is separate. Its rows name the enclosing item.
-//! An untrusted token stream fails that file. The production site list comes
+//! An untrusted token stream fails that file. Any token after the test module
+//! of the cut fails the file too, so a test module inside a macro call or
+//! another item cannot hide a `tokio::spawn` from that section. The production site list comes
 //! from `find_production_sites`. Not-sites use the same `executor_calls` scan.
 
 use ra_ap_rustc_lexer::{tokenize, FrontmatterAllowed, LiteralKind, TokenKind};
 use rvc_architecture_tests::{
-    non_code_spans, read_tracked_file, repo_rel, tracked_files, SourceItems, TrackedFile,
+    git_command, non_code_spans, read_tracked_file, repo_rel, tracked_files, SourceItems,
+    TrackedFile,
 };
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Production-site pin. 6 shape B + 11 detached + shape A = 0.
 const PIN: usize = 17;
@@ -213,11 +261,11 @@ fn workspace_root() -> PathBuf {
 // Tracked-file scan
 // ---------------------------------------------------------------------------
 
-/// Tracked `.rs` files outside `/tests/`.
-fn scanned_rs(files: Vec<TrackedFile>) -> Vec<TrackedFile> {
+/// Tracked `.rs` files, except test-only `/tests/` paths ([`test_only_path`]).
+fn scanned_rs(root: &Path, files: Vec<TrackedFile>) -> Vec<TrackedFile> {
     files
         .into_iter()
-        .filter(|file| file.path().ends_with(".rs") && !file.path().contains("/tests/"))
+        .filter(|file| file.path().ends_with(".rs") && !test_only_path(root, file.path()))
         .collect()
 }
 
@@ -230,7 +278,7 @@ fn read_all(files: Vec<TrackedFile>) -> Result<Vec<(String, String)>, String> {
 }
 
 fn executor_files(root: &Path) -> Result<Vec<TrackedFile>, String> {
-    Ok(scanned_rs(tracked_files(root, "executor", &["crates/rvc", "bin/rvc"])?))
+    Ok(scanned_rs(root, tracked_files(root, "executor", &["crates/rvc", "bin/rvc"])?))
 }
 
 fn tracked_rs_files(root: &Path) -> Result<Vec<String>, String> {
@@ -248,8 +296,8 @@ fn census_text(root: &Path) -> Result<String, String> {
 #[derive(Debug)]
 struct ExecHit {
     at: usize,
-    /// Token index of the call's `(`.
-    open: usize,
+    /// Token index just before the task argument: `open`, or the first comma of a UFCS call.
+    task_from: usize,
     kind: Kind,
     is_site: bool,
     /// `$name.spawn(..)` in a macro body, where `name` does not end in `executor`.
@@ -265,32 +313,124 @@ fn exec_method(name: &str) -> Option<Kind> {
     }
 }
 
-/// `None` or `None::<...>`, and nothing else, from `start` up to `end`.
+/// `None`, `Option::None`, or `std::option::Option::None` (also `core`, with
+/// a leading `::`), from `start` up to `end` and nothing else. Each segment can
+/// carry `::<...>`. One wrapped in `()` or `{}` is still the sentinel.
 fn none_sentinel(src: &str, toks: &[(usize, usize, TokenKind)], start: usize, end: usize) -> bool {
     let i = next_solid(toks, start);
-    if i >= end || !word_is(src, toks, i, "None") {
+    if i >= end {
         return false;
     }
-    let mut j = next_solid(toks, i + 1);
-    if j >= end {
-        return true;
-    }
-    if !matches!(toks[j].2, TokenKind::Colon) {
-        return false;
-    }
-    j = next_solid(toks, j + 1);
-    if j >= end || !matches!(toks[j].2, TokenKind::Colon) {
-        return false;
-    }
-    j = next_solid(toks, j + 1);
-    if j >= end || !matches!(toks[j].2, TokenKind::Lt) {
-        return false;
-    }
-    // The closing `>` has to sit inside this argument. `->` inside it still closes early.
-    let Some(after) = skip_until_before(toks, j, end, TokenKind::Lt, TokenKind::Gt) else {
-        return false;
+    let group = match toks[i].2 {
+        TokenKind::OpenParen => Some((TokenKind::OpenParen, TokenKind::CloseParen)),
+        TokenKind::OpenBrace => Some((TokenKind::OpenBrace, TokenKind::CloseBrace)),
+        _ => None,
     };
-    next_solid(toks, after) >= end
+    if let Some((open, close)) = group {
+        return skip_until_before(toks, i, end, open, close).is_some_and(|after| {
+            next_solid(toks, after) >= end && none_sentinel(src, toks, i + 1, after - 1)
+        });
+    }
+    let leading = path_sep(toks, i, end);
+    let mut j = leading.unwrap_or(i);
+    let mut segs = Vec::new();
+    loop {
+        let Some(word) = toks.get(j).filter(|_| j < end).and_then(|tok| call_word(src, tok)) else {
+            return false;
+        };
+        segs.push(word);
+        j = next_solid(toks, j + 1);
+        if j >= end {
+            break;
+        }
+        let Some(next) = path_sep(toks, j, end) else {
+            return false;
+        };
+        j = next;
+        if toks.get(j).is_some_and(|tok| tok.2 == TokenKind::Lt) {
+            let Angles::Closed(after) = skip_angles(toks, j, end) else {
+                return false;
+            };
+            j = next_solid(toks, after);
+            if j >= end {
+                break;
+            }
+            let Some(next) = path_sep(toks, j, end) else {
+                return false;
+            };
+            j = next;
+        }
+    }
+    match segs.as_slice() {
+        ["None"] | ["Option", "None"] => leading.is_none(),
+        ["std" | "core", "option", "Option", "None"] => true,
+        _ => false,
+    }
+}
+
+/// The index after a `::` at `i`, when both colons sit before `end`.
+fn path_sep(toks: &[(usize, usize, TokenKind)], i: usize, end: usize) -> Option<usize> {
+    let second = next_solid(toks, i + 1);
+    (second < end
+        && toks.get(i).is_some_and(|tok| tok.2 == TokenKind::Colon)
+        && toks[second].2 == TokenKind::Colon)
+        .then(|| next_solid(toks, second + 1))
+}
+
+/// How a `<...>` list that opens at `lt` ends.
+#[derive(Debug, PartialEq)]
+enum Angles {
+    /// The index after the matching `>`.
+    Closed(usize),
+    /// An unmatched `)` `]` `}` or a `;` comes first, so the `<` does not
+    /// open generic arguments. Inside a call, its own `)` is such a closer.
+    Bounded,
+    /// No closer before `end`: the end of the file, or of a `None` argument.
+    Open,
+}
+
+/// `()` `[]` `{}` groups are opaque, and the `>` of `->` does not close.
+fn skip_angles(toks: &[(usize, usize, TokenKind)], lt: usize, end: usize) -> Angles {
+    let mut depth = 0usize;
+    let mut n = lt;
+    while n < end {
+        let pair = match toks[n].2 {
+            TokenKind::OpenParen => Some((TokenKind::OpenParen, TokenKind::CloseParen)),
+            TokenKind::OpenBracket => Some((TokenKind::OpenBracket, TokenKind::CloseBracket)),
+            TokenKind::OpenBrace => Some((TokenKind::OpenBrace, TokenKind::CloseBrace)),
+            _ => None,
+        };
+        if let Some((open, close)) = pair {
+            match skip_until(toks, n, open, close) {
+                Some(after) if after <= end => n = after,
+                Some(_) => return Angles::Bounded,
+                None => return Angles::Open,
+            }
+            continue;
+        }
+        match toks[n].2 {
+            TokenKind::Lt => depth += 1,
+            TokenKind::Gt if is_arrow_head(toks, n) => {}
+            TokenKind::Gt => {
+                depth -= 1;
+                if depth == 0 {
+                    return Angles::Closed(n + 1);
+                }
+            }
+            TokenKind::CloseParen
+            | TokenKind::CloseBracket
+            | TokenKind::CloseBrace
+            | TokenKind::Semi => return Angles::Bounded,
+            _ => {}
+        }
+        n += 1;
+    }
+    Angles::Open
+}
+
+/// The `>` of `->`: a `-` ends on the byte where this `>` starts.
+fn is_arrow_head(toks: &[(usize, usize, TokenKind)], n: usize) -> bool {
+    n > 0 && toks[n - 1].2 == TokenKind::Minus && toks[n - 1].1 == toks[n].0
 }
 
 /// Last argument, found from the end. `()` `[]` `{}` nest. `<` and `>` do not.
@@ -333,37 +473,231 @@ fn last_arg_is_none(
     saw && none_sentinel(src, toks, open + 1, end)
 }
 
+/// A bare `stringify!` in this file is the std macro: the ident `stringify`
+/// appears only as a bare `stringify!`, never after `::`, in a `macro_rules!`,
+/// or in a `use`, and the file has no glob import (`use m::*`). A `use` tree
+/// that [`use_tree`] does not parse is an error.
+fn stringify_is_std(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<bool, String> {
+    let mut glob = false;
+    let mut prev: Option<usize> = None;
+    for (i, tok) in toks.iter().enumerate() {
+        if is_gap(tok.2) {
+            continue;
+        }
+        let after_path = prev.is_some_and(|p| toks[p].2 == TokenKind::Colon);
+        if word_is(src, toks, i, "use")
+            && !after_path
+            && toks.get(next_solid(toks, i + 1)).is_some_and(|t| t.2 != TokenKind::Lt)
+        {
+            glob |= use_tree(src, toks, i)?;
+        }
+        if call_word(src, tok) == Some("stringify") {
+            let bang = toks.get(next_solid(toks, i + 1)).is_some_and(|t| t.2 == TokenKind::Bang);
+            if !bang || after_path || tok.2 == TokenKind::RawIdent {
+                return Ok(false);
+            }
+        }
+        prev = Some(i);
+    }
+    Ok(!glob)
+}
+
+/// Parses the `use` item at token `at` and tells whether it ends in a glob
+/// (`use m::*;`). The scan reads only plain idents, `::`, `{ .. }` groups,
+/// `as name`, and one ungrouped `*` at the end. Anything else (a `*` in a
+/// group, a `$` metavariable, a raw ident) is an error that names the line.
+fn use_tree(src: &str, toks: &[(usize, usize, TokenKind)], at: usize) -> Result<bool, String> {
+    let fail = |j: usize| {
+        let start = toks.get(j).map_or(src.len(), |tok| tok.0);
+        let end = toks[j.min(toks.len() - 1)..]
+            .iter()
+            .find(|tok| tok.2 == TokenKind::Semi)
+            .map_or(src.len(), |tok| tok.1);
+        let line = src[..start].matches('\n').count() + 1;
+        let text = src.get(toks[at].0..end).unwrap_or("");
+        Err(format!("use tree the scan does not parse at line {line}: `{text}`"))
+    };
+    let kind = |j: usize| toks.get(j).map(|tok| tok.2);
+    // `tree` returns the token after the tree, or the token it cannot read.
+    fn tree(
+        src: &str,
+        toks: &[(usize, usize, TokenKind)],
+        mut j: usize,
+        grouped: bool,
+        glob: &mut bool,
+    ) -> Result<usize, usize> {
+        let kind = |j: usize| toks.get(j).map(|tok| tok.2);
+        let sep =
+            |j: usize| kind(j) == Some(TokenKind::Colon) && kind(j + 1) == Some(TokenKind::Colon);
+        if sep(j) {
+            j = next_solid(toks, next_solid(toks, j + 1) + 1);
+        }
+        loop {
+            match kind(j) {
+                Some(TokenKind::OpenBrace) => {
+                    j = next_solid(toks, j + 1);
+                    while kind(j) != Some(TokenKind::CloseBrace) {
+                        j = tree(src, toks, j, true, glob)?;
+                        match kind(j) {
+                            Some(TokenKind::Comma) => j = next_solid(toks, j + 1),
+                            Some(TokenKind::CloseBrace) => {}
+                            _ => return Err(j),
+                        }
+                    }
+                    return Ok(next_solid(toks, j + 1));
+                }
+                Some(TokenKind::Star) if !grouped => {
+                    *glob = true;
+                    return Ok(next_solid(toks, j + 1));
+                }
+                Some(TokenKind::Ident) => {
+                    let after = next_solid(toks, j + 1);
+                    if sep(after) {
+                        j = next_solid(toks, next_solid(toks, after + 1) + 1);
+                        continue;
+                    }
+                    if word_is(src, toks, after, "as") {
+                        let name = next_solid(toks, after + 1);
+                        if kind(name) != Some(TokenKind::Ident) {
+                            return Err(name);
+                        }
+                        return Ok(next_solid(toks, name + 1));
+                    }
+                    return Ok(after);
+                }
+                _ => return Err(j),
+            }
+        }
+    }
+    let mut glob = false;
+    match tree(src, toks, next_solid(toks, at + 1), false, &mut glob) {
+        Ok(end) if kind(end) == Some(TokenKind::Semi) => Ok(glob),
+        Ok(end) | Err(end) => fail(end),
+    }
+}
+
+/// The token after a `stringify!` group at `i`. Its input is text, not a call.
+fn stringify_end(src: &str, toks: &[(usize, usize, TokenKind)], i: usize) -> Option<usize> {
+    if !word_is(src, toks, i, "stringify") {
+        return None;
+    }
+    let bang = next_solid(toks, i + 1);
+    if toks.get(bang)?.2 != TokenKind::Bang {
+        return None;
+    }
+    let open = next_solid(toks, bang + 1);
+    match toks.get(open)?.2 {
+        TokenKind::OpenParen => skip_until(toks, open, TokenKind::OpenParen, TokenKind::CloseParen),
+        TokenKind::OpenBracket => {
+            skip_until(toks, open, TokenKind::OpenBracket, TokenKind::CloseBracket)
+        }
+        TokenKind::OpenBrace => skip_until(toks, open, TokenKind::OpenBrace, TokenKind::CloseBrace),
+        _ => None,
+    }
+}
+
+/// The method token and kind of an executor call that starts at `i`, and
+/// whether it is UFCS. A receiver is an ident that ends in `executor` (ASCII
+/// case ignored), then `?`, `)`, a `(...)` call, or `.clone()`, any number of
+/// times, then `.method`. UFCS is `<ident ending in Executor>::method`. A
+/// `metavar` receiver (`$name`) skips the name and UFCS checks. The last
+/// flag is set when a `(...)` call in the chain has arguments: the scan
+/// cannot read a call there, so the caller fails the file.
+fn exec_receiver(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    i: usize,
+    metavar: bool,
+) -> Option<(usize, Kind, bool, bool)> {
+    let word = call_word(src, &toks[i])?;
+    let ufcs = path_sep(toks, next_solid(toks, i + 1), toks.len());
+    if let Some(name) = ufcs.filter(|_| !metavar && word.ends_with("Executor")) {
+        let kind = toks.get(name).and_then(|tok| call_word(src, tok)).and_then(exec_method)?;
+        return Some((name, kind, true, false));
+    }
+    if !metavar && !word.to_ascii_lowercase().ends_with("executor") {
+        return None;
+    }
+    let mut r = i;
+    let mut args = false;
+    loop {
+        let j = next_solid(toks, r + 1);
+        match toks.get(j)?.2 {
+            TokenKind::Question | TokenKind::CloseParen => r = j,
+            TokenKind::OpenParen => {
+                r = skip_until(toks, j, TokenKind::OpenParen, TokenKind::CloseParen)? - 1;
+                args |= next_solid(toks, j + 1) != r;
+            }
+            TokenKind::Dot => {
+                let name = next_solid(toks, j + 1);
+                if word_is(src, toks, name, "clone") {
+                    let open = next_solid(toks, name + 1);
+                    let close = next_solid(toks, open + 1);
+                    if toks.get(open).is_some_and(|tok| tok.2 == TokenKind::OpenParen)
+                        && toks.get(close).is_some_and(|tok| tok.2 == TokenKind::CloseParen)
+                    {
+                        r = close;
+                        continue;
+                    }
+                }
+                let kind = call_word(src, toks.get(name)?).and_then(exec_method)?;
+                return Some((name, kind, false, args));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The first comma at `()` `[]` `{}` depth 0 between `open` and `close`.
+fn first_comma(toks: &[(usize, usize, TokenKind)], open: usize, close: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (n, tok) in toks.iter().enumerate().take(close).skip(open + 1) {
+        match tok.2 {
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => depth -= 1,
+            TokenKind::Comma if depth == 0 => return Some(n),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn executor_calls(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Vec<ExecHit>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     // Exclusive token index of the call whose arguments we are inside.
     let mut limit = vec![toks.len()];
+    let std_stringify = stringify_is_std(src, toks)?;
     while i < toks.len() {
         while limit.len() > 1 && i >= *limit.last().unwrap() {
             limit.pop();
+        }
+        if let Some(after) = std_stringify.then(|| stringify_end(src, toks, i)).flatten() {
+            i = after;
+            continue;
         }
         // `$executor` is read at its ident; any other `$name` receiver is kept for the caller.
         let (receiver, metavar) = if toks[i].2 == TokenKind::Dollar {
             let ident = next_solid(toks, i + 1);
             match toks.get(ident).and_then(|tok| call_word(src, tok)) {
-                Some(word) if !word.ends_with("executor") => (ident, Some(word.to_string())),
+                Some(word) if !word.to_ascii_lowercase().ends_with("executor") => {
+                    (ident, Some(word.to_string()))
+                }
                 _ => {
                     i += 1;
                     continue;
                 }
             }
-        } else if call_word(src, &toks[i]).is_some_and(|word| word.ends_with("executor")) {
-            (i, None)
         } else {
+            (i, None)
+        };
+        let Some((name, kind, ufcs, args)) = exec_receiver(src, toks, receiver, metavar.is_some())
+        else {
             i += 1;
             continue;
         };
-        let dot = next_solid(toks, receiver + 1);
-        let name = next_solid(toks, dot + 1);
-        let kind = toks.get(name).and_then(|tok| call_word(src, tok)).and_then(exec_method);
-        if !matches!(toks.get(dot).map(|tok| tok.2), Some(TokenKind::Dot)) || kind.is_none() {
-            i += 1;
-            continue;
+        if args {
+            return Err("call group in a receiver chain".to_string());
         }
         let mut open = next_solid(toks, name + 1);
         if matches!(toks.get(open).map(|tok| tok.2), Some(TokenKind::Colon)) {
@@ -376,19 +710,14 @@ fn executor_calls(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Vec<E
                 continue;
             }
             let end = *limit.last().unwrap();
-            let Some(after) = skip_until_before(toks, lt, end, TokenKind::Lt, TokenKind::Gt) else {
-                // No closer inside this call. At end of file that is an error.
-                // Inside a call, keep scanning so a later spawn is not dropped.
-                if end == toks.len() {
-                    return Err("unclosed turbofish".to_string());
+            match skip_angles(toks, lt, end) {
+                Angles::Closed(after) => open = next_solid(toks, after),
+                // Not generic arguments: macro text such as `m!(executor.register_opt::<)`.
+                Angles::Bounded => {
+                    i += 1;
+                    continue;
                 }
-                i += 1;
-                continue;
-            };
-            open = next_solid(toks, after);
-            if open >= end {
-                i += 1;
-                continue;
+                Angles::Open => return Err("unclosed turbofish".to_string()),
             }
         }
         if !matches!(toks.get(open).map(|tok| tok.2), Some(TokenKind::OpenParen)) {
@@ -400,15 +729,16 @@ fn executor_calls(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Vec<E
             return Err("unclosed call".to_string());
         };
         let close = after_close - 1;
-        let is_site = match kind.unwrap() {
+        let is_site = match kind {
             Kind::RegisterOpt => !last_arg_is_none(src, toks, open, close),
             Kind::Spawn | Kind::Register => true,
         };
-        out.push(ExecHit { at: toks[i].0, open, kind: kind.unwrap(), is_site, metavar });
-        // Keep scanning the argument list so a nested call is not skipped.
-        // The turbofish skip above cannot run past this call.
+        let task_from = if ufcs { first_comma(toks, open, close).unwrap_or(open) } else { open };
+        out.push(ExecHit { at: toks[i].0, task_from, kind, is_site, metavar });
+        // Keep scanning from the method, so a call in the turbofish or the
+        // argument list is visited. The turbofish skip cannot run past this call.
         limit.push(after_close);
-        i = open + 1;
+        i = name + 1;
     }
     Ok(out)
 }
@@ -434,6 +764,27 @@ fn test_mod_span(src: &str, toks: &[(usize, usize, TokenKind)]) -> Option<(usize
 /// `bn_test_cut`, except a non-gap token after the module is an error only
 /// when a recognized call starts at or after the module end.
 fn executor_cut(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Option<usize>, String> {
+    let cut = executor_cut_at(src, toks)?;
+    if let Some(at) = cut {
+        if delimiter_depth(toks, toks.partition_point(|tok| tok.0 < at)) > 0 {
+            return Err("the test module is not at the file's top level".to_string());
+        }
+    }
+    Ok(cut)
+}
+
+/// `()` `[]` `{}` nesting depth before token `end`.
+fn delimiter_depth(toks: &[(usize, usize, TokenKind)], end: usize) -> usize {
+    toks[..end].iter().fold(0usize, |depth, tok| match tok.2 {
+        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth + 1,
+        TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            depth.saturating_sub(1)
+        }
+        _ => depth,
+    })
+}
+
+fn executor_cut_at(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Option<usize>, String> {
     match bn_test_cut(src, toks) {
         Ok(cut) => Ok(cut),
         Err(msg) if msg == "production code follows the test module" => {
@@ -466,15 +817,23 @@ fn is_detached_comment(line: &str) -> bool {
     t.starts_with("// detached:") && !t.starts_with("///")
 }
 
-fn preceding_nonempty<'a>(lines: &[&'a str], line_1based: usize) -> Option<&'a str> {
-    let mut i = line_1based;
-    while i > 1 {
-        i -= 1;
-        if !lines[i - 1].trim().is_empty() {
-            return Some(lines[i - 1]);
-        }
-    }
-    None
+/// The preceding non-empty line is a `// detached:` line comment token. Text
+/// inside a string or a block comment is not a marker.
+fn detached_marker(
+    toks: &[(usize, usize, TokenKind)],
+    starts: &[usize],
+    lines: &[&str],
+    line_1based: usize,
+) -> bool {
+    let Some(line) = (1..line_1based).rev().find(|n| !lines[n - 1].trim().is_empty()) else {
+        return false;
+    };
+    let text = lines[line - 1];
+    let at = starts[line - 1] + (text.len() - text.trim_start().len());
+    is_detached_comment(text)
+        && toks
+            .binary_search_by_key(&at, |tok| tok.0)
+            .is_ok_and(|n| matches!(toks[n].2, TokenKind::LineComment { .. }))
 }
 
 /// Why a `const` is or is not a task source.
@@ -821,7 +1180,8 @@ fn prepare_file(path: &str, src: &str) -> Result<Prepared, String> {
         return Err(format!("row {path}: metavariable receiver `${name}` is not a known executor"));
     }
     let items = SourceItems::parse(&src[..prefix]).map_err(|err| format!("row {path}: {err}"))?;
-    let task_args: Vec<usize> = calls.iter().map(|hit| next_solid(&toks, hit.open + 1)).collect();
+    let task_args: Vec<usize> =
+        calls.iter().map(|hit| next_solid(&toks, hit.task_from + 1)).collect();
     let consts = const_strings(src, &toks, prefix, &task_args);
     Ok(Prepared { toks, prefix, items, consts, calls })
 }
@@ -837,9 +1197,9 @@ fn find_production_sites(path: &str, src: &str) -> Result<Vec<Site>, String> {
         }
         let line = starts.partition_point(|start| *start <= hit.at);
         let text = lines[line - 1].trim().to_string();
-        let detached = preceding_nonempty(&lines, line).is_some_and(is_detached_comment);
+        let detached = detached_marker(&prepared.toks, &starts, &lines, line);
         let item = item_name(&prepared.items, path, hit.at)?;
-        let task = task_of(src, &prepared.toks, hit.open, &prepared.consts)
+        let task = task_of(src, &prepared.toks, hit.task_from, &prepared.consts)
             .map_err(|err| format!("row {path}: {err}"))?;
         sites.push(Site {
             path: path.to_string(),
@@ -865,7 +1225,7 @@ fn not_site_anchors(path: &str, src: &str) -> Result<Vec<NotSite>, String> {
         if item == "<module>" {
             return Err(format!("row {path}: refusing <module>"));
         }
-        let task = task_of(src, &prepared.toks, hit.open, &prepared.consts)
+        let task = task_of(src, &prepared.toks, hit.task_from, &prepared.consts)
             .map_err(|err| format!("row {path}: {err}"))?;
         out.push(NotSite { path: path.to_string(), item, task });
     }
@@ -1382,9 +1742,10 @@ fn pin_failure(found: usize, detail: &str) -> String {
          Exclusion rule: end each file's production region at the first token \
          `#[cfg(test)]` followed by `mod` (do not truncate at the first bare \
          `#[cfg(test)]`); a `///` or `//!` line is a comment, not a call; \
-         `register_opt(..., None)` is not a site; drop paths containing `/tests/`.\n\
+         `register_opt(..., None)` is not a site; drop integration-test paths and \
+         `src/**/tests/` directories under a `#[cfg(test)] mod tests`.\n\
          A site passes only when (1) the immediately preceding non-empty line is a \
-         `// detached:` comment, or (2) it is one of the six census shape-B spawns \
+         `// detached:` line comment, or (2) it is one of the six census shape-B spawns \
          and the loop file named in {CENSUS} contains `parent: None` and \
          `follows_from` for that task. A same-file window is not enough.\n\
          This pin is tracing ADR-009.\n\
@@ -1962,18 +2323,10 @@ fn item() {\n\
 }
 
 #[test]
-fn executor_counts_none_turbofish_closed_by_an_arrow() {
-    let src = "fn item() { executor.register_opt(\"t\", tier, None::<fn() -> u8>); }\n";
-    let sites = find_production_sites("a.rs", src).unwrap();
-    assert_eq!(sites.len(), 1, "{sites:?}");
-    assert_eq!(sites[0].kind, Kind::RegisterOpt);
-}
-
-#[test]
 fn executor_keeps_a_spawn_after_an_unclosed_turbofish_in_an_argument() {
     let src = "\
 fn f() {\n\
-    executor.spawn(\"outer\", tier, async { stringify!(executor.register_opt::<); });\n\
+    executor.spawn(\"outer\", tier, async { m!(executor.register_opt::<); });\n\
     executor.spawn(\"real\", tier, async {});\n\
     let _ = Some(()) > (None);\n\
 }\n\
@@ -1987,7 +2340,7 @@ fn f() {\n\
 fn executor_rejects_a_post_module_spawn_past_an_unclosed_turbofish() {
     let src = "\
 fn f() {\n\
-    executor.spawn(\"outer\", tier, async { stringify!(executor.register_opt::<); });\n\
+    executor.spawn(\"outer\", tier, async { m!(executor.register_opt::<); });\n\
     #[cfg(test)]\n\
     mod t {}\n\
     executor.spawn(\"real\", tier, async {});\n\
@@ -2079,7 +2432,7 @@ fn executor_names_a_non_utf8_tracked_path() {
     let path = root.join("crates/rvc/src").join(std::ffi::OsString::from_vec(name));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "fn h() { executor.spawn(\"t\", tier, async {}); }\n").unwrap();
-    let out = Command::new("git").args(["add", "-A"]).current_dir(&root).output().unwrap();
+    let out = git_command(&root).args(["add", "-A"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let err = tracked_rs_files(&root).unwrap_err();
     assert!(err.contains("non-utf8") && err.contains("executor") && err.contains("bad"), "{err}");
@@ -2094,6 +2447,419 @@ fn executor_names_an_unreadable_tracked_file() {
     let err = load_executor(&root).unwrap_err();
     assert!(err.contains(rel), "{err}");
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn site_tasks(src: &str) -> Vec<String> {
+    let sites = find_production_sites("a.rs", src);
+    assert!(sites.is_ok(), "{sites:?}");
+    sites.unwrap().into_iter().map(|site| site.task).collect()
+}
+
+fn not_site_tasks(src: &str) -> Vec<String> {
+    let rows = not_site_anchors("a.rs", src);
+    assert!(rows.is_ok(), "{rows:?}");
+    rows.unwrap().into_iter().map(|row| row.task).collect()
+}
+
+fn site_error(src: &str) -> String {
+    let sites = find_production_sites("a.rs", src);
+    assert!(sites.is_err(), "{sites:?}");
+    sites.unwrap_err()
+}
+
+#[test]
+fn executor_bounds_a_turbofish_skip_to_its_delimiter_group() {
+    let y01 = "\
+fn f() {\n\
+    executor.spawn(\"outer\", tier, async move { m!(executor.register_opt::<); executor.spawn(\"inner\", tier, async {}); let _ = Some(()) > (None); });\n\
+}\n";
+    assert_eq!(site_tasks(y01), ["outer", "inner"]);
+    assert!(not_site_tasks(y01).is_empty());
+    let y02 = y01.replace("Some(()) > (None)", "a > (b)");
+    assert_eq!(site_tasks(&y02), ["outer", "inner"]);
+    let y17 = "\
+fn f() {\n\
+    foo(m!(executor.register_opt::<));\n\
+    executor.spawn(\"x\", tier, async {});\n\
+    let _ = a > (None);\n\
+}\n";
+    assert_eq!(site_tasks(y17), ["x"]);
+    assert!(not_site_tasks(y17).is_empty());
+    let g6a = "\
+fn f() {\n\
+    m!(executor.register_opt::<);\n\
+    executor.spawn(\"x\", tier, async {});\n\
+    let _ = a > (b);\n\
+}\n";
+    assert_eq!(site_tasks(g6a), ["x"]);
+    let semi = "\
+fn f() {\n\
+    executor.register_opt::< ; executor.spawn(\"x\", tier, async {}) > (b);\n\
+}\n";
+    assert_eq!(site_tasks(semi), ["x"]);
+    // No `;` after the decoy: only its unmatched `)` ends the skip.
+    let tuple = "\
+fn f() {\n\
+    let _ = (m!(executor.register_opt::<), executor.spawn(\"x\", tier, async {}), a > (None));\n\
+}\n";
+    assert_eq!(site_tasks(tuple), ["x"]);
+    assert!(not_site_tasks(tuple).is_empty());
+    for (open, close) in [("[", "]"), ("{", "}")] {
+        let src = tuple.replace(
+            "m!(executor.register_opt::<)",
+            &format!("m!{open}executor.register_opt::<{close}"),
+        );
+        assert_eq!(site_tasks(&src), ["x"], "{open}");
+        assert!(not_site_tasks(&src).is_empty(), "{open}");
+    }
+}
+
+#[test]
+fn executor_rejects_a_post_module_spawn_past_a_bounded_turbofish() {
+    let y03 = "\
+fn f() {\n\
+    executor.spawn(\"outer\", tier, async move { m!(executor.register_opt::<); #[cfg(test)] mod t {} executor.spawn(\"inner\", tier, async {}); let _ = Some(()) > (None); });\n\
+}\n";
+    let err = site_error(y03);
+    assert!(err.contains("a.rs") && err.contains("follows the test module"), "{err}");
+    let q4 = "\
+fn f() { executor.spawn(\"a\", tier, async {}); }\n\
+#[cfg(test)]\n\
+mod t { fn g() { m!(executor.register_opt::<); } }\n\
+fn h() { executor.spawn(\"b\", tier, async {}); let _ = a > (b); }\n";
+    let err = site_error(q4);
+    assert!(err.contains("a.rs") && err.contains("follows the test module"), "{err}");
+    let tail = q4.replace("m!(executor.register_opt::<); }", "m!(executor.register_opt::<) }");
+    let err = site_error(&tail);
+    assert!(err.contains("a.rs") && err.contains("follows the test module"), "{err}");
+}
+
+#[test]
+fn executor_errors_only_when_a_turbofish_reaches_end_of_file() {
+    let eof = "fn f() {}\nexecutor.register_opt::<\n";
+    let err = site_error(eof);
+    assert!(err.contains("a.rs") && err.contains("unclosed turbofish"), "{err}");
+    let in_call =
+        "fn f() { executor.spawn(\"t\", tier, async { m!(executor.register_opt::<); }); }\n";
+    assert_eq!(site_tasks(in_call), ["t"]);
+}
+
+#[test]
+fn executor_counts_a_bracket_closed_last_argument() {
+    let src = "fn f() { executor.register_opt(\"t\", None, [h]); }\n";
+    assert_eq!(site_tasks(src), ["t"]);
+}
+
+#[test]
+fn executor_skips_delimiter_groups_inside_a_turbofish() {
+    let q1 = "fn f() { executor.spawn(\"o\", tier, async { executor.register::<[u8; (0 < 1) as usize]>(\"i\", tier, h); }); }\n";
+    assert_eq!(site_tasks(q1), ["o", "i"]);
+    let y05 = "fn f() { executor.spawn(\"o\", tier, async { executor.spawn::<{1>0}>(\"i\", tier, async {}); }); }\n";
+    assert_eq!(site_tasks(y05), ["o", "i"]);
+    let none = "fn f() { executor.register_opt(\"t\", tier, None::<[u8; (0 < 1) as usize]>); }\nfn ret() -> u8 { 0 }\n";
+    assert!(site_tasks(none).is_empty());
+    assert_eq!(not_site_tasks(none), ["t"]);
+    let in_turbofish = "fn f() { executor.spawn::<{ executor.spawn(\"i\", tier, async {}); 1 }>(\"o\", tier, async {}); }\n";
+    assert_eq!(site_tasks(in_turbofish), ["o", "i"]);
+}
+
+#[test]
+fn executor_does_not_close_a_turbofish_on_an_arrow() {
+    let q5 = "fn f() { drop(executor.register::<fn() -> u8>(\"i\", tier, h)); }\n";
+    assert_eq!(site_tasks(q5), ["i"]);
+    let stmt = "fn f() { executor.register::<fn() -> u8>(\"i\", tier, h); }\n";
+    assert_eq!(site_tasks(stmt), ["i"]);
+    let q6 = "fn f() { executor.register_opt::<fn() -> (None)>(\"i\", tier, Some(h)); }\n";
+    assert_eq!(site_tasks(q6), ["i"]);
+    let y04 = "fn f() { executor.spawn(\"o\", tier, async { executor.register_opt::<fn() -> u8>(\"i\", tier, Some(h)); }); }\n";
+    assert_eq!(site_tasks(y04), ["o", "i"]);
+    let none = "fn f() { executor.register_opt(\"t\", tier, None::<fn() -> u8>); }\n";
+    assert!(site_tasks(none).is_empty());
+    assert_eq!(not_site_tasks(none), ["t"]);
+}
+
+#[test]
+fn executor_reads_a_wrapped_or_qualified_none_as_the_sentinel() {
+    for arg in [
+        "(None)",
+        "{None}",
+        "((None))",
+        "{ (None) }",
+        "Option::None",
+        "std::option::Option::None",
+        "::core::option::Option::None",
+        "Option::<u8>::None",
+        "Option::None::<u8>",
+    ] {
+        let src = format!("fn f() {{ executor.register_opt(\"t\", tier, {arg}); }}\n");
+        assert!(site_tasks(&src).is_empty(), "{arg}");
+        assert_eq!(not_site_tasks(&src), ["t"], "{arg}");
+    }
+    for arg in [
+        "[None][0]",
+        "{ x; None }",
+        "foo::None",
+        "::Option::None",
+        "Option::Some",
+        "None::<()> as X",
+        "(None, h)",
+        "Option::None.or(h)",
+    ] {
+        let src = format!("fn f() {{ executor.register_opt(\"t\", tier, {arg}); }}\n");
+        assert_eq!(site_tasks(&src), ["t"], "{arg}");
+    }
+    // `SourceItems` refuses a raw ident, so the anchor fails; the scan reads `r#None` as `None`.
+    let raw = "fn f() { executor.register_opt(\"t\", tier, r#None); }\n";
+    let (toks, _) = executor_lex(raw).unwrap();
+    let calls = executor_calls(raw, &toks).unwrap();
+    assert!(calls.len() == 1 && !calls[0].is_site, "{calls:?}");
+}
+
+#[test]
+fn executor_skips_stringify_input() {
+    let x3 = "fn f() { executor.spawn(\"o\", tier, async { stringify!(executor.spawn(\"i\", tier, async {})); }); }\n";
+    assert_eq!(site_tasks(x3), ["o"]);
+    // A path-qualified, shadowed, or glob-importable `stringify!` is read as code.
+    let stmt = "fn f() { std::stringify! { executor.spawn(\"i\", tier, async {}) }; }\n";
+    assert_eq!(site_tasks(stmt), ["i"]);
+    let body = "fn f() { stringify!(executor.spawn(\"i\", tier, async {})); }\n";
+    assert!(site_tasks(body).is_empty());
+    for head in [
+        "macro_rules! stringify { ($e:expr) => { $e }; }\n",
+        "use m::shadow as stringify;\n",
+        "use m::{stringify};\n",
+        "use m::*;\n",
+        "fn g() { my_mod::stringify!(x); }\n",
+    ] {
+        assert_eq!(site_tasks(&format!("{head}{body}")), ["i"], "{head}");
+    }
+    let other = "fn f() { m!(executor.spawn(\"i\", tier, async {})); }\n";
+    assert_eq!(site_tasks(other), ["i"]);
+}
+
+#[test]
+fn executor_fails_a_use_tree_it_does_not_parse() {
+    let body = "fn f() { stringify!(executor.spawn(\"i\", tier, async {})); }\n";
+    for head in [
+        "use m::{*};",
+        "use m::{a, *};",
+        "use $crate::m;",
+        "use m::r#n;",
+        "use m::{a b};",
+        "use m::{a::b as c, d::*};",
+    ] {
+        let err = site_error(&format!("{head}\n{body}"));
+        assert!(
+            err.contains("a.rs") && err.contains(&format!("does not parse at line 1: `{head}`")),
+            "{head}: {err}"
+        );
+    }
+    let ok = "use m::T as _;\nuse ::m::{self, n::{o, p as q}};\nfn g() -> impl Sized + use<> {}\n";
+    assert!(site_tasks(&format!("{ok}{body}")).is_empty());
+}
+
+#[test]
+fn executor_counts_receiver_chains_and_ufcs() {
+    let src = "\
+fn f() {\n\
+    executor.clone().spawn(\"clone\", tier, async {});\n\
+    self.executor.clone().spawn(\"self_clone\", tier, async {});\n\
+    executor?.spawn(\"try\", tier, async {});\n\
+    (executor).spawn(\"paren\", tier, async {});\n\
+    (*executor).spawn(\"deref\", tier, async {});\n\
+    Arc::clone(&executor).spawn(\"arc\", tier, async {});\n\
+    executor().spawn(\"call\", tier, async {});\n\
+    EXECUTOR.spawn(\"upper\", tier, async {});\n\
+    TaskExecutor::spawn(&executor, \"ufcs\", tier, async {});\n\
+    crate::bootstrap::TaskExecutor::register_opt(&executor, \"ufcs_none\", tier, None);\n\
+    TaskExecutor::register_opt::<()>(&self.executor, \"ufcs_some\", tier, Some(h));\n\
+    machine.register(&pk, 0);\n\
+    executor.handle().spawn(fut);\n\
+    executor::spawn(x);\n\
+}\n";
+    assert_eq!(
+        site_tasks(src),
+        [
+            "clone",
+            "self_clone",
+            "try",
+            "paren",
+            "deref",
+            "arc",
+            "call",
+            "upper",
+            "ufcs",
+            "ufcs_some"
+        ]
+    );
+    assert_eq!(not_site_tasks(src), ["ufcs_none"]);
+    let group = "fn f() { get_executor(other_executor.spawn(\"inner\", tier, async {})).spawn(\"outer\", tier, async {}); }\n";
+    let err = site_error(group);
+    assert!(err.contains("a.rs") && err.contains("call group in a receiver chain"), "{err}");
+    let args = "fn f() { get_executor(&ctx).spawn(\"t\", tier, async {}); }\n";
+    assert!(site_error(args).contains("call group in a receiver chain"));
+}
+
+#[test]
+fn executor_reads_the_detached_marker_from_a_comment_token() {
+    let raw = "fn f() {\n    let _ = r#\"\n// detached: fake\n\"#; executor.spawn(\"t\", tier, async {});\n}\n";
+    assert!(!find_production_sites("a.rs", raw).unwrap()[0].detached);
+    let block =
+        "fn f() {\n    /*\n// detached: fake\n*/ executor.spawn(\"t\", tier, async {});\n}\n";
+    assert!(!find_production_sites("a.rs", block).unwrap()[0].detached);
+    let real = "fn f() {\n    // detached: real\n    executor.spawn(\"t\", tier, async {});\n}\n";
+    assert!(find_production_sites("a.rs", real).unwrap()[0].detached);
+}
+
+#[test]
+fn executor_names_the_literal_the_mask_does_not_cover() {
+    let src = "fn f() {\n    let _ = c\"x\";\n    executor.spawn(\"t\", tier, async {});\n}\n";
+    let err = site_error(src);
+    assert!(err.contains("a.rs") && err.contains("lexer mask disagreed"), "{err}");
+    assert!(err.contains("line 2: `c\"x\"`"), "{err}");
+    let byte = "fn f() { let _ = (b\"x\", br#\"y\"#, cr#\"z\"#); executor.spawn(\"t\", tier, async {}); }\n";
+    assert_eq!(site_tasks(byte), ["t"]);
+}
+
+#[test]
+fn executor_fails_a_test_module_that_is_not_at_the_top_level() {
+    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] {
+        let src = format!(
+            "m!{open}#[cfg(test)] mod t {{ fn g() {{ executor.spawn(\"x\", tier, async {{}}); }} }}{close};\n"
+        );
+        let err = site_error(&src);
+        assert!(
+            err.contains("a.rs") && err.contains("not at the file's top level"),
+            "{open}: {err}"
+        );
+    }
+    let nested = "fn f() { executor.spawn(\"x\", tier, async {}); }\nmod outer {\n    #[cfg(test)]\n    mod tests {}\n}\n";
+    assert!(site_error(nested).contains("not at the file's top level"));
+}
+
+#[test]
+fn executor_fails_a_macro_that_hides_the_test_module() {
+    let indented = "\
+fn f() {\n\
+    m! {\n\
+        #[cfg(test)]\n\
+        mod t {\n\
+            fn g() { executor.spawn(\"x\", tier, async {}); }\n\
+        }\n\
+    }\n\
+}\n";
+    assert!(site_error(indented).contains("not at the file's top level"));
+    let col0 = "\
+m! {\n\
+#[cfg(test)]\n\
+mod t {\n\
+    fn g() { executor.spawn(\"x\", tier, async {}); }\n\
+}\n\
+}\n";
+    assert!(site_error(col0).contains("not at the file's top level"));
+}
+
+#[test]
+fn bn_census_fails_a_test_module_that_is_not_at_the_top_level() {
+    let body = "#[cfg(test)] mod t { fn g() { tokio::spawn(async {}); } }";
+    let mut srcs: Vec<String> =
+        [("(", ")"), ("[", "]"), ("{", "}")].map(|(o, c)| format!("m!{o}{body}{c};\n")).into();
+    srcs.push(format!("fn f() {{ tokio::spawn(async {{}}); }}\nmod outer {{ {body} }}\n"));
+    for src in srcs {
+        let file = ("crates/bn-manager/src/a.rs".to_string(), src.clone());
+        let res = bn_hits(&[file]);
+        assert!(
+            res.as_ref().is_err_and(|err| err.contains("follows the test module")),
+            "{src}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn tracked_files_ignore_an_untracked_parent_module() {
+    let body = "fn h() {}\n";
+    let root = init_bn_repo(&[("crates/rvc/src/tests/x.rs", body)]);
+    std::fs::write(root.join("crates/rvc/src/lib.rs"), "#[cfg(test)]\nmod tests;\n").unwrap();
+    let files = tracked_rs_files(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(files.unwrap(), ["crates/rvc/src/tests/x.rs"]);
+}
+
+#[test]
+fn mask_disagreement_names_the_earlier_span() {
+    let src = "let a = 1;\nlet b = \"x\";\nlet c = 3;\n// late\n";
+    let line2 = src.find('"').unwrap();
+    let line4 = src.find("//").unwrap();
+    let err = mask_disagreement(src, &[(line4, src.len() - 1)], &[(line2, line2 + 3)]);
+    assert!(err.contains("line 2"), "{err}");
+    let err = mask_disagreement(src, &[(line2, line2 + 3)], &[(line4, src.len() - 1)]);
+    assert!(err.contains("line 2"), "{err}");
+}
+
+#[test]
+fn tracked_files_drop_a_src_tests_dir_only_under_a_cfg_test_module() {
+    let body = "fn h() {}\n";
+    let root = init_bn_repo(&[
+        ("crates/rvc/tests/it.rs", body),
+        ("crates/rvc/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        ("crates/rvc/src/tests/top.rs", body),
+        ("crates/rvc/src/a/mod.rs", "#[cfg(test)]\npub(crate) mod tests;\n"),
+        ("crates/rvc/src/a/tests/mod.rs", body),
+        ("crates/rvc/src/a/tests/deep/x.rs", body),
+        ("crates/rvc/src/b.rs", "#[cfg(test)]\nmod tests {\n    mod x;\n}\n"),
+        ("crates/rvc/src/b/tests/x.rs", body),
+        ("crates/rvc/src/c/mod.rs", "mod tests;\n"),
+        ("crates/rvc/src/c/tests/kept.rs", body),
+        ("crates/rvc/src/d/tests/orphan.rs", body),
+        ("crates/rvc/src/e.rs", "// #[cfg(test)] mod tests;\nmod tests;\n"),
+        ("crates/rvc/src/e/tests/kept.rs", body),
+        (
+            "crates/rvc/src/f/mod.rs",
+            "mod inner {\n    #[cfg(test)]\n    mod tests {}\n}\npub mod tests;\n",
+        ),
+        ("crates/rvc/src/f/tests/kept.rs", body),
+        (
+            "crates/rvc/src/g/mod.rs",
+            "#[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub mod tests;\n",
+        ),
+        ("crates/rvc/src/g/tests/kept.rs", body),
+        ("crates/rvc/src/h/mod.rs", "mod inner {\n    #[cfg(test)]\n    mod tests;\n}\n"),
+        ("crates/rvc/src/h/tests/kept.rs", body),
+        (
+            "crates/rvc/src/i/mod.rs",
+            "#[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub mod r#tests;\n",
+        ),
+        ("crates/rvc/src/i/tests/kept.rs", body),
+        ("crates/rvc/sub/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        ("crates/rvc/sub/src/main.rs", "mod tests;\n"),
+        ("crates/rvc/sub/src/tests/kept.rs", body),
+    ]);
+    let files = tracked_rs_files(&root).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        files,
+        [
+            "crates/rvc/src/a/mod.rs",
+            "crates/rvc/src/b.rs",
+            "crates/rvc/src/c/mod.rs",
+            "crates/rvc/src/c/tests/kept.rs",
+            "crates/rvc/src/d/tests/orphan.rs",
+            "crates/rvc/src/e.rs",
+            "crates/rvc/src/e/tests/kept.rs",
+            "crates/rvc/src/f/mod.rs",
+            "crates/rvc/src/f/tests/kept.rs",
+            "crates/rvc/src/g/mod.rs",
+            "crates/rvc/src/g/tests/kept.rs",
+            "crates/rvc/src/h/mod.rs",
+            "crates/rvc/src/h/tests/kept.rs",
+            "crates/rvc/src/i/mod.rs",
+            "crates/rvc/src/i/tests/kept.rs",
+            "crates/rvc/src/lib.rs",
+            "crates/rvc/sub/src/lib.rs",
+            "crates/rvc/sub/src/main.rs",
+            "crates/rvc/sub/src/tests/kept.rs",
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2542,6 +3308,9 @@ fn liveness_content_shape_fails_closed() {
     assert!(err.contains("off a function"), "{err}");
     let indented_mod = "fn prod() {\n    #[cfg(test)]\n    async fn helper() {}\n    #[cfg(test)]\n    let _x = 1;\n    executor.spawn(\"liveness_loop\", tier, async {});\n    #[cfg(test)]\n    mod tests {}\n}\n";
     let err = liveness_shape(indented_mod).unwrap_err();
+    assert!(err.contains("not at the file's top level"), "{err}");
+    let indented_top = "fn prod() {\n    #[cfg(test)]\n    async fn helper() {}\n    #[cfg(test)]\n    let _x = 1;\n    executor.spawn(\"liveness_loop\", tier, async {});\n}\n    #[cfg(test)]\n    mod tests {}\n";
+    let err = liveness_shape(indented_top).unwrap_err();
     assert!(err.contains("column-0"), "{err}");
     let first_not_fn = "fn prod() {\n    #[cfg(test)]\n    let _x = 1;\n    #[cfg(test)]\n    async fn helper() {}\n    executor.spawn(\"liveness_loop\", tier, async {});\n}\n#[cfg(test)]\nmod tests {}\n";
     let err = liveness_shape(first_not_fn).unwrap_err();
@@ -2980,7 +3749,7 @@ fn census_loop_file_must_be_a_tracked_regular_file_inside_the_repo() {
     let outside = init_bn_repo(&[("crates/rvc/src/loop.rs", "fn decoy() {}\n")]);
     let link = "crates/rvc/src/link.rs";
     std::os::unix::fs::symlink(outside.join(rel), root.join(link)).unwrap();
-    let out = Command::new("git").args(["add", "-A"]).current_dir(&root).output().unwrap();
+    let out = git_command(&root).args(["add", "-A"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let err = read_tracked_file(&root, link).unwrap_err();
     assert!(err.contains("not a tracked regular file"), "{err}");
@@ -3128,7 +3897,71 @@ fn f() { let _ = 1; }\n\
 // ---------------------------------------------------------------------------
 
 fn bn_files(root: &Path) -> Result<Vec<TrackedFile>, String> {
-    Ok(scanned_rs(tracked_files(root, "bn-manager", &["crates/bn-manager"])?))
+    Ok(scanned_rs(root, tracked_files(root, "bn-manager", &["crates/bn-manager"])?))
+}
+
+/// A path under a `/tests/` segment is test code when that segment is a
+/// crate's integration-test directory (not under `src/`), or when the parent
+/// module file of the directory declares `#[cfg(test)] mod tests`. That file
+/// is read with [`read_tracked_file`]: a parent that is untracked, or that
+/// cannot be read, does not count.
+fn test_only_path(root: &Path, path: &str) -> bool {
+    let Some(cut) = path.find("/tests/") else {
+        return false;
+    };
+    let dir = &path[..cut];
+    let parents = if dir.ends_with("/src") {
+        [format!("{dir}/lib.rs"), format!("{dir}/main.rs")]
+    } else if dir.contains("/src/") {
+        [format!("{dir}.rs"), format!("{dir}/mod.rs")]
+    } else {
+        return true;
+    };
+    let mut gated = false;
+    for parent in &parents {
+        let Ok(src) = read_tracked_file(root, parent) else {
+            continue;
+        };
+        match top_level_tests_mods(&src) {
+            Some((cfg_test, false)) => gated |= cfg_test,
+            _ => return false,
+        }
+    }
+    gated
+}
+
+/// Top-level `mod tests` declarations, read from lexer tokens: whether one
+/// has `#[cfg(test)]`, and whether one does not. `None` when the file does not
+/// lex. A `mod tests` inside a delimiter group is not counted.
+fn top_level_tests_mods(src: &str) -> Option<(bool, bool)> {
+    let toks = lex_file(src, false).ok()?;
+    let mut depth = 0usize;
+    let mut gated = Vec::new();
+    let mut mods = Vec::new();
+    for i in 0..toks.len() {
+        match toks[i].2 {
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth > 0 => {}
+            TokenKind::Pound => {
+                if let Some(mod_i) =
+                    cfg_test_attr_end(src, &toks, i).and_then(|after| mod_after(src, &toks, after))
+                {
+                    gated.push(mod_i);
+                }
+            }
+            _ if word_is(src, &toks, i, "mod")
+                && toks.get(next_solid(&toks, i + 1)).and_then(|tok| call_word(src, tok))
+                    == Some("tests") =>
+            {
+                mods.push(i);
+            }
+            _ => {}
+        }
+    }
+    Some((mods.iter().any(|m| gated.contains(m)), mods.iter().any(|m| !gated.contains(m))))
 }
 
 fn tracked_bn_files(root: &Path) -> Result<Vec<String>, String> {
@@ -3194,10 +4027,30 @@ fn lex_file(src: &str, check_mask: bool) -> Result<Vec<(usize, usize, TokenKind)
     if pos != src.len() {
         return Err("token stream did not cover the file".to_string());
     }
-    if check_mask && masked != non_code_spans(src) {
-        return Err("lexer mask disagreed".to_string());
+    if check_mask {
+        let mask = non_code_spans(src);
+        if masked != mask {
+            return Err(mask_disagreement(src, &masked, &mask));
+        }
     }
     Ok(toks)
+}
+
+/// Names the first span where the lexer and [`non_code_spans`] differ, for
+/// example a `c"…"` literal that the mask does not read as a string.
+fn mask_disagreement(src: &str, lexed: &[(usize, usize)], mask: &[(usize, usize)]) -> String {
+    let k = lexed.iter().zip(mask).take_while(|(a, b)| a == b).count();
+    let first = match (lexed.get(k), mask.get(k)) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (a, b) => a.or(b),
+    };
+    let Some(&(start, end)) = first else {
+        return "lexer mask disagreed".to_string();
+    };
+    let line = src.as_bytes()[..start].iter().filter(|b| **b == b'\n').count() + 1;
+    let text: String =
+        String::from_utf8_lossy(&src.as_bytes()[start..end]).chars().take(24).collect();
+    format!("lexer mask disagreed at line {line}: `{text}`")
 }
 
 fn is_gap(kind: TokenKind) -> bool {
@@ -3701,7 +4554,7 @@ fn init_bn_repo(files: &[(&str, &str)]) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("crates/bn-manager/src")).unwrap();
     let git = |args: &[&str]| {
-        let out = Command::new("git").args(args).current_dir(&root).output().expect("git");
+        let out = git_command(&root).args(args).output().expect("git");
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
     git(&["init", "-q"]);
@@ -3743,7 +4596,7 @@ fn census_names_a_non_utf8_tracked_path() {
     name.extend(b".rs");
     let path = root.join("crates/bn-manager/src").join(std::ffi::OsString::from_vec(name));
     std::fs::write(&path, "fn h() { tokio::spawn(async {}); }\n").unwrap();
-    let out = Command::new("git").args(["add", "-A"]).current_dir(&root).output().unwrap();
+    let out = git_command(&root).args(["add", "-A"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let err = tracked_bn_files(&root).unwrap_err();
     assert!(err.contains("non-utf8") && err.contains("bad"), "{err}");
@@ -3772,9 +4625,8 @@ const DECOY: &str = "fn decoy() { executor.spawn(\"decoy\", tier, async {}); }\n
 
 fn git_in(root: &Path, args: &[&str], stdin: &str) -> String {
     use std::io::Write;
-    let mut child = Command::new("git")
+    let mut child = git_command(root)
         .args(args)
-        .current_dir(root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
