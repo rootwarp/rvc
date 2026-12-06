@@ -6270,6 +6270,155 @@ async fn initial_round_without_a_synced_node_skips_large_lag_optimistic_and_offl
     assert_eq!(block.execution_payload_value.as_deref(), Some("7000"));
 }
 
+/// The only synced node is optimistic, so the floor of that tier is empty. An
+/// unknown parent widens the first round onto the healthy small-lag node
+/// outside that tier. The large-lag node stays out.
+#[tokio::test]
+async fn initial_round_widens_onto_a_small_lag_bn_outside_the_top_tier_when_the_parent_is_unknown()
+{
+    let optimistic = MockServer::start().await;
+    let small = MockServer::start().await;
+    let large = MockServer::start().await;
+    mount_syncing(&optimistic, 0, true, false).await;
+    mount_syncing(&small, 9, false, false).await;
+    mount_syncing(&large, 17, false, false).await;
+    mount_produce_times(&optimistic, "2222", 0).await;
+    mount_produce_times(&small, "7000", 1).await;
+    mount_produce_times(&large, "1111", 0).await;
+
+    let manager = manager_with_block_budget(
+        &[&optimistic.uri(), &small.uri(), &large.uri()],
+        Duration::from_secs(3),
+    );
+    manager.check_sync_status().await;
+    let block = manager
+        .produce_block_v3_for_duty(1, "0xrandao", None, None, unknown_parent_duty())
+        .await
+        .expect("the small-lag block");
+    assert_eq!(block.execution_payload_value.as_deref(), Some("7000"));
+    optimistic.verify().await;
+    small.verify().await;
+    large.verify().await;
+}
+
+/// The synced node answers with a block on the re-org parent and is the only
+/// node of the first round. That block is held, not in hand, so the round
+/// still asks the small-lag fallback node. Its primary-parent block ranks
+/// above the held block, even with a lower value.
+#[tokio::test]
+async fn held_reorg_parent_still_asks_a_fallback_bn_for_the_primary_parent() {
+    let primary = [0xabu8; 32];
+    let reorg = [0xcdu8; 32];
+    let synced = MockServer::start().await;
+    let small = MockServer::start().await;
+    mount_syncing(&synced, 0, false, false).await;
+    mount_syncing(&small, 9, false, false).await;
+    for (server, parent, value) in [(&synced, reorg, "9000"), (&small, primary, "1")] {
+        let body = produce_json(preparable_data("full", 1, 7, &hex::encode(parent), false));
+        Mock::given(method("GET"))
+            .and(path("/eth/v3/validator/blocks/1"))
+            .respond_with(mount_duty_block(value, body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let manager = manager_with_block_budget(&[&synced.uri(), &small.uri()], Duration::from_secs(3));
+    manager.check_sync_status().await;
+    let duty = ProduceDuty {
+        alternate_parent_root: Some(reorg),
+        ..any_duty(ForkName::Deneb, Some(primary), None)
+    };
+    let block = manager
+        .produce_block_v3_for_duty(1, "0xrandao", None, None, duty)
+        .await
+        .expect("a block on the primary parent");
+    assert_eq!(
+        block.execution_payload_value.as_deref(),
+        Some("1"),
+        "the fallback block on the primary parent outranks the held re-org block"
+    );
+    synced.verify().await;
+    small.verify().await;
+}
+
+/// v4: the synced node holds a re-org-parent block. The small-lag fallback
+/// node is still asked, and its primary-parent block wins.
+#[tokio::test]
+async fn v4_held_reorg_parent_still_asks_a_fallback_bn_for_the_primary_parent() {
+    let slot = 23u64;
+    let (synced, small) = (MockServer::start().await, MockServer::start().await);
+    mount_v4(&synced, slot, v4_builder_block(slot, 0x77, "9000")).await;
+    mount_v4(&small, slot, v4_builder_block(slot, 0xab, "10")).await;
+    let manager = manager_with_block_budget(&[&synced.uri(), &small.uri()], Duration::from_secs(3));
+    set_synced_and_lagging(&manager).await;
+    let block = manager
+        .produce_block_v4_by(
+            slot,
+            "0xrandao",
+            None,
+            &BuilderConfig::default(),
+            Some(gloas_duty(0xab, Some(0x77))),
+            None,
+        )
+        .await
+        .expect("a block on the primary parent");
+    assert_eq!(
+        block.execution_payload_value.as_deref(),
+        Some("10"),
+        "the fallback block on the primary parent outranks the held re-org block"
+    );
+}
+
+/// The first-round floor waits for the sync-status lock inside the operation
+/// timeout. A writer that holds the lock cannot keep the call open past the
+/// budget plus 250 ms.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn first_round_floor_lock_wait_is_inside_the_operation_timeout() {
+    let manager = manager_with_block_budget(&["http://127.0.0.1:9"], Duration::from_secs(3));
+    let writer = manager.sync_statuses().write().await;
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        manager.produce_block_v3_for_duty(1, "0xrandao", None, None, unknown_parent_duty()),
+    )
+    .await;
+    drop(writer);
+    let result = result.expect("the operation timeout must end the call while the lock is held");
+    assert!(
+        matches!(result, Err(BeaconError::OperationTimeout { .. })),
+        "expected an operation timeout: {result:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(3_250));
+}
+
+/// The v4 path waits for the same lock inside its operation timeout.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v4_first_round_floor_lock_wait_is_inside_the_operation_timeout() {
+    let manager = manager_with_block_budget(&["http://127.0.0.1:9"], Duration::from_secs(3));
+    let writer = manager.sync_statuses().write().await;
+    let started = tokio::time::Instant::now();
+    let config = BuilderConfig::default();
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        manager.produce_block_v4_by(
+            28,
+            "0xrandao",
+            None,
+            &config,
+            Some(gloas_duty(0xab, None)),
+            None,
+        ),
+    )
+    .await;
+    drop(writer);
+    let result = result.expect("the operation timeout must end the call while the lock is held");
+    assert!(
+        matches!(result, Err(BeaconError::OperationTimeout { .. })),
+        "expected an operation timeout: {result:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(3_250));
+}
+
 /// A synced node fails. The small-lag peer is fallback-only, and an unknown
 /// parent does not open fallback, so that peer is not asked.
 #[tokio::test]

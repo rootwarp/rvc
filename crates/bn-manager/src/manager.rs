@@ -654,13 +654,14 @@ pub(crate) fn log_partial_failure_endpoints(
 }
 
 type Pred<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
-type Rank<T> = Arc<dyn Fn(&T, &T) -> bool + Send + Sync>;
+type Rank<T> = Arc<dyn Fn(&T) -> RankKey + Send + Sync>;
 type RejectFn<T> = Arc<dyn Fn(usize, &str, &T) + Send + Sync>;
 type ChosenFn<T> = Arc<dyn Fn(usize, &T) + Send + Sync>;
 
 /// Ranking predicate, pre-rank filter, and whether fallback may run.
 struct BestSelect<T> {
-    pick_best: Rank<T>,
+    /// Rank key of a candidate. A larger key is better.
+    rank: Rank<T>,
     /// Hard checks. `false` is dropped.
     accept: Pred<T>,
     /// Fallback hard checks. The re-org parent fails this even when [`Self::accept`] allows it.
@@ -1506,9 +1507,12 @@ impl BnManager {
     /// node still leaves small-lag peers for fallback. A healthy node whose
     /// sync status has not been polled stays in. An empty filter with a known
     /// parent returns the unfiltered selection. An empty filter with an
-    /// unknown parent asks a not-yet-polled healthy node that tier relaxation
-    /// skipped, and otherwise asks nobody: large-lag, optimistic, and
-    /// execution-offline nodes are not asked.
+    /// unknown parent widens onto the admitted proposal nodes outside that
+    /// selection that pass the same filter: a small-lag node below the top
+    /// tier, or a healthy node that has not been polled. Fallback does not run
+    /// for an unknown parent, so this round is the only one. With no such
+    /// node it asks nobody: large-lag, optimistic, and execution-offline nodes
+    /// are not asked.
     async fn first_round_floor(
         &self,
         op_name: &str,
@@ -1535,23 +1539,18 @@ impl BnManager {
             );
             return Some(relaxed);
         }
-        let unmeasured: Vec<usize> = self
+        let widened: Vec<usize> = self
             .admitted_role_indices(BnRole::Proposal)
             .into_iter()
             .filter(|index| !relaxed.contains(index))
             .filter(|&index| {
-                sync_guard[index].status == crate::sync_status::BnSyncStatus::Unknown
-                    && passes_first_round(
-                        &sync_guard[index],
-                        &health_guard[index],
-                        &self.tier_thresholds,
-                    )
+                passes_first_round(&sync_guard[index], &health_guard[index], &self.tier_thresholds)
             })
             .collect();
-        if unmeasured.is_empty() {
+        if widened.is_empty() {
             return Some(Vec::new());
         }
-        Some(order_selected(unmeasured, op_name, &health_guard))
+        Some(order_selected(widened, op_name, &health_guard))
     }
 
     /// Query using the `First` strategy: try synced BNs in order, fail over on error.
@@ -2300,7 +2299,7 @@ impl BnManager {
             held.retain(|(stamp, _)| self.stamp_holds(*stamp));
         }
         let held = held.into_iter().map(|(stamp, value)| (stamp.index, value)).collect();
-        if let Some((_, best)) = sort_by_pick(held, select.pick_best.as_ref()).into_iter().next() {
+        if let Some((_, best)) = sort_by_pick(held, select.rank.as_ref()).into_iter().next() {
             return Ok(best);
         }
         if !rejections.is_empty()
@@ -2322,7 +2321,7 @@ impl BnManager {
 
     /// Query synced BNs in parallel and keep the best result.
     ///
-    /// `pick_best` returns `true` when its first argument is better. `budget`
+    /// `rank` gives each candidate's key; a larger key is better. `budget`
     /// is the hard deadline; the soft deadline is half of that. `None` waits
     /// for every selected BN. Every candidate is accepted, and fallback is on.
     /// That fallback is untried proposal-role BNs above [`FALLBACK_TIER_FLOOR`].
@@ -2336,7 +2335,7 @@ impl BnManager {
         min_tier: HealthTier,
         budget: Option<Duration>,
         op: F,
-        pick_best: fn(&T, &T) -> bool,
+        rank: fn(&T) -> RankKey,
     ) -> Result<T, BeaconError>
     where
         T: Send + 'static,
@@ -2359,7 +2358,7 @@ impl BnManager {
             budget,
             op,
             BestSelect {
-                pick_best: Arc::new(pick_best),
+                rank: Arc::new(rank),
                 in_hand: Arc::clone(&accept),
                 fallback_accept: Arc::clone(&accept),
                 accept,
@@ -2531,7 +2530,7 @@ impl BnManager {
                 "{op_name}: all BNs failed in best-selection"
             )));
         }
-        let ranked = sort_by_pick(arrived, select.pick_best.as_ref());
+        let ranked = sort_by_pick(arrived, select.rank.as_ref());
         let (best_index, best_value) = &ranked[0];
         self.log_best_pick(op_name, *best_index);
         (select.on_chosen)(*best_index, best_value);
@@ -2725,8 +2724,11 @@ impl BnManager {
     /// optimistic, execution online). A healthy node that has not been polled
     /// stays eligible. A synced node therefore still leaves small-lag peers
     /// for fallback. When the filter is empty and the parent root is known,
-    /// the round uses the unfiltered selection. An unknown parent does not
-    /// relax onto a measured node below the floor.
+    /// the round uses the unfiltered selection. An unknown parent widens onto
+    /// an admitted node outside that selection that passes the same filter,
+    /// and does not relax onto a measured node below the floor. The wait for
+    /// the sync and health locks of that selection is inside the outer
+    /// timeout.
     ///
     /// `deadline` bounds how long this call waits when the runtime is
     /// responsive. The fallback deadline is the earlier of `start + budget +
@@ -2750,44 +2752,48 @@ impl BnManager {
         let budget = self.production_budget(deadline);
         let randao_reveal = randao_reveal.to_owned();
         let graffiti = graffiti.map(str::to_owned);
-        let preset = self.first_round_floor("produce_block_v3", checks.as_ref()).await;
         let select = produce_best_select(checks, self.fee_recipient_policy);
         let strategy_span = tracing::info_span!(
             "bn.strategy.best",
             strategy = "best",
             tried = tracing::field::Empty,
         );
+        let produce = move |client: &BeaconClient| -> BoxFut<'static, ProduceBlockResponse> {
+            let client = client.clone();
+            let randao_reveal = randao_reveal.clone();
+            let graffiti = graffiti.clone();
+            Box::pin(async move {
+                client
+                    .produce_block_v3(
+                        slot,
+                        &randao_reveal,
+                        graffiti.as_deref(),
+                        builder_boost_factor,
+                    )
+                    .await
+            })
+        };
+        let round = async {
+            let preset = self.first_round_floor("produce_block_v3", checks.as_ref()).await;
+            self.query_best_inner(
+                "produce_block_v3",
+                BnRole::Proposal,
+                HealthTier::Synced,
+                budget,
+                deadline,
+                &produce,
+                select,
+                preset,
+            )
+            .await
+        };
         // `deadline` caps the 250 ms backstop. The armed duration is
         // `outer_produce_timeout`: a busy runtime can poll after it fires.
         let ranked = self
             .with_op_timeout(
                 "produce_block_v3",
                 outer_produce_timeout(budget, deadline),
-                self.query_best_inner(
-                    "produce_block_v3",
-                    BnRole::Proposal,
-                    HealthTier::Synced,
-                    budget,
-                    deadline,
-                    &move |client: &BeaconClient| {
-                        let client = client.clone();
-                        let randao_reveal = randao_reveal.clone();
-                        let graffiti = graffiti.clone();
-                        Box::pin(async move {
-                            client
-                                .produce_block_v3(
-                                    slot,
-                                    &randao_reveal,
-                                    graffiti.as_deref(),
-                                    builder_boost_factor,
-                                )
-                                .await
-                        })
-                    },
-                    select,
-                    preset,
-                )
-                .instrument(strategy_span),
+                round.instrument(strategy_span),
             )
             .await?;
         Ok(ranked
@@ -3107,44 +3113,10 @@ fn all_candidates_rejected(operation: &str, rejections: &[(usize, &'static str)]
 
 /// Better candidates first. Ties keep the lower beacon-node index.
 ///
-/// The rank key is computed once per candidate in [`sort_by_cached_key`].
-fn sort_by_pick<T>(items: Vec<(usize, T)>, pick_best: &dyn Fn(&T, &T) -> bool) -> Vec<(usize, T)> {
-    sort_by_cached_key(items, pick_best)
-}
-
-/// One rank key per candidate, then a sort on those keys.
-///
-/// The key is how many peers this candidate outranks, then the beacon-node
-/// index. Duty fields are cached on the candidate, so the comparisons that
-/// build the key decode each produce body once.
-fn sort_by_cached_key<T>(
-    items: Vec<(usize, T)>,
-    pick_best: &dyn Fn(&T, &T) -> bool,
-) -> Vec<(usize, T)> {
-    let mut wins = vec![0u32; items.len()];
-    for i in 0..items.len() {
-        for j in (i + 1)..items.len() {
-            if pick_best(&items[i].1, &items[j].1) {
-                wins[i] = wins[i].saturating_add(1);
-            } else if pick_best(&items[j].1, &items[i].1) {
-                wins[j] = wins[j].saturating_add(1);
-            }
-        }
-    }
-    let mut keyed: Vec<(CachedRank, T)> = wins
-        .into_iter()
-        .zip(items)
-        .map(|(won, (index, value))| (CachedRank { wins_inv: u32::MAX - won, index }, value))
-        .collect();
-    keyed.sort_by_key(|left| left.0);
-    keyed.into_iter().map(|(key, value)| (key.index, value)).collect()
-}
-
-/// Best first: more peers beaten, then the lower beacon-node index.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CachedRank {
-    wins_inv: u32,
-    index: usize,
+/// `rank` runs once per candidate.
+fn sort_by_pick<T>(mut items: Vec<(usize, T)>, rank: &dyn Fn(&T) -> RankKey) -> Vec<(usize, T)> {
+    items.sort_by_cached_key(|(index, item)| (std::cmp::Reverse(rank(item)), *index));
+    items
 }
 
 /// Bound for one fallback attempt.
@@ -3201,8 +3173,8 @@ fn produce_best_select(
             None => true,
         });
     let rank_checks = checks;
-    let pick_best: Rank<ProduceBlockResponse> =
-        Arc::new(move |left, right| candidate_ranks_above(left, right, rank_checks.as_ref()));
+    let rank: Rank<ProduceBlockResponse> =
+        Arc::new(move |block| candidate_rank(block, rank_checks.as_ref()));
     let reject_checks = checks;
     let on_reject: RejectFn<ProduceBlockResponse> = Arc::new(move |index, endpoint, block| {
         if let Some(checks) = reject_checks.as_ref() {
@@ -3219,7 +3191,7 @@ fn produce_best_select(
             None => hard_reject_label(HardReject::Unreadable),
         });
     BestSelect {
-        pick_best,
+        rank,
         accept,
         fallback_accept,
         in_hand,
@@ -3492,7 +3464,18 @@ fn parent_rank(block: &ProduceBlockResponse, checks: &BlockDutyChecks) -> u8 {
     }
 }
 
-/// `true` when `left` ranks strictly above `right`.
+/// Where a candidate ranks. A larger key is better.
+///
+/// The fields compare in order: parent class, then fee class, then the
+/// boosted value.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RankKey {
+    parent: u8,
+    fee_preferred: bool,
+    boosted: BoostedRank,
+}
+
+/// Rank key of a produced block.
 ///
 /// The primary parent outranks the re-org parent. Within that class, a
 /// fee-preferred block outranks a penalized one regardless of value. Within
@@ -3501,24 +3484,20 @@ fn parent_rank(block: &ProduceBlockResponse, checks: &BlockDutyChecks) -> u8 {
 /// Boost `u64::MAX` ranks any builder block above any local block. Boost 0
 /// ranks any local block above any builder block. No boost compares raw wei.
 /// A missing or unparsable header contributes 0, and the scaled value saturates.
+fn candidate_rank(block: &ProduceBlockResponse, checks: Option<&BlockDutyChecks>) -> RankKey {
+    let (parent, fee_preferred) = checks
+        .map_or((0, false), |checks| (parent_rank(block, checks), fee_preferred(block, checks)));
+    RankKey { parent, fee_preferred, boosted: boosted_rank(block, checks) }
+}
+
+/// `true` when `left` ranks strictly above `right`.
+#[cfg(test)]
 fn candidate_ranks_above(
     left: &ProduceBlockResponse,
     right: &ProduceBlockResponse,
     checks: Option<&BlockDutyChecks>,
 ) -> bool {
-    if let Some(checks) = checks {
-        match parent_rank(left, checks).cmp(&parent_rank(right, checks)) {
-            std::cmp::Ordering::Greater => return true,
-            std::cmp::Ordering::Less => return false,
-            std::cmp::Ordering::Equal => {}
-        }
-        match (fee_preferred(left, checks), fee_preferred(right, checks)) {
-            (true, false) => return true,
-            (false, true) => return false,
-            (true, true) | (false, false) => {}
-        }
-    }
-    boosted_ranks_above(boosted_rank(left, checks), boosted_rank(right, checks))
+    candidate_rank(left, checks) > candidate_rank(right, checks)
 }
 
 /// A blinded block, or a Gloas block that has no payload envelope.
@@ -3531,7 +3510,9 @@ fn is_builder_block(block: &ProduceBlockResponse, checks: &BlockDutyChecks) -> b
 /// `BuilderFirst` outranks `Scaled`, which outranks `BelowLocal`. Two blocks
 /// in the same class compare the stored wei, which is raw for a local block
 /// and for the two extreme boosts, and scaled for a finite non-zero boost.
-#[derive(Clone, Copy)]
+/// The derived order uses the variant order, so keep the variants in
+/// ascending rank.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum BoostedRank {
     BelowLocal(u128),
     Scaled(u128),
@@ -3568,18 +3549,6 @@ fn saturating_boosted_wei(value: u128, boost: u64) -> u128 {
     let head = (value / 100).saturating_mul(factor);
     let tail = (value % 100).saturating_mul(factor) / 100;
     head.saturating_add(tail)
-}
-
-fn boosted_ranks_above(left: BoostedRank, right: BoostedRank) -> bool {
-    match (left, right) {
-        (BoostedRank::BuilderFirst(left), BoostedRank::BuilderFirst(right))
-        | (BoostedRank::Scaled(left), BoostedRank::Scaled(right))
-        | (BoostedRank::BelowLocal(left), BoostedRank::BelowLocal(right)) => left > right,
-        (BoostedRank::BuilderFirst(_), _) => true,
-        (_, BoostedRank::BuilderFirst(_)) => false,
-        (BoostedRank::Scaled(_), BoostedRank::BelowLocal(_)) => true,
-        (BoostedRank::BelowLocal(_), BoostedRank::Scaled(_)) => false,
-    }
 }
 
 struct ObservedDuty {
@@ -4944,11 +4913,9 @@ impl BlockProducer for BnManager {
             builder_boost_factor: Some(builder_config.builder_boost_factor),
             ..checks_from_duty(slot, duty)
         });
-        let first_round = self.first_round_floor("produce_block_v4", checks.as_ref()).await;
         let select = produce_best_select(checks, self.fee_recipient_policy);
-        self.with_op_timeout(
-            "produce_block_v4",
-            outer_produce_timeout(budget, deadline),
+        let round = async {
+            let first_round = self.first_round_floor("produce_block_v4", checks.as_ref()).await;
             self.query_failover(
                 "produce_block_v4",
                 BnRole::Proposal,
@@ -4957,9 +4924,11 @@ impl BlockProducer for BnManager {
                 &select,
                 first_round,
                 |c| Box::pin(c.produce_block_v4(slot, randao_reveal, graffiti, builder_config)),
-            ),
-        )
-        .await
+            )
+            .await
+        };
+        self.with_op_timeout("produce_block_v4", outer_produce_timeout(budget, deadline), round)
+            .await
     }
 
     // -- Submissions: broadcast or query_first via submit() helper --
@@ -6053,16 +6022,25 @@ mod tests {
         block_value(left) > block_value(right)
     }
 
+    /// Ranks by the raw value only: no parent class, no fee class, no boost.
+    fn value_rank(wei: u128) -> RankKey {
+        RankKey { parent: 0, fee_preferred: false, boosted: BoostedRank::Scaled(wei) }
+    }
+
+    fn block_value_rank(block: &ProduceBlockResponse) -> RankKey {
+        value_rank(block_value(block))
+    }
+
     fn testing_select(
         accept: impl Fn(&ProduceBlockResponse) -> bool + Send + Sync + 'static,
         in_hand: impl Fn(&ProduceBlockResponse) -> bool + Send + Sync + 'static,
-        pick_best: impl Fn(&ProduceBlockResponse, &ProduceBlockResponse) -> bool + Send + Sync + 'static,
+        rank: impl Fn(&ProduceBlockResponse) -> RankKey + Send + Sync + 'static,
         on_reject: impl Fn(usize, &str, &ProduceBlockResponse) + Send + Sync + 'static,
         allow_fallback: bool,
     ) -> BestSelect<ProduceBlockResponse> {
         let accept: Pred<ProduceBlockResponse> = Arc::new(accept);
         BestSelect {
-            pick_best: Arc::new(pick_best),
+            rank: Arc::new(rank),
             fallback_accept: Arc::clone(&accept),
             accept,
             in_hand: Arc::new(in_hand),
@@ -6553,7 +6531,7 @@ mod tests {
                         }
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await
             .expect("BN-A's block");
@@ -6598,7 +6576,7 @@ mod tests {
                         }
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await
             .expect("block at 2s");
@@ -6630,7 +6608,7 @@ mod tests {
                         }
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await
             .expect("higher block");
@@ -6660,7 +6638,7 @@ mod tests {
                         }
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await
             .expect("slow higher block");
@@ -6685,7 +6663,7 @@ mod tests {
                         Ok(block_with_value("2000"))
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await
             .expect("single block");
@@ -6716,7 +6694,7 @@ mod tests {
                         }
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await
             .expect("unsynced block");
@@ -6742,7 +6720,7 @@ mod tests {
                         Ok(block_with_value("7000"))
                     })
                 },
-                higher_block_value,
+                block_value_rank,
             )
             .await;
         assert!(result.is_err(), "fallback past the backstop must not return a block: {result:?}");
@@ -6750,7 +6728,7 @@ mod tests {
     }
 
     fn fallback_on() -> BestSelect<ProduceBlockResponse> {
-        testing_select(|_| true, |_| true, higher_block_value, |_, _, _| {}, true)
+        testing_select(|_| true, |_| true, block_value_rank, |_, _, _| {}, true)
     }
 
     async fn two_bn_pool() -> BnManager {
@@ -7647,7 +7625,7 @@ mod tests {
                 testing_select(
                     move |block| passes_sign(block, &checks),
                     move |block| passes_sign(block, &checks),
-                    higher_block_value,
+                    block_value_rank,
                     |_, _, _| {},
                     false,
                 ),
@@ -7716,7 +7694,7 @@ mod tests {
                 testing_select(
                     move |block| passes_sign(block, &checks),
                     move |block| passes_sign(block, &checks),
-                    higher_block_value,
+                    block_value_rank,
                     |_, _, _| {},
                     false,
                 ),
@@ -7784,7 +7762,7 @@ mod tests {
                         }
                     })
                 },
-                testing_select(|_| true, |_| true, higher_block_value, |_, _, _| {}, true),
+                testing_select(|_| true, |_| true, block_value_rank, |_, _, _| {}, true),
             )
             .await
             .expect("small-lag proposal block");
@@ -7827,7 +7805,7 @@ mod tests {
                         }
                     })
                 },
-                testing_select(|_| true, |_| true, higher_block_value, |_, _, _| {}, false),
+                testing_select(|_| true, |_| true, block_value_rank, |_, _, _| {}, false),
             )
             .await;
         assert!(result.is_err(), "fallback without a parent must not return a block: {result:?}");
@@ -8167,9 +8145,7 @@ mod tests {
         };
         let primary_block = duty_response("1", 1, 7, primary, Some([0x22; 20]));
         let reorg_block = duty_response("9000", 1, 7, reorg, Some(fee));
-        let rank = |left: &ProduceBlockResponse, right: &ProduceBlockResponse| {
-            candidate_ranks_above(left, right, Some(&checks))
-        };
+        let rank = |block: &ProduceBlockResponse| candidate_rank(block, Some(&checks));
         for (first, second) in [(&primary_block, &reorg_block), (&reorg_block, &primary_block)] {
             let ranked = sort_by_pick(vec![(0, first.clone()), (1, second.clone())], &rank);
             assert_eq!(
@@ -8450,7 +8426,7 @@ mod tests {
 
     fn first_ok_select<T>() -> BestSelect<T> {
         BestSelect {
-            pick_best: Arc::new(|_, _| false),
+            rank: Arc::new(|_| value_rank(0)),
             accept: Arc::new(|_| true),
             in_hand: Arc::new(|_| true),
             fallback_accept: Arc::new(|_| true),
@@ -8464,7 +8440,7 @@ mod tests {
     /// `0` is rejected, an odd value is held, and an even value is in hand.
     fn parity_select() -> BestSelect<u32> {
         BestSelect {
-            pick_best: Arc::new(|left, right| left > right),
+            rank: Arc::new(|value| value_rank(u128::from(*value))),
             accept: Arc::new(|value| *value != 0),
             in_hand: Arc::new(|value| value % 2 == 0),
             fallback_accept: Arc::new(|_| true),
@@ -8632,8 +8608,7 @@ mod tests {
             (3, duty_response("7000", 1, 7, parent, Some(fee))),
         ];
         DUTY_DECODES.with(|slot| slot.set(0));
-        let ranked =
-            sort_by_pick(items, &|left, right| candidate_ranks_above(left, right, Some(&checks)));
+        let ranked = sort_by_pick(items, &|block| candidate_rank(block, Some(&checks)));
         let decodes = DUTY_DECODES.with(|slot| slot.get());
         assert_eq!(decodes, ranked.len() as u64, "each candidate is decoded once, got {decodes}");
         let values: Vec<_> =
@@ -8648,6 +8623,20 @@ mod tests {
             ],
             "primary fee match, then the primary penalty, then the re-org: {values:?}"
         );
+    }
+
+    #[test]
+    fn sort_by_pick_ranks_each_candidate_once() {
+        let values = [3u32, 9, 1, 9, 4, 0, 7, 4];
+        let items: Vec<(usize, u32)> = values.iter().copied().enumerate().collect();
+        let calls = std::cell::Cell::new(0usize);
+        let ranked = sort_by_pick(items, &|value: &u32| {
+            calls.set(calls.get() + 1);
+            value_rank(u128::from(*value))
+        });
+        assert_eq!(calls.get(), values.len(), "one rank key per candidate");
+        let order: Vec<usize> = ranked.iter().map(|(index, _)| *index).collect();
+        assert_eq!(order, vec![1, 3, 6, 4, 7, 0, 2, 5], "higher first, ties keep the lower index");
     }
 
     fn duty_without_parent() -> BlockDutyChecks {
@@ -9444,7 +9433,7 @@ mod tests {
                 testing_select(
                     move |block| passes_sign(block, &checks),
                     move |block| passes_sign(block, &checks),
-                    higher_block_value,
+                    block_value_rank,
                     move |index, endpoint, block| {
                         log_produce_rejection(
                             index,
@@ -13681,7 +13670,7 @@ mod tests {
             }) as BoxFut<'static, u32>
         };
         let select = BestSelect {
-            pick_best: Arc::new(|_: &u32, _: &u32| true),
+            rank: Arc::new(|_: &u32| value_rank(0)),
             accept: Arc::new(|_: &u32| true),
             fallback_accept: Arc::new(|_: &u32| false),
             in_hand: Arc::new(|_: &u32| false),

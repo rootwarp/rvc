@@ -356,6 +356,20 @@ The items below give the correct text for parts of the v0.9.0 release notes that
 
    Since #770, `BnManager` applies the shape of the duty when it collects the pre-Gloas candidates. A candidate of the wrong shape is dropped there, before the candidate walk. It increments `rvc_bn_produce_candidates_rejected_total{reason="shape"}`, not `rvc_block_shape_rejections_total`. When every candidate is dropped, the error gives the reason for each beacon node, not the shape. Under builder-only it is `builder-only mode: builder block production failed: beacon error: produce_block_v3: all candidates rejected: bn 0 shape`. `rvc_block_shape_rejections_total` counts only a candidate that reaches the check before signing with the wrong shape.
 
+17. **#805: the re-org parent when every selected node has answered.** Section: "Block production: a block may build on the parent of the previous slot". This v0.9.0 text is not exact:
+
+   > If every selected beacon node has already answered, that re-org parent is returned then, before the soft deadline, because waiting cannot bring a better block.
+
+   When every selected node has answered, the first round ends then, before the soft deadline. The re-org-parent block is held, and it does not count as a usable block of that round. When the expected parent is known, rvc then asks the fallback nodes for a block on the primary parent: untried proposal nodes that are small lag or better, healthy, not optimistic, and execution online. That search ends 50 ms before the backstop (the budget plus 250 ms), or at the first block on the primary parent with the expected fee recipient. A primary-parent block from a fallback node ranks above the held re-org-parent block. If no fallback node gives one, rvc returns the re-org parent. `produce_block_v4` also asks the fallback nodes after it holds a re-org-parent block.
+
+18. **#805: the first round of a duty when the parent is unknown.** Section: "Block production: a slow beacon node no longer drops a block already in hand". The v0.9.0 text says:
+
+   > When the parent is unknown, that wider set is not used: a large-lag, optimistic, or execution-offline node is not asked for the block.
+
+   Before this change, the round also skipped a healthy small-lag node when a node of a better tier failed the filter. For example, a synced node that is optimistic or not healthy made the round ask nobody, and the proposal failed with `NoEligibleBn`. Now, when the filter of the usual tier selection leaves nobody and the parent is unknown, the round asks each admitted proposal node outside that selection that passes the same filter: small lag or better, healthy, not optimistic, and execution online. A healthy node whose sync status is not read yet also passes. Large-lag, optimistic, and execution-offline nodes are still not asked. With an unknown parent there is no fallback round, so this round is the only chance for the proposal.
+
+   The wait for the sync-status and health locks before that round is now inside the block-production timeout, for `produce_block_v3` and `produce_block_v4`. Before, a task that held a lock could keep the call open past the budget plus 250 ms.
+
 ## W4.4 migration: changes and steps for operators
 
 These changes can stop a start, refuse a command, or change a log line or a metric that a script reads. Each item names the section above that describes it. The code of items 1 to 7 is already in v0.9.0. Their sections are under "Shipped in v0.9.0 without a release note".
