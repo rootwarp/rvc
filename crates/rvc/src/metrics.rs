@@ -43,7 +43,7 @@ pub static RVC_ORCHESTRATOR_ACTIVE_ATTESTATIONS: LazyLock<Gauge> = LazyLock::new
 });
 
 /// Counter for aggregation operations.
-/// Labels: status (success, failed, skipped)
+/// Labels: status (success, failed)
 pub static RVC_AGGREGATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     define_int_counter_vec(
         "rvc_aggregations_total",

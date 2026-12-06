@@ -2894,6 +2894,62 @@ mod tests {
         assert!(err.to_string().contains("96"), "{err}");
     }
 
+    /// The request check does not read the selection proof, so only the island encode in
+    /// `sign_and_wrap_gloas` stops a 95-byte one. The duty gets no signer call and counts as
+    /// failed. The same call with a 96-byte proof signs once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn gloas_wrap_with_a_short_selection_proof_is_not_signed() {
+        let fork = AggregateSignFork::AtGloas;
+        let pk = SecretKey::generate().public_key();
+        let pk_bytes = pk.to_bytes();
+        let rec = Arc::new(RecordingSigner::new());
+        let beacon = Arc::new(MockBeaconNodeClient::new());
+        let service = AggregationService::for_test(
+            rec.clone(),
+            beacon.clone(),
+            Arc::new(DutyTracker::new(beacon, vec!["1".to_string()])),
+            Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk.clone())]))),
+            fork.config(),
+            enabled_store(pk_bytes),
+        );
+        let permits = Phase2SignerPermits::new(1);
+        let fence = beacon::DutyFence::open();
+        let wrap = |selection_proof: Vec<u8>| {
+            let message = ElectraAggregateAndProof {
+                aggregator_index: 1,
+                aggregate: matching_electra_body(fork.slot()),
+                selection_proof,
+            };
+            service.sign_and_wrap_gloas(
+                fork.slot(),
+                "1",
+                &pk,
+                message,
+                tracing::Span::none(),
+                &fence,
+                &permits,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+        };
+
+        let logs = Arc::new(Mutex::new(String::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(MismatchLog { buf: Arc::clone(&logs) });
+        let failed_before = crate::test_metrics::agg_failed();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let short = wrap(vec![0xcd; 95]).await;
+        drop(guard);
+        let failed = crate::test_metrics::agg_failed() - failed_before;
+        assert!(short.is_none(), "a 95-byte selection proof must not give a signed aggregate");
+        assert_eq!(rec.calls(), Vec::<&str>::new(), "a 95-byte selection proof must not sign");
+        assert_eq!(failed, 1, "the encode reject must add 1 to the failed mirror");
+        let text = logs.lock().expect("gloas wrap log").clone();
+        assert!(text.contains("stage=encode"), "the island encode must reject; log={text}");
+
+        assert!(wrap(vec![0xcd; 96]).await.is_some(), "a 96-byte selection proof is signed");
+        assert_eq!(rec.calls(), vec!["sign_aggregate_and_proof_root"]);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_mismatched_aggregate_is_not_signed() {
         let electra_epoch = 50u64;
@@ -3383,6 +3439,65 @@ mod tests {
             "data_index",
         )
         .await;
+    }
+
+    /// `[0x00, 0x01]` has a bit length of 8, the committee length, but no participant bit.
+    /// Only the participant check rejects it, on each fork.
+    #[tokio::test(flavor = "current_thread")]
+    async fn aggregation_bits_without_a_participant_are_not_signed() {
+        for fork in AggregateSignFork::ALL {
+            expect_mismatch(
+                &format!("{fork:?}"),
+                SignCase {
+                    epoch: fork.epoch(),
+                    committee_index: "0",
+                    committee_length: "8",
+                    aggregate: fork.matching_aggregate(vec![0x00, 0x01]),
+                    config: fork.config(),
+                    selection_proof: None,
+                },
+                "attester_bits",
+            )
+            .await;
+        }
+    }
+
+    /// A duty `committee_length` of 0 fails the request check on each fork, and 2049 fails it
+    /// on each Electra-wire fork, Gloas included. Each body otherwise matches the request.
+    /// Two range checks and the participant check cover 0 today, so these rows document the
+    /// bound more than they guard one check.
+    #[test]
+    fn committee_length_outside_1_to_2048_fails_the_request_check() {
+        let max = MAX_VALIDATORS_PER_COMMITTEE as usize;
+        for fork in AggregateSignFork::ALL {
+            let slot = fork.slot();
+            let fork_name = ForkName::from_epoch(fork.epoch(), &fork.config().fork_schedule);
+            let root = request_shaped_data(slot).tree_hash_root();
+            let check = |bits: Vec<u8>, committee_length: u64| {
+                super::aggregate_matches(
+                    &fork.matching_aggregate(bits),
+                    slot,
+                    root,
+                    0,
+                    committee_length,
+                    fork_name,
+                )
+            };
+            assert_eq!(check(bitlist(1), 1), Ok(()), "{fork:?}: a committee of 1 matches");
+            assert_eq!(
+                check(vec![0x01], 0),
+                Err(super::AggregateMismatch::AttesterBits),
+                "{fork:?}: committee_length 0"
+            );
+            assert_eq!(check(bitlist(max), 2048), Ok(()), "{fork:?}: a committee of 2048");
+            if fork != AggregateSignFork::PreElectra {
+                assert_eq!(
+                    check(bitlist(max + 1), 2049),
+                    Err(super::AggregateMismatch::AttesterBits),
+                    "{fork:?}: committee_length 2049"
+                );
+            }
+        }
     }
 
     /// The final Electra sign's permit wait expires. That counts as failed,
@@ -4312,6 +4427,28 @@ mod tests {
             }
         }
 
+        /// A body of this fork that matches the request of a committee-0 duty, with
+        /// `aggregation_bits` in place of its own.
+        fn matching_aggregate(self, aggregation_bits: Vec<u8>) -> VersionedAggregateAttestation {
+            let slot = self.slot();
+            let electra = || {
+                let mut body = matching_electra_body(slot);
+                body.aggregation_bits = aggregation_bits.clone();
+                body
+            };
+            match self {
+                Self::PreElectra => {
+                    let mut body = pre_electra_attestation(slot);
+                    body.data = request_shaped_data(slot);
+                    body.aggregation_bits = aggregation_bits.clone();
+                    VersionedAggregateAttestation::PreElectra(body)
+                }
+                Self::AtElectra => VersionedAggregateAttestation::Electra(electra()),
+                Self::AtFulu => VersionedAggregateAttestation::Fulu(electra()),
+                Self::AtGloas => VersionedAggregateAttestation::Gloas(electra()),
+            }
+        }
+
         /// The signer method of the aggregate and proof on this fork.
         fn signer_method(self) -> &'static str {
             match self {
@@ -4552,6 +4689,65 @@ mod tests {
             got, want,
             "on each fork, a key disabled during the permit wait must get no signer call and \
              no signed aggregate, and the skip must add 1 to the failed mirror"
+        );
+    }
+
+    /// How long an aggregate sign waits for the only phase-2 permit before its deadline.
+    const PERMIT_WAIT: Duration = Duration::from_millis(40);
+
+    /// One aggregate sign on `fork` that waits for the only phase-2 permit until its sign
+    /// deadline passes. The paused clock moves to that deadline.
+    async fn expire_the_permit_wait(fork: AggregateSignFork) -> PermitWaitSign {
+        let permits = Phase2SignerPermits::new(1);
+        let held = permits
+            .acquire_until(tokio::time::Instant::now() + Duration::from_secs(30))
+            .await
+            .expect("the test holds the only permit");
+        let pk = SecretKey::generate().public_key();
+        let pk_bytes = pk.to_bytes();
+        let rec = Arc::new(RecordingSigner::new());
+        let beacon = Arc::new(MockBeaconNodeClient::new());
+        let service = AggregationService::for_test(
+            rec.clone(),
+            beacon.clone(),
+            Arc::new(DutyTracker::new(beacon, vec!["1".to_string()])),
+            Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk.clone())]))),
+            fork.config(),
+            enabled_store(pk_bytes),
+        );
+        let failed_before = crate::test_metrics::agg_failed();
+        let sign_deadline = tokio::time::Instant::now() + PERMIT_WAIT;
+        let sign = sign_one_aggregate(&service, fork, &pk, &permits, sign_deadline);
+        tokio::pin!(sign);
+        tokio::select! {
+            biased;
+            _ = &mut sign => panic!("{fork:?}: the sign finished while the only permit is held"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(PERMIT_WAIT).await;
+        let signed = (&mut sign).await;
+        drop(held);
+        PermitWaitSign {
+            signed,
+            calls: rec.calls(),
+            failed: crate::test_metrics::agg_failed() - failed_before,
+        }
+    }
+
+    /// The final aggregate sign's permit wait expires (Decision 34). On each fork the duty
+    /// gets no signer call and no signed aggregate, and it counts as one failed aggregation.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn expired_final_sign_permit_wait_counts_as_failed_on_each_fork() {
+        let mut got = Vec::new();
+        for fork in AggregateSignFork::ALL {
+            got.push((fork, expire_the_permit_wait(fork).await));
+        }
+        let want = AggregateSignFork::ALL
+            .map(|fork| (fork, PermitWaitSign { signed: false, calls: Vec::new(), failed: 1 }));
+        assert_eq!(
+            got, want,
+            "on each fork, an expired final-sign permit wait must get no signer call and no \
+             signed aggregate, and it must add 1 to the failed mirror"
         );
     }
 }

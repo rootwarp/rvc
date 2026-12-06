@@ -678,6 +678,10 @@ With a gRPC remote signer, rvc could not get an attestation selection proof, so 
 
 **On Electra and Fulu, rvc still makes no aggregates with a gRPC remote signer.** It cannot sign the aggregate itself over gRPC yet (#762).
 
+- This applies to each key that the gRPC remote signer (`--grpc-signer-url`) holds. The rvc signer refuses the Electra aggregate-and-proof before it sends a request, because the legacy `SignAggregateAndProof` call has no `committee_bits`.
+- When such a key is selected as an aggregator, rvc logs the warning `Failed to sign Electra aggregate and proof`. It adds 1 to `rvc_signer_rejections_total{reason="unsupported_type",sign_type="aggregate_and_proof",version="electra"}` (`version="fulu"` on Fulu) and 1 to `rvc_aggregations_total{status="failed"}`. Its attestations are not affected.
+- To aggregate on Electra and Fulu, use a local keystore key. A Web3Signer key is not an alternative: rvc does not sign a selection proof or an Electra aggregate with a Web3Signer key. Before Electra, rvc signs aggregates over gRPC with `SignAggregateAndProof`. From Gloas, rvc signs aggregates over gRPC with `SignRoot`, from the aggregate root that rvc calculates (#763).
+
 **Operators:** update `rvc-signer` before `rvc`. In a DVT cluster, update all nodes. With an old `rvc-signer`, the error tells you to update it. Other duties continue.
 
 ## Slashing protection: look for old attestations with a source epoch above the target epoch
