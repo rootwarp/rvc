@@ -564,6 +564,9 @@ pub struct BnManager {
     /// Arms [`Self::after_selection`] for one node selection.
     #[cfg(test)]
     regrant_after_selection: AtomicBool,
+    /// Arms [`Self::between_fence_samples`] for one duty fence.
+    #[cfg(test)]
+    revoke_between_fence_samples: AtomicBool,
     /// Counts broadcast attempts that answered `Ok` and passed the
     /// per-attempt admission check.
     #[cfg(test)]
@@ -919,6 +922,8 @@ impl BnManager {
             subscription_gauge: Arc::default(),
             #[cfg(test)]
             regrant_after_selection: AtomicBool::new(false),
+            #[cfg(test)]
+            revoke_between_fence_samples: AtomicBool::new(false),
             #[cfg(test)]
             attempts_past_fence: Arc::new(tokio::sync::watch::Sender::new(0)),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1374,7 +1379,19 @@ impl BnManager {
         // is `NoAdmittedNode` rather than a fence whose `seen` is already the
         // post-revoke generation (`holds` would stay true).
         let seen = self.revocation_generation.load(Ordering::Acquire);
-        duty_fence_from_samples(seen, self.any_admitted(), Arc::clone(&self.revocation_generation))
+        #[cfg(test)]
+        self.between_fence_samples();
+        let any_admitted = self.any_admitted();
+        duty_fence_from_samples(seen, any_admitted, Arc::clone(&self.revocation_generation))
+    }
+
+    /// Test hook between the two reads of [`Self::duty_fence_now`]. When a
+    /// test arms it, it revokes node 0 one time.
+    #[cfg(test)]
+    fn between_fence_samples(&self) {
+        if self.revoke_between_fence_samples.swap(false, Ordering::SeqCst) {
+            self.revoke_admission(0);
+        }
     }
 
     fn ensure_duty_admission(&self) -> Result<(), BeaconError> {
@@ -15912,6 +15929,72 @@ mod tests {
                 matches!(outcome, Err(BeaconError::RevokedInFlight)),
                 "The call must return RevokedInFlight (broadcast {broadcast}): {outcome:?}"
             );
+        }
+    }
+
+    /// #751 (Harper R3 S7, mutant N05): a node can be revoked after the role
+    /// selection and before its attempt is built. The attempt filter must
+    /// then drop that node, so the node gets no request. The per-attempt
+    /// check after the send cannot undo a request that already went out.
+    #[tokio::test]
+    async fn a_node_revoked_after_its_selection_gets_no_request() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let node = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/node/syncing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SYNCED_SAMPLE))
+            .mount(&node)
+            .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![node.uri()]))
+            .expect("The manager must start.");
+        let selected = manager.role_matching_indices(BnRole::Attestation);
+        assert_eq!(selected, [0], "The admitted node must be selected.");
+        manager.testing_revoke_admission(0);
+
+        let op = |client: &BeaconClient| -> BoxFut<'static, ()> {
+            let client = client.clone();
+            Box::pin(async move { client.get_node_syncing().await.map(drop) })
+        };
+        let attempts = manager.fan_attempts_at(selected, &op);
+        let built = attempts.len();
+        for attempt in attempts {
+            let _ = attempt.fut.await;
+        }
+
+        let requests = node.received_requests().await.expect("The node must record its requests.");
+        assert_eq!(requests.len(), 0, "A node revoked after its selection must get no request.");
+        assert_eq!(built, 0, "No attempt may be built for a revoked node.");
+    }
+
+    /// #751 (Harper R3 N09): `duty_fence_now` loads the revocation
+    /// generation before it reads the admitted bits. A test hook between the
+    /// two reads revokes node 0. The fence must then not hold, or the call
+    /// must return `NoAdmittedNode` when node 0 was the last admitted node.
+    /// With the two reads in the other order, the fence takes the
+    /// generation after the revocation and holds.
+    #[test]
+    fn duty_fence_now_reads_the_generation_before_the_admitted_bits() {
+        for nodes in [1usize, 2] {
+            let urls = (0..nodes).map(|port| format!("http://127.0.0.1:{}", 1 + port)).collect();
+            let manager = BnManager::new(BnManagerConfig::new(urls)).expect("manager");
+            manager.revoke_between_fence_samples.store(true, Ordering::SeqCst);
+
+            let fence = BeaconNodeClient::duty_fence(&manager);
+
+            let hooked = !manager.revoke_between_fence_samples.load(Ordering::SeqCst);
+            assert!(hooked, "The hook must revoke node 0 ({nodes} nodes).");
+            match fence {
+                Err(BeaconError::NoAdmittedNode) => {
+                    assert_eq!(nodes, 1, "Node 1 is still admitted, so a fence is due.")
+                }
+                Ok(fence) => {
+                    assert_eq!(nodes, 2, "With no admitted node, no fence may be returned.");
+                    assert!(!fence.holds(), "A fence taken across a revocation must not hold.");
+                }
+                Err(other) => panic!("unexpected duty fence error ({nodes} nodes): {other:?}"),
+            }
         }
     }
 }

@@ -22,6 +22,8 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# `MockBeaconNodeClient` for the admission bridge tests in `traits.rs`.
+bn-manager = { workspace = true, features = ["test-utils"] }
 parking_lot.workspace = true
 serde_json.workspace = true
 # `always_enabled` and `require_beacon_admission_scope` for admission tests.
