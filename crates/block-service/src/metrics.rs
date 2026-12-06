@@ -39,16 +39,30 @@ pub static RVC_BLOB_SIDECARS_PUBLISHED_TOTAL: LazyLock<IntCounterVec> = LazyLock
 
 /// Produced blocks skipped because the selection mode does not allow that shape.
 ///
-/// Labels are the mode (`builder-only`, `execution-only`, `max-profit`,
-/// `builder-always`) and the shape (`unblinded`, `blinded`, `self-build`,
-/// `external-bid`). One increment per rejected candidate, before signing.
+/// `mode` is the mode the proposal used (`builder-only`, `execution-only`,
+/// `max-profit`, `builder-always`). `configured_mode` is the validator's mode.
+/// They differ when a tripped breaker or `builder_proposals = false` makes
+/// max-profit or builder-always execution-only. `shape` is `unblinded`,
+/// `blinded`, `self-build`, or `external-bid`. One increment per rejected
+/// candidate, before signing.
 pub static RVC_BLOCK_SHAPE_REJECTIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     define_int_counter_vec(
         "rvc_block_shape_rejections_total",
         "Produced blocks rejected because the selection mode does not allow that shape",
-        &["mode", "shape"],
+        &["mode", "configured_mode", "shape"],
     )
 });
+
+/// `(mode, configured_mode)` pairs a proposal can use. Each mode as itself,
+/// and max-profit or builder-always made execution-only.
+const SHAPE_REJECTION_MODES: [(&str, &str); 6] = [
+    ("builder-only", "builder-only"),
+    ("execution-only", "execution-only"),
+    ("max-profit", "max-profit"),
+    ("builder-always", "builder-always"),
+    ("execution-only", "max-profit"),
+    ("execution-only", "builder-always"),
+];
 
 /// Blocks signed even though the readable fee recipient did not match.
 ///
@@ -70,9 +84,9 @@ pub fn init() {
     LazyLock::force(&RVC_BLOB_SIDECARS_PUBLISHED_TOTAL);
     LazyLock::force(&RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL);
     LazyLock::force(&RVC_BLOCK_SHAPE_REJECTIONS_TOTAL);
-    for mode in ["builder-only", "execution-only", "max-profit", "builder-always"] {
+    for (mode, configured) in SHAPE_REJECTION_MODES {
         for shape in ["unblinded", "blinded", "self-build", "external-bid"] {
-            let _ = RVC_BLOCK_SHAPE_REJECTIONS_TOTAL.with_label_values(&[mode, shape]);
+            let _ = RVC_BLOCK_SHAPE_REJECTIONS_TOTAL.with_label_values(&[mode, configured, shape]);
         }
     }
 }
@@ -128,23 +142,33 @@ mod tests {
             .iter()
             .find(|m| m.name() == "rvc_block_shape_rejections_total")
             .expect("rvc_block_shape_rejections_total must be gatherable after init");
-        let mut pairs = BTreeSet::new();
+        let mut children = BTreeSet::new();
         for metric in family.get_metric() {
-            let mut mode = None;
-            let mut shape = None;
-            for label in metric.get_label() {
-                if label.name() == "mode" {
-                    mode = Some(label.value());
-                } else if label.name() == "shape" {
-                    shape = Some(label.value());
-                }
-            }
-            pairs.insert((mode.expect("mode label"), shape.expect("shape label")));
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.name() == name)
+                    .map(|label| label.value())
+                    .unwrap_or_else(|| panic!("{name} label"))
+            };
+            children.insert((label("mode"), label("configured_mode"), label("shape")));
         }
-        assert_eq!(pairs.len(), 16, "{pairs:?}");
-        assert!(pairs.contains(&("builder-only", "unblinded")), "{pairs:?}");
-        assert!(pairs.contains(&("execution-only", "external-bid")), "{pairs:?}");
-        assert!(pairs.contains(&("max-profit", "self-build")), "{pairs:?}");
-        assert!(pairs.contains(&("builder-always", "blinded")), "{pairs:?}");
+        assert_eq!(children.len(), 24, "{children:?}");
+        assert!(children.contains(&("builder-only", "builder-only", "unblinded")), "{children:?}");
+        assert!(
+            children.contains(&("execution-only", "execution-only", "external-bid")),
+            "{children:?}"
+        );
+        assert!(children.contains(&("max-profit", "max-profit", "self-build")), "{children:?}");
+        assert!(
+            children.contains(&("builder-always", "builder-always", "blinded")),
+            "{children:?}"
+        );
+        assert!(children.contains(&("execution-only", "max-profit", "blinded")), "{children:?}");
+        assert!(
+            children.contains(&("execution-only", "builder-always", "external-bid")),
+            "{children:?}"
+        );
     }
 }

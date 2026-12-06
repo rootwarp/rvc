@@ -14,10 +14,9 @@ pub const GLOAS_SELF_BUILD_BUILDER_INDEX: u64 = u64::MAX;
 /// [`Self::Any`] is the unconstrained value. Production sets the variant from
 /// the selection mode. A forgotten constraint must not be implied by a
 /// missing field: callers set it on the duty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeConstraint {
     /// A local block and a builder block are both acceptable.
-    #[default]
     Any,
     /// Pre-Gloas blinded block, or a Gloas external bid.
     BlindedOnly,

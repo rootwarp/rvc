@@ -113,7 +113,8 @@
 //! labels. Dashboards that watch signed fee mismatches should bind this name.
 //! #647 adds `rvc_block_shape_rejections_total` (family delta +1): one
 //! increment when a produced block is rejected because the selection mode
-//! does not allow that shape. Labels are `mode` and `shape`. A Gloas response
+//! does not allow that shape. Labels are `mode` and `shape`; #772 adds
+//! `configured_mode` (family delta 0). A Gloas response
 //! flagged blinded is not counted. Dashboards that watch mode mismatches
 //! should bind this name.
 //! #705 adds `rvc_doppelganger_detection_latch` (family delta +1): 0 when the
@@ -217,7 +218,7 @@ const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_attestations_total",
     "rvc_attesting_enabled",
     "rvc_blob_sidecars_published_total", // operator-facing: pre-Gloas JSON or SSZ SignedBlockContents publishes (RR-1.2)
-    "rvc_block_shape_rejections_total", // operator-facing: produced blocks rejected by selection mode; labels mode, shape (#647)
+    "rvc_block_shape_rejections_total", // operator-facing: produced blocks rejected by selection mode; labels mode, configured_mode, shape (#647, #772)
     "rvc_bn_admitted", // operator-facing: 1 while the beacon node may serve duties (#707)
     "rvc_bn_best_of_drain_health_skipped_total", // operator-facing: best-of drain health samples not recorded; broadcast skips stay on the broadcast counter (#719)
     "rvc_bn_broadcast_drain_health_skipped_total", // operator-facing: success skipped at the cap, or any sample when the recorder queue is full; the publish still runs (#639)

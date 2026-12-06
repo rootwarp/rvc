@@ -28,7 +28,7 @@ use crate::traits::{
 };
 use crate::types::{BlockSelectionMode, CandidateShape, ProposalDeadlines};
 use crate::validation::{
-    check_mode_shape, constraint_for_mode, BlockResponseValidator, ExpectedParents,
+    check_mode_shape, constraint_for_mode, BlockResponseValidator, ExpectedParents, SelectionModes,
 };
 use crate::BlockServiceError;
 
@@ -472,6 +472,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             );
             effective_mode = BlockSelectionMode::ExecutionOnly;
         }
+        let modes = SelectionModes { configured: mode, effective: effective_mode };
         let shape = constraint_for_mode(effective_mode);
         let boost = match effective_mode {
             BlockSelectionMode::ExecutionOnly => {
@@ -599,7 +600,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 pubkey,
                 validator,
                 fork,
-                effective_mode,
+                modes,
                 &mut payload_deadline,
                 deadlines.publish,
                 &fence,
@@ -625,7 +626,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 pubkey,
                 validator,
                 fork,
-                effective_mode,
+                modes,
                 deadlines.publish,
                 &fence,
                 capture_fence,
@@ -686,7 +687,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         pubkey: &PublicKey,
         validator: Option<&BlockResponseValidator>,
         fork: ForkName,
-        mode: BlockSelectionMode,
+        modes: SelectionModes,
         payload_deadline: &mut PayloadDeadline,
         publish_deadline: Option<tokio::time::Instant>,
         fence: &beacon::DutyFence,
@@ -699,7 +700,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             slot,
             &self.fork_schedule,
         )?;
-        let prepared = self.prepare_v4(response, slot, fork, mode)?;
+        let prepared = self.prepare_v4(response, slot, fork, modes)?;
         let GloasPrepared { block, block_ssz, envelope } = prepared;
         check_response_block(validator, slot, block.slot, block.proposer_index, block.parent_root)?;
         let (header, block_root) = gloas_header_and_root(&block)?;
@@ -774,20 +775,21 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         response: &ProduceBlockResponse,
         slot: Slot,
         fork: ForkName,
-        mode: BlockSelectionMode,
+        modes: SelectionModes,
     ) -> Result<GloasPrepared, BlockServiceError> {
-        let checked = beacon::check_preparable(response, fork, constraint_for_mode(mode));
+        let checked =
+            beacon::check_preparable(response, fork, constraint_for_mode(modes.effective));
         let prepared = match checked {
             Err(PrepareReject::Shape) => {
                 // Builder-only rejects a self-build. Execution-only rejects a builder win.
-                let shape = match mode {
+                let shape = match modes.effective {
                     BlockSelectionMode::BuilderOnly => CandidateShape::SelfBuild,
                     _ => CandidateShape::BuilderWin,
                 };
-                enforce_mode_shape(mode, shape)
+                enforce_mode_shape(modes, shape)
                     .and(Err(BlockServiceError::Parse("shape constraint".to_string())))
             }
-            other => map_prepare_reject(other, slot, mode, response),
+            other => map_prepare_reject(other, slot, modes, response),
         }
         .map_err(|err| {
             warn!(slot, error = %err, "BN block response rejected");
@@ -880,7 +882,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         pubkey: &PublicKey,
         validator: Option<&BlockResponseValidator>,
         fork: ForkName,
-        mode: BlockSelectionMode,
+        modes: SelectionModes,
         publish_deadline: Option<tokio::time::Instant>,
         fence: &beacon::DutyFence,
         capture_fence: &beacon::DutyFence,
@@ -895,7 +897,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         let mut builder_only_error = None;
         for candidate in candidates {
             let response = &candidate.response;
-            match self.prepare_v3(response, slot, validator, fork, mode) {
+            match self.prepare_v3(response, slot, validator, fork, modes) {
                 Ok(prepared) => {
                     record_produced_response(slot, response, fork);
                     debug!(
@@ -1145,7 +1147,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         slot: Slot,
         validator: Option<&BlockResponseValidator>,
         fork: ForkName,
-        mode: BlockSelectionMode,
+        modes: SelectionModes,
     ) -> Result<PreparedProposal, BlockServiceError> {
         reject_blinded_at_gloas(
             response.is_blinded,
@@ -1159,23 +1161,27 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         cross_check_consensus_version(&response.consensus_version, fork)?;
         let shape =
             if response.is_blinded { CandidateShape::Blinded } else { CandidateShape::Unblinded };
-        enforce_mode_shape(mode, shape)?;
+        enforce_mode_shape(modes, shape)?;
         // JSON calls `check_preparable(` before the arm builds the header.
         // SSZ slot-checks inside `prepare_ssz` first, then calls it there.
         if !response.is_ssz {
             map_prepare_reject(
-                beacon::prepare_check::check_preparable(response, fork, constraint_for_mode(mode)),
+                beacon::prepare_check::check_preparable(
+                    response,
+                    fork,
+                    constraint_for_mode(modes.effective),
+                ),
                 slot,
-                mode,
+                modes,
                 response,
             )?;
         }
         let (header, block_root, payload) = if response.is_ssz {
-            prepare_ssz(response, slot, validator, fork, mode)?
+            prepare_ssz(response, slot, validator, fork, modes)?
         } else if response.is_blinded {
-            prepare_blinded(response, slot, validator, fork, mode)?
+            prepare_blinded(response, slot, validator, fork, modes)?
         } else {
-            prepare_full(response, slot, validator, fork, mode)?
+            prepare_full(response, slot, validator, fork, modes)?
         };
         Ok(PreparedProposal {
             header,
@@ -1523,7 +1529,7 @@ fn prepare_ssz(
     slot: Slot,
     validator: Option<&BlockResponseValidator>,
     fork: ForkName,
-    mode: BlockSelectionMode,
+    modes: SelectionModes,
 ) -> Result<(BeaconBlockHeaderFields, Root, PreparedPayload), BlockServiceError> {
     let ssz_bytes = response
         .ssz_bytes
@@ -1542,9 +1548,13 @@ fn prepare_ssz(
     };
     validate_response_block(validator, slot, got_slot, proposer, parent)?;
     let prepared = map_prepare_reject(
-        beacon::prepare_check::check_preparable(response, fork, constraint_for_mode(mode)),
+        beacon::prepare_check::check_preparable(
+            response,
+            fork,
+            constraint_for_mode(modes.effective),
+        ),
         slot,
-        mode,
+        modes,
         response,
     )?;
     header_from_prepared(response, prepared, slot)
@@ -1555,12 +1565,16 @@ fn prepare_full(
     slot: Slot,
     validator: Option<&BlockResponseValidator>,
     fork: ForkName,
-    mode: BlockSelectionMode,
+    modes: SelectionModes,
 ) -> Result<(BeaconBlockHeaderFields, Root, PreparedPayload), BlockServiceError> {
     let prepared = map_prepare_reject(
-        beacon::prepare_check::check_preparable(response, fork, constraint_for_mode(mode)),
+        beacon::prepare_check::check_preparable(
+            response,
+            fork,
+            constraint_for_mode(modes.effective),
+        ),
         slot,
-        mode,
+        modes,
         response,
     )?;
     let block = match &prepared.kind {
@@ -1580,12 +1594,16 @@ fn prepare_blinded(
     slot: Slot,
     validator: Option<&BlockResponseValidator>,
     fork: ForkName,
-    mode: BlockSelectionMode,
+    modes: SelectionModes,
 ) -> Result<(BeaconBlockHeaderFields, Root, PreparedPayload), BlockServiceError> {
     let prepared = map_prepare_reject(
-        beacon::prepare_check::check_preparable(response, fork, constraint_for_mode(mode)),
+        beacon::prepare_check::check_preparable(
+            response,
+            fork,
+            constraint_for_mode(modes.effective),
+        ),
         slot,
-        mode,
+        modes,
         response,
     )?;
     let block = match &prepared.kind {
@@ -1603,7 +1621,7 @@ fn prepare_blinded(
 fn map_prepare_reject(
     result: Result<Arc<beacon::prepare_check::Prepared>, beacon::PrepareReject>,
     slot: Slot,
-    mode: BlockSelectionMode,
+    modes: SelectionModes,
     response: &ProduceBlockResponse,
 ) -> Result<Arc<beacon::prepare_check::Prepared>, BlockServiceError> {
     result.map_err(|err| match err {
@@ -1624,7 +1642,7 @@ fn map_prepare_reject(
             } else {
                 CandidateShape::Unblinded
             };
-            match enforce_mode_shape(mode, shape) {
+            match enforce_mode_shape(modes, shape) {
                 Err(err) => err,
                 Ok(()) => BlockServiceError::Parse(
                     "shape constraint rejected the blinded flag".to_string(),
@@ -1726,30 +1744,32 @@ fn validate_response_block(
 /// The coordinator records a builder miss only for `BuilderOnly` and
 /// `BuilderFailure`. A shape rejection under builder-only stays on that path
 /// and names the shape. Execution-only keeps [`BlockServiceError::ModeShapeMismatch`]
-/// so a blinded response does not trip the breaker.
+/// so a blinded response does not trip the breaker. The metric and the error
+/// name the effective and the configured mode.
 fn enforce_mode_shape(
-    mode: BlockSelectionMode,
+    modes: SelectionModes,
     shape: CandidateShape,
 ) -> Result<(), BlockServiceError> {
-    match check_mode_shape(mode, shape) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            note_shape_rejection(mode, shape);
-            if mode == BlockSelectionMode::BuilderOnly {
-                Err(BlockServiceError::BuilderOnly(format!(
-                    "response shape {shape} contradicts builder-only"
-                )))
-            } else {
-                Err(BlockServiceError::ModeShapeMismatch { mode, shape })
-            }
+    check_mode_shape(modes, shape).map_err(|err| {
+        note_shape_rejection(modes, shape);
+        if modes.effective == BlockSelectionMode::BuilderOnly {
+            BlockServiceError::BuilderOnly(format!(
+                "response shape {shape} contradicts builder-only"
+            ))
+        } else {
+            err
         }
-    }
+    })
 }
 
-fn note_shape_rejection(mode: BlockSelectionMode, shape: CandidateShape) {
+fn note_shape_rejection(modes: SelectionModes, shape: CandidateShape) {
     let inc = || {
         RVC_BLOCK_SHAPE_REJECTIONS_TOTAL
-            .with_label_values(&[&mode.to_string(), &shape.to_string()])
+            .with_label_values(&[
+                &modes.effective.to_string(),
+                &modes.configured.to_string(),
+                &shape.to_string(),
+            ])
             .inc();
     };
     #[cfg(test)]

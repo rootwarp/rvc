@@ -439,6 +439,8 @@ pub(crate) struct MockBeaconClient {
     pub(crate) envelope_publish_calls: Mutex<Vec<CapturedEnvelopePublish>>,
     pub(crate) call_trace: Arc<Mutex<Vec<&'static str>>>,
     pub(crate) refuse_admission: bool,
+    /// Runs inside `duty_fence`, after the fence is built.
+    pub(crate) on_duty_fence: Option<Box<dyn Fn() + Send + Sync>>,
     pub(crate) revocation: Arc<AtomicU64>,
     pub(crate) also_revocation: Option<Arc<AtomicU64>>,
     pub(crate) third_revocation: Option<Arc<AtomicU64>>,
@@ -475,6 +477,7 @@ impl MockBeaconClient {
             envelope_publish_calls: Mutex::new(Vec::new()),
             call_trace: Arc::new(Mutex::new(Vec::new())),
             refuse_admission: false,
+            on_duty_fence: None,
             revocation: Arc::new(AtomicU64::new(0)),
             also_revocation: None,
             third_revocation: None,
@@ -794,6 +797,9 @@ impl BeaconBlockClient for MockBeaconClient {
         }
         if let Some(third) = &self.third_revocation {
             fence = fence.and_fence(beacon::DutyFence::at(0, Arc::clone(third)));
+        }
+        if let Some(hook) = &self.on_duty_fence {
+            hook();
         }
         Ok(fence)
     }

@@ -350,6 +350,12 @@ The items below give the correct text for parts of the v0.9.0 release notes that
 
 15. **#773: the deadline of `query_first`.** Section: "Parent lookup does not treat a mixed beacon-node failure as an empty slot". The v0.9.0 text says that a fast 500 followed by a hung peer is reported as that 500. Before #775, a 500 followed by a deadline that ended before the next node was reported as an operation timeout. Now that 500 stays the result in both cases. If the earlier answers are only 404s, the result is the operation timeout, because the next node was not asked (#775).
 
+16. **#772: a pre-Gloas shape rejection.** Section: "Block production: the selection mode binds the response and the V4 builder list". This v0.9.0 text is not correct for a pre-Gloas slot:
+
+   > A rejected candidate is skipped, and each shape rejection increments `rvc_block_shape_rejections_total`. When a builder-only candidate was the wrong shape, the proposal still returns a builder-only error and names that shape, even if a later candidate fails for another reason.
+
+   Since #770, `BnManager` applies the shape of the duty when it collects the pre-Gloas candidates. A candidate of the wrong shape is dropped there, before the candidate walk. It increments `rvc_bn_produce_candidates_rejected_total{reason="shape"}`, not `rvc_block_shape_rejections_total`. When every candidate is dropped, the error gives the reason for each beacon node, not the shape. Under builder-only it is `builder-only mode: builder block production failed: beacon error: produce_block_v3: all candidates rejected: bn 0 shape`. `rvc_block_shape_rejections_total` counts only a candidate that reaches the check before signing with the wrong shape.
+
 ## W4.4 migration: changes and steps for operators
 
 These changes can stop a start, refuse a command, or change a log line or a metric that a script reads. Each item names the section above that describes it. The code of items 1 to 7 is already in v0.9.0. Their sections are under "Shipped in v0.9.0 without a release note".
@@ -856,3 +862,11 @@ rvc keeps less beacon-node text in its errors and logs (#775).
 - The genesis validators root in "genesis validators root <root> does not match configured root" keeps at most 256 bytes, then `...`.
 - An HTTP error (`Beacon node returned error: <status> - <text>`) keeps at most 1024 bytes of the response text, then `...`. Before this change, it kept at most 16 KiB. rvc still reads at most 16 KiB of an error body, so a 400 answer with per-index failures parses as before. The `warn` line "Attestation submission returned 400" also keeps at most 1024 bytes.
 - A numeric `execution_optimistic` in a header response is a parse error that does not include the number, as a string value already was.
+
+## Metrics: `rvc_block_shape_rejections_total` names the configured and the effective selection mode
+
+`rvc_block_shape_rejections_total` has a new label, `configured_mode` (#772). The `mode` label is unchanged: it is the mode that the proposal used. `configured_mode` is the selection mode of the validator. The two are different when a tripped builder circuit breaker, or `builder_proposals = false` before Gloas, makes `max-profit` or `builder-always` act as `execution-only`. Thus a rejection under a tripped `max-profit` is `{mode="execution-only", configured_mode="max-profit"}`. Before, it was `{mode="execution-only"}`, the same as a validator configured as `execution-only`.
+
+The error of such a rejection names the two modes too: `mode execution-only (configured max-profit) rejects shape blinded`. When the two modes are the same, the text is unchanged: `mode execution-only rejects shape blinded`.
+
+A query that adds the series of each `configured_mode` together, for example `sum by (mode, shape)`, gives the same result as before. A query that does not aggregate, or that matches two vectors on `(mode, shape)`, can now get up to three series for `mode="execution-only"`: one for each `configured_mode` (`execution-only`, `max-profit`, `builder-always`). A vector match on `(mode, shape)` can then fail with "many-to-many matching not allowed". Add `sum by (mode, shape)` to such a query, or select one `configured_mode`.

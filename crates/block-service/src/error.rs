@@ -31,9 +31,16 @@ pub enum BlockServiceError {
     ///
     /// Raised before `sign_block_header`. Builder-only proposals surface this
     /// as [`Self::BuilderOnly`] so the coordinator's builder-miss handling is
-    /// unchanged. The message names `mode` and `shape`.
-    #[error("mode {mode} rejects shape {shape}")]
-    ModeShapeMismatch { mode: BlockSelectionMode, shape: CandidateShape },
+    /// unchanged. `mode` is the mode the proposal used. `configured` is the
+    /// validator's mode. They differ when a tripped breaker or
+    /// `builder_proposals = false` makes max-profit or builder-always
+    /// execution-only. The message names `configured` only when it differs.
+    #[error("{}", mode_shape_message(*.mode, *.configured, *.shape))]
+    ModeShapeMismatch {
+        mode: BlockSelectionMode,
+        configured: BlockSelectionMode,
+        shape: CandidateShape,
+    },
 
     /// Returned when `produce_block_v3` fails **and** the request used a
     /// non-zero `builder_boost_factor` (i.e. the builder relay was attempted).
@@ -95,6 +102,18 @@ fn parent_mismatch_message(
             hex::encode(reorg)
         ),
         None => format!("parent_root mismatch: expected 0x{expected}, got 0x{got}"),
+    }
+}
+
+fn mode_shape_message(
+    mode: BlockSelectionMode,
+    configured: BlockSelectionMode,
+    shape: CandidateShape,
+) -> String {
+    if mode == configured {
+        format!("mode {mode} rejects shape {shape}")
+    } else {
+        format!("mode {mode} (configured {configured}) rejects shape {shape}")
     }
 }
 

@@ -362,6 +362,7 @@ async fn execution_only_rejects_a_blinded_json_block_before_signing() {
             err,
             BlockServiceError::ModeShapeMismatch {
                 mode: BlockSelectionMode::ExecutionOnly,
+                configured: BlockSelectionMode::ExecutionOnly,
                 shape: crate::types::CandidateShape::Blinded,
             }
         ),

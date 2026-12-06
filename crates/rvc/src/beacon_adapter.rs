@@ -12,6 +12,7 @@ use block_service::{
     RankedBlock, WireBody,
 };
 use bn_manager::{BeaconNodeClient, ProduceDuty as BnProduceDuty};
+use eth_types::{SignedBeaconBlock, SignedBlindedBeaconBlock, SignedBlockContentsJson, Slot};
 
 fn bn_duty(duty: ProduceDuty) -> BnProduceDuty {
     BnProduceDuty {
@@ -24,7 +25,6 @@ fn bn_duty(duty: ProduceDuty) -> BnProduceDuty {
         shape: duty.shape,
     }
 }
-use eth_types::{SignedBeaconBlock, SignedBlindedBeaconBlock, SignedBlockContentsJson, Slot};
 
 /// Block client over the main pool, with an optional proposer pool.
 ///

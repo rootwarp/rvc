@@ -331,7 +331,7 @@ async fn test_mode_shape_out_of_order_signs_the_later_matching_parent() {
 }
 
 fn shape_rejections(mode: &str, shape: &str) -> u64 {
-    crate::metrics::RVC_BLOCK_SHAPE_REJECTIONS_TOTAL.with_label_values(&[mode, shape]).get()
+    crate::metrics::RVC_BLOCK_SHAPE_REJECTIONS_TOTAL.with_label_values(&[mode, mode, shape]).get()
 }
 
 /// A lone wrong-slot blinded block stays a slot mismatch.

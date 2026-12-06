@@ -5855,60 +5855,87 @@ async fn step_paused(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
-/// Builder-only: a fast local block does not end the wait. The later blinded
-/// block is the only candidate, even though the local value is higher.
+/// Produce with `duty` while the paused clock steps through the two arrivals
+/// (50ms and 2s) and the 1.5s soft deadline of a 3s budget.
 ///
-/// Budget 3s, so the soft deadline is 1.5s. The local block is released at
-/// 50ms and the blinded block at 1.2s, both before that deadline.
+/// Returns the produce result and the virtual time the round returned at. The
+/// result is read from a blocking thread, so auto-advance stays off while the
+/// 2s response is read, and the clock cannot jump to the hard deadline.
+async fn produce_across_the_soft_deadline(
+    manager: BnManager,
+    duty: ProduceDuty,
+    armed: Vec<std::sync::mpsc::Receiver<()>>,
+) -> (Result<Vec<beacon::RankedBlock>, BeaconError>, Duration) {
+    let started = tokio::time::Instant::now();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let result = manager.produce_block_v3_ranked(1, "0xrandao", None, None, Some(duty)).await;
+        let _ = done_tx.send((result, started.elapsed()));
+    });
+    tokio::task::spawn_blocking(move || {
+        for rx in armed {
+            rx.recv().expect("block response armed on the paused clock");
+        }
+    })
+    .await
+    .expect("arm wait");
+    step_paused(50).await;
+    step_paused(1_450).await;
+    step_paused(500).await;
+    let (result, returned_at) =
+        tokio::task::spawn_blocking(move || done_rx.recv().expect("produce finished"))
+            .await
+            .expect("blocking wait");
+    (result, returned_at)
+}
+
+/// Builder-only: a fast local block does not close the soft window. The
+/// round waits past the 1.5s soft deadline for the blinded block at 2s, even
+/// though the local value is higher.
+///
+/// If the local block closed the window, the round would return at 1.5s
+/// without the blinded block.
 #[tokio::test(flavor = "current_thread")]
 async fn builder_only_local_block_does_not_close_the_soft_window() {
     let parent = "00".repeat(32);
     let (local, local_armed) =
         paused_bn("{}".to_string(), Duration::from_millis(50), "9000", false, parent.clone()).await;
     let (blinded, blinded_armed) =
-        paused_bn("{}".to_string(), Duration::from_millis(1_200), "1000", true, parent).await;
+        paused_bn("{}".to_string(), Duration::from_millis(2_000), "1000", true, parent).await;
     tokio::time::pause();
     let manager = manager_with_block_budget(&[&local, &blinded], Duration::from_secs(3));
-    let started = tokio::time::Instant::now();
     let duty = shape_duty(ShapeConstraint::BlindedOnly, Some([0u8; 32]));
-    let produce = tokio::spawn(async move {
-        manager.produce_block_v3_ranked(1, "0xrandao", None, None, Some(duty)).await
-    });
-    drive_to_soft_deadline(vec![local_armed, blinded_armed]).await;
-    let ranked = produce.await.expect("produce task").expect("ranked blocks");
-    let elapsed = started.elapsed();
+    let (ranked, returned_at) =
+        produce_across_the_soft_deadline(manager, duty, vec![local_armed, blinded_armed]).await;
     assert!(
-        elapsed >= Duration::from_millis(1_400) && elapsed <= Duration::from_millis(1_600),
-        "soft deadline is 1.5s, returned at {elapsed:?}"
+        returned_at >= Duration::from_millis(2_000) && returned_at <= Duration::from_millis(2_100),
+        "the round must return with the 2s blinded block, not at the 1.5s soft deadline: {returned_at:?}"
     );
+    let ranked = ranked.expect("ranked blocks");
     assert_eq!(ranked.len(), 1, "the local block must not be a candidate");
     assert!(ranked[0].response.is_blinded);
     assert_eq!(ranked[0].response.execution_payload_value.as_deref(), Some("1000"));
 }
 
-/// Execution-only: a fast blinded block is a hard reject. The later local
-/// block is the only candidate.
+/// Execution-only: a fast blinded block is a hard reject and does not close
+/// the soft window. The local block at 2s is the only candidate.
 #[tokio::test(flavor = "current_thread")]
 async fn execution_only_blinded_block_is_a_hard_reject() {
     let parent = "00".repeat(32);
     let (blinded, blinded_armed) =
         paused_bn("{}".to_string(), Duration::from_millis(50), "9000", true, parent.clone()).await;
     let (local, local_armed) =
-        paused_bn("{}".to_string(), Duration::from_millis(1_200), "1000", false, parent).await;
+        paused_bn("{}".to_string(), Duration::from_millis(2_000), "1000", false, parent).await;
     tokio::time::pause();
     let manager = manager_with_block_budget(&[&blinded, &local], Duration::from_secs(3));
-    let started = tokio::time::Instant::now();
     let duty = shape_duty(ShapeConstraint::LocalOnly, Some([0u8; 32]));
-    let produce = tokio::spawn(async move {
-        manager.produce_block_v3_ranked(1, "0xrandao", None, None, Some(duty)).await
-    });
-    drive_to_soft_deadline(vec![blinded_armed, local_armed]).await;
-    let ranked = produce.await.expect("produce task").expect("ranked blocks");
-    let elapsed = started.elapsed();
+    let (ranked, returned_at) =
+        produce_across_the_soft_deadline(manager, duty, vec![blinded_armed, local_armed]).await;
     assert!(
-        elapsed >= Duration::from_millis(1_400) && elapsed <= Duration::from_millis(1_600),
-        "soft deadline is 1.5s, returned at {elapsed:?}"
+        returned_at >= Duration::from_millis(2_000) && returned_at <= Duration::from_millis(2_100),
+        "the round must return with the 2s local block, not at the 1.5s soft deadline: {returned_at:?}"
     );
+    let ranked = ranked.expect("ranked blocks");
     assert_eq!(ranked.len(), 1, "the blinded block must not be a candidate");
     assert!(!ranked[0].response.is_blinded);
     assert_eq!(ranked[0].response.execution_payload_value.as_deref(), Some("1000"));

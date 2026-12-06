@@ -132,7 +132,13 @@ fn prepare_v3_rejects_the_same_rows_as_check_preparable() {
         // Each side decodes on its own memo: a shared one would hand the
         // first outcome to the second call.
         let own = ProduceBlockResponse { candidate_memo: beacon::CandidateMemo::arc(), ..block.clone() };
-        let prepared = service.prepare_v3(&own, 1, None, fork, mode);
+        let prepared = service.prepare_v3(
+            &own,
+            1,
+            None,
+            fork,
+            crate::validation::SelectionModes { configured: mode, effective: mode },
+        );
         let direct = beacon::check_preparable(&block, fork, shape);
         assert_eq!(direct.is_ok(), expect_ok, "{name} predicate {direct:?}");
         let err = prepared.as_ref().err().map(|err| err.to_string()).unwrap_or_default();

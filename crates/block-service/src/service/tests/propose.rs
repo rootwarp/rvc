@@ -2078,8 +2078,9 @@ async fn assert_pre_gloas_flag_off_is_local(mode: BlockSelectionMode) {
             err,
             BlockServiceError::ModeShapeMismatch {
                 mode: BlockSelectionMode::ExecutionOnly,
+                configured,
                 shape: crate::CandidateShape::Blinded,
-            }
+            } if configured == mode
         ),
         "{mode}: {err:?}"
     );

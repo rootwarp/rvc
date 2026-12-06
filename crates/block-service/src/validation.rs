@@ -17,16 +17,29 @@ pub(crate) fn constraint_for_mode(mode: BlockSelectionMode) -> ShapeConstraint {
     }
 }
 
-/// Reject a produced shape that the selection mode must not sign.
+/// The validator's configured selection mode and the mode one proposal uses.
+///
+/// `effective` is execution-only when a tripped breaker or
+/// `builder_proposals = false` turns off the builder for max-profit or
+/// builder-always. Otherwise the two are equal. Shape checks use `effective`;
+/// a rejection names both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectionModes {
+    pub(crate) configured: BlockSelectionMode,
+    pub(crate) effective: BlockSelectionMode,
+}
+
+/// Reject a produced shape that the effective selection mode must not sign.
 ///
 /// Builder-only accepts a pre-Gloas blinded block and a Gloas external bid.
 /// Execution-only accepts a pre-Gloas unblinded block and a Gloas self-build
 /// (`builder_index == BUILDER_INDEX_SELF_BUILD`). Max-profit and builder-always
 /// accept every shape. A rejection is not signed; the caller skips that candidate.
 pub(crate) fn check_mode_shape(
-    mode: BlockSelectionMode,
+    modes: SelectionModes,
     shape: CandidateShape,
 ) -> Result<(), BlockServiceError> {
+    let mode = modes.effective;
     let constraint = constraint_for_mode(mode);
     let allowed = match shape {
         CandidateShape::Unblinded => constraint.allows_blinded_flag(false),
@@ -39,7 +52,7 @@ pub(crate) fn check_mode_shape(
     if allowed {
         Ok(())
     } else {
-        Err(BlockServiceError::ModeShapeMismatch { mode, shape })
+        Err(BlockServiceError::ModeShapeMismatch { mode, configured: modes.configured, shape })
     }
 }
 
@@ -291,19 +304,25 @@ mod tests {
         assert_eq!(cases.len(), 16);
 
         for (mode, shape, allowed) in cases {
-            let result = check_mode_shape(mode, shape);
+            let modes = SelectionModes { configured: mode, effective: mode };
+            let result = check_mode_shape(modes, shape);
             if allowed {
                 assert!(result.is_ok(), "{mode} must accept {shape}");
                 continue;
             }
             match result {
-                Err(BlockServiceError::ModeShapeMismatch { mode: got_mode, shape: got_shape }) => {
+                Err(BlockServiceError::ModeShapeMismatch {
+                    mode: got_mode,
+                    configured,
+                    shape: got_shape,
+                }) => {
                     assert_eq!(got_mode, mode);
+                    assert_eq!(configured, mode);
                     assert_eq!(got_shape, shape);
                 }
                 other => panic!("{mode} {shape}: {other:?}"),
             }
-            let text = check_mode_shape(mode, shape).expect_err("rejected pair").to_string();
+            let text = check_mode_shape(modes, shape).expect_err("rejected pair").to_string();
             assert_eq!(text, format!("mode {mode} rejects shape {shape}"));
         }
     }

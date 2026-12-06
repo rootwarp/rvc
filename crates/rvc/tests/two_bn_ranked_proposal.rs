@@ -526,6 +526,71 @@ async fn test_builder_only_local_alone_signs_nothing() {
     assert!(reqs.iter().all(|req| req.method.as_str() != "POST"), "nothing published");
 }
 
+/// Tripped breaker under max-profit and builder-always, candidate [blinded]
+/// alone, through a real `BnManager`.
+///
+/// The duty is local-only, so collection drops the blinded block before the
+/// sign-time shape check. The proposal fails with the collection error, not
+/// `ModeShapeMismatch`. Boost is 0, so it is not a `BuilderFailure`.
+#[tokio::test]
+async fn test_tripped_breaker_blinded_block_fails_at_collection() {
+    for mode in [BlockSelectionMode::MaxProfit, BlockSelectionMode::BuilderAlways] {
+        let bn = MockServer::start().await;
+        let produce_path = format!("/eth/v3/validator/blocks/{SLOT}");
+        Mock::given(method("GET"))
+            .and(path(produce_path.as_str()))
+            .respond_with(produce_ssz(blinded_with(ROOT_N1, BLINDED_STATE), VALUE_B))
+            .expect(1)
+            .mount(&bn)
+            .await;
+        mount_blinded_publish(&bn).await;
+
+        let mut config = BnManagerConfig::new(vec![bn.uri()]);
+        config.broadcast_topics.blocks = false;
+        let manager = BnManager::new(config).expect("BnManager");
+        let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
+        let pubkey = SecretKey::generate().public_key();
+        let fee = eth_types::external_vector_deneb_body().execution_payload.fee_recipient;
+        let store = ValidatorStore::new(fee, 30_000_000);
+        let mut validator = ValidatorConfig::new(pubkey.to_bytes());
+        validator.builder_proposals = true;
+        store.add_validator(validator).expect("validator");
+        store.set_global_block_selection_mode(mode);
+        let breaker = Arc::new(signer::CircuitBreakerState::new(1, 0));
+        breaker.record_miss();
+        let signer = Arc::new(CountingSigner::new());
+        let service = BlockService::with_circuit_breaker(
+            signer.clone(),
+            beacon,
+            Arc::new(store),
+            Arc::new(deneb_schedule()),
+            [0xaa; 32],
+            breaker,
+        );
+
+        let err = service
+            .propose_block(SLOT, &pubkey, PROPOSER, parents())
+            .await
+            .expect_err("a tripped breaker signs no blinded block");
+        assert_eq!(signer.header_signs(), 0, "{mode}");
+        assert!(matches!(err, BlockServiceError::Beacon(_)), "{mode}: {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "beacon error: produce_block_v3: all candidates rejected: bn 0 shape",
+            "{mode}"
+        );
+        let reqs = bn.received_requests().await.expect("recorded requests");
+        let produce: Vec<_> = reqs.iter().filter(|req| req.method.as_str() == "GET").collect();
+        assert_eq!(produce.len(), 1, "{mode}");
+        assert!(
+            produce[0].url.query_pairs().any(|(k, v)| k == "builder_boost_factor" && v == "0"),
+            "{mode}: {}",
+            produce[0].url
+        );
+        assert!(reqs.iter().all(|req| req.method.as_str() != "POST"), "{mode}: nothing published");
+    }
+}
+
 async fn mount_blinded_publish(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/eth/v1/beacon/blinded_blocks"))

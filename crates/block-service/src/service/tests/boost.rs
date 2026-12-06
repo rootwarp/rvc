@@ -277,9 +277,49 @@ async fn test_tripped_breaker_rejects_a_blinded_block_under_max_profit() {
         err,
         BlockServiceError::ModeShapeMismatch {
             mode: BlockSelectionMode::ExecutionOnly,
+            configured: BlockSelectionMode::MaxProfit,
             shape: crate::CandidateShape::Blinded,
         }
     ));
+}
+
+/// A tripped breaker turns max-profit and builder-always into execution-only.
+/// The rejection names both modes: the metric child and the error text.
+#[test]
+fn test_tripped_shape_rejection_names_the_configured_and_effective_mode() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    with_shape_rejection_lock(|| {
+        rt.block_on(async {
+            for configured in [BlockSelectionMode::MaxProfit, BlockSelectionMode::BuilderAlways] {
+                let label = configured.to_string();
+                let child = |configured: &str| {
+                    crate::metrics::RVC_BLOCK_SHAPE_REJECTIONS_TOTAL
+                        .with_label_values(&["execution-only", configured, "blinded"])
+                        .get()
+                };
+                let before = child(&label);
+                let before_same = child("execution-only");
+                let pubkey = test_pubkey();
+                let slot = 100;
+                let (service, _) = opened(
+                    MockBeaconClient::blinded(test_blinded_block(slot)),
+                    Arc::new(MockSigner::new()),
+                    &pubkey,
+                    tripped(1),
+                );
+                let err = service
+                    .propose_block_with_mode(slot, &pubkey, configured)
+                    .await
+                    .expect_err("tripped breaker rejects a blinded block");
+                assert_eq!(
+                    err.to_string(),
+                    format!("mode execution-only (configured {label}) rejects shape blinded")
+                );
+                assert_eq!(child(&label), before + 1, "{label}");
+                assert_eq!(child("execution-only"), before_same, "{label}");
+            }
+        });
+    });
 }
 
 /// Builder-always uses the same tripped gate.
@@ -303,6 +343,7 @@ async fn test_tripped_breaker_rejects_a_blinded_block_under_builder_always() {
         err,
         BlockServiceError::ModeShapeMismatch {
             mode: BlockSelectionMode::ExecutionOnly,
+            configured: BlockSelectionMode::BuilderAlways,
             shape: crate::CandidateShape::Blinded,
         }
     ));
@@ -381,10 +422,40 @@ async fn test_empty_pool_stops_before_the_breaker_and_the_shape() {
     }
 }
 
+/// The breaker is sampled after `duty_fence`. A trip inside the fence call
+/// applies to this proposal: boost 0 and a local-only duty.
+#[tokio::test]
+async fn test_breaker_sample_follows_the_duty_fence() {
+    let pubkey = test_pubkey();
+    let slot = 100;
+    let store = test_validator_store(&pubkey);
+    store.set_global_block_selection_mode(BlockSelectionMode::MaxProfit);
+    let breaker = Arc::new(CircuitBreakerState::new(1, 0));
+    let mut client = MockBeaconClient::unblinded(test_block(slot));
+    let trip = Arc::clone(&breaker);
+    client.on_duty_fence = Some(Box::new(move || trip.record_miss()));
+    let beacon = Arc::new(client);
+    let service = BlockService::with_circuit_breaker(
+        Arc::new(MockSigner::new()),
+        Arc::clone(&beacon),
+        Arc::new(store),
+        Arc::new(test_fork_schedule()),
+        [0xaa; 32],
+        Arc::clone(&breaker),
+    );
+    service.propose_block(slot, &pubkey, 42, None).await.expect("local block signs");
+    assert!(breaker.is_tripped());
+    assert_eq!(beacon.last_produce_call().builder_boost_factor, Some(0));
+    let duty = (*beacon.last_duty.lock().expect("duty")).expect("duty was sent");
+    assert_eq!(duty.shape, crate::ShapeConstraint::LocalOnly);
+}
+
 /// The duty sent to produce carries the shape from the one breaker sample.
 #[tokio::test]
 async fn test_duty_shape_follows_the_breaker_sample() {
     let cases = [
+        (BlockSelectionMode::ExecutionOnly, false, crate::ShapeConstraint::LocalOnly, false),
+        (BlockSelectionMode::ExecutionOnly, true, crate::ShapeConstraint::LocalOnly, false),
         (BlockSelectionMode::MaxProfit, true, crate::ShapeConstraint::LocalOnly, false),
         (BlockSelectionMode::BuilderAlways, true, crate::ShapeConstraint::LocalOnly, false),
         (BlockSelectionMode::BuilderOnly, false, crate::ShapeConstraint::BlindedOnly, true),
@@ -446,6 +517,7 @@ async fn test_tripped_breaker_rejects_a_gloas_builder_win() {
         err,
         BlockServiceError::ModeShapeMismatch {
             mode: BlockSelectionMode::ExecutionOnly,
+            configured: BlockSelectionMode::MaxProfit,
             shape: crate::CandidateShape::BuilderWin,
         }
     ));
@@ -502,8 +574,24 @@ async fn test_breaker_sample_is_not_reread_after_produce() {
         err,
         BlockServiceError::ModeShapeMismatch {
             mode: BlockSelectionMode::ExecutionOnly,
+            configured: BlockSelectionMode::MaxProfit,
             shape: crate::CandidateShape::Blinded,
         }
     ));
     assert!(!breaker.is_tripped(), "the reset landed after the sample");
+}
+
+/// A signer error on the builder path keeps its variant and is not a builder miss.
+///
+/// Defensive arm: no production path reaches it today. Block signing returns
+/// with `?` before the publish, and an envelope error after the block publish
+/// is `EnvelopeAfterPublish`. The arm stops a later signer call inside the
+/// publish step from tripping the breaker.
+#[test]
+fn test_builder_publish_failure_keeps_a_signer_error() {
+    let err = crate::service::builder_publish_failure(
+        BlockServiceError::Signer("remote signer down".to_string()),
+        true,
+    );
+    assert!(matches!(err, BlockServiceError::Signer(_)), "got {err:?}");
 }
