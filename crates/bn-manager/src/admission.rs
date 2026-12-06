@@ -2,10 +2,12 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use beacon::{
-    hex_ids_equal, BeaconError, ConfigSpecResponse, ForkScheduleAgreement, GenesisResponse,
+    hex_ids_equal, BeaconClient, BeaconError, ConfigSpecResponse, ForkScheduleAgreement,
+    GenesisResponse,
 };
 use eth_types::ForkSchedule;
 
@@ -151,6 +153,54 @@ pub(crate) fn stamp_still_holds(
         && generations
             .get(stamp.index)
             .is_some_and(|generation| generation.load(Ordering::Acquire) == stamp.generation)
+}
+
+/// Link losses of each beacon node, against the count at its last identity
+/// evidence.
+///
+/// A link loss is a failed connect of the beacon client or a dropped event
+/// stream ([`BeaconClient::link_losses`]). A node with a loss after its last
+/// evidence may have restarted on another chain. Duty selection and the event
+/// stream leave it out until an identity probe gives evidence again.
+#[derive(Clone)]
+pub(crate) struct LinkWatch {
+    clients: Vec<BeaconClient>,
+    evidence_at: Arc<Vec<AtomicU64>>,
+}
+
+impl LinkWatch {
+    /// Each node starts with no loss after evidence.
+    pub(crate) fn new(clients: &[BeaconClient]) -> Self {
+        let evidence_at =
+            Arc::new(clients.iter().map(|client| AtomicU64::new(client.link_losses())).collect());
+        Self { clients: clients.to_vec(), evidence_at }
+    }
+
+    /// The loss count to give to [`Self::record_evidence`]. Read it before
+    /// the identity reads, so a loss during the reads stays unverified.
+    pub(crate) fn losses(&self, index: usize) -> u64 {
+        self.clients.get(index).map_or(0, BeaconClient::link_losses)
+    }
+
+    pub(crate) fn note_lost(&self, index: usize) {
+        if let Some(client) = self.clients.get(index) {
+            client.note_link_lost();
+        }
+    }
+
+    /// `true` when the node had no link loss after its last identity evidence.
+    pub(crate) fn verified(&self, index: usize) -> bool {
+        self.evidence_at
+            .get(index)
+            .is_some_and(|at| self.losses(index) <= at.load(Ordering::Acquire))
+    }
+
+    /// Records identity evidence that was read after `losses` link losses.
+    pub(crate) fn record_evidence(&self, index: usize, losses: u64) {
+        if let Some(at) = self.evidence_at.get(index) {
+            at.fetch_max(losses, Ordering::AcqRel);
+        }
+    }
 }
 
 #[cfg(test)]

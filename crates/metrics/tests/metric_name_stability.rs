@@ -181,6 +181,11 @@
 //! moved while the request was in flight; a live answer is also dropped.
 //! Dashboards that watch a doppelganger window that stays open should bind
 //! these names.
+//! #753 adds `rvc_bn_identity_unverified_passes` (family delta +1), labelled by
+//! `endpoint` and `pool`: consecutive admission re-check passes of a beacon
+//! node with no chain identity evidence. rvc also logs one warning when it
+//! reaches 3. Dashboards that watch for a node that may have changed chain
+//! should bind this name.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -235,6 +240,7 @@ const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_bn_broadcast_overflow_drains", // operator-facing: in-flight overflow publishes by redacted endpoint; drops when the HTTP call finishes (#639)
     "rvc_bn_capability_state",
     "rvc_bn_health_tier",
+    "rvc_bn_identity_unverified_passes", // operator-facing: consecutive admission re-check passes with no identity evidence (#753)
     "rvc_bn_produce_candidates_rejected_total", // operator-facing: dropped produce candidates by reason, including fallback_parent; fee-only penalty is not counted (#719)
     "rvc_bn_produce_fallback_total", // operator-facing: unsynced proposal fallback rounds that started an attempt (#719)
     "rvc_bn_produce_soft_deadline_returns_total", // operator-facing: best-of produce rounds that returned at the soft deadline (#719)
@@ -401,7 +407,7 @@ fn expected_metric_names_is_sorted_and_unique() {
         sorted.as_slice(),
         "EXPECTED_METRIC_NAMES must be sorted and unique (edit-only list)"
     );
-    assert_eq!(EXPECTED_METRIC_NAMES.len(), 78, "#759 adds two doppelganger liveness counters");
+    assert_eq!(EXPECTED_METRIC_NAMES.len(), 79, "#753 adds the unverified identity pass gauge");
 }
 
 #[test]

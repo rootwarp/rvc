@@ -927,3 +927,13 @@ At startup, rvc now lists the keys of that Web3Signer once (`GET /api/v1/eth2/pu
 The Keymanager API lists these keys with `readonly: true`, under the URL without its credentials. `DELETE /eth/v1/remotekeys` and `DELETE /eth/v1/keystores` refuse them, with no export entry and no denylist write, because the next start loads them again. To stop signing for such a key, remove it from the Web3Signer and restart rvc. `POST /eth/v1/remotekeys` returns `duplicate` for such a key.
 
 Operator action: if the Web3Signer at `--remote-signer-url` has keys that another validator client signs for, remove them from that Web3Signer before you upgrade. With doppelganger detection off, rvc signs for them from the first slot.
+
+## Beacon-node admission: a gauge for unverified re-checks, and an identity probe after a link loss
+
+Before this change, rvc read the spec and genesis of each admitted beacon node only once per epoch (#753). A node that restarted on another chain could serve duties and events until the next epoch re-check. A node whose identity reads failed stayed admitted with no signal except one log line per pass.
+
+New gauge `rvc_bn_identity_unverified_passes{endpoint,pool}`: the number of re-check passes in sequence that gave no identity evidence for that node. At 3, rvc logs one warning: `beacon node identity not verified for consecutive re-check passes; admission unchanged; check that the node still follows this chain`. A pass or a probe that matches, or that finds a mismatch, sets the gauge to 0.
+
+A link loss is a request attempt that could not connect to the node or could not send, or an event stream that ended or failed. rvc now gives such a node no duty and does not open its event stream until it reads the spec and genesis of the node again. The sync monitor starts this read less than one second after the loss. Each read has a 5 s limit. A match lets the node serve again. A mismatch revokes the node, as the epoch re-check does. The probe also sets `rvc_bn_admitted` of the probed node at once, and when it revokes the last admitted node it logs `no admitted beacon node; duties halted` at once. A read with no evidence keeps the node out of duties, does not revoke it, and does not count as a re-check pass; rvc tries again after 1 s, then 2 s, 4 s, 8 s and 16 s. An event stream that is open stays open when a different connection to the same node has a link loss. When every node is held out, a duty fails with `NoEligibleBn` until a probe matches.
+
+When no node is admitted, rvc still halts duties and stays up (`no admitted beacon node; duties halted`). It does not exit. A node that matches again is admitted on the next pass.

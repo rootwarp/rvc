@@ -28,6 +28,8 @@ mod frame;
 
 use frame::{SseFramer, SseMessage};
 
+use crate::admission::LinkWatch;
+
 /// Data from a `head` SSE event.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HeadEvent {
@@ -361,6 +363,38 @@ pub async fn subscribe_events_admitted<F>(
         None,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+/// [`subscribe_events_admitted`] with the link losses of the beacon node
+/// manager.
+///
+/// A dropped stream or a failed connect is a link loss of that node. The
+/// stream does not connect to a node with a link loss after its last
+/// identity evidence. An open stream is not closed for a loss that another
+/// connection saw.
+pub(crate) async fn subscribe_events_linked<F>(
+    configs: Vec<SseConfig>,
+    admitted: Arc<Vec<AtomicBool>>,
+    generations: Arc<Vec<AtomicU64>>,
+    link: LinkWatch,
+    callback: F,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    F: Fn(SseEvent) + Send + Sync + 'static,
+{
+    subscribe_events_admitted_inner(
+        configs,
+        admitted,
+        generations,
+        callback,
+        shutdown,
+        None,
+        None,
+        None,
+        Some(link),
     )
     .await
 }
@@ -375,6 +409,7 @@ async fn subscribe_events_admitted_inner<F>(
     mut chunk_progress: Option<tokio::sync::watch::Sender<usize>>,
     before_callback: Option<Arc<tokio::sync::Notify>>,
     decided: Option<tokio::sync::watch::Sender<usize>>,
+    link: Option<LinkWatch>,
 ) where
     F: Fn(SseEvent) + Send + Sync + 'static,
 {
@@ -429,6 +464,15 @@ async fn subscribe_events_admitted_inner<F>(
 
     let endpoint_admitted =
         |index: usize| admitted.get(index).is_some_and(|flag| flag.load(Ordering::Acquire));
+    // A connect also needs identity evidence after the last link loss.
+    let endpoint_connectable = |index: usize| {
+        endpoint_admitted(index) && link.as_ref().is_none_or(|link| link.verified(index))
+    };
+    let note_lost = |index: usize| {
+        if let Some(link) = &link {
+            link.note_lost(index);
+        }
+    };
     let generation_of = |index: usize| {
         generations.get(index).map(|generation| generation.load(Ordering::Acquire)).unwrap_or(0)
     };
@@ -450,13 +494,13 @@ async fn subscribe_events_admitted_inner<F>(
             return;
         }
 
-        if !endpoint_admitted(current_idx) {
+        if !endpoint_connectable(current_idx) {
             // Start after the current index. A scan from 0 returns to a node
             // that is already failing and never reaches a later admitted peer.
             let len = configs.len();
             match (1..len)
                 .map(|offset| (current_idx + offset) % len)
-                .find(|&index| endpoint_admitted(index))
+                .find(|&index| endpoint_connectable(index))
             {
                 Some(index) => {
                     current_idx = index;
@@ -545,7 +589,11 @@ async fn subscribe_events_admitted_inner<F>(
                 return;
             }
             response = tokio::time::timeout(RESPONSE_TIMEOUT, request) => match response {
-                Ok(response) => response.map_err(beacon::transport_error_text),
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(err)) => {
+                    note_lost(current_idx);
+                    Err(beacon::transport_error_text(err))
+                }
                 Err(_) => Err("no response headers in time".to_string()),
             },
         };
@@ -704,9 +752,11 @@ async fn subscribe_events_admitted_inner<F>(
                         reason = "stream ended",
                         "SSE disconnection"
                     );
+                    note_lost(current_idx);
                     true
                 }
                 Err(err) => {
+                    note_lost(current_idx);
                     warn!(
                         bn_url = %RedactedUrl(endpoint),
                         reason = %beacon::transport_error_text(err),
@@ -1941,6 +1991,7 @@ mod tests {
                         Some(progress_tx),
                         hold.then_some(gate),
                         hold.then_some(decided_tx),
+                        None,
                     )
                     .await;
                 }
@@ -2035,6 +2086,84 @@ mod tests {
                 .all(|event| !matches!(event, SseEvent::Head(head) if head.slot == "2")),
             "{delivered:?}"
         );
+    }
+
+    /// Each connection gets the headers and one head frame, and then the
+    /// stream ends. The counter is the number of connections.
+    async fn head_then_end() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&connects);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = AsyncReadExt::read(&mut stream, &mut buf).await;
+                let body = head_frame("1");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), connects)
+    }
+
+    fn linked_subscriber(
+        url: String,
+        link: LinkWatch,
+    ) -> (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(subscribe_events_linked(
+            vec![SseConfig::new(url)],
+            Arc::new(vec![AtomicBool::new(true)]),
+            Arc::new(vec![AtomicU64::new(0)]),
+            link,
+            |_event| {},
+            shutdown_rx,
+        ));
+        (shutdown, handle)
+    }
+
+    fn beacon_client(url: &str) -> beacon::BeaconClient {
+        beacon::BeaconClient::new(beacon::BeaconClientConfig::new(url)).unwrap()
+    }
+
+    /// The end of a stream is a link loss of its node. The stream connects to
+    /// the node again only after an identity probe records evidence.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_end_is_a_link_loss_and_reconnects_only_after_evidence() {
+        let (url, connects) = head_then_end().await;
+        let client = beacon_client(&url);
+        let link = LinkWatch::new(std::slice::from_ref(&client));
+        let (shutdown, handle) = linked_subscriber(url, link.clone());
+
+        assert!(spin_until(|| client.link_losses() == 1).await, "the end is a link loss");
+        let early = spin_for(Duration::from_secs(10), || connects.load(Ordering::SeqCst) > 1).await;
+        assert!(!early, "no connect before evidence");
+        link.record_evidence(0, client.link_losses());
+        let again = spin_until(|| connects.load(Ordering::SeqCst) > 1).await;
+        assert!(again, "evidence lets the stream connect again");
+        stop_subscriber(shutdown, handle);
+    }
+
+    /// A refused connect is a link loss of the node.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sse_refused_connect_is_a_link_loss() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        drop(listener);
+        let client = beacon_client(&url);
+        let link = LinkWatch::new(std::slice::from_ref(&client));
+        let (shutdown, handle) = linked_subscriber(url, link.clone());
+        assert!(spin_until(|| client.link_losses() >= 1).await, "a refused connect is a loss");
+        assert!(!link.verified(0));
+        stop_subscriber(shutdown, handle);
     }
 
     /// Advance paused time until `pred` is true. Production reconnect and
