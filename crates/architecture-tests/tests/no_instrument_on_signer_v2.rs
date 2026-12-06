@@ -14,7 +14,8 @@
 use std::path::{Path, PathBuf};
 
 /// Historical `signer.v2.*` names from `0ae9a09` (ten) plus `sign_block_header`,
-/// `sign_root` and `sign_selection_proof`. `otel.name` stays byte-identical.
+/// `sign_root`, `sign_selection_proof` and `sign_electra_aggregate_and_proof`.
+/// `otel.name` stays byte-identical.
 const V2_SIGN_OTEL_NAMES: &[&str] = &[
     "signer.v2.sign_beacon_block",
     "signer.v2.sign_blinded_beacon_block",
@@ -29,6 +30,7 @@ const V2_SIGN_OTEL_NAMES: &[&str] = &[
     "signer.v2.sign_block_header",
     "signer.v2.sign_root",
     "signer.v2.sign_selection_proof",
+    "signer.v2.sign_electra_aggregate_and_proof",
 ];
 
 fn workspace_root() -> PathBuf {

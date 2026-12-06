@@ -54,8 +54,9 @@ use crate::config::DvtAllowedDuties;
 use crate::grpc_common::{
     block_body_layout, decode_attestation, decode_attestation_data, decode_beacon_block,
     decode_beacon_block_header, decode_blinded_beacon_block, decode_block_fork_info,
-    decode_fork_info, decode_proposer_preferences, decode_sync_committee_contribution,
-    root_duty_plan, validate_pubkey, validate_root32, validate_selection_proof,
+    decode_electra_attestation, decode_fork_info, decode_proposer_preferences,
+    decode_sync_committee_contribution, root_duty_plan, validate_electra_aggregate_fork_id,
+    validate_legacy_aggregate_fork_id, validate_pubkey, validate_root32, validate_selection_proof,
     validate_transport_fork_id,
 };
 use crate::metrics::{grpc_sign_type, SignerMetrics};
@@ -74,16 +75,16 @@ use crate::proto::signer_v2::{
     ListPublicKeysResponse as ListPublicKeysResponseV2, SignAggregateAndProofRequest,
     SignAttestationDataRequest, SignBeaconBlockRequest, SignBlindedBeaconBlockRequest,
     SignBlockHeaderRequest, SignBuilderRegistrationRequest, SignContributionAndProofRequest,
-    SignRandaoRevealRequest, SignResponse as SignResponseV2, SignRootRequest,
-    SignSelectionProofRequest, SignSyncAggregatorSelectionDataRequest,
+    SignElectraAggregateAndProofRequest, SignRandaoRevealRequest, SignResponse as SignResponseV2,
+    SignRootRequest, SignSelectionProofRequest, SignSyncAggregatorSelectionDataRequest,
     SignSyncCommitteeMessageRequest, SignVoluntaryExitRequest, SyncSelectionDuty,
     VoluntaryExitDuty,
 };
 
 use crypto::PublicKey;
 use eth_types::{
-    AggregateAndProof, BeaconBlockHeader, ContributionAndProof, SyncAggregatorSelectionData,
-    ValidatorRegistrationV1, VoluntaryExit,
+    AggregateAndProof, BeaconBlockHeader, ContributionAndProof, ElectraAggregateAndProof,
+    SyncAggregatorSelectionData, ValidatorRegistrationV1, VoluntaryExit,
 };
 use signer::{SigningGate, SigningGateError, ValidatorLockMap};
 use slashing::SlashingDb; // kept for new_v2 constructor parameter type
@@ -409,6 +410,45 @@ impl SignerServiceImpl {
             }
             None => Arc::clone(gate),
         }))
+    }
+
+    /// Sign an aggregate-and-proof `object_root` on the non-slashable gate path.
+    /// A DVT peer gets the same root on `PartialSignRoot` (`AGGREGATE_AND_PROOF`).
+    #[allow(clippy::result_large_err)]
+    async fn sign_aggregate_object_root(
+        &self,
+        client_cn: String,
+        pubkey_bytes: [u8; 48],
+        (fork_version, gvr): ([u8; 4], [u8; 32]),
+        fork_id: u32,
+        object_root: [u8; 32],
+    ) -> Result<Vec<u8>, Status> {
+        let plan = plan_sign(&PlanInput::AggregateAndProof { object_root, fork_version, gvr });
+        let ctx = self.request_ctx(
+            client_cn,
+            pubkey_from_bytes(&pubkey_bytes)?,
+            pubkey_bytes,
+            grpc_sign_type::AGGREGATE_AND_PROOF,
+        );
+        let gate = self.gate_for(|| {
+            Ok(PartialSignDuty::Root {
+                fork_info: peer_fork_info(fork_version, gvr),
+                object_root: object_root.to_vec(),
+                duty: Duty::AggregateAndProof as i32,
+                fork_id,
+            })
+        })?;
+        dispatch_non_slashable(
+            gate.as_deref(),
+            self.backend.as_ref(),
+            self.metrics.as_deref(),
+            &self.backend_name,
+            &ctx,
+            &plan,
+            NonSlashableOp::AggregateAndProof,
+        )
+        .await
+        .map_err(dispatch_err_to_status)
     }
 
     /// [`Self::gate_for`] a slashable duty, which must not sign without a gate.
@@ -837,7 +877,8 @@ impl SignerServiceV2 for SignerServiceImpl {
                 TruncatedPubkey::new(pubkey_hex_str.as_str()),
             );
 
-            let (fork_version, gvr) = decode_fork_info(r.fork_info)?;
+            let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
+            validate_legacy_aggregate_fork_id(r.fork_id)?;
             let attestation = decode_attestation(&r.aggregate_ssz, r.fork_id)?;
             let source_epoch = attestation.data.source.epoch;
             let target_epoch = attestation.data.target.epoch;
@@ -854,37 +895,15 @@ impl SignerServiceV2 for SignerServiceImpl {
             let object_root = agg_and_proof
                 .try_tree_hash_root()
                 .map_err(|_| Status::invalid_argument("invalid aggregate_and_proof"))?;
-            let plan = plan_sign(&PlanInput::AggregateAndProof {
-                object_root: object_root.0,
-                fork_version,
-                gvr,
-            });
-
-            let ctx = self.request_ctx(
-                client_cn.clone(),
-                pubkey_from_bytes(&pubkey_bytes)?,
-                pubkey_bytes,
-                grpc_sign_type::AGGREGATE_AND_PROOF,
-            );
-            let gate = self.gate_for(|| {
-                Ok(PartialSignDuty::Root {
-                    fork_info: peer_fork_info(fork_version, gvr),
-                    object_root: object_root.0.to_vec(),
-                    duty: Duty::AggregateAndProof as i32,
-                    fork_id: r.fork_id,
-                })
-            })?;
-            let sig = dispatch_non_slashable(
-                gate.as_deref(),
-                self.backend.as_ref(),
-                self.metrics.as_deref(),
-                &self.backend_name,
-                &ctx,
-                &plan,
-                NonSlashableOp::AggregateAndProof,
-            )
-            .await
-            .map_err(dispatch_err_to_status)?;
+            let sig = self
+                .sign_aggregate_object_root(
+                    client_cn.clone(),
+                    pubkey_bytes,
+                    (fork_version, gvr),
+                    r.fork_id,
+                    object_root.0,
+                )
+                .await?;
 
             tracing::info!(
                 pubkey = %pubkey_hex_str,
@@ -892,6 +911,71 @@ impl SignerServiceV2 for SignerServiceImpl {
                 target_epoch,
                 client_cn = %client_cn,
                 "sign_aggregate_and_proof: success"
+            );
+            Ok(Response::new(SignResponseV2 { signature: sig }))
+        }
+        .instrument(span)
+        .await
+    }
+
+    // ── SignElectraAggregateAndProof ──────────────────────────────────────────
+    //
+    // Electra and Fulu: the Attestation has committee_bits (EIP-7549). Same
+    // non-slashable gate path and checks as SignAggregateAndProof.
+
+    #[allow(clippy::result_large_err)]
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        req: Request<SignElectraAggregateAndProofRequest>,
+    ) -> Result<Response<SignResponseV2>, Status> {
+        let span =
+            trace_ctx::server_span("signer.v2.sign_electra_aggregate_and_proof", req.metadata());
+        async move {
+            let client_cn = audit::cn::extract_client_cn(&req);
+            self.authorize_client_cn(&client_cn)?;
+            let r = req.into_inner();
+
+            let pubkey_bytes = validate_pubkey(&r.pubkey)?;
+            let pubkey_hex_str = pubkey_hex(&pubkey_bytes);
+            record_display(
+                &tracing::Span::current(),
+                fields::PUBKEY,
+                TruncatedPubkey::new(pubkey_hex_str.as_str()),
+            );
+
+            let (fork_version, gvr) = decode_block_fork_info(r.fork_info, r.fork_id)?;
+            validate_electra_aggregate_fork_id(r.fork_id)?;
+            let attestation = decode_electra_attestation(&r.aggregate_ssz)?;
+            let source_epoch = attestation.data.source.epoch;
+            let target_epoch = attestation.data.target.epoch;
+            Span::current().record("source_epoch", source_epoch);
+            Span::current().record("target_epoch", target_epoch);
+
+            let selection_proof = validate_selection_proof(&r.selection_proof)?;
+            let agg_and_proof = ElectraAggregateAndProof {
+                aggregator_index: r.aggregator_index,
+                aggregate: attestation,
+                selection_proof,
+            };
+            let object_root = agg_and_proof
+                .try_tree_hash_root()
+                .map_err(|_| Status::invalid_argument("invalid electra aggregate_and_proof"))?;
+            let sig = self
+                .sign_aggregate_object_root(
+                    client_cn.clone(),
+                    pubkey_bytes,
+                    (fork_version, gvr),
+                    r.fork_id,
+                    object_root.0,
+                )
+                .await?;
+
+            tracing::info!(
+                pubkey = %pubkey_hex_str,
+                source_epoch,
+                target_epoch,
+                client_cn = %client_cn,
+                "sign_electra_aggregate_and_proof: success"
             );
             Ok(Response::new(SignResponseV2 { signature: sig }))
         }

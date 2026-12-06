@@ -626,6 +626,7 @@ Sign hop. `signer.v2.sign_*` includes `sign_block_header` and `sign_root`
 | `signer.v2.sign_block_header` |
 | `signer.v2.sign_root` |
 | `signer.v2.sign_selection_proof` |
+| `signer.v2.sign_electra_aggregate_and_proof` |
 
 `signer.dvt.*`:
 

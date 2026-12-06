@@ -28,6 +28,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+crypto = { workspace = true, features = ["test-utils"] }
 eth-types = { workspace = true, features = ["test-fixtures"] }
 hex.workspace = true
 opentelemetry.workspace = true

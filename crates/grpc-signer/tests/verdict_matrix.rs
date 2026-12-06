@@ -403,6 +403,26 @@ impl SignerServiceV2 for SigningV2 {
         Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
     }
 
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        request: Request<rvc_grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        let r = request.into_inner();
+        let fi =
+            r.fork_info.as_ref().ok_or_else(|| Status::invalid_argument("missing fork_info"))?;
+        let (curr, gvr) = Self::extract_fork(fi);
+        let aggregate = eth_types::decode_electra_attestation_ssz(&r.aggregate_ssz)
+            .map_err(|e| Status::invalid_argument(format!("SSZ decode: {e}")))?;
+        let agg = eth_types::ElectraAggregateAndProof {
+            aggregator_index: r.aggregator_index,
+            aggregate,
+            selection_proof: r.selection_proof,
+        };
+        let domain = compute_domain(DOMAIN_AGGREGATE_AND_PROOF, curr, gvr);
+        let root = compute_signing_root(&agg, domain);
+        Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         request: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -621,6 +641,20 @@ impl SignerServiceV2 for RecordingV2 {
             return Err(Status::unimplemented("SignSelectionProof"));
         }
         delegate_sign!(self, "sign_selection_proof", request, sign_selection_proof)
+    }
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        request: Request<rvc_grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        if self.legacy_only {
+            return Err(Status::unimplemented("SignElectraAggregateAndProof"));
+        }
+        delegate_sign!(
+            self,
+            "sign_electra_aggregate_and_proof",
+            request,
+            sign_electra_aggregate_and_proof
+        )
     }
 
     async fn sign_sync_aggregator_selection_data(
@@ -1070,26 +1104,132 @@ fn bitlist(bit_length: usize) -> Vec<u8> {
     bytes
 }
 
+/// The KAT fork context: fork version `0x0{fork_id}000000`, GVR `0xaa…`.
+fn kat_ctx(pk: crypto::PublicKey, fork: ForkName) -> SignContext {
+    let version = fork.id() as u8;
+    let fork_info = ForkInfo {
+        previous_version: [version - 1, 0, 0, 0],
+        current_version: [version, 0, 0, 0],
+        genesis_validators_root: [0xaa; 32],
+    };
+    SignContext::new(pk, fork_info, fork)
+}
+
 #[tokio::test]
-async fn electra_aggregate_on_fulu_is_refused_without_legacy_rpc() {
+async fn electra_aggregate_goes_on_its_own_rpc_with_committee_bits() {
+    use rvc_grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest;
+
     let sk = SecretKey::generate();
     let pk = sk.public_key();
     let (addr, calls, _h) = start_recording_server(sk, false).await;
     let signer = connect(addr).await;
-    let ctx = fulu_ctx(pk);
+    let agg = crypto::test_utils::kat_electra_aggregate_and_proof();
+    for (fork, kat) in [
+        (ForkName::Electra, crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT),
+        (ForkName::Fulu, crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT_FULU),
+    ] {
+        calls.lock().unwrap().clear();
+        let sig = TypedSigner::sign_electra_aggregate_and_proof(
+            &signer,
+            &agg,
+            &kat_ctx(pk.clone(), fork),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{fork:?}: {e}"));
+        assert!(sig.verify(&pk, &kat).is_ok(), "{fork:?}: not the KAT signing root");
+
+        assert_eq!(RecordingV2::names(&calls), ["sign_electra_aggregate_and_proof"], "{fork:?}");
+        let req = SignElectraAggregateAndProofRequest::decode(
+            RecordingV2::bytes(&calls, "sign_electra_aggregate_and_proof").as_slice(),
+        )
+        .unwrap();
+        assert_eq!(req.fork_id, fork.id(), "{fork:?}");
+        assert_eq!(req.pubkey, pk.to_bytes().to_vec());
+        assert_eq!(req.aggregator_index, agg.aggregator_index);
+        assert_eq!(req.selection_proof, agg.selection_proof);
+        assert_eq!(
+            eth_types::decode_electra_attestation_ssz(&req.aggregate_ssz).unwrap(),
+            agg.aggregate,
+            "{fork:?}: committee_bits must cross the wire"
+        );
+    }
+}
+
+/// 2049 bits are more than a pre-Electra `Bitlist[2048]` but valid at Electra.
+#[tokio::test]
+async fn electra_aggregate_with_2049_bits_signs_on_fulu() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, calls, _h) = start_recording_server(sk, false).await;
+    let signer = connect(addr).await;
     let mut electra = electra_aggregate();
     electra.aggregate.aggregation_bits = bitlist(2049);
-    match TypedSigner::sign_electra_aggregate_and_proof(&signer, &electra, &ctx).await {
-        Err(crypto::SigningError::LocalRejected(msg)) => {
-            assert!(msg.contains("drops committee_bits"), "{msg}");
+    TypedSigner::sign_electra_aggregate_and_proof(&signer, &electra, &fulu_ctx(pk))
+        .await
+        .expect("2049 bits are valid at Fulu");
+    assert_eq!(RecordingV2::names(&calls), ["sign_electra_aggregate_and_proof"]);
+}
+
+#[tokio::test]
+async fn old_signer_without_electra_aggregate_gives_an_update_error() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, _calls, _h) = start_recording_server(sk, true).await;
+    let signer = connect(addr).await;
+    match TypedSigner::sign_electra_aggregate_and_proof(
+        &signer,
+        &electra_aggregate(),
+        &fulu_ctx(pk),
+    )
+    .await
+    {
+        Err(crypto::SigningError::RemoteSignerError(msg)) => {
+            assert!(msg.contains("SignElectraAggregateAndProof"), "{msg}");
+            assert!(msg.contains("update rvc-signer"), "{msg}");
         }
-        other => panic!("Electra aggregate on Fulu must fail closed, got {other:?}"),
+        other => panic!("expected RemoteSignerError, got {other:?}"),
     }
-    let names = RecordingV2::names(&calls);
-    assert!(
-        !names.iter().any(|name| name == "sign_aggregate_and_proof" || name == "sign_root"),
-        "a refused Electra aggregate must not be sent: {names:?}"
-    );
+}
+
+#[tokio::test]
+async fn electra_aggregate_before_electra_or_invalid_is_refused_before_rpc() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let (addr, calls, _h) = start_recording_server(sk, false).await;
+    let signer = connect(addr).await;
+
+    match TypedSigner::sign_electra_aggregate_and_proof(
+        &signer,
+        &electra_aggregate(),
+        &deneb_ctx(pk.clone()),
+    )
+    .await
+    {
+        Err(crypto::SigningError::LocalRejected(msg)) => assert!(msg.contains("Electra"), "{msg}"),
+        other => panic!("a Deneb Electra aggregate must be refused, got {other:?}"),
+    }
+
+    let mut long_committee = electra_aggregate();
+    long_committee.aggregate.committee_bits = vec![0x01; 9];
+    let mut overlong_bits = electra_aggregate();
+    overlong_bits.aggregate.aggregation_bits = bitlist(131_073);
+    let mut short_signature = electra_aggregate();
+    short_signature.aggregate.signature = vec![0xaa; 95];
+    for (case, agg) in [
+        ("9-byte committee bits", long_committee),
+        ("131073 bits", overlong_bits),
+        ("95-byte signature", short_signature),
+    ] {
+        match TypedSigner::sign_electra_aggregate_and_proof(&signer, &agg, &fulu_ctx(pk.clone()))
+            .await
+        {
+            Err(crypto::SigningError::LocalRejected(msg)) => {
+                assert!(msg.contains("invalid electra aggregate"), "{case}: {msg}");
+            }
+            other => panic!("{case}: must be refused without panic, got {other:?}"),
+        }
+    }
+    assert!(RecordingV2::names(&calls).is_empty(), "nothing may be sent");
 }
 
 #[tokio::test]

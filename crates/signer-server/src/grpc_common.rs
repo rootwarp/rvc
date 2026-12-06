@@ -20,9 +20,10 @@ use eth_types::{
     decode_attestation_ssz as eth_decode_attestation_ssz,
     decode_beacon_block_ssz as eth_decode_beacon_block_ssz,
     decode_blinded_beacon_block_ssz as eth_decode_blinded_beacon_block_ssz,
+    decode_electra_attestation_ssz as eth_decode_electra_attestation_ssz,
     decode_sync_committee_contribution_ssz as eth_decode_sync_committee_contribution_ssz,
     Attestation, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock,
-    BodyForkLayout, Checkpoint, ForkName, ProposerPreferences, SszDecodeError,
+    BodyForkLayout, Checkpoint, ElectraAttestation, ForkName, ProposerPreferences, SszDecodeError,
     SyncCommitteeContribution, NETWORK_PRESETS,
 };
 
@@ -125,7 +126,8 @@ pub fn decode_fork_info(fork_info: Option<ProtoForkInfo>) -> Result<([u8; 4], [u
     Ok((current_version, gvr))
 }
 
-/// [`decode_fork_info`] for a block sign. `fork_id` must not contradict `current_version`.
+/// [`decode_fork_info`] for a block or aggregate sign. `fork_id` must not contradict
+/// `current_version`, because `fork_id` selects the object layout and the fork checks.
 ///
 /// Only a version from Phase0 to Fulu of a known network can contradict it.
 /// The signer does not know the versions of a devnet or of Gloas, so it accepts
@@ -312,6 +314,40 @@ pub fn decode_blinded_beacon_block(
 #[allow(clippy::result_large_err)]
 pub fn decode_attestation(bytes: &[u8], fork_id: u32) -> Result<Attestation, Status> {
     eth_decode_attestation_ssz(bytes, fork_id).map_err(ssz_err)
+}
+
+/// Refuse a legacy `SignAggregateAndProof` at Electra and later: its
+/// `Attestation` has no `committee_bits`, so its root is not the root of the
+/// aggregate that the beacon node verifies.
+#[allow(clippy::result_large_err)]
+pub fn validate_legacy_aggregate_fork_id(fork_id: u32) -> Result<(), Status> {
+    if fork_id >= ForkName::Electra.id() {
+        return Err(Status::invalid_argument(format!(
+            "SignAggregateAndProof signs the pre-Electra aggregate root and refuses fork_id \
+             {fork_id}: use SignElectraAggregateAndProof at Electra and Fulu"
+        )));
+    }
+    Ok(())
+}
+
+/// `SignElectraAggregateAndProof` serves Electra and Fulu only. Earlier forks
+/// use `SignAggregateAndProof`, Gloas uses `SignRoot`.
+#[allow(clippy::result_large_err)]
+pub fn validate_electra_aggregate_fork_id(fork_id: u32) -> Result<(), Status> {
+    match ForkName::try_from(fork_id) {
+        Ok(ForkName::Electra | ForkName::Fulu) => Ok(()),
+        _ => Err(Status::invalid_argument(format!(
+            "SignElectraAggregateAndProof serves fork_id 5 (Electra) and 6 (Fulu), got fork_id \
+             {fork_id}"
+        ))),
+    }
+}
+
+/// Decode an SSZ-encoded Electra `Attestation` (with `committee_bits`),
+/// mapping errors to `Status`.
+#[allow(clippy::result_large_err)]
+pub fn decode_electra_attestation(bytes: &[u8]) -> Result<ElectraAttestation, Status> {
+    eth_decode_electra_attestation_ssz(bytes).map_err(ssz_err)
 }
 
 /// Decode SSZ-encoded `SyncCommitteeContribution`, mapping errors to `Status`.

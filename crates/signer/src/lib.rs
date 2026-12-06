@@ -2043,34 +2043,25 @@ impl ValidatorSigner for SignerService {
             )));
         }
         let ctx = SigningCtx { fork_schedule, genesis_validators_root: *genesis_validators_root };
+        let signing_root =
+            signing_root_for(&DutyRef::ElectraAggregateAndProof(aggregate_and_proof), &ctx);
         let gvr = *genesis_validators_root;
+        let agg = aggregate_and_proof.clone();
         let sign_ctx = sign_context_at_epoch(pubkey.clone(), fork_schedule, gvr, epoch);
         let fork_name = sign_ctx.fork_name;
-        let pk = pubkey.to_bytes();
-        if self.signer.has_grpc_remote(&pk) {
-            // SignAggregateAndProof is pre-Electra attestation SSZ and drops
-            // committee_bits. SignRoot would change the RPC a pre-Gloas remote
-            // signer receives. Fail closed before any legacy hash.
-            crate::metrics::record_rejection(
-                crate::metrics::rejection_reason::UNSUPPORTED_TYPE,
-                crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
-                crate::metrics::version_label(Some(fork_name)),
-            );
-            return Err(SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" });
-        } else {
-            let signing_root =
-                signing_root_for(&DutyRef::ElectraAggregateAndProof(aggregate_and_proof), &ctx);
-            let backend = self.bls_backend_for_duty(pubkey, signing_root, None);
-            self.sign_nonslashable(
-                pubkey,
-                signing_root,
-                SigningDuty::ElectraAggregateAndProof,
-                "electra_aggregate_and_proof",
-                backend,
-                Some(fork_name),
-            )
-            .await
-        }
+        let typed = self.grpc_typed_factory(pubkey, move |grpc| async move {
+            grpc.sign_electra_aggregate_and_proof(&agg, &sign_ctx).await
+        });
+        let backend = self.bls_backend_for_duty(pubkey, signing_root, typed);
+        self.sign_nonslashable(
+            pubkey,
+            signing_root,
+            SigningDuty::ElectraAggregateAndProof,
+            "electra_aggregate_and_proof",
+            backend,
+            Some(fork_name),
+        )
+        .await
     }
 
     /// Signs a voluntary exit with DOMAIN_VOLUNTARY_EXIT.

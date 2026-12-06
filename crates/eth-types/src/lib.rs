@@ -100,8 +100,9 @@ pub use payload_attestation::{PayloadAttestationData, PayloadAttestationMessage}
 pub use proposer_preferences::{ProposerPreferences, SignedProposerPreferences};
 pub use ssz_helpers::{
     decode_attestation_ssz, decode_beacon_block_ssz, decode_blinded_beacon_block_ssz,
-    decode_sync_committee_contribution_ssz, encode_attestation_ssz, encode_beacon_block_ssz,
-    encode_blinded_beacon_block_ssz, encode_sync_committee_contribution_ssz, SszDecodeError,
+    decode_electra_attestation_ssz, decode_sync_committee_contribution_ssz, encode_attestation_ssz,
+    encode_beacon_block_ssz, encode_blinded_beacon_block_ssz, encode_electra_attestation_ssz,
+    encode_sync_committee_contribution_ssz, SszDecodeError,
 };
 pub use sync_committee::{
     is_sync_committee_aggregator, subcommittee_index, ContributionAndProof,

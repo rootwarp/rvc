@@ -52,34 +52,6 @@ fn sample_aggregate_ssz(source_epoch: u64, target_epoch: u64) -> Vec<u8> {
     encode_attestation_ssz(&att, 4)
 }
 
-/// Hand-rolled Electra four-field attestation SSZ (agg_bits, data, sig, committee_bits).
-///
-/// Built from a legacy encoding so we do not depend on a separate SSZ crate in tests.
-fn electra_shaped_aggregate_ssz() -> Vec<u8> {
-    let legacy = sample_aggregate_ssz(9, 10);
-    // legacy: offset_agg(4)=136 | data(128) | offset_sig(4) | agg_bits | signature(96)
-    let data = &legacy[4..132];
-    let offset_sig_old = u32::from_le_bytes(legacy[132..136].try_into().unwrap()) as usize;
-    let aggregation_bits = &legacy[136..offset_sig_old];
-    let signature = &legacy[offset_sig_old..];
-    let committee_bits = [0x01u8; 8];
-
-    let fixed_size = 4 + data.len() + 4 + 4; // 140
-    let offset_agg = fixed_size as u32;
-    let offset_sig = offset_agg + aggregation_bits.len() as u32;
-    let offset_committee = offset_sig + signature.len() as u32;
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&offset_agg.to_le_bytes());
-    out.extend_from_slice(data);
-    out.extend_from_slice(&offset_sig.to_le_bytes());
-    out.extend_from_slice(&offset_committee.to_le_bytes());
-    out.extend_from_slice(aggregation_bits);
-    out.extend_from_slice(signature);
-    out.extend_from_slice(&committee_bits);
-    out
-}
-
 fn make_aggregate_req(source_epoch: u64, target_epoch: u64) -> sv2::SignAggregateAndProofRequest {
     sv2::SignAggregateAndProofRequest {
         pubkey: KNOWN_PUBKEY_BYTES.to_vec(),
@@ -145,10 +117,13 @@ async fn test_service_aggregate_path_returns_invalid_argument_for_electra_buffer
         pubkey: KNOWN_PUBKEY_BYTES.to_vec(),
         fork_info: Some(sample_fork_info()),
         aggregator_index: 42,
-        aggregate_ssz: electra_shaped_aggregate_ssz(),
+        aggregate_ssz: eth_types::encode_electra_attestation_ssz(
+            &crypto::test_utils::kat_electra_aggregate_and_proof().aggregate,
+        )
+        .unwrap(),
         selection_proof: vec![0xbb; 96],
-        // Live mainnet Electra tags fork_id=5; the buffer shape is what we reject.
-        fork_id: 5,
+        // fork_id 4 passes the fork checks, so only the decoder can refuse the buffer.
+        fork_id: 4,
     });
 
     let err = svc
@@ -163,8 +138,8 @@ async fn test_service_aggregate_path_returns_invalid_argument_for_electra_buffer
         err.message()
     );
     assert!(
-        err.message().contains("Electra") || err.message().contains("SSZ decode"),
-        "error message should mention SSZ/Electra, got: {}",
+        err.message().contains("SSZ decode"),
+        "the decoder must refuse the buffer, got: {}",
         err.message()
     );
 }
@@ -215,4 +190,170 @@ async fn selection_proof_signs_the_known_answer_and_stages_no_row() {
     let db = slashing::SlashingDb::open(&db_path).expect("re-open db");
     let pubkey_hex = format!("0x{}", hex::encode(*KNOWN_PUBKEY_BYTES));
     assert!(db.get_attestations(&pubkey_hex).expect("get_attestations").is_empty());
+}
+
+// --------------------------------------------------------------------------
+// SignElectraAggregateAndProof (#1288)
+// --------------------------------------------------------------------------
+
+fn kat_fork_info(version: u8) -> sv2::ForkInfo {
+    sv2::ForkInfo {
+        previous_version: vec![version - 1, 0, 0, 0],
+        current_version: vec![version, 0, 0, 0],
+        epoch: 0,
+        genesis_validators_root: vec![0xaa; 32],
+    }
+}
+
+fn electra_aggregate_req(fork_id: u32) -> sv2::SignElectraAggregateAndProofRequest {
+    let agg = crypto::test_utils::kat_electra_aggregate_and_proof();
+    sv2::SignElectraAggregateAndProofRequest {
+        pubkey: KNOWN_PUBKEY_BYTES.to_vec(),
+        fork_info: Some(kat_fork_info(fork_id as u8)),
+        aggregator_index: agg.aggregator_index,
+        aggregate_ssz: eth_types::encode_electra_attestation_ssz(&agg.aggregate).unwrap(),
+        selection_proof: agg.selection_proof,
+        fork_id,
+    }
+}
+
+fn assert_no_attestation_row(db_path: &std::path::Path) {
+    let db = slashing::SlashingDb::open(db_path).expect("re-open db");
+    let pubkey_hex = format!("0x{}", hex::encode(*KNOWN_PUBKEY_BYTES));
+    assert!(db.get_attestations(&pubkey_hex).expect("get_attestations").is_empty());
+}
+
+#[tokio::test]
+async fn electra_aggregate_signs_the_known_answer_and_stages_no_row() {
+    let pubkey = crypto::PublicKey::from_bytes(&*KNOWN_PUBKEY_BYTES).unwrap();
+    for (fork_id, kat) in [
+        (5, crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT),
+        (6, crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT_FULU),
+    ] {
+        let (svc, db_path) = make_service_with_db();
+        let response = svc
+            .sign_electra_aggregate_and_proof(Request::new(electra_aggregate_req(fork_id)))
+            .await
+            .unwrap_or_else(|e| panic!("fork_id {fork_id}: {e}"));
+        let signature = crypto::Signature::from_bytes(&response.into_inner().signature).unwrap();
+        signature
+            .verify(&pubkey, &kat)
+            .unwrap_or_else(|e| panic!("fork_id {fork_id}: not the Electra aggregate root: {e}"));
+        assert_no_attestation_row(&db_path);
+    }
+}
+
+#[tokio::test]
+async fn electra_aggregate_rpc_refuses_other_forks() {
+    let (svc, _db_path) = make_service_with_db();
+    for fork_id in [0, 4, 7, 99] {
+        let mut req = electra_aggregate_req(5);
+        req.fork_id = fork_id;
+        let err = svc
+            .sign_electra_aggregate_and_proof(Request::new(req))
+            .await
+            .expect_err("only Electra and Fulu use this RPC");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "fork_id {fork_id}: {err}");
+        assert!(err.message().contains("fork_id"), "fork_id {fork_id}: {}", err.message());
+    }
+}
+
+#[tokio::test]
+async fn electra_aggregate_rpc_refuses_invalid_fields() {
+    let (svc, db_path) = make_service_with_db();
+    let mut legacy_layout = electra_aggregate_req(5);
+    legacy_layout.aggregate_ssz = sample_aggregate_ssz(49, 50);
+    let mut short_proof = electra_aggregate_req(5);
+    short_proof.selection_proof = vec![0xbb; 95];
+    let mut no_fork_info = electra_aggregate_req(5);
+    no_fork_info.fork_info = None;
+    let mut short_pubkey = electra_aggregate_req(5);
+    short_pubkey.pubkey = vec![0x01; 47];
+    for (case, req) in [
+        ("legacy attestation layout", legacy_layout),
+        ("95-byte selection proof", short_proof),
+        ("no fork_info", no_fork_info),
+        ("47-byte pubkey", short_pubkey),
+    ] {
+        let err = svc
+            .sign_electra_aggregate_and_proof(Request::new(req))
+            .await
+            .expect_err("an invalid request is refused");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{case}: {err}");
+    }
+    assert_no_attestation_row(&db_path);
+}
+
+/// The legacy RPC signs the pre-Electra root. At Electra and later it must
+/// refuse, also for a buffer that it can decode.
+#[tokio::test]
+async fn legacy_aggregate_rpc_refuses_electra_and_later() {
+    let (svc, db_path) = make_service_with_db();
+    for fork_id in [5, 6] {
+        let mut req = make_aggregate_req(49, 50);
+        req.fork_id = fork_id;
+        let err = svc
+            .sign_aggregate_and_proof(Request::new(req))
+            .await
+            .expect_err("legacy root at Electra or later");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "fork_id {fork_id}: {err}");
+        assert!(
+            err.message().contains("SignElectraAggregateAndProof"),
+            "fork_id {fork_id}: {}",
+            err.message()
+        );
+    }
+    assert_no_attestation_row(&db_path);
+
+    let mut deneb = make_aggregate_req(49, 50);
+    deneb.fork_id = 4;
+    svc.sign_aggregate_and_proof(Request::new(deneb)).await.expect("Deneb still signs");
+}
+
+fn mainnet_fork_info(version: u8) -> sv2::ForkInfo {
+    sv2::ForkInfo {
+        previous_version: vec![version - 1, 0, 0, 0],
+        current_version: vec![version, 0, 0, 0],
+        epoch: 0,
+        genesis_validators_root: eth_types::NetworkPreset::MAINNET.genesis_validators_root.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn electra_aggregate_rpc_refuses_a_fork_id_that_contradicts_the_mainnet_version() {
+    let (svc, db_path) = make_service_with_db();
+    let mut deneb_version = electra_aggregate_req(5);
+    deneb_version.fork_info = Some(mainnet_fork_info(4));
+    let err = svc
+        .sign_electra_aggregate_and_proof(Request::new(deneb_version))
+        .await
+        .expect_err("fork_id 5 with the mainnet Deneb version must be refused");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{}", err.message());
+    assert!(err.message().contains("does not agree with current_version"), "{}", err.message());
+    assert_no_attestation_row(&db_path);
+
+    let mut electra_version = electra_aggregate_req(5);
+    electra_version.fork_info = Some(mainnet_fork_info(5));
+    svc.sign_electra_aggregate_and_proof(Request::new(electra_version))
+        .await
+        .expect("fork_id 5 with the mainnet Electra version signs");
+}
+
+#[tokio::test]
+async fn legacy_aggregate_rpc_refuses_a_fork_id_that_contradicts_the_mainnet_version() {
+    let (svc, _db_path) = make_service_with_db();
+    let mut electra_version = make_aggregate_req(9, 10);
+    electra_version.fork_info = Some(mainnet_fork_info(5));
+    let err = svc
+        .sign_aggregate_and_proof(Request::new(electra_version))
+        .await
+        .expect_err("fork_id 4 with the mainnet Electra version must be refused");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{}", err.message());
+    assert!(err.message().contains("does not agree with current_version"), "{}", err.message());
+
+    let mut deneb_version = make_aggregate_req(9, 10);
+    deneb_version.fork_info = Some(mainnet_fork_info(4));
+    svc.sign_aggregate_and_proof(Request::new(deneb_version))
+        .await
+        .expect("fork_id 4 with the mainnet Deneb version signs");
 }

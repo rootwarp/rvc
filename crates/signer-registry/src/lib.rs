@@ -237,6 +237,13 @@ pub const REGISTERED_METHODS: &[SigningMethod] = &[
     },
     SigningMethod {
         service: V2_SIGNER_SERVICE,
+        method: "SignElectraAggregateAndProof",
+        message_kind: MessageKind::ElectraAggregate,
+        gate_routing: GateRouting::Gated,
+        gate_method: Some("sign_aggregate_and_proof"),
+    },
+    SigningMethod {
+        service: V2_SIGNER_SERVICE,
         method: "SignRandaoReveal",
         message_kind: MessageKind::RandaoReveal,
         gate_routing: GateRouting::NonSlashable,

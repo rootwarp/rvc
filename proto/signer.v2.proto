@@ -16,6 +16,7 @@ service SignerService {
   rpc SignBlindedBeaconBlock           (SignBlindedBeaconBlockRequest)           returns (SignResponse);
   rpc SignAttestationData              (SignAttestationDataRequest)              returns (SignResponse);
   rpc SignAggregateAndProof            (SignAggregateAndProofRequest)            returns (SignResponse);
+  rpc SignElectraAggregateAndProof     (SignElectraAggregateAndProofRequest)     returns (SignResponse);
   rpc SignSyncCommitteeMessage         (SignSyncCommitteeMessageRequest)         returns (SignResponse);
   rpc SignSyncAggregatorSelectionData  (SignSyncAggregatorSelectionDataRequest)  returns (SignResponse);
   rpc SignContributionAndProof         (SignContributionAndProofRequest)         returns (SignResponse);
@@ -63,13 +64,24 @@ message SignAttestationDataRequest {
   AttestationData data      = 3;
   uint32          fork_id   = 4;   // PHASE0 .. FULU enum
 }
+// Pre-Electra only: the server refuses fork_id ELECTRA (5) and later, because
+// this Attestation layout has no committee_bits.
 message SignAggregateAndProofRequest {
   bytes    pubkey           = 1;
   ForkInfo fork_info        = 2;
   uint64   aggregator_index = 3;
   bytes    aggregate_ssz    = 4;   // SSZ-encoded Attestation
   bytes    selection_proof  = 5;   // 96 bytes BLS
-  uint32   fork_id          = 6;   // PHASE0 .. FULU enum
+  uint32   fork_id          = 6;   // PHASE0 .. DENEB enum
+}
+// Electra and Fulu aggregate (EIP-7549). Gloas aggregates use SignRoot.
+message SignElectraAggregateAndProofRequest {
+  bytes    pubkey           = 1;
+  ForkInfo fork_info        = 2;
+  uint64   aggregator_index = 3;
+  bytes    aggregate_ssz    = 4;   // SSZ-encoded Electra Attestation (with committee_bits)
+  bytes    selection_proof  = 5;   // 96 bytes BLS
+  uint32   fork_id          = 6;   // ELECTRA (5) or FULU (6)
 }
 
 // --- SYNC ---

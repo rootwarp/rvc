@@ -208,6 +208,26 @@ impl SignerServiceV2 for MockV2Signer {
         Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
     }
 
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        request: Request<rvc_grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        let r = request.into_inner();
+        let fi =
+            r.fork_info.as_ref().ok_or_else(|| Status::invalid_argument("missing fork_info"))?;
+        let (_prev, curr, gvr) = Self::extract_fork_info(fi);
+        let aggregate = eth_types::decode_electra_attestation_ssz(&r.aggregate_ssz)
+            .map_err(|e| Status::invalid_argument(format!("SSZ decode: {e}")))?;
+        let agg = eth_types::ElectraAggregateAndProof {
+            aggregator_index: r.aggregator_index,
+            aggregate,
+            selection_proof: r.selection_proof,
+        };
+        let domain = compute_domain(DOMAIN_AGGREGATE_AND_PROOF, curr, gvr);
+        let root = compute_signing_root(&agg, domain);
+        Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         request: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -725,6 +745,13 @@ impl SignerServiceV2 for UnimplementedV2Signer {
     async fn sign_selection_proof(
         &self,
         _request: Request<rvc_grpc_signer::proto::signer_v2::SignSelectionProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        Err(Status::unimplemented("legacy stand-in: v2 signing unavailable"))
+    }
+
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        _request: Request<rvc_grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
     ) -> Result<Response<SignResponse>, Status> {
         Err(Status::unimplemented("legacy stand-in: v2 signing unavailable"))
     }

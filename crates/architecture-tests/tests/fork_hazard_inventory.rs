@@ -132,9 +132,9 @@ const fn inv(
 
 /// Exact per-class counts. Update together with [`INVENTORY`] and the audit doc.
 const EXPECTED_COUNTS: [(Class, usize); 5] = [
-    (Class::GeForkName, 60),
+    (Class::GeForkName, 62),
     (Class::IndexZero, 8),
-    (Class::MatchForkName, 13),
+    (Class::MatchForkName, 14),
     (Class::StringDispatch, 12),
     (Class::Entries, 9),
 ];
@@ -477,6 +477,15 @@ const INVENTORY: &[Inv] = &[
     ),
     inv(
         "crates/grpc-signer/src/client.rs",
+        "<GrpcRemoteSigner as TypedSigner>::sign_electra_aggregate_and_proof",
+        Class::GeForkName,
+        false,
+        "if ctx.fork_name < ForkName::Electra {",
+        Verdict::InheritIntentionally,
+        "1288",
+    ),
+    inv(
+        "crates/grpc-signer/src/client.rs",
         "GrpcRemoteSigner::uses_gloas_rpc",
         Class::GeForkName,
         false,
@@ -636,6 +645,15 @@ const INVENTORY: &[Inv] = &[
         "matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas)",
         Verdict::InheritIntentionally,
         "4.20c",
+    ),
+    inv(
+        "crates/signer-server/src/grpc_common.rs",
+        "validate_legacy_aggregate_fork_id",
+        Class::GeForkName,
+        false,
+        "if fork_id >= ForkName::Electra.id() {",
+        Verdict::InheritIntentionally,
+        "1288",
     ),
     inv(
         "crates/signer/src/lib.rs",
@@ -872,6 +890,15 @@ const INVENTORY: &[Inv] = &[
         "matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas) #8558b6a2",
         Verdict::InheritIntentionally,
         "4.20c",
+    ),
+    inv(
+        "crates/signer-server/src/grpc_common.rs",
+        "validate_electra_aggregate_fork_id",
+        Class::MatchForkName,
+        true,
+        "match ForkName::try_from(fork_id) { #12238803",
+        Verdict::DecidedNotInherited,
+        "1288",
     ),
     // Class 4
     inv(

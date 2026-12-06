@@ -37,6 +37,7 @@ const SIGNER_SPANS: &[&str] = &[
     "signer.v2.sign_block_header",
     "signer.v2.sign_root",
     "signer.v2.sign_selection_proof",
+    "signer.v2.sign_electra_aggregate_and_proof",
 ];
 
 const PEER_SPANS: &[&str] = &[
@@ -237,6 +238,16 @@ async fn test_signer_span_pubkey_attributes_are_truncated() {
             pubkey: pubkey.clone(),
             fork_info: None,
             slot: 0,
+        }))
+        .await;
+    let _ = svc
+        .sign_electra_aggregate_and_proof(Request::new(sv2::SignElectraAggregateAndProofRequest {
+            pubkey: pubkey.clone(),
+            fork_info: None,
+            aggregator_index: 0,
+            aggregate_ssz: Vec::new(),
+            selection_proof: Vec::new(),
+            fork_id: 5,
         }))
         .await;
     let _ = svc

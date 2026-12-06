@@ -467,6 +467,19 @@ async fn every_signer_request_gets_a_threshold_signature() {
             fork_id: 4,
         }
     );
+    let electra = crypto::test_utils::kat_electra_aggregate_and_proof();
+    let electra_kat = hex::encode(crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT);
+    sign!(
+        sign_electra_aggregate_and_proof,
+        &electra_kat,
+        SignElectraAggregateAndProofRequest {
+            fork_info: fork([5, 0, 0, 0], &[0xaa; 32]),
+            aggregator_index: electra.aggregator_index,
+            aggregate_ssz: eth_types::encode_electra_attestation_ssz(&electra.aggregate).unwrap(),
+            selection_proof: electra.selection_proof.clone(),
+            fork_id: 5,
+        }
+    );
     sign!(
         sign_sync_committee_message,
         kat::KAT_DUTY_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT,

@@ -21,7 +21,7 @@
 //! | RANDAO, voluntary exit, builder registration | supported, unchanged | legacy typed RPC |
 //! | Block / blinded block | supported via the header RPC | 4.20a `SignBlockHeader`; Gloas `body_root` from `gloas_body_root` (P5 5.11b) through 4.21's `sign_block_header`. `sign_block` / `sign_blinded_block` refuse at Gloas (no Electra/Deneb body hash). |
 //! | Aggregate-and-proof | pre-Gloas legacy RPC; Gloas refused | `SignAggregateAndProof` before Gloas. An over-long bitlist returns an error instead of hashing. At Gloas the caller uses `sign_aggregate_and_proof_root`. |
-//! | Electra aggregate-and-proof | refused | Legacy `SignAggregateAndProof` drops `committee_bits`. This client does not send Electra aggregates on `SignRoot`. At Gloas the error still names `sign_aggregate_and_proof_root`. |
+//! | Electra aggregate-and-proof | Electra and Fulu via its own RPC; Gloas refused | `SignElectraAggregateAndProof` carries the Electra `Attestation` SSZ with `committee_bits`. An old signer without it gives an "update rvc-signer" error. Before Electra it is refused. At Gloas the error names `sign_aggregate_and_proof_root`. |
 //! | contribution-and-proof | supported via the root RPC at Gloas | 4.20a `SignRoot` at Gloas; legacy `SignContributionAndProof` before Gloas |
 //! | PTC payload attestation | supported via the root RPC | 4.20a `SignRoot` |
 //! | Proposer preferences | supported via the root RPC | 4.20a `SignRoot` |
@@ -47,11 +47,11 @@ use crypto::{InsecureGate, InsecureMode};
 use crypto::{PublicKey, Signature, PUBLIC_KEY_BYTES_LEN};
 use eth_types::{
     encode_attestation_ssz, encode_beacon_block_ssz, encode_blinded_beacon_block_ssz,
-    encode_sync_committee_contribution_ssz, AggregateAndProof, AttestationData, BeaconBlock,
-    BeaconBlockHeader, BlindedBeaconBlock, BuilderRequestAuth, ContributionAndProof,
-    ElectraAggregateAndProof, Epoch, ForkName, PayloadAttestationData, ProposerPreferences, Root,
-    Slot, SyncAggregatorSelectionData, ValidatorRegistrationV1, VoluntaryExit,
-    DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER,
+    encode_electra_attestation_ssz, encode_sync_committee_contribution_ssz, AggregateAndProof,
+    AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock, BuilderRequestAuth,
+    ContributionAndProof, ElectraAggregateAndProof, Epoch, ForkName, PayloadAttestationData,
+    ProposerPreferences, Root, Slot, SyncAggregatorSelectionData, ValidatorRegistrationV1,
+    VoluntaryExit, DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_APPLICATION_BUILDER, DOMAIN_BEACON_ATTESTER,
     DOMAIN_BEACON_BUILDER, DOMAIN_BEACON_PROPOSER, DOMAIN_BUILDER_REQUEST_AUTH,
     DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PROPOSER_PREFERENCES, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO,
     DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE, DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
@@ -65,9 +65,10 @@ use crate::proto::signer_v2::{
     Checkpoint as ProtoCheckpoint, Duty, ForkInfo as ProtoForkInfo, ProposerPreferencesDuty,
     SignAggregateAndProofRequest, SignAttestationDataRequest, SignBeaconBlockRequest,
     SignBlindedBeaconBlockRequest, SignBlockHeaderRequest, SignBuilderRegistrationRequest,
-    SignContributionAndProofRequest, SignRandaoRevealRequest, SignResponse, SignRootRequest,
-    SignSelectionProofRequest, SignSyncAggregatorSelectionDataRequest,
-    SignSyncCommitteeMessageRequest, SignVoluntaryExitRequest,
+    SignContributionAndProofRequest, SignElectraAggregateAndProofRequest, SignRandaoRevealRequest,
+    SignResponse, SignRootRequest, SignSelectionProofRequest,
+    SignSyncAggregatorSelectionDataRequest, SignSyncCommitteeMessageRequest,
+    SignVoluntaryExitRequest,
 };
 
 // RF2-15: v1 SignerService surface fully retired from this crate; connect and
@@ -315,10 +316,12 @@ impl GrpcRemoteSigner {
                 rpc: rpc_name,
                 details: status.message().to_string(),
             }
-        } else if status.code() == tonic::Code::Unimplemented && rpc_name == "SignSelectionProof" {
-            SigningError::RemoteSignerError(
-                "the remote signer has no SignSelectionProof call: update rvc-signer".to_string(),
-            )
+        } else if status.code() == tonic::Code::Unimplemented
+            && matches!(rpc_name, "SignSelectionProof" | "SignElectraAggregateAndProof")
+        {
+            SigningError::RemoteSignerError(format!(
+                "the remote signer has no {rpc_name} call: update rvc-signer"
+            ))
         } else {
             SigningError::RemoteSignerError(format!(
                 "gRPC {rpc_name} failed ({}): {}",
@@ -751,15 +754,43 @@ impl TypedSigner for GrpcRemoteSigner {
         agg: &ElectraAggregateAndProof,
         ctx: &SignContext,
     ) -> Result<Signature, SigningError> {
-        let _ = agg;
         if Self::uses_gloas_rpc(ctx) {
             return Err(Self::gloas_aggregate_requires_root());
         }
-        // SignAggregateAndProof cannot carry committee_bits. Putting this
-        // object on SignRoot would change the RPC pre-Gloas signers receive.
-        Err(SigningError::LocalRejected(
-            "legacy SignAggregateAndProof drops committee_bits; this client does not send Electra aggregates on SignRoot".to_string(),
-        ))
+        if ctx.fork_name < ForkName::Electra {
+            return Err(SigningError::LocalRejected(format!(
+                "SignElectraAggregateAndProof needs Electra or later; refused at {}",
+                ctx.fork_name.as_ref()
+            )));
+        }
+        let invalid = |error: String| {
+            SigningError::LocalRejected(format!("invalid electra aggregate and proof: {error}"))
+        };
+        agg.try_tree_hash_root().map_err(|e| invalid(e.to_string()))?;
+        let aggregate_ssz =
+            encode_electra_attestation_ssz(&agg.aggregate).map_err(|e| invalid(e.to_string()))?;
+        let fork_id = Self::fork_id(ctx);
+        let req = SignElectraAggregateAndProofRequest {
+            pubkey: ctx.pubkey.to_bytes().to_vec(),
+            fork_info: Some(Self::make_fork_info(ctx)),
+            aggregator_index: agg.aggregator_index,
+            aggregate_ssz,
+            selection_proof: agg.selection_proof.clone(),
+            fork_id,
+        };
+        let fork_version = ctx.fork_info.current_version;
+        let gvr = ctx.fork_info.genesis_validators_root;
+        self.sign_rpc(
+            ctx,
+            "electra_aggregate_and_proof",
+            "SignElectraAggregateAndProof",
+            || signing_root_with_fork_version(agg, DOMAIN_AGGREGATE_AND_PROOF, fork_version, gvr),
+            req,
+            move |mut client, request| async move {
+                client.sign_electra_aggregate_and_proof(request).await
+            },
+        )
+        .await
     }
 
     async fn sign_sync_committee_message(
@@ -1822,6 +1853,13 @@ mod tests {
         async fn sign_selection_proof(
             &self,
             _request: tonic::Request<crate::proto::signer_v2::SignSelectionProofRequest>,
+        ) -> Result<tonic::Response<SignResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused in traceparent test"))
+        }
+
+        async fn sign_electra_aggregate_and_proof(
+            &self,
+            _request: tonic::Request<crate::proto::signer_v2::SignElectraAggregateAndProofRequest>,
         ) -> Result<tonic::Response<SignResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in traceparent test"))
         }

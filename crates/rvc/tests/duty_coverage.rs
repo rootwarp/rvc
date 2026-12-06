@@ -1513,6 +1513,12 @@ async fn start_plaintext_mock(
         ) -> Result<Response<SignResponse>, Status> {
             Err(Status::unimplemented("mock"))
         }
+        async fn sign_electra_aggregate_and_proof(
+            &self,
+            _: Request<grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
+        ) -> Result<Response<SignResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
 
         async fn sign_sync_aggregator_selection_data(
             &self,

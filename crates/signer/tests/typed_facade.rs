@@ -865,6 +865,26 @@ impl SignerServiceV2 for CapturingV2 {
         Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
     }
 
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        request: Request<grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
+    ) -> Result<Response<SignResponse>, Status> {
+        let r = request.into_inner();
+        self.record("sign_electra_aggregate_and_proof", r.encode_to_vec());
+        let fi = r.fork_info.as_ref().ok_or_else(|| Status::invalid_argument("fork_info"))?;
+        let (curr, gvr) = Self::fork(fi);
+        let aggregate = eth_types::decode_electra_attestation_ssz(&r.aggregate_ssz)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let agg = ElectraAggregateAndProof {
+            aggregator_index: r.aggregator_index,
+            aggregate,
+            selection_proof: r.selection_proof,
+        };
+        let domain = crypto::compute_domain(DOMAIN_AGGREGATE_AND_PROOF, curr, gvr);
+        let root = crypto::compute_signing_root(&agg, domain);
+        Ok(Response::new(SignResponse { signature: self.bls_sign(&root) }))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         request: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -1094,14 +1114,7 @@ async fn test_every_typed_signer_method_reached_from_validator_signer() {
     svc.sign_randao_reveal(3, &pk, &schedule, &gvr).await.unwrap();
     svc.sign_sync_committee_message(&[0x88; 32], 100, &pk, &schedule, &gvr).await.unwrap();
     svc.sign_aggregate_and_proof(&aggregate(), &pk, &schedule, &gvr).await.unwrap();
-    let electra_err = svc
-        .sign_electra_aggregate_and_proof(&electra_aggregate(), &pk, &schedule, &gvr)
-        .await
-        .expect_err("Electra aggregate over gRPC must fail closed");
-    assert!(
-        matches!(electra_err, SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" }),
-        "expected UnsupportedDuty, got {electra_err:?}"
-    );
+    svc.sign_electra_aggregate_and_proof(&electra_aggregate(), &pk, &schedule, &gvr).await.unwrap();
     svc.sign_voluntary_exit(&VoluntaryExit { epoch: 1, validator_index: 0 }, &pk, &schedule, &gvr)
         .await
         .unwrap();
@@ -1125,6 +1138,7 @@ async fn test_every_typed_signer_method_reached_from_validator_signer() {
         "sign_randao_reveal",
         "sign_sync_committee_message",
         "sign_aggregate_and_proof",
+        "sign_electra_aggregate_and_proof",
         "sign_voluntary_exit",
         "sign_builder_registration",
         "sign_sync_aggregator_selection",
@@ -1135,14 +1149,12 @@ async fn test_every_typed_signer_method_reached_from_validator_signer() {
     ] {
         assert!(seen.contains(name), "TypedSigner::{name} was not reached; seen={seen:?}");
     }
-    assert!(
-        !seen.contains("sign_electra_aggregate_and_proof"),
-        "Electra gRPC aggregate must not be sent; seen={seen:?}"
-    );
 }
 
+/// 2049 bits are more than a pre-Electra `Bitlist[2048]`, but valid at Electra:
+/// the aggregate goes to the Electra typed call, never to the legacy one.
 #[tokio::test]
-async fn electra_grpc_aggregate_with_2049_bits_is_refused() {
+async fn electra_grpc_aggregate_with_2049_bits_uses_the_electra_call() {
     let sk = SecretKey::generate();
     let pk = sk.public_key();
     let rec = Arc::new(RecordingTyped::new(&sk));
@@ -1155,20 +1167,57 @@ async fn electra_grpc_aggregate_with_2049_bits_is_refused() {
     let mut bytes = vec![0xff; len];
     bytes[len - 1] = ((1u8 << sentinel_bit) - 1) | (1u8 << sentinel_bit);
     electra.aggregate.aggregation_bits = bytes;
-    let err = svc
+    let signature = svc
         .sign_electra_aggregate_and_proof(&electra, &pk, &fulu_schedule(), &GVR)
         .await
-        .expect_err("a gRPC Electra aggregate must fail closed");
-    assert!(
-        matches!(err, SignerError::UnsupportedDuty { duty: "electra_aggregate_and_proof" }),
-        "expected UnsupportedDuty, got {err:?}"
-    );
+        .expect("a gRPC Electra aggregate is signed");
+    let ctx = crypto::SigningCtx { fork_schedule: &fulu_schedule(), genesis_validators_root: GVR };
+    let root = crypto::signing_root_for(&crypto::DutyRef::ElectraAggregateAndProof(&electra), &ctx);
+    assert!(signature.verify(&pk, &root).is_ok());
     let seen = rec.seen.lock().unwrap().clone();
+    assert!(seen.contains("sign_electra_aggregate_and_proof"), "seen={seen:?}");
     assert!(
-        !seen.contains("sign_aggregate_and_proof")
-            && !seen.contains("sign_electra_aggregate_and_proof"),
-        "the legacy RPC must not be called; seen={seen:?}"
+        !seen.contains("sign_aggregate_and_proof"),
+        "the legacy call is not used; seen={seen:?}"
     );
+}
+
+/// Client to server: the real gRPC client and `signer-server` sign the KAT
+/// Electra aggregate at Electra and at Fulu.
+#[tokio::test]
+async fn in_process_signer_server_signs_electra_and_fulu_aggregates() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let mut km = KeyManager::new();
+    km.insert(SecretKey::from_bytes(&sk.to_bytes()).unwrap());
+    let backend = Arc::new(MemBackend { km });
+    let db = open_db();
+    let impl_svc =
+        signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), db);
+
+    allow_insecure();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(signer_server::SignerServiceServerV2::new(impl_svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let svc = grpc_vc(connect_grpc(addr).await);
+    let agg = crypto::test_utils::kat_electra_aggregate_and_proof();
+    let electra = fulu_schedule();
+    // The KAT slot (epoch 50) is Fulu here.
+    let fulu = ForkSchedule { electra_fork_epoch: 40, fulu_fork_epoch: 50, ..fulu_schedule() };
+    for (schedule, kat) in [
+        (electra, crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT),
+        (fulu, crypto::test_utils::KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT_FULU),
+    ] {
+        let signature = svc
+            .sign_electra_aggregate_and_proof(&agg, &pk, &schedule, &[0xaa; 32])
+            .await
+            .expect("Electra aggregate through in-process signer-server");
+        assert!(signature.verify(&pk, &kat).is_ok(), "not the KAT signing root");
+    }
 }
 
 fn local_bls_backend(sk_bytes: [u8; 32]) -> Arc<dyn Signer> {

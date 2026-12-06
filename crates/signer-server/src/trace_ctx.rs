@@ -24,7 +24,7 @@
 /// historical `signer.v2.*` instrument name. The tracing span name is
 /// `grpc.sign`. Correlation fields are the union of every v2 sign handler's
 /// `fields(...)` set, declared `tracing::field::Empty` and late-bound with
-/// `Span::current().record` after the payload parses. All thirteen
+/// `Span::current().record` after the payload parses. All fourteen
 /// `SignerServiceV2` sign handlers use this builder (TRC-3c / TRC-3d).
 pub(crate) fn server_span(
     otel_name: &'static str,
@@ -52,7 +52,8 @@ mod tests {
 
     use super::*;
 
-    /// Ten names from `0ae9a09`, plus `sign_block_header`, `sign_root` and `sign_selection_proof`.
+    /// Ten names from `0ae9a09`, plus `sign_block_header`, `sign_root`,
+    /// `sign_selection_proof` and `sign_electra_aggregate_and_proof`.
     const V2_SIGN_OTEL_NAMES: &[&str] = &[
         "signer.v2.sign_beacon_block",
         "signer.v2.sign_blinded_beacon_block",
@@ -67,6 +68,7 @@ mod tests {
         "signer.v2.sign_block_header",
         "signer.v2.sign_root",
         "signer.v2.sign_selection_proof",
+        "signer.v2.sign_electra_aggregate_and_proof",
     ];
 
     /// Union of `SignerServiceV2` sign-handler span fields, plus the OTel
@@ -109,7 +111,7 @@ mod tests {
             0,
             "SignerServiceV2 must not carry #[tracing::instrument] (TRC-3d)"
         );
-        assert_eq!(V2_SIGN_OTEL_NAMES.len(), 13);
+        assert_eq!(V2_SIGN_OTEL_NAMES.len(), 14);
         for name in V2_SIGN_OTEL_NAMES {
             assert!(
                 src.contains(&format!("server_span(\"{name}\"")),

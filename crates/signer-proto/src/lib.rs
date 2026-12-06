@@ -206,6 +206,22 @@ mod tests {
             [("pubkey".into(), 1), ("fork_info".into(), 2), ("slot".into(), 3)]
         );
         assert_eq!(
+            proto_message_fields(PROTO, "SignElectraAggregateAndProofRequest"),
+            proto_message_fields(PROTO, "SignAggregateAndProofRequest"),
+            "the Electra aggregate request keeps the legacy field numbers"
+        );
+        assert_eq!(
+            proto_message_fields(PROTO, "SignAggregateAndProofRequest"),
+            [
+                ("pubkey".into(), 1),
+                ("fork_info".into(), 2),
+                ("aggregator_index".into(), 3),
+                ("aggregate_ssz".into(), 4),
+                ("selection_proof".into(), 5),
+                ("fork_id".into(), 6),
+            ]
+        );
+        assert_eq!(
             proto_message_fields(PROTO, "PartialSignBlockHeaderRequest"),
             [
                 ("requester_index".into(), 1),
@@ -566,6 +582,12 @@ mod tests {
             async fn sign_selection_proof(
                 &self,
                 _request: Request<crate::signer_v2::SignSelectionProofRequest>,
+            ) -> Result<Response<SignResponse>, Status> {
+                Err(Status::unimplemented("test stub"))
+            }
+            async fn sign_electra_aggregate_and_proof(
+                &self,
+                _request: Request<crate::signer_v2::SignElectraAggregateAndProofRequest>,
             ) -> Result<Response<SignResponse>, Status> {
                 Err(Status::unimplemented("test stub"))
             }

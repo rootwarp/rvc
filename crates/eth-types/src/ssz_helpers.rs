@@ -8,11 +8,13 @@
 //! `TryFrom<u32>` impl. **`fork_id` is not a layout dispatcher**: encoders
 //! ignore it, and decoders use a single fixed layout per type. In particular
 //! [`decode_attestation_ssz`] always expects the pre-Electra three-field
-//! attestation shape (see below). A live mainnet Electra VC may still send
-//! `fork_id = 5` with that pre-Electra-shaped buffer — that path must keep
-//! working. Electra-shaped four-field buffers are rejected with
+//! attestation shape (see below). The decoder still accepts that shape with
+//! `fork_id = 5`; the signer's `SignAggregateAndProof` refuses it at Electra
+//! and later, because it would sign the pre-Electra root. Electra-shaped
+//! four-field buffers are rejected with
 //! [`SszDecodeError::ElectraLayoutUnsupported`] rather than misparsed.
-//! A real `ElectraAttestation` SSZ codec is out of scope for these helpers.
+//! The Electra layout has its own codec, [`encode_electra_attestation_ssz`] and
+//! [`decode_electra_attestation_ssz`], which takes no `fork_id`.
 //!
 //! The allowlist is independent of [`crate::ForkName`] so adding a variant
 //! cannot silently admit new bytes to these fixed pre-Electra decoders. After
@@ -53,7 +55,8 @@ use std::ops::RangeInclusive;
 use thiserror::Error;
 
 use crate::{
-    Attestation, AttestationData, BeaconBlock, BlindedBeaconBlock, SyncCommitteeContribution,
+    Attestation, AttestationData, BeaconBlock, BlindedBeaconBlock, ElectraAttestation,
+    SyncCommitteeContribution,
 };
 
 /// Errors that can occur when decoding SSZ bytes into a consensus type.
@@ -224,6 +227,47 @@ pub fn decode_attestation_ssz(bytes: &[u8], fork_id: u32) -> Result<Attestation,
 
     Ok(Attestation { aggregation_bits, data, signature })
 }
+
+// ============================================================
+// ElectraAttestation (EIP-7549)
+// ============================================================
+
+/// SSZ-encode an Electra [`ElectraAttestation`] (spec layout, with `committee_bits`).
+///
+/// Returns [`SszDecodeError::InvalidEncoding`] and does not panic when
+/// `aggregation_bits` is not a `Bitlist[MAX_VALIDATORS_PER_SLOT]`, `signature`
+/// is not 96 bytes, or `committee_bits` is not 8 bytes.
+pub fn encode_electra_attestation_ssz(att: &ElectraAttestation) -> Result<Vec<u8>, SszDecodeError> {
+    crate::try_electra_aggregation_bits(&att.aggregation_bits)
+        .map_err(|e| SszDecodeError::InvalidEncoding(format!("aggregation_bits: {e:?}")))?;
+    if att.signature.len() != crate::SIGNATURE_BYTES_LEN {
+        return Err(SszDecodeError::InvalidEncoding(format!(
+            "signature must be {} bytes, got {}",
+            crate::SIGNATURE_BYTES_LEN,
+            att.signature.len()
+        )));
+    }
+    if att.committee_bits.len() != ELECTRA_COMMITTEE_BITS_LEN {
+        return Err(SszDecodeError::InvalidEncoding(format!(
+            "committee_bits must be {ELECTRA_COMMITTEE_BITS_LEN} bytes, got {}",
+            att.committee_bits.len()
+        )));
+    }
+    Ok(ssz::Encode::as_ssz_bytes(att))
+}
+
+/// SSZ-decode an Electra [`ElectraAttestation`] (spec layout, with `committee_bits`).
+///
+/// The inverse of [`encode_electra_attestation_ssz`]. A buffer of another
+/// layout, a bitlist without its sentinel bit, or extra bytes give
+/// [`SszDecodeError::InvalidEncoding`].
+pub fn decode_electra_attestation_ssz(bytes: &[u8]) -> Result<ElectraAttestation, SszDecodeError> {
+    <ElectraAttestation as ssz::Decode>::from_ssz_bytes(bytes)
+        .map_err(|e| SszDecodeError::InvalidEncoding(format!("Electra Attestation: {e:?}")))
+}
+
+/// `Bitvector[MAX_COMMITTEES_PER_SLOT]` length in bytes.
+const ELECTRA_COMMITTEE_BITS_LEN: usize = (crate::MAX_COMMITTEES_PER_SLOT / 8) as usize;
 
 // ============================================================
 // SyncCommitteeContribution
@@ -732,5 +776,96 @@ mod tests {
             matches!(result, Err(SszDecodeError::ElectraLayoutUnsupported { fork_id: 5 })),
             "got {result:?}"
         );
+    }
+    /// SSZ of the Electra `Attestation` of the Electra `AggregateAndProof` KAT,
+    /// from `eth-ssz-specs==0.1.0` (pyspec SSZ): bits `0xffffffff`, slot 1600,
+    /// index 0, roots `0x01…`/`0x02…`/`0x03…`, epochs 49/50, signature `0xaa…`,
+    /// committee bits `0x01` then seven zero bytes.
+    const EXTERNAL_ELECTRA_ATTESTATION_SSZ: &str = concat!(
+        "ec00000040060000000000000000000000000000",
+        "0101010101010101010101010101010101010101010101010101010101010101",
+        "3100000000000000",
+        "0202020202020202020202020202020202020202020202020202020202020202",
+        "3200000000000000",
+        "0303030303030303030303030303030303030303030303030303030303030303",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0100000000000000",
+        "ffffffff",
+    );
+
+    fn kat_electra_attestation() -> ElectraAttestation {
+        ElectraAttestation {
+            aggregation_bits: vec![0xff; 4],
+            data: AttestationData {
+                slot: 1600,
+                index: 0,
+                beacon_block_root: [0x01; 32],
+                source: Checkpoint { epoch: 49, root: [0x02; 32] },
+                target: Checkpoint { epoch: 50, root: [0x03; 32] },
+            },
+            signature: vec![0xaa; 96],
+            committee_bits: vec![0x01, 0, 0, 0, 0, 0, 0, 0],
+        }
+    }
+
+    #[test]
+    fn electra_attestation_encodes_to_the_pyspec_bytes() {
+        let encoded = encode_electra_attestation_ssz(&kat_electra_attestation()).unwrap();
+        assert_eq!(hex::encode(encoded), EXTERNAL_ELECTRA_ATTESTATION_SSZ);
+    }
+
+    #[test]
+    fn electra_attestation_decodes_from_the_pyspec_bytes() {
+        let bytes = hex::decode(EXTERNAL_ELECTRA_ATTESTATION_SSZ).unwrap();
+        assert_eq!(decode_electra_attestation_ssz(&bytes).unwrap(), kat_electra_attestation());
+    }
+
+    #[test]
+    fn electra_attestation_encode_refuses_invalid_fields_without_panic() {
+        let mut no_sentinel = kat_electra_attestation();
+        no_sentinel.aggregation_bits = vec![0xff, 0x00];
+        let mut empty_bits = kat_electra_attestation();
+        empty_bits.aggregation_bits = Vec::new();
+        let mut short_signature = kat_electra_attestation();
+        short_signature.signature = vec![0xaa; 95];
+        let mut long_committee = kat_electra_attestation();
+        long_committee.committee_bits = vec![0x01; 9];
+        for (case, att) in [
+            ("no sentinel", no_sentinel),
+            ("empty bits", empty_bits),
+            ("95-byte signature", short_signature),
+            ("9-byte committee bits", long_committee),
+        ] {
+            let result = encode_electra_attestation_ssz(&att);
+            assert!(
+                matches!(result, Err(SszDecodeError::InvalidEncoding(_))),
+                "{case}: got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn electra_attestation_decode_refuses_other_layouts() {
+        let kat = hex::decode(EXTERNAL_ELECTRA_ATTESTATION_SSZ).unwrap();
+        let mut trailing = kat.clone();
+        trailing.push(0x00);
+        let mut no_sentinel = kat.clone();
+        *no_sentinel.last_mut().unwrap() = 0x00;
+        let legacy = encode_attestation_ssz(&sample_attestation(), 5);
+        for (case, bytes) in [
+            ("fixed part cut", &kat[..200]),
+            ("legacy three-field layout", &legacy[..]),
+            ("no sentinel bit", &no_sentinel[..]),
+            ("trailing zero byte", &trailing[..]),
+            ("empty", &[][..]),
+        ] {
+            let result = decode_electra_attestation_ssz(bytes);
+            assert!(
+                matches!(result, Err(SszDecodeError::InvalidEncoding(_))),
+                "{case}: got {result:?}"
+            );
+        }
     }
 }

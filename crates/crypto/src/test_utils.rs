@@ -32,6 +32,43 @@ pub const KAT_AGGREGATE_AND_PROOF_SIGNING_ROOT_PHASE0: Root = [
     0xbb, 0x54, 0x16, 0xb3, 0xdc, 0xde, 0xb5, 0x86, 0xb5, 0x4c, 0xe6, 0xcc, 0xe8, 0x39, 0x33, 0xf9,
     0xa0, 0x60, 0x1d, 0xc4, 0xe3, 0x53, 0xc9, 0x85, 0x58, 0x83, 0x25, 0x6a, 0xd4, 0x4b, 0xf3, 0x84,
 ];
+/// Electra aggregate-and-proof signing root of [`kat_electra_aggregate_and_proof`]
+/// at fork version `0x05000000` and genesis validators root `0xaa…`.
+///
+/// Independent value from `eth-ssz-specs==0.1.0` (pyspec SSZ and
+/// `compute_signing_root`); `signing_root_kat.rs` pins the same bytes.
+pub const KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT: Root = [
+    0x90, 0x5a, 0x0f, 0x50, 0x0c, 0x08, 0x7e, 0xdf, 0x43, 0x87, 0x77, 0xd1, 0x8d, 0xdc, 0x2b, 0xb7,
+    0xc9, 0xfc, 0x57, 0x1a, 0xa1, 0x0a, 0xa6, 0xe4, 0xc0, 0x52, 0xe4, 0x6e, 0x0e, 0x0f, 0x5b, 0xe2,
+];
+/// The same object as [`KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT`] at the Fulu
+/// fork version `0x06000000` (same source).
+pub const KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT_FULU: Root = [
+    0xa5, 0x78, 0x81, 0x6b, 0xc7, 0xc9, 0xaf, 0x90, 0xf8, 0xe4, 0x9c, 0x51, 0x1d, 0x87, 0x6a, 0x3e,
+    0xbe, 0x81, 0xa1, 0x18, 0x24, 0xf6, 0xee, 0x97, 0xee, 0xd4, 0x9f, 0x06, 0x31, 0x6c, 0x5e, 0x68,
+];
+
+/// The Electra aggregate-and-proof of [`KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT`]
+/// (slot 1600, the first slot of epoch 50).
+#[must_use]
+pub fn kat_electra_aggregate_and_proof() -> eth_types::ElectraAggregateAndProof {
+    eth_types::ElectraAggregateAndProof {
+        aggregator_index: 42,
+        aggregate: eth_types::ElectraAttestation {
+            aggregation_bits: vec![0xff; 4],
+            data: eth_types::AttestationData {
+                slot: 1600,
+                index: 0,
+                beacon_block_root: [1u8; 32],
+                source: eth_types::Checkpoint { epoch: 49, root: [2u8; 32] },
+                target: eth_types::Checkpoint { epoch: 50, root: [3u8; 32] },
+            },
+            signature: vec![0xaa; 96],
+            committee_bits: vec![0x01, 0, 0, 0, 0, 0, 0, 0],
+        },
+        selection_proof: vec![0xbb; 96],
+    }
+}
 /// Phase0 sync-committee message signing root from `signing_root_kat.rs`.
 pub const KAT_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT_PHASE0: Root = [
     0x5c, 0xfb, 0x10, 0x98, 0xb7, 0x3a, 0x93, 0xeb, 0x68, 0xe3, 0x79, 0x03, 0xf6, 0x6a, 0xcd, 0x7a,

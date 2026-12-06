@@ -13,10 +13,11 @@
 //!   cross-checked against rvc. Existing block/randao/domain KATs keep the same
 //!   literal bytes as `signing.rs` / `block_signing.rs`.
 //! - Complex containers that use BitList/BitVector tree-hash
-//!   (AggregateAndProof, ElectraAggregateAndProof, ContributionAndProof) are
-//!   regression pins of the free-function construction (domain type + fork version +
-//!   object). They fail if the root construction drifts; they are not external
-//!   consensus-spec fixtures.
+//!   (AggregateAndProof, ContributionAndProof) are regression pins of the
+//!   free-function construction (domain type + fork version + object). They fail
+//!   if the root construction drifts; they are not external consensus-spec
+//!   fixtures. The ElectraAggregateAndProof roots (Electra and Fulu) are
+//!   independent values from `eth-ssz-specs==0.1.0`.
 //!
 //! # Classification (see also `/tmp/grok-plan-summary-85fa6caa-rf2-07.md`)
 //!
@@ -39,10 +40,12 @@ use eth_types::{
     SLOTS_PER_EPOCH,
 };
 use rvc_crypto::test_utils::{
-    KAT_AGGREGATE_AND_PROOF_SIGNING_ROOT_PHASE0, KAT_ATTESTATION_SIGNING_ROOT_ELECTRA_BOUNDARY,
-    KAT_BLOCK_SIGNING_ROOT_PHASE0, KAT_BUILDER_REGISTRATION_SIGNING_ROOT,
-    KAT_SELECTION_PROOF_SIGNING_ROOT_ALTAIR, KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0,
-    KAT_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT_PHASE0, KAT_VOLUNTARY_EXIT_SIGNING_ROOT_EIP7044_DENEB,
+    kat_electra_aggregate_and_proof, KAT_AGGREGATE_AND_PROOF_SIGNING_ROOT_PHASE0,
+    KAT_ATTESTATION_SIGNING_ROOT_ELECTRA_BOUNDARY, KAT_BLOCK_SIGNING_ROOT_PHASE0,
+    KAT_BUILDER_REGISTRATION_SIGNING_ROOT, KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT,
+    KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT_FULU, KAT_SELECTION_PROOF_SIGNING_ROOT_ALTAIR,
+    KAT_SELECTION_PROOF_SIGNING_ROOT_PHASE0, KAT_SYNC_COMMITTEE_MESSAGE_SIGNING_ROOT_PHASE0,
+    KAT_VOLUNTARY_EXIT_SIGNING_ROOT_EIP7044_DENEB,
 };
 use rvc_crypto::{
     capella_capped_fork_version, compute_domain, compute_fork_data_root, compute_signing_root,
@@ -75,13 +78,6 @@ fn make_local_signer(sk: SecretKey) -> LocalSigner {
 fn signing_ctx(schedule: &ForkSchedule) -> SigningCtx<'_> {
     SigningCtx { fork_schedule: schedule, genesis_validators_root: GVR }
 }
-
-// Issue 2.9 / #225: existing KAT vectors reused for sentinel-epoch inertness.
-// Shared with L5 via `rvc_crypto::test_utils` (do not duplicate hex).
-const KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT: Root = [
-    0x90, 0x5a, 0x0f, 0x50, 0x0c, 0x08, 0x7e, 0xdf, 0x43, 0x87, 0x77, 0xd1, 0x8d, 0xdc, 0x2b, 0xb7,
-    0xc9, 0xfc, 0x57, 0x1a, 0xa1, 0x0a, 0xa6, 0xe4, 0xc0, 0x52, 0xe4, 0x6e, 0x0e, 0x0f, 0x5b, 0xe2,
-];
 
 // ============================================================
 // (a) Primitive compute_* KATs — same literal bytes as signing.rs
@@ -376,29 +372,20 @@ fn kat_aggregate_and_proof_signing_root_phase0() {
 }
 
 // ElectraAggregateAndProof at electra epoch (test_sign_electra_aggregate_and_proof_valid).
+// The Electra and Fulu values are independent (`eth-ssz-specs==0.1.0`).
 #[test]
 fn kat_electra_aggregate_and_proof_signing_root() {
     let schedule = compressed_schedule();
-    let slot = 50 * SLOTS_PER_EPOCH;
-    let agg = ElectraAggregateAndProof {
-        aggregator_index: 42,
-        aggregate: ElectraAttestation {
-            aggregation_bits: vec![0xff; 4],
-            data: AttestationData {
-                slot,
-                index: 0,
-                beacon_block_root: [1u8; 32],
-                source: Checkpoint { epoch: 49, root: [2u8; 32] },
-                target: Checkpoint { epoch: 50, root: [3u8; 32] },
-            },
-            signature: vec![0xaa; 96],
-            committee_bits: vec![0x01, 0, 0, 0, 0, 0, 0, 0],
-        },
-        selection_proof: vec![0xbb; 96],
-    };
+    let agg = kat_electra_aggregate_and_proof();
+    assert_eq!(agg.aggregate.data.slot, 50 * SLOTS_PER_EPOCH);
     assert_eq!(
         signing_root_for(&DutyRef::ElectraAggregateAndProof(&agg), &signing_ctx(&schedule)),
         KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT
+    );
+    let fulu_domain = compute_domain(DOMAIN_AGGREGATE_AND_PROOF, [0x06, 0x00, 0x00, 0x00], GVR);
+    assert_eq!(
+        compute_signing_root(&agg, fulu_domain),
+        KAT_ELECTRA_AGGREGATE_AND_PROOF_SIGNING_ROOT_FULU
     );
 }
 

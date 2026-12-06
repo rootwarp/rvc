@@ -128,6 +128,13 @@ impl SignerServiceV2 for TestSignerServiceV2 {
         Err(Status::unimplemented("test mock: sign_selection_proof not implemented"))
     }
 
+    async fn sign_electra_aggregate_and_proof(
+        &self,
+        _request: Request<rvc_grpc_signer::proto::signer_v2::SignElectraAggregateAndProofRequest>,
+    ) -> Result<Response<SignResponseV2>, Status> {
+        Err(Status::unimplemented("test mock: sign_electra_aggregate_and_proof not implemented"))
+    }
+
     async fn sign_sync_aggregator_selection_data(
         &self,
         _request: Request<SignSyncAggregatorSelectionDataRequest>,
