@@ -26,7 +26,7 @@ pub enum Network {
 
 impl Network {
     /// Shared preset for named networks; `Custom` has none.
-    fn preset(self) -> Option<&'static NetworkPreset> {
+    pub fn preset(self) -> Option<&'static NetworkPreset> {
         match self {
             Network::Mainnet => Some(&NetworkPreset::MAINNET),
             Network::Hoodi => Some(&NetworkPreset::HOODI),

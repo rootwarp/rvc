@@ -34,6 +34,7 @@ fn bounded_operation_timeout(secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(secs.min(MAX_OPERATION_TIMEOUT_SECS))
 }
 
+use rvc_config::GloasPairSource;
 pub use rvc_config::{
     BeaconArgs, BeaconConfig, BuilderLimits, BuilderLimitsArgs, BuilderSettings, DutiesArgs,
     DutiesConfig, ForkScheduleConfig, GcpSecretArgs, GcpSecretConfig, GrpcSignerArgs,
@@ -970,34 +971,16 @@ impl Config {
     /// table can stay empty. A value that the table sets must be equal to the
     /// preset value. Custom and a network without a Gloas pair use the table.
     pub fn effective_fork_schedule(&self) -> Result<ForkScheduleConfig, ConfigError> {
-        let Some((epoch, version)) = self.network.gloas_fork() else {
-            return Ok(self.fork_schedule.clone());
-        };
-        let local = &self.fork_schedule;
-        let epoch_agrees = local.gloas_fork_epoch.is_none_or(|local| local == epoch);
-        let version_agrees = local.gloas_fork_version.as_deref().is_none_or(|raw| {
-            strip_prefix_strict(raw).ok().and_then(|hex| hex::decode(hex).ok())
-                == Some(version.to_vec())
-        });
-        if !(epoch_agrees && version_agrees) {
-            return Err(ConfigError::InvalidNetwork(format!(
-                "[fork_schedule] gloas_fork_epoch {} gloas_fork_version {} does not match {} \
-                 preset (epoch {epoch}, version 0x{})",
-                local.gloas_fork_epoch.map_or("unset".to_string(), |epoch| epoch.to_string()),
-                local.gloas_fork_version.as_deref().unwrap_or("unset"),
-                self.network,
-                hex::encode(version),
-            )));
-        }
-        Ok(ForkScheduleConfig {
-            gloas_fork_epoch: Some(epoch),
-            gloas_fork_version: Some(
-                local
-                    .gloas_fork_version
-                    .clone()
-                    .unwrap_or_else(|| format!("0x{}", hex::encode(version))),
-            ),
-        })
+        self.effective_fork_schedule_with_source().map(|(schedule, _)| schedule)
+    }
+
+    /// [`Self::effective_fork_schedule`] and the source of its Gloas pair.
+    pub fn effective_fork_schedule_with_source(
+        &self,
+    ) -> Result<(ForkScheduleConfig, GloasPairSource), ConfigError> {
+        self.fork_schedule
+            .with_preset_gloas(self.network.preset())
+            .map_err(|e| ConfigError::InvalidNetwork(e.to_string()))
     }
 
     pub fn effective_genesis_validators_root(&self) -> Result<String, ConfigError> {

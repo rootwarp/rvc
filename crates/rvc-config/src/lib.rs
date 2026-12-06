@@ -14,15 +14,16 @@ pub use error::{ConfigError, ConfigSource};
 pub use network::Network;
 pub use sections::{
     BeaconArgs, BeaconConfig, BuilderLimits, BuilderLimitsArgs, BuilderSettings, DutiesArgs,
-    DutiesConfig, ForkScheduleConfig, GcpSecretArgs, GcpSecretConfig, GrpcSignerArgs,
-    GrpcSignerConfig, KeymanagerArgs, KeymanagerConfig, KeysArgs, KeysConfig, LogfileArgs,
-    LogfileConfig, MonitoringArgs, MonitoringConfig, NetworkArgs, NetworkConfig,
-    ProposerConfigArgs, ProposerConfigSource, SafetyArgs, SafetyConfig, SecretProviderArgs,
-    SecretProviderConfig, ServerArgs, ServerConfig, SlashedAction, SlashingArgs, SlashingConfig,
-    TimingConfig, TracingArgs, TracingConfig, TracingExporter, DEFAULT_DUTY_DISPATCH_CONCURRENCY,
-    DEFAULT_DUTY_PUBLISH_CONCURRENCY, DEFAULT_IMPORT_KDF_CONCURRENCY,
-    DEFAULT_IMPORT_KDF_MAX_KEYSTORE_MIB, DEFAULT_IMPORT_KDF_TOTAL_MIB, DEFAULT_TRACING_SAMPLE_RATE,
-    MAX_IMPORT_KDF_CONCURRENCY, MAX_PROPOSER_CONFIG_REFRESH_INTERVAL_SECS,
+    DutiesConfig, ForkScheduleConfig, GcpSecretArgs, GcpSecretConfig, GloasPairSource,
+    GrpcSignerArgs, GrpcSignerConfig, KeymanagerArgs, KeymanagerConfig, KeysArgs, KeysConfig,
+    LogfileArgs, LogfileConfig, MonitoringArgs, MonitoringConfig, NetworkArgs, NetworkConfig,
+    PresetGloasMismatch, ProposerConfigArgs, ProposerConfigSource, SafetyArgs, SafetyConfig,
+    SecretProviderArgs, SecretProviderConfig, ServerArgs, ServerConfig, SlashedAction,
+    SlashingArgs, SlashingConfig, TimingConfig, TracingArgs, TracingConfig, TracingExporter,
+    DEFAULT_DUTY_DISPATCH_CONCURRENCY, DEFAULT_DUTY_PUBLISH_CONCURRENCY,
+    DEFAULT_IMPORT_KDF_CONCURRENCY, DEFAULT_IMPORT_KDF_MAX_KEYSTORE_MIB,
+    DEFAULT_IMPORT_KDF_TOTAL_MIB, DEFAULT_TRACING_SAMPLE_RATE, MAX_IMPORT_KDF_CONCURRENCY,
+    MAX_PROPOSER_CONFIG_REFRESH_INTERVAL_SECS,
 };
 
 #[cfg(test)]

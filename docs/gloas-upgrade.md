@@ -40,6 +40,21 @@ that you set must have the preset value, or startup fails with
 `[fork_schedule] ... does not match <network> preset`. The rvc slashing
 database and the remote-signer probe also use the preset pair.
 
+`rvc-signer` uses the same rule (`ForkScheduleConfig::with_preset_gloas`,
+`crates/rvc-config/src/sections/fork_schedule.rs`) for the Gloas epoch of its
+slashing database. Its network is `--network` or `[signer] network`
+(default `mainnet`). On Hoodi and Sepolia, a signer without `[fork_schedule]`
+rejects a None==None attestation from the Gloas epoch of the preset. A
+`[fork_schedule]` value other than the preset value stops the start of the
+signer with the same error. Without a network, the signer logs one warning at
+start: `no network is set; rvc-signer assumes mainnet`. If the configured
+genesis validators root, the root that the slashing database is pinned to, or
+the root of an attestation or block record in it is the root of `hoodi`,
+`holesky` or `sepolia`, the start fails and the error names the network to set.
+A custom chain (a devnet) has no network name: it can start without one, and it
+sets the Gloas epoch in `[fork_schedule]`. Without a network, the mainnet Gloas
+pair applies only to the mainnet root or to no root, not to a custom root.
+
 rvc loads the fork schedule one time, at boot. Set this table before the
 Gloas epoch. You can set it before or after the BNs get the upgrade.
 
@@ -50,11 +65,14 @@ Startup reconciles the two sources (`crates/rvc/src/startup.rs`
 - BN scheduled → both sources must supply the same epoch **and** version
 - only the table scheduled, with an epoch after the current epoch → start, and
   sign with the pair of the table. The log line is `beacon nodes do not
-  schedule Gloas yet; using [fork_schedule]`.
+  schedule Gloas yet; using <source>`. `<source>` is `[fork_schedule]`, or
+  `the hoodi preset` / `the sepolia preset` when the table is empty and the
+  preset supplies the pair.
 - only the table scheduled, at or after its epoch → mismatch: the BNs missed
   the fork
-- mismatch names `rvc-config` and `/eth/v1/config/spec` plus both epoch and
-  version values
+- mismatch names `rvc-config` with the source of the local pair (for example
+  `rvc-config (the sepolia preset)`) and `/eth/v1/config/spec`, plus both
+  epoch and version values
 - not opt-outable via `--allow-unsupported-fork`
 
 Leaving the table unset while the BN has a real epoch is a fail-closed

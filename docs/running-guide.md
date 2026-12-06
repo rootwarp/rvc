@@ -1243,7 +1243,7 @@ rvc-signer serve [OPTIONS]
 | `--dry-run` | false | Validate configuration and exit |
 | `--insecure` | false | Allow starting without TLS (NOT recommended for production) |
 
-The configuration file of `rvc-signer` has the sections `[signer]`, `[signer.dvt]` and `[signer.http]`. An unknown key in these sections stops the start, and the message names the key. The signer ignores other sections, but it reads `[fork_schedule]`. It logs a warning for a key of `[signer]` at the top level.
+The configuration file of `rvc-signer` has the sections `[signer]`, `[signer.dvt]` and `[signer.http]`. An unknown key in these sections stops the start, and the message names the key. The signer ignores other sections, but it reads `[fork_schedule]`. On `hoodi` and `sepolia`, an empty `[fork_schedule]` uses the Gloas pair of the preset, as in rvc (see [gloas-upgrade.md](gloas-upgrade.md)). Set `network` on a Hoodi or Sepolia signer: without it, the signer assumes `mainnet` and logs a warning, and a `hoodi`, `holesky` or `sepolia` genesis validators root stops the start. It logs a warning for a key of `[signer]` at the top level.
 
 TLS is required by default. The server refuses to start without `--tls-cert`, `--tls-key`, and `--tls-ca-cert` unless `--insecure` is explicitly set.
 

@@ -921,6 +921,26 @@ impl SlashingDb {
         Ok(result)
     }
 
+    /// Whether an attestation or a block record holds `root`.
+    ///
+    /// A signing request stores the root of its chain in the record, but does
+    /// not pin the database. Legacy bare and upper-case hex also match.
+    pub fn records_hold_genesis_validators_root(&self, root: &Root) -> Result<bool, SlashingError> {
+        let canonical_hex = Self::root_to_hex(root);
+        let conn = self.conn.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM attestations WHERE lower(genesis_validators_root) IN (?1, ?2)
+                 UNION ALL
+                 SELECT 1 FROM blocks WHERE lower(genesis_validators_root) IN (?1, ?2)
+                 LIMIT 1",
+                [canonical_hex.as_str(), &canonical_hex[2..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// Store the genesis validators root in the metadata table.
     ///
     /// Comparison is **byte-based** (RF3-17): bare hex, `0x`-prefixed, and mixed-case
@@ -1695,6 +1715,34 @@ mod tests {
                 assert_eq!(db.genesis_validators_root().unwrap().is_some(), accepted);
             }
         }
+    }
+
+    /// #1330: rvc-signer finds the chain of the records when the metadata has no root.
+    #[test]
+    fn test_records_hold_the_root_of_their_chain() {
+        let db = SlashingDb::open_in_memory().unwrap();
+        let chain = chain_gvr();
+        let other: Root = [0xab; 32];
+        assert!(!db.records_hold_genesis_validators_root(&chain).unwrap(), "no record");
+
+        db.conn.lock().execute("INSERT INTO blocks (pubkey, slot) VALUES ('0xpk', 1)", []).unwrap();
+        assert!(!db.records_hold_genesis_validators_root(&chain).unwrap(), "a NULL root");
+
+        db.check_and_record_attestation("0xpk", 1, 2, None, &chain).unwrap();
+        assert_eq!(db.genesis_validators_root().unwrap(), None, "a request does not pin");
+        assert!(db.records_hold_genesis_validators_root(&chain).unwrap(), "an attestation");
+        assert!(!db.records_hold_genesis_validators_root(&other).unwrap(), "another chain");
+
+        // A legacy block row: bare, upper-case hex.
+        let legacy = hex::encode_upper(other);
+        db.conn
+            .lock()
+            .execute(
+                "INSERT INTO blocks (pubkey, slot, genesis_validators_root) VALUES ('0xpk', 2, ?1)",
+                [&legacy],
+            )
+            .unwrap();
+        assert!(db.records_hold_genesis_validators_root(&other).unwrap(), "a legacy block row");
     }
 
     #[test]

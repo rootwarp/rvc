@@ -31,7 +31,7 @@ pub use builder_limits::{BuilderLimits, BuilderLimitsArgs};
 pub use duties::{
     DutiesArgs, DutiesConfig, DEFAULT_DUTY_DISPATCH_CONCURRENCY, DEFAULT_DUTY_PUBLISH_CONCURRENCY,
 };
-pub use fork_schedule::ForkScheduleConfig;
+pub use fork_schedule::{ForkScheduleConfig, GloasPairSource, PresetGloasMismatch};
 pub use grpc_signer::{GrpcSignerArgs, GrpcSignerConfig};
 pub use keymanager::{
     KeymanagerArgs, KeymanagerConfig, DEFAULT_IMPORT_KDF_CONCURRENCY,

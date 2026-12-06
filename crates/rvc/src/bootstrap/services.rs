@@ -205,16 +205,23 @@ pub async fn build_services(
     // schedule rvc signs with, and admission accepts a node with that pair.
     let current_epoch = slot_clock.current_slot().unwrap_or(0) / slot_clock.slots_per_epoch();
     // #1326: the Gloas pair of the network preset fills an empty `[fork_schedule]`.
-    let fork_schedule =
-        match config.effective_fork_schedule().map_err(StartupError::from).and_then(|local| {
-            startup::reconcile_gloas_fork_schedule(&local, bn_fork_schedule.as_ref(), current_epoch)
+    let fork_schedule = match config
+        .effective_fork_schedule_with_source()
+        .map_err(StartupError::from)
+        .and_then(|(local, source)| {
+            startup::reconcile_gloas_fork_schedule(
+                &local,
+                source,
+                bn_fork_schedule.as_ref(),
+                current_epoch,
+            )
         }) {
-            Ok(schedule) => Arc::new(schedule),
-            Err(e) => {
-                error!(error = %e, "Gloas fork schedule reconciliation failed");
-                return Err(e.into());
-            }
-        };
+        Ok(schedule) => Arc::new(schedule),
+        Err(e) => {
+            error!(error = %e, "Gloas fork schedule reconciliation failed");
+            return Err(e.into());
+        }
+    };
     beacon.bn_manager.accept_local_fork_schedule(fork_schedule.as_ref().clone()).await;
 
     // ADR-R06: registry ∩ PubkeyMap, one snapshot per fetch. The registry has
@@ -814,6 +821,8 @@ mod tests {
             (mismatch.local_epoch.as_str(), mismatch.bn_epoch.as_str()),
             ("353024", "18446744073709551615")
         );
+        // #1330: the error names the preset as the source of the local pair.
+        assert_eq!(mismatch.local_pair, rvc_config::GloasPairSource::Preset("sepolia"));
     }
 
     #[tokio::test]

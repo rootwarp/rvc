@@ -132,16 +132,40 @@ pub(crate) fn open_slashing_db(
 fn pin_chain(
     db: &::slashing::SlashingDb,
     root: Option<&eth_types::Root>,
-) -> Result<(), ::slashing::SlashingError> {
+) -> Result<(), Box<dyn std::error::Error>> {
     match root {
         Some(root) => db.pin_genesis_validators_root(root)?,
-        None if db.genesis_validators_root()?.is_none() => warn!(
-            "No chain is configured, so this signer accepts requests for every chain. \
-             Set --genesis-validators-root or --network."
-        ),
-        None => {}
+        None => {
+            // #1330: a testnet DB needs the network for its Gloas epoch.
+            if let Some(name) = testnet_of_db(db)? {
+                return Err(crate::config::unset_network_error(name).into());
+            }
+            if db.genesis_validators_root()?.is_none() {
+                warn!(
+                    "No chain is configured, so this signer accepts requests for every chain. \
+                     Set --genesis-validators-root or --network."
+                );
+            }
+        }
     }
     Ok(())
+}
+
+/// The named testnet of the pinned root or, without one, of a record.
+fn testnet_of_db(
+    db: &::slashing::SlashingDb,
+) -> Result<Option<&'static str>, ::slashing::SlashingError> {
+    if let Some(stored) = db.genesis_validators_root()? {
+        return Ok(eth_types::canonical::gvr_hex::parse_gvr_hex(&stored)
+            .ok()
+            .and_then(|root| crate::config::named_testnet_of_root(&root)));
+    }
+    for preset in crate::config::named_testnets() {
+        if db.records_hold_genesis_validators_root(&preset.genesis_validators_root)? {
+            return Ok(Some(preset.name));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -399,6 +423,148 @@ mod tests {
         let db = open(None).expect("the stored root is enough");
         assert!(db.check_chain(&OTHER).is_err());
         db.check_chain(&CHAIN).expect("the stored chain");
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("RVC_ALLOW_INSECURE", v) },
+            None => unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") },
+        }
+    }
+
+    /// #1330: a Hoodi or Sepolia signer without `[fork_schedule]` uses the
+    /// Gloas epoch of the network preset for the None==None rule.
+    #[test]
+    fn test_open_slashing_db_gloas_epoch_of_the_network_preset() {
+        let _g = env_lock();
+        let prev = std::env::var("RVC_ALLOW_INSECURE").ok();
+        unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") };
+
+        for (network, gloas_epoch) in [("hoodi", 143_616), ("sepolia", 353_024)] {
+            let tmp = TempDir::new().unwrap();
+            let keystore_dir = tmp.path().join("keystores");
+            std::fs::create_dir_all(&keystore_dir).unwrap();
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let cfg_path = tmp.path().join("signer.toml");
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    "[signer]\nkeystore_dir = \"{}\"\nnetwork = \"{network}\"\n",
+                    keystore_dir.display()
+                ),
+            )
+            .unwrap();
+            let file_cfg = crate::config::load_config(&cfg_path).expect("load signer.toml");
+            let cli = crate::config::ServeArgs {
+                keystore_dir: Some(keystore_dir),
+                data_dir: Some(data_dir),
+                init_slashing_db: true,
+                insecure: true,
+                ..Default::default()
+            };
+            let resolved = crate::config::merge_with_cli(file_cfg, &cli).expect("merge");
+            let gvr = resolved.genesis_validators_root.expect("the preset root");
+            let db = open_slashing_db(&resolved)
+                .expect("init should create fresh DB")
+                .expect("protection required");
+
+            let source = gloas_epoch - 10;
+            for target in [gloas_epoch - 1, gloas_epoch] {
+                db.check_and_record_attestation("0xpk", source, target, None, &gvr)
+                    .expect("first attestation");
+            }
+            db.check_and_record_attestation("0xpk", source, gloas_epoch - 1, None, &gvr)
+                .unwrap_or_else(|e| panic!("{network}: before Gloas, None==None re-signs: {e}"));
+            let err = db
+                .check_and_record_attestation("0xpk", source, gloas_epoch, None, &gvr)
+                .expect_err("from the preset Gloas epoch, None==None is a double vote");
+            assert!(err.to_string().contains("double vote"), "{network}: {err}");
+        }
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("RVC_ALLOW_INSECURE", v) },
+            None => unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") },
+        }
+    }
+
+    /// #1330: a DB that holds the root of a named testnet, opened without
+    /// `network` and without a root, stops the start.
+    #[test]
+    fn test_open_slashing_db_testnet_chain_without_network_refuses() {
+        let _g = env_lock();
+        let prev = std::env::var("RVC_ALLOW_INSECURE").ok();
+        unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") };
+
+        for (network, refused) in [("hoodi", true), ("sepolia", true), ("mainnet", false)] {
+            let tmp = TempDir::new().unwrap();
+            let first = ResolvedConfig {
+                genesis_validators_root: Some(
+                    eth_types::network_from_name(network).unwrap().genesis_validators_root,
+                ),
+                init_slashing_db: true,
+                ..base_resolved(&tmp)
+            };
+            drop(open_slashing_db(&first).expect("pin the chain"));
+
+            let again = ResolvedConfig { genesis_validators_root: None, ..base_resolved(&tmp) };
+            match open_slashing_db(&again) {
+                Err(e) if refused => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains(&format!("{network} root"))
+                            && msg.contains(&format!("network = \"{network}\"")),
+                        "{network}: {msg}"
+                    );
+                }
+                Ok(Some(_)) if !refused => {}
+                other => panic!("{network}: {:?}", other.map(|db| db.is_some())),
+            }
+        }
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("RVC_ALLOW_INSECURE", v) },
+            None => unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") },
+        }
+    }
+
+    /// #1330 review: a DB that was never pinned, with records of a named
+    /// testnet, opened without `network` and without a root, stops the start.
+    #[test]
+    fn test_open_slashing_db_testnet_records_without_network_refuses() {
+        let _g = env_lock();
+        let prev = std::env::var("RVC_ALLOW_INSECURE").ok();
+        unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") };
+
+        let custom: eth_types::Root = [0xab; 32];
+        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root;
+        let sepolia = eth_types::NetworkPreset::SEPOLIA.genesis_validators_root;
+        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
+        for (records, refused) in [
+            (vec![hoodi], Some("hoodi")),
+            (vec![custom, sepolia], Some("sepolia")),
+            (vec![mainnet, custom], None),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let first = ResolvedConfig { init_slashing_db: true, ..base_resolved(&tmp) };
+            let db = open_slashing_db(&first).expect("open").expect("protection required");
+            for (target, root) in (1..).zip(&records) {
+                db.check_and_record_attestation("0xpk", 0, target, None, root).unwrap();
+            }
+            assert_eq!(db.genesis_validators_root().unwrap(), None, "a request does not pin");
+            drop(db);
+
+            match (open_slashing_db(&base_resolved(&tmp)), refused) {
+                (Err(e), Some(network)) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains(&format!("{network} root"))
+                            && msg.contains(&format!("network = \"{network}\"")),
+                        "{network}: {msg}"
+                    );
+                }
+                (Ok(Some(_)), None) => {}
+                (other, _) => panic!("{refused:?}: {:?}", other.map(|db| db.is_some())),
+            }
+        }
 
         match prev {
             Some(v) => unsafe { std::env::set_var("RVC_ALLOW_INSECURE", v) },

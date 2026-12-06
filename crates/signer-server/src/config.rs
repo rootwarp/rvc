@@ -651,12 +651,26 @@ pub fn merge_with_cli(
 
     // Network genesis for builder registration: CLI > TOML > mainnet.
     let network = cli.network.clone().or(section.network);
-    let genesis_fork_version =
-        resolve_network_genesis_fork_version(network.as_deref().unwrap_or(DEFAULT_NETWORK))?;
+    let network_name = network.as_deref().unwrap_or(DEFAULT_NETWORK);
+    let genesis_fork_version = resolve_network_genesis_fork_version(network_name)?;
     let genesis_validators_root = resolve_genesis_validators_root(
         network.as_deref(),
         cli.genesis_validators_root.as_deref().or(section.genesis_validators_root.as_deref()),
     )?;
+    if network.is_none() {
+        // #1330: the Gloas epoch of the slashing DB comes from the network preset.
+        if let Some(name) = genesis_validators_root.as_ref().and_then(named_testnet_of_root) {
+            return Err(unset_network_error(name).into());
+        }
+        tracing::warn!(
+            "no network is set; rvc-signer assumes mainnet. A Hoodi or Sepolia signer must set \
+             --network or [signer] network, so that its slashing database follows the Gloas fork"
+        );
+    }
+    // #1330: the Gloas pair of the network preset fills an empty `[fork_schedule]`, as in rvc.
+    let (fork_schedule, _) = config
+        .fork_schedule
+        .with_preset_gloas(gloas_preset(network.as_deref(), genesis_validators_root.as_ref()))?;
 
     Ok(ResolvedConfig {
         listen_address,
@@ -692,7 +706,7 @@ pub fn merge_with_cli(
         group_commit_wait_to_fill_ms: cli
             .slashing_group_commit_wait_to_fill_ms
             .or(section.group_commit_wait_to_fill_ms),
-        gloas_fork_epoch: config.fork_schedule.gloas_fork_epoch.unwrap_or(u64::MAX),
+        gloas_fork_epoch: fork_schedule.gloas_fork_epoch.unwrap_or(u64::MAX),
         metrics_address: cli
             .metrics_address
             .clone()
@@ -713,6 +727,42 @@ pub fn resolve_network_genesis_fork_version(
     eth_types::network_from_name(name)
         .map(|p| p.genesis_fork_version)
         .ok_or_else(|| "unknown network: expected mainnet, hoodi, holesky, or sepolia".into())
+}
+
+/// The preset whose Gloas pair the slashing database uses.
+///
+/// Without a network, mainnet applies only to the mainnet root or to no root.
+/// A custom chain has no preset: it uses its own `[fork_schedule]`.
+fn gloas_preset(
+    network: Option<&str>,
+    root: Option<&eth_types::Root>,
+) -> Option<&'static eth_types::NetworkPreset> {
+    match network {
+        Some(name) => eth_types::network_from_name(name),
+        None => eth_types::network_from_name(DEFAULT_NETWORK)
+            .filter(|mainnet| root.is_none_or(|root| *root == mainnet.genesis_validators_root)),
+    }
+}
+
+/// The named networks other than mainnet.
+pub(crate) fn named_testnets() -> impl Iterator<Item = &'static eth_types::NetworkPreset> {
+    eth_types::NETWORK_PRESETS.iter().copied().filter(|preset| preset.name != DEFAULT_NETWORK)
+}
+
+/// The named network other than mainnet whose genesis validators root is `root`.
+pub(crate) fn named_testnet_of_root(root: &eth_types::Root) -> Option<&'static str> {
+    named_testnets()
+        .find(|preset| preset.genesis_validators_root == *root)
+        .map(|preset| preset.name)
+}
+
+/// The error for a chain of a named testnet when no network is set.
+pub(crate) fn unset_network_error(name: &str) -> String {
+    format!(
+        "the genesis validators root is the {name} root, but no network is set: set \
+         --network {name} or [signer] network = \"{name}\", so that the slashing database \
+         follows the Gloas fork of {name}"
+    )
 }
 
 /// The chain that the operator named. The default network is not a decision of the operator.
@@ -1728,6 +1778,153 @@ gloas_fork_epoch = "18446744073709551615"
         .expect("sentinel decimal string");
         let resolved = merge_with_cli(sentinel, &empty_cli()).unwrap();
         assert_eq!(resolved.gloas_fork_epoch, u64::MAX);
+    }
+
+    fn network_config(network: &str, fork_schedule: &str) -> SignerConfig {
+        toml::from_str(&format!(
+            "[signer]\nkeystore_dir = \"/ks\"\nnetwork = \"{network}\"\n\n[fork_schedule]\n{fork_schedule}"
+        ))
+        .expect("signer.toml")
+    }
+
+    /// #1330: a named network that schedules Gloas supplies the epoch.
+    #[test]
+    fn test_gloas_fork_epoch_of_the_network_preset_without_fork_schedule() {
+        for (network, epoch) in
+            [("hoodi", 143_616), ("sepolia", 353_024), ("mainnet", u64::MAX), ("holesky", u64::MAX)]
+        {
+            let resolved = merge_with_cli(network_config(network, ""), &empty_cli()).unwrap();
+            assert_eq!(resolved.gloas_fork_epoch, epoch, "{network}");
+        }
+        let cli = ServeArgs { network: Some("hoodi".into()), ..cli_with_keystore("/ks") };
+        let resolved = merge_with_cli(SignerConfig::default(), &cli).unwrap();
+        assert_eq!(resolved.gloas_fork_epoch, 143_616, "--network hoodi");
+    }
+
+    #[test]
+    fn test_fork_schedule_equal_to_the_network_preset_starts() {
+        for table in [
+            "gloas_fork_epoch = 143616\ngloas_fork_version = \"0x80000910\"\n",
+            "gloas_fork_epoch = 143616\n",
+            "gloas_fork_version = \"0x80000910\"\n",
+        ] {
+            let resolved = merge_with_cli(network_config("hoodi", table), &empty_cli())
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+            assert_eq!(resolved.gloas_fork_epoch, 143_616, "{table}");
+        }
+    }
+
+    #[test]
+    fn test_fork_schedule_other_than_the_network_preset_refuses_to_start() {
+        for (network, table) in [
+            ("hoodi", "gloas_fork_epoch = 143617\n"),
+            ("hoodi", "gloas_fork_epoch = \"18446744073709551615\"\n"),
+            ("hoodi", "gloas_fork_version = \"0x90000076\"\n"),
+            ("sepolia", "gloas_fork_epoch = 143616\ngloas_fork_version = \"0x80000910\"\n"),
+        ] {
+            let err = merge_with_cli(network_config(network, table), &empty_cli())
+                .expect_err("another Gloas pair")
+                .to_string();
+            assert!(
+                err.contains("[fork_schedule]") && err.contains(&format!("{network} preset")),
+                "{network} {table}: {err}"
+            );
+        }
+    }
+
+    const NETWORK_UNSET_WARNING: &str = "no network is set; rvc-signer assumes mainnet";
+
+    fn count_warnings(lines: &[&str]) -> usize {
+        lines.iter().filter(|l| l.contains(" WARN ") && l.contains(NETWORK_UNSET_WARNING)).count()
+    }
+
+    /// #1330: a Hoodi or Sepolia signer without `network` keeps the lenient
+    /// None==None rule after Gloas, so the start warns one time.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_unset_network_warns_one_time_that_it_assumes_mainnet() {
+        let resolved = merge_with_cli(SignerConfig::default(), &cli_with_keystore("/ks")).unwrap();
+        assert_eq!(resolved.gloas_fork_epoch, u64::MAX);
+        logs_assert(|lines| match count_warnings(lines) {
+            1 if lines.iter().any(|l| {
+                l.contains("A Hoodi or Sepolia signer must set --network or [signer] network")
+                    && l.contains("Gloas")
+            }) =>
+            {
+                Ok(())
+            }
+            n => Err(format!("{n} warnings: {lines:#?}")),
+        });
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_unset_network_with_a_custom_root_warns_and_starts() {
+        let cli = ServeArgs {
+            genesis_validators_root: Some(format!("0x{}", "ab".repeat(32))),
+            ..cli_with_keystore("/ks")
+        };
+        merge_with_cli(SignerConfig::default(), &cli).expect("a custom chain has no network name");
+        logs_assert(|lines| match count_warnings(lines) {
+            1 => Ok(()),
+            n => Err(format!("{n} warnings: {lines:#?}")),
+        });
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_set_network_does_not_warn() {
+        merge_with_cli(network_config("mainnet", ""), &empty_cli()).unwrap();
+        merge_with_cli(network_config("hoodi", ""), &empty_cli()).unwrap();
+        let cli = ServeArgs { network: Some("sepolia".into()), ..cli_with_keystore("/ks") };
+        merge_with_cli(SignerConfig::default(), &cli).unwrap();
+        logs_assert(|lines| match count_warnings(lines) {
+            0 => Ok(()),
+            n => Err(format!("{n} warnings: {lines:#?}")),
+        });
+    }
+
+    /// #1330: the root of a named network other than mainnet, without
+    /// `network`, stops the start.
+    #[test]
+    fn test_unset_network_with_a_named_testnet_root_refuses_to_start() {
+        for preset in [
+            &eth_types::NetworkPreset::HOODI,
+            &eth_types::NetworkPreset::SEPOLIA,
+            &eth_types::NetworkPreset::HOLESKY,
+        ] {
+            let root = format!("0x{}", hex::encode(preset.genesis_validators_root));
+            let cli = ServeArgs { genesis_validators_root: Some(root), ..cli_with_keystore("/ks") };
+            let err = merge_with_cli(SignerConfig::default(), &cli)
+                .expect_err("a testnet root without network")
+                .to_string();
+            let name = preset.name;
+            assert!(
+                err.contains(&format!("{name} root"))
+                    && err.contains(&format!("network = \"{name}\"")),
+                "{name}: {err}"
+            );
+        }
+        let root =
+            format!("0x{}", hex::encode(eth_types::NetworkPreset::MAINNET.genesis_validators_root));
+        let cli = ServeArgs { genesis_validators_root: Some(root), ..cli_with_keystore("/ks") };
+        merge_with_cli(SignerConfig::default(), &cli)
+            .expect("the mainnet root is the default network");
+    }
+
+    /// #1330 review: without a network, only the mainnet root (or no root)
+    /// takes the mainnet preset. A custom chain uses its own `[fork_schedule]`.
+    #[test]
+    fn test_gloas_preset_of_a_custom_root_without_network_is_none() {
+        use eth_types::NetworkPreset;
+        let custom: eth_types::Root = [0xab; 32];
+        let mainnet = NetworkPreset::MAINNET.genesis_validators_root;
+        let name = |preset: Option<&NetworkPreset>| preset.map(|preset| preset.name);
+        assert_eq!(name(gloas_preset(None, None)), Some("mainnet"));
+        assert_eq!(name(gloas_preset(None, Some(&mainnet))), Some("mainnet"));
+        assert_eq!(name(gloas_preset(None, Some(&custom))), None);
+        assert_eq!(name(gloas_preset(Some("hoodi"), None)), Some("hoodi"));
+        assert_eq!(name(gloas_preset(Some("mainnet"), Some(&mainnet))), Some("mainnet"));
     }
 
     /// Defaults are named constants in this module — a source-level pin so
