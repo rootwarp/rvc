@@ -3,11 +3,16 @@
 //! Scans **tracked** sources only:
 //!
 //! ```text
-//! git -c core.quotePath=false ls-files -z -- 'crates/rvc/**/*.rs' 'bin/rvc/**/*.rs'
+//! git -c core.quotePath=false ls-files -z -s -- ':(literal)crates/rvc/' ':(literal)bin/rvc/'
 //! ```
 //!
 //! Paths are NUL-delimited. A non-UTF-8 path, or a file that cannot be read,
-//! is an error. A path is kept when it ends in `.rs` and does not contain
+//! is an error. Each tracked entry under those directories, of any name, has
+//! the index mode of a regular file (`100644` or `100755`) at stage 0. A
+//! scanned path is also a regular file on disk, and its real path is that repo
+//! path. A tracked symlink (also a directory symlink without `.rs`), an
+//! unmerged entry, or a file reached through a symlinked directory is an
+//! error. A path is kept when it ends in `.rs` and does not contain
 //! `/tests/`. A site is a call whose receiver ident ends in `executor` and
 //! whose method is `spawn`, `spawn_result`, `register`, `register_result`, or
 //! `register_opt`. `register_opt` is a site unless its last argument is `None`,
@@ -113,8 +118,6 @@
 //!   or a top-level glob import brings in where a call resolves it.
 //! - `SourceItems` refuses a raw or non-ASCII ident in the prefix. That fails
 //!   the file; resolving those idents needs a change to the shared resolver.
-//! - `load_executor` and `tracked_nul` read a tracked `.rs` symlink through the
-//!   link. That is a separate issue.
 //!
 //! `census_anchors_match_sources` checks those rows, the liveness content
 //! shape, and the bn-manager section. The liveness shape is token order: the
@@ -212,7 +215,7 @@ fn workspace_root() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn tracked_rs_files(root: &Path) -> Result<Vec<String>, String> {
-    tracked_nul(root, "executor", &["crates/rvc/**/*.rs", "bin/rvc/**/*.rs"])
+    tracked_nul(root, "executor", &["crates/rvc", "bin/rvc"])
 }
 
 // The production cut is `executor_cut`: the first `#[cfg(test)]` followed by `mod`.
@@ -1368,8 +1371,7 @@ fn pin_failure(found: usize, detail: &str) -> String {
 fn load_executor(root: &Path) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for rel in tracked_rs_files(root)? {
-        let src =
-            std::fs::read_to_string(root.join(&rel)).map_err(|err| format!("row {rel}: {err}"))?;
+        let src = read_regular(root, &rel)?;
         out.push((rel, src));
     }
     Ok(out)
@@ -2133,9 +2135,8 @@ fn repo_rel(cell: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A census path names one tracked regular file (`100644` or `100755`). On
-/// disk it is a regular file, and its real path is `root` joined with that
-/// path, so no directory symlink redirects it.
+/// A census path names one tracked regular file (`100644` or `100755`).
+/// [`read_regular`] then checks the file on disk and reads it.
 fn read_repo_file(root: &Path, rel: &str) -> Result<String, String> {
     repo_rel(rel)?;
     let spec = format!(":(literal){rel}");
@@ -2157,17 +2158,10 @@ fn read_repo_file(root: &Path, rel: &str) -> Result<String, String> {
             path == rel && (meta.starts_with("100644 ") || meta.starts_with("100755 "))
         })
     });
-    let path = root.join(rel);
-    let on_disk = std::fs::symlink_metadata(&path).map_err(|err| format!("row {rel}: {err}"))?;
-    if !regular || !on_disk.file_type().is_file() {
+    if !regular {
         return Err(format!("row {rel}: not a tracked regular file"));
     }
-    let real = path.canonicalize().map_err(|err| format!("row {rel}: {err}"))?;
-    let base = root.canonicalize().map_err(|err| format!("row {rel}: {err}"))?;
-    if real != base.join(rel) {
-        return Err(format!("row {rel}: does not resolve to its tracked path"));
-    }
-    std::fs::read_to_string(real).map_err(|err| format!("row {rel}: {err}"))
+    read_regular(root, rel)
 }
 
 fn line_cell(cell: &str) -> bool {
@@ -3156,9 +3150,14 @@ fn f() { let _ = 1; }\n\
 // bn-manager census: (file, enclosing item), lexer tokens only
 // ---------------------------------------------------------------------------
 
-fn tracked_nul(root: &Path, label: &str, specs: &[&str]) -> Result<Vec<String>, String> {
-    let mut args = vec!["-c", "core.quotePath=false", "ls-files", "-z", "--"];
-    args.extend(specs.iter().copied());
+/// Tracked `.rs` paths under `dirs`, outside `/tests/`. Each tracked entry
+/// under `dirs`, of any name, is a regular file (`100644` or `100755`) at index
+/// stage 0. A symlink (also a directory symlink without `.rs`), a submodule, or
+/// an unmerged entry is an error.
+fn tracked_nul(root: &Path, label: &str, dirs: &[&str]) -> Result<Vec<String>, String> {
+    let specs: Vec<String> = dirs.iter().map(|dir| format!(":(literal){dir}/")).collect();
+    let mut args = vec!["-c", "core.quotePath=false", "ls-files", "-z", "-s", "--"];
+    args.extend(specs.iter().map(String::as_str));
     let output = Command::new("git")
         .args(&args)
         .current_dir(root)
@@ -3168,12 +3167,27 @@ fn tracked_nul(root: &Path, label: &str, specs: &[&str]) -> Result<Vec<String>, 
         return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&output.stderr)));
     }
     let mut files = Vec::new();
-    for raw in output.stdout.split(|b| *b == 0) {
-        if raw.is_empty() {
+    for entry in output.stdout.split(|b| *b == 0) {
+        if entry.is_empty() {
             continue;
         }
+        let tab = entry.iter().position(|b| *b == b'\t').ok_or_else(|| {
+            format!("git ls-files -s: no tab in {label} entry: {}", String::from_utf8_lossy(entry))
+        })?;
+        let (meta, raw) = (&entry[..tab], &entry[tab + 1..]);
         let path = String::from_utf8(raw.to_vec())
             .map_err(|_| format!("non-utf8 {label} path: {}", String::from_utf8_lossy(raw)))?;
+        let meta = String::from_utf8_lossy(meta);
+        let fields: Vec<&str> = meta.split(' ').collect();
+        let [mode, _, stage] = fields.as_slice() else {
+            return Err(format!("row {path}: unrecognised git ls-files -s entry: {meta}"));
+        };
+        if !matches!(*mode, "100644" | "100755") {
+            return Err(format!("row {path}: not a tracked regular file (mode {mode})"));
+        }
+        if *stage != "0" {
+            return Err(format!("row {path}: unmerged index entry (stage {stage})"));
+        }
         if path.ends_with(".rs") && !path.contains("/tests/") {
             files.push(path);
         }
@@ -3181,8 +3195,27 @@ fn tracked_nul(root: &Path, label: &str, specs: &[&str]) -> Result<Vec<String>, 
     Ok(files)
 }
 
+/// The file at a tracked path. On disk it is a regular file, and its real path
+/// is `root` joined with `rel`, so no symlink (of the file or of a directory)
+/// redirects the read. `rel` is repo-relative: an absolute path or `..` is an
+/// error before `join`.
+fn read_regular(root: &Path, rel: &str) -> Result<String, String> {
+    repo_rel(rel)?;
+    let path = root.join(rel);
+    let on_disk = std::fs::symlink_metadata(&path).map_err(|err| format!("row {rel}: {err}"))?;
+    if !on_disk.file_type().is_file() {
+        return Err(format!("row {rel}: not a tracked regular file"));
+    }
+    let real = path.canonicalize().map_err(|err| format!("row {rel}: {err}"))?;
+    let base = root.canonicalize().map_err(|err| format!("row {rel}: {err}"))?;
+    if real != base.join(rel) {
+        return Err(format!("row {rel}: does not resolve to its tracked path"));
+    }
+    std::fs::read_to_string(real).map_err(|err| format!("row {rel}: {err}"))
+}
+
 fn tracked_bn_files(root: &Path) -> Result<Vec<String>, String> {
-    tracked_nul(root, "bn-manager", &["crates/bn-manager/**/*.rs"])
+    tracked_nul(root, "bn-manager", &["crates/bn-manager"])
 }
 
 fn lit_unterminated(kind: LiteralKind) -> Option<bool> {
@@ -3589,8 +3622,7 @@ fn check_bn(rows: &[(&str, &str)], files: &[(&str, &str)]) -> Result<(), String>
 fn load_bn(root: &Path) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for rel in tracked_bn_files(root)? {
-        let src =
-            std::fs::read_to_string(root.join(&rel)).map_err(|err| format!("row {rel}: {err}"))?;
+        let src = read_regular(root, &rel)?;
         out.push((rel, src));
     }
     Ok(out)
@@ -3808,6 +3840,160 @@ fn census_names_an_unreadable_tracked_file() {
     let err = load_bn(&root).unwrap_err();
     assert!(err.contains(rel), "{err}");
     let _ = std::fs::remove_dir_all(root);
+}
+
+type Lister = fn(&Path) -> Result<Vec<String>, String>;
+type Loader = fn(&Path) -> Result<Vec<(String, String)>, String>;
+
+const SCANS: [(&str, Lister, Loader); 2] = [
+    ("crates/rvc/src", tracked_rs_files, load_executor),
+    ("crates/bn-manager/src", tracked_bn_files, load_bn),
+];
+
+const DECOY: &str = "fn decoy() { executor.spawn(\"decoy\", tier, async {}); }\n";
+
+fn git_in(root: &Path, args: &[&str], stdin: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn git_add_all(root: &Path) {
+    git_in(root, &["add", "-A"], "");
+}
+
+#[test]
+fn scans_read_tracked_regular_and_executable_files() {
+    use std::os::unix::fs::PermissionsExt;
+    for (dir, _, load) in SCANS {
+        let plain = format!("{dir}/plain.rs");
+        let exec = format!("{dir}/exec.rs");
+        let root = init_bn_repo(&[(&plain, "fn a() {}\n"), (&exec, "fn b() {}\n")]);
+        std::fs::set_permissions(root.join(&exec), std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_add_all(&root);
+        git_in(&root, &["update-index", "--chmod=+x", "--", &exec], "");
+        let staged = git_in(&root, &["ls-files", "-s", "--", &exec], "");
+        assert!(staged.starts_with("100755 "), "{staged}");
+        let mut files = load(&root).unwrap();
+        files.sort();
+        assert_eq!(
+            files,
+            vec![(exec.clone(), "fn b() {}\n".to_string()), (plain, "fn a() {}\n".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn scans_refuse_a_tracked_directory_symlink_without_rs_suffix() {
+    for (dir, list, load) in SCANS {
+        let krate = dir.strip_suffix("/src").unwrap();
+        let hidden = format!("{krate}/tests/hidden/mod.rs");
+        let link = format!("{dir}/hidden");
+        let root = init_bn_repo(&[(&format!("{dir}/lib.rs"), "mod hidden;\n"), (&hidden, DECOY)]);
+        std::os::unix::fs::symlink("../tests/hidden", root.join(&link)).unwrap();
+        git_add_all(&root);
+        let staged = git_in(&root, &["ls-files", "-s", "--", &link], "");
+        assert!(staged.starts_with("120000 "), "{staged}");
+        let err = list(&root).unwrap_err();
+        assert!(err.contains(&link) && err.contains("not a tracked regular file"), "{err}");
+        let err = load(&root).unwrap_err();
+        assert!(err.contains(&link) && err.contains("not a tracked regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn scans_refuse_an_unmerged_tracked_rs_file() {
+    for (dir, list, _) in SCANS {
+        let rel = format!("{dir}/real.rs");
+        let root = init_bn_repo(&[(&rel, "fn run() {}\n")]);
+        let sha = git_in(&root, &["hash-object", "-w", "--", &rel], "");
+        let sha = sha.trim();
+        let zero = "0".repeat(sha.len());
+        let info = format!("0 {zero}\t{rel}\n100644 {sha} 1\t{rel}\n100644 {sha} 2\t{rel}\n");
+        git_in(&root, &["update-index", "--index-info"], &info);
+        let staged = git_in(&root, &["ls-files", "-s", "--", &rel], "");
+        assert_eq!(staged.lines().count(), 2, "{staged}");
+        let err = list(&root).unwrap_err();
+        assert!(err.contains(&rel) && err.contains("unmerged"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn read_regular_refuses_a_path_that_is_not_repo_relative() {
+    let root = init_bn_repo(&[("crates/rvc/src/real.rs", "fn run() {}\n")]);
+    let outside = init_bn_repo(&[("decoy.rs", DECOY)]);
+    let absolute = outside.canonicalize().unwrap().join("decoy.rs");
+    let err = read_regular(&root, absolute.to_str().unwrap()).unwrap_err();
+    assert!(err.contains("not repo-relative"), "{err}");
+    let name = outside.file_name().unwrap().to_str().unwrap();
+    let err = read_regular(&root, &format!("../{name}/decoy.rs")).unwrap_err();
+    assert!(err.contains("not repo-relative"), "{err}");
+    assert_eq!(read_regular(&root, "crates/rvc/src/real.rs").unwrap(), "fn run() {}\n");
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+#[test]
+fn scans_refuse_a_tracked_rs_symlink() {
+    let outside = init_bn_repo(&[("decoy.rs", DECOY)]);
+    for (dir, list, load) in SCANS {
+        let link = format!("{dir}/link.rs");
+        let root = init_bn_repo(&[(&format!("{dir}/real.rs"), "fn run() {}\n")]);
+        std::os::unix::fs::symlink(outside.join("decoy.rs"), root.join(&link)).unwrap();
+        git_add_all(&root);
+        let err = list(&root).unwrap_err();
+        assert!(err.contains(&link) && err.contains("not a tracked regular file"), "{err}");
+        let err = load(&root).unwrap_err();
+        assert!(err.contains(&link) && err.contains("not a tracked regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+#[test]
+fn scans_refuse_a_symlink_on_disk_at_a_tracked_regular_path() {
+    let outside = init_bn_repo(&[("decoy.rs", DECOY)]);
+    for (dir, _, load) in SCANS {
+        let rel = format!("{dir}/real.rs");
+        let root = init_bn_repo(&[(&rel, "fn run() {}\n")]);
+        std::fs::remove_file(root.join(&rel)).unwrap();
+        std::os::unix::fs::symlink(outside.join("decoy.rs"), root.join(&rel)).unwrap();
+        let err = load(&root).unwrap_err();
+        assert!(err.contains(&rel) && err.contains("not a tracked regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+#[test]
+fn scans_refuse_a_tracked_rs_file_under_a_redirected_directory() {
+    for (dir, _, load) in SCANS {
+        let rel = format!("{dir}/real.rs");
+        let root = init_bn_repo(&[(&rel, "fn run() {}\n")]);
+        let outside = init_bn_repo(&[(&rel, DECOY)]);
+        std::fs::remove_dir_all(root.join(dir)).unwrap();
+        std::os::unix::fs::symlink(outside.join(dir), root.join(dir)).unwrap();
+        let err = load(&root).unwrap_err();
+        assert!(
+            err.contains(&rel) && err.contains("does not resolve to its tracked path"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
 }
 
 #[test]
