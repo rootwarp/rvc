@@ -737,6 +737,10 @@ impl SignerServiceV2 for SignerServiceImpl {
 
     // ── SignRandaoReveal ──────────────────────────────────────────────────────
 
+    /// Sign a RANDAO reveal over `epoch`. Not slashable.
+    ///
+    /// The handler does not use `fork_id`. The domain comes from `fork_info` only, and
+    /// `epoch` has one layout. Thus `decode_fork_info` is sufficient.
     async fn sign_randao_reveal(
         &self,
         req: Request<SignRandaoRevealRequest>,
@@ -797,6 +801,11 @@ impl SignerServiceV2 for SignerServiceImpl {
 
     // ── SignAttestationData ───────────────────────────────────────────────────
 
+    /// Sign `AttestationData`. Slashable.
+    ///
+    /// `fork_id` does not change the signature: the domain comes from `fork_info` only, and
+    /// `AttestationData` has one layout in each fork. DVT peers get `fork_id`, but they do
+    /// not check or use it. Thus `decode_fork_info` is sufficient.
     #[allow(clippy::result_large_err)]
     async fn sign_attestation_data(
         &self,
@@ -986,6 +995,8 @@ impl SignerServiceV2 for SignerServiceImpl {
     // ── SignSelectionProof ────────────────────────────────────────────────────
 
     /// Sign an attestation aggregator selection proof over `slot`. Not slashable.
+    ///
+    /// The request has no `fork_id`. The domain comes from `fork_info` only.
     async fn sign_selection_proof(
         &self,
         req: Request<SignSelectionProofRequest>,
@@ -1050,6 +1061,10 @@ impl SignerServiceV2 for SignerServiceImpl {
     /// Sign a sync committee message over `beacon_block_root`.
     ///
     /// Per FR-P0-3 / NFR-1: sync messages are **not slashable** — no staging.
+    ///
+    /// `fork_id` does not change the signature: the domain comes from `fork_info` only, and
+    /// the message is a root. DVT peers get `fork_id`, but they do not check or use it.
+    /// Thus `decode_fork_info` is sufficient.
     async fn sign_sync_committee_message(
         &self,
         req: Request<SignSyncCommitteeMessageRequest>,
@@ -1121,6 +1136,9 @@ impl SignerServiceV2 for SignerServiceImpl {
     /// Sign a sync aggregator selection proof over `(slot, subcommittee_index)`.
     ///
     /// Per FR-P0-3 / NFR-1: not slashable — no staging.
+    ///
+    /// The handler does not use `fork_id`. The domain comes from `fork_info` only, and
+    /// the selection data has one layout. Thus `decode_fork_info` is sufficient.
     async fn sign_sync_aggregator_selection_data(
         &self,
         req: Request<SignSyncAggregatorSelectionDataRequest>,
@@ -1201,6 +1219,11 @@ impl SignerServiceV2 for SignerServiceImpl {
     /// contribution, selection_proof }` before signing.
     ///
     /// Per FR-P0-3 / NFR-1: not slashable — no staging.
+    ///
+    /// `fork_id` does not change the signature: the domain comes from `fork_info` only. The
+    /// decoder checks only the range of `fork_id`, because `SyncCommitteeContribution`
+    /// has one layout from Altair on. DVT peers get `fork_id` and check only its range.
+    /// Thus `decode_fork_info` is sufficient.
     async fn sign_contribution_and_proof(
         &self,
         req: Request<SignContributionAndProofRequest>,
@@ -1354,8 +1377,13 @@ impl SignerServiceV2 for SignerServiceImpl {
     }
 
     // ── SignVoluntaryExit ──────────────────────────────────────────────────────
-    //
-    // EIP-7044: caller supplies Capella-capped current_version. Not slashable.
+
+    /// Sign a `VoluntaryExit`. Not slashable.
+    ///
+    /// EIP-7044: the caller gives a `current_version` capped at Capella, thus `fork_id`
+    /// can be a later fork than `fork_info`. `decode_block_fork_info` would refuse a
+    /// valid exit. The handler does not use `fork_id`: the domain comes from `fork_info`
+    /// only.
     async fn sign_voluntary_exit(
         &self,
         req: Request<SignVoluntaryExitRequest>,
@@ -1484,6 +1512,12 @@ impl SignerServiceV2 for SignerServiceImpl {
 
     // ── SignRoot (Gloas-safe non-slashable duties) ────────────────────────────
 
+    /// Sign the object root of a non-slashable duty that the caller hashed.
+    ///
+    /// `fork_id` does not change the signature: the handler checks only its range. The
+    /// domain comes from `fork_info`, or from the genesis fork version for a builder
+    /// request. DVT peers get `fork_id` and check only its range. Thus
+    /// `decode_fork_info` is sufficient.
     #[allow(clippy::result_large_err)]
     async fn sign_root(
         &self,
@@ -1931,6 +1965,201 @@ mod tests {
                 let rows = db.get_blocks(&pubkey_hex).unwrap().len();
                 assert_eq!(rows, usize::from(signs), "slashing rows: {case}");
             }
+        }
+    }
+
+    /// The non-block handlers take the domain from `fork_info` only. A `fork_id`
+    /// that disagrees with the mainnet Deneb `current_version` must give the
+    /// same signature as the `fork_id` that agrees with it.
+    #[tokio::test]
+    async fn non_block_handlers_sign_the_same_message_for_each_fork_id() {
+        use crate::proto::signer_v2::{AttestationData, Checkpoint, Duty};
+        use eth_types::{encode_sync_committee_contribution_ssz, SyncCommitteeContribution};
+
+        async fn signatures(fork_id: u32) -> Vec<(&'static str, Vec<u8>)> {
+            let pubkey = test_pubkey_bytes().to_vec();
+            let fork_info = Some(crate::proto::signer_v2::ForkInfo {
+                previous_version: vec![4, 0, 0, 0],
+                current_version: vec![4, 0, 0, 0],
+                epoch: 0,
+                genesis_validators_root: eth_types::NetworkPreset::MAINNET
+                    .genesis_validators_root
+                    .to_vec(),
+            });
+            let svc = || make_service_v2(MockBackend::with_test_key());
+            let contribution = SyncCommitteeContribution {
+                slot: 700,
+                beacon_block_root: [0xbb; 32],
+                subcommittee_index: 2,
+                aggregation_bits: vec![0xff; 16],
+                signature: vec![0xcc; 96],
+            };
+            // The same Deneb bytes for each fork_id: a decoder that reads them by
+            // fork_id must change the signature.
+            let contribution_ssz = encode_sync_committee_contribution_ssz(&contribution, 4);
+            let results = [
+                (
+                    "randao_reveal",
+                    svc()
+                        .sign_randao_reveal(Request::new(SignRandaoRevealRequest {
+                            pubkey: pubkey.clone(),
+                            fork_info: fork_info.clone(),
+                            epoch: 10,
+                            fork_id,
+                        }))
+                        .await,
+                ),
+                (
+                    "attestation_data",
+                    svc()
+                        .sign_attestation_data(Request::new(SignAttestationDataRequest {
+                            pubkey: pubkey.clone(),
+                            fork_info: fork_info.clone(),
+                            data: Some(AttestationData {
+                                slot: 320,
+                                index: 0,
+                                beacon_block_root: vec![0x33; 32],
+                                source: Some(Checkpoint { epoch: 9, root: vec![0x44; 32] }),
+                                target: Some(Checkpoint { epoch: 10, root: vec![0x55; 32] }),
+                            }),
+                            fork_id,
+                        }))
+                        .await,
+                ),
+                (
+                    "selection_proof",
+                    svc()
+                        .sign_selection_proof(Request::new(SignSelectionProofRequest {
+                            pubkey: pubkey.clone(),
+                            fork_info: fork_info.clone(),
+                            slot: 650,
+                        }))
+                        .await,
+                ),
+                (
+                    "sync_committee_message",
+                    svc()
+                        .sign_sync_committee_message(Request::new(
+                            SignSyncCommitteeMessageRequest {
+                                pubkey: pubkey.clone(),
+                                fork_info: fork_info.clone(),
+                                slot: 500,
+                                beacon_block_root: vec![0xbb; 32],
+                                fork_id,
+                            },
+                        ))
+                        .await,
+                ),
+                (
+                    "sync_aggregator_selection_data",
+                    svc()
+                        .sign_sync_aggregator_selection_data(Request::new(
+                            SignSyncAggregatorSelectionDataRequest {
+                                pubkey: pubkey.clone(),
+                                fork_info: fork_info.clone(),
+                                slot: 600,
+                                subcommittee_index: 3,
+                                fork_id,
+                            },
+                        ))
+                        .await,
+                ),
+                (
+                    "contribution_and_proof",
+                    svc()
+                        .sign_contribution_and_proof(Request::new(
+                            SignContributionAndProofRequest {
+                                pubkey: pubkey.clone(),
+                                fork_info: fork_info.clone(),
+                                aggregator_index: 42,
+                                contribution_ssz: contribution_ssz.clone(),
+                                selection_proof: vec![0xcc; 96],
+                                fork_id,
+                            },
+                        ))
+                        .await,
+                ),
+                (
+                    "voluntary_exit",
+                    svc()
+                        .sign_voluntary_exit(Request::new(SignVoluntaryExitRequest {
+                            pubkey: pubkey.clone(),
+                            fork_info: fork_info.clone(),
+                            epoch: 100,
+                            validator_index: 7,
+                            fork_id,
+                        }))
+                        .await,
+                ),
+                (
+                    "sign_root",
+                    svc()
+                        .sign_root(Request::new(SignRootRequest {
+                            pubkey: pubkey.clone(),
+                            fork_info: fork_info.clone(),
+                            object_root: vec![0x11; 32],
+                            duty: Duty::ContributionAndProof as i32,
+                            fork_id,
+                            proposer_preferences: None,
+                        }))
+                        .await,
+                ),
+            ];
+            results
+                .into_iter()
+                .map(|(rpc, result)| {
+                    let signature = result
+                        .unwrap_or_else(|e| panic!("{rpc}, fork_id {fork_id}: {e}"))
+                        .into_inner()
+                        .signature;
+                    (rpc, signature)
+                })
+                .collect()
+        }
+
+        let agreeing = signatures(4).await;
+        assert_eq!(agreeing.len(), 8);
+        for fork_id in [5, 6] {
+            let differing: Vec<_> = agreeing
+                .iter()
+                .zip(signatures(fork_id).await)
+                .filter(|((_, want), (_, got))| want != got)
+                .map(|((rpc, _), _)| *rpc)
+                .collect();
+            assert!(
+                differing.is_empty(),
+                "fork_id {fork_id} changes the signature of {differing:?}"
+            );
+        }
+    }
+
+    /// EIP-7044: a mainnet exit signs under the Capella version in each later fork,
+    /// Gloas included.
+    #[tokio::test]
+    async fn voluntary_exit_signs_a_capella_version_under_a_later_fork_id() {
+        #[allow(clippy::result_large_err)]
+        async fn exit(fork_id: u32) -> Result<Response<SignResponseV2>, Status> {
+            make_service_v2(MockBackend::with_test_key())
+                .sign_voluntary_exit(Request::new(SignVoluntaryExitRequest {
+                    pubkey: test_pubkey_bytes().to_vec(),
+                    fork_info: Some(crate::proto::signer_v2::ForkInfo {
+                        previous_version: vec![2, 0, 0, 0],
+                        current_version: vec![3, 0, 0, 0],
+                        epoch: 194_048,
+                        genesis_validators_root: eth_types::NetworkPreset::MAINNET
+                            .genesis_validators_root
+                            .to_vec(),
+                    }),
+                    epoch: 400_000,
+                    validator_index: 7,
+                    fork_id,
+                }))
+                .await
+        }
+        let capella = exit(3).await.expect("Capella exit").into_inner().signature;
+        for fork_id in [4, 5, 6, 7] {
+            let later = exit(fork_id).await.map(|r| r.into_inner().signature);
+            assert_eq!(later.ok(), Some(capella.clone()), "fork_id {fork_id}");
         }
     }
 

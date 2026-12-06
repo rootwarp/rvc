@@ -27,6 +27,7 @@ use eth_types::{
 };
 use grpc_signer::{
     proto::signer_v2::{
+        signer_service_client::SignerServiceClient,
         signer_service_server::{SignerService as SignerServiceV2, SignerServiceServer},
         Duty, ForkInfo as ProtoForkInfo, GetStatusRequest, GetStatusResponse,
         ListPublicKeysRequest, ListPublicKeysResponse, SignAggregateAndProofRequest,
@@ -1022,21 +1023,39 @@ impl SignerServiceV2 for CapturingV2 {
 async fn start_capturing_server(
     sk_bytes: [u8; 32],
 ) -> (SocketAddr, Capture, tokio::task::JoinHandle<()>) {
-    allow_insecure();
     let capture: Capture = Arc::new(Mutex::new(HashMap::new()));
+    let svc = CapturingV2 {
+        sk: SecretKey::from_bytes(&sk_bytes).unwrap(),
+        capture: Arc::clone(&capture),
+    };
+    let (addr, handle) =
+        serve(tonic::transport::Server::builder().add_service(SignerServiceServer::new(svc))).await;
+    (addr, capture, handle)
+}
+
+/// Serve `router` on a local port, and return when it answers a first RPC.
+///
+/// The listener is bound before the spawn, so the RPC waits in the listen queue
+/// until the accept loop runs. The test needs no wall-clock sleep.
+async fn serve(
+    router: tonic::transport::server::Router,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    allow_insecure();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let cap = Arc::clone(&capture);
     let handle = tokio::spawn(async move {
-        let svc = CapturingV2 { sk: SecretKey::from_bytes(&sk_bytes).unwrap(), capture: cap };
-        tonic::transport::Server::builder()
-            .add_service(SignerServiceServer::new(svc))
+        router
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    (addr, capture, handle)
+    SignerServiceClient::connect(format!("http://{addr}"))
+        .await
+        .expect("connect to the test signer")
+        .get_status(GetStatusRequest {})
+        .await
+        .expect("the test signer answers GetStatus");
+    (addr, handle)
 }
 
 async fn connect_grpc(addr: SocketAddr) -> GrpcRemoteSigner {
@@ -1503,17 +1522,11 @@ async fn test_in_process_signer_server_attestation_via_facade() {
     let impl_svc =
         signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), db);
 
-    allow_insecure();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _handle = tokio::spawn(async move {
+    let (addr, _handle) = serve(
         tonic::transport::Server::builder()
-            .add_service(signer_server::SignerServiceServerV2::new(impl_svc))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+            .add_service(signer_server::SignerServiceServerV2::new(impl_svc)),
+    )
+    .await;
 
     let grpc = connect_grpc(addr).await;
     let svc = grpc_vc(grpc);
@@ -1614,17 +1627,11 @@ async fn test_gloas_vc_path_reaches_in_process_signer_server() {
     let impl_svc =
         signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), db);
 
-    allow_insecure();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _handle = tokio::spawn(async move {
+    let (addr, _handle) = serve(
         tonic::transport::Server::builder()
-            .add_service(signer_server::SignerServiceServerV2::new(impl_svc))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+            .add_service(signer_server::SignerServiceServerV2::new(impl_svc)),
+    )
+    .await;
 
     let grpc = connect_grpc(addr).await;
     let gloas_ctx = SignContext::new(
@@ -1735,17 +1742,11 @@ async fn test_local_and_grpc_envelope_signatures_match() {
     let backend = Arc::new(MemBackend { km });
     let impl_svc =
         signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), open_db());
-    allow_insecure();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _handle = tokio::spawn(async move {
+    let (addr, _handle) = serve(
         tonic::transport::Server::builder()
-            .add_service(signer_server::SignerServiceServerV2::new(impl_svc))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+            .add_service(signer_server::SignerServiceServerV2::new(impl_svc)),
+    )
+    .await;
 
     let grpc = connect_grpc(addr).await;
     let ctx = SignContext::new(
