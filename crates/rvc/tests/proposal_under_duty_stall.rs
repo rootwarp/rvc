@@ -406,6 +406,10 @@ impl BlockProducer for DutyStallBeacon {
 
 #[async_trait]
 impl AttestationApi for DutyStallBeacon {
+    fn admission_duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn get_attestation_data(
         &self,
         slot: u64,
@@ -511,7 +515,15 @@ impl LivenessApi for DutyStallBeacon {
     }
 }
 
-impl BeaconNodeClient for DutyStallBeacon {}
+impl BeaconNodeClient for DutyStallBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
+        Ok(beacon::DutyFence::open())
+    }
+
+    fn revocation_watch(&self) -> beacon::DutyFence {
+        self.inner.revocation_watch()
+    }
+}
 
 // ── tracking block beacon (produce + publish) ────────────────────────────────
 
@@ -542,6 +554,10 @@ impl TrackingBlockBeacon {
 
 #[async_trait]
 impl BeaconBlockClient for TrackingBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,

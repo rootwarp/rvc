@@ -203,6 +203,10 @@ pub struct NoopBlockBeacon;
 
 #[async_trait]
 impl BeaconBlockClient for NoopBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         _slot: Slot,
@@ -379,6 +383,10 @@ fn deneb_block_response(
 
 #[async_trait]
 impl BeaconBlockClient for FixtureBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,

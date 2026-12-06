@@ -15,8 +15,9 @@ use eth_types::{Epoch, ForkName, ForkSchedule, Version};
 /// Boot-agreed chain identity. Re-admission compares against this value.
 ///
 /// The identity set is the genesis validators root, the slot duration,
-/// `SLOTS_PER_EPOCH`, the genesis time, the genesis fork version, and the
-/// fork schedule (each fork epoch and fork version of `/eth/v1/config/spec`).
+/// `SLOTS_PER_EPOCH`, the genesis time, the genesis fork version, the
+/// fork schedule (each fork epoch and fork version of `/eth/v1/config/spec`),
+/// and the deposit contract when the boot pool reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainIdentity {
     pub slot_duration_ms: u64,
@@ -34,6 +35,57 @@ pub struct ChainIdentity {
     /// version. A node that does not schedule it yet matches
     /// [`Self::fork_schedule`] only before the first epoch of the fork.
     pub local_fork_schedule: Option<ForkSchedule>,
+    /// `None` when a boot node did not report both keys. Then it is not compared.
+    pub deposit_contract: Option<DepositContract>,
+}
+
+/// `DEPOSIT_CHAIN_ID` and `DEPOSIT_CONTRACT_ADDRESS` of `/eth/v1/config/spec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepositContract {
+    pub chain_id: u64,
+    /// `0x` and 40 lowercase hex digits.
+    pub address: String,
+}
+
+impl DepositContract {
+    pub const CHAIN_ID_KEY: &'static str = "DEPOSIT_CHAIN_ID";
+    pub const ADDRESS_KEY: &'static str = "DEPOSIT_CONTRACT_ADDRESS";
+
+    /// `DEPOSIT_CHAIN_ID` of `spec`, a decimal string or a JSON number.
+    /// `None` when the key is missing or does not parse.
+    pub fn chain_id_of(spec: &HashMap<String, serde_json::Value>) -> Option<u64> {
+        match spec.get(Self::CHAIN_ID_KEY)? {
+            serde_json::Value::String(text) => text.parse::<u64>().ok(),
+            number => number.as_u64(),
+        }
+    }
+
+    /// `DEPOSIT_CONTRACT_ADDRESS` of `spec`, in lowercase. `None` when the
+    /// key is missing or is not `0x` and 20 bytes of hex.
+    pub fn address_of(spec: &HashMap<String, serde_json::Value>) -> Option<String> {
+        let text = spec.get(Self::ADDRESS_KEY)?.as_str()?;
+        let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+        (digits.len() == 40 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| format!("0x{}", digits.to_ascii_lowercase()))
+    }
+
+    /// Both keys of `spec`. `None` when either key is missing or does not parse.
+    pub fn from_spec(spec: &HashMap<String, serde_json::Value>) -> Option<Self> {
+        Some(Self { chain_id: Self::chain_id_of(spec)?, address: Self::address_of(spec)? })
+    }
+
+    /// Each key on its own: `Some(false)` when a key of `spec` parses and
+    /// disagrees, also when the other key is missing or does not parse.
+    /// `Some(true)` when both keys parse and agree. `None` otherwise.
+    pub fn compare(&self, spec: &HashMap<String, serde_json::Value>) -> Option<bool> {
+        let chain_id = Self::chain_id_of(spec).map(|chain_id| chain_id == self.chain_id);
+        let address = Self::address_of(spec).map(|address| hex_ids_equal(&address, &self.address));
+        match (chain_id, address) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
 }
 
 impl ChainIdentity {
@@ -104,6 +156,7 @@ pub enum IdentityClass {
 /// One field of [`ChainIdentity`]. `Display` gives the name in logs and errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityField {
+    DepositContract,
     ForkSchedule,
     SlotDuration,
     SlotsPerEpoch,
@@ -115,6 +168,7 @@ pub enum IdentityField {
 impl fmt::Display for IdentityField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::DepositContract => "deposit contract",
             Self::ForkSchedule => "fork schedule",
             Self::SlotDuration => "slot duration",
             Self::SlotsPerEpoch => "SLOTS_PER_EPOCH",
@@ -135,6 +189,10 @@ impl fmt::Display for IdentityField {
 ///
 /// The genesis fields come first. A node on another chain often also has another
 /// fork schedule, and the log must name the chain.
+///
+/// The deposit contract is compared only when the identity has one. Each of
+/// its two keys is compared on its own; a missing or unparsable key is no
+/// evidence and does not hide a disagreement of the other key.
 ///
 /// The fork keys of the spec are compared one key at a time with
 /// [`beacon::compare_fork_schedule`]. A missing `FULU_FORK_EPOCH` or
@@ -179,6 +237,13 @@ pub fn classify_identity_at(
             genesis
                 .and_then(|data| data.genesis_time.parse::<u64>().ok())
                 .map(|time| time == expected.genesis_time),
+        ),
+        (
+            IdentityField::DepositContract,
+            match &expected.deposit_contract {
+                None => Some(true),
+                Some(contract) => spec.and_then(|data| contract.compare(data)),
+            },
         ),
         (
             IdentityField::ForkSchedule,
@@ -596,13 +661,25 @@ mod tests {
             genesis_fork_version: "0x00000000".to_string(),
             fork_schedule: crate::mock::mainnet_fork_schedule(),
             local_fork_schedule: None,
+            deposit_contract: Some(mainnet_deposit_contract()),
         }
+    }
+
+    const MAINNET_DEPOSIT_ADDRESS: &str = "0x00000000219ab540356cBB839Cbe05303d7705Fa";
+
+    fn mainnet_deposit_contract() -> DepositContract {
+        DepositContract { chain_id: 1, address: MAINNET_DEPOSIT_ADDRESS.to_ascii_lowercase() }
     }
 
     fn spec_ok() -> ConfigSpecResponse {
         let mut data = crate::mock::mainnet_fork_spec();
         data.insert("SLOT_DURATION_MS".to_string(), serde_json::json!("12000"));
         data.insert("SLOTS_PER_EPOCH".to_string(), serde_json::json!("32"));
+        data.insert("DEPOSIT_CHAIN_ID".to_string(), serde_json::json!("1"));
+        data.insert(
+            "DEPOSIT_CONTRACT_ADDRESS".to_string(),
+            serde_json::json!(MAINNET_DEPOSIT_ADDRESS),
+        );
         ConfigSpecResponse { data }
     }
 
@@ -748,6 +825,118 @@ mod tests {
         );
     }
 
+    /// #765 (F-3): a node with another deposit contract is on another chain.
+    #[test]
+    fn a_different_deposit_contract_is_a_mismatch() {
+        for (key, value) in [
+            ("DEPOSIT_CHAIN_ID", "17000"),
+            ("DEPOSIT_CONTRACT_ADDRESS", "0x4242424242424242424242424242424242424242"),
+        ] {
+            assert_eq!(
+                classify_identity(&Ok(spec_with(key, value)), &Ok(genesis("0xabc")), &expected()),
+                IdentityClass::Mismatch(IdentityField::DepositContract),
+                "{key}={value}"
+            );
+        }
+    }
+
+    /// The address is hex: the case of its letters is not identity.
+    #[test]
+    fn the_deposit_address_compares_without_case() {
+        let spec = spec_with("DEPOSIT_CONTRACT_ADDRESS", &MAINNET_DEPOSIT_ADDRESS.to_lowercase());
+        assert_eq!(
+            classify_identity(&Ok(spec), &Ok(genesis("0xabc")), &expected()),
+            IdentityClass::Match
+        );
+    }
+
+    /// A node that does not report the deposit contract gives no evidence for it.
+    #[test]
+    fn a_missing_or_malformed_deposit_key_is_no_evidence() {
+        let mut missing = spec_ok();
+        missing.data.remove("DEPOSIT_CHAIN_ID");
+        let malformed = spec_with("DEPOSIT_CHAIN_ID", "one");
+        for spec in [missing, malformed] {
+            assert_eq!(
+                classify_identity(&Ok(spec), &Ok(genesis("0xabc")), &expected()),
+                IdentityClass::Transient
+            );
+        }
+    }
+
+    /// An identity without a deposit contract does not compare it.
+    #[test]
+    fn an_identity_without_a_deposit_contract_does_not_compare_it() {
+        let mut spec = spec_ok();
+        spec.data.remove("DEPOSIT_CHAIN_ID");
+        spec.data.remove("DEPOSIT_CONTRACT_ADDRESS");
+        let identity = ChainIdentity { deposit_contract: None, ..expected() };
+        assert_eq!(
+            classify_identity(&Ok(spec), &Ok(genesis("0xabc")), &identity),
+            IdentityClass::Match
+        );
+    }
+
+    /// #765 review (F-5 inside the deposit check): a key that parses and
+    /// disagrees is a mismatch, also when the other key is missing or does
+    /// not parse.
+    #[test]
+    fn a_contradicting_deposit_key_is_a_mismatch_when_the_other_key_is_unusable() {
+        let other_address = "0x4242424242424242424242424242424242424242";
+        let cases: [(&str, Option<serde_json::Value>, Option<serde_json::Value>); 4] = [
+            ("chain id, no address", Some(serde_json::json!("17000")), None),
+            (
+                "chain id, numeric address",
+                Some(serde_json::json!("17000")),
+                Some(serde_json::json!(42)),
+            ),
+            ("address, no chain id", None, Some(serde_json::json!(other_address))),
+            (
+                "address, bad chain id",
+                Some(serde_json::json!("one")),
+                Some(serde_json::json!(other_address)),
+            ),
+        ];
+        for (label, chain_id, address) in cases {
+            let mut spec = spec_ok();
+            spec.data.remove("DEPOSIT_CHAIN_ID");
+            spec.data.remove("DEPOSIT_CONTRACT_ADDRESS");
+            if let Some(chain_id) = chain_id {
+                spec.data.insert("DEPOSIT_CHAIN_ID".to_string(), chain_id);
+            }
+            if let Some(address) = address {
+                spec.data.insert("DEPOSIT_CONTRACT_ADDRESS".to_string(), address);
+            }
+            assert_eq!(
+                classify_identity(&Ok(spec), &Ok(genesis("0xabc")), &expected()),
+                IdentityClass::Mismatch(IdentityField::DepositContract),
+                "{label}"
+            );
+        }
+    }
+
+    /// #765 review: an address that is not 20 bytes of hex is no evidence.
+    /// It is not a mismatch, and it is not a contract that can agree.
+    #[test]
+    fn a_deposit_address_that_is_not_20_bytes_of_hex_is_no_evidence() {
+        for address in ["", "0x", "error", "0x1234", "00000000219ab540356cbb839cbe05303d7705fa"] {
+            let spec = spec_with("DEPOSIT_CONTRACT_ADDRESS", address);
+            assert_eq!(DepositContract::address_of(&spec.data), None, "{address:?}");
+            assert_eq!(
+                classify_identity(&Ok(spec), &Ok(genesis("0xabc")), &expected()),
+                IdentityClass::Transient,
+                "{address:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deposit_contract_reads_a_numeric_chain_id() {
+        let mut spec = spec_ok().data;
+        spec.insert("DEPOSIT_CHAIN_ID".to_string(), serde_json::json!(1));
+        assert_eq!(DepositContract::from_spec(&spec), Some(mainnet_deposit_contract()));
+    }
+
     #[test]
     fn identity_field_names_the_field() {
         assert_eq!(IdentityField::ForkSchedule.to_string(), "fork schedule");
@@ -841,6 +1030,7 @@ mod tests {
             genesis_fork_version: preset.genesis_fork_version_hex(),
             fork_schedule,
             local_fork_schedule: Some(local),
+            deposit_contract: None,
         }
     }
 

@@ -47,16 +47,8 @@ impl DutyFence {
         self.watches.first().map(|watch| watch.seen).unwrap_or(0)
     }
 
-    pub fn also_seen(&self) -> u64 {
-        self.watches.get(1).map(|watch| watch.seen).unwrap_or(0)
-    }
-
     pub fn generation(&self) -> Option<Arc<AtomicU64>> {
         self.watches.first().map(|watch| Arc::clone(&watch.current))
-    }
-
-    pub fn also_generation(&self) -> Option<Arc<AtomicU64>> {
-        self.watches.get(1).map(|watch| Arc::clone(&watch.current))
     }
 
     /// Every generation, in the order [`Self::and_fence`] attached them.

@@ -325,6 +325,8 @@ pub struct MockBeaconNodeClient {
     revoke_after_aggregate: AtomicBool,
     revoke_in_duty_fence: AtomicBool,
     duty_fence_http_error: Mutex<Option<String>>,
+    /// When set, [`BeaconNodeClient::duty_fence`] returns this fence.
+    served_duty_fence: Mutex<Option<beacon::DutyFence>>,
     /// Number of [`BeaconNodeClient::duty_fence`] calls.
     duty_fence_calls: AtomicU64,
     /// The duty watch of each
@@ -385,6 +387,13 @@ impl MockBeaconNodeClient {
     pub fn fail_duty_fence(&self, message: &str) {
         *self.duty_fence_http_error.lock().unwrap_or_else(|err| err.into_inner()) =
             Some(message.to_owned());
+    }
+
+    /// Each later successful [`BeaconNodeClient::duty_fence`] call returns
+    /// `fence`. [`BeaconNodeClient::revocation_watch`] does not change, so a
+    /// test can give the duty fence generations apart from the watch.
+    pub fn serve_duty_fence(&self, fence: beacon::DutyFence) {
+        *self.served_duty_fence.lock().unwrap_or_else(|err| err.into_inner()) = Some(fence);
     }
 
     /// Number of [`BeaconNodeClient::duty_fence`] calls so far.
@@ -1552,10 +1561,15 @@ impl BeaconNodeClient for MockBeaconNodeClient {
             self.bump_tracked_admission();
             return Err(BeaconError::NoAdmittedNode);
         }
+        if let Some(fence) =
+            self.served_duty_fence.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        {
+            return Ok(fence);
+        }
         Ok(self.fence_now())
     }
 
-    /// Open (the trait default) until [`Self::track_admission`] is called.
+    /// Open until [`Self::track_admission`] is called.
     fn revocation_watch(&self) -> beacon::DutyFence {
         self.fence_now()
     }

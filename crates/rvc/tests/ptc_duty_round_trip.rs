@@ -97,6 +97,10 @@ struct NoopBlockBeacon;
 
 #[async_trait]
 impl BeaconBlockClient for NoopBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         _slot: Slot,

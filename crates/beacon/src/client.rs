@@ -1,8 +1,6 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(any(test, feature = "test-utils"))]
-use std::sync::Mutex;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use metrics::{define_int_gauge_vec, IntGaugeVec};
@@ -253,8 +251,8 @@ pub struct BeaconClient {
     node_version_v1_fallback_logged: Arc<AtomicBool>,
     /// Failed connects and broken event streams of this node. Clones share it.
     link_losses: Arc<AtomicU64>,
-    /// Set by `hold_admission`. Unset means [`Self::raw_duty_fence`] stays open.
-    #[cfg(any(test, feature = "test-utils"))]
+    /// Set only by the test-only [`Self::hold_admission`]. A release build
+    /// has no setter, so this stays `None` there.
     admission_generation: Arc<Mutex<Option<Arc<AtomicU64>>>>,
 }
 
@@ -288,7 +286,6 @@ impl BeaconClient {
             config,
             node_version_v1_fallback_logged: Arc::new(AtomicBool::new(false)),
             link_losses: Arc::new(AtomicU64::new(0)),
-            #[cfg(any(test, feature = "test-utils"))]
             admission_generation: Arc::new(Mutex::new(None)),
         })
     }
@@ -322,14 +319,23 @@ impl BeaconClient {
 
     /// Duty fence of a client that no admission manager owns.
     ///
-    /// `BnManager` owns admission. A raw client's fence is open, so builder
-    /// preferences do not sign against it. Only a test build can hold one.
+    /// `BnManager` owns admission. A raw client's fence is closed: it never
+    /// holds, so nothing is signed or sent against it. Only a test build can
+    /// hold one (`hold_admission`). The code has no `cfg`, so a release build
+    /// runs the same path as a test that did not hold admission.
     pub fn raw_duty_fence(&self) -> crate::DutyFence {
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(current) = self.admission_generation() {
-            return crate::DutyFence::at(current.load(Ordering::Acquire), current);
-        }
-        crate::DutyFence::open()
+        self.held_duty_fence().unwrap_or_else(crate::DutyFence::closed)
+    }
+
+    /// [`Self::raw_duty_fence`] as an admission answer: `NoAdmittedNode`
+    /// until a test holds admission on this client.
+    pub fn raw_admitted_fence(&self) -> Result<crate::DutyFence, BeaconError> {
+        self.held_duty_fence().ok_or(BeaconError::NoAdmittedNode)
+    }
+
+    fn held_duty_fence(&self) -> Option<crate::DutyFence> {
+        let held = self.admission_generation.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        held.map(|current| crate::DutyFence::at(current.load(Ordering::Acquire), current))
     }
 
     /// Install a holding duty-fence generation on this client.
@@ -2670,12 +2676,17 @@ mod tests {
 
     use super::*;
 
-    /// A raw client fence is open. A held client follows its generation.
+    /// #765: a raw client fence is closed and a raw client has no admitted
+    /// node. This is the release path: a release build cannot hold admission.
+    /// A held client follows its generation.
     #[test]
-    fn raw_duty_fence_is_open_until_a_test_holds_admission() {
+    fn raw_duty_fence_is_closed_until_a_test_holds_admission() {
         let client = BeaconClient::new(BeaconClientConfig::new("http://127.0.0.1:9")).unwrap();
-        assert!(client.raw_duty_fence().generation().is_none(), "a raw client fence is open");
+        let fence = client.raw_duty_fence();
+        assert!(fence.generation().is_some() && !fence.holds(), "a raw client fence is closed");
+        assert!(matches!(client.raw_admitted_fence(), Err(BeaconError::NoAdmittedNode)));
         let generation = client.hold_admission();
+        assert!(client.raw_admitted_fence().is_ok_and(|fence| fence.holds()));
         let fence = client.raw_duty_fence();
         assert!(fence.generation().is_some() && fence.holds(), "a held fence holds");
         generation.fetch_add(1, Ordering::Release);

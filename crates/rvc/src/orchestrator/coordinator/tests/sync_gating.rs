@@ -70,6 +70,7 @@ async fn build_sync_test_orchestrator(
 fn test_sync_enabled_defaults_to_true() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -108,6 +109,7 @@ fn test_sync_enabled_defaults_to_true() {
 fn test_set_sync_enabled_toggles_flag() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());

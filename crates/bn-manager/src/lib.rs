@@ -8,8 +8,8 @@ mod fan_out;
 mod header_quorum;
 
 pub use admission::{
-    classify_identity, classify_identity_at, sync_check_interval_for, ChainIdentity, IdentityClass,
-    IdentityField,
+    classify_identity, classify_identity_at, sync_check_interval_for, ChainIdentity,
+    DepositContract, IdentityClass, IdentityField,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

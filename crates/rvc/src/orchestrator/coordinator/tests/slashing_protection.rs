@@ -22,6 +22,7 @@ async fn build_slashing_integration_orchestrator(
 
     let beacon_config = BeaconClientConfig::new(mock_server_uri);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
 
     let secret_key = SecretKey::generate();
     let pubkey_hex = format!("0x{}", hex::encode(secret_key.public_key().to_bytes()));

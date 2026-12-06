@@ -53,6 +53,10 @@ impl RecordingBlockBeacon {
 
 #[async_trait]
 impl BeaconBlockClient for RecordingBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,
@@ -405,6 +409,7 @@ async fn build_http_parts(
         .with_timeout(Duration::from_secs(30))
         .with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
     let log: CallLog = Arc::new(ParkingMutex::new(Vec::new()));
     finish_parts(slot, secret_key, pubkey, log, beacon, duty_tracker).await

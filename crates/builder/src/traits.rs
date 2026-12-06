@@ -84,10 +84,7 @@ impl BuilderBeaconClient for Arc<dyn BeaconNodeClient> {
 
     fn beacon_admission(&self) -> Result<BeaconAdmission, BeaconError> {
         let fence = BeaconNodeClient::duty_fence(&**self)?;
-        match fence.generation() {
-            Some(current) => Ok(BeaconAdmission::new(fence.seen(), current)),
-            None => Err(BeaconError::NoAdmittedNode),
-        }
+        BeaconAdmission::from_generations(fence.generations()).ok_or(BeaconError::NoAdmittedNode)
     }
 }
 
@@ -251,6 +248,28 @@ mod tests {
         assert!(!admission.holds(), "The admission must not hold after the revocation.");
         let later = BuilderBeaconClient::beacon_admission(&tracked).expect("still tracked");
         assert!(later.holds(), "A new admission takes the new generation.");
+    }
+
+    /// #765 (P3-6): the bridge admission watches every generation of the duty
+    /// fence, not only the first one.
+    #[test]
+    fn the_bridge_admission_watches_every_generation_of_the_fence() {
+        let (main, proposer) = (MockBeaconNodeClient::new(), MockBeaconNodeClient::new());
+        let _first = main.track_admission();
+        let second = proposer.track_admission();
+        let fence = BeaconNodeClient::duty_fence(&main)
+            .expect("main fence")
+            .and_fence(BeaconNodeClient::duty_fence(&proposer).expect("proposer fence"));
+        let mock = MockBeaconNodeClient::new();
+        mock.serve_duty_fence(fence);
+        let bridged = bridge(mock);
+
+        let admission =
+            BuilderBeaconClient::beacon_admission(&bridged).expect("a fenced admission");
+        assert!(admission.holds());
+        second.fetch_add(1, Ordering::Release);
+
+        assert!(!admission.holds(), "a move of the second generation must drop the admission");
     }
 
     /// #751: a duty fence error goes to the caller unchanged.

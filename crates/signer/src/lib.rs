@@ -67,6 +67,19 @@ impl BeaconAdmission {
         self
     }
 
+    /// Scope over each `(seen, current)` generation of a duty fence, in order.
+    ///
+    /// `None` when there is no generation: an open fence installs no scope.
+    /// The VC builds every admission scope from a fence through this, so a
+    /// fence that watches the main pool and the proposer pool fails closed
+    /// when either one moves.
+    pub fn from_generations(
+        generations: impl IntoIterator<Item = (u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+    ) -> Option<Self> {
+        let watches: Vec<_> = generations.into_iter().collect();
+        (!watches.is_empty()).then_some(Self { watches })
+    }
+
     pub fn holds(&self) -> bool {
         self.watches
             .iter()
@@ -127,6 +140,33 @@ mod beacon_admission_combined {
             !admission.holds(),
             "combining must keep a generation attached before the last one"
         );
+    }
+
+    /// #765 (P3-6): a fence with no generation gives no scope.
+    #[test]
+    fn from_generations_of_nothing_is_none() {
+        assert!(BeaconAdmission::from_generations(Vec::new()).is_none());
+    }
+
+    /// #765 (P3-6): every generation of the fence is in the scope, not only the first.
+    #[test]
+    fn from_generations_keeps_every_generation() {
+        let primary = Arc::new(AtomicU64::new(0));
+        let second = Arc::new(AtomicU64::new(5));
+        let third = Arc::new(AtomicU64::new(9));
+        let admission = BeaconAdmission::from_generations([
+            (0, Arc::clone(&primary)),
+            (5, Arc::clone(&second)),
+            (9, Arc::clone(&third)),
+        ])
+        .expect("three generations give a scope");
+        assert!(admission.holds());
+        for (moved, seen) in [(&second, 5), (&third, 9), (&primary, 0)] {
+            moved.fetch_add(1, Ordering::Release);
+            assert!(!admission.holds(), "a move of any generation must drop the scope");
+            moved.store(seen, Ordering::Release);
+            assert!(admission.holds());
+        }
     }
 }
 

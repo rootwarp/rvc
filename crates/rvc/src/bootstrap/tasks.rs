@@ -1327,6 +1327,7 @@ mod tests {
                 genesis_fork_version: "0x00000000".to_string(),
                 fork_schedule: bn_manager::mainnet_fork_schedule(),
                 local_fork_schedule: None,
+                deposit_contract: None,
             })
             .await;
         assert_eq!(admitted, 1);

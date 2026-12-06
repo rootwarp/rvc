@@ -2542,6 +2542,10 @@ mod tests {
 
     #[async_trait]
     impl AttestationApi for AttestationOnlyMock {
+        fn admission_duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
+            Ok(beacon::DutyFence::open())
+        }
+
         async fn get_attestation_data(
             &self,
             _slot: u64,

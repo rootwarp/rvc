@@ -411,6 +411,7 @@ async fn gloas_envelope_signs_under_its_scope_and_is_refused_without_one() {
     let capture = beacon::DutyFence::at(0, generation);
 
     let published = signer::require_beacon_admission_scope(service.sign_and_publish_envelope(
+        beacon.as_ref(),
         &response,
         &envelope,
         slot,
@@ -438,6 +439,7 @@ async fn gloas_envelope_signs_under_its_scope_and_is_refused_without_one() {
     let held = beacon::DutyFence::at(0, Arc::new(AtomicU64::new(0)));
     let closed = beacon::DutyFence::closed();
     let blocked = signer::require_beacon_admission_scope(service.sign_and_publish_envelope(
+        beacon.as_ref(),
         &response,
         &envelope,
         slot + 1,

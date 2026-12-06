@@ -380,12 +380,14 @@ pub trait BlockProducer: Send + Sync {
 /// Attestation data, submission, aggregation, and committee subscriptions.
 #[async_trait]
 pub trait AttestationApi: Send + Sync {
-    /// Admission fence for selection proofs. Default stays open for role-only doubles.
+    /// Admission fence for selection proofs.
     ///
     /// Named apart from [`BeaconNodeClient::duty_fence`] so a full client is not ambiguous.
-    fn admission_duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
-        Ok(beacon::DutyFence::open())
-    }
+    ///
+    /// No default body: an open default would let a client that does not
+    /// track admission sign selection proofs. A test double that should
+    /// sign returns [`beacon::DutyFence::open`] itself.
+    fn admission_duty_fence(&self) -> Result<beacon::DutyFence, BeaconError>;
 
     async fn get_attestation_data(
         &self,
@@ -621,8 +623,9 @@ pub trait NodeStatusApi: Send + Sync {
 ///
 /// Supertrait composition (not a blanket impl) keeps `dyn BeaconNodeClient`
 /// object-safe and lets callers that only need one role depend on that role
-/// alone. Implementors provide the seven role traits, then an empty
-/// `impl BeaconNodeClient for T {}`.
+/// alone. Implementors provide the seven role traits, then an
+/// `impl BeaconNodeClient for T` with at least `duty_fence` and
+/// `revocation_watch`.
 pub trait BeaconNodeClient:
     DutiesProvider
     + BlockProducer
@@ -634,9 +637,13 @@ pub trait BeaconNodeClient:
     + Send
     + Sync
 {
-    fn duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
-        Ok(beacon::DutyFence::open())
-    }
+    /// Admission fence of a duty. [`BeaconError::NoAdmittedNode`] when no
+    /// node is admitted.
+    ///
+    /// No default body: an open default would let a client that does not
+    /// track admission sign a duty. A client without the method does not
+    /// compile.
+    fn duty_fence(&self) -> Result<beacon::DutyFence, BeaconError>;
 
     /// Revocation generation, including when no node is admitted.
     ///
@@ -644,9 +651,11 @@ pub trait BeaconNodeClient:
     /// empty pool and drops the generation it loaded. This watch keeps that
     /// generation so a later grant and revoke still drops a fence taken
     /// while the pool was empty.
-    fn revocation_watch(&self) -> beacon::DutyFence {
-        beacon::DutyFence::open()
-    }
+    ///
+    /// No default body: an open default would let a proposer pool that does
+    /// not track revocations fail open. A client without the method does not
+    /// compile.
+    fn revocation_watch(&self) -> beacon::DutyFence;
 
     /// The commit lock this client holds around each revocation-generation
     /// bump, or `None` when it does not track revocations. See
@@ -1298,6 +1307,10 @@ mod tests {
 
     #[async_trait]
     impl AttestationApi for SubscriptionCounter {
+        fn admission_duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
+            Ok(beacon::DutyFence::open())
+        }
+
         async fn get_attestation_data(
             &self,
             _slot: u64,

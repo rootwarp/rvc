@@ -45,6 +45,10 @@ impl RecordingBlockBeacon {
 
 #[async_trait]
 impl BeaconBlockClient for RecordingBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,
@@ -591,6 +595,7 @@ async fn test_proposal_still_happens_when_duty_fetches_stall() {
         .with_timeout(Duration::from_secs(60))
         .with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 

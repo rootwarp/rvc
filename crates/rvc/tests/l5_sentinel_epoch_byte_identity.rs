@@ -152,6 +152,10 @@ impl RecordingBeacon {
 
 #[async_trait]
 impl BeaconBlockClient for RecordingBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,

@@ -49,8 +49,23 @@ pub struct ProduceDuty {
 /// a builder miss.
 #[async_trait]
 pub trait BeaconBlockClient: Send + Sync {
-    fn duty_fence(&self) -> Result<beacon::DutyFence, BlockServiceError> {
-        Ok(beacon::DutyFence::open())
+    /// Admission fence of a block duty.
+    ///
+    /// No default body: an open default would let a client that does not
+    /// track admission sign a block. A client without the method does not
+    /// compile. A test double that should sign returns
+    /// [`beacon::DutyFence::open`] itself.
+    fn duty_fence(&self) -> Result<beacon::DutyFence, BlockServiceError>;
+
+    /// The client for one block duty, from its first produce call through
+    /// its last publish call.
+    ///
+    /// `None` (the default) serves the duty from this client. A client that
+    /// routes between pools returns a client that keeps the pool of the first
+    /// produce call, so a node granted between produce and publish cannot
+    /// move the publish to another pool.
+    fn for_duty(&self) -> Option<std::sync::Arc<dyn BeaconBlockClient>> {
+        None
     }
 
     async fn produce_block_v3(
@@ -247,6 +262,10 @@ struct BareClient;
 #[cfg(test)]
 #[async_trait]
 impl BeaconBlockClient for BareClient {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         _slot: eth_types::Slot,

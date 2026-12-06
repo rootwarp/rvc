@@ -574,3 +574,93 @@ async fn proposer_granted_after_an_empty_fence_is_not_signed_if_revoked_before_s
     let err = result.expect_err("revoked before sign");
     assert!(err.to_string().contains("admission revoked"), "{err}");
 }
+
+async fn publish_hits(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .filter(|request| request.url.path() == "/eth/v2/beacon/blocks")
+        .count()
+}
+
+async fn mount_publish(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/eth/v2/beacon/blocks"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+}
+
+/// #765: a block duty stays on the pool that produced it. A proposer node
+/// granted between produce and publish must not get the publish of a block
+/// that the main pool produced.
+#[tokio::test]
+async fn a_proposer_grant_between_produce_and_publish_keeps_the_publish_on_the_main_pool() {
+    let main = MockServer::start().await;
+    let proposer = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/eth/v3/validator/blocks/{SLOT}")))
+        .respond_with(full_deneb_template())
+        .mount(&main)
+        .await;
+    mount_publish(&main).await;
+    mount_publish(&proposer).await;
+    let main_mgr = manager(main.uri());
+    let proposer_mgr = manager(proposer.uri());
+    proposer_mgr.testing_revoke_admission(0);
+    let pubkey = SecretKey::generate().public_key();
+    let signer = Arc::new(CountingSigner::new());
+    // The fixture's execution payload pays 0x66…66.
+    let block = service_with_fee(
+        Arc::clone(&main_mgr),
+        Arc::clone(&proposer_mgr),
+        Arc::clone(&signer),
+        &pubkey,
+        [0x66; 20],
+    );
+    let grant = Arc::clone(&proposer_mgr);
+    block.set_after_produce(move || grant.testing_grant_admission(0));
+
+    block.propose_block(SLOT, &pubkey, PROPOSER, None).await.expect("published");
+
+    assert_eq!(produce_hits(&main).await, 1, "the main pool produced the block");
+    assert_eq!(signer.header_signs(), 1, "a grant does not drop the fence");
+    assert_eq!(publish_hits(&main).await, 1, "the main pool publishes its own block");
+    assert_eq!(publish_hits(&proposer).await, 0, "the granted proposer node gets no publish");
+}
+
+/// #765: a duty client that produced on the proposer pool publishes there
+/// while that pool has an admitted node. When the pool loses its last node
+/// before the publish, the publish goes to the main pool.
+#[tokio::test]
+async fn a_duty_client_publishes_on_the_proposer_pool_until_it_has_no_admitted_node() {
+    let main = MockServer::start().await;
+    let proposer = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/eth/v3/validator/blocks/{SLOT}")))
+        .respond_with(full_deneb_template())
+        .mount(&proposer)
+        .await;
+    mount_publish(&main).await;
+    mount_publish(&proposer).await;
+    let main_mgr = manager(main.uri());
+    let proposer_mgr = manager(proposer.uri());
+    let adapter = BeaconBlockAdapter::with_proposer(
+        Arc::clone(&main_mgr) as Arc<dyn BeaconNodeClient>,
+        Arc::clone(&proposer_mgr) as Arc<dyn BeaconNodeClient>,
+    );
+    let duty = adapter.for_duty().expect("a routing adapter pins each duty");
+    let _ = duty.produce_block_v3(SLOT, "0xrandao", None, None).await;
+    assert_eq!(produce_hits(&proposer).await, 1, "the admitted proposer pool produces");
+    duty.publish_block_ssz(&[0u8; 4], "deneb", false, None).await.expect("published");
+    assert_eq!(publish_hits(&proposer).await, 1, "the producing pool publishes");
+
+    proposer_mgr.testing_revoke_admission(0);
+    let published = duty.publish_block_ssz(&[0u8; 4], "deneb", false, None).await;
+    assert!(published.is_ok(), "the main pool takes the publish: {published:?}");
+    assert_eq!(publish_hits(&proposer).await, 1, "an empty proposer pool gets no publish");
+    assert_eq!(publish_hits(&main).await, 1, "the main pool publishes for an empty proposer pool");
+}

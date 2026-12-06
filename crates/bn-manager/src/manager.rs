@@ -37,7 +37,8 @@ use crate::sync_status::BnSyncStatus;
 
 use crate::admission::{
     classify_identity_at, disagreement, epoch_at, schedules_signing_forks, AdmissionStamp,
-    BootForkSchedule, ChainIdentity, IdentityClass, IdentityField, LinkWatch, RecheckEvidence,
+    BootForkSchedule, ChainIdentity, DepositContract, IdentityClass, IdentityField, LinkWatch,
+    RecheckEvidence,
 };
 use crate::block_sends::BlockSends;
 use crate::broadcast::BroadcastResult;
@@ -1433,16 +1434,16 @@ impl BnManager {
         // is `NoAdmittedNode` rather than a fence whose `seen` is already the
         // post-revoke generation (`holds` would stay true).
         let seen = self.revocation_generation.load(Ordering::Acquire);
-        #[cfg(test)]
         self.between_fence_samples();
         let any_admitted = self.any_admitted();
         duty_fence_from_samples(seen, any_admitted, Arc::clone(&self.revocation_generation))
     }
 
     /// Test hook between the two reads of [`Self::duty_fence_now`]. When a
-    /// test arms it, it revokes node 0 one time.
-    #[cfg(test)]
+    /// test arms it, it revokes node 0 one time. Empty in a non-test build,
+    /// so the fence path has no `cfg`.
     fn between_fence_samples(&self) {
+        #[cfg(test)]
         if self.revoke_between_fence_samples.swap(false, Ordering::SeqCst) {
             self.revoke_admission(0);
         }
@@ -4123,8 +4124,9 @@ impl BnManager {
     /// Slot duration, slots per epoch, and genesis time.
     ///
     /// Also stores the [`ChainIdentity`]: these three values, the genesis
-    /// validators root, the genesis fork version, and the fork schedule from
-    /// the spec. A missing key, a value outside the slot-duration bound, or any
+    /// validators root, the genesis fork version, the fork schedule from
+    /// the spec, and the deposit contract when every responder reports it.
+    /// Two responders on different deposit contracts fail closed. A missing key, a value outside the slot-duration bound, or any
     /// disagreement among responders fails closed. The fork schedule of
     /// each later responder is compared key by key with
     /// [`beacon::compare_fork_schedule`]. [`SpecAgreement::All`]
@@ -4180,6 +4182,7 @@ impl BnManager {
         let mut genesis_time = None;
         let mut genesis_fork_version = None;
         let mut fork_schedule = BootForkSchedule::new(local_gloas);
+        let mut deposit = DepositAgreement::default();
         let mut unverified_specs = Vec::new();
         let mut responded = 0u32;
         let mut saw_root_mismatch = false;
@@ -4223,6 +4226,7 @@ impl BnManager {
                 continue;
             };
             fork_schedule.add(schedule, &spec.data)?;
+            deposit.add(&spec.data)?;
             let parsed_genesis = genesis
                 .data
                 .genesis_time
@@ -4248,6 +4252,9 @@ impl BnManager {
         }
         for spec in &unverified_specs {
             fork_schedule.check(spec)?;
+        }
+        for spec in &unverified_specs {
+            deposit.check(spec)?;
         }
         match (duration_ms, slots_per_epoch, genesis_time, genesis_fork_version) {
             (
@@ -4278,6 +4285,7 @@ impl BnManager {
                     genesis_fork_version,
                     fork_schedule: boot,
                     local_fork_schedule: local,
+                    deposit_contract: deposit.agreed(),
                 });
                 Ok((duration_ms, slots_per_epoch, genesis_time))
             }
@@ -4338,6 +4346,10 @@ impl BnManager {
     /// admitted on a transient error; this boot pass does not, because the
     /// node has not yet shown the seeded identity.
     ///
+    /// The nodes are probed at the same time. Each spec and genesis read ends
+    /// at one deadline, `IDENTITY_RECHECK_TIMEOUT` after the call, so an
+    /// unreachable node does not delay the others or the first duties.
+    ///
     /// Does not call [`Self::agreed_spec_and_genesis`] or
     /// [`Self::confirm_genesis_validators_root`]. Those fail the caller when
     /// nobody matches, and they would seed an identity from this pool.
@@ -4345,37 +4357,53 @@ impl BnManager {
         self.halt_when_empty.store(false, Ordering::Release);
         self.slot_duration_ms.store(identity.slot_duration_ms, Ordering::Release);
         *self.chain_identity.write().await = Some(identity.clone());
-        for (index, client) in self.clients.iter().enumerate() {
-            let mark = self.link.mark(index);
-            let spec = client.get_config_spec().await;
-            let genesis = client.get_genesis().await;
-            let epoch = self.recheck_evidence.epoch(&identity);
-            let class = classify_identity_at(&spec, &genesis, &identity, epoch);
-            if class != IdentityClass::Transient {
-                self.link.record_evidence(index, mark);
-                self.recheck_evidence
-                    .note_evidence(index, schedules_signing_forks(&spec, &identity));
+        let deadline = tokio::time::Instant::now() + IDENTITY_RECHECK_TIMEOUT;
+        let probes = self
+            .clients
+            .iter()
+            .enumerate()
+            .map(|(index, client)| self.boot_probe(index, client, &identity, deadline));
+        futures::future::join_all(probes).await;
+        self.admitted.iter().filter(|flag| flag.load(Ordering::Acquire)).count()
+    }
+
+    /// One node of [`Self::admit_against_identity`]. Its reads end at `deadline`.
+    async fn boot_probe(
+        &self,
+        index: usize,
+        client: &BeaconClient,
+        identity: &ChainIdentity,
+        deadline: tokio::time::Instant,
+    ) {
+        let mark = self.link.mark(index);
+        let (spec, genesis) = tokio::join!(
+            identity_read_until(deadline, client.get_config_spec()),
+            identity_read_until(deadline, client.get_genesis()),
+        );
+        let epoch = self.recheck_evidence.epoch(identity);
+        let class = classify_identity_at(&spec, &genesis, identity, epoch);
+        if class != IdentityClass::Transient {
+            self.link.record_evidence(index, mark);
+            self.recheck_evidence.note_evidence(index, schedules_signing_forks(&spec, identity));
+        }
+        match class {
+            IdentityClass::Match => {}
+            IdentityClass::Mismatch(field) => {
+                warn!(
+                    bn_index = index,
+                    %field,
+                    "proposer beacon node chain identity mismatch; left unadmitted"
+                );
+                self.revoke_admission(index);
             }
-            match class {
-                IdentityClass::Match => {}
-                IdentityClass::Mismatch(field) => {
-                    warn!(
-                        bn_index = index,
-                        %field,
-                        "proposer beacon node chain identity mismatch; left unadmitted"
-                    );
-                    self.revoke_admission(index);
-                }
-                IdentityClass::Transient => {
-                    warn!(
-                        bn_index = index,
-                        "proposer beacon node identity unavailable at boot; left unadmitted"
-                    );
-                    self.revoke_admission(index);
-                }
+            IdentityClass::Transient => {
+                warn!(
+                    bn_index = index,
+                    "proposer beacon node identity unavailable at boot; left unadmitted"
+                );
+                self.revoke_admission(index);
             }
         }
-        self.admitted.iter().filter(|flag| flag.load(Ordering::Acquire)).count()
     }
 
     /// Leave every node unadmitted when the main pool has no chain identity.
@@ -4399,6 +4427,77 @@ fn is_unreachable(err: &BeaconError) -> bool {
         // not treat 429 as a produce failover.
         BeaconError::ApiError { status, .. } if matches!(*status, 429 | 502..=504) => true,
         _ => false,
+    }
+}
+
+/// The deposit contract of the boot responders, one key at a time.
+///
+/// A key that parses on two responders with two values fails the boot, also
+/// when another key of either responder is missing or does not parse. The
+/// contract is in the identity only when every responder gave both keys, so
+/// a node that omits a key cannot be left without identity evidence.
+#[derive(Default)]
+struct DepositAgreement {
+    chain_id: KeyAgreement<u64>,
+    address: KeyAgreement<String>,
+}
+
+#[derive(Default)]
+struct KeyAgreement<T> {
+    reported: Option<T>,
+    omitted: bool,
+}
+
+impl<T: PartialEq> KeyAgreement<T> {
+    /// A parsed value that contradicts the value already reported.
+    fn contradicts(&self, next: Option<&T>) -> bool {
+        matches!((&self.reported, next), (Some(prev), Some(next)) if prev != next)
+    }
+
+    fn add(&mut self, next: Option<T>) {
+        match next {
+            None => self.omitted = true,
+            Some(next) => {
+                self.reported.get_or_insert(next);
+            }
+        }
+    }
+
+    fn agreed(self) -> Option<T> {
+        if self.omitted {
+            None
+        } else {
+            self.reported
+        }
+    }
+}
+
+impl DepositAgreement {
+    /// The spec of a responder with a verified root: it can seed each key.
+    fn add(&mut self, spec: &HashMap<String, serde_json::Value>) -> Result<(), BeaconError> {
+        self.check(spec)?;
+        self.chain_id.add(DepositContract::chain_id_of(spec));
+        self.address.add(DepositContract::address_of(spec));
+        Ok(())
+    }
+
+    /// Fails on a parsed key that contradicts a reported key. A spec read
+    /// without a verified genesis is checked with this and does not seed.
+    fn check(&self, spec: &HashMap<String, serde_json::Value>) -> Result<(), BeaconError> {
+        let chain_id = DepositContract::chain_id_of(spec);
+        let address = DepositContract::address_of(spec);
+        if self.chain_id.contradicts(chain_id.as_ref())
+            || self.address.contradicts(address.as_ref())
+        {
+            return Err(BeaconError::ParseError(
+                "beacon nodes disagree on the deposit contract".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn agreed(self) -> Option<DepositContract> {
+        Some(DepositContract { chain_id: self.chain_id.agreed()?, address: self.address.agreed()? })
     }
 }
 
@@ -4867,7 +4966,15 @@ impl AdmissionWatch {
 async fn bounded_identity_read<T>(
     read: impl std::future::Future<Output = Result<T, BeaconError>>,
 ) -> Result<T, BeaconError> {
-    tokio::time::timeout(IDENTITY_RECHECK_TIMEOUT, read).await.unwrap_or_else(|_| {
+    identity_read_until(tokio::time::Instant::now() + IDENTITY_RECHECK_TIMEOUT, read).await
+}
+
+/// An identity read that ends at `deadline`. A timeout is no identity evidence.
+async fn identity_read_until<T>(
+    deadline: tokio::time::Instant,
+    read: impl std::future::Future<Output = Result<T, BeaconError>>,
+) -> Result<T, BeaconError> {
+    tokio::time::timeout_at(deadline, read).await.unwrap_or_else(|_| {
         Err(BeaconError::OperationTimeout {
             operation: "identity_recheck".to_string(),
             timeout: IDENTITY_RECHECK_TIMEOUT,
@@ -4960,7 +5067,7 @@ async fn admit_client(
             revoke_at(admitted, generations, gates, revocation, commit, index);
             return Err(disagreement(field));
         }
-        IdentityClass::Transient => return Err(identity_evidence_error(spec, genesis)),
+        IdentityClass::Transient => return Err(identity_evidence_error(spec, genesis, &agreed)),
     }
     grant_at(admitted, generations, gates, index, observed);
     Ok(())
@@ -4970,6 +5077,7 @@ async fn admit_client(
 fn identity_evidence_error(
     spec: Result<ConfigSpecResponse, BeaconError>,
     genesis: Result<GenesisResponse, BeaconError>,
+    agreed: &ChainIdentity,
 ) -> BeaconError {
     let spec = match spec {
         Ok(spec) => spec,
@@ -4990,6 +5098,16 @@ fn identity_evidence_error(
         });
     match parsed {
         Err(e) => e,
+        Ok(_)
+            if agreed.deposit_contract.is_some()
+                && DepositContract::from_spec(&spec.data).is_none() =>
+        {
+            BeaconError::ParseError(format!(
+                "beacon node reported no usable deposit contract: {} or {} is missing or malformed",
+                DepositContract::CHAIN_ID_KEY,
+                DepositContract::ADDRESS_KEY
+            ))
+        }
         Ok(_) => BeaconError::ParseError("beacon node reported an incomplete fork schedule".into()),
     }
 }
@@ -6138,11 +6256,17 @@ impl BeaconNodeClient for BnManager {
 /// the same name. Adding a role-trait endpoint requires adding it to this
 /// list (compile error until then) — no 165-line hand-written passthrough.
 ///
+/// A trait block can start with plain `fn` items, copied into the impl as
+/// written; they are not in the passthrough list.
+///
 /// `BEACON_CLIENT_PASSTHROUGH_METHODS` is emitted for the coverage test.
 macro_rules! impl_beacon_client_passthrough {
     (
         $(
             $trait_name:ident {
+                $(
+                    fn $own:ident(&$own_self:ident) -> $own_ret:ty $own_body:block
+                )*
                 $(
                     async fn $method:ident(
                         &self $(, $arg:ident : $arg_ty:ty)* $(,)?
@@ -6154,6 +6278,9 @@ macro_rules! impl_beacon_client_passthrough {
         $(
             #[async_trait]
             impl $trait_name for BeaconClient {
+                $(
+                    fn $own(&$own_self) -> $own_ret $own_body
+                )*
                 $(
                     async fn $method(
                         &self $(, $arg: $arg_ty)*
@@ -6224,6 +6351,11 @@ impl_beacon_client_passthrough! {
         ) -> Result<PtcDutiesResponse, BeaconError>;
     }
     AttestationApi {
+        // No admission manager owns a single client: no admitted node, the
+        // same answer as its `duty_fence`.
+        fn admission_duty_fence(&self) -> Result<DutyFence, BeaconError> {
+            self.raw_admitted_fence()
+        }
         async fn get_attestation_data(
             &self,
             slot: u64,
@@ -6485,9 +6617,16 @@ pub(crate) const BEACON_CLIENT_BLOCK_PRODUCER_METHODS: &[&str] = &[
     "submit_builder_preferences",
 ];
 
+/// No admission manager owns a single client, so it fails closed: no
+/// admitted node, and a revocation watch that never holds. Only a test build
+/// can hold admission on it (`BeaconClient::hold_admission`).
 impl BeaconNodeClient for BeaconClient {
     fn duty_fence(&self) -> Result<beacon::DutyFence, BeaconError> {
-        Ok(self.raw_duty_fence())
+        self.raw_admitted_fence()
+    }
+
+    fn revocation_watch(&self) -> beacon::DutyFence {
+        self.raw_duty_fence()
     }
 }
 
@@ -10806,6 +10945,7 @@ mod tests {
             genesis_fork_version: String::new(),
             fork_schedule,
             local_fork_schedule: None,
+            deposit_contract: None,
         });
         manager
     }
@@ -13311,6 +13451,254 @@ mod tests {
         assert!(manager.agreed_chain_identity().await.is_none());
     }
 
+    const MAINNET_DEPOSIT_ADDRESS: &str = "0x00000000219ab540356cBB839Cbe05303d7705Fa";
+
+    /// [`identity_spec`] for 12 s and 32 slots, with a deposit contract.
+    fn identity_spec_with_deposit(chain_id: &str, address: &str) -> String {
+        let mut data = crate::mock::mainnet_fork_spec();
+        data.insert("SLOT_DURATION_MS".to_string(), serde_json::json!("12000"));
+        data.insert("SLOTS_PER_EPOCH".to_string(), serde_json::json!("32"));
+        data.insert("DEPOSIT_CHAIN_ID".to_string(), serde_json::json!(chain_id));
+        data.insert("DEPOSIT_CONTRACT_ADDRESS".to_string(), serde_json::json!(address));
+        serde_json::json!({ "data": data }).to_string()
+    }
+
+    async fn deposit_boot(
+        first_spec: &str,
+        second_spec: &str,
+    ) -> (BnManager, Result<(u64, u64, u64), BeaconError>) {
+        let first = wiremock::MockServer::start().await;
+        let second = wiremock::MockServer::start().await;
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        mount_identity(&first, first_spec, &genesis).await;
+        mount_identity(&second, second_spec, &genesis).await;
+        let manager =
+            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager");
+        let booted = manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await;
+        (manager, booted)
+    }
+
+    /// #765 (F-3): the boot identity keeps the deposit contract that every
+    /// responder reports.
+    #[tokio::test]
+    async fn agreed_spec_stores_the_deposit_contract_of_every_responder() {
+        let spec = identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS);
+        let lower = identity_spec_with_deposit("1", &MAINNET_DEPOSIT_ADDRESS.to_lowercase());
+        let (manager, booted) = deposit_boot(&spec, &lower).await;
+        booted.expect("the same contract in another case agrees");
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(
+            identity.deposit_contract,
+            Some(crate::DepositContract {
+                chain_id: 1,
+                address: MAINNET_DEPOSIT_ADDRESS.to_ascii_lowercase(),
+            })
+        );
+    }
+
+    /// #765 (F-3): responders on two deposit contracts fail the boot closed.
+    #[tokio::test]
+    async fn agreed_spec_fails_closed_when_responders_disagree_on_the_deposit_contract() {
+        for second in [
+            identity_spec_with_deposit("17000", MAINNET_DEPOSIT_ADDRESS),
+            identity_spec_with_deposit("1", "0x4242424242424242424242424242424242424242"),
+        ] {
+            let first = identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS);
+            let (manager, booted) = deposit_boot(&first, &second).await;
+            assert!(
+                matches!(&booted, Err(err) if err.to_string().contains("disagree on the deposit contract")),
+                "a deposit contract disagreement must fail the boot: {booted:?}"
+            );
+            assert!(manager.agreed_chain_identity().await.is_none());
+        }
+    }
+
+    /// #765 (F-3): a responder that omits the deposit keys leaves the
+    /// contract out of the identity, so no node waits for evidence on it.
+    #[tokio::test]
+    async fn agreed_spec_leaves_out_a_deposit_contract_that_a_responder_omits() {
+        let reported = identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS);
+        let (manager, booted) = deposit_boot(&reported, &identity_spec("12000", "32")).await;
+        booted.expect("an omitted deposit contract is no disagreement");
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(identity.deposit_contract, None);
+        assert!(manager.is_admitted(0) && manager.is_admitted(1));
+    }
+
+    /// #765 review 2: a single `BeaconClient` that no admission manager owns
+    /// fails closed through the trait: no admitted node, and a revocation
+    /// watch that never holds, so a fenced send never reaches the node. A
+    /// release build has no way to hold admission, so this is its path.
+    #[tokio::test]
+    async fn a_raw_beacon_client_fails_closed_through_the_trait() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let node = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&node).await;
+        let client =
+            BeaconClient::new(beacon::BeaconClientConfig::new(node.uri())).expect("client");
+
+        assert!(matches!(BeaconNodeClient::duty_fence(&client), Err(BeaconError::NoAdmittedNode)));
+        assert!(matches!(client.admission_duty_fence(), Err(BeaconError::NoAdmittedNode)));
+        let watch = BeaconNodeClient::revocation_watch(&client);
+        assert!(!watch.holds(), "the revocation watch of a raw client must not hold");
+        let sent = AttestationApi::submit_beacon_committee_subscriptions_fenced(
+            &client,
+            &[committee_subscription()],
+            &watch,
+        )
+        .await;
+        assert!(matches!(sent, Err(BeaconError::RevokedInFlight)), "{sent:?}");
+        assert!(node.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    /// #765 review: a deposit key that parses and contradicts fails the boot,
+    /// also when the other key of that responder is missing or malformed.
+    #[tokio::test]
+    async fn agreed_spec_fails_closed_on_one_contradicting_deposit_key() {
+        let first = identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS);
+        let mut data = crate::mock::mainnet_fork_spec();
+        data.insert("SLOT_DURATION_MS".to_string(), serde_json::json!("12000"));
+        data.insert("SLOTS_PER_EPOCH".to_string(), serde_json::json!("32"));
+        data.insert("DEPOSIT_CHAIN_ID".to_string(), serde_json::json!("17000"));
+        let chain_id_only = serde_json::json!({ "data": data }).to_string();
+        let bad_chain_other_address =
+            identity_spec_with_deposit("one", "0x4242424242424242424242424242424242424242");
+        for second in [chain_id_only, bad_chain_other_address] {
+            let (manager, booted) = deposit_boot(&first, &second).await;
+            assert!(
+                matches!(&booted, Err(err) if err.to_string().contains("disagree on the deposit contract")),
+                "one contradicting key must fail the boot: {booted:?}"
+            );
+            assert!(manager.agreed_chain_identity().await.is_none());
+        }
+    }
+
+    /// #765 review: an address that is not 20 bytes of hex is not a contract.
+    /// Two such answers do not agree on a bogus empty contract.
+    #[tokio::test]
+    async fn agreed_spec_does_not_store_an_address_that_is_not_20_bytes_of_hex() {
+        let (manager, booted) = deposit_boot(
+            &identity_spec_with_deposit("1", "0X"),
+            &identity_spec_with_deposit("1", "0x"),
+        )
+        .await;
+        booted.expect("an unusable address is no disagreement");
+        let identity = manager.agreed_chain_identity().await.expect("identity");
+        assert_eq!(identity.deposit_contract, None);
+    }
+
+    /// #765 review: a node whose genesis read failed at boot still had its
+    /// spec compared. A deposit contract there that disagrees fails the boot.
+    #[tokio::test]
+    async fn agreed_spec_fails_closed_when_an_unverified_spec_disagrees_on_the_deposit_contract() {
+        let unverified = wiremock::MockServer::start().await;
+        let verified = wiremock::MockServer::start().await;
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        {
+            use wiremock::matchers::{method, path};
+            use wiremock::{Mock, ResponseTemplate};
+            Mock::given(method("GET"))
+                .and(path("/eth/v1/config/spec"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string(identity_spec_with_deposit(
+                        "17000",
+                        MAINNET_DEPOSIT_ADDRESS,
+                    )),
+                )
+                .mount(&unverified)
+                .await;
+        }
+        mount_status(&unverified, "/eth/v1/beacon/genesis", 503).await;
+        mount_identity(
+            &verified,
+            &identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS),
+            &genesis,
+        )
+        .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![unverified.uri(), verified.uri()]))
+            .expect("manager");
+
+        let booted = manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await;
+
+        assert!(
+            matches!(&booted, Err(err) if err.to_string().contains("disagree on the deposit contract")),
+            "the spec already in hand must fail the boot: {booted:?}"
+        );
+    }
+
+    /// #765 review: a skipped node that omits a deposit key, while the
+    /// identity has a contract, gets an error that names the deposit
+    /// contract, not the fork schedule. It is not revoked.
+    #[tokio::test]
+    async fn admit_skipped_beacon_names_a_missing_deposit_key() {
+        let skipped = wiremock::MockServer::start().await;
+        let live = wiremock::MockServer::start().await;
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        mount_status(&skipped, "/eth/v1/config/spec", 503).await;
+        mount_identity(&live, &identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS), &genesis)
+            .await;
+        let manager =
+            BnManager::new(BnManagerConfig::new(vec![skipped.uri(), live.uri()])).expect("manager");
+        manager
+            .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
+            .await
+            .expect("503 is skipped");
+        skipped.reset().await;
+        mount_identity(&skipped, &identity_spec("12000", "32"), &genesis).await;
+        let generation = manager.admission_generation[0].load(Ordering::Acquire);
+
+        let result = manager.admit_skipped_beacon(0).await;
+
+        assert!(
+            matches!(&result, Err(err) if err.to_string().contains("deposit contract")),
+            "the error must name the deposit contract: {result:?}"
+        );
+        assert_eq!(manager.admission_generation[0].load(Ordering::Acquire), generation);
+        assert!(!manager.is_admitted(0));
+    }
+
+    /// #765 (F-3): a proposer node on another deposit contract stays out of
+    /// the proposer pool. The matching node is admitted.
+    #[tokio::test]
+    async fn admit_against_identity_leaves_a_node_on_another_deposit_contract_unadmitted() {
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        let matching = wiremock::MockServer::start().await;
+        let other = wiremock::MockServer::start().await;
+        mount_identity(
+            &matching,
+            &identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS),
+            &genesis,
+        )
+        .await;
+        mount_identity(
+            &other,
+            &identity_spec_with_deposit("17000", MAINNET_DEPOSIT_ADDRESS),
+            &genesis,
+        )
+        .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![matching.uri(), other.uri()]))
+            .expect("manager");
+        let admitted = manager
+            .admit_against_identity(ChainIdentity {
+                slot_duration_ms: 12_000,
+                slots_per_epoch: 32,
+                genesis_time: 1_606_824_023,
+                genesis_validators_root: "0xabc".to_string(),
+                genesis_fork_version: "0x00000000".to_string(),
+                fork_schedule: crate::mock::mainnet_fork_schedule(),
+                local_fork_schedule: None,
+                deposit_contract: Some(crate::DepositContract {
+                    chain_id: 1,
+                    address: MAINNET_DEPOSIT_ADDRESS.to_string(),
+                }),
+            })
+            .await;
+        assert_eq!(admitted, 1);
+        assert!(manager.is_admitted(0), "the matching node is admitted");
+        assert!(!manager.is_admitted(1), "the node on another deposit contract is not");
+    }
+
     #[tokio::test]
     async fn agreed_spec_accepts_a_responder_that_omits_an_unscheduled_fork() {
         use wiremock::MockServer;
@@ -14158,6 +14546,54 @@ mod tests {
         assert!(manager.is_admitted(0), "a timed-out probe is no identity evidence");
     }
 
+    /// #765 (F-6): the boot pass probes the proposer nodes at the same time.
+    /// Node 0 holds its identity answers behind a closed gate. With paused
+    /// time that does not move, node 1, on another chain, must be left
+    /// unadmitted: the pass does not wait for node 0. After
+    /// `IDENTITY_RECHECK_TIMEOUT` of paused time the pass must end, and node
+    /// 0, with no identity evidence, stays unadmitted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn admit_against_identity_probes_nodes_concurrently_under_one_bound() {
+        let spec = identity_spec("12000", "32");
+        let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
+        let held = GatedNode::start(
+            vec![
+                ("/eth/v1/config/spec", 200, spec.clone()),
+                ("/eth/v1/beacon/genesis", 200, genesis),
+            ],
+            false,
+        )
+        .await;
+        let other = wiremock::MockServer::start().await;
+        mount_identity(&other, &spec, &identity_genesis("1606824023", "0xdef", "0x00000000")).await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![held.url.clone(), other.uri()]))
+            .expect("manager");
+        assert!(manager.is_admitted(0) && manager.is_admitted(1), "precondition");
+        let identity = ChainIdentity {
+            slot_duration_ms: 12_000,
+            slots_per_epoch: 32,
+            genesis_time: 1_606_824_023,
+            genesis_validators_root: "0xabc".to_string(),
+            genesis_fork_version: "0x00000000".to_string(),
+            fork_schedule: crate::mock::mainnet_fork_schedule(),
+            local_fork_schedule: None,
+            deposit_contract: None,
+        };
+
+        let started = tokio::time::Instant::now();
+        let mut boot = std::pin::pin!(manager.admit_against_identity(identity));
+        let mut finished = false;
+        let revoked = poll_busy(&mut boot, &mut finished, |_| !manager.is_admitted(1)).await;
+        assert!(revoked, "node 1 must be left unadmitted while node 0 still holds its answers");
+        assert_eq!(started.elapsed(), Duration::ZERO, "paused time must not have moved");
+        assert!(!finished, "node 0 still holds its answers");
+
+        tokio::time::advance(IDENTITY_RECHECK_TIMEOUT).await;
+        let ended = poll_busy(&mut boot, &mut finished, |done| done).await;
+        assert!(ended, "the boot pass must end after one probe bound");
+        assert!(!manager.is_admitted(0), "a timed-out boot probe leaves the node unadmitted");
+    }
+
     #[tokio::test]
     async fn same_endpoint_in_two_pools_keeps_separate_admission_series() {
         let server = wiremock::MockServer::start().await;
@@ -14900,6 +15336,7 @@ mod tests {
             genesis_fork_version: "0x00000000".to_string(),
             fork_schedule: crate::mock::mainnet_fork_schedule(),
             local_fork_schedule: None,
+            deposit_contract: None,
         };
         let fork_ms = identity.epoch_start_ms(FUTURE_GLOAS_EPOCH);
         let local = Some((FUTURE_GLOAS_EPOCH, LOCAL_GLOAS_VERSION));
@@ -15445,6 +15882,7 @@ mod tests {
             genesis_fork_version: "0x00000000".to_string(),
             fork_schedule: crate::mock::mainnet_fork_schedule(),
             local_fork_schedule: None,
+            deposit_contract: None,
         };
         let cases = [
             (

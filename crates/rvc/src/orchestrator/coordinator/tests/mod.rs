@@ -262,6 +262,10 @@ impl MockBlockBeacon {
 
 #[async_trait]
 impl BeaconBlockClient for MockBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,
@@ -405,6 +409,10 @@ pub(crate) struct BadProposerBlockBeacon {
 
 #[async_trait]
 impl BeaconBlockClient for BadProposerBlockBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         _slot: Slot,
@@ -767,6 +775,7 @@ async fn build_aggregation_orchestrator_with_signer(
 
     let beacon_config = BeaconClientConfig::new(mock_server_uri);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
 
     let secret_key = SecretKey::generate();
     let pubkey_hex = format!("0x{}", hex::encode(secret_key.public_key().to_bytes()));

@@ -193,11 +193,8 @@ pub(crate) async fn under_admission<T>(
     fence: &beacon::DutyFence,
     fut: impl std::future::Future<Output = T>,
 ) -> T {
-    match fence.generation() {
-        Some(current) => {
-            signer::with_beacon_admission(signer::BeaconAdmission::new(fence.seen(), current), fut)
-                .await
-        }
+    match signer::BeaconAdmission::from_generations(fence.generations()) {
+        Some(admission) => signer::with_beacon_admission(admission, fut).await,
         None => fut.await,
     }
 }
@@ -404,6 +401,39 @@ mod tests {
         assert!(held.holds());
         current.fetch_add(1, Ordering::Release);
         assert!(!held.holds());
+    }
+
+    /// #765 (P3-6): the scope watches every generation of the fence. A scope
+    /// built from the first generation only stays open after the second moves.
+    #[tokio::test]
+    async fn under_admission_scopes_every_generation_of_the_fence() {
+        let main = Arc::new(AtomicU64::new(1));
+        let proposer = Arc::new(AtomicU64::new(4));
+        let fence = beacon::DutyFence::at(1, Arc::clone(&main))
+            .and_fence(beacon::DutyFence::at(4, Arc::clone(&proposer)));
+
+        let in_scope = under_admission(&fence, async {
+            let before = signer::testing_beacon_admission_holds();
+            proposer.fetch_add(1, Ordering::Release);
+            (before, signer::testing_beacon_admission_holds())
+        })
+        .await;
+
+        assert_eq!(
+            in_scope,
+            (Some(true), Some(false)),
+            "the second generation must drop the scope"
+        );
+    }
+
+    /// An open fence installs no scope.
+    #[tokio::test]
+    async fn under_admission_of_an_open_fence_installs_no_scope() {
+        let in_scope = under_admission(&beacon::DutyFence::open(), async {
+            signer::testing_beacon_admission_holds()
+        })
+        .await;
+        assert_eq!(in_scope, None);
     }
 
     use std::time::Duration;

@@ -197,15 +197,10 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         fence: &beacon::DutyFence,
         fut: impl std::future::Future<Output = T>,
     ) -> T {
-        let mut generations = fence.generations();
-        let Some((seen, current)) = generations.next() else {
-            return fut.await;
-        };
-        let mut admission = BeaconAdmission::new(seen, current);
-        for (seen, current) in generations {
-            admission = admission.and_generation(seen, current);
+        match BeaconAdmission::from_generations(fence.generations()) {
+            Some(admission) => signer::with_beacon_admission(admission, fut).await,
+            None => fut.await,
         }
-        signer::with_beacon_admission(admission, fut).await
     }
 
     fn discard_revoked_fences(
@@ -387,7 +382,12 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         let fork = ForkName::from_epoch(epoch, &self.fork_schedule);
         let mut payload_deadline = self.payload_deadline(fork, proposal_start);
 
-        let fence = self.beacon.duty_fence()?;
+        let duty_client = self.beacon.for_duty();
+        let beacon: &dyn BeaconBlockClient = match &duty_client {
+            Some(client) => client.as_ref(),
+            None => self.beacon.as_ref(),
+        };
+        let fence = beacon.duty_fence()?;
         if Self::admission_blocks(SigningDuty::RandaoReveal, &fence) {
             warn!(slot, "no admitted beacon node; duties halted");
             return Err(BlockServiceError::Admission(
@@ -504,7 +504,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             let builder_config = self.v4_builder_config(&pubkey_bytes, slot, boost).await;
             // The payload is not in a Gloas block, so the duty has no fee check.
             let duty = validator.map(|checks| duty_from_validator(checks, None, fork, shape));
-            self.beacon
+            beacon
                 .produce_block_v4_by(
                     slot,
                     &randao_hex,
@@ -520,7 +520,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             let duty = validator.zip(duty_fee).map(|(checks, fee_recipient)| {
                 duty_from_validator(checks, Some(fee_recipient), fork, shape)
             });
-            self.beacon
+            beacon
                 .produce_block_v3_ranked_by(
                     slot,
                     &randao_hex,
@@ -595,6 +595,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             };
             record_produced_response(slot, &response, fork);
             self.sign_and_publish_v4(
+                beacon,
                 &response,
                 slot,
                 pubkey,
@@ -621,6 +622,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 ));
             };
             self.sign_first_v3_candidate(
+                beacon,
                 candidates,
                 slot,
                 pubkey,
@@ -682,6 +684,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
     #[allow(clippy::too_many_arguments)]
     async fn sign_and_publish_v4(
         &self,
+        beacon: &dyn BeaconBlockClient,
         response: &ProduceBlockResponse,
         slot: Slot,
         pubkey: &PublicKey,
@@ -729,8 +732,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     &sig.to_bytes(),
                 )
                 .map_err(|e| BlockServiceError::Parse(e.to_string()))?;
-                let publish = self
-                    .beacon
+                let publish = beacon
                     .publish_block_ssz(&signed_ssz, fork.as_ref(), false, builder_url)
                     .instrument(tracing::info_span!("beacon.publish_block"));
                 publish_until(publish, publish_deadline, builder_path).await?;
@@ -739,8 +741,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     message: block,
                     signature: sig.to_bytes().to_vec(),
                 };
-                let publish = self
-                    .beacon
+                let publish = beacon
                     .publish_block(&signed, fork.as_ref(), builder_url)
                     .instrument(tracing::info_span!("beacon.publish_block"));
                 publish_until(publish, publish_deadline, builder_path).await?;
@@ -749,6 +750,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             if let Some(envelope) = envelope {
                 if let Err(e) = self
                     .sign_and_publish_envelope(
+                        beacon,
                         response,
                         &envelope,
                         slot,
@@ -805,6 +807,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
     #[allow(clippy::too_many_arguments)]
     async fn sign_and_publish_envelope(
         &self,
+        beacon: &dyn BeaconBlockClient,
         response: &ProduceBlockResponse,
         envelope: &GloasEnvelope,
         slot: Slot,
@@ -838,8 +841,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         .map_err(|e| BlockServiceError::Signer(e.to_string()))?;
         payload_deadline.mark("sign_envelope");
         let signed = signed_envelope_wire(&envelope.body, &sig.to_bytes())?;
-        let publish = self
-            .beacon
+        let publish = beacon
             .publish_execution_payload_envelope(
                 &signed,
                 &envelope.blobs,
@@ -877,6 +879,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
     #[allow(clippy::too_many_arguments)]
     async fn sign_first_v3_candidate(
         &self,
+        beacon: &dyn BeaconBlockClient,
         candidates: Vec<RankedBlock>,
         slot: Slot,
         pubkey: &PublicKey,
@@ -908,6 +911,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     );
                     return self
                         .sign_and_publish_prepared(
+                            beacon,
                             prepared,
                             slot,
                             pubkey,
@@ -1198,6 +1202,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
     #[allow(clippy::too_many_arguments)]
     async fn sign_and_publish_prepared(
         &self,
+        beacon: &dyn BeaconBlockClient,
         prepared: PreparedProposal,
         slot: Slot,
         pubkey: &PublicKey,
@@ -1246,8 +1251,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     let signed_ssz =
                         beacon::ssz_deser::serialize_signed_beacon_block_ssz(&bytes, &signature)
                             .map_err(|e| BlockServiceError::Parse(e.to_string()))?;
-                    let publish = self
-                        .beacon
+                    let publish = beacon
                         .publish_block_ssz(
                             &signed_ssz,
                             &prepared.consensus_version,
@@ -1267,8 +1271,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         &kzg_proofs,
                         &blobs,
                     );
-                    let publish = self
-                        .beacon
+                    let publish = beacon
                         .publish_block_ssz(
                             &signed_ssz,
                             &prepared.consensus_version,
@@ -1296,8 +1299,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         blobs,
                         layout,
                     )?;
-                    let publish = self
-                        .beacon
+                    let publish = beacon
                         .publish_block_contents(
                             &contents,
                             &prepared.consensus_version,
@@ -1314,8 +1316,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         message: block,
                         signature: signature.to_vec(),
                     };
-                    let publish = self
-                        .beacon
+                    let publish = beacon
                         .publish_blinded_block(&signed, &prepared.consensus_version)
                         .instrument(tracing::info_span!("beacon.publish_block"));
                     publish_until(publish, publish_deadline, builder_path).await?;

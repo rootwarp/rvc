@@ -94,9 +94,7 @@ async fn build_fork_transition_orchestrator_with(
 
     let beacon_config = BeaconClientConfig::new(mock_server_uri);
     let client = BeaconClient::new(beacon_config).unwrap();
-    if attach_builder {
-        client.hold_admission();
-    }
+    client.hold_admission();
     let beacon: Arc<dyn BeaconNodeClient> = Arc::new(client);
 
     let secret_key = SecretKey::generate();
@@ -2200,6 +2198,7 @@ async fn build_proposal_boundary_orchestrator(
 
     let beacon_config = BeaconClientConfig::new(mock_server_uri);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
 
     let secret_key = SecretKey::generate();
     let pubkey = secret_key.public_key();

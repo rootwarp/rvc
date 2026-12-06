@@ -891,7 +891,7 @@ async fn stale_parent_capture_fence_signs_no_randao() {
 }
 
 /// A revoke of the third fence generation during `sign_block_header` is visible
-/// in the admission scope. Copying only `also_generation` leaves `holds` true.
+/// in the admission scope. A scope of the first two generations leaves `holds` true.
 #[tokio::test]
 async fn sign_block_header_sees_the_third_admission_generation() {
     use std::sync::atomic::{AtomicBool, Ordering};

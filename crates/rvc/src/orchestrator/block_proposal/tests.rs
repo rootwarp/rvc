@@ -57,6 +57,7 @@ async fn test_maybe_propose_block_bad_proposer_index_drops_duty() {
     // Beacon client for duty fetching (backed by wiremock).
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
 
     // Serve proposer duties for the epoch.
     Mock::given(method("GET"))
@@ -178,6 +179,7 @@ async fn test_block_proposal_skipped_when_validator_disabled() {
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -263,6 +265,10 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
 
     #[async_trait]
     impl BeaconBlockClient for ParentAwareBlockBeacon {
+        fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+            Ok(beacon::DutyFence::open())
+        }
+
         async fn produce_block_v3(
             &self,
             _slot: Slot,
@@ -558,6 +564,10 @@ async fn test_successful_proposal_increments_success_outcome() {
 
     #[async_trait]
     impl BeaconBlockClient for OkBlockBeacon {
+        fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+            Ok(beacon::DutyFence::open())
+        }
+
         async fn produce_block_v3(
             &self,
             slot: Slot,
@@ -719,6 +729,7 @@ async fn test_successful_proposal_increments_success_outcome() {
 
         let beacon_config = BeaconClientConfig::new(mock_server.uri());
         let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+        beacon.hold_admission();
         let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex]));
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
@@ -816,6 +827,7 @@ async fn test_failed_proposal_increments_failed_outcome() {
 
         let beacon_config = BeaconClientConfig::new(mock_server.uri());
         let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+        beacon.hold_admission();
         let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex]));
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
@@ -963,6 +975,10 @@ impl ScriptedBeacon {
 
 #[async_trait::async_trait]
 impl block_service::BeaconBlockClient for ScriptedBeacon {
+    fn duty_fence(&self) -> Result<beacon::DutyFence, block_service::BlockServiceError> {
+        Ok(beacon::DutyFence::open())
+    }
+
     async fn produce_block_v3(
         &self,
         slot: Slot,

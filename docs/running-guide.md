@@ -67,8 +67,9 @@ rvc start [OPTIONS]
 
 If every configured beacon node disagrees with the chain identity agreed at
 startup — genesis validators root, genesis time, genesis fork version, slot
-duration, slots per epoch, or fork schedule — duties stop and the process
-stays up. The log line is `no admitted beacon node; duties halted`. One
+duration, slots per epoch, the fork schedule, or the deposit contract
+(`DEPOSIT_CHAIN_ID` and `DEPOSIT_CONTRACT_ADDRESS`) — duties stop and the
+process stays up. The log line is `no admitted beacon node; duties halted`. One
 timeout or HTTP 5xx does not revoke a node. The third consecutive re-check
 pass (one each epoch) with no evidence revokes it, logs `beacon node identity
 re-check had no evidence for consecutive passes; node revoked`, and adds one
@@ -97,7 +98,9 @@ mismatch revokes it.
 `proposer_nodes` is an optional block-production pool. Each proposer node is
 admitted only when its spec and genesis match the main pool's agreed
 identity. A mismatch, or a failed read at boot, leaves that node unadmitted
-and does not fail startup. If that boot pass admits nobody, proposals use
+and does not fail startup. The boot pass reads all proposer nodes at the
+same time, and each read ends 5 s after the pass starts, so an unreachable
+node does not delay the others. If that boot pass admits nobody, proposals use
 the main pool and startup logs one warning: `no admitted proposer node;
 block production uses the main pool`. A later parsed mismatch revokes the
 node, including the last one, and proposals use the main pool. A monitor
@@ -110,7 +113,10 @@ duties fail closed when the main pool has no admitted node, even if a
 proposer node is admitted. When a proposer pool is configured, the block
 fence watches both revocation generations, including when that pool has no
 admitted node. Produce still asks whichever pool is admitted when the block
-is requested, so a proposer node granted after that fence can be asked. If
+is requested, so a proposer node granted after that fence can be asked. The
+publish goes to the pool that produced the block: a proposer node granted
+after the produce does not get it. When the proposer pool that produced the
+block has no admitted node at publish time, the main pool publishes it. If
 either watched generation moves before the signer's last check before BLS
 (for the header, after the slashing-protection reservation), the header is
 not signed. A BLS call already started is not stopped. For Gloas, a move

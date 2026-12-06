@@ -4,7 +4,7 @@
 //! the `BeaconBlockClient` interface required by `BlockService` via a newtype
 //! wrapper (orphan rule compliance).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use block_service::{
@@ -29,9 +29,15 @@ fn bn_duty(duty: ProduceDuty) -> BnProduceDuty {
 /// Block client over the main pool, with an optional proposer pool.
 ///
 /// Produce and publish go to the proposer pool while it has an admitted
-/// node. The duty fence watches the main pool and the proposer pool's
-/// revocation generation, including when that pool is empty, so a node
-/// granted after the fence is still watched. If either generation moves
+/// node. [`BeaconBlockClient::for_duty`] gives a client that keeps the pool of
+/// its first produce call: a proposer node granted after that call does not
+/// get the publish, and a proposer pool that lost its last node before the
+/// publish leaves the publish to the main pool.
+///
+/// The duty fence watches the main pool and the proposer pool's revocation
+/// generation, including when that pool is empty, so a node granted after
+/// the fence is still watched. While the proposer pool has an admitted node,
+/// its own duty fence is part of the fence too. If any generation moves
 /// before the signer's last check before BLS (after the slashing
 /// reservation), the block is not signed. A BLS call already started is not
 /// stopped. For Gloas, a move before the signer's entry check for the
@@ -41,12 +47,20 @@ fn bn_duty(duty: ProduceDuty) -> BnProduceDuty {
 pub struct BeaconBlockAdapter {
     main: Arc<dyn BeaconNodeClient>,
     proposer: Option<Arc<dyn BeaconNodeClient>>,
+    /// Set on a duty client only: the pool of its first produce call.
+    duty_pool: Option<OnceLock<Pool>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    Main,
+    Proposer,
 }
 
 impl BeaconBlockAdapter {
     /// Main pool only. An empty `proposer_nodes` list uses this.
     pub fn new(main: Arc<dyn BeaconNodeClient>) -> Self {
-        Self { main, proposer: None }
+        Self { main, proposer: None, duty_pool: None }
     }
 
     /// Main pool plus a proposer pool. Both stay installed when the proposer
@@ -55,20 +69,69 @@ impl BeaconBlockAdapter {
         main: Arc<dyn BeaconNodeClient>,
         proposer: Arc<dyn BeaconNodeClient>,
     ) -> Self {
-        Self { main, proposer: Some(proposer) }
+        Self { main, proposer: Some(proposer), duty_pool: None }
     }
 
     /// Pool that would serve the next produce call.
     pub fn production(&self) -> Arc<dyn BeaconNodeClient> {
-        Arc::clone(self.route())
+        Arc::clone(self.produce_route())
     }
 
-    fn route(&self) -> &Arc<dyn BeaconNodeClient> {
-        match &self.proposer {
-            Some(proposer) if proposer.duty_fence().is_ok() => proposer,
+    /// The proposer pool while it has an admitted node, else the main pool.
+    fn admitted_pool(&self) -> Pool {
+        match self.proposer_fence() {
+            Ok(Some(_)) => Pool::Proposer,
+            _ => Pool::Main,
+        }
+    }
+
+    /// The fence of the proposer pool. `None` when it has no admitted node,
+    /// when its fence holds no generation, and when its revocation watch
+    /// holds no generation: a pool that cannot be watched for a revocation
+    /// is not an admitted pool.
+    fn proposer_fence(&self) -> Result<Option<beacon::DutyFence>, beacon::BeaconError> {
+        let Some(proposer) = &self.proposer else {
+            return Ok(None);
+        };
+        if !watches_a_generation(&proposer.revocation_watch()) {
+            return Ok(None);
+        }
+        match proposer.duty_fence() {
+            Ok(own) if own.generations().next().is_some() => Ok(Some(own)),
+            Ok(_) | Err(beacon::BeaconError::NoAdmittedNode) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn client(&self, pool: Pool) -> &Arc<dyn BeaconNodeClient> {
+        match (pool, &self.proposer) {
+            (Pool::Proposer, Some(proposer)) => proposer,
             _ => &self.main,
         }
     }
+
+    /// A duty client keeps the pool of its first produce call.
+    fn produce_route(&self) -> &Arc<dyn BeaconNodeClient> {
+        let pool = match &self.duty_pool {
+            Some(pinned) => *pinned.get_or_init(|| self.admitted_pool()),
+            None => self.admitted_pool(),
+        };
+        self.client(pool)
+    }
+
+    /// A block the main pool produced is published there. A block the
+    /// proposer pool produced is published there while it has an admitted
+    /// node; with none left, the main pool publishes it.
+    fn publish_route(&self) -> &Arc<dyn BeaconNodeClient> {
+        match self.duty_pool.as_ref().and_then(OnceLock::get) {
+            Some(Pool::Main) => &self.main,
+            Some(Pool::Proposer) | None => self.client(self.admitted_pool()),
+        }
+    }
+}
+
+fn watches_a_generation(fence: &beacon::DutyFence) -> bool {
+    fence.generations().next().is_some()
 }
 
 #[async_trait]
@@ -82,10 +145,28 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         // pre-revoke generation, so `holds` is false. A sample taken after
         // `NoAdmittedNode` can observe the post-revoke generation and stay open.
         let proposer_watch = proposer.revocation_watch();
-        match proposer.duty_fence() {
-            Ok(_) | Err(beacon::BeaconError::NoAdmittedNode) => Ok(main.and_fence(proposer_watch)),
+        if !watches_a_generation(&proposer_watch) {
+            // This fence cannot see a proposer revocation, so the duty stays
+            // on the main pool, also if the proposer pool gets a watch later.
+            if let Some(pinned) = &self.duty_pool {
+                let _ = pinned.set(Pool::Main);
+            }
+            return Ok(main);
+        }
+        match self.proposer_fence() {
+            Ok(Some(own)) => Ok(main.and_fence(proposer_watch).and_fence(own)),
+            Ok(None) => Ok(main.and_fence(proposer_watch)),
             Err(other) => Err(BlockServiceError::from(other)),
         }
+    }
+
+    fn for_duty(&self) -> Option<Arc<dyn BeaconBlockClient>> {
+        self.proposer.as_ref()?;
+        Some(Arc::new(Self {
+            main: Arc::clone(&self.main),
+            proposer: self.proposer.clone(),
+            duty_pool: Some(OnceLock::new()),
+        }))
     }
 
     async fn produce_block_v3(
@@ -95,7 +176,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         graffiti: Option<&str>,
         builder_boost_factor: Option<u64>,
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
-        self.route()
+        self.produce_route()
             .produce_block_v3(slot, randao_reveal, graffiti, builder_boost_factor)
             .await
             .map_err(Into::into)
@@ -109,7 +190,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         builder_boost_factor: Option<u64>,
         duty: ProduceDuty,
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
-        self.route()
+        self.produce_route()
             .produce_block_v3_for_duty(
                 slot,
                 randao_reveal,
@@ -130,7 +211,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         duty: Option<ProduceDuty>,
     ) -> Result<Vec<RankedBlock>, BlockServiceError> {
         let duty = duty.map(bn_duty);
-        self.route()
+        self.produce_route()
             .produce_block_v3_ranked(slot, randao_reveal, graffiti, builder_boost_factor, duty)
             .await
             .map_err(Into::into)
@@ -146,7 +227,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<RankedBlock>, BlockServiceError> {
         let duty = duty.map(bn_duty);
-        self.route()
+        self.produce_route()
             .produce_block_v3_ranked_by(
                 slot,
                 randao_reveal,
@@ -166,7 +247,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         graffiti: Option<&str>,
         builder_config: &BuilderConfig,
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
-        self.route()
+        self.produce_route()
             .produce_block_v4(slot, randao_reveal, graffiti, builder_config)
             .await
             .map_err(Into::into)
@@ -181,7 +262,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         duty: Option<ProduceDuty>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProduceBlockResponse, BlockServiceError> {
-        self.route()
+        self.produce_route()
             .produce_block_v4_by(
                 slot,
                 randao_reveal,
@@ -200,7 +281,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         consensus_version: &str,
         builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {
-        self.route()
+        self.publish_route()
             .publish_block(signed_block, consensus_version, builder_url)
             .await
             .map_err(BlockServiceError::from)
@@ -212,7 +293,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         consensus_version: &str,
         builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {
-        self.route()
+        self.publish_route()
             .publish_block_contents(contents, consensus_version, builder_url)
             .await
             .map_err(BlockServiceError::from)
@@ -223,7 +304,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         signed_block: &SignedBlindedBeaconBlock,
         consensus_version: &str,
     ) -> Result<(), BlockServiceError> {
-        self.route()
+        self.publish_route()
             .publish_blinded_block(signed_block, consensus_version)
             .await
             .map_err(BlockServiceError::from)
@@ -236,7 +317,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         is_blinded: bool,
         builder_url: Option<&str>,
     ) -> Result<(), BlockServiceError> {
-        self.route()
+        self.publish_route()
             .publish_block_ssz(ssz_bytes, consensus_version, is_blinded, builder_url)
             .await
             .map_err(BlockServiceError::from)
@@ -250,7 +331,7 @@ impl BeaconBlockClient for BeaconBlockAdapter {
         consensus_version: &str,
         broadcast_validation: Option<&str>,
     ) -> Result<(), BlockServiceError> {
-        self.route()
+        self.publish_route()
             .publish_execution_payload_envelope(
                 signed_envelope,
                 blobs,
@@ -334,6 +415,99 @@ mod tests {
                 panic!("no fence may come from a failed proposer fence, holds={}", fence.holds())
             }
         }
+    }
+
+    /// #765: the proposer pool's own duty fence is part of the block fence. A
+    /// fence that keeps only the proposer watch holds after that fence moves.
+    #[test]
+    fn the_proposer_pool_fence_is_part_of_the_block_fence() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let main = Arc::new(MockBeaconNodeClient::new());
+        let proposer = Arc::new(MockBeaconNodeClient::new());
+        let _watch = proposer.track_admission();
+        let own = Arc::new(AtomicU64::new(3));
+        proposer.serve_duty_fence(beacon::DutyFence::at(3, Arc::clone(&own)));
+        let adapter = BeaconBlockAdapter::with_proposer(main, proposer);
+
+        let fence = adapter.duty_fence().expect("an admitted proposer pool fences");
+        assert!(fence.holds());
+        own.fetch_add(1, Ordering::Release);
+
+        assert!(!fence.holds(), "a move of the proposer pool fence must drop the block fence");
+    }
+
+    /// #765 review: a raw `BeaconClient` (no admission manager) as the
+    /// proposer pool has no admitted node and a closed revocation watch. It
+    /// is not routed to, and the block fence does not hold: fail closed.
+    #[tokio::test]
+    async fn a_raw_beacon_client_proposer_is_not_routed_to_and_fails_closed() {
+        let main = Arc::new(MockBeaconNodeClient::new());
+        let _main_generation = main.track_admission();
+        let raw_server = MockServer::start().await;
+        let raw = Arc::new(
+            beacon::BeaconClient::new(beacon::BeaconClientConfig::new(raw_server.uri()))
+                .expect("raw client"),
+        );
+        assert!(
+            matches!(raw.duty_fence(), Err(beacon::BeaconError::NoAdmittedNode)),
+            "precondition"
+        );
+        let adapter = BeaconBlockAdapter::with_proposer(main.clone(), raw);
+
+        assert!(
+            Arc::ptr_eq(&adapter.production(), &(main.clone() as Arc<dyn BeaconNodeClient>)),
+            "a client that no admission manager owns must not produce the block"
+        );
+        let duty = adapter.for_duty().expect("a duty client");
+        let _ = duty.produce_block_v3(42, "0xrandao", None, None).await;
+        assert_eq!(main.produce_block_v3_calls().len(), 1, "the main pool produces");
+        assert!(raw_server.received_requests().await.unwrap_or_default().is_empty());
+        let fence = adapter.duty_fence().expect("a fence");
+        assert!(!fence.holds(), "a raw proposer client must not leave the block fence open");
+    }
+
+    /// #765 review 2: a proposer pool whose revocation watch holds no
+    /// generation cannot be watched for a revocation, so it is not routed to,
+    /// also while its own fence holds.
+    #[tokio::test]
+    async fn a_proposer_pool_with_no_revocation_generation_is_not_routed_to() {
+        use std::sync::atomic::AtomicU64;
+        let main = Arc::new(MockBeaconNodeClient::new());
+        let _main_generation = main.track_admission();
+        let proposer = Arc::new(MockBeaconNodeClient::new());
+        proposer.serve_duty_fence(beacon::DutyFence::at(7, Arc::new(AtomicU64::new(7))));
+        assert!(proposer.revocation_watch().generations().next().is_none(), "precondition");
+        let adapter = BeaconBlockAdapter::with_proposer(main.clone(), proposer.clone());
+
+        assert!(Arc::ptr_eq(&adapter.production(), &(main.clone() as Arc<dyn BeaconNodeClient>)));
+        let _ = adapter.produce_block_v3(42, "0xrandao", None, None).await;
+        assert!(proposer.produce_block_v3_calls().is_empty(), "an unwatched pool must not produce");
+        assert_eq!(main.produce_block_v3_calls().len(), 1);
+    }
+
+    /// #765 review 2: a duty whose fence was taken while the proposer pool had
+    /// no revocation generation stays on the main pool, also when the pool
+    /// gets one, and a node, before the produce.
+    #[tokio::test]
+    async fn a_duty_fenced_without_a_proposer_watch_stays_on_the_main_pool() {
+        use std::sync::atomic::AtomicU64;
+        let main = Arc::new(MockBeaconNodeClient::new());
+        let _main_generation = main.track_admission();
+        let proposer = Arc::new(MockBeaconNodeClient::new());
+        let adapter = BeaconBlockAdapter::with_proposer(main.clone(), proposer.clone());
+        let duty = adapter.for_duty().expect("a duty client");
+
+        let fence = duty.duty_fence().expect("the main pool fences");
+        assert_eq!(fence.generations().count(), 1, "only the main pool is watched");
+        let _ = proposer.track_admission();
+        proposer.serve_duty_fence(beacon::DutyFence::at(7, Arc::new(AtomicU64::new(7))));
+        let _ = duty.produce_block_v3(42, "0xrandao", None, None).await;
+
+        assert!(
+            proposer.produce_block_v3_calls().is_empty(),
+            "the fence does not watch the proposer pool"
+        );
+        assert_eq!(main.produce_block_v3_calls().len(), 1);
     }
 
     /// First proposer node down → second is used and a block is produced.
@@ -441,6 +615,8 @@ mod tests {
     ) {
         let main = Arc::new(bn_manager::MockBeaconNodeClient::new());
         let proposer = Arc::new(bn_manager::MockBeaconNodeClient::new());
+        // An admitted proposer pool: its fence holds a generation.
+        let _ = proposer.track_admission();
         let adapter = BeaconBlockAdapter::with_proposer(
             main.clone() as Arc<dyn bn_manager::BeaconNodeClient>,
             proposer.clone() as Arc<dyn bn_manager::BeaconNodeClient>,
