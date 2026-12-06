@@ -26,6 +26,8 @@ fn stub_block_sig() -> Signature {
 }
 
 /// Valid-curve mock BLS signature (fresh key each call).
+///
+/// A test that asserts `is_aggregator` on a proof must sign it with a fixed key, not this.
 #[must_use]
 pub fn mock_sig(tag: &[u8]) -> Signature {
     SecretKey::generate().sign(tag)

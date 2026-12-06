@@ -2818,15 +2818,21 @@ mod tests {
 
     /// A real selection proof that `is_aggregator` accepts for this committee.
     fn aggregator_proof(committee_length: u64) -> Signature {
-        let mut n = 0u32;
-        loop {
-            let signature = signer::mock_sig(&n.to_le_bytes());
-            if signer::is_aggregator(committee_length, &signature.to_bytes()) {
-                return signature;
-            }
-            n += 1;
-            assert!(n < 10_000, "no aggregator proof for committee {committee_length}");
-        }
+        fixed_proof(committee_length, None)
+    }
+
+    /// The first signature of a fixed key over a counter that `is_aggregator` accepts for
+    /// `selects` and refuses for `refuses`. The key is fixed, thus each run gets the same proof.
+    fn fixed_proof(selects: u64, refuses: Option<u64>) -> Signature {
+        let key = SecretKey::from_bytes(&[0x11; 32]).expect("a fixed secret key");
+        (0u32..10_000)
+            .map(|n| key.sign(&n.to_le_bytes()))
+            .find(|proof| {
+                let bytes = proof.to_bytes();
+                signer::is_aggregator(selects, &bytes)
+                    && refuses.is_none_or(|length| !signer::is_aggregator(length, &bytes))
+            })
+            .unwrap_or_else(|| panic!("no proof selects for {selects} and not for {refuses:?}"))
     }
 
     /// SSZ bitlist with `bit_length` participant bits and a trailing sentinel.
@@ -3996,10 +4002,18 @@ mod tests {
         assert_eq!((key.cache.len(), key.cache.in_flight_len()), (0, 0), "no entry is added");
     }
 
+    /// A precondition on a proof must hold on every run, thus the proof is the same on each call.
+    #[test]
+    fn fixed_proof_is_the_same_on_each_call() {
+        let short_only = || fixed_proof(8, Some(MAX_VALIDATORS_PER_COMMITTEE));
+        assert_eq!(short_only(), short_only());
+        assert_eq!(aggregator_proof(8), aggregator_proof(8));
+    }
+
     /// The cache holds proofs, not decisions: each duty's `committee_length` decides again.
     #[tokio::test(flavor = "current_thread")]
     async fn cached_proof_recomputes_is_aggregator() {
-        let proof = aggregator_proof(8);
+        let proof = fixed_proof(8, Some(MAX_VALIDATORS_PER_COMMITTEE));
         assert!(
             !signer::is_aggregator(MAX_VALIDATORS_PER_COMMITTEE, &proof.to_bytes()),
             "the proof must not select for the long committee"

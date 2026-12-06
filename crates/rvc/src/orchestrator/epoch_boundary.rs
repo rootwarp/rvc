@@ -6682,7 +6682,8 @@ mod tests {
     }
 
     /// A remote BLS backend that answers each sign request at once with one
-    /// fixed signature. It counts the sign requests.
+    /// signature. The signature comes from `mock_sig`, thus it is random on each
+    /// run. It counts the sign requests.
     struct CountingRemote {
         proof: crypto::Signature,
         signs: AtomicUsize,
@@ -6761,7 +6762,7 @@ mod tests {
         let indices = (0..count).map(|i| i.to_string()).collect();
         let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices));
         let remote = Arc::new(CountingRemote {
-            proof: signer::mock_sig(b"fixed selection proof"),
+            proof: signer::mock_sig(b"random selection proof"),
             signs: AtomicUsize::new(0),
         });
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
