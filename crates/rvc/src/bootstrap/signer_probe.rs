@@ -436,14 +436,44 @@ mod tests {
         path
     }
 
+    /// The temp dir of a probe config. While it lives, a plaintext
+    /// remote-signer URL passes the gate, so the startup key load lists the
+    /// `http://` mock signer as the probe does.
+    struct ProbeDir(TempDir);
+
+    impl ProbeDir {
+        #[allow(unsafe_code)]
+        fn new() -> Self {
+            // SAFETY: test-only env mutation for the plaintext remote-signer gate.
+            unsafe {
+                std::env::set_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR, "true");
+            }
+            Self(TempDir::new().unwrap())
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    impl Drop for ProbeDir {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: test-only env mutation; restores the default.
+            unsafe {
+                std::env::remove_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR);
+            }
+        }
+    }
+
     fn empty_keystore_config(
         remote_url: String,
         gloas_fork_epoch: Option<u64>,
-    ) -> (Config, TempDir) {
-        let dir = TempDir::new().unwrap();
+    ) -> (Config, ProbeDir) {
+        let dir = ProbeDir::new();
         let ks_dir = dir.path().join("keys");
         std::fs::create_dir_all(&ks_dir).unwrap();
-        let password_file = write_password_file(&dir);
+        let password_file = write_password_file(&dir.0);
         let mut config = Config {
             keystore_path: ks_dir,
             password_file: Some(password_file),
@@ -456,6 +486,8 @@ mod tests {
         (config, dir)
     }
 
+    /// A Web3Signer with no key that answers each sign request with `status`.
+    /// The empty key list keeps the startup key load from logging an error.
     async fn mock_sign_status(status: u16) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -466,6 +498,7 @@ mod tests {
             )
             .mount(&server)
             .await;
+        mock_public_keys(&server, &[]).await;
         server
     }
 

@@ -917,3 +917,13 @@ rvc now sends each duty of such a key as a typed Web3Signer request: `ATTESTATIO
 The `SYNC_COMMITTEE_MESSAGE` body now has only `beacon_block_root` and `slot`, as the Remote Signing API defines it. Before, it also had a `validator_index` of `0` and a zero `signature`, which a strict Web3Signer can refuse. The rvc signer server still accepts a body with those fields.
 
 The Web3Signer wire has no Gloas type for a block, an aggregate or an execution payload envelope (D19). On Gloas, rvc refuses these duties for a Web3Signer key and sends no request. A block fails with `BLOCK_V2 with version GLOAS is deferred on the Web3Signer HTTP wire`. An aggregate or an envelope fails as an unsupported duty.
+
+## Web3Signer keys: `--remote-signer-url` loads the keys of the Web3Signer at startup
+
+Before this change, `--remote-signer-url` (`keymanager.remote_signer_url`) loaded no key (#1302). rvc only logged the URL and probed it for Gloas sign types. An operator who set the URL got no Web3Signer key and no error. Only `POST /eth/v1/remotekeys` added Web3Signer keys.
+
+At startup, rvc now lists the keys of that Web3Signer once (`GET /api/v1/eth2/publicKeys`) and signs for them through it, on the typed request path. These keys go through doppelganger detection (when it is on), the validator-store registration and slashing protection, as keystore keys do. rvc skips a denylisted key, a key that a keystore, a secret provider or the gRPC signer already gives, and an entry that is not a BLS public key. A failed list request is logged at `error` level (`Failed to list the keys of the Web3Signer; no Web3Signer key is loaded`). rvc then starts without these keys and does not send the request again until the next start. The list request times out after 12 s, rvc does not follow a redirect, and a list body larger than 16 MiB is refused. An `http://` URL needs `RVC_REMOTE_SIGNER_ALLOW_INSECURE=true`. The error of a failed Web3Signer request (the list or a sign request) does not contain the URL, because the URL can carry credentials.
+
+The Keymanager API lists these keys with `readonly: true`, under the URL without its credentials. `DELETE /eth/v1/remotekeys` and `DELETE /eth/v1/keystores` refuse them, with no export entry and no denylist write, because the next start loads them again. To stop signing for such a key, remove it from the Web3Signer and restart rvc. `POST /eth/v1/remotekeys` returns `duplicate` for such a key.
+
+Operator action: if the Web3Signer at `--remote-signer-url` has keys that another validator client signs for, remove them from that Web3Signer before you upgrade. With doppelganger detection off, rvc signs for them from the first slot.

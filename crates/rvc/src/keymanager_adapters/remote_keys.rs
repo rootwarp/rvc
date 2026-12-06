@@ -1,5 +1,6 @@
 //! Remote key manager adapter for the Keymanager API.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -44,9 +45,12 @@ use super::notifier::{pubkey_hex, KeyChangeNotifier};
 /// not do this for a gRPC signer's key: it refuses the DELETE.
 pub struct RemoteKeyManagerAdapter {
     composite_signer: Arc<CompositeSigner>,
-    /// Keymanager-imported remote keys and their URLs. Changed only while
-    /// `tracked_keys` is held.
+    /// Keymanager-imported remote keys and their URLs, after the read-only
+    /// startup keys. Changed only while `tracked_keys` is held.
     remote_keys: Mutex<Vec<(Pubkey, String)>>,
+    /// Keys loaded at startup from `--remote-signer-url`. DELETE refuses them.
+    /// Set only at construction.
+    readonly: HashSet<Pubkey>,
     /// The key-set lock shared with the keystore adapter. Used only as a lock:
     /// remote pubkeys are not pushed into it.
     tracked_keys: Arc<TrackedKeys>,
@@ -74,6 +78,7 @@ impl RemoteKeyManagerAdapter {
         Self {
             composite_signer,
             remote_keys: Mutex::new(Vec::new()),
+            readonly: HashSet::new(),
             tracked_keys: Arc::new(TrackedKeys::new()),
             allowed_hosts,
             warned_no_allowlist: AtomicBool::new(false),
@@ -91,6 +96,25 @@ impl RemoteKeyManagerAdapter {
     #[must_use]
     pub fn with_tracked_keys(mut self, tracked_keys: Arc<TrackedKeys>) -> Self {
         self.tracked_keys = tracked_keys;
+        self
+    }
+
+    /// List `keys`, which boot loaded from the Web3Signer at `url`
+    /// (`--remote-signer-url`), as read-only remote keys.
+    ///
+    /// They are listed with `readonly: true`. `DELETE /eth/v1/remotekeys`
+    /// refuses them, because the next start loads them again from the
+    /// Web3Signer. `DELETE /eth/v1/keystores` refuses them as remote keys.
+    /// Boot registered them on the composite signer and in `PubkeyMap`, so
+    /// this adds them to neither.
+    #[must_use]
+    pub fn with_startup_keys(mut self, url: &str, keys: Vec<Pubkey>) -> Self {
+        let listed = self.remote_keys.get_mut();
+        for pubkey in keys {
+            if self.readonly.insert(pubkey) {
+                listed.push((pubkey, url.to_string()));
+            }
+        }
         self
     }
 
@@ -146,6 +170,10 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
 
     fn has_grpc_remote_key(&self, pubkey: &Pubkey) -> bool {
         self.composite_signer.has_grpc_remote(pubkey)
+    }
+
+    fn is_readonly_remote_key(&self, pubkey: &Pubkey) -> bool {
+        self.readonly.contains(pubkey)
     }
 
     fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError> {
@@ -237,6 +265,9 @@ impl RemoteKeyManagerAdapter {
     /// The removal of [`RemoteKeyManager::delete_remote_key_then`]. The caller
     /// holds `tracked_keys`.
     fn delete_under_key_set(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
+        if self.readonly.contains(pubkey) {
+            return Err(DeleteRemoteKeyError::ReadOnly);
+        }
         let mut keys = self.remote_keys.lock();
         if let Some(pos) = keys.iter().position(|(pk, _)| pk == pubkey) {
             #[cfg(test)]

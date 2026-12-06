@@ -338,6 +338,13 @@ pub enum ImportRemoteKeyError {
 pub enum DeleteRemoteKeyError {
     #[error("not found")]
     NotFound,
+    /// The key was loaded at startup from the Web3Signer of
+    /// `--remote-signer-url`. Nothing was changed.
+    #[error(
+        "read-only: loaded at startup from --remote-signer-url; remove the key from the \
+         Web3Signer and restart the validator client"
+    )]
+    ReadOnly,
     /// Internal/backend failure. Detail is never echoed to HTTP clients.
     #[error("{0}")]
     Backend(String),
@@ -357,6 +364,12 @@ pub trait RemoteKeyManager: Send + Sync {
         false
     }
     fn import_remote_key(&self, pubkey: Pubkey, url: String) -> Result<(), ImportRemoteKeyError>;
+    /// Whether `pubkey` is read-only: listed with `readonly: true`, and
+    /// refused by [`Self::delete_remote_key`] with
+    /// [`DeleteRemoteKeyError::ReadOnly`]. The default has no read-only key.
+    fn is_readonly_remote_key(&self, _pubkey: &Pubkey) -> bool {
+        false
+    }
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError>;
 
     /// [`Self::delete_remote_key`], then `teardown` with its result.

@@ -1,4 +1,5 @@
-//! Bootstrap phase: load signing keys (keystore-dir, secret providers, gRPC).
+//! Bootstrap phase: load signing keys (keystore-dir, secret providers, gRPC,
+//! Web3Signer).
 //!
 //! Extracted from `bin/rvc` startup so ownership is linear (no
 //! `Arc::try_unwrap` dances) and denylist / gRPC behavior can be unit-tested
@@ -10,8 +11,9 @@ use std::sync::Arc;
 use crypto::{CompositeSigner, KeyManager, LocalSigner, PublicKey};
 use grpc_signer::{GrpcRemoteSigner, GrpcRemoteSignerConfig};
 use observability::logging::TruncatedPubkey;
+use remote_signer_client::{fetch_public_keys, RemoteSigner, RemoteSignerConfig};
 use secret_provider::SecretProvider;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::BootstrapError;
 use crate::config::{redact_url, Config, ConfigError, ServiceBuilder};
@@ -37,6 +39,10 @@ pub struct LoadedKeys {
     pub pubkey_map: PubkeyMap,
     /// Configured secret providers (may be empty). Retained for refresh wiring.
     pub secret_providers: Vec<Arc<dyn SecretProvider>>,
+    /// Keys loaded from the Web3Signer of `keymanager.remote_signer_url`. They
+    /// are also in `pubkey_map` and on `composite_signer`. The Keymanager API
+    /// lists them as read-only remote keys.
+    pub web3signer_keys: Vec<[u8; 48]>,
     /// Connected gRPC remote signer when configured and connect succeeded.
     /// Connect failure is non-fatal (`None` and a warning) and terminal for
     /// this startup: the connection is not retried.
@@ -142,12 +148,17 @@ async fn add_remote_keys(
 
     let grpc_signer = match connected {
         Some((signer, remote_pubkeys)) => {
-            let accepted = accept_remote_pubkeys(&pubkey_map, &remote_pubkeys, denylist_snapshot);
+            let accepted = accept_remote_pubkeys(&remote_pubkeys, denylist_snapshot, "gRPC");
+            let accepted = insert_remote_pubkeys(&pubkey_map, accepted);
             composite_signer.add_grpc_remote_signer(accepted, signer.clone());
             Some(signer)
         }
         None => None,
     };
+
+    // After the local and gRPC keys: a key that they hold is not loaded again.
+    let web3signer_keys =
+        load_web3signer_keys(config, &composite_signer, &pubkey_map, denylist_snapshot).await;
 
     super::signer_probe::probe_configured_remote_signer(config).await;
 
@@ -157,6 +168,7 @@ async fn add_remote_keys(
         local_pubkeys,
         pubkey_map,
         secret_providers,
+        web3signer_keys,
         grpc_signer,
     })
 }
@@ -228,15 +240,15 @@ async fn connect_grpc_remote_signer(
 
 /// Pubkeys that belong in `PubkeyMap` and on the composite signer.
 ///
-/// Denylisted keys and points that fail [`PublicKey::from_bytes`] are omitted
-/// from both. Each distinct rejected point is logged once.
+/// Denylisted keys and points that fail [`PublicKey::from_bytes`] are omitted.
+/// Each distinct rejected point is logged once. `source` names the signer in
+/// the log (`gRPC` or `Web3Signer`).
 fn accept_remote_pubkeys(
-    pubkey_map: &PubkeyMap,
     remote_pubkeys: &[[u8; 48]],
     denylist: &HashSet<[u8; 48]>,
-) -> Vec<[u8; 48]> {
+    source: &str,
+) -> Vec<([u8; 48], PublicKey)> {
     let mut accepted = Vec::new();
-    let mut to_insert = Vec::new();
     let mut warned_denied = HashSet::new();
     let mut warned_invalid = HashSet::new();
     for bytes in remote_pubkeys {
@@ -244,34 +256,130 @@ fn accept_remote_pubkeys(
             if warned_denied.insert(*bytes) {
                 warn!(
                     pubkey = %TruncatedPubkey::new(&format!("0x{}", hex::encode(bytes))),
-                    "Skipping denylisted gRPC remote pubkey"
+                    "Skipping denylisted {source} remote pubkey"
                 );
             }
             continue;
         }
         match PublicKey::from_bytes(bytes) {
-            Ok(pk) => {
-                accepted.push(*bytes);
-                to_insert.push((*bytes, pk));
-            }
+            Ok(pk) => accepted.push((*bytes, pk)),
             Err(e) => {
                 if warned_invalid.insert(*bytes) {
                     warn!(
                         pubkey = %TruncatedPubkey::new(&format!("0x{}", hex::encode(bytes))),
                         error = %e,
-                        "gRPC remote pubkey is not a valid BLS key; omitted from PubkeyMap and the signer"
+                        "{source} remote pubkey is not a valid BLS key; omitted from PubkeyMap and the signer"
                     );
                 }
             }
         }
     }
-    if !to_insert.is_empty() {
-        let mut map = pubkey_map.write();
-        for (bytes, pk) in to_insert {
-            map.insert(bytes, pk);
-        }
-    }
     accepted
+}
+
+/// Insert `accepted` into `pubkey_map` and return their raw bytes.
+fn insert_remote_pubkeys(
+    pubkey_map: &PubkeyMap,
+    accepted: Vec<([u8; 48], PublicKey)>,
+) -> Vec<[u8; 48]> {
+    let bytes = accepted.iter().map(|(bytes, _)| *bytes).collect();
+    if !accepted.is_empty() {
+        pubkey_map.write().extend(accepted);
+    }
+    bytes
+}
+
+/// Parse a `publicKeys` entry (`0x` and 96 hex digits).
+fn parse_listed_pubkey(entry: &str) -> Option<[u8; 48]> {
+    let digits = entry.strip_prefix("0x").unwrap_or(entry);
+    hex::decode(digits).ok()?.try_into().ok()
+}
+
+/// Register the keys of the Web3Signer at `keymanager.remote_signer_url`.
+///
+/// Lists `GET /api/v1/eth2/publicKeys` once. Entries that do not parse,
+/// denylisted keys, and keys that a local key or the gRPC signer already holds
+/// are skipped. The other keys go into `PubkeyMap` and on the composite signer
+/// on the typed request path. Thus boot doppelganger detection, the
+/// validator-store registration and slashing protection apply to them as to
+/// the other startup keys.
+///
+/// A failed listing is logged and is terminal for this startup: no Web3Signer
+/// key is loaded, and the listing is not retried. Returns the keys loaded.
+async fn load_web3signer_keys(
+    config: &Config,
+    composite_signer: &CompositeSigner,
+    pubkey_map: &PubkeyMap,
+    denylist: &HashSet<[u8; 48]>,
+) -> Vec<[u8; 48]> {
+    let Some(url) = config.keymanager.remote_signer_url.as_deref() else {
+        return Vec::new();
+    };
+    let signer_config = RemoteSignerConfig::new(url);
+    let listed = match fetch_public_keys(&signer_config).await {
+        Ok(listed) => listed,
+        Err(e) => {
+            error!(
+                url = %redact_url(url),
+                error = %e,
+                "Failed to list the keys of the Web3Signer; no Web3Signer key is loaded"
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut malformed = 0usize;
+    let mut held_elsewhere = 0usize;
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for entry in &listed {
+        let Some(bytes) = parse_listed_pubkey(entry) else {
+            malformed += 1;
+            continue;
+        };
+        if !seen.insert(bytes) {
+            continue;
+        }
+        if composite_signer.has_any_backend(&bytes) {
+            held_elsewhere += 1;
+            warn!(
+                pubkey = %TruncatedPubkey::new(&format!("0x{}", hex::encode(bytes))),
+                "Web3Signer key is already loaded from another source; not loaded from the Web3Signer"
+            );
+            continue;
+        }
+        candidates.push(bytes);
+    }
+    if malformed > 0 {
+        warn!(malformed, "Web3Signer listed entries that are not BLS public keys; skipped");
+    }
+
+    let accepted = accept_remote_pubkeys(&candidates, denylist, "Web3Signer");
+    let keys: Vec<[u8; 48]> = accepted.iter().map(|(bytes, _)| *bytes).collect();
+    let signer = match RemoteSigner::new(signer_config, keys) {
+        Ok(signer) => Arc::new(signer),
+        Err(e) => {
+            error!(
+                url = %redact_url(url),
+                error = %e,
+                "Failed to configure the Web3Signer client; no Web3Signer key is loaded"
+            );
+            return Vec::new();
+        }
+    };
+    let loaded = insert_remote_pubkeys(pubkey_map, accepted);
+    for bytes in &loaded {
+        composite_signer.add_remote_key(*bytes, Arc::clone(&signer));
+    }
+    info!(
+        url = %redact_url(url),
+        listed = listed.len(),
+        loaded = loaded.len(),
+        already_loaded = held_elsewhere,
+        malformed,
+        "Loaded the keys of the Web3Signer"
+    );
+    loaded
 }
 
 #[cfg(test)]
@@ -788,5 +896,204 @@ mod tests {
         unsafe {
             std::env::remove_var(grpc_signer::REMOTE_SIGNER_INSECURE_ENV_VAR);
         }
+    }
+
+    // ── Web3Signer keys at startup (`keymanager.remote_signer_url`) ─────────
+
+    /// A Web3Signer mock that lists `keys` on `GET /api/v1/eth2/publicKeys`.
+    async fn web3signer_listing(keys: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v1/eth2/publicKeys"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(keys))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn hex_key(pk: &[u8; 48]) -> String {
+        format!("0x{}", hex::encode(pk))
+    }
+
+    /// Load keys with `remote_signer_url` set to `url` and the plaintext gate open.
+    async fn load_with_web3signer(
+        dir: &TempDir,
+        url: String,
+        local: &[SecretKey],
+        denylist: &DeletionDenylist,
+    ) -> LoadedKeys {
+        let ks_dir = dir.path().join("keys");
+        std::fs::create_dir_all(&ks_dir).unwrap();
+        for sk in local {
+            write_keystore(&ks_dir, sk);
+        }
+        let mut config = base_config(ks_dir, write_password_file(dir));
+        config.keymanager.remote_signer_url = Some(url);
+        // SAFETY: test-only env mutation for the plaintext remote-signer gate.
+        unsafe {
+            std::env::set_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR, "true");
+        }
+        let loaded = load_signing_keys(&config, denylist).await.expect("load keys");
+        // SAFETY: restore env after the load.
+        unsafe {
+            std::env::remove_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR);
+        }
+        loaded
+    }
+
+    #[tokio::test]
+    async fn test_load_signing_keys_loads_the_web3signer_keys_of_remote_signer_url() {
+        let a = SecretKey::generate().public_key().to_bytes();
+        let b = SecretKey::generate().public_key().to_bytes();
+        let server = web3signer_listing(serde_json::json!([hex_key(&a), hex_key(&b)])).await;
+        let dir = TempDir::new().unwrap();
+        let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
+
+        let loaded = load_with_web3signer(&dir, server.uri(), &[], &denylist).await;
+
+        for pk in [a, b] {
+            assert!(loaded.pubkey_map.read().contains_key(&pk), "listed key is in PubkeyMap");
+            assert!(loaded.composite_signer.has_typed_remote(&pk), "signed on the typed path");
+            assert!(!loaded.composite_signer.has_local_key(&pk));
+        }
+        let mut signer_keys = Signer::public_keys(loaded.composite_signer.as_ref());
+        signer_keys.sort();
+        let mut expected = vec![a, b];
+        expected.sort();
+        assert_eq!(signer_keys, expected, "the signer holds exactly the listed keys");
+        let mut startup_keys = loaded.web3signer_keys.clone();
+        startup_keys.sort();
+        assert_eq!(startup_keys, expected, "the keymanager gets exactly the loaded keys");
+        assert_eq!(loaded.validator_count, 0, "the keystore folder has no key");
+        assert!(loaded.local_pubkeys.is_empty(), "Web3Signer keys are not local keys");
+        assert_eq!(readiness(&loaded).await, [200, 200], "the Web3Signer keys are enough");
+    }
+
+    #[tokio::test]
+    async fn test_load_signing_keys_skips_web3signer_entries_that_must_not_sign() {
+        let kept = SecretKey::generate().public_key().to_bytes();
+        let denied = SecretKey::generate().public_key().to_bytes();
+        let local = SecretKey::generate();
+        let local_pk = local.public_key().to_bytes();
+        let not_a_point = [0xffu8; 48];
+        let server = web3signer_listing(serde_json::json!([
+            hex_key(&kept),
+            hex_key(&kept),
+            hex_key(&denied),
+            hex_key(&local_pk),
+            hex_key(&not_a_point),
+            "0x1234",
+            "not hex",
+        ]))
+        .await;
+        let dir = TempDir::new().unwrap();
+        let denylist_path = dir.path().join(".rvc.deleted_keys");
+        std::fs::write(&denylist_path, format!("{}\n", hex_key(&denied))).unwrap();
+        let denylist = DeletionDenylist::load(dir.path()).expect("load denylist");
+
+        let loaded = load_with_web3signer(&dir, server.uri(), &[local], &denylist).await;
+
+        assert!(loaded.composite_signer.has_typed_remote(&kept));
+        assert!(!loaded.composite_signer.has_remote_key(&denied), "denylisted key not loaded");
+        assert!(!loaded.pubkey_map.read().contains_key(&denied));
+        assert!(loaded.composite_signer.has_local_key(&local_pk));
+        assert!(
+            !loaded.composite_signer.has_remote_key(&local_pk),
+            "a local key is not loaded again from the Web3Signer"
+        );
+        assert!(!loaded.composite_signer.has_remote_key(&not_a_point));
+        assert!(!loaded.pubkey_map.read().contains_key(&not_a_point));
+        let mut signer_keys = Signer::public_keys(loaded.composite_signer.as_ref());
+        signer_keys.sort();
+        let mut expected = vec![kept, local_pk];
+        expected.sort();
+        assert_eq!(signer_keys, expected);
+        assert_eq!(loaded.pubkey_map.read().len(), 2);
+        assert_eq!(loaded.web3signer_keys, vec![kept], "only the loaded key is read-only");
+    }
+
+    #[tokio::test]
+    async fn test_load_signing_keys_web3signer_listing_failure_is_non_fatal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v1/eth2/publicKeys"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let local = SecretKey::generate();
+        let local_pk = local.public_key().to_bytes();
+        let dir = TempDir::new().unwrap();
+        let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
+
+        let loaded = load_with_web3signer(&dir, server.uri(), &[local], &denylist).await;
+
+        assert_eq!(Signer::public_keys(loaded.composite_signer.as_ref()), vec![local_pk]);
+        assert_eq!(loaded.pubkey_map.read().len(), 1, "the local key is still loaded");
+        assert!(loaded.web3signer_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_load_signing_keys_skips_a_web3signer_key_of_the_grpc_signer() {
+        let shared = SecretKey::generate().public_key().to_bytes();
+        let (addr, _handle) = start_plaintext_mock(vec![shared]).await;
+        let server = web3signer_listing(serde_json::json!([hex_key(&shared)])).await;
+        let dir = TempDir::new().unwrap();
+        let ks_dir = dir.path().join("keys");
+        std::fs::create_dir_all(&ks_dir).unwrap();
+        let mut config = base_config(ks_dir, write_password_file(&dir));
+        config.grpc_signer.url = Some(format!("http://{addr}"));
+        config.keymanager.remote_signer_url = Some(server.uri());
+        // SAFETY: test-only env mutation for the plaintext gates.
+        unsafe {
+            std::env::set_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR, "true");
+        }
+        let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
+
+        let loaded = load_signing_keys(&config, &denylist).await.expect("load keys");
+
+        // SAFETY: restore env after the load.
+        unsafe {
+            std::env::remove_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR);
+        }
+        assert!(loaded.composite_signer.has_grpc_remote(&shared));
+        assert!(!loaded.composite_signer.has_remote_key(&shared), "one backend per key");
+    }
+
+    /// Paused time: boot does not wait longer than the list timeout for a
+    /// Web3Signer that does not answer.
+    #[tokio::test(start_paused = true)]
+    async fn test_load_signing_keys_does_not_wait_for_a_silent_web3signer() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v1/eth2/publicKeys"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .set_delay(std::time::Duration::from_secs(3600)),
+            )
+            .mount(&server)
+            .await;
+        let dir = TempDir::new().unwrap();
+        let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
+
+        let loaded = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            load_with_web3signer(&dir, server.uri(), &[], &denylist),
+        )
+        .await
+        .expect("boot gives up on the Web3Signer list at its timeout");
+
+        assert!(loaded.web3signer_keys.is_empty());
+        assert!(loaded.pubkey_map.read().is_empty());
+    }
+
+    #[test]
+    fn test_parse_listed_pubkey_accepts_only_48_byte_hex() {
+        let pk = [0x5au8; 48];
+        assert_eq!(parse_listed_pubkey(&hex_key(&pk)), Some(pk));
+        assert_eq!(parse_listed_pubkey(&hex::encode(pk)), Some(pk));
+        assert_eq!(parse_listed_pubkey(&format!("0x{}", hex::encode([0x5au8; 47]))), None);
+        assert_eq!(parse_listed_pubkey(&format!("0x{}", hex::encode([0x5au8; 49]))), None);
+        assert_eq!(parse_listed_pubkey("0xzz"), None);
     }
 }

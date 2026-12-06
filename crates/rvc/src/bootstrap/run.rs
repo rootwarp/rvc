@@ -212,6 +212,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
         local_pubkeys,
         pubkey_map,
         secret_providers,
+        web3signer_keys,
         grpc_signer: _grpc_remote_signer,
     } = loaded_keys;
 
@@ -308,6 +309,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             quiesce_registry,
             slot_clock: Arc::clone(&slot_clock) as Arc<dyn timing::SlotClock>,
             tracked_keys,
+            web3signer_keys,
         },
         listeners.keymanager,
         &executor,
@@ -4316,6 +4318,19 @@ mod tests {
         let deps = deps.split("listeners.keymanager").next().expect("deps literal");
         assert!(deps.contains("admissions,"), "the keymanager must get the same admissions");
         assert!(deps.contains("tracked_keys,"), "and the same TrackedKeys");
+    }
+
+    /// The keys that boot loaded from `--remote-signer-url` reach the
+    /// keymanager deps, which list them as read-only.
+    #[test]
+    fn boot_web3signer_keys_reach_the_keymanager_deps() {
+        let src = include_str!("run.rs");
+        let loaded = src.split("let LoadedKeys {").nth(1).expect("LoadedKeys destructure");
+        let loaded = loaded.split("} = loaded_keys;").next().expect("destructure end");
+        assert!(loaded.contains("web3signer_keys,"), "boot keeps the Web3Signer keys");
+        let deps = src.split("KeymanagerApiDeps {").nth(1).expect("keymanager deps");
+        let deps = deps.split("listeners.keymanager").next().expect("deps literal");
+        assert!(deps.contains("web3signer_keys,"), "the keymanager gets the Web3Signer keys");
     }
 
     /// ARCH-2c: DELETE then refresh skips the denylisted key via admit.

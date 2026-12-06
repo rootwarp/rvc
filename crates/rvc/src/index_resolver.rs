@@ -501,6 +501,7 @@ mod tests {
             local_pubkeys: HashSet::from([pk.to_bytes()]),
             pubkey_map: Arc::new(parking_lot::RwLock::new(map)),
             secret_providers: vec![],
+            web3signer_keys: Vec::new(),
             grpc_signer: None,
         }
     }

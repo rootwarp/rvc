@@ -241,15 +241,17 @@ impl DoppelgangerMonitor for PendingSetMonitor {
 
 pub struct MockRemoteKeyManager {
     pub keys: Mutex<Vec<(Pubkey, String)>>,
+    /// Keys of `keys` that DELETE refuses as read-only.
+    pub readonly: Mutex<Vec<Pubkey>>,
 }
 
 impl MockRemoteKeyManager {
     pub fn new() -> Self {
-        Self { keys: Mutex::new(Vec::new()) }
+        Self::with_keys(Vec::new())
     }
 
     pub fn with_keys(keys: Vec<(Pubkey, String)>) -> Self {
-        Self { keys: Mutex::new(keys) }
+        Self { keys: Mutex::new(keys), readonly: Mutex::new(Vec::new()) }
     }
 }
 
@@ -271,7 +273,14 @@ impl RemoteKeyManager for MockRemoteKeyManager {
         Ok(())
     }
 
+    fn is_readonly_remote_key(&self, pubkey: &Pubkey) -> bool {
+        self.readonly.lock().contains(pubkey)
+    }
+
     fn delete_remote_key(&self, pubkey: &Pubkey) -> Result<bool, DeleteRemoteKeyError> {
+        if self.is_readonly_remote_key(pubkey) {
+            return Err(DeleteRemoteKeyError::ReadOnly);
+        }
         let mut keys = self.keys.lock();
         if let Some(pos) = keys.iter().position(|(pk, _)| pk == pubkey) {
             keys.remove(pos);

@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use eth_types::{
     AttestationData, BuilderRequestAuth, Checkpoint, ForkInfo, ForkName, PayloadAttestationData,
@@ -1246,4 +1247,235 @@ async fn test_sign_remote_inject_without_otel_header_absent_request_succeeds() {
     assert_eq!(requests.len(), 1, "expected one sign POST, got {}", requests.len());
     let header = captured_traceparent(&requests);
     assert!(header.is_none(), "no-OTel inject must not write traceparent, got {header:?}");
+}
+
+// ── GET /api/v1/eth2/publicKeys ─────────────────────────────────────────────
+
+async fn public_keys_server(response: ResponseTemplate, calls: u64) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path("/api/v1/eth2/publicKeys"))
+        .respond_with(response)
+        .expect(calls)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn test_list_public_keys_returns_the_listed_keys_in_order() {
+    let keys = ["0xaa", "0xbb", "0xcc"];
+    let server =
+        public_keys_server(ResponseTemplate::new(200).set_body_json(serde_json::json!(keys)), 1)
+            .await;
+    let base = format!("{}/", server.uri());
+
+    let listed = list_public_keys(&base, Duration::from_secs(5), MAX_PUBLIC_KEYS_BODY_BYTES)
+        .await
+        .expect("list keys");
+
+    assert_eq!(listed, keys);
+}
+
+#[tokio::test]
+async fn test_list_public_keys_fails_on_a_status_that_is_not_success() {
+    let server = public_keys_server(ResponseTemplate::new(503).set_body_string("down"), 1).await;
+
+    let err = list_public_keys(&server.uri(), Duration::from_secs(5), MAX_PUBLIC_KEYS_BODY_BYTES)
+        .await
+        .expect_err("503 is a failure");
+
+    assert!(err.to_string().contains("503"), "{err}");
+}
+
+#[tokio::test]
+async fn test_list_public_keys_fails_on_a_body_that_is_not_a_key_list() {
+    let server =
+        public_keys_server(ResponseTemplate::new(200).set_body_json(serde_json::json!({})), 1)
+            .await;
+
+    let err = list_public_keys(&server.uri(), Duration::from_secs(5), MAX_PUBLIC_KEYS_BODY_BYTES)
+        .await
+        .expect_err("an object is not a key list");
+
+    assert!(err.to_string().contains("publicKeys"), "{err}");
+}
+
+#[tokio::test]
+async fn test_list_public_keys_refuses_a_body_larger_than_the_limit() {
+    let body = serde_json::to_vec(&serde_json::json!(["0xaa", "0xbb", "0xcc"])).unwrap();
+    let limit = body.len() - 1;
+    let server = public_keys_server(ResponseTemplate::new(200).set_body_bytes(body), 1).await;
+
+    let err = list_public_keys(&server.uri(), Duration::from_secs(5), limit)
+        .await
+        .expect_err("a body over the limit is refused");
+
+    assert!(err.to_string().contains("limit"), "{err}");
+}
+
+#[tokio::test]
+async fn test_list_public_keys_accepts_a_body_at_the_limit() {
+    let body = serde_json::to_vec(&serde_json::json!(["0xaa"])).unwrap();
+    let limit = body.len();
+    let server = public_keys_server(ResponseTemplate::new(200).set_body_bytes(body), 1).await;
+
+    let listed = list_public_keys(&server.uri(), Duration::from_secs(5), limit)
+        .await
+        .expect("a body at the limit is read");
+
+    assert_eq!(listed, ["0xaa"]);
+}
+
+#[tokio::test]
+async fn test_list_public_keys_transport_error_does_not_echo_the_url() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let base = format!("http://operator:hunter2@127.0.0.1:{port}");
+
+    let err = list_public_keys(&base, Duration::from_secs(5), MAX_PUBLIC_KEYS_BODY_BYTES)
+        .await
+        .expect_err("closed port");
+
+    let text = err.to_string();
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(!text.contains("127.0.0.1"), "{text}");
+}
+
+/// The plaintext gate of [`RemoteSigner::new`] also guards the key listing:
+/// no request is sent.
+#[test]
+fn test_fetch_public_keys_refuses_http_url_without_env_var() {
+    let _lock = env_lock();
+    unsafe { std::env::remove_var(REMOTE_SIGNER_INSECURE_ENV_VAR) };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    runtime.block_on(async {
+        let server = public_keys_server(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!(["0xaa"])),
+            0,
+        )
+        .await;
+
+        let err = fetch_public_keys(&RemoteSignerConfig::new(server.uri()))
+            .await
+            .expect_err("http:// without the env var is refused");
+
+        assert!(err.to_string().contains(REMOTE_SIGNER_INSECURE_ENV_VAR), "{err}");
+    });
+}
+
+#[test]
+fn test_fetch_public_keys_lists_an_http_url_with_env_var() {
+    let _lock = env_lock();
+    unsafe { std::env::set_var(REMOTE_SIGNER_INSECURE_ENV_VAR, "true") };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    let listed = runtime.block_on(async {
+        let server = public_keys_server(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!(["0xaa"])),
+            1,
+        )
+        .await;
+        fetch_public_keys(&RemoteSignerConfig::new(server.uri())).await
+    });
+
+    unsafe { std::env::remove_var(REMOTE_SIGNER_INSECURE_ENV_VAR) };
+    assert_eq!(listed.expect("opted-in plaintext URL is listed"), ["0xaa"]);
+}
+
+/// A redirect is not followed: it could leave the origin that the plaintext
+/// gate checked.
+#[tokio::test]
+async fn test_list_public_keys_does_not_follow_a_redirect() {
+    let other = public_keys_server(
+        ResponseTemplate::new(200).set_body_json(serde_json::json!(["0xaa"])),
+        0,
+    )
+    .await;
+    let location = format!("{}/api/v1/eth2/publicKeys", other.uri());
+    let server =
+        public_keys_server(ResponseTemplate::new(302).insert_header("Location", location), 1).await;
+
+    let err = list_public_keys(&server.uri(), Duration::from_secs(5), MAX_PUBLIC_KEYS_BODY_BYTES)
+        .await
+        .expect_err("a redirect is a failure");
+
+    assert!(err.to_string().contains("302"), "{err}");
+}
+
+/// A Web3Signer mock that answers `publicKeys` only after an hour.
+async fn slow_public_keys_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path("/api/v1/eth2/publicKeys"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!(["0xaa"]))
+                .set_delay(Duration::from_secs(3600)),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Paused time: the listing gives up at its own timeout. Without that
+/// timeout, the outer budget ends first.
+#[tokio::test(start_paused = true)]
+async fn test_list_public_keys_gives_up_at_its_timeout() {
+    let server = slow_public_keys_server().await;
+
+    let listed = tokio::time::timeout(
+        Duration::from_secs(60),
+        list_public_keys(&server.uri(), Duration::from_secs(5), MAX_PUBLIC_KEYS_BODY_BYTES),
+    )
+    .await
+    .expect("the listing returns at its own 5 s timeout");
+
+    let err = listed.expect_err("a signer slower than the timeout is a failure");
+    assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+/// [`fetch_public_keys`] uses the timeout of its config.
+#[test]
+fn test_fetch_public_keys_uses_the_config_timeout() {
+    let _lock = env_lock();
+    unsafe { std::env::set_var(REMOTE_SIGNER_INSECURE_ENV_VAR, "true") };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+
+    let listed = runtime.block_on(async {
+        let server = slow_public_keys_server().await;
+        let config = RemoteSignerConfig::new(server.uri()).with_timeout(Duration::from_secs(2));
+        tokio::time::timeout(Duration::from_secs(60), fetch_public_keys(&config)).await
+    });
+
+    unsafe { std::env::remove_var(REMOTE_SIGNER_INSECURE_ENV_VAR) };
+    let err = listed
+        .expect("the listing returns at the 2 s config timeout")
+        .expect_err("a signer slower than the timeout is a failure");
+    assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+/// A failed sign request does not echo the URL: it can carry credentials.
+#[tokio::test]
+async fn test_sign_transport_error_does_not_echo_the_url() {
+    let sk = SecretKey::generate();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let config = RemoteSignerConfig::new(format!("http://operator:hunter2@127.0.0.1:{port}"));
+    let signer = RemoteSigner::new_unchecked(config, vec![sk.public_key().to_bytes()]);
+
+    let err = TypedSigner::sign_attestation(&signer, &sample_attestation(), &test_ctx(&sk))
+        .await
+        .expect_err("closed port");
+
+    let text = err.to_string();
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(!text.contains("127.0.0.1"), "{text}");
 }

@@ -378,6 +378,7 @@ mod tests {
             local_pubkeys: HashSet::new(),
             pubkey_map,
             secret_providers: vec![],
+            web3signer_keys: Vec::new(),
             grpc_signer: None,
         }
     }

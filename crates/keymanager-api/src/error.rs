@@ -235,6 +235,7 @@ pub fn map_import_remote_key_item_error(err: ImportRemoteKeyError) -> String {
 pub fn map_delete_remote_key_item_error(err: &DeleteRemoteKeyError) -> String {
     match err {
         DeleteRemoteKeyError::NotFound => "not found".into(),
+        DeleteRemoteKeyError::ReadOnly => err.to_string(),
         DeleteRemoteKeyError::Backend(detail) => {
             map_backend_to_item_message(detail, "remote key delete failed")
         }

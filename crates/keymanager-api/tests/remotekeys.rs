@@ -80,6 +80,59 @@ async fn test_list_remote_keys_with_entries() {
     assert_eq!(resp.data[1].url, "https://8.8.8.8:9002");
 }
 
+async fn send(app: &TestApp, method: &str, body: Option<serde_json::Value>) -> axum::body::Bytes {
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri("/eth/v1/remotekeys")
+        .header("Authorization", format!("Bearer {}", common::DEFAULT_TEST_TOKEN));
+    let body = match body {
+        Some(json) => {
+            request = request.header("content-type", "application/json");
+            axum::body::Body::from(json.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let response = app.router().oneshot(request.body(body).unwrap()).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    response.into_body().collect().await.unwrap().to_bytes()
+}
+
+/// A key that the VC loaded at startup from `--remote-signer-url` is listed
+/// with `readonly: true`; the other keys keep `readonly: false`.
+#[tokio::test]
+async fn test_list_remote_keys_marks_startup_keys_readonly() {
+    let app = TestApp::with_remote_keys(vec![
+        (test_pubkey(1), "https://8.8.8.8:9001".into()),
+        (test_pubkey(2), "https://8.8.8.8:9002".into()),
+    ]);
+    app.remote_key_manager.readonly.lock().push(test_pubkey(2));
+
+    let body = send(&app, "GET", None).await;
+
+    let resp: ListRemoteKeysResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!resp.data[0].readonly);
+    assert!(resp.data[1].readonly);
+}
+
+#[tokio::test]
+async fn test_delete_readonly_remote_key_is_an_error_item() {
+    let app = TestApp::with_remote_keys(vec![(test_pubkey(1), "https://8.8.8.8:9000".into())]);
+    app.remote_key_manager.readonly.lock().push(test_pubkey(1));
+
+    let body = send(
+        &app,
+        "DELETE",
+        Some(serde_json::json!({ "pubkeys": [format!("0x{}", test_pubkey_hex(1))] })),
+    )
+    .await;
+
+    let resp: DeleteRemoteKeysResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.data[0].status, DeleteRemoteKeyStatus::Error);
+    assert_eq!(resp.data[0].message, DeleteRemoteKeyError::ReadOnly.to_string());
+    assert!(resp.data[0].message.contains("--remote-signer-url"), "{}", resp.data[0].message);
+    assert!(app.remote_key_manager.has_remote_key(&test_pubkey(1)), "the key stays");
+}
+
 // --- POST /eth/v1/remotekeys tests ---
 
 #[tokio::test]
@@ -598,6 +651,23 @@ fn import_request(id: u8) -> Json<ImportRemoteKeysRequest> {
 
 fn delete_request(id: u8) -> Json<DeleteRemoteKeysRequest> {
     Json(DeleteRemoteKeysRequest { pubkeys: vec![format!("0x{}", test_pubkey_hex(id))] })
+}
+
+/// A read-only DELETE is refused and changes nothing: the enable task of the
+/// key (for example a re-armed doppelganger hold) keeps running.
+#[tokio::test]
+async fn readonly_remote_delete_keeps_the_enable_task() {
+    let app = TestApp::with_remote_keys(vec![(test_pubkey(1), "https://8.8.8.8:9000".into())]);
+    app.remote_key_manager.readonly.lock().push(test_pubkey(1));
+    let doppelganger = lifecycle_with_window(&app, std::time::Duration::from_secs(3600));
+    let state = remote_state(&app, app.remote_key_manager.clone(), doppelganger);
+    state.doppelganger.on_import(test_pubkey(1), ImportKind::Remote).expect("enable task");
+    let token = state.doppelganger.current_cancel_token(&test_pubkey(1)).expect("enable token");
+
+    let Json(resp) = delete_remote_keys(State(state), delete_request(1)).await;
+
+    assert_eq!(resp.data[0].status, DeleteRemoteKeyStatus::Error);
+    assert!(!token.is_cancelled(), "a refused DELETE must not cancel the enable task");
 }
 
 /// On a one-worker runtime, the test task runs and releases the import while

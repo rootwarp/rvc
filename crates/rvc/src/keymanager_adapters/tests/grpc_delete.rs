@@ -22,11 +22,11 @@ const GRPC_REFUSAL: &str =
 /// no enable task changes its row during the test.
 const HELD_WINDOW: Duration = Duration::from_secs(768);
 
-fn token() -> String {
+pub(super) fn token() -> String {
     "deadbeef".repeat(8)
 }
 
-fn server(
+pub(super) fn server(
     keystore: KeystoreManagerAdapter,
     remote: Arc<dyn RemoteKeyManager>,
     store: &Arc<ValidatorStore>,
@@ -70,7 +70,7 @@ fn file_names(dir: &Path) -> Vec<String> {
     names
 }
 
-fn encrypted(secret: &SecretKey) -> Value {
+pub(super) fn encrypted(secret: &SecretKey) -> Value {
     let keystore = Keystore::encrypt(
         secret,
         b"testpass",
@@ -81,7 +81,12 @@ fn encrypted(secret: &SecretKey) -> Value {
     json!({ "keystores": [keystore.to_json().unwrap()], "passwords": ["testpass"] })
 }
 
-async fn send(router: axum::Router, method: &'static str, uri: &'static str, body: Value) -> Value {
+pub(super) async fn send(
+    router: axum::Router,
+    method: &'static str,
+    uri: &'static str,
+    body: Value,
+) -> Value {
     let request = axum::http::Request::builder()
         .method(method)
         .uri(uri)

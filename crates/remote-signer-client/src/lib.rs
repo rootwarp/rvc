@@ -9,7 +9,10 @@
 mod client;
 mod wire;
 
-pub use client::{check_remote_signer_url, RemoteSigner, REMOTE_SIGNER_INSECURE_ENV_VAR};
+pub use client::{
+    check_remote_signer_url, fetch_public_keys, RemoteSigner, MAX_PUBLIC_KEYS_BODY_BYTES,
+    REMOTE_SIGNER_INSECURE_ENV_VAR,
+};
 pub use wire::{
     build_aggregate_and_proof_request, build_aggregate_and_proof_v2_request,
     build_aggregation_slot_request, build_attestation_request, build_blinded_block_v2_request,

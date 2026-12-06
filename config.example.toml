@@ -104,7 +104,10 @@ keymanager_enabled = false
 # Path to the bearer token file (auto-generated if missing)
 # keymanager_token_file = "./keymanager-api-token.txt"
 
-# Web3Signer URL for remote signing (used with Keymanager API remote keys)
+# Web3Signer URL. At startup, rvc lists the keys of this Web3Signer
+# (GET /api/v1/eth2/publicKeys) and signs for them, behind doppelganger
+# detection and slashing protection. The Keymanager API lists these keys as
+# read-only remote keys. An http:// URL needs RVC_REMOTE_SIGNER_ALLOW_INSECURE=true.
 # remote_signer_url = "https://web3signer:9000"
 
 # ---------------------------------------------------------------------------

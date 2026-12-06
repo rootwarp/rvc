@@ -81,6 +81,7 @@ fn spawn_test_deps(
             clock
         },
         tracked_keys: Arc::new(crate::quiesce::TrackedKeys::new()),
+        web3signer_keys: Vec::new(),
     }
 }
 
@@ -531,4 +532,36 @@ fn adapters_admit_and_cancel_through_deps_admissions() {
         [true; 2],
         "[keystore admits, remote cancels] through deps.admissions"
     );
+}
+
+/// `build_keymanager_api` lists the boot Web3Signer keys of the deps as
+/// read-only, under the configured URL without its credentials.
+#[tokio::test]
+async fn build_keymanager_api_lists_startup_web3signer_keys_read_only() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let dir = TempDir::new().unwrap();
+    let mut config = spawn_test_config(&dir, true, "127.0.0.1:0");
+    config.keymanager.remote_signer_url = Some("https://operator:hunter2@signer:9000".into());
+    let mut deps = spawn_test_deps(dir.path(), None);
+    let pk = SecretKey::generate().public_key().to_bytes();
+    deps.web3signer_keys = vec![pk];
+
+    let built = build_keymanager_api(&config, deps).expect("build").expect("enabled");
+    let token = std::fs::read_to_string(&built.token_path).expect("token file");
+    let request = axum::http::Request::builder()
+        .uri("/eth/v1/remotekeys")
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = built.server.router().oneshot(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(listed["data"][0]["pubkey"], pubkey_hex(pk), "{listed}");
+    assert_eq!(listed["data"][0]["readonly"], true, "{listed}");
+    let url = listed["data"][0]["url"].as_str().expect("url");
+    assert_eq!(url, crate::config::redact_url("https://operator:hunter2@signer:9000"));
+    assert!(!url.contains("hunter2"), "{url}");
 }

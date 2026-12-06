@@ -59,6 +59,67 @@ pub fn check_remote_signer_url(url: &str, mode: InsecureMode) -> Result<(), Sign
         .map_err(|e| SigningError::RemoteSignerError(e.to_string()))
 }
 
+/// The largest `GET /api/v1/eth2/publicKeys` body that [`fetch_public_keys`]
+/// reads. A hex key is about 100 bytes of JSON, so 16 MiB holds more than
+/// 150,000 keys.
+pub const MAX_PUBLIC_KEYS_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// List the keys of the Web3Signer at `config.url`
+/// (`GET /api/v1/eth2/publicKeys`).
+///
+/// The URL passes the same plaintext gate as [`RemoteSigner::new`] before a
+/// request is sent. A redirect is not followed, because it could leave the
+/// checked origin. The request uses `config.timeout`. A body larger than
+/// [`MAX_PUBLIC_KEYS_BODY_BYTES`] is refused. The entries come back as the
+/// signer sent them: the caller parses and filters them.
+///
+/// # Errors
+///
+/// [`SigningError::RemoteSignerError`] when the gate refuses the URL, the
+/// request fails or times out, the status is not a success (a redirect
+/// included), or the body is not a JSON array of strings. The message does
+/// not contain the URL.
+pub async fn fetch_public_keys(config: &RemoteSignerConfig) -> Result<Vec<String>, SigningError> {
+    let base = config.url.trim_end_matches('/');
+    check_remote_signer_url(base, InsecureMode::Refuse)?;
+    list_public_keys(base, config.timeout, MAX_PUBLIC_KEYS_BODY_BYTES).await
+}
+
+async fn list_public_keys(
+    base: &str,
+    timeout: std::time::Duration,
+    max_body_bytes: usize,
+) -> Result<Vec<String>, SigningError> {
+    let fail = |what: String| SigningError::RemoteSignerError(format!("publicKeys: {what}"));
+    let client = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| fail(e.to_string()))?;
+    let url = format!("{}/api/v1/eth2/publicKeys", base.trim_end_matches('/'));
+    // `without_url`: the URL can carry credentials.
+    let request_failed = |e: reqwest::Error| {
+        if e.is_timeout() {
+            fail(format!("request timed out after {timeout:?}"))
+        } else {
+            fail(format!("request failed: {}", e.without_url()))
+        }
+    };
+    let mut response = client.get(&url).send().await.map_err(request_failed)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(fail(format!("Web3Signer returned {status}")));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
+        if body.len() + chunk.len() > max_body_bytes {
+            return Err(fail(format!("body is larger than the limit of {max_body_bytes} bytes")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| fail("body is not a JSON array of strings".into()))
+}
+
 pub struct RemoteSigner {
     client: Client,
     url: String,
@@ -168,7 +229,13 @@ impl RemoteSigner {
             telemetry::inject_trace_context(&mut headers);
             let response =
                 self.client.post(&url).headers(headers).json(request).send().await.map_err(
-                    |e| SigningError::RemoteSignerError(format!("HTTP request failed: {e}")),
+                    // `without_url`: the URL can carry credentials.
+                    |e| {
+                        SigningError::RemoteSignerError(format!(
+                            "HTTP request failed: {}",
+                            e.without_url()
+                        ))
+                    },
                 )?;
 
             let status = response.status();

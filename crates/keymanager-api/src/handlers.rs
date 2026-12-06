@@ -642,7 +642,7 @@ pub async fn list_remote_keys(State(state): State<Arc<AppState>>) -> Json<ListRe
         .map(|(pk, url)| RemoteKeyEntry {
             pubkey: format!("0x{}", hex::encode(pk)),
             url,
-            readonly: false,
+            readonly: state.remote_key_manager.is_readonly_remote_key(&pk),
         })
         .collect();
 
@@ -803,6 +803,8 @@ async fn delete_remote_keys_inner(
                     call_state.remote_key_manager.delete_remote_key_then(&pubkey, &mut |result| {
                         let touch = match result {
                             Ok(true) => ConfigTouch::Apply { keystore_present: true },
+                            // Nothing changed: the key keeps its enable task.
+                            Err(DeleteRemoteKeyError::ReadOnly) => ConfigTouch::Refused,
                             Ok(false) | Err(_) => ConfigTouch::Skip,
                         };
                         call_state.doppelganger.finish_delete(&pubkey, ImportKind::Remote, touch);

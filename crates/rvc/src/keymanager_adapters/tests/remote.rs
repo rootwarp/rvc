@@ -927,3 +927,64 @@ fn refresh_admit_inside_the_late_cancel_keeps_the_admitted_key_pending() {
         "refresh {refreshed:?}, delete {deleted:?}"
     );
 }
+
+// --- Keys loaded at boot from `--remote-signer-url` (read-only) ---
+
+/// K loaded at boot from the Web3Signer, as `load_signing_keys` registers it,
+/// and the remote adapter that `build_keymanager_api` builds over it.
+fn boot_web3signer_key() -> (Arc<CompositeSigner>, PubkeyMap, RemoteKeyManagerAdapter, Pubkey) {
+    let public = SecretKey::generate().public_key();
+    let pk = public.to_bytes();
+    let composite = create_empty_composite_signer();
+    let config = remote_signer_client::RemoteSignerConfig::new(REMOTE_URL);
+    let signer = Arc::new(remote_signer_client::RemoteSigner::new(config, vec![pk]).unwrap());
+    composite.add_remote_key(pk, signer);
+    let pubkey_map = create_pubkey_map();
+    pubkey_map.write().insert(pk, public);
+    let (tx, _rx) = watch::channel(0u64);
+    let adapter =
+        RemoteKeyManagerAdapter::new(Arc::clone(&composite), None, pubkey_map.clone(), tx)
+            .with_startup_keys(REMOTE_URL, vec![pk]);
+    (composite, pubkey_map, adapter, pk)
+}
+
+#[test]
+fn startup_web3signer_keys_are_listed_read_only() {
+    let (_composite, _map, adapter, pk) = boot_web3signer_key();
+    let imported = test_pubkey(7);
+    adapter.import_remote_key(imported, REMOTE_URL.to_string()).unwrap();
+
+    assert_eq!(
+        adapter.list_remote_keys(),
+        vec![(pk, REMOTE_URL.to_string()), (imported, REMOTE_URL.to_string())]
+    );
+    assert!(adapter.has_remote_key(&pk), "DELETE /eth/v1/keystores refuses it as remote");
+    assert!(adapter.is_readonly_remote_key(&pk));
+    assert!(!adapter.is_readonly_remote_key(&imported), "an imported key stays writable");
+}
+
+#[test]
+fn startup_web3signer_key_delete_is_refused_and_the_key_keeps_signing() {
+    let (composite, pubkey_map, adapter, pk) = boot_web3signer_key();
+    let mut teardown = None;
+
+    let result = adapter.delete_remote_key_then(&pk, &mut |result| {
+        teardown = Some(matches!(result, Err(DeleteRemoteKeyError::ReadOnly)));
+    });
+
+    assert!(matches!(result, Err(DeleteRemoteKeyError::ReadOnly)), "got {result:?}");
+    assert_eq!(teardown, Some(true), "the teardown sees the refusal");
+    assert!(adapter.has_remote_key(&pk));
+    assert!(composite.has_typed_remote(&pk), "the signer keeps the key");
+    assert!(pubkey_map.read().contains_key(&pk), "the key keeps its duties");
+}
+
+#[test]
+fn startup_web3signer_key_import_is_a_duplicate() {
+    let (_composite, _map, adapter, pk) = boot_web3signer_key();
+
+    let result = adapter.import_remote_key(pk, "https://other.example.com".to_string());
+
+    assert!(matches!(result, Err(ImportRemoteKeyError::Duplicate)), "got {result:?}");
+    assert_eq!(adapter.list_remote_keys().len(), 1);
+}

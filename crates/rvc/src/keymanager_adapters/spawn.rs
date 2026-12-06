@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use validator_store::ValidatorStore;
 
 use crate::bootstrap::executor::{ShutdownTier, TaskExecutor};
-use crate::config::Config;
+use crate::config::{redact_url, Config};
 use crate::deletion_denylist::DeletionDenylist;
 use crate::key_admission::KeyAdmissionService;
 use crate::orchestrator::PubkeyMap;
@@ -64,6 +64,9 @@ pub struct KeymanagerApiDeps {
     pub slot_clock: Arc<dyn SlotClock>,
     /// Same lock the liveness loop uses for Safe sidecar cleanup.
     pub tracked_keys: Arc<crate::quiesce::TrackedKeys>,
+    /// Keys that boot loaded from the Web3Signer of
+    /// `keymanager.remote_signer_url`. The API lists them as read-only.
+    pub web3signer_keys: Vec<[u8; 48]>,
 }
 
 /// Which doppelganger monitor was selected when assembling the keymanager API.
@@ -266,6 +269,9 @@ pub fn build_keymanager_api(
         Arc::clone(&km_composite),
     );
 
+    // Credentials in the configured URL do not go into the API listing.
+    let web3signer_url =
+        config.keymanager.remote_signer_url.as_deref().map(redact_url).unwrap_or_default();
     let remote_key_mgr = Arc::new(
         RemoteKeyManagerAdapter::new(
             km_composite,
@@ -274,7 +280,8 @@ pub fn build_keymanager_api(
             deps.key_gen_tx,
         )
         .with_tracked_keys(Arc::clone(&deps.tracked_keys))
-        .with_window_cancel(window_cancel),
+        .with_window_cancel(window_cancel)
+        .with_startup_keys(&web3signer_url, deps.web3signer_keys),
     );
 
     let config_mgr =

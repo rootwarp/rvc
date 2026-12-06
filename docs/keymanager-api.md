@@ -206,7 +206,9 @@ On startup, only `0x<lowercase pubkey>.json` is that key's keystore. An empty, t
 
 List all remote validator keys (Web3Signer).
 
-The list has only the remote keys that were imported through this API. It does not have the keys of the gRPC remote signer (`--grpc-signer-url`) that rvc loads at startup. For such a key, `POST /eth/v1/remotekeys` returns `duplicate` and `DELETE /eth/v1/remotekeys` returns `not_found`. To change these keys, change the keys of the gRPC remote signer or its configuration.
+The list has the remote keys that were imported through this API (`readonly: false`), and the keys that rvc loaded at startup from the Web3Signer of `--remote-signer-url` (`readonly: true`). The `url` of a read-only key is that URL without its credentials. For a read-only key, `POST /eth/v1/remotekeys` returns `duplicate`, and `DELETE /eth/v1/remotekeys` and `DELETE /eth/v1/keystores` return `error` and change nothing: no export entry and no denylist write. The next start loads the key again, so to stop signing for it, remove it from the Web3Signer and restart rvc.
+
+The list does not have the keys of the gRPC remote signer (`--grpc-signer-url`) that rvc loads at startup. For such a key, `POST /eth/v1/remotekeys` returns `duplicate` and `DELETE /eth/v1/remotekeys` returns `not_found`. To change these keys, change the keys of the gRPC remote signer or its configuration.
 
 **Response:** `200 OK`
 
@@ -284,6 +286,8 @@ Delete one or more remote keys.
   ]
 }
 ```
+
+A key that rvc loaded at startup from `--remote-signer-url` (`readonly: true`) is an `error` item with the message `read-only: loaded at startup from --remote-signer-url; remove the key from the Web3Signer and restart the validator client`. The key keeps signing.
 
 ---
 

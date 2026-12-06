@@ -361,6 +361,7 @@ mod tests {
             local_pubkeys: HashSet::new(),
             pubkey_map: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             secret_providers: vec![],
+            web3signer_keys: Vec::new(),
             grpc_signer: None,
         }
     }
@@ -377,6 +378,7 @@ mod tests {
             local_pubkeys: HashSet::from([pk.to_bytes()]),
             pubkey_map: Arc::new(parking_lot::RwLock::new(map)),
             secret_providers: vec![],
+            web3signer_keys: Vec::new(),
             grpc_signer: None,
         }
     }
@@ -996,6 +998,54 @@ mod tests {
             outcome.joined,
             outcome.aborted
         );
+    }
+
+    /// A key that boot loads from the Web3Signer of `remote_signer_url` is
+    /// registered with the forward-window machine, as a keystore key is.
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn test_boot_registers_web3signer_keys_for_doppelganger_detection() {
+        let (_server, beacon) = mock_beacon(0).await;
+        let pk = SecretKey::generate().public_key();
+        let web3signer = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/eth2/publicKeys"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([format!(
+                    "0x{}",
+                    hex::encode(pk.to_bytes())
+                )])),
+            )
+            .mount(&web3signer)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = base_config(true);
+        config.keystore_path = dir.path().join("keys");
+        config.keymanager.remote_signer_url = Some(web3signer.uri());
+        let denylist =
+            crate::deletion_denylist::DeletionDenylist::empty_at(dir.path().join(".rvc.deleted"));
+        // SAFETY: test-only env mutation for the plaintext remote-signer gate.
+        unsafe {
+            std::env::set_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR, "true");
+        }
+        let keys = super::super::keys::load_signing_keys(&config, &denylist).await;
+        // SAFETY: restore env after the load.
+        unsafe {
+            std::env::remove_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR);
+        }
+        let keys = keys.expect("load keys");
+        assert!(keys.composite_signer.has_typed_remote(&pk.to_bytes()));
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
+        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+
+        let handles = wire_signing_enablement(&config, &keys, &beacon, slashing_db, &executor)
+            .await
+            .expect("enablement");
+
+        let machine = handles.forward_window_machine.clone().expect("doppelganger is on");
+        assert_eq!(machine.status(&pk), ForwardWindowStatus::Pending);
+        assert!(!handles.signing_enablement.is_signing_enabled(&pk));
+        executor.token().cancel();
     }
 
     /// Sanity: empty keystore path still produces a usable enablement handle.
