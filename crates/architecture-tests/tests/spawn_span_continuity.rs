@@ -61,8 +61,9 @@
 //! does not fully parse fails the file, and the error names its line and text:
 //! the scan reads plain idents, `::`, `{ .. }` groups, `as name`, and one
 //! `*` at the end outside a group. So a `*` in a group (`use m::{*}`), a `$`
-//! metavariable, or a raw ident in the path is an error. Other macro input is read
-//! as code.
+//! metavariable or repetition, or a raw ident in the path is an error. The
+//! bn-manager scan uses the same parser (`use_item`) and the same rule. Other
+//! macro input is read as code.
 //!
 //! The production cut is the first token `#[cfg(test)]` followed by `mod`
 //! (`bn_test_cut`). A bare `#[cfg(test)]` does not end the region.
@@ -169,12 +170,57 @@
 //! spawn is after that first attribute and before the module attribute.
 //!
 //! The bn-manager section is separate. Its rows name the enclosing item.
-//! An untrusted token stream fails that file. Any token after the test module
-//! of the cut fails the file too, so a test module inside a macro call or
-//! another item cannot hide a `tokio::spawn` from that section. The production site list comes
+//! An untrusted token stream fails that file. The production site list comes
 //! from `find_production_sites`. Not-sites use the same `executor_calls` scan.
+//!
+//! The bn-manager scan (`bn_hits`) reads each tracked `.rs` file of
+//! `crates/bn-manager`, except test-only paths (`test_only_path`, the same rule
+//! as the executor scan): the integration tests in `crates/bn-manager/tests/`,
+//! and a `src/**/tests/` module whose tracked parent module files declare
+//! `mod tests` only with `#[cfg(test)]`. Any other module under
+//! `src/**/tests/` is scanned. A hit is one of these:
+//! - a `tokio::spawn` or `tokio::task::spawn` path with any next token,
+//!   outside a `use` item;
+//! - a `use` item (also a root-braced tree, for example `use {tokio::{spawn}};`)
+//!   with a path that names `tokio` and ends in `spawn`, `task`, or `tokio`
+//!   (with or without `as`), or ends in `*`;
+//! - an `extern crate tokio`.
+//!
+//! A hit at module level fails the file, thus `use tokio::spawn as sp;` and
+//! `use tokio as t;` fail it too. `spawn_blocking`, `spawn_local`,
+//! `Handle::spawn`, and `JoinSet::spawn` are not raw tokio spawns and are not
+//! counted. A `#[path = ..]` attribute, an `include!`, or a `use` of
+//! `include` (with or without `as`) in production code fails the file,
+//! because it can name a file that the tracked list does not. A `use` tree
+//! that `use_item` does not parse (the rule above) also fails the file in
+//! production code, because it can import a spawn or `include` under a name
+//! the scan cannot see. The error names the line and the text of the item.
+//!
+//! Test code is a set of item regions, not a cut (`bn_test_regions`). An outer
+//! `#[cfg(test)]`, `#[cfg(test,)]`, or `#[cfg(all(.., test, ..))]` covers the
+//! body of the `mod NAME { .. }`, `fn NAME`, `impl`, or `trait NAME` after it,
+//! at any depth, or the `{ .. }` block after it. A `fn` without a name is a
+//! `fn()` type, and a `,` ends a header, so a gated field type does not open a
+//! region. An inner `#![cfg(test)]` covers the file at the top level, or its
+//! `mod NAME { .. }`. Code after a test module is scanned. No region opens
+//! inside a macro body or a macro call, because a macro can move or drop the
+//! attribute. Gated code that is not in a region is scanned as production.
+//! That over-counts and fails closed: a gated statement or `let`, a `use` or
+//! `const`, a body-less `mod NAME;`, an inner `#![cfg(test)]` in a function, a
+//! test cfg in a macro, a `fn` or `impl` with a `,` in its generics, and a
+//! `fn` whose generic default holds a `{ .. }` (the region is that default
+//! only).
+//!
+//! bn-manager known gaps. Each one needs more than a token rule:
+//! - Another crate that re-exports `tokio::spawn` under its own path
+//!   (`other::spawn`) is not seen. That needs name resolution across crates.
+//! - `SourceItems` refuses a raw ident in the names and bodies it reads
+//!   (`mod r#tests`). It does not read headers or attributes, so a raw ident
+//!   there does not fail the file.
+//! - A `macro_rules!` in a parameter's const block resolves to the function,
+//!   not to `fn::macro_rules!m`. The shared resolver skips the signature.
 
-use ra_ap_rustc_lexer::{tokenize, FrontmatterAllowed, LiteralKind, TokenKind};
+use ra_ap_rustc_lexer::{strip_shebang, tokenize, FrontmatterAllowed, LiteralKind, TokenKind};
 use rvc_architecture_tests::{
     git_command, non_code_spans, read_tracked_file, repo_rel, tracked_files, SourceItems,
     TrackedFile,
@@ -475,8 +521,8 @@ fn last_arg_is_none(
 
 /// A bare `stringify!` in this file is the std macro: the ident `stringify`
 /// appears only as a bare `stringify!`, never after `::`, in a `macro_rules!`,
-/// or in a `use`, and the file has no glob import (`use m::*`). A `use` tree
-/// that [`use_tree`] does not parse is an error.
+/// or in a `use`, and the file has no glob import (`use m::*`). A `use` item
+/// that [`use_item`] does not parse is an error.
 fn stringify_is_std(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<bool, String> {
     let mut glob = false;
     let mut prev: Option<usize> = None;
@@ -485,11 +531,8 @@ fn stringify_is_std(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<boo
             continue;
         }
         let after_path = prev.is_some_and(|p| toks[p].2 == TokenKind::Colon);
-        if word_is(src, toks, i, "use")
-            && !after_path
-            && toks.get(next_solid(toks, i + 1)).is_some_and(|t| t.2 != TokenKind::Lt)
-        {
-            glob |= use_tree(src, toks, i)?;
+        if use_keyword(src, toks, i) {
+            glob |= use_item(src, toks, i)?.0.iter().any(|(_, star)| *star);
         }
         if call_word(src, tok) == Some("stringify") {
             let bang = toks.get(next_solid(toks, i + 1)).is_some_and(|t| t.2 == TokenKind::Bang);
@@ -500,80 +543,6 @@ fn stringify_is_std(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<boo
         prev = Some(i);
     }
     Ok(!glob)
-}
-
-/// Parses the `use` item at token `at` and tells whether it ends in a glob
-/// (`use m::*;`). The scan reads only plain idents, `::`, `{ .. }` groups,
-/// `as name`, and one ungrouped `*` at the end. Anything else (a `*` in a
-/// group, a `$` metavariable, a raw ident) is an error that names the line.
-fn use_tree(src: &str, toks: &[(usize, usize, TokenKind)], at: usize) -> Result<bool, String> {
-    let fail = |j: usize| {
-        let start = toks.get(j).map_or(src.len(), |tok| tok.0);
-        let end = toks[j.min(toks.len() - 1)..]
-            .iter()
-            .find(|tok| tok.2 == TokenKind::Semi)
-            .map_or(src.len(), |tok| tok.1);
-        let line = src[..start].matches('\n').count() + 1;
-        let text = src.get(toks[at].0..end).unwrap_or("");
-        Err(format!("use tree the scan does not parse at line {line}: `{text}`"))
-    };
-    let kind = |j: usize| toks.get(j).map(|tok| tok.2);
-    // `tree` returns the token after the tree, or the token it cannot read.
-    fn tree(
-        src: &str,
-        toks: &[(usize, usize, TokenKind)],
-        mut j: usize,
-        grouped: bool,
-        glob: &mut bool,
-    ) -> Result<usize, usize> {
-        let kind = |j: usize| toks.get(j).map(|tok| tok.2);
-        let sep =
-            |j: usize| kind(j) == Some(TokenKind::Colon) && kind(j + 1) == Some(TokenKind::Colon);
-        if sep(j) {
-            j = next_solid(toks, next_solid(toks, j + 1) + 1);
-        }
-        loop {
-            match kind(j) {
-                Some(TokenKind::OpenBrace) => {
-                    j = next_solid(toks, j + 1);
-                    while kind(j) != Some(TokenKind::CloseBrace) {
-                        j = tree(src, toks, j, true, glob)?;
-                        match kind(j) {
-                            Some(TokenKind::Comma) => j = next_solid(toks, j + 1),
-                            Some(TokenKind::CloseBrace) => {}
-                            _ => return Err(j),
-                        }
-                    }
-                    return Ok(next_solid(toks, j + 1));
-                }
-                Some(TokenKind::Star) if !grouped => {
-                    *glob = true;
-                    return Ok(next_solid(toks, j + 1));
-                }
-                Some(TokenKind::Ident) => {
-                    let after = next_solid(toks, j + 1);
-                    if sep(after) {
-                        j = next_solid(toks, next_solid(toks, after + 1) + 1);
-                        continue;
-                    }
-                    if word_is(src, toks, after, "as") {
-                        let name = next_solid(toks, after + 1);
-                        if kind(name) != Some(TokenKind::Ident) {
-                            return Err(name);
-                        }
-                        return Ok(next_solid(toks, name + 1));
-                    }
-                    return Ok(after);
-                }
-                _ => return Err(j),
-            }
-        }
-    }
-    let mut glob = false;
-    match tree(src, toks, next_solid(toks, at + 1), false, &mut glob) {
-        Ok(end) if kind(end) == Some(TokenKind::Semi) => Ok(glob),
-        Ok(end) | Err(end) => fail(end),
-    }
 }
 
 /// The token after a `stringify!` group at `i`. Its input is text, not a call.
@@ -2760,19 +2729,14 @@ mod t {\n\
 }
 
 #[test]
-fn bn_census_fails_a_test_module_that_is_not_at_the_top_level() {
+fn bn_census_counts_a_test_module_in_a_macro_and_skips_a_nested_one() {
     let body = "#[cfg(test)] mod t { fn g() { tokio::spawn(async {}); } }";
-    let mut srcs: Vec<String> =
-        [("(", ")"), ("[", "]"), ("{", "}")].map(|(o, c)| format!("m!{o}{body}{c};\n")).into();
-    srcs.push(format!("fn f() {{ tokio::spawn(async {{}}); }}\nmod outer {{ {body} }}\n"));
-    for src in srcs {
-        let file = ("crates/bn-manager/src/a.rs".to_string(), src.clone());
-        let res = bn_hits(&[file]);
-        assert!(
-            res.as_ref().is_err_and(|err| err.contains("follows the test module")),
-            "{src}: {res:?}"
-        );
+    for (o, c) in [("(", ")"), ("[", "]"), ("{", "}")] {
+        let src = format!("m!{o}{body}{c};\n");
+        assert_eq!(bn_items(&src), Ok(vec!["t::g".to_string()]), "{src}");
     }
+    let nested = format!("fn f() {{ tokio::spawn(async {{}}); }}\nmod outer {{ {body} }}\n");
+    assert_eq!(bn_items(&nested), Ok(vec!["f".to_string()]), "{nested}");
 }
 
 #[test]
@@ -3896,6 +3860,7 @@ fn f() { let _ = 1; }\n\
 // bn-manager census: (file, enclosing item), lexer tokens only
 // ---------------------------------------------------------------------------
 
+/// Every tracked `.rs` file of the crate that [`test_only_path`] does not drop.
 fn bn_files(root: &Path) -> Result<Vec<TrackedFile>, String> {
     Ok(scanned_rs(root, tracked_files(root, "bn-manager", &["crates/bn-manager"])?))
 }
@@ -3988,8 +3953,7 @@ fn lit_unterminated(kind: LiteralKind) -> Option<bool> {
 /// error, not a slice. Comment and string tokens are masked; a disagreement
 /// with [`non_code_spans`] fails the file.
 fn lex_file(src: &str, check_mask: bool) -> Result<Vec<(usize, usize, TokenKind)>, String> {
-    let first = src.lines().next().unwrap_or("");
-    if first.starts_with("#!") && !first.starts_with("#![") {
+    if strip_shebang(src).is_some() {
         return Err("shebang".to_string());
     }
     let mut pos = 0usize;
@@ -4082,24 +4046,496 @@ fn call_word<'a>(src: &'a str, tok: &(usize, usize, TokenKind)) -> Option<&'a st
     }
 }
 
-/// Byte offset of each `tokio::spawn(` call. Comments and strings are not idents.
+/// Solid token after a `::` at `colon`. The two colons are adjacent; `: :` is not a path.
+fn path_sep_at(toks: &[(usize, usize, TokenKind)], colon: usize) -> Option<usize> {
+    let second = toks.get(colon + 1)?;
+    (matches!(toks.get(colon)?.2, TokenKind::Colon) && matches!(second.2, TokenKind::Colon))
+        .then(|| next_solid(toks, colon + 2))
+}
+
+/// Token after a `::` that follows `i`.
+fn after_path_sep(toks: &[(usize, usize, TokenKind)], i: usize) -> Option<usize> {
+    path_sep_at(toks, next_solid(toks, i + 1))
+}
+
+/// The `spawn` token index when a `tokio::spawn` or `tokio::task::spawn` path starts at `i`.
+fn tokio_spawn_path(src: &str, toks: &[(usize, usize, TokenKind)], i: usize) -> Option<usize> {
+    if call_word(src, toks.get(i)?) != Some("tokio") {
+        return None;
+    }
+    let mut name = after_path_sep(toks, i)?;
+    if call_word(src, toks.get(name)?) == Some("task") {
+        name = after_path_sep(toks, name)?;
+    }
+    (call_word(src, toks.get(name)?) == Some("spawn")).then_some(name)
+}
+
+/// One path of a flattened `use` tree: its segments (`self` removed), and
+/// whether it ends in `*`.
+type UsePath = (Vec<String>, bool);
+
+/// A `use` item keyword at `i`: not `use<..>` (precise capturing in
+/// `impl Trait + use<..>`). `use` is a strict keyword, so no path or field
+/// can name it; `r#use` is a `RawIdent` and does not match.
+fn use_keyword(src: &str, toks: &[(usize, usize, TokenKind)], i: usize) -> bool {
+    word_is(src, toks, i, "use")
+        && toks.get(next_solid(toks, i + 1)).is_some_and(|tok| tok.2 != TokenKind::Lt)
+}
+
+/// The paths of the `use` item whose keyword is at `at`, and the index of its
+/// `;`. The scan reads only plain idents, `::`, `{ .. }` groups, `as name`,
+/// and one ungrouped `*` at the end. Anything else (a `*` in a group, a `$`
+/// metavariable or repetition, a raw ident) is an error that names the line
+/// and the text of the item. Both scans use this one rule: the executor scan
+/// for its glob check, and the bn-manager scan for its spawn imports.
+fn use_item(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    at: usize,
+) -> Result<(Vec<UsePath>, usize), String> {
+    let mut paths = Vec::new();
+    let end = match use_tree(src, toks, next_solid(toks, at + 1), &[], false, &mut paths) {
+        Ok(end) if toks.get(end).is_some_and(|tok| tok.2 == TokenKind::Semi) => {
+            return Ok((paths, end));
+        }
+        Ok(end) | Err(end) => end,
+    };
+    let start = toks.get(end).map_or(src.len(), |tok| tok.0);
+    let stop = toks[end.min(toks.len() - 1)..]
+        .iter()
+        .find(|tok| tok.2 == TokenKind::Semi)
+        .map_or(src.len(), |tok| tok.1);
+    let line = src[..start].matches('\n').count() + 1;
+    let text = src.get(toks[at].0..stop).unwrap_or("");
+    Err(format!("use tree the scan does not parse at line {line}: `{text}`"))
+}
+
+/// Flattens the tree at `j` into `out`, under `prefix`. Returns the token after
+/// the tree, or as the error the token it cannot read. In a group (`grouped`),
+/// a `*` is an error.
+fn use_tree(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    mut j: usize,
+    prefix: &[String],
+    grouped: bool,
+    out: &mut Vec<UsePath>,
+) -> Result<usize, usize> {
+    let kind = |j: usize| toks.get(j).map(|tok| tok.2);
+    let sep = |j: usize| kind(j) == Some(TokenKind::Colon) && kind(j + 1) == Some(TokenKind::Colon);
+    let mut path = prefix.to_vec();
+    if sep(j) {
+        j = next_solid(toks, next_solid(toks, j + 1) + 1);
+    }
+    loop {
+        match kind(j) {
+            Some(TokenKind::OpenBrace) => {
+                j = next_solid(toks, j + 1);
+                while kind(j) != Some(TokenKind::CloseBrace) {
+                    j = use_tree(src, toks, j, &path, true, out)?;
+                    match kind(j) {
+                        Some(TokenKind::Comma) => j = next_solid(toks, j + 1),
+                        Some(TokenKind::CloseBrace) => {}
+                        _ => return Err(j),
+                    }
+                }
+                return Ok(next_solid(toks, j + 1));
+            }
+            Some(TokenKind::Star) if !grouped => {
+                out.push((path, true));
+                return Ok(next_solid(toks, j + 1));
+            }
+            Some(TokenKind::Ident) => {
+                let word = &src[toks[j].0..toks[j].1];
+                if word != "self" {
+                    path.push(word.to_string());
+                }
+                let after = next_solid(toks, j + 1);
+                if sep(after) {
+                    j = next_solid(toks, next_solid(toks, after + 1) + 1);
+                    continue;
+                }
+                let mut end = after;
+                if word_is(src, toks, after, "as") {
+                    let name = next_solid(toks, after + 1);
+                    if kind(name) != Some(TokenKind::Ident) {
+                        return Err(name);
+                    }
+                    end = next_solid(toks, name + 1);
+                }
+                out.push((path, false));
+                return Ok(end);
+            }
+            _ => return Err(j),
+        }
+    }
+}
+
+/// A path that names `tokio` and can bring a spawn into scope: it ends in
+/// `spawn`, `task`, or `tokio` (with or without `as`), or it is a glob.
+fn imports_spawn((segments, glob): &UsePath) -> bool {
+    segments.iter().any(|seg| seg == "tokio")
+        && (*glob
+            || matches!(segments.last().map(String::as_str), Some("spawn" | "task" | "tokio")))
+}
+
+/// Byte offset of each raw tokio spawn:
+/// - a `tokio::spawn` or `tokio::task::spawn` path with any next token (a
+///   call, a turbofish, `.map(tokio::spawn)`), outside a `use` item;
+/// - a `use` item with a path that [`imports_spawn`];
+/// - an `extern crate tokio`.
+///
+/// Comments and strings are not idents.
 fn tokio_spawn_calls(src: &str, toks: &[(usize, usize, TokenKind)]) -> Vec<usize> {
     let mut out = Vec::new();
-    for i in 0..toks.len() {
-        if call_word(src, &toks[i]) != Some("tokio") {
+    let mut uses = Vec::new();
+    for u in 0..toks.len() {
+        if word_is(src, toks, u, "extern")
+            && word_is(src, toks, next_solid(toks, u + 1), "crate")
+            && toks
+                .get(next_solid(toks, next_solid(toks, u + 1) + 1))
+                .is_some_and(|tok| call_word(src, tok) == Some("tokio"))
+        {
+            out.push(toks[u].0);
+        }
+        if !use_keyword(src, toks, u) {
             continue;
         }
-        let colon = next_solid(toks, i + 1);
-        let colon2 = next_solid(toks, colon + 1);
-        let name = next_solid(toks, colon2 + 1);
-        let open = next_solid(toks, name + 1);
-        if open < toks.len()
-            && matches!(toks[colon].2, TokenKind::Colon)
-            && matches!(toks[colon2].2, TokenKind::Colon)
-            && toks.get(name).is_some_and(|tok| call_word(src, tok) == Some("spawn"))
-            && matches!(toks[open].2, TokenKind::OpenParen)
-        {
+        if let Ok((paths, end)) = use_item(src, toks, u) {
+            uses.push(u..=end);
+            if paths.iter().any(imports_spawn) {
+                out.push(toks[u].0);
+            }
+        }
+    }
+    for i in 0..toks.len() {
+        if tokio_spawn_path(src, toks, i).is_some() && !uses.iter().any(|item| item.contains(&i)) {
             out.push(toks[i].0);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Delimiter structure of a token stream.
+struct Groups {
+    /// Matching closer of each opener.
+    close: Vec<Option<usize>>,
+    /// Innermost group that holds each token (an opener's own group excluded).
+    parent: Vec<Option<usize>>,
+    /// The token is inside a macro body or a macro call's arguments.
+    in_macro: Vec<bool>,
+}
+
+fn is_opener(kind: TokenKind) -> bool {
+    matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
+}
+
+fn closes(open: TokenKind, close: TokenKind) -> bool {
+    matches!(
+        (open, close),
+        (TokenKind::OpenParen, TokenKind::CloseParen)
+            | (TokenKind::OpenBracket, TokenKind::CloseBracket)
+            | (TokenKind::OpenBrace, TokenKind::CloseBrace)
+    )
+}
+
+/// `name!(..)`, `path::name! {..}`, or `macro_rules! name {..}` opens at `open`.
+/// `if !(..)` also reads as a macro group: no test region opens in it, which
+/// over-counts and fails closed.
+fn opens_macro(src: &str, toks: &[(usize, usize, TokenKind)], open: usize) -> bool {
+    let Some(prev) = prev_solid(toks, open) else {
+        return false;
+    };
+    let bang = if matches!(toks[prev].2, TokenKind::Bang) {
+        prev
+    } else if call_word(src, &toks[prev]).is_some() {
+        match prev_solid(toks, prev) {
+            Some(bang) if matches!(toks[bang].2, TokenKind::Bang) => {
+                return prev_solid(toks, bang)
+                    .is_some_and(|m| word_is(src, toks, m, "macro_rules"));
+            }
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    prev_solid(toks, bang).is_some_and(|name| call_word(src, &toks[name]).is_some())
+}
+
+fn groups(src: &str, toks: &[(usize, usize, TokenKind)]) -> Result<Groups, String> {
+    let mut close = vec![None; toks.len()];
+    let mut parent = vec![None; toks.len()];
+    let mut in_macro = vec![false; toks.len()];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        parent[i] = stack.last().map(|(open, _)| *open);
+        in_macro[i] = stack.last().is_some_and(|(_, inside)| *inside);
+        if is_opener(tok.2) {
+            stack.push((i, in_macro[i] || opens_macro(src, toks, i)));
+        } else if matches!(
+            tok.2,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
+        ) {
+            match stack.pop() {
+                Some((open, _)) if closes(toks[open].2, tok.2) => close[open] = Some(i),
+                _ => return Err(format!("unbalanced delimiter at byte {}", tok.0)),
+            }
+        }
+    }
+    if let Some((open, _)) = stack.last() {
+        return Err(format!("unclosed delimiter at byte {}", toks[*open].0));
+    }
+    Ok(Groups { close, parent, in_macro })
+}
+
+/// Index of the first solid token at or after `from` when it is before `end`.
+fn solid_before(toks: &[(usize, usize, TokenKind)], from: usize, end: usize) -> Option<usize> {
+    let i = next_solid(toks, from);
+    (i < end).then_some(i)
+}
+
+/// Nothing, or one trailing comma, from `from` up to `end`.
+fn ends_list(toks: &[(usize, usize, TokenKind)], from: usize, end: usize) -> bool {
+    match solid_before(toks, from, end) {
+        None => true,
+        Some(comma) => {
+            matches!(toks[comma].2, TokenKind::Comma)
+                && solid_before(toks, comma + 1, end).is_none()
+        }
+    }
+}
+
+/// The cfg predicate in `from..end` holds only in a test build: `test`, or an
+/// `all(..)` with such a predicate. `any`, `not`, `test = ".."`, and two
+/// predicates are not test-only.
+fn test_only_pred(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    g: &Groups,
+    from: usize,
+    end: usize,
+) -> bool {
+    let Some(word) = solid_before(toks, from, end) else {
+        return false;
+    };
+    if word_is(src, toks, word, "test") {
+        return ends_list(toks, word + 1, end);
+    }
+    if !word_is(src, toks, word, "all") {
+        return false;
+    }
+    let open = next_solid(toks, word + 1);
+    let Some(close) =
+        toks.get(open).filter(|tok| tok.2 == TokenKind::OpenParen).and_then(|_| g.close[open])
+    else {
+        return false;
+    };
+    if !ends_list(toks, close + 1, end) {
+        return false;
+    }
+    let mut part = open + 1;
+    for comma in
+        (open + 1..close).filter(|&k| toks[k].2 == TokenKind::Comma && g.parent[k] == Some(open))
+    {
+        if test_only_pred(src, toks, g, part, comma) {
+            return true;
+        }
+        part = comma + 1;
+    }
+    test_only_pred(src, toks, g, part, close)
+}
+
+/// `[cfg(<test-only predicate>)]` spans `bracket..=close`.
+fn is_test_cfg(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    g: &Groups,
+    bracket: usize,
+    close: usize,
+) -> bool {
+    let cfg = next_solid(toks, bracket + 1);
+    if !word_is(src, toks, cfg, "cfg") {
+        return false;
+    }
+    let open = next_solid(toks, cfg + 1);
+    let Some(end) =
+        toks.get(open).filter(|tok| tok.2 == TokenKind::OpenParen).and_then(|_| g.close[open])
+    else {
+        return false;
+    };
+    next_solid(toks, end + 1) == close && test_only_pred(src, toks, g, open + 1, end)
+}
+
+const ITEM_QUALIFIERS: &[&str] = &["const", "async", "unsafe", "extern", "safe", "default", "auto"];
+
+/// The `{` of the body of the item that starts at `k`, after its outer
+/// attributes. A `mod NAME {`, the first `{` of a `fn NAME`, `impl`, or
+/// `trait NAME` header outside `()` and `[]`, or a block. A `fn` without a
+/// name is a `fn()` type, not an item. A `;` or `,` first, or any other item,
+/// has no body. A `{` in a generic default is taken as the body, and a `,` in
+/// generics ends the header: those regions are too small or absent, which
+/// fails closed.
+fn item_body(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    g: &Groups,
+    mut k: usize,
+) -> Option<usize> {
+    while toks.get(k)?.2 == TokenKind::Pound {
+        let bracket = next_solid(toks, k + 1);
+        if toks.get(bracket)?.2 != TokenKind::OpenBracket {
+            return None;
+        }
+        k = next_solid(toks, g.close[bracket]? + 1);
+    }
+    if word_is(src, toks, k, "pub") {
+        k = next_solid(toks, k + 1);
+        if toks.get(k)?.2 == TokenKind::OpenParen {
+            k = next_solid(toks, g.close[k]? + 1);
+        }
+    }
+    while ITEM_QUALIFIERS.iter().any(|q| word_is(src, toks, k, q))
+        || matches!(toks.get(k)?.2, TokenKind::Literal { kind: LiteralKind::Str { .. }, .. })
+    {
+        k = next_solid(toks, k + 1);
+    }
+    if toks.get(k)?.2 == TokenKind::OpenBrace {
+        return Some(k);
+    }
+    if word_is(src, toks, k, "mod") {
+        let body = next_solid(toks, next_solid(toks, k + 1) + 1);
+        return (toks.get(body)?.2 == TokenKind::OpenBrace).then_some(body);
+    }
+    let named = ["fn", "trait"].iter().any(|kw| word_is(src, toks, k, kw));
+    if named {
+        call_word(src, toks.get(next_solid(toks, k + 1))?)?;
+    } else if !word_is(src, toks, k, "impl") {
+        return None;
+    }
+    let mut m = k + 1;
+    loop {
+        m = next_solid(toks, m);
+        match toks.get(m)?.2 {
+            TokenKind::OpenBrace => return Some(m),
+            TokenKind::OpenParen | TokenKind::OpenBracket => m = g.close[m]? + 1,
+            TokenKind::Semi
+            | TokenKind::Comma
+            | TokenKind::CloseParen
+            | TokenKind::CloseBracket
+            | TokenKind::CloseBrace => return None,
+            _ => m += 1,
+        }
+    }
+}
+
+/// Byte ranges that only a test build compiles, outside every macro body and
+/// macro call. An outer `#[cfg(test)]` (or `cfg(test,)`, `cfg(all(.., test,
+/// ..))`) covers the body that [`item_body`] finds. An inner `#![cfg(test)]`
+/// covers the file at the top level, or the `mod NAME { .. }` that holds it.
+/// Any other gated code is scanned as production, which fails closed.
+fn bn_test_regions(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    g: &Groups,
+) -> Vec<(usize, usize)> {
+    let mut regions = Vec::new();
+    for i in 0..toks.len() {
+        if g.in_macro[i] {
+            continue;
+        }
+        let Some((inner, bracket, close)) = attribute_at(toks, g, i) else {
+            continue;
+        };
+        if !is_test_cfg(src, toks, g, bracket, close) {
+            continue;
+        }
+        let body = if inner {
+            match g.parent[i] {
+                None => {
+                    regions.push((0, src.len()));
+                    continue;
+                }
+                Some(open) => {
+                    let name = prev_solid(toks, open);
+                    let is_mod = toks[open].2 == TokenKind::OpenBrace
+                        && name.is_some_and(|n| call_word(src, &toks[n]).is_some())
+                        && name
+                            .and_then(|n| prev_solid(toks, n))
+                            .is_some_and(|m| word_is(src, toks, m, "mod"));
+                    is_mod.then_some(open)
+                }
+            }
+        } else {
+            item_body(src, toks, g, next_solid(toks, close + 1))
+        };
+        if let Some((open, end)) = body.and_then(|open| Some((open, g.close[open]?))) {
+            regions.push((toks[open].0, toks[end].1));
+        }
+    }
+    regions
+}
+
+/// `(inner, [, ])` of the attribute whose `#` is at `i`: `#[..]`, or `#![..]` when `inner`.
+fn attribute_at(
+    toks: &[(usize, usize, TokenKind)],
+    g: &Groups,
+    i: usize,
+) -> Option<(bool, usize, usize)> {
+    if toks[i].2 != TokenKind::Pound {
+        return None;
+    }
+    let mut bracket = next_solid(toks, i + 1);
+    let inner = toks.get(bracket)?.2 == TokenKind::Bang;
+    if inner {
+        bracket = next_solid(toks, bracket + 1);
+    }
+    (toks.get(bracket)?.2 == TokenKind::OpenBracket).then_some((inner, bracket, g.close[bracket]?))
+}
+
+const UNLISTED_INCLUDE: &str = "include! can name a file this scan does not list";
+const UNLISTED_PATH: &str = "#[path] can name a file this scan does not list";
+
+/// Byte offset and reason of each source the scan cannot follow: a
+/// `#[path = ..]` attribute (also in `cfg_attr`), an `include!`, a `use` that
+/// imports `include` (with or without `as`), and a `use` item that
+/// [`use_item`] does not parse. The first three can name a file that the
+/// tracked-file list does not; the last can import a spawn or `include` under
+/// a name the scan cannot see.
+fn unlisted_sources(
+    src: &str,
+    toks: &[(usize, usize, TokenKind)],
+    g: &Groups,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        if word_is(src, toks, i, "include")
+            && toks.get(next_solid(toks, i + 1)).is_some_and(|tok| tok.2 == TokenKind::Bang)
+        {
+            out.push((toks[i].0, UNLISTED_INCLUDE.to_string()));
+        }
+        if use_keyword(src, toks, i) {
+            match use_item(src, toks, i) {
+                Err(reason) => out.push((toks[i].0, reason)),
+                Ok((paths, _))
+                    if paths.iter().any(|(segments, _)| {
+                        segments.last().is_some_and(|seg| seg == "include")
+                    }) =>
+                {
+                    out.push((toks[i].0, UNLISTED_INCLUDE.to_string()));
+                }
+                Ok(_) => {}
+            }
+        }
+        let Some((_, bracket, close)) = attribute_at(toks, g, i) else {
+            continue;
+        };
+        let names_path = (bracket + 1..close).any(|k| {
+            word_is(src, toks, k, "path")
+                && toks.get(next_solid(toks, k + 1)).is_some_and(|tok| tok.2 == TokenKind::Eq)
+        });
+        if names_path {
+            out.push((toks[i].0, UNLISTED_PATH.to_string()));
         }
     }
     out
@@ -4179,7 +4615,7 @@ fn skip_until_before(
         if tok.2 == open {
             depth += 1;
         } else if tok.2 == close {
-            depth -= 1;
+            depth = depth.checked_sub(1)?;
             if depth == 0 {
                 return Some(n + 1);
             }
@@ -4275,6 +4711,13 @@ fn bn_hits(files: &[(String, String)]) -> Result<Vec<BnHit>, String> {
                 continue;
             }
         };
+        let (regions, unlisted) = match groups(src, &toks) {
+            Ok(g) => (bn_test_regions(src, &toks, &g), unlisted_sources(src, &toks, &g)),
+            Err(err) => {
+                errors.push(format!("row {path}: {err}"));
+                continue;
+            }
+        };
         let items = match SourceItems::parse(src) {
             Ok(items) => items,
             Err(err) => {
@@ -4283,15 +4726,13 @@ fn bn_hits(files: &[(String, String)]) -> Result<Vec<BnHit>, String> {
             }
         };
         let starts = line_starts(src);
-        let cut = match bn_test_cut(src, &toks) {
-            Ok(cut) => cut,
-            Err(err) => {
-                errors.push(format!("row {path}: {err}"));
-                continue;
-            }
-        };
+        let in_test = |at: usize| regions.iter().any(|(from, to)| (*from..*to).contains(&at));
+        for (at, reason) in unlisted.into_iter().filter(|(at, _)| !in_test(*at)) {
+            let fp = line_text_at(src, &starts, at);
+            errors.push(format!("row {path} fingerprint {fp:?}: {reason}"));
+        }
         for at in tokio_spawn_calls(src, &toks) {
-            if cut.is_some_and(|cut| at >= cut) {
+            if in_test(at) {
                 continue;
             }
             let fp = line_text_at(src, &starts, at);
@@ -4450,12 +4891,6 @@ mod tests {\n\
 }
 
 #[test]
-fn census_ignores_a_use_of_tokio_spawn() {
-    let src = "use tokio::spawn;\nfn item() {\n    tokio::spawn(async {});\n}\n";
-    check_bn(&[("a.rs", "item")], &[("a.rs", src)]).unwrap();
-}
-
-#[test]
 fn census_rejects_a_row_whose_item_is_gone() {
     let src = "fn now() {\n    tokio::spawn(async {});\n}\n";
     let err = check_bn(&[("a.rs", "gone")], &[("a.rs", src)]).unwrap_err();
@@ -4543,21 +4978,303 @@ fn census_accepts_a_multibyte_char_inside_a_string() {
 /// tracked tree without a scanned `.rs` file.
 const SCAN_DIRS: [&str; 3] = ["crates/rvc", "bin/rvc", "crates/bn-manager"];
 
+fn bn_items(src: &str) -> Result<Vec<String>, String> {
+    let files = vec![("a.rs".to_string(), src.to_string())];
+    Ok(bn_hits(&files)?.into_iter().map(|hit| hit.item).collect())
+}
+
+const PROD: &str = "fn a() { tokio::spawn(async {}); }\n";
+
+#[test]
+fn census_cuts_each_test_module_at_any_depth() {
+    let cases = [
+        "#[cfg(test)]\nmod t1 { fn h() { tokio::spawn(async {}); } }\n#[cfg(test)]\nmod t2 { fn k() { tokio::spawn(async {}); } }\n",
+        "mod o {\n    #[cfg(test)]\n    mod t { fn h() { tokio::spawn(async {}); } }\n}\n",
+        "fn f() {\n    #[cfg(test)]\n    mod t { fn h() { tokio::spawn(async {}); } }\n}\n",
+        "macro_rules! m { () => { #[cfg(test)] mod t {} } }\n",
+    ];
+    for tail in cases {
+        assert_eq!(bn_items(&format!("{PROD}{tail}")), Ok(vec!["a".to_string()]), "F-9: {tail}");
+    }
+    let after = format!("#[cfg(test)]\nmod t {{}}\n{PROD}");
+    assert_eq!(bn_items(&after), Ok(vec!["a".to_string()]), "code after a test module counts");
+}
+
+#[test]
+fn census_ignores_test_gated_items_and_blocks() {
+    let gated = [
+        "#[cfg(test)]\nfn h() { tokio::spawn(async {}); }\n",
+        "#[cfg(test)]\npub(crate) async unsafe fn h() { tokio::spawn(async {}); }\n",
+        "#[cfg(test)]\nextern \"C\" fn h() { tokio::spawn(async {}); }\n",
+        "struct S;\n#[cfg(test)]\nimpl S { fn h() { tokio::spawn(async {}); } }\n",
+        "#[cfg(test)]\nunsafe impl<T> Tr for W<T> where T: Copy { fn h() { tokio::spawn(async {}); } }\n",
+        "#[cfg(test)]\ntrait T { fn h() { tokio::spawn(async {}); } }\n",
+        "#[cfg(all(test, feature = \"x\"))]\nmod t { fn h() { tokio::spawn(async {}); } }\n",
+        "#[cfg(test,)]\nmod t { fn h() { tokio::spawn(async {}); } }\n",
+        "#[cfg(all(test))]\nmod t { fn h() { tokio::spawn(async {}); } }\n",
+        "#[cfg(all(unix, all(test)))]\nmod t { fn h() { tokio::spawn(async {}); } }\n",
+        "mod t {\n    #![cfg(test)]\n    fn h() { tokio::spawn(async {}); }\n}\n",
+        "fn b() {\n    #[cfg(test)]\n    {\n        tokio::spawn(async {});\n    }\n}\n",
+    ];
+    for tail in gated {
+        assert_eq!(bn_items(&format!("{PROD}{tail}")), Ok(vec!["a".to_string()]), "{tail}");
+    }
+    let file = "#![cfg(test)]\nfn h() { tokio::spawn(async {}); }\n";
+    assert_eq!(bn_items(file), Ok(vec![]), "an inner #![cfg(test)] gates the file");
+}
+
+#[test]
+fn census_counts_spawns_that_a_test_cfg_does_not_gate() {
+    let counted = [
+        ("#[cfg(any(test, unix))]\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("#[cfg(not(test))]\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("#[cfg(all(unix))]\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("#[cfg(test = \"x\")]\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("#[cfg(test, unix)]\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("#[cfg(test)]\nuse x;\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("#[cfg(test)]\nfn h<A, B>() { tokio::spawn(async {}); }\n", "h"),
+        (
+            "fn h(x: u8) {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => { tokio::spawn(async {}); 2 }\n    };\n}\n",
+            "h",
+        ),
+        (
+            "trait T {\n    #[cfg(test)]\n    fn d();\n    fn h() { tokio::spawn(async {}); }\n}\n",
+            "T::h",
+        ),
+        ("#[cfg(test)]\nmod t;\nfn h() { tokio::spawn(async {}); }\n", "h"),
+        ("fn h() {\n    #[cfg(test)]\n    let _x = 1;\n    tokio::spawn(async {});\n}\n", "h"),
+        ("fn h() {\n    #[cfg(test)]\n    tokio::spawn(async {});\n}\n", "h"),
+        ("fn h() {\n    #![cfg(test)]\n    tokio::spawn(async {});\n}\n", "h"),
+        ("#[cfg(test)]\nfn h<const N: usize = { 1 }>() { tokio::spawn(async {}); }\n", "h"),
+        (
+            "macro_rules! m {\n    () => { #[cfg(test)] { tokio::spawn(async {}); } };\n}\n",
+            "macro_rules!m",
+        ),
+        (
+            "fn h() {\n    m! { #[cfg(test)] mod t { fn k() { tokio::spawn(async {}); } } }\n}\n",
+            "h::t::k",
+        ),
+    ];
+    for (tail, item) in counted {
+        assert_eq!(
+            bn_items(&format!("{PROD}{tail}")),
+            Ok(vec!["a".to_string(), item.to_string()]),
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn census_item_body_needs_a_name_and_stops_at_a_comma() {
+    let field = "trait R { fn run(); }\nstruct P;\nstruct A<const N: usize>;\nstruct S(#[cfg(test)] fn(), A<{ impl R for P { fn run() { tokio::spawn(async {}); } } 1 }>);\n";
+    let found = bn_items(field);
+    assert_ne!(found, Ok(vec![]), "a fn() field type is not an item: {found:?}");
+    let fn_type = "struct S(#[cfg(test)] fn() -> A<{ fn h() { tokio::spawn(async {}); } 1 }>);\n";
+    let found = bn_items(fn_type);
+    assert_ne!(found, Ok(vec![]), "a fn() type before a const block: {found:?}");
+}
+
+#[test]
+fn test_only_pred_at_the_end_of_the_stream_is_false() {
+    let src = "all";
+    let toks = lex_file(src, true).unwrap();
+    let g = groups(src, &toks).unwrap_or_else(|err| panic!("{err}"));
+    let found = std::panic::catch_unwind(|| test_only_pred(src, &toks, &g, 0, toks.len()));
+    assert_eq!(found.ok(), Some(false), "no index past the token stream");
+}
+
+#[test]
+fn census_skips_attributes_and_visibility_before_a_test_module() {
+    for head in [
+        "#[cfg(test)]\n#[allow(unused)]\nmod",
+        "#[cfg(test)]\n#[cfg_attr(unix, allow(unused))]\npub mod",
+        "#[cfg(test)]\npub(crate) mod",
+        "#[allow(unused)]\n#[cfg(test)]\npub(in crate::x) mod",
+    ] {
+        let src = format!("{PROD}{head} t {{ fn h() {{ tokio::spawn(async {{}}); }} }}\n");
+        assert_eq!(bn_items(&src), Ok(vec!["a".to_string()]), "N13/N14: {head}");
+    }
+}
+
+#[test]
+fn census_test_regions_reject_an_unclosed_delimiter() {
+    let src = "fn a() { tokio::spawn(async {}); }\n#[cfg(test)]\nmod t {\n";
+    let err = groups(src, &lex_file(src, true).unwrap()).err().unwrap_or_default();
+    assert!(err.contains("unclosed delimiter at byte 54"), "N20: {err}");
+    let stray = "fn a() { tokio::spawn(async {}); } }\n";
+    let err = groups(stray, &lex_file(stray, true).unwrap()).err().unwrap_or_default();
+    assert!(err.contains("unbalanced delimiter at byte 35"), "{err}");
+    let crossed = "fn a() { (] }\n";
+    let err = groups(crossed, &lex_file(crossed, true).unwrap()).err().unwrap_or_default();
+    assert!(err.contains("unbalanced delimiter at byte 10"), "{err}");
+    let err = bn_items(src).err().unwrap_or_default();
+    assert!(err.contains("a.rs"), "{err}");
+}
+
+#[test]
+fn census_error_names_the_fingerprint_line() {
+    let src = "fn f() {}\n    tokio::spawn(async { 1 });\n";
+    let err = bn_items(src).err().unwrap_or_default();
+    assert!(err.contains("fingerprint \"tokio::spawn(async { 1 });\""), "N22: {err}");
+    let hits = bn_hits(&[("a.rs".to_string(), PROD.to_string())]).unwrap();
+    assert_eq!(hits[0].fp, PROD.trim(), "N22: {hits:?}");
+}
+
+#[test]
+fn census_refuses_a_path_attribute_or_include_in_production() {
+    for (src, what) in [
+        ("#[path = \"x.inc\"]\nmod x;\n", "#[path]"),
+        ("#[cfg_attr(unix, path = \"x.rs\")]\nmod x;\n", "#[path]"),
+        ("mod y {\n    #![path = \"z\"]\n}\n", "#[path]"),
+        ("fn f() { include!(\"x.rs\"); }\n", "include!"),
+        ("include! { \"x.rs\" }\n", "include!"),
+        ("use core::include as inc;\nfn f() { inc!(\"x.rs\"); }\n", "include!"),
+        ("use std::{include};\n", "include!"),
+    ] {
+        let err = bn_items(&format!("{PROD}{src}")).err().unwrap_or_default();
+        assert!(err.contains("a.rs") && err.contains(what), "F4/D04/D05: {src}: {err}");
+    }
+    let gated = "#[cfg(test)]\nmod t {\n    #[path = \"x.inc\"]\n    mod x;\n    fn f() { include!(\"x.rs\"); }\n}\n";
+    assert_eq!(bn_items(&format!("{PROD}{gated}")), Ok(vec!["a".to_string()]));
+    let fine =
+        "#[doc = \"path = x\"]\nfn f() { let path = 1; let _ = path; include_str!(\"x\"); }\n";
+    assert_eq!(bn_items(&format!("{PROD}{fine}")), Ok(vec!["a".to_string()]));
+}
+
+#[test]
+fn census_counts_every_tokio_spawn_path() {
+    for call in [
+        "tokio::task::spawn(async {})",
+        "tokio::spawn::<_>(async {})",
+        "v.into_iter().map(tokio::spawn)",
+        "::tokio::spawn(async {})",
+        "tokio :: task :: spawn(async {})",
+    ] {
+        let src = format!("fn a() {{ {call}; }}\n");
+        assert_eq!(bn_items(&src), Ok(vec!["a".to_string()]), "S03/S06/S07: {call}");
+    }
+    for call in [
+        "tokio::task::spawn_blocking(|| {})",
+        "tokio::task::spawn_local(async {})",
+        "tokio::runtime::Handle::current().spawn(async {})",
+        "set.spawn(async {})",
+        "std::thread::spawn(|| {})",
+        "let _h: tokio::task::JoinHandle<()> = todo!()",
+        "tokio: :spawn(async {})",
+        "tokio::task: :spawn(async {})",
+    ] {
+        let src = format!("fn a() {{ {call}; }}\n");
+        assert_eq!(bn_items(&src), Ok(vec![]), "not a raw tokio spawn: {call}");
+    }
+}
+
+#[test]
+fn census_refuses_a_use_that_imports_tokio_spawn() {
+    for import in [
+        "use tokio::spawn;",
+        "use tokio::spawn as sp;",
+        "use tokio::task::spawn;",
+        "use tokio::{spawn};",
+        "use ::tokio::task::{self as t, spawn as s};",
+        "pub(crate) use tokio::{sync::Notify, task::{spawn, JoinHandle}};",
+        "use {tokio::{spawn}};",
+        "use {x::y, tokio::task::spawn as s};",
+        "use tokio::*;",
+        "use tokio::task::*;",
+        "use tokio::sync::*;",
+        "use tokio as t;",
+        "use {tokio as t};",
+        "use tokio;",
+        "use tokio::task;",
+        "use tokio::task as tk;",
+        "use tokio::task::{self};",
+        "use self::tokio::spawn;",
+        "extern crate tokio as t;",
+    ] {
+        let src = format!("{import}\nfn a() {{ sp(async {{}}); }}\n");
+        let err = bn_items(&src).err().unwrap_or_default();
+        assert!(err.contains("refusing <module>"), "S04/S05: {import}: {err}");
+    }
+    let local = "fn a() {\n    use tokio::spawn as sp;\n    sp(async {});\n}\n";
+    assert_eq!(bn_items(local), Ok(vec!["a".to_string()]));
+    let other = "use tokio::sync::Notify;\nuse tokio::task::JoinHandle;\nuse x::spawn;\nuse tokio::{sync::{Notify as N, RwLock}, time::Instant};\nuse x::*;\nfn a() {}\n";
+    assert_eq!(bn_items(other), Ok(vec![]));
+    let capture = "fn a() -> impl Sized + use<> {\n    tokio::spawn(async {});\n}\n";
+    assert_eq!(bn_items(capture), Ok(vec!["a".to_string()]), "use<..> is not a use tree");
+}
+
+#[test]
+fn census_reads_a_use_item_after_a_colon() {
+    let run = "macro_rules! run {\n    ($l:ident : $i:item) => { $i };\n}\n";
+    let local = format!(
+        "{run}fn a() {{\n    run!(k: use tokio::{{spawn as sp}};);\n    sp(async {{}});\n}}\n"
+    );
+    assert_eq!(bn_items(&local), Ok(vec!["a".to_string()]), "tokio_spawn_calls");
+    let module =
+        format!("{run}run!(k: use tokio::{{spawn as sp}};);\nfn a() {{ sp(async {{}}); }}\n");
+    let err = bn_items(&module).err().unwrap_or_default();
+    assert!(err.contains("refusing <module>"), "{module}: {err}");
+    let include = format!("{run}run!(k: use core::include as inc;);\ninc!(\"../outside.rs\");\n");
+    let err = bn_items(&include).err().unwrap_or_default();
+    assert!(err.contains("include! can name a file"), "unlisted_sources: {include}: {err}");
+    let unparsed = format!("{run}run!(k: use tokio::{{*}};);\n");
+    let err = bn_items(&unparsed).err().unwrap_or_default();
+    assert!(err.contains("use tree the scan does not parse"), "{unparsed}: {err}");
+}
+
+#[test]
+fn census_refuses_a_use_tree_it_cannot_parse() {
+    let repetition = "macro_rules! m {\n    ($($p:ident ::)*) => { use $($p ::)* tokio::{spawn as sp}; };\n}\nm!();\nfn a() { sp(async {}); }\n";
+    let aliased = "macro_rules! load {\n    ($inc:ident) => { use core::include as $inc; $inc!(\"../outside.rs\"); };\n}\nload!(my_inc);\n";
+    let tail = "macro_rules! m {\n    ($($t:tt)*) => { use tokio::time $($t)*; };\n}\n";
+    let alias = "macro_rules! m {\n    () => { use tokio::time as 1; };\n}\n";
+    for src in [repetition, aliased, tail, alias] {
+        let err = bn_items(src).err().unwrap_or_default();
+        assert!(err.contains("use tree the scan does not parse at line 2"), "{src}: {err}");
+    }
+    let gated = format!("#[cfg(test)]\nmod t {{\n    {}\n}}\n", aliased.replace('\n', "\n    "));
+    assert_eq!(bn_items(&gated), Ok(vec![]), "test code may hold any use tree");
+}
+
+#[test]
+fn lex_file_reads_a_spaced_inner_attribute_as_code() {
+    for src in ["#! [allow(dead_code)]\nfn a() {}\n", "#!/* c */[allow(dead_code)]\nfn a() {}\n"] {
+        assert!(lex_file(src, true).is_ok(), "F8: {src:?}");
+    }
+    for src in ["#!/usr/bin/env rust\nfn a() {}\n", "#!\nfn a() {}\n", "#! // c\nfn a() {}\n"] {
+        assert_eq!(lex_file(src, true).err().unwrap_or_default(), "shebang", "{src:?}");
+    }
+    let spaced = "#! [allow(dead_code)]\nfn a() { tokio::spawn(async {}); }\n";
+    assert_eq!(bn_items(spaced), Ok(vec!["a".to_string()]));
+}
+
+#[test]
+fn skip_until_returns_none_on_a_closer_before_its_opener() {
+    let src = "} { }";
+    let toks = lex_file(src, false).unwrap();
+    let leading = std::panic::catch_unwind(|| {
+        skip_until(&toks, 0, TokenKind::OpenBrace, TokenKind::CloseBrace)
+    });
+    assert_eq!(leading.ok(), Some(None), "F8: no underflow");
+    assert_eq!(skip_until(&toks, 2, TokenKind::OpenBrace, TokenKind::CloseBrace), Some(5));
+}
+
+/// A fresh git repository under the cargo target directory, with `files` staged.
 fn init_bn_repo(files: &[(&str, &str)]) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "bn-census-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("crates/bn-manager/src")).unwrap();
-    let git = |args: &[&str]| {
+    let run = |args: &[&str]| {
         let out = git_command(&root).args(args).output().expect("git");
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
-    git(&["init", "-q"]);
+    run(&["init", "-q"]);
     let manifests = SCAN_DIRS.map(|dir| (format!("{dir}/Cargo.toml"), "[package]\n"));
     let manifests = manifests.iter().map(|(rel, src)| (rel.as_str(), *src));
     for (rel, src) in manifests.chain(files.iter().copied()) {
@@ -4565,7 +5282,7 @@ fn init_bn_repo(files: &[(&str, &str)]) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, src).unwrap();
     }
-    git(&["add", "-A"]);
+    run(&["add", "-A"]);
     root
 }
 
@@ -4640,6 +5357,30 @@ fn git_in(root: &Path, args: &[&str], stdin: &str) -> String {
 
 fn git_add_all(root: &Path) {
     git_in(root, &["add", "-A"], "");
+}
+
+#[test]
+fn census_scans_a_module_under_src_tests_but_not_the_crate_tests_dir() {
+    let inner = "crates/bn-manager/src/tests/prod.rs";
+    let outer = "crates/bn-manager/tests/it.rs";
+    let body = "fn h() { tokio::spawn(async {}); }\n";
+    let root = init_bn_repo(&[(inner, body), (outer, body)]);
+    assert_eq!(tracked_bn_files(&root).unwrap(), vec![inner.to_string()], "D03");
+    let gated = init_bn_repo(&[
+        ("crates/bn-manager/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        (inner, body),
+    ]);
+    let files = tracked_bn_files(&gated).unwrap();
+    assert_eq!(files, vec!["crates/bn-manager/src/lib.rs".to_string()], "gated parent");
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(gated);
+}
+
+#[test]
+fn init_bn_repo_lives_under_the_cargo_target_dir() {
+    let root = init_bn_repo(&[]);
+    assert!(root.starts_with(env!("CARGO_TARGET_TMPDIR")), "{}", root.display());
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -4853,7 +5594,7 @@ mod x\n\
 }
 
 #[test]
-fn census_rejects_production_code_after_the_test_module() {
+fn census_scans_production_code_after_the_test_module() {
     let braced = "\
 fn item() {\n\
     tokio::spawn(async {});\n\
@@ -4862,13 +5603,13 @@ fn item() {\n\
 mod tests {\n\
     fn hidden() { tokio::spawn(async {}); }\n\
 }\n\
-fn after() {}\n\
+fn after() { tokio::spawn(async {}); }\n\
 ";
+    assert_eq!(check_bn(&[("a.rs", "item"), ("a.rs", "after")], &[("a.rs", braced)]), Ok(()));
     let err = check_bn(&[("a.rs", "item")], &[("a.rs", braced)]).unwrap_err();
-    assert!(err.contains("a.rs") && err.contains("follows the test module"), "{err}");
-    let semi = "fn item() { tokio::spawn(async {}); }\n#[cfg(test)] mod tests;\nfn after() {}\n";
-    let err = check_bn(&[("a.rs", "item")], &[("a.rs", semi)]).unwrap_err();
-    assert!(err.contains("a.rs") && err.contains("follows the test module"), "{err}");
+    assert!(err.contains("extra") && err.contains("after"), "{err}");
+    let semi = "fn item() { tokio::spawn(async {}); }\n#[cfg(test)] mod tests;\nfn after() { tokio::spawn(async {}); }\n";
+    assert_eq!(check_bn(&[("a.rs", "item"), ("a.rs", "after")], &[("a.rs", semi)]), Ok(()));
 }
 
 #[test]
