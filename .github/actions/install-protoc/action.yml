@@ -1,0 +1,31 @@
+name: Install protoc
+description: >-
+  Install the protoc release that scripts/install_protoc.sh pins. The release
+  zip is cached, and a cache hit does not download it. No step calls the
+  GitHub API.
+runs:
+  using: composite
+  steps:
+    # No restore-keys: a new pin changes the key and must miss.
+    - name: Restore the protoc release zip
+      id: protoc-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/protoc-cache
+        key: protoc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install_protoc.sh') }}
+
+    - name: Install protoc
+      shell: bash
+      env:
+        PROTOC_CACHE_DIR: ${{ runner.temp }}/protoc-cache
+        PROTOC_INSTALL_DIR: ${{ runner.temp }}/protoc
+      run: '"${GITHUB_WORKSPACE}/scripts/install_protoc.sh"'
+
+    # Save at once, not at the end of the job: a later failed step must not
+    # lose the zip. A save error is only a warning.
+    - name: Save the protoc release zip
+      if: steps.protoc-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/protoc-cache
+        key: ${{ steps.protoc-cache.outputs.cache-primary-key }}

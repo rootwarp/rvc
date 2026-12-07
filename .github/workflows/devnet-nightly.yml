@@ -59,10 +59,7 @@ jobs:
           cache-all-crates: "false"
 
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       # Package for bin/rvc. A bare --release builds every workspace crate.
       - name: Build rvc

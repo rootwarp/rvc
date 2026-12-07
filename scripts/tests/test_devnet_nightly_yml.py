@@ -110,8 +110,9 @@ def test_build_matches_ci_check_cache_and_pins():
     assert 'cache-all-crates: "false"' in build
     assert _sha_pin(check, "dtolnay/rust-toolchain") == _sha_pin(build, "dtolnay/rust-toolchain")
     assert "toolchain: stable" in build
-    assert _sha_pin(check, "arduino/setup-protoc") == _sha_pin(build, "arduino/setup-protoc")
-    assert 'version: "27.x"' in build
+    # One protoc pin: both jobs install it through the same local action.
+    assert "uses: ./.github/actions/install-protoc" in check
+    assert "uses: ./.github/actions/install-protoc" in build
     assert "cargo build --release --locked -p rvc-bin" in build
     upload = _sha_pin(build, "actions/upload-artifact")
     assert upload.split("#")[-1].strip().startswith("v7."), (

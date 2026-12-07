@@ -49,13 +49,8 @@ jobs:
           shared-key: check
           cache-all-crates: "false"
 
-      # Authenticate release lookups. Anonymous setup-protoc calls have failed
-      # this job with "API rate limit exceeded".
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       # T19 / TRC-1e: crates/slashing/src/stage.rs and evaluate.rs (the EIP-3076
       # rule assembly) must stay byte-identical to the A-12 pins. The pins are
@@ -275,10 +270,7 @@ jobs:
           cache-all-crates: "false"
 
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -373,10 +365,7 @@ jobs:
           cache-all-crates: "false"
 
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       # The arch-gates job has no gitleaks, so this test skips its scan there.
       # Here gitleaks is installed, and REQUIRE_GITLEAKS makes a skip a failure.
@@ -445,10 +434,7 @@ jobs:
           cache-all-crates: "false"
 
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -519,10 +505,7 @@ jobs:
           cache-all-crates: "false"
 
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -670,10 +653,7 @@ jobs:
           cache-all-crates: "false"
 
       - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "27.x"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: ./.github/actions/install-protoc
 
       # Host bins. Part 2 resolves target/debug/rvc and target/debug/rvc-signer
       # (or RVC_BIN / RVC_SIGNER_BIN). OTLP stays the script default, loopback.
