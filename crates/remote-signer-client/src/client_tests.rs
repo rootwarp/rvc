@@ -1479,3 +1479,248 @@ async fn test_sign_transport_error_does_not_echo_the_url() {
     assert!(!text.contains("hunter2"), "{text}");
     assert!(!text.contains("127.0.0.1"), "{text}");
 }
+
+// ── Response body limits (#1340) ─────────────────────────────────────────────
+
+/// A valid `{"signature":..}` body, padded with JSON whitespace to `len` bytes.
+fn padded_sign_body(sig_hex: &str, len: usize) -> String {
+    let body = format!("{{\"signature\":\"{sig_hex}\"}}");
+    format!("{body}{}", " ".repeat(len - body.len()))
+}
+
+/// A signer whose sign endpoint answers `status` with `body(signature hex)`.
+async fn attestation_signer_with_body(
+    status: u16,
+    body: impl FnOnce(&str) -> String,
+) -> (MockServer, RemoteSigner, AttestationData, SignContext) {
+    let sk = SecretKey::generate();
+    let ctx = test_ctx(&sk);
+    let data = sample_attestation();
+    let (_, signing_root) = build_attestation_request(&data, &ctx);
+    let sig_hex = format!("0x{}", hex::encode(sk.sign(&signing_root).to_bytes()));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/api/v1/eth2/sign/.*"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body(&sig_hex)))
+        .mount(&server)
+        .await;
+    let signer = RemoteSigner::new_unchecked(
+        RemoteSignerConfig::new(server.uri()),
+        vec![sk.public_key().to_bytes()],
+    );
+    (server, signer, data, ctx)
+}
+
+#[tokio::test]
+async fn test_sign_response_larger_than_the_limit_is_refused() {
+    let (_server, signer, data, ctx) = attestation_signer_with_body(200, |sig| {
+        padded_sign_body(sig, MAX_SIGN_RESPONSE_BODY_BYTES + 1)
+    })
+    .await;
+
+    let err = signer.sign_attestation(&data, &ctx).await.expect_err("body over the limit");
+
+    match &err {
+        SigningError::RemoteResponseTooLarge { limit } => {
+            assert_eq!(*limit, MAX_SIGN_RESPONSE_BODY_BYTES);
+        }
+        other => panic!("expected RemoteResponseTooLarge, got: {other:?}"),
+    }
+    assert!(!err.is_unambiguous_no_signature(), "the signer can have signed");
+}
+
+#[tokio::test]
+async fn test_sign_response_at_the_limit_is_accepted() {
+    let (_server, signer, data, ctx) = attestation_signer_with_body(200, |sig| {
+        padded_sign_body(sig, MAX_SIGN_RESPONSE_BODY_BYTES)
+    })
+    .await;
+
+    signer.sign_attestation(&data, &ctx).await.expect("a body at the limit is valid");
+}
+
+#[tokio::test]
+async fn test_sign_error_body_larger_than_the_limit_is_refused() {
+    let (_server, signer, data, ctx) =
+        attestation_signer_with_body(500, |_| "x".repeat(MAX_ERROR_BODY_BYTES + 1)).await;
+
+    let err = signer.sign_attestation(&data, &ctx).await.expect_err("HTTP 500");
+
+    match err {
+        SigningError::RemoteResponseTooLarge { limit } => assert_eq!(limit, MAX_ERROR_BODY_BYTES),
+        other => panic!("expected RemoteResponseTooLarge, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_sign_error_body_at_the_limit_is_in_the_error() {
+    let (_server, signer, data, ctx) =
+        attestation_signer_with_body(500, |_| "x".repeat(MAX_ERROR_BODY_BYTES)).await;
+
+    let err = signer.sign_attestation(&data, &ctx).await.expect_err("HTTP 500");
+
+    match err {
+        SigningError::RemoteSignerError(msg) => {
+            assert!(msg.contains("500"), "{msg}");
+            assert!(msg.contains(&"x".repeat(MAX_ERROR_BODY_BYTES)), "the body is in the error");
+        }
+        other => panic!("expected RemoteSignerError, got: {other:?}"),
+    }
+}
+
+/// The status, not the body, tells that the signer lacks the duty.
+#[tokio::test]
+async fn test_unsupported_duty_status_with_a_large_body_stays_unsupported_duty() {
+    let big = serde_json::Value::String("x".repeat(MAX_ERROR_BODY_BYTES));
+    let (_server, signer, data, ctx) = mock_ptc_status(404, big).await;
+
+    let err = signer.sign_payload_attestation(&data, &ctx).await.expect_err("HTTP 404");
+
+    match err {
+        SigningError::UnsupportedDuty { duty } => assert_eq!(duty, "payload_attestation"),
+        other => panic!("expected UnsupportedDuty, got: {other:?}"),
+    }
+}
+
+async fn capped_read_of(body: Vec<u8>, limit: usize) -> Result<Vec<u8>, SigningError> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+        .mount(&server)
+        .await;
+    let response = reqwest::get(server.uri()).await.expect("mock answers");
+    read_body_capped(response, limit).await
+}
+
+#[tokio::test]
+async fn test_read_body_capped_returns_a_body_at_the_limit() {
+    let body = capped_read_of(vec![7; 64], 64).await.expect("at the limit");
+    assert_eq!(body, vec![7; 64]);
+}
+
+#[tokio::test]
+async fn test_read_body_capped_refuses_a_body_over_the_limit() {
+    let err = capped_read_of(vec![7; 65], 64).await.expect_err("over the limit");
+    assert!(matches!(err, SigningError::RemoteResponseTooLarge { limit: 64 }), "{err:?}");
+}
+
+/// A raw HTTP/1.1 server for one request. It reads the whole request, sends
+/// `response` and then waits until the client closes the connection. With
+/// `close_after_send`, it first closes its write side, thus the client sees
+/// the end of the stream.
+fn raw_http_server(response: Vec<u8>, close_after_send: bool) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+            if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+        let body_len: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map_or(0, |len| len.trim().parse().unwrap());
+        while request.len() < head_end + body_len {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        if stream.write_all(&response).is_err() {
+            return;
+        }
+        if close_after_send {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    addr
+}
+
+/// A signer that sends `status` with a `Content-Length` of 100 and 3 body
+/// bytes, then closes the connection.
+fn truncated_body_signer(status: u16) -> RemoteSigner {
+    let response = format!("HTTP/1.1 {status} X\r\nContent-Length: 100\r\n\r\nabc");
+    let addr = raw_http_server(response.into_bytes(), true);
+    RemoteSigner::new_unchecked(
+        RemoteSignerConfig::new(format!("http://{addr}")),
+        vec![SecretKey::generate().public_key().to_bytes()],
+    )
+}
+
+/// Reads the body of `response` from a raw server with a 2 s client timeout.
+/// The server keeps the connection open, thus a read that waits for more
+/// bytes ends in a timeout.
+async fn capped_raw_read(response: &[u8], limit: usize) -> Result<Vec<u8>, SigningError> {
+    let addr = raw_http_server(response.to_vec(), false);
+    let client = Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+    let response = client.get(format!("http://{addr}")).send().await.expect("headers");
+    read_body_capped(response, limit).await
+}
+
+#[tokio::test]
+async fn test_read_body_capped_refuses_an_advertised_length_over_the_limit_at_once() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n";
+
+    let err = capped_raw_read(response, 64).await.expect_err("advertised length over the limit");
+
+    assert!(matches!(err, SigningError::RemoteResponseTooLarge { limit: 64 }), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_read_body_capped_stops_a_chunked_body_at_the_limit() {
+    let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n41\r\n".to_vec();
+    response.extend_from_slice(&[b'x'; 0x41]);
+    response.extend_from_slice(b"\r\n");
+
+    let err = capped_raw_read(&response, 64).await.expect_err("chunked body over the limit");
+
+    assert!(matches!(err, SigningError::RemoteResponseTooLarge { limit: 64 }), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_sign_response_read_failure_is_a_remote_error_without_the_url() {
+    let signer = truncated_body_signer(200);
+    let pk = signer.public_keys()[0];
+    let sk_ctx = SignContext {
+        pubkey: PublicKey::from_bytes(&pk).unwrap(),
+        ..test_ctx(&SecretKey::generate())
+    };
+
+    let err = signer.sign_attestation(&sample_attestation(), &sk_ctx).await.expect_err("truncated");
+
+    match err {
+        SigningError::RemoteSignerError(msg) => {
+            assert!(msg.contains("response body read failed"), "{msg}");
+            assert!(!msg.contains("127.0.0.1"), "{msg}");
+        }
+        other => panic!("expected RemoteSignerError, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_sign_error_body_read_failure_keeps_the_status() {
+    let signer = truncated_body_signer(500);
+    let pk = signer.public_keys()[0];
+    let sk_ctx = SignContext {
+        pubkey: PublicKey::from_bytes(&pk).unwrap(),
+        ..test_ctx(&SecretKey::generate())
+    };
+
+    let err = signer.sign_attestation(&sample_attestation(), &sk_ctx).await.expect_err("HTTP 500");
+
+    match err {
+        SigningError::RemoteSignerError(msg) => assert!(msg.contains("500"), "{msg}"),
+        other => panic!("expected RemoteSignerError, got: {other:?}"),
+    }
+}

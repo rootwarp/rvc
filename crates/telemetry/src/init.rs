@@ -2,7 +2,7 @@ use anyhow::Result;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::KeyValue;
-use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{
     BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider,
@@ -13,6 +13,7 @@ use tracing_subscriber::layer::Layer;
 use tracing_subscriber::Registry;
 
 use crate::config::{ExporterKind, TelemetryConfig};
+use crate::otlp_http::{otlp_traces_timeout, CappedBlockingClient};
 use crate::TracingGuard;
 
 const SERVICE_NAME: &str = "rvc";
@@ -61,13 +62,7 @@ fn build_provider(
     sampler: Sampler,
 ) -> Result<SdkTracerProvider> {
     let (exporter, resource) = match config.exporter {
-        ExporterKind::Otlp => (
-            opentelemetry_otlp::SpanExporter::builder()
-                .with_http()
-                .with_endpoint(&config.endpoint)
-                .build()?,
-            resource,
-        ),
+        ExporterKind::Otlp => (otlp_exporter(&config.endpoint)?, resource),
         #[cfg(feature = "gcp-trace")]
         ExporterKind::Gcp => crate::gcp::exporter(resource)?,
     };
@@ -87,6 +82,17 @@ fn build_provider(
         .with_resource(resource)
         .with_span_processor(processor)
         .build())
+}
+
+/// The OTLP/HTTP span exporter. Its client reads at most
+/// [`MAX_OTLP_RESPONSE_BODY_BYTES`](crate::otlp_http::MAX_OTLP_RESPONSE_BODY_BYTES)
+/// of a response body.
+fn otlp_exporter(endpoint: &str) -> Result<opentelemetry_otlp::SpanExporter> {
+    Ok(opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .with_http_client(CappedBlockingClient::new(otlp_traces_timeout())?)
+        .build()?)
 }
 
 /// Build an [`EnvFilter`](tracing_subscriber::EnvFilter) honoring the rs-vc
@@ -605,6 +611,33 @@ mod tests {
         flushed.await.unwrap().expect("The export must succeed.");
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1, "The exporter must send one request to the endpoint.");
+    }
+
+    /// The OTLP exporter refuses a response body over the limit: the export
+    /// fails. An empty batch also sends a request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn otlp_exporter_refuses_a_response_body_over_the_limit() {
+        use opentelemetry_sdk::trace::SpanExporter as _;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = vec![b'x'; crate::otlp_http::MAX_OTLP_RESPONSE_BODY_BYTES + 1];
+        let large = ResponseTemplate::new(200).set_body_bytes(body);
+        Mock::given(method("POST")).respond_with(large).mount(&server).await;
+        let endpoint = format!("{}/v1/traces", server.uri());
+
+        // The batch span processor exports on its own thread, with no Tokio context.
+        let exported = std::thread::spawn(move || {
+            let exporter = otlp_exporter(&endpoint).expect("The exporter must build.");
+            crate::otlp_http::tests::poll_once(exporter.export(Vec::new()))
+        })
+        .join()
+        .unwrap();
+
+        let err = exported.expect_err("A body over the limit must fail the export.");
+        // The exporter prints the client error with `Debug`.
+        assert!(err.to_string().contains("TooLarge { limit: 65536 }"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]

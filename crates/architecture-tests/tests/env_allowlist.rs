@@ -141,11 +141,18 @@ const ECOSYSTEM_CONFIG_WINS: &[(&str, &str)] = &[
     ("PROJECT_ID", GCP_ADC),
     ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTLP endpoint; config-else-env (`tracing.rs:136` `or_else`)"),
     ("OTEL_TRACES_SAMPLER_ARG", "OTLP sampler; config-else-env (`tracing.rs:146` `None =>`)"),
+    ("OTEL_EXPORTER_OTLP_TIMEOUT", OTLP_TIMEOUT),
+    ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", OTLP_TIMEOUT),
     (
         "RUST_LOG",
         "tracing-subscriber filter; ecosystem default, env fills unset (`telemetry/src/init.rs`)",
     ),
 ];
+
+/// The reason for each OTLP timeout name in class 3.
+const OTLP_TIMEOUT: &str =
+    "OTLP request timeout with no rvc config field; `telemetry/src/otlp_http.rs` \
+     reads it as the default client of opentelemetry-otlp did";
 
 /// The constant gives the reason for each Google ADC name in class 3.
 const GCP_ADC: &str = "The `gcp` exporter reads Google ADC settings in `telemetry/src/gcp.rs`.";

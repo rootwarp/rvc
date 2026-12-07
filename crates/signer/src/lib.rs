@@ -438,6 +438,9 @@ impl From<SigningError> for SignerError {
             SigningError::InvalidRemoteSignature => {
                 SignerError::SigningFailed("remote signer returned invalid signature".to_string())
             }
+            e @ SigningError::RemoteResponseTooLarge { .. } => {
+                SignerError::SigningFailed(e.to_string())
+            }
             SigningError::UnsupportedSigningType(msg) => {
                 SignerError::SigningFailed(format!("unsupported remote signing type: {msg}"))
             }

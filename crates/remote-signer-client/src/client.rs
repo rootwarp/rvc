@@ -64,6 +64,16 @@ pub fn check_remote_signer_url(url: &str, mode: InsecureMode) -> Result<(), Sign
 /// 150,000 keys.
 pub const MAX_PUBLIC_KEYS_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// The largest sign response body that [`RemoteSigner`] reads. The largest
+/// valid body, `{"signature":"0x<192 hex digits>"}`, has 210 bytes. The limit
+/// leaves space for whitespace and for one more short field.
+pub const MAX_SIGN_RESPONSE_BODY_BYTES: usize = 1024;
+
+/// The largest error body that [`RemoteSigner`] reads. The body is only
+/// diagnostic text, and the signer crate keeps the first 200 bytes of the
+/// error message.
+pub const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
 /// List the keys of the Web3Signer at `config.url`
 /// (`GET /api/v1/eth2/publicKeys`).
 ///
@@ -118,6 +128,35 @@ async fn list_public_keys(
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| fail("body is not a JSON array of strings".into()))
+}
+
+/// Read the body of `response`, but stop at more than `limit` bytes.
+///
+/// A `Content-Length` over `limit` is refused before the read. A body with no
+/// length, or a false length, is refused when the bytes read go over `limit`.
+///
+/// # Errors
+///
+/// [`SigningError::RemoteResponseTooLarge`] when the body has more than
+/// `limit` bytes. [`SigningError::RemoteSignerError`] when the read fails.
+/// The message does not contain the URL.
+pub async fn read_body_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, SigningError> {
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(SigningError::RemoteResponseTooLarge { limit });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        SigningError::RemoteSignerError(format!("response body read failed: {}", e.without_url()))
+    })? {
+        if body.len() + chunk.len() > limit {
+            return Err(SigningError::RemoteResponseTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub struct RemoteSigner {
@@ -242,11 +281,11 @@ impl RemoteSigner {
             tracing::Span::current().record("http.status_code", status.as_u16());
 
             if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(classify_web3signer_http_error(status, &body, unsupported_duty));
+                return Err(read_error_body(response, status, unsupported_duty).await);
             }
 
-            let sign_response: SignResponse = response.json().await.map_err(|e| {
+            let body = read_body_capped(response, MAX_SIGN_RESPONSE_BODY_BYTES).await?;
+            let sign_response: SignResponse = serde_json::from_slice(&body).map_err(|e| {
                 SigningError::RemoteSignerError(format!("invalid response body: {e}"))
             })?;
 
@@ -280,6 +319,30 @@ impl RemoteSigner {
 #[derive(Deserialize)]
 struct SignResponse {
     signature: String,
+}
+
+/// Classify a non-success response. The status alone tells that the signer
+/// does not support the duty, thus a body over the limit does not hide it. A
+/// failed body read gives an empty body.
+async fn read_error_body(
+    response: reqwest::Response,
+    status: StatusCode,
+    unsupported_duty: Option<&'static str>,
+) -> SigningError {
+    match read_body_capped(response, MAX_ERROR_BODY_BYTES).await {
+        Ok(body) => classify_web3signer_http_error(
+            status,
+            &String::from_utf8_lossy(&body),
+            unsupported_duty,
+        ),
+        Err(too_large @ SigningError::RemoteResponseTooLarge { .. }) => {
+            match classify_web3signer_http_error(status, "", unsupported_duty) {
+                unsupported @ SigningError::UnsupportedDuty { .. } => unsupported,
+                _ => too_large,
+            }
+        }
+        Err(_) => classify_web3signer_http_error(status, "", unsupported_duty),
+    }
 }
 
 /// Classify a non-success Web3Signer HTTP status.

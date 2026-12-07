@@ -17,6 +17,8 @@ use opentelemetry_sdk::Resource;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
+use crate::otlp_http::{advertises_more_than, BodyReadError, MAX_OTLP_RESPONSE_BODY_BYTES};
+
 /// OTLP/HTTP traces endpoint of the Google Cloud Telemetry API.
 pub const GCP_TRACES_ENDPOINT: &str = "https://telemetry.googleapis.com/v1/traces";
 
@@ -25,6 +27,10 @@ const PROJECT_ENV_VARS: [&str; 3] = ["GCP_PROJECT", "PROJECT_ID", "GCP_PROJECT_I
 const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 /// The deadline for the ADC token request and the trace request together.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest metadata project ID body that is read. A project ID has at
+/// most 30 characters. The limit leaves space for the whitespace that the
+/// reader removes.
+const MAX_PROJECT_ID_BODY_BYTES: usize = 64;
 
 /// Sends each OTLP request on the Tokio runtime with the ADC auth headers.
 ///
@@ -60,7 +66,8 @@ impl HttpClient for GcpHttpClient {
             }
             let response = http.execute(request.try_into()?).await?;
             let status = response.status();
-            Ok(Response::builder().status(status).body(response.bytes().await?)?)
+            let body = read_body_capped(response, MAX_OTLP_RESPONSE_BODY_BYTES).await?;
+            Ok(Response::builder().status(status).body(body)?)
         };
         let task = self.runtime.spawn(async { tokio::time::timeout(EXPORT_TIMEOUT, send).await });
         let mut task = AbortOnDrop(task);
@@ -178,8 +185,27 @@ async fn metadata_project_id(host: &str) -> Option<String> {
         .ok()?
         .error_for_status()
         .ok()?;
-    let id = response.text().await.ok()?.trim().to_owned();
+    let body = read_body_capped(response, MAX_PROJECT_ID_BODY_BYTES).await.ok()?;
+    let id = String::from_utf8_lossy(&body).trim().to_owned();
     (!id.is_empty()).then_some(id)
+}
+
+/// Reads the body of `response`, but stops at more than `limit` bytes.
+async fn read_body_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Bytes, BodyReadError> {
+    if advertises_more_than(response.content_length(), limit) {
+        return Err(BodyReadError::TooLarge { limit });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(BodyReadError::TooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
 }
 
 #[cfg(test)]
@@ -313,6 +339,24 @@ pub(crate) mod tests {
         assert_eq!(metadata_project_id(&missing.address().to_string()).await, None);
     }
 
+    /// `metadata-p`, padded with whitespace to `len` bytes.
+    async fn padded_metadata_server(len: usize) -> MockServer {
+        metadata_server(&format!("metadata-p{}", " ".repeat(len - "metadata-p".len()))).await
+    }
+
+    #[tokio::test]
+    async fn metadata_project_id_is_none_for_a_body_over_the_limit() {
+        let server = padded_metadata_server(MAX_PROJECT_ID_BODY_BYTES + 1).await;
+        assert_eq!(metadata_project_id(&server.address().to_string()).await, None);
+    }
+
+    #[tokio::test]
+    async fn metadata_project_id_reads_a_body_at_the_limit() {
+        let server = padded_metadata_server(MAX_PROJECT_ID_BODY_BYTES).await;
+        let found = metadata_project_id(&server.address().to_string()).await;
+        assert_eq!(found.as_deref(), Some("metadata-p"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn metadata_project_id_stops_at_the_deadline() {
         let server = MockServer::start().await;
@@ -378,6 +422,60 @@ pub(crate) mod tests {
         let request = Request::post(server.uri()).body(Bytes::new()).unwrap();
         assert!(client.send_bytes(request).await.is_err(), "No headers must give an error.");
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    async fn trace_response_of(len: usize) -> Result<Response<Bytes>, HttpError> {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/traces"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'e'; len]))
+            .mount(&server)
+            .await;
+        let client = GcpHttpClient {
+            http: reqwest::Client::new(),
+            credentials: FakeCredentials::tokens(),
+            runtime: Handle::current(),
+        };
+        let request = Request::post(format!("{}/v1/traces", server.uri())).body(Bytes::new());
+        client.send_bytes(request.unwrap()).await
+    }
+
+    /// Reads the body of `response` from a raw server with a 2 s client
+    /// timeout. The server keeps the connection open, thus a read that waits
+    /// for more bytes ends in a timeout.
+    async fn capped_raw_read(response: Vec<u8>, limit: usize) -> Result<Bytes, BodyReadError> {
+        let addr = crate::otlp_http::tests::raw_http_server(response);
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+        let response = client.get(format!("http://{addr}")).send().await.expect("headers");
+        read_body_capped(response, limit).await
+    }
+
+    #[tokio::test]
+    async fn read_body_capped_refuses_an_advertised_length_over_the_limit_at_once() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n".to_vec();
+        let err = capped_raw_read(response, 64).await.expect_err("advertised length");
+        assert!(matches!(err, BodyReadError::TooLarge { limit: 64 }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn read_body_capped_stops_a_chunked_body_at_the_limit() {
+        let response = crate::otlp_http::tests::unended_chunked_response(65);
+        let err = capped_raw_read(response, 64).await.expect_err("chunked body");
+        assert!(matches!(err, BodyReadError::TooLarge { limit: 64 }), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gcp_client_refuses_a_response_body_over_the_limit() {
+        let err = trace_response_of(MAX_OTLP_RESPONSE_BODY_BYTES + 1)
+            .await
+            .expect_err("A body over the limit must give an error.");
+        let text = err.to_string();
+        assert!(text.contains(&format!("limit of {MAX_OTLP_RESPONSE_BODY_BYTES} bytes")), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gcp_client_returns_a_response_body_at_the_limit() {
+        let response = trace_response_of(MAX_OTLP_RESPONSE_BODY_BYTES).await.expect("at the limit");
+        assert_eq!(response.body().len(), MAX_OTLP_RESPONSE_BODY_BYTES);
     }
 
     /// Gives a client with `Stall` credentials. The count of `waiting` is 2 when no

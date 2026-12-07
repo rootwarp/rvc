@@ -28,6 +28,13 @@ pub enum SigningError {
     #[error("remote signer returned invalid signature")]
     InvalidRemoteSignature,
 
+    /// The remote signer sent a response body larger than `limit` bytes.
+    ///
+    /// The client stops the read at the limit. The request was sent, thus
+    /// the signer can have signed.
+    #[error("remote signer response body is larger than the limit of {limit} bytes")]
+    RemoteResponseTooLarge { limit: usize },
+
     /// The requested duty type cannot be encoded as a Web3Signer HTTP body
     /// (SEC-8). Never falls back to a bare `{signing_root}` body.
     #[error("unsupported remote signing type: {0}")]

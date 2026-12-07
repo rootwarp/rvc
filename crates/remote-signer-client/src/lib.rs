@@ -10,7 +10,8 @@ mod client;
 mod wire;
 
 pub use client::{
-    check_remote_signer_url, fetch_public_keys, RemoteSigner, MAX_PUBLIC_KEYS_BODY_BYTES,
+    check_remote_signer_url, fetch_public_keys, read_body_capped, RemoteSigner,
+    MAX_ERROR_BODY_BYTES, MAX_PUBLIC_KEYS_BODY_BYTES, MAX_SIGN_RESPONSE_BODY_BYTES,
     REMOTE_SIGNER_INSECURE_ENV_VAR,
 };
 pub use wire::{

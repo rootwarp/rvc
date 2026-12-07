@@ -16,6 +16,7 @@ pub mod format;
 pub mod gcp;
 pub mod health_probe;
 pub mod init;
+mod otlp_http;
 pub mod propagation;
 mod rolling;
 pub mod shutdown;

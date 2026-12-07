@@ -19,7 +19,8 @@ use eth_types::{
 };
 use remote_signer_client::{
     build_builder_request_auth_request, build_payload_attestation_request,
-    build_proposer_preferences_request, sign_request_to_json,
+    build_proposer_preferences_request, read_body_capped, sign_request_to_json,
+    MAX_PUBLIC_KEYS_BODY_BYTES,
 };
 use reqwest::StatusCode;
 use tracing::{error, warn};
@@ -286,8 +287,11 @@ async fn fetch_first_public_key(
     if !status.is_success() {
         return Err(http_status_error(status));
     }
+    let body = read_body_capped(response, MAX_PUBLIC_KEYS_BODY_BYTES)
+        .await
+        .map_err(|err| format!("publicKeys: {err}"))?;
     let keys: Vec<String> =
-        response.json().await.map_err(|_| "invalid publicKeys body".to_string())?;
+        serde_json::from_slice(&body).map_err(|_| "invalid publicKeys body".to_string())?;
     Ok(keys.into_iter().find(|key| !key.is_empty()))
 }
 
@@ -971,5 +975,40 @@ mod tests {
             "correct-genesis 200 is support; a mainnet-root 400 must not be treated as type missing"
         );
         assert!(!logs_contain("does not support sign type"));
+    }
+
+    /// A key list padded with JSON whitespace to `len` bytes.
+    async fn public_keys_body_of(len: usize) -> MockServer {
+        let keys = serde_json::to_string(&[loaded_pubkey_hex()]).expect("json");
+        let body = format!("{keys}{}", " ".repeat(len - keys.len()));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/eth2/publicKeys"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn test_fetch_first_public_key_refuses_a_body_larger_than_the_limit() {
+        let server = public_keys_body_of(MAX_PUBLIC_KEYS_BODY_BYTES + 1).await;
+        let client = reqwest::Client::new();
+
+        let err = fetch_first_public_key(&client, &server.uri())
+            .await
+            .expect_err("a body over the limit is refused");
+
+        assert!(err.contains(&format!("limit of {MAX_PUBLIC_KEYS_BODY_BYTES} bytes")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_first_public_key_accepts_a_body_at_the_limit() {
+        let server = public_keys_body_of(MAX_PUBLIC_KEYS_BODY_BYTES).await;
+        let client = reqwest::Client::new();
+
+        let key = fetch_first_public_key(&client, &server.uri()).await.expect("at the limit");
+
+        assert!(key.is_some());
     }
 }
