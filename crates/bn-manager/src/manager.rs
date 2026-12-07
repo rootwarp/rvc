@@ -4628,6 +4628,50 @@ const RECONNECT_PROBE_FIRST_RETRY: Duration = Duration::from_secs(1);
 
 const RECONNECT_PROBE_MAX_RETRY: Duration = Duration::from_secs(16);
 
+/// Why a reconnect probe of a node is due.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeCause {
+    /// A link loss holds the node out of duties until the probe.
+    LinkLoss,
+    /// A probe request: the node keeps serving.
+    Request,
+}
+
+/// The retry wait of the reconnect probes of one node. A backoff holds for
+/// one cause and one count of identity evidence records
+/// ([`LinkWatch::evidence_records`]). A new cause, or evidence from any
+/// path, starts a new backoff: the node is probed at the next tick.
+struct ProbeBackoff {
+    cause: ProbeCause,
+    evidence_records: u64,
+    retry: Duration,
+    not_before: tokio::time::Instant,
+}
+
+impl ProbeBackoff {
+    fn new(cause: ProbeCause, evidence_records: u64, now: tokio::time::Instant) -> Self {
+        Self { cause, evidence_records, retry: RECONNECT_PROBE_FIRST_RETRY, not_before: now }
+    }
+
+    /// `true` when a probe for `cause` can run at `now`.
+    fn ready(
+        &mut self,
+        cause: ProbeCause,
+        evidence_records: u64,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if self.cause != cause || self.evidence_records != evidence_records {
+            *self = Self::new(cause, evidence_records, now);
+        }
+        self.not_before <= now
+    }
+
+    fn unanswered(&mut self, now: tokio::time::Instant) {
+        self.not_before = now + self.retry;
+        self.retry = (self.retry * 2).min(RECONNECT_PROBE_MAX_RETRY);
+    }
+}
+
 #[derive(Clone)]
 struct AdmissionWatch {
     clients: Vec<BeaconClient>,
@@ -4741,18 +4785,32 @@ impl AdmissionWatch {
     /// a probe gives evidence. A node with only a probe request (its event
     /// stream ended) keeps serving. A match lets the node serve again, and a
     /// mismatch revokes it. A probe with no evidence runs again after a
-    /// backoff, and it does not count as a re-check pass.
+    /// backoff, and it does not count as a re-check pass. A link loss and a
+    /// probe request back off separately, and identity evidence from any
+    /// path ends the backoff: a new cause, or a new link loss or request
+    /// after evidence, is probed at the next tick.
     async fn probe_reconnects_until(&self, deadline: tokio::time::Instant) {
         let nodes = self.clients.len();
-        let mut retry = vec![RECONNECT_PROBE_FIRST_RETRY; nodes];
-        let mut not_before = vec![tokio::time::Instant::now(); nodes];
+        let start = tokio::time::Instant::now();
+        let mut backoff: Vec<ProbeBackoff> = (0..nodes)
+            .map(|index| {
+                ProbeBackoff::new(ProbeCause::Request, self.link.evidence_records(index), start)
+            })
+            .collect();
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return;
             }
             let due: Vec<usize> = (0..nodes)
-                .filter(|&index| self.link.probe_due(index) && not_before[index] <= now)
+                .filter(|&index| {
+                    self.link.probe_due(index)
+                        && backoff[index].ready(
+                            self.probe_cause(index),
+                            self.link.evidence_records(index),
+                            now,
+                        )
+                })
                 .collect();
             if !due.is_empty() {
                 let identity = self.chain_identity.read().await.clone();
@@ -4768,13 +4826,9 @@ impl AdmissionWatch {
                         return;
                     }
                 }
-                for &index in &due {
-                    if !self.link.probe_due(index) {
-                        retry[index] = RECONNECT_PROBE_FIRST_RETRY;
-                    } else {
-                        not_before[index] = tokio::time::Instant::now() + retry[index];
-                        retry[index] = (retry[index] * 2).min(RECONNECT_PROBE_MAX_RETRY);
-                    }
+                let now = tokio::time::Instant::now();
+                for &index in due.iter().filter(|&&index| self.link.probe_due(index)) {
+                    backoff[index].unanswered(now);
                 }
                 #[cfg(test)]
                 self.prober_counts.rounds.fetch_add(1, Ordering::SeqCst);
@@ -4786,6 +4840,14 @@ impl AdmissionWatch {
             }
             let tick = tokio::time::Instant::now() + RECONNECT_PROBE_TICK;
             tokio::time::sleep_until(tick.min(deadline)).await;
+        }
+    }
+
+    fn probe_cause(&self, index: usize) -> ProbeCause {
+        if self.link.verified(index) {
+            ProbeCause::Request
+        } else {
+            ProbeCause::LinkLoss
         }
     }
 
@@ -15082,6 +15144,105 @@ mod tests {
             "no probe before the backoff"
         );
         assert_eq!(advance_prober(&manager, RECONNECT_PROBE_TICK).await, 2, "a probe after it");
+    }
+
+    /// Runs the due probe of node 0, whose spec read has no evidence, until
+    /// its backoff is at [`RECONNECT_PROBE_MAX_RETRY`]. The next probe of
+    /// the node waits 16 s.
+    async fn back_off_to_the_max(manager: &BnManager, server: &wiremock::MockServer) {
+        busy(mount_unavailable_spec(server)).await;
+        let mut after = RECONNECT_PROBE_TICK;
+        let mut retry = RECONNECT_PROBE_FIRST_RETRY;
+        for round in 1..=5 {
+            assert_eq!(advance_prober(manager, after).await, round, "a probe after the backoff");
+            after = retry;
+            retry = (retry * 2).min(RECONNECT_PROBE_MAX_RETRY);
+        }
+        assert_eq!(after, RECONNECT_PROBE_MAX_RETRY);
+    }
+
+    /// Backs off a probe request of node 0 to [`RECONNECT_PROBE_MAX_RETRY`].
+    /// The node keeps serving.
+    async fn back_off_a_probe_request_to_the_max(
+        manager: &BnManager,
+        server: &wiremock::MockServer,
+    ) {
+        manager.link.request_probe(0);
+        back_off_to_the_max(manager, server).await;
+        assert!(busy(header_reaches_node(manager, server)).await, "a request keeps it serving");
+    }
+
+    /// A link loss after the backoff of a probe request is a new cause: the
+    /// node is probed one tick later and serves again on a match. It does
+    /// not stay out of duties for the 16 s of the request backoff (#1327).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_link_loss_after_a_probe_request_backoff_is_probed_one_tick_later() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        back_off_a_probe_request_to_the_max(&manager, &server).await;
+        busy(swap_identity(&server, "12000", "0xabc", "0x00000000")).await;
+
+        manager.clients[0].note_link_lost();
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "held out before the probe");
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            6,
+            "a probe one tick after the link loss"
+        );
+        assert!(busy(header_reaches_node(&manager, &server)).await, "a match restores duties");
+    }
+
+    /// The link-loss probe of that node starts its own backoff at
+    /// [`RECONNECT_PROBE_FIRST_RETRY`], not at the request backoff.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_link_loss_after_a_probe_request_backoff_starts_its_own_backoff() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        back_off_a_probe_request_to_the_max(&manager, &server).await;
+
+        manager.clients[0].note_link_lost();
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            6,
+            "a probe one tick after the link loss"
+        );
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "no evidence keeps it out");
+        let before_backoff = RECONNECT_PROBE_FIRST_RETRY - RECONNECT_PROBE_TICK;
+        assert_eq!(
+            advance_prober(&manager, before_backoff).await,
+            6,
+            "no probe before the first retry"
+        );
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            7,
+            "a probe at the first retry"
+        );
+    }
+
+    /// Identity evidence from outside the prober, here
+    /// `admit_skipped_beacon`, ends the backoff of the node. A link loss
+    /// after that evidence is probed one tick later, not after the 16 s of
+    /// the earlier link-loss backoff (#1327).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn evidence_from_outside_the_prober_resets_the_probe_backoff() {
+        let server = busy(wiremock::MockServer::start()).await;
+        let (manager, _monitor, _shutdown) = monitored(&server).await;
+        manager.clients[0].note_link_lost();
+        back_off_to_the_max(&manager, &server).await;
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "no evidence keeps it out");
+
+        busy(swap_identity(&server, "12000", "0xabc", "0x00000000")).await;
+        busy(manager.admit_skipped_beacon(0)).await.expect("matching identity");
+        assert!(busy(header_reaches_node(&manager, &server)).await, "the admission is evidence");
+        manager.clients[0].note_link_lost();
+        assert!(!busy(header_reaches_node(&manager, &server)).await, "held out before the probe");
+        assert_eq!(
+            advance_prober(&manager, RECONNECT_PROBE_TICK).await,
+            6,
+            "a probe one tick after the new link loss"
+        );
+        assert!(busy(header_reaches_node(&manager, &server)).await, "a match restores duties");
     }
 
     /// A node admitted later by `admit_skipped_beacon` gets identity evidence

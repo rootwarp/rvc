@@ -582,6 +582,7 @@ pub(crate) struct LinkMark {
 struct LinkMarkCell {
     losses: AtomicU64,
     requests: AtomicU64,
+    records: AtomicU64,
 }
 
 impl LinkWatch {
@@ -593,6 +594,7 @@ impl LinkWatch {
                 .map(|client| LinkMarkCell {
                     losses: AtomicU64::new(client.link_losses()),
                     requests: AtomicU64::new(0),
+                    records: AtomicU64::new(0),
                 })
                 .collect(),
         );
@@ -644,7 +646,15 @@ impl LinkWatch {
         if let Some(at) = self.evidence_at.get(index) {
             at.losses.fetch_max(mark.losses, Ordering::AcqRel);
             at.requests.fetch_max(mark.requests, Ordering::AcqRel);
+            at.records.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// The number of [`Self::record_evidence`] calls for the node. Each path
+    /// that reads identity evidence records it, so a change shows evidence
+    /// from any path.
+    pub(crate) fn evidence_records(&self, index: usize) -> u64 {
+        self.evidence_at.get(index).map_or(0, |at| at.records.load(Ordering::Acquire))
     }
 }
 
