@@ -42,6 +42,8 @@ rand = { workspace = true }
 ignored = ["ethereum_serde_utils"]
 
 [dev-dependencies]
+# The rvc binary links axum, which turns on `raw_value`; the BN tests parse JSON the same way.
+serde_json = { workspace = true, features = ["raw_value"] }
 crypto = { workspace = true }
 metrics = { workspace = true }
 eth-types = { workspace = true, features = ["test-fixtures"] }

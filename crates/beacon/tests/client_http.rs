@@ -1517,6 +1517,47 @@ async fn test_get_config_spec_api_error() {
     }
 }
 
+/// RUSTSEC-2026-0650 payload: `layers` nested copies of the private RawValue token.
+fn nested_raw_value_token(layers: usize) -> String {
+    let mut nested = "1".to_string();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    nested
+}
+
+/// `serde_json::Value` in the spec map must not re-parse a nested RawValue token.
+/// serde_json before 1.0.157 accepts two layers and overflows the stack at 400.
+#[tokio::test]
+async fn test_get_config_spec_rejects_nested_raw_value_token() {
+    for layers in [2, 400] {
+        let mock_server = MockServer::start().await;
+        let body =
+            format!(r#"{{"data":{{"SECONDS_PER_SLOT":{}}}}}"#, nested_raw_value_token(layers));
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/config/spec"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&mock_server)
+            .await;
+        let client =
+            BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
+                .unwrap();
+
+        match client.get_config_spec().await {
+            Err(BeaconError::ParseError(message)) => {
+                assert!(message.contains("unsupported nesting of RawValue"), "{message}");
+            }
+            other => panic!(
+                "{layers} layers: expected a nested RawValue error, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_get_genesis_success() {
     let mock_server = MockServer::start().await;
