@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Tests for scripts/check-state-transition-deps.sh.
+# Run: bash scripts/tests/check-state-transition-deps.test.sh
+# Each case is a throwaway workspace of path-only crates (offline). One case runs the real repo.
+# Works on bash 3.2.
+#
+# STATE_TRANSITION_DEPS_SKIP_REAL=1 skips the real workspace. Pytest sets it, because that
+# job has no host-target cache for `cargo tree --target all`. The CI check step does not
+# set it and does not set CARGO_NET_OFFLINE.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+script="$here/../check-state-transition-deps.sh"
+repo=$(cd "$here/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# crate <ws> <name> [Cargo.toml tail...]: adds a library crate. Each tail argument is one line.
+crate() {
+  local ws=$1 name=$2
+  shift 2
+  mkdir -p "$ws/$name/src"
+  : > "$ws/$name/src/lib.rs"
+  {
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$name"
+    for line in "$@"; do printf '%s\n' "$line"; done
+  } > "$ws/$name/Cargo.toml"
+}
+
+# workspace <name> <member...>: writes the root manifest and an offline lockfile.
+workspace() {
+  local ws="$tmp/$1"
+  shift
+  local members=""
+  for m in "$@"; do members="$members\"$m\", "; done
+  printf '[workspace]\nresolver = "2"\nmembers = [%s]\n' "$members" > "$ws/Cargo.toml"
+  cargo generate-lockfile --offline --quiet --manifest-path "$ws/Cargo.toml"
+  echo "$ws/Cargo.toml"
+}
+
+passed=0 failed=0
+
+# check <expect: pass|fail> <description> <script> <manifest> [grep pattern the output must contain]
+check() {
+  local expect=$1 desc=$2 script=$3 manifest=$4 want=${5:-} rc=0 out
+  out=$(bash "$script" "$manifest" 2>&1) || rc=$?
+  local ok=0
+  if { [[ $expect == pass ]] && ((rc == 0)); } || { [[ $expect == fail ]] && ((rc != 0)); }; then ok=1; fi
+  if ((ok)) && [[ -n $want ]] && ! grep -qF -- "$want" <<<"$out"; then ok=0; fi
+  if ((ok)); then
+    passed=$((passed + 1)); echo "ok   - $desc"
+  else
+    failed=$((failed + 1)); echo "FAIL - $desc (exit $rc)"; printf '%s\n' "$out" | sed 's/^/       /'
+  fi
+}
+
+ws="$tmp/ok"
+crate "$ws" state-transition '[dependencies]' 'other = { path = "../other" }'
+crate "$ws" other
+crate "$ws" blst
+check pass "no blst in the graph" "$script" "$(workspace ok state-transition other blst)" "deps OK"
+
+ws="$tmp/direct"
+crate "$ws" state-transition '[dependencies]' 'blst = { path = "../blst" }'
+crate "$ws" blst
+check fail "direct blst dependency" "$script" "$(workspace direct state-transition blst)" "blst v0.1.0"
+
+ws="$tmp/transitive"
+crate "$ws" state-transition '[dependencies]' 'crypto-bls = { path = "../crypto-bls" }'
+crate "$ws" crypto-bls '[dependencies]' 'blst = { path = "../blst" }'
+crate "$ws" blst
+check fail "blst through another crate" "$script" \
+  "$(workspace transitive state-transition crypto-bls blst)" "blst is a dependency"
+
+ws="$tmp/dev"
+crate "$ws" state-transition '[dev-dependencies]' 'blst = { path = "../blst" }'
+crate "$ws" blst
+check fail "a blst dev-dependency counts too" "$script" "$(workspace dev state-transition blst)" \
+  "blst is a dependency"
+
+ws="$tmp/build"
+crate "$ws" state-transition '[build-dependencies]' 'blst = { path = "../blst" }'
+crate "$ws" blst
+check fail "a blst build-dependency counts too" "$script" "$(workspace build state-transition blst)" \
+  "blst is a dependency"
+
+ws="$tmp/target"
+crate "$ws" state-transition "[target.'cfg(target_os = \"fuchsia\")'.dependencies]" \
+  'blst = { path = "../blst" }'
+crate "$ws" blst
+check fail "blst on another target platform" "$script" "$(workspace target state-transition blst)" \
+  "blst is a dependency"
+
+ws="$tmp/feature"
+crate "$ws" state-transition '[dependencies]' 'blst = { path = "../blst", optional = true }' \
+  '[features]' 'bls = ["dep:blst"]'
+crate "$ws" blst
+check fail "blst behind an optional feature" "$script" "$(workspace feature state-transition blst)" \
+  "blst is a dependency"
+
+ws="$tmp/lookalike"
+crate "$ws" state-transition '[dependencies]' 'blst-like = { path = "../blst-like" }'
+crate "$ws" blst-like
+check pass "a crate whose name only starts with blst" "$script" \
+  "$(workspace lookalike state-transition blst-like)"
+
+ws="$tmp/missing"
+crate "$ws" other
+check fail "no state-transition package (the check would be vacuous)" "$script" \
+  "$(workspace missing other)" "want exactly one state-transition"
+
+if [[ -z ${STATE_TRANSITION_DEPS_SKIP_REAL:-} ]]; then
+  check pass "real workspace" "$script" "$repo/Cargo.toml" "no blst"
+fi
+
+echo "# $passed passed, $failed failed"
+((failed == 0))

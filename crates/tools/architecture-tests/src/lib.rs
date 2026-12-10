@@ -414,6 +414,17 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "ethswarm-proto",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "ethswarm-proto", "ethswarm protobuf"),
     ),
+    // Pure Gloas state transition. One edge, to consensus-types. No I/O and no blst.
+    (
+        "state-transition",
+        class(
+            Layer::Base,
+            Group::Bn,
+            Product::BeaconNode,
+            "state-transition",
+            "Gloas state transition",
+        ),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -901,6 +912,19 @@ mod unit_tests {
     }
 
     #[test]
+    fn state_transition_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("state-transition").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "state-transition must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
     fn engine_api_manifest_uses_workspace_lints_and_version() {
         let path = workspace_root().join("crates/bn/engine-api/Cargo.toml");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -918,6 +942,28 @@ mod unit_tests {
         assert!(
             lines.contains(&"regex = { workspace = true }"),
             "engine-api must use the workspace regex dependency"
+        );
+    }
+
+    #[test]
+    fn state_transition_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/state-transition/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "state-transition must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "state-transition must opt in to workspace lints");
+        assert!(
+            text.contains("consensus-types = { workspace = true }"),
+            "state-transition must take consensus-types from the workspace"
+        );
+        assert!(
+            text.contains("ethereum_hashing = { workspace = true }"),
+            "state-transition must take ethereum_hashing from the workspace"
         );
     }
 

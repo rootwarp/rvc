@@ -226,6 +226,12 @@ jobs:
       - name: Only spec-tests may enable crypto-bls/test-vectors
         run: bash scripts/check-bls-features.sh
 
+      # state-transition is the pure core. blst stays out of its graph.
+      # The bash test then checks this workspace with cargo tree --target all.
+      # Do not set CARGO_NET_OFFLINE. A host-target cache does not hold every target.
+      - name: state-transition links no blst
+        run: bash scripts/tests/check-state-transition-deps.test.sh && bash scripts/check-state-transition-deps.sh
+
       # Under --all-features the verify gate compiles. This step is the failure mode.
       - name: crypto-bls feature gate (aggregate only, trybuild)
         run: cargo test -p crypto-bls --no-default-features --features aggregate --test compile_fail --locked
@@ -705,6 +711,8 @@ jobs:
           shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-area-result.sh
           shellcheck scripts/check-kzg-loaders.sh
           shellcheck scripts/tests/check-kzg-loaders.test.sh
+          shellcheck scripts/check-state-transition-deps.sh
+          shellcheck scripts/tests/check-state-transition-deps.test.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 

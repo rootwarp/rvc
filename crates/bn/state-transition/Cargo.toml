@@ -1,0 +1,36 @@
+[package]
+name = "state-transition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "The pure Gloas state transition: slot processing, shuffling and the committee, proposer, PTC and sync-committee selection. No I/O and no blst."
+
+[lints]
+workspace = true
+
+[features]
+# Dev-only: the test inputs of `testing` (states, requests, bids, signature backends without BLS)
+# for the tests of other crates. `ContractBackend` accepts each set without a BLS check, so only a
+# dev-dependency may enable it (scripts/check-stf-testing.sh).
+testing = []
+
+[dependencies]
+consensus-types = { workspace = true }
+# sha256 of the spec (`hash`). The workspace pin is 0.8.0, the eth-swarm crate pin.
+ethereum_hashing = { workspace = true }
+# The trait (`TreeHash`), tree and bitfield types of the consensus-types containers.
+ethereum_ssz.workspace = true
+ssz_types.workspace = true
+tree_hash.workspace = true
+milhouse.workspace = true
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ignored = ["ethereum_ssz"]

@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 39 crates (3 binaries + 36 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 40 crates (3 binaries + 37 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -51,6 +51,7 @@ graph TD
     RVC_TIMING["timing<br/><i>slot clock</i>"]
     RVC_VALIDATOR_STORE["validator-store<br/><i>validator config</i>"]
     RVC_WEB3SIGNER_WIRE["web3signer-wire<br/><i>remote sign wire</i>"]
+    STATE_TRANSITION["state-transition<br/><i>Gloas state transition</i>"]
 
     BEACON --> RVC_ETH_TYPES
     BEACON --> RVC_GLOAS
@@ -164,6 +165,7 @@ graph TD
     RVC_VALIDATOR_STORE --> RVC_ETH_TYPES
     RVC_VALIDATOR_STORE --> RVC_OBSERVABILITY
     RVC_WEB3SIGNER_WIRE --> RVC_ETH_TYPES
+    STATE_TRANSITION --> CONSENSUS_TYPES
 
     style BEACON fill:#20c997,color:#fff
     style CONSENSUS_TYPES fill:#51cf66,color:#fff
@@ -204,6 +206,7 @@ graph TD
     style RVC_TIMING fill:#51cf66,color:#fff
     style RVC_VALIDATOR_STORE fill:#20c997,color:#fff
     style RVC_WEB3SIGNER_WIRE fill:#51cf66,color:#fff
+    style STATE_TRANSITION fill:#51cf66,color:#fff
 ```
 
 **Layer colors:**
