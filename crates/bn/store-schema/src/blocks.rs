@@ -1,0 +1,263 @@
+//! Imported blocks: `blocks` keyed by `slot ‖ root` and `block_index` from root to slot,
+//! always written in one transaction; and the one parent walk every reader of them uses
+//! ([`walk`]: cl-store's finalized ranges and by-slot reads, cl-chain's head ranges).
+
+use std::{borrow::Cow, ops::ControlFlow};
+
+use consensus_types::{forked::SignedBeaconBlock, EthSpec, ForkSchedule};
+use libmdbx::WriteFlags;
+
+use crate::{
+    keys::{decode_slot_root_key, slot_root_key, Root},
+    tables::{BLOCKS, BLOCK_INDEX},
+    txn::{ReadTxn, RwTxn},
+    Error, Result,
+};
+
+/// `SignedBeaconBlock` SSZ in every fork: the 4-byte offset of `message`, always 100 (the
+/// 96-byte signature is its only other field), then the message's `slot` (`u64` LE),
+/// `proposer_index` (8) and `parent_root` (32).
+const MESSAGE_OFFSET: u32 = 100;
+const SLOT_AT: usize = MESSAGE_OFFSET as usize;
+const PARENT_ROOT_AT: usize = SLOT_AT + 16;
+
+/// The slot and parent root of a block's SSZ; `None` for bytes without that layout.
+fn slot_and_parent(ssz: &[u8]) -> Option<(u64, Root)> {
+    let offset = ssz.get(..4)?.try_into().ok().map(u32::from_le_bytes)?;
+    let slot = ssz.get(SLOT_AT..SLOT_AT + 8)?.try_into().ok()?;
+    let parent = ssz.get(PARENT_ROOT_AT..PARENT_ROOT_AT + 32)?.try_into().ok()?;
+    (offset == MESSAGE_OFFSET).then(|| (u64::from_le_bytes(slot), parent))
+}
+
+/// A block as a read transaction holds it.
+pub struct Stored<'t> {
+    pub slot: u64,
+    pub parent: Root,
+    /// The `SignedBeaconBlock` SSZ, as stored.
+    pub ssz: Cow<'t, [u8]>,
+}
+
+/// The block at `root`: its slot (`block_index`), SSZ (`blocks`) and parent root; `None` if it
+/// has no index row. An index row without its block, or a block whose SSZ is not of that slot,
+/// is [`Error::Corrupt`].
+pub fn stored<'t, T: ReadTxn>(txn: &'t T, root: &Root) -> Result<Option<Stored<'t>>> {
+    let index = txn.open_table(Some(BLOCK_INDEX))?;
+    let Some(slot) = txn.get::<[u8; 8]>(&index, root)? else {
+        return Ok(None);
+    };
+    let slot = u64::from_be_bytes(slot);
+    let blocks = txn.open_table(Some(BLOCKS))?;
+    let corrupt = Error::Corrupt { table: BLOCKS };
+    let ssz = txn.get::<Cow<'t, [u8]>>(&blocks, &slot_root_key(slot, root))?.ok_or(corrupt)?;
+    match slot_and_parent(&ssz) {
+        Some((own, parent)) if own == slot => Ok(Some(Stored { slot, parent, ssz })),
+        _ => Err(Error::Corrupt { table: BLOCKS }),
+    }
+}
+
+/// Walks the parents down from `from` in `txn`, newest first: `visit` sees each stored block
+/// `(slot, root, ssz)` until it breaks or fails, a block is below `low`, or a parent is not
+/// stored. Each parent's slot must be below its child's, else [`Error::Corrupt`].
+///
+/// # Errors
+///
+/// The env's, as `E`, or `visit`'s.
+pub fn walk<T: ReadTxn, E: From<Error>>(
+    txn: &T,
+    from: Root,
+    low: u64,
+    mut visit: impl FnMut(u64, Root, &[u8]) -> std::result::Result<ControlFlow<()>, E>,
+) -> std::result::Result<(), E> {
+    let mut next = Some(from);
+    let mut above = None;
+    while let Some(root) = next.take() {
+        let Some(block) = stored(txn, &root)? else {
+            break;
+        };
+        if above.is_some_and(|above| block.slot >= above) {
+            return Err(Error::Corrupt { table: BLOCKS }.into());
+        }
+        if block.slot < low || visit(block.slot, root, &block.ssz)?.is_break() {
+            break;
+        }
+        above = Some(block.slot);
+        next = (block.slot > 0).then_some(block.parent);
+    }
+    Ok(())
+}
+
+/// Stores a signed block from its SSZ in `txn` and returns its `(slot, root)`.
+///
+/// The block is decoded with the fork of its own slot ([`SignedBeaconBlock::from_ssz_bytes_by_slot`]);
+/// bytes that do not decode are [`Error::Block`] and write nothing. The key is the block's slot
+/// and `hash_tree_root(block.message)`, both taken from the bytes: no caller names them. Writes
+/// `blocks[slot ‖ root] = ssz` and `block_index[root] = slot BE`.
+pub fn put<E: EthSpec>(
+    txn: &RwTxn<'_>,
+    schedule: &ForkSchedule,
+    ssz: &[u8],
+) -> Result<(u64, Root)> {
+    let block =
+        SignedBeaconBlock::<E>::from_ssz_bytes_by_slot(ssz, schedule).map_err(Error::Block)?;
+    let (slot, root) = (block.slot(), block.message_root().0);
+    let blocks = txn.open_table(Some(BLOCKS))?;
+    txn.put(&blocks, slot_root_key(slot, &root), ssz, WriteFlags::UPSERT)?;
+    let index = txn.open_table(Some(BLOCK_INDEX))?;
+    txn.put(&index, root, slot.to_be_bytes(), WriteFlags::UPSERT)?;
+    Ok((slot, root))
+}
+
+/// Fills `block_index` from the keys of every `blocks` row: the upgrade to schema 2, in the
+/// transaction that creates the table. No `blocks` row is read beyond its key or rewritten.
+pub(crate) fn fill_index(txn: &RwTxn<'_>) -> Result<()> {
+    let blocks = txn.open_table(Some(BLOCKS))?;
+    let index = txn.open_table(Some(BLOCK_INDEX))?;
+    for row in txn.cursor(&blocks)?.iter::<Vec<u8>, ()>() {
+        let (key, ()) = row?;
+        let (slot, root) = decode_slot_root_key(&key).ok_or(Error::Corrupt { table: BLOCKS })?;
+        txn.put(&index, root, slot.to_be_bytes(), WriteFlags::UPSERT)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        env::{self, WriterEnv, WriterOptions, MIN_MAX_SIZE},
+        keys::decode_slot_root_key,
+        testkit::{fulu_block, fulu_block_ssz, message_root, schedule, E},
+    };
+    use consensus_types::ForkSchedule;
+    use network_config::ScheduledFork;
+    use proptest::prelude::*;
+    use ssz::Encode;
+    use std::collections::{BTreeMap, BTreeSet};
+    use tree_hash::TreeHash;
+
+    fn writer() -> (tempfile::TempDir, WriterEnv) {
+        let dir = tempfile::tempdir().unwrap();
+        let writer =
+            env::open_writer(dir.path(), WriterOptions { max_size: MIN_MAX_SIZE }).unwrap();
+        (dir, writer)
+    }
+
+    fn rows(writer: &WriterEnv, table: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let txn = writer.env().begin_ro_txn().unwrap();
+        let handle = txn.open_table(Some(table)).unwrap();
+        txn.cursor(&handle).unwrap().iter::<Vec<u8>, Vec<u8>>().map(Result::unwrap).collect()
+    }
+
+    /// `blocks` as `(slot, root) → ssz`, `block_index` as `root → slot`.
+    #[allow(clippy::type_complexity)]
+    fn tables(writer: &WriterEnv) -> (BTreeMap<(u64, Root), Vec<u8>>, BTreeMap<Root, u64>) {
+        let blocks = rows(writer, BLOCKS)
+            .into_iter()
+            .map(|(k, v)| (decode_slot_root_key(&k).unwrap(), v))
+            .collect();
+        let index = rows(writer, BLOCK_INDEX)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    Root::try_from(k.as_slice()).unwrap(),
+                    u64::from_be_bytes(v.as_slice().try_into().unwrap()),
+                )
+            })
+            .collect();
+        (blocks, index)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+        /// C3: `block_index` is written in the same txn as `blocks` and always agrees with it:
+        /// one index row per block, root → slot BE, and nothing from a txn that did not commit.
+        #[test]
+        fn index_matches_blocks(
+            puts in prop::collection::vec((0u64..64, any::<u64>(), any::<bool>()), 1..16),
+            commit_every in 1usize..5,
+        ) {
+            let (_dir, writer) = writer();
+            let schedule = schedule();
+            let mut want = BTreeMap::new();
+            let mut parent = [0; 32];
+            let mut txn = Some(writer.begin_rw_txn().unwrap());
+            let mut pending = BTreeMap::new();
+            for (i, (slot, salt, aborted)) in puts.iter().enumerate() {
+                let (ssz, root) = fulu_block_ssz(*slot, parent, *salt);
+                let open = txn.get_or_insert_with(|| writer.begin_rw_txn().unwrap());
+                prop_assert_eq!(put::<E>(open, &schedule, &ssz).unwrap(), (*slot, root));
+                // The same block again is the same two rows.
+                prop_assert_eq!(put::<E>(open, &schedule, &ssz).unwrap(), (*slot, root));
+                pending.insert((*slot, root), ssz);
+                parent = root;
+                if (i + 1) % commit_every == 0 || i + 1 == puts.len() {
+                    let open = txn.take().unwrap();
+                    if *aborted {
+                        drop(open);
+                    } else {
+                        // Raw: blocks with no stamp, which `txn::commit` refuses
+                        // (`Error::CarryBeforeFirstStamp`). Only the two tables are under test.
+                        open.into_raw().commit().unwrap();
+                        want.append(&mut pending);
+                    }
+                    pending.clear();
+                }
+            }
+            let (blocks, index) = tables(&writer);
+            prop_assert_eq!(&blocks, &want);
+            let want_index: BTreeMap<Root, u64> =
+                want.keys().map(|(slot, root)| (*root, *slot)).collect();
+            prop_assert_eq!(index, want_index);
+        }
+    }
+
+    /// V3: the key is the block's own slot and `hash_tree_root(block.message)`, computed from
+    /// the SSZ (the API takes nothing else); bytes that do not decode as a block of their
+    /// slot's fork write nothing.
+    #[test]
+    fn key_is_computed_root() {
+        // kat_exempt: the key is the message root of a block built in the test, not a spec container root
+        let (_dir, writer) = writer();
+        let block = fulu_block(12, [1; 32], 3);
+        let ssz = block.as_ssz_bytes();
+        let root = message_root(&block);
+        assert_ne!(root, block.tree_hash_root().0, "not the signed container's root");
+
+        let txn = writer.begin_rw_txn().unwrap();
+        assert_eq!(put::<E>(&txn, &schedule(), &ssz).unwrap(), (12, root));
+        // The same message at another slot is another block, under its own root.
+        let mut moved = block.clone();
+        moved.message.slot = 13;
+        let moved_root = message_root(&moved);
+        assert_ne!(moved_root, root);
+        assert_eq!(put::<E>(&txn, &schedule(), &moved.as_ssz_bytes()).unwrap(), (13, moved_root));
+        // Not a block; a block before Fulu (Fulu at epoch 10 here, slot 12 is epoch 1).
+        let late_fulu = ForkSchedule::new(
+            ScheduledFork { version: [6, 0, 0, 1], epoch: 10 },
+            ScheduledFork { version: [7, 0, 0, 1], epoch: 20 },
+        )
+        .unwrap();
+        for (bytes, schedule) in [
+            (&ssz[..ssz.len() - 1], schedule()),
+            (&[0u8; 7][..], schedule()),
+            (&ssz[..], late_fulu),
+        ] {
+            let err = put::<E>(&txn, &schedule, bytes).unwrap_err();
+            assert!(matches!(err, Error::Block(_)), "{err:?}");
+        }
+        // Raw: blocks with no stamp, which `txn::commit` refuses (`Error::CarryBeforeFirstStamp`).
+        txn.into_raw().commit().unwrap();
+
+        let (blocks, index) = tables(&writer);
+        assert_eq!(
+            blocks,
+            BTreeMap::from([((12, root), ssz), ((13, moved_root), moved.as_ssz_bytes())])
+        );
+        assert_eq!(index, BTreeMap::from([(root, 12), (moved_root, 13)]));
+        assert_eq!(
+            blocks.keys().map(|k| k.1).collect::<BTreeSet<_>>(),
+            index.keys().copied().collect()
+        );
+    }
+}

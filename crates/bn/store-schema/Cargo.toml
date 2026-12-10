@@ -1,0 +1,41 @@
+[package]
+name = "store-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The MDBX env cl-chain writes: options, tables, keys and the schema version (ADR-008)."
+
+[lints]
+workspace = true
+
+[features]
+# Seam for tests only: `WriterEnv::raw_env`, the env itself, so a test can write a store no
+# writer path may (rows committed raw, with no stamp), plus `txn::seed_unstamped` and
+# `env::test_writer` for a reader crate's tests. Only dev-dependencies enable it (this crate's
+# own, below, cl-chain's and cl-store's), so a normal build of a service leaves it off.
+test-hooks = []
+
+# Normal dependencies are libmdbx and thiserror only (consensus-types is also allowed):
+# scripts/check-store-schema-deps.sh fails on anything else.
+[dependencies]
+# Decodes a block by its slot's fork and computes its root (`blocks::put`).
+consensus-types = { workspace = true }
+# MPL-2.0, unmodified. Builds the native mdbx-sys 12.13.2. Exact pin: bumps need a dependency review.
+libmdbx.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# test-hooks: tests/env.rs writes raw stores through `WriterEnv::raw_env`.
+store-schema = { path = ".", features = ["test-hooks"] }
+# Same crate libmdbx links; tests read env flags and options straight from the C API.
+mdbx-sys.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+# Test blocks (tests/common), built and encoded in code: no spec vectors.
+alloy-primitives.workspace = true
+ethereum_ssz.workspace = true
+network-config = { workspace = true }
+ssz_types.workspace = true
+tree_hash.workspace = true

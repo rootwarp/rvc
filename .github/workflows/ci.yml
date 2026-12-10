@@ -241,6 +241,11 @@ jobs:
       - name: crypto-kzg uses only its pinned setup loader
         run: bash scripts/tests/check-kzg-loaders.test.sh && bash scripts/check-kzg-loaders.sh
 
+      # The bash test uses fixture workspaces. The script then checks this workspace.
+      # Do not set CARGO_NET_OFFLINE. cargo tree --target all needs every target.
+      - name: store-schema depends only on consensus-types, libmdbx and thiserror
+        run: bash scripts/tests/check-store-schema-deps.test.sh && bash scripts/check-store-schema-deps.sh
+
       # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
@@ -713,6 +718,9 @@ jobs:
           shellcheck scripts/tests/check-kzg-loaders.test.sh
           shellcheck scripts/check-state-transition-deps.sh
           shellcheck scripts/tests/check-state-transition-deps.test.sh
+          shellcheck scripts/check-store-schema-deps.sh
+          shellcheck -x scripts/tests/check-store-schema-deps.test.sh
+          shellcheck scripts/tests/workspace-fixture.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 

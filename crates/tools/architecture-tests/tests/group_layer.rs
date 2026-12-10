@@ -13,6 +13,7 @@
 //! path dependency.
 //! `p2p-wire` is in `crates/bn` and depends on `consensus-types` and
 //! `network-config` in `common`.
+//! `store-schema` is in `crates/bn` and depends on `consensus-types` in `common`.
 
 use std::path::PathBuf;
 
@@ -249,6 +250,26 @@ fn p2p_wire_depends_on_common_crates_only() {
     assert!(
         deps.iter().all(|dep| dep.from != "p2p-wire" || dep.to_group != Group::Vc),
         "p2p-wire must not depend on a vc crate: {deps:?}"
+    );
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn store_schema_depends_on_consensus_types_in_common() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    assert!(
+        deps.iter().any(|dep| {
+            dep.from == "store-schema"
+                && dep.to == "consensus-types"
+                && dep.from_group == Group::Bn
+                && dep.to_group == Group::Common
+                && dep.kind == DepKind::Normal
+        }),
+        "store-schema must depend on consensus-types in common: {deps:?}"
     );
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");

@@ -431,6 +431,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
             "Gloas state transition",
         ),
     ),
+    // MDBX env layout shared by the writer and the readers. One edge, to consensus-types.
+    (
+        "store-schema",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "store-schema", "MDBX store schema"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -971,6 +976,110 @@ mod unit_tests {
             text.contains("ethereum_hashing = { workspace = true }"),
             "state-transition must take ethereum_hashing from the workspace"
         );
+    }
+
+    #[test]
+    fn store_schema_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("store-schema").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "store-schema must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn store_schema_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/store-schema/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "store-schema must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "store-schema must opt in to workspace lints");
+        assert!(
+            lines.contains(&"consensus-types = { workspace = true }"),
+            "store-schema must depend on consensus-types through the workspace"
+        );
+        assert!(
+            lines.contains(&"libmdbx.workspace = true"),
+            "store-schema must use the workspace libmdbx dependency"
+        );
+        assert!(
+            lines.contains(&"thiserror.workspace = true"),
+            "store-schema must use the workspace thiserror dependency"
+        );
+        for name in [
+            "mdbx-sys",
+            "proptest",
+            "tempfile",
+            "alloy-primitives",
+            "ethereum_ssz",
+            "ssz_types",
+            "tree_hash",
+        ] {
+            assert!(
+                lines.contains(&format!("{name}.workspace = true").as_str()),
+                "store-schema must use the workspace {name} dependency"
+            );
+        }
+        assert!(
+            lines.contains(&"network-config = { workspace = true }"),
+            "store-schema must depend on network-config through the workspace"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("store-schema = { path = \".\"")),
+            "the test-hooks dev-dependency stays a path dependency"
+        );
+    }
+
+    #[test]
+    fn store_schema_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "store-schema = { path = \"crates/bn/store-schema\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin store-schema at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/store-schema\""),
+            "workspace members must include crates/bn/store-schema"
+        );
+        assert!(
+            text.contains("libmdbx = \"=0.5.6\""),
+            "workspace dependencies must pin libmdbx =0.5.6"
+        );
+        assert!(
+            text.contains("mdbx-sys = \"=12.13.2\""),
+            "workspace dependencies must pin mdbx-sys =12.13.2"
+        );
+    }
+
+    #[test]
+    fn store_schema_unsafe_is_only_in_the_test_files() {
+        let root = workspace_root().join("crates/bn/store-schema");
+        let mut src_hits = Vec::new();
+        collect_unsafe_lines(&root.join("src"), &root, &mut src_hits);
+        assert!(
+            src_hits.is_empty(),
+            "production store-schema source must not use unsafe: {src_hits:?}"
+        );
+        for rel in ["tests/env.rs", "tests/finalized.rs"] {
+            let text = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            assert!(
+                text.contains("#![allow(unsafe_code)]"),
+                "{rel} must allow unsafe_code for the test-only MDBX calls"
+            );
+        }
     }
 
     #[test]
