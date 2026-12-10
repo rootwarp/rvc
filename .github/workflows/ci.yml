@@ -150,7 +150,9 @@ jobs:
         run: cargo audit
 
       # cargo-deny reads the resolved graph (all features). It fails on unsound,
-      # unmaintained, and yanked crates, and on sources other than crates.io.
+      # unmaintained, and yanked crates, on wildcard versions, on openssl, and
+      # on sources other than crates.io and the allowed git repositories.
+      # Duplicate crate versions warn. They do not fail this step.
       # Ignores live in `deny.toml` and must agree with `.cargo/audit.toml`.
       - name: Install cargo-deny
         if: github.event_name == 'pull_request'
@@ -158,9 +160,9 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run cargo deny (advisories, sources)
+      - name: Run cargo deny (advisories, bans, sources)
         if: github.event_name == 'pull_request'
-        run: cargo deny check advisories sources
+        run: cargo deny check advisories bans sources
 
       # Some ignores hold only while the crate is not compiled (lock-only).
       # Fail when a feature change brings such a crate into the build graph.

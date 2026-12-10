@@ -21,7 +21,7 @@ Each row of the table must parse, or the test fails:
 - Reviewed: a date (`YYYY-MM-DD`), then optional text.
 
 The repository does not use cargo-vet. This record holds the source review in place of a
-cargo-vet attestation. CI also runs `cargo audit` and `cargo deny check advisories sources`.
+cargo-vet attestation. CI also runs `cargo audit` and `cargo deny check advisories bans sources`.
 These checks fail on a yanked crate and on a source that is not the crates.io registry.
 
 ## Accepted releases

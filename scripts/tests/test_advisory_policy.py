@@ -15,7 +15,7 @@ AUDIT_TOML = ROOT / ".cargo" / "audit.toml"
 DENY_TOML = ROOT / "deny.toml"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
-DENY_RUN = "cargo deny check advisories sources"
+DENY_RUN = "cargo deny check advisories bans sources"
 CRATES_IO_INDEX = "https://github.com/rust-lang/crates.io-index"
 
 _ADVISORY_ID_RE = re.compile(r"RUSTSEC-\d{4}-\d{4}")
@@ -170,6 +170,49 @@ def test_deny_allows_only_the_crates_io_registry_and_the_sigp_ssz_repos():
     assert sources.get("unknown-git") == "deny"
     assert sources.get("allow-registry") == [CRATES_IO_INDEX]
     assert sources.get("allow-git") == SIGP_SSZ_GIT
+
+
+def test_deny_bans_wildcard_versions_and_allows_path_wildcards():
+    bans = _deny_config().get("bans", {})
+    assert bans.get("wildcards") == "deny"
+    assert bans.get("allow-wildcard-paths") is True
+
+
+def test_deny_bans_openssl_and_openssl_sys():
+    denied = {
+        entry["crate"]: str(entry.get("reason", ""))
+        for entry in _deny_config().get("bans", {}).get("deny", [])
+        if isinstance(entry, dict) and "crate" in entry
+    }
+    assert denied.get("openssl") == "use rustls"
+    assert denied.get("openssl-sys") == "use rustls"
+
+
+def test_deny_warns_when_one_crate_has_two_versions():
+    bans = _deny_config().get("bans", {})
+    assert bans.get("multiple-versions") == "warn"
+    assert bans.get("multiple-versions-include-dev") is True
+
+
+def test_deny_does_not_set_a_licenses_policy():
+    assert "licenses" not in _deny_config()
+
+
+def test_public_path_dependencies_name_the_workspace_version():
+    """A public crate cannot use a path dependency with no version.
+
+    cargo-deny treats that dependency as a wildcard. `allow-wildcard-paths`
+    does not cover a normal dependency of a public crate.
+    """
+    cargo = tomllib.loads((ROOT / "Cargo.toml").read_text())
+    workspace_version = cargo["workspace"]["package"]["version"]
+    deps = cargo["workspace"]["dependencies"]
+    missing = sorted(
+        name
+        for name, spec in deps.items()
+        if isinstance(spec, dict) and "path" in spec and spec.get("version") != workspace_version
+    )
+    assert missing == []
 
 
 def _job_with_run(workflow: dict, command: str) -> tuple[list[dict], int]:

@@ -1,7 +1,6 @@
-# cargo-deny policy. CI runs `cargo deny check advisories sources` next to
-# `cargo audit`. The advisories and sources checks are configured. The bans and
-# licenses checks need a large allow-list for the current tree, so CI does not
-# run them.
+# cargo-deny policy. CI runs `cargo deny check advisories bans sources` next to
+# `cargo audit`. The advisories, bans, and sources checks are configured.
+# The licenses check is a separate decision, so CI does not run it.
 #
 # Each ignore below is also in `.cargo/audit.toml`, with the same reason.
 # `scripts/tests/test_advisory_policy.py` makes sure that the two lists agree.
@@ -114,6 +113,22 @@ ignore = [
     # used. Keep it to mirror `.cargo/audit.toml`.
     # Review by 2027-01-26.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no patched version. Lock-resident only through the optional chrono dependency of serde_with, not compiled." },
+]
+
+# Wildcard version requirements fail. A path dependency in a private crate,
+# and a path dev-dependency, may use `*`. A public crate may not.
+# The workspace path dependencies name the workspace version for that reason.
+# openssl and openssl-sys fail. Use rustls.
+# A second version of one crate warns. A dev-dependency counts.
+# Issue #1381 sets multiple-versions to deny. Do not set deny here.
+[bans]
+multiple-versions = "warn"
+multiple-versions-include-dev = true
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl", reason = "use rustls" },
+    { crate = "openssl-sys", reason = "use rustls" },
 ]
 
 [sources]

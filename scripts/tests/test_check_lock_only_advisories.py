@@ -18,7 +18,7 @@ from conftest import load_script
 ROOT = Path(__file__).resolve().parents[2]
 CHECK_RUN = "python3 scripts/check_lock_only_advisories.py"
 CANARY_RUN = "python3 scripts/lock_only_advisories_canary.py"
-DENY_RUN = "cargo deny check advisories sources"
+DENY_RUN = "cargo deny check advisories bans sources"
 
 CLEAN_GRAPH = """\
 rvc v0.9.0 (/work/crates/vc/rvc)
@@ -123,6 +123,7 @@ def test_check_job_runs_the_check_after_cargo_deny():
     steps = workflow["jobs"]["check"]["steps"]
     runs = [step.get("run", "").strip() for step in steps]
     assert CHECK_RUN in runs, "the Check job does not run the lock-only advisory check"
+    assert DENY_RUN in runs, "the Check job does not run cargo deny"
     assert runs.index(CHECK_RUN) > runs.index(DENY_RUN)
     assert CANARY_RUN in runs, "the Check job does not run the canary of the check"
     for command in (CHECK_RUN, CANARY_RUN):

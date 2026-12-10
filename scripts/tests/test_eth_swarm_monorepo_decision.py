@@ -269,7 +269,7 @@ def test_plan_lists_each_phase_and_the_per_crate_recipe() -> None:
         "cargo doc --locked --workspace --no-deps --lib",
         "cargo machete",
         "cargo audit",
-        "cargo deny check advisories sources",
+        "cargo deny check advisories bans sources",
         "gitleaks",
         "pytest scripts/tests",
         "cargo nextest run --workspace --all-features",

@@ -58,7 +58,7 @@ Then adapt only what this repository requires.
    - `cargo doc --locked --workspace --no-deps --lib` for the default features, and again with `--all-features`. Set `RUSTDOCFLAGS` to `-D warnings`.
    - `cargo machete`
    - `cargo audit`
-   - `cargo deny check advisories sources`
+   - `cargo deny check advisories bans sources`
    - the strict gitleaks scan from AGENTS.md
    - `pytest scripts/tests`
    - `cargo nextest run --workspace --all-features`

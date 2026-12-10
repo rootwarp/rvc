@@ -22,36 +22,38 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/rootwarp/rvc"
 
 [workspace.dependencies]
-# Internal
-rvc = { path = "crates/vc/rvc" }
-rvc-config = { path = "crates/vc/rvc-config" }
-rvc-gloas = { path = "crates/vc/rvc-gloas" }
-beacon = { path = "crates/vc/beacon" }
-eth-types = { path = "crates/vc/eth-types", package = "rvc-eth-types" }
-metrics = { path = "crates/vc/metrics", package = "rvc-metrics" }
-slashing = { path = "crates/vc/slashing", package = "rvc-slashing" }
-timing = { path = "crates/vc/timing", package = "rvc-timing" }
-crypto = { path = "crates/vc/crypto", package = "rvc-crypto" }
-remote-signer-client = { path = "crates/vc/remote-signer-client", package = "rvc-remote-signer-client" }
-observability = { path = "crates/vc/observability", package = "rvc-observability" }
-duty-tracker = { path = "crates/vc/duty-tracker", package = "rvc-duty-tracker" }
-signer = { path = "crates/vc/signer", package = "rvc-signer" }
-validator-store = { path = "crates/vc/validator-store", package = "rvc-validator-store" }
-block-service = { path = "crates/vc/block-service", package = "rvc-block-service" }
-bn-manager = { path = "crates/vc/bn-manager", package = "rvc-bn-manager" }
-builder = { path = "crates/vc/builder", package = "rvc-builder" }
-doppelganger = { path = "crates/vc/doppelganger", package = "rvc-doppelganger" }
-keymanager-api = { path = "crates/vc/keymanager-api", package = "rvc-keymanager-api" }
-telemetry = { path = "crates/vc/telemetry", package = "rvc-telemetry" }
-secret-provider = { path = "crates/vc/secret-provider", package = "rvc-secret-provider" }
-grpc-signer = { path = "crates/vc/grpc-signer", package = "rvc-grpc-signer" }
-signer-registry = { path = "crates/vc/signer-registry", package = "rvc-signer-registry" }
-web3signer-wire = { path = "crates/vc/web3signer-wire", package = "rvc-web3signer-wire" }
-signer-proto = { path = "crates/vc/signer-proto", package = "rvc-signer-proto" }
-signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server" }
-rvc-test-support = { path = "crates/vc/rvc-test-support" }
-rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors" }
-repo-root = { path = "crates/tools/repo-root" }
+# Internal path crates. Each entry names the workspace version.
+# A path dependency with no version is a wildcard, and [bans] denies wildcards.
+# allow-wildcard-paths does not cover a normal dependency of a public crate.
+rvc = { path = "crates/vc/rvc", version = "0.9.0" }
+rvc-config = { path = "crates/vc/rvc-config", version = "0.9.0" }
+rvc-gloas = { path = "crates/vc/rvc-gloas", version = "0.9.0" }
+beacon = { path = "crates/vc/beacon", version = "0.9.0" }
+eth-types = { path = "crates/vc/eth-types", package = "rvc-eth-types", version = "0.9.0" }
+metrics = { path = "crates/vc/metrics", package = "rvc-metrics", version = "0.9.0" }
+slashing = { path = "crates/vc/slashing", package = "rvc-slashing", version = "0.9.0" }
+timing = { path = "crates/vc/timing", package = "rvc-timing", version = "0.9.0" }
+crypto = { path = "crates/vc/crypto", package = "rvc-crypto", version = "0.9.0" }
+remote-signer-client = { path = "crates/vc/remote-signer-client", package = "rvc-remote-signer-client", version = "0.9.0" }
+observability = { path = "crates/vc/observability", package = "rvc-observability", version = "0.9.0" }
+duty-tracker = { path = "crates/vc/duty-tracker", package = "rvc-duty-tracker", version = "0.9.0" }
+signer = { path = "crates/vc/signer", package = "rvc-signer", version = "0.9.0" }
+validator-store = { path = "crates/vc/validator-store", package = "rvc-validator-store", version = "0.9.0" }
+block-service = { path = "crates/vc/block-service", package = "rvc-block-service", version = "0.9.0" }
+bn-manager = { path = "crates/vc/bn-manager", package = "rvc-bn-manager", version = "0.9.0" }
+builder = { path = "crates/vc/builder", package = "rvc-builder", version = "0.9.0" }
+doppelganger = { path = "crates/vc/doppelganger", package = "rvc-doppelganger", version = "0.9.0" }
+keymanager-api = { path = "crates/vc/keymanager-api", package = "rvc-keymanager-api", version = "0.9.0" }
+telemetry = { path = "crates/vc/telemetry", package = "rvc-telemetry", version = "0.9.0" }
+secret-provider = { path = "crates/vc/secret-provider", package = "rvc-secret-provider", version = "0.9.0" }
+grpc-signer = { path = "crates/vc/grpc-signer", package = "rvc-grpc-signer", version = "0.9.0" }
+signer-registry = { path = "crates/vc/signer-registry", package = "rvc-signer-registry", version = "0.9.0" }
+web3signer-wire = { path = "crates/vc/web3signer-wire", package = "rvc-web3signer-wire", version = "0.9.0" }
+signer-proto = { path = "crates/vc/signer-proto", package = "rvc-signer-proto", version = "0.9.0" }
+signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server", version = "0.9.0" }
+rvc-test-support = { path = "crates/vc/rvc-test-support", version = "0.9.0" }
+rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "0.9.0" }
+repo-root = { path = "crates/tools/repo-root", version = "0.9.0" }
 
 # External
 async-trait = "0.1.92"
