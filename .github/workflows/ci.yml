@@ -232,6 +232,13 @@ jobs:
       - name: state-transition links no blst
         run: bash scripts/tests/check-state-transition-deps.test.sh && bash scripts/check-state-transition-deps.sh
 
+      # cl-verify-cache is a leaf. state-transition, crypto-bls and blst stay
+      # dev-only. The bash test then checks this workspace with cargo tree
+      # --target all. Do not set CARGO_NET_OFFLINE. A host-target cache does
+      # not hold every target.
+      - name: cl-verify-cache stays a leaf
+        run: bash scripts/tests/check-verify-cache-deps.test.sh && bash scripts/check-verify-cache-deps.sh
+
       # Under --all-features the verify gate compiles. This step is the failure mode.
       - name: crypto-bls feature gate (aggregate only, trybuild)
         run: cargo test -p crypto-bls --no-default-features --features aggregate --test compile_fail --locked
@@ -721,6 +728,8 @@ jobs:
           shellcheck scripts/check-store-schema-deps.sh
           shellcheck -x scripts/tests/check-store-schema-deps.test.sh
           shellcheck scripts/tests/workspace-fixture.sh
+          shellcheck scripts/check-verify-cache-deps.sh
+          shellcheck scripts/tests/check-verify-cache-deps.test.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 
@@ -843,6 +852,52 @@ jobs:
 
       - name: Check dependency cycles in beacon-node and common crates
         run: bash scripts/check-dep-cycles.sh
+
+  # Snapshot owner and mode checks need a second UID. The container runs as
+  # root. One throwaway user supplies the other UID. ETHSWARM_ROOT_TESTS=1
+  # makes those cases fail instead of skip when root or the user is missing.
+  # Later crates add their steps to this job. The toolchain is stable.
+  # This job is not privileged. The credential job arrives with node-key.
+  root-tests:
+    name: multi-UID tests as root
+    needs: changes
+    if: "needs.changes.outputs.bn_selected == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ubuntu:24.04
+      options: --user 0
+    env:
+      ETHSWARM_ROOT_TESTS: "1"
+    steps:
+      - name: Install git and a C toolchain
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev pkg-config git
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Running as root
+        run: test "$(id -u)" -eq 0
+
+      - name: Create the throwaway user
+        run: |
+          useradd --no-create-home --user-group --shell /usr/sbin/nologin ethswarm-other
+          echo "ETHSWARM_OTHER_UID=$(id -u ethswarm-other)" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: root-tests
+          cache-all-crates: "false"
+
+      - name: Pubkey cache owner and mode tests
+        run: cargo test -p cl-verify-cache --test persist --locked
 
   check-result:
     name: Check

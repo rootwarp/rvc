@@ -887,6 +887,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-verify-cache"
+version = "0.9.0"
+dependencies = [
+ "blst",
+ "consensus-types",
+ "crypto-bls",
+ "proptest",
+ "sha2",
+ "state-transition",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

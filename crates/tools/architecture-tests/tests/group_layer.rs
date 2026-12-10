@@ -14,6 +14,9 @@
 //! `p2p-wire` is in `crates/bn` and depends on `consensus-types` and
 //! `network-config` in `common`.
 //! `store-schema` is in `crates/bn` and depends on `consensus-types` in `common`.
+//! `cl-verify-cache` is in `crates/bn`. Its normal graph has no workspace path
+//! dependency. Its dev-dependencies are `consensus-types`, `crypto-bls`, and
+//! `state-transition`.
 
 use std::path::PathBuf;
 
@@ -273,6 +276,31 @@ fn store_schema_depends_on_consensus_types_in_common() {
     );
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn cl_verify_cache_is_a_bn_leaf_with_dev_edges_in_common_and_bn() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-verify-cache").collect();
+    assert!(
+        mine.iter().all(|dep| dep.kind == DepKind::Dev),
+        "cl-verify-cache normal dependencies must not be workspace crates: {mine:?}"
+    );
+    for (to, group) in [
+        ("consensus-types", Group::Common),
+        ("crypto-bls", Group::Common),
+        ("state-transition", Group::Bn),
+    ] {
+        assert!(
+            mine.iter()
+                .any(|dep| { dep.to == to && dep.to_group == group && dep.kind == DepKind::Dev }),
+            "cl-verify-cache must dev-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
 }
 
 #[test]

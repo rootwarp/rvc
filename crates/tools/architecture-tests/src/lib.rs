@@ -436,6 +436,17 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "store-schema",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "store-schema", "MDBX store schema"),
     ),
+    // Finalized validator pubkey cache. A leaf. No BLS library and no state transition.
+    (
+        "cl-verify-cache",
+        class(
+            Layer::Base,
+            Group::Bn,
+            Product::BeaconNode,
+            "cl-verify-cache",
+            "finalized pubkey cache",
+        ),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -992,6 +1003,19 @@ mod unit_tests {
     }
 
     #[test]
+    fn cl_verify_cache_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-verify-cache").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-verify-cache must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
     fn store_schema_manifest_uses_workspace_lints_and_version() {
         let path = workspace_root().join("crates/bn/store-schema/Cargo.toml");
         let text = std::fs::read_to_string(&path)
@@ -1079,6 +1103,39 @@ mod unit_tests {
                 text.contains("#![allow(unsafe_code)]"),
                 "{rel} must allow unsafe_code for the test-only MDBX calls"
             );
+        }
+    }
+
+    #[test]
+    fn cl_verify_cache_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "cl-verify-cache = { path = \"crates/bn/cl-verify-cache\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin cl-verify-cache at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-verify-cache\""),
+            "workspace members must include crates/bn/cl-verify-cache"
+        );
+    }
+
+    #[test]
+    fn cl_verify_cache_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-verify-cache/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-verify-cache must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-verify-cache must opt in to workspace lints");
+        for dep in ["thiserror = { workspace = true }", "sha2 = { workspace = true }"] {
+            assert!(text.contains(dep), "cl-verify-cache must use the workspace {dep}");
         }
     }
 

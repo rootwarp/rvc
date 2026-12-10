@@ -1,0 +1,32 @@
+[package]
+name = "cl-verify-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+# The builder-key tests (`tests/v3_builder_keys.rs`, `builders::model`) drive the real Gloas state
+# transition and check real BLS signatures. Dev-only: the normal dependencies stay a leaf
+# (scripts/check-verify-cache-deps.sh).
+consensus-types = { workspace = true }
+state-transition = { workspace = true, features = ["testing"] }
+crypto-bls = { workspace = true, features = ["verify"] }
+# Test key pairs and signatures: crypto-bls has no secret keys outside its `test-vectors` feature,
+# which only spec-tests may enable (scripts/check-bls-features.sh).
+blst.workspace = true
+
+[[bench]]
+name = "persist"
+harness = false
