@@ -269,7 +269,7 @@ handlers.rs        →     traits.rs           →     keymanager_adapters.rs  �
 | `subtle` | 2.6 | Constant-time comparisons |
 | `zeroize` | 1.8 | Secure memory clearing |
 | `parking_lot` | 0.12 | Non-poisoning locks |
-| `axum` | 0.7 | HTTP framework |
+| `axum` | 0.8 | HTTP framework |
 | `tokio` | 1.x | Async runtime |
 | `tempfile` | 3.x | Atomic file operations |
 | `ethereum_ssz` | 0.9 | SSZ serialization |

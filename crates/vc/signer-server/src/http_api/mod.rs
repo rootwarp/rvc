@@ -100,7 +100,7 @@ pub fn router(state: Web3SignerState) -> Router {
     Router::new()
         .route("/upcheck", get(routes::upcheck))
         .route("/api/v1/eth2/publicKeys", get(routes::public_keys))
-        .route("/api/v1/eth2/sign/:identifier", post(routes::sign))
+        .route("/api/v1/eth2/sign/{identifier}", post(routes::sign))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }

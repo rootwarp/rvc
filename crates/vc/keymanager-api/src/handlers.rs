@@ -992,12 +992,12 @@ pub async fn delete_graffiti(
 /// the log line / operator-facing framing of the two public routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitIntent {
-    /// `POST /eth/v1/validator/:pubkey/voluntary_exit` — WARN log.
+    /// `POST /eth/v1/validator/{pubkey}/voluntary_exit` — WARN log.
     ///
     /// Name reflects the eth-spec route framing ("voluntary exit requested");
     /// the API still only signs and returns the message.
     SignAndSubmit,
-    /// `POST /rvc/v1/validator/:pubkey/prepare_exit` — INFO log.
+    /// `POST /rvc/v1/validator/{pubkey}/prepare_exit` — INFO log.
     SignOnly,
 }
 
@@ -1045,7 +1045,7 @@ async fn handle_exit(
 
 /// Sign a voluntary exit and return it (does **not** submit to the beacon chain).
 ///
-/// `POST /eth/v1/validator/:pubkey/voluntary_exit`
+/// `POST /eth/v1/validator/{pubkey}/voluntary_exit`
 ///
 /// Identical signing path and response shape to [`prepare_exit`]; differs only
 /// in log level (WARN) and operator-facing framing. Submission of the returned
@@ -1060,7 +1060,7 @@ pub async fn sign_voluntary_exit(
 
 /// Sign a voluntary exit and return it without submitting.
 ///
-/// `POST /rvc/v1/validator/:pubkey/prepare_exit`
+/// `POST /rvc/v1/validator/{pubkey}/prepare_exit`
 ///
 /// Identical signing path and response shape to [`sign_voluntary_exit`]; differs
 /// only in log level (INFO) and operator-facing framing.

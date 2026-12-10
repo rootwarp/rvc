@@ -115,7 +115,7 @@ fn serve_test_router() -> Router {
         .route("/panic", get(panic_handler))
         // Stand-in for Web3Signer `/sign`: keep-alive shutdown must refuse this.
         .route(
-            "/api/v1/eth2/sign/:identifier",
+            "/api/v1/eth2/sign/{identifier}",
             axum::routing::post(|| async { (axum::http::StatusCode::OK, "signed") }),
         )
 }

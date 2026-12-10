@@ -72,11 +72,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
     "logging",
     "tls12",
 ] }
-# Web3Signer HTTP API direct deps (R4 version-pinning). `axum` is pinned to "0.7"
-# (NOT the transitive 0.8.8 in the lock) so the HTTP server binds the same
-# rustls/pki-types as tonic; rustls is always reached via `tokio_rustls::rustls`
-# (see http_api/mod.rs's compile-time guard).
-axum = "0.7"
+# Web3Signer HTTP API. The workspace axum is the same crate tonic uses.
+# rustls is reached through `tokio_rustls::rustls` (see the compile-time
+# guard in http_api/mod.rs).
+axum.workspace = true
 # `hyper` (http1 serve_connection) + `hyper-util` (TokioIo/TokioTimer) + `tower`
 # (ServiceExt::oneshot) drive the accept loop. Already resolved in Cargo.lock.
 hyper = { workspace = true, features = ["server", "http1"] }

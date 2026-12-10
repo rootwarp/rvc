@@ -147,25 +147,25 @@ impl KeymanagerServer {
                     .delete(handlers::delete_remote_keys),
             )
             .route(
-                "/eth/v1/validator/:pubkey/feerecipient",
+                "/eth/v1/validator/{pubkey}/feerecipient",
                 get(handlers::get_fee_recipient)
                     .post(handlers::set_fee_recipient)
                     .delete(handlers::delete_fee_recipient),
             )
             .route(
-                "/eth/v1/validator/:pubkey/gas_limit",
+                "/eth/v1/validator/{pubkey}/gas_limit",
                 get(handlers::get_gas_limit)
                     .post(handlers::set_gas_limit)
                     .delete(handlers::delete_gas_limit),
             )
             .route(
-                "/eth/v1/validator/:pubkey/graffiti",
+                "/eth/v1/validator/{pubkey}/graffiti",
                 get(handlers::get_graffiti)
                     .post(handlers::set_graffiti)
                     .delete(handlers::delete_graffiti),
             )
-            .route("/eth/v1/validator/:pubkey/voluntary_exit", post(handlers::sign_voluntary_exit))
-            .route("/rvc/v1/validator/:pubkey/prepare_exit", post(handlers::prepare_exit))
+            .route("/eth/v1/validator/{pubkey}/voluntary_exit", post(handlers::sign_voluntary_exit))
+            .route("/rvc/v1/validator/{pubkey}/prepare_exit", post(handlers::prepare_exit))
             .route("/rvc/v1/attesting", post(handlers::set_attesting_enabled))
             .layer(DefaultBodyLimit::max(self.body_limit))
             .with_state(self.state.clone());
@@ -241,17 +241,17 @@ mod tests {
     const REGISTERED_ROUTE_PATHS: &[&str] = &[
         "/eth/v1/keystores",
         "/eth/v1/remotekeys",
-        "/eth/v1/validator/:pubkey/feerecipient",
-        "/eth/v1/validator/:pubkey/gas_limit",
-        "/eth/v1/validator/:pubkey/graffiti",
-        "/eth/v1/validator/:pubkey/voluntary_exit",
-        "/rvc/v1/validator/:pubkey/prepare_exit",
+        "/eth/v1/validator/{pubkey}/feerecipient",
+        "/eth/v1/validator/{pubkey}/gas_limit",
+        "/eth/v1/validator/{pubkey}/graffiti",
+        "/eth/v1/validator/{pubkey}/voluntary_exit",
+        "/rvc/v1/validator/{pubkey}/prepare_exit",
         "/rvc/v1/attesting",
     ];
 
     /// Expand an axum path template into a concrete URI for oneshot probing.
     fn concrete_uri(template: &str) -> String {
-        template.replace(":pubkey", "0x00")
+        template.replace("{pubkey}", "0x00")
     }
 
     /// Method used by the primary handler for each registered path template.

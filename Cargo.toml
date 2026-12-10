@@ -55,7 +55,9 @@ repo-root = { path = "crates/tools/repo-root" }
 
 # External
 async-trait = "0.1.92"
-axum = "0.7"
+# HTTP stack. One axum. eth-swarm crates require version 0.8 and lock 0.8.9
+# (refs/esm/eth-swarm at a0b8f25). tonic 0.14.6 requires the same 0.8 line.
+axum = "0.8"
 tokio = { version = "1.53.3", features = ["full"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors"] }
