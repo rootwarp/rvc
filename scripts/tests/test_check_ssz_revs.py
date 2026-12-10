@@ -21,6 +21,7 @@ CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 ETH_SSZ = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34"
 SSZ_TYPES = "8955d22edc7633f26fe3b5ac933facb5121d717a"
 TREE_HASH = "e5ea1875edddf12438506c3751cbb313f9c52d08"
+MILHOUSE = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38"
 OTHER = "0123456789abcdef0123456789abcdef01234567"
 
 GIT_ENV = {
@@ -324,11 +325,14 @@ def _patch_table(text: str) -> str:
     return "\n".join(lines[start + 1 : end])
 
 
-def test_workspace_patch_uses_the_lighthouse_revs_and_omits_milhouse():
+def test_workspace_patch_pins_milhouse_and_the_lighthouse_revs():
     text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     patch = _patch_table(text)
-    assert "milhouse" not in patch
-    for rev in (ETH_SSZ, SSZ_TYPES, TREE_HASH):
+    assert (
+        'milhouse = { git = "https://github.com/sigp/milhouse", rev = '
+        f'"{MILHOUSE}" }}' in patch
+    )
+    for rev in (ETH_SSZ, SSZ_TYPES, TREE_HASH, MILHOUSE):
         assert rev in patch
     assert "ssz08" not in text
     assert 'ethereum_ssz = "0.10"' in text
@@ -374,11 +378,11 @@ def test_lockfile_has_one_git_pin_for_each_ssz_crate():
         "ssz_types": SSZ_TYPES,
         "tree_hash": TREE_HASH,
         "tree_hash_derive": TREE_HASH,
+        "milhouse": MILHOUSE,
     }
     for name, rev in expected.items():
         matches = [source for pkg, source in packages if pkg == name]
         assert matches == [f"git+https://github.com/sigp/{_repo(name)}?rev={rev}#{rev}"], matches
-    assert not any(pkg == "milhouse" for pkg, _source in packages)
 
 
 def test_workspace_script_accepts_the_checkout():

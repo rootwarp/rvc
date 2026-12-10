@@ -155,12 +155,13 @@ def test_deny_fails_on_every_unsound_unmaintained_or_yanked_crate():
     assert advisories.get("yanked") == "deny"
 
 
-# Git sources stay denied except the three sigp repos that publish the
-# pinned SSZ crates. milhouse is not a workspace dependency.
+# Git sources stay denied except the sigp repos that publish the pinned
+# SSZ crates. consensus-types adds milhouse.
 SIGP_SSZ_GIT = [
     "https://github.com/sigp/ethereum_ssz",
     "https://github.com/sigp/ssz_types",
     "https://github.com/sigp/tree_hash",
+    "https://github.com/sigp/milhouse",
 ]
 
 

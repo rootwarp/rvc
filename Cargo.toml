@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/ethswarm-proto", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/ethswarm-proto", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -54,6 +54,7 @@ signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server
 rvc-test-support = { path = "crates/vc/rvc-test-support", version = "0.9.0" }
 rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "0.9.0" }
 repo-root = { path = "crates/tools/repo-root", version = "0.9.0" }
+consensus-types = { path = "crates/common/consensus-types", version = "0.9.0" }
 crypto-bls = { path = "crates/common/crypto-bls", version = "0.9.0" }
 network-config = { path = "crates/common/network-config", version = "0.9.0" }
 ethswarm-proto = { path = "crates/bn/ethswarm-proto", version = "0.9.0" }
@@ -126,6 +127,10 @@ ethereum_ssz_derive = "0.10"
 ssz_types = "0.14"
 tree_hash = "0.12"
 tree_hash_derive = "0.12"
+# State lists for consensus-types. default-features stays off, as in eth-swarm.
+milhouse = { version = "0.9", default-features = false }
+alloy-primitives = "1"
+typenum = "1"
 # Exact =0.3.0 (no caret). Do not enable ethereum-types.
 # Published 0.3.0 names: hasher is sha2-backend on libssz-merkle; other crates have no sha2 feature.
 libssz = { version = "=0.3.0", default-features = false, features = ["alloc"] }
@@ -196,10 +201,11 @@ trybuild = "=1.0.122"
 opt-level = 3
 
 # Lighthouse unstable revisions. Progressive SSZ types are only on these commits.
-# milhouse is not patched here. The first crate that uses it adds that pin.
+# consensus-types uses milhouse at the same pin.
 [patch.crates-io]
 ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
 ethereum_ssz_derive = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
 ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "8955d22edc7633f26fe3b5ac933facb5121d717a" }
 tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
 tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
+milhouse = { git = "https://github.com/sigp/milhouse", rev = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38" }

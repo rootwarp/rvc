@@ -1,0 +1,33 @@
+[package]
+name = "consensus-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Fulu and Gloas consensus containers on the pinned sigp SSZ crates, with per-type decode caps."
+
+[lints]
+workspace = true
+
+[dependencies]
+network-config = { workspace = true }
+ethereum_ssz.workspace = true
+ethereum_ssz_derive.workspace = true
+ssz_types.workspace = true
+tree_hash.workspace = true
+tree_hash_derive.workspace = true
+milhouse.workspace = true
+alloy-primitives.workspace = true
+typenum.workspace = true
+thiserror = { workspace = true }
+# sha256 of `get_custody_groups` (das); the version p2p-wire and network-config already use.
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The package names are ethereum_ssz and ethereum_ssz_derive. The Rust library names are ssz and ssz_derive.
+ignored = ["ethereum_ssz", "ethereum_ssz_derive"]

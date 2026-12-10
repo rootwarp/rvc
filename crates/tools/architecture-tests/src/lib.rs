@@ -376,6 +376,17 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "repo-root",
         class(Layer::Meta, Group::Tools, Product::Tool, "repo-root", "workspace root walk"),
     ),
+    // Fulu and Gloas containers. Shared base. One edge, to network-config.
+    (
+        "consensus-types",
+        class(
+            Layer::Base,
+            Group::Common,
+            Product::Shared,
+            "consensus-types",
+            "Fulu and Gloas containers",
+        ),
+    ),
     // Pinned eth-clients network configs. Shared leaf. No workspace edges.
     (
         "network-config",
@@ -844,6 +855,72 @@ mod unit_tests {
             }),
             "network-config must be a shared Base crate in common, got {row:?}"
         );
+    }
+
+    #[test]
+    fn consensus_types_is_a_shared_base_crate() {
+        let row = classification_map().get("consensus-types").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Common
+                    && row.product == Product::Shared
+            }),
+            "consensus-types must be a shared Base crate in common, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn consensus_types_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/common/consensus-types/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "consensus-types must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "consensus-types must opt in to workspace lints");
+    }
+
+    #[test]
+    fn consensus_types_unsafe_is_only_in_the_cap_test() {
+        let root = workspace_root().join("crates/common/consensus-types");
+        let mut src_hits = Vec::new();
+        collect_unsafe_lines(&root.join("src"), &root, &mut src_hits);
+        assert!(
+            src_hits.is_empty(),
+            "production consensus-types source must not use unsafe: {src_hits:?}"
+        );
+        let caps = std::fs::read_to_string(root.join("tests/caps.rs")).expect("tests/caps.rs");
+        assert!(
+            caps.contains("#![allow(unsafe_code)]"),
+            "tests/caps.rs must allow unsafe_code for the counting allocator"
+        );
+    }
+
+    fn collect_unsafe_lines(dir: &std::path::Path, root: &std::path::Path, hits: &mut Vec<String>) {
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_unsafe_lines(&path, root, hits);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            for (index, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("unsafe") {
+                    let rel = path.strip_prefix(root).unwrap_or(&path).display();
+                    hits.push(format!("{rel}:{}", index + 1));
+                }
+            }
+        }
     }
 
     #[test]
