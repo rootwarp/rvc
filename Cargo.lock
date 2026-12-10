@@ -1421,6 +1421,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-api"
+version = "0.9.0"
+dependencies = [
+ "alloy-primitives",
+ "consensus-types",
+ "ethereum_ssz",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ssz_types",
+ "typenum",
+]
+
+[[package]]
 name = "enum-ordinalize"
 version = "4.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

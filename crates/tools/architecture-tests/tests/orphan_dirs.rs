@@ -16,6 +16,7 @@
 //! ESM-1.6 (`ethswarm-proto`) raises it to 35.
 //! ESM-1.2 (`crypto-bls`) raises it to 36.
 //! ESM-1.4 (`consensus-types`) raises it to 37.
+//! ESM-1.5 (`engine-api`) raises it to 38.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -35,7 +36,8 @@ use rvc_architecture_tests::{
 /// ESM-1.6 (`ethswarm-proto`) raises to 35.
 /// ESM-1.2 (`crypto-bls`) raises to 36.
 /// ESM-1.4 (`consensus-types`) raises to 37.
-const EXPECTED_MEMBER_COUNT: usize = 37;
+/// ESM-1.5 (`engine-api`) raises to 38.
+const EXPECTED_MEMBER_COUNT: usize = 38;
 
 // ---------------------------------------------------------------------------
 // Enumeration

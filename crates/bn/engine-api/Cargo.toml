@@ -1,0 +1,31 @@
+[package]
+name = "engine-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Engine API JSON for Gloas: ExecutionPayloadV4, PayloadStatusV1 and the engine_newPayloadV5 params of an envelope and its bid. Pure, no I/O."
+
+[lints]
+workspace = true
+
+[dependencies]
+consensus-types = { workspace = true }
+ethereum_ssz.workspace = true
+alloy-primitives.workspace = true
+typenum.workspace = true
+serde = { workspace = true }
+# sha256 of `kzg_commitment_to_versioned_hash`: the version consensus-types already uses.
+sha2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+proptest = { workspace = true }
+# Evaluates the OpenRPC `pattern`s of the vendored schema fixture as written.
+regex = { workspace = true }
+ssz_types.workspace = true
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ignored = ["ethereum_ssz"]

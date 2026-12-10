@@ -402,6 +402,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     ("rvc-test-support", vc(Layer::Meta, "test-support", "PKI + mTLS harness")),
     // Integration-only spec vectors + KAT codegen; zero workspace out-edges.
     ("rvc-spec-vectors", vc(Layer::Meta, "spec-vectors", "spec vectors + KAT codegen")),
+    // Engine API JSON for Gloas. Beacon-node base. One edge, to consensus-types.
+    (
+        "engine-api",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "engine-api", "Engine API JSON"),
+    ),
     // Beacon-node protobuf. Generated from proto/ethswarm. No workspace out-edge.
     (
         "ethswarm-proto",
@@ -868,6 +873,55 @@ mod unit_tests {
             }),
             "consensus-types must be a shared Base crate in common, got {row:?}"
         );
+    }
+
+    #[test]
+    fn engine_api_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("engine-api").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "engine-api must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn engine_api_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/engine-api/Cargo.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "engine-api must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "engine-api must opt in to workspace lints");
+        assert!(
+            lines.contains(&"consensus-types = { workspace = true }"),
+            "engine-api must depend on consensus-types through the workspace"
+        );
+        assert!(
+            lines.contains(&"regex = { workspace = true }"),
+            "engine-api must use the workspace regex dependency"
+        );
+    }
+
+    #[test]
+    fn engine_api_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("engine-api = { path = \"crates/bn/engine-api\", version = \"0.9.0\" }"),
+            "workspace dependency must pin engine-api at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/engine-api\""),
+            "workspace members must include crates/bn/engine-api"
+        );
+        assert!(text.contains("regex = \"1\""), "workspace dependencies must provide regex 1");
     }
 
     #[test]

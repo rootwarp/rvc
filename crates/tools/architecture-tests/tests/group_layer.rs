@@ -8,8 +8,8 @@
 //! Synthetic edges prove each forbidden direction.
 //! `network-config` has no workspace path dependency. `crypto-bls` has no
 //! outgoing workspace path dependency. `rvc-crypto` depends on `crypto-bls`.
-//! `ethswarm-proto` is in `crates/bn` and has no workspace path dependency,
-//! so the live graph has no bn edge.
+//! `engine-api` is in `crates/bn` and depends on `consensus-types` in `common`.
+//! `ethswarm-proto` has no workspace path dependency.
 
 use std::path::PathBuf;
 
@@ -195,6 +195,26 @@ fn vc_layer_rules_apply_only_to_the_validator_client() {
     assert!(!rvc_architecture_tests::vc_layer_rules_apply(Product::BeaconNode));
     assert!(!rvc_architecture_tests::vc_layer_rules_apply(Product::Shared));
     assert!(!rvc_architecture_tests::vc_layer_rules_apply(Product::Tool));
+}
+
+#[test]
+fn engine_api_depends_on_consensus_types_in_common() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    assert!(
+        deps.iter().any(|dep| {
+            dep.from == "engine-api"
+                && dep.to == "consensus-types"
+                && dep.from_group == Group::Bn
+                && dep.to_group == Group::Common
+                && dep.kind == DepKind::Normal
+        }),
+        "engine-api must depend on consensus-types in common: {deps:?}"
+    );
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
 }
 
 #[test]
