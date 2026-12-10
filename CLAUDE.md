@@ -6,6 +6,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 rs-vc is a Rust-based Validator Client.
 
+## Monorepo
+
+This repository holds the validator client and the beacon node.
+The decision record is `docs/decisions/eth-swarm-monorepo.md`.
+
+- Shared crates live in `crates/common/`.
+- Beacon-node crates live in `crates/bn/`.
+- Validator-client crates live in `crates/vc/`.
+- Tool crates live in `crates/tools/`.
+- `bin/` stays.
+- The layer rule applies to normal dependencies and to dev-dependencies.
+- A crate in `crates/common/` depends only on crates in `crates/common/`.
+- A crate in `crates/bn/` does not depend on a crate in `crates/vc/`.
+- A crate in `crates/vc/` does not depend on a crate in `crates/bn/`.
+- A crate in `crates/tools/` or in `bin/` may depend on any group.
+- AGENTS.md states the migration exception for the line cap. Stop at 1,800 adapted lines. The Red check applies to new tests only.
+- The phase plan and the per-crate recipe are in `plan/eth-swarm-migration/README.md`.
+
+The commands and the rules in the eth-swarm `CLAUDE.md` move into a beacon-node section of this file and of AGENTS.md.
+Move one part with each crate that needs that part.
+
 ## Commands
 
 ```bash

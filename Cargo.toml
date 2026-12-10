@@ -3,9 +3,14 @@ members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/architecture-t
 default-members = ["bin/rvc", "crates/architecture-tests"]
 resolver = "2"
 
-# Use `deny` (not `forbid`) so file-level `#![allow(unsafe_code)]` remains possible for
-# the reviewed test-only allow-list (GlobalAlloc counters, env::set_var in tests).
-# `forbid` cannot be overridden and would break that allow-list.
+# Use `deny` (not `forbid`) so a file can set `#![allow(unsafe_code)]`.
+# `forbid` cannot be overridden.
+# Two reviewed allow-lists use that file-level override.
+# - Test-only files (GlobalAlloc counters, env::set_var in tests).
+# - Production files in beacon-node crates. The file sets
+#   `#![allow(unsafe_code)]`. Each block has a `// SAFETY:` comment.
+#   The file is on the reviewed allow-list.
+# The decision record is docs/decisions/eth-swarm-monorepo.md.
 [workspace.lints.rust]
 unsafe_code = "deny"
 

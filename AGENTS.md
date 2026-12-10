@@ -25,6 +25,7 @@ Guidance for coding agents (Cursor, Claude Code, Codex) working in rvc. `CLAUDE.
 - History scan: `./scripts/gitleaks_range_scan.sh "$PWD/target/gitleaks/gitleaks.toml" --history`. Run it in a full clone, not a shallow or `blob:none` clone. CI runs it weekly in `secret-history-scan.yml`.
 - Canary scripts: set `RVC_GITLEAKS_CONFIG="$PWD/target/gitleaks/gitleaks.toml"`. They refuse a config that is not strict.
 - `git diff --shortstat develop...HEAD` = N gross lines; cap 2,000 including tests and generated content; stop at 1,800 and report.
+- Migration exception. A commit with a `Migrated-From:` trailer counts only the adapted lines. `scripts/esm/check-provenance.sh` (ESM-0.3, #1353) reports that count. Stop at 1,800 adapted lines. The Red check applies to new tests only. A copied test does not need a Red check.
 - Self-check (paste into PR body):
   - [ ] Red check: each new acceptance test shown failing on base or with the fix removed.
   - [ ] Measurement claims ("no regression") come from a scenario where unfixed code scores worse.
@@ -38,6 +39,24 @@ A stress or flake run that a pull request reports is at 2× CPU load: at least t
 
 ## Coding
 Follow `.cursor/rules/rust-code.mdc` (TDD, idiomatic Rust, conventions) and `CLAUDE.md`.
+
+## Monorepo
+
+The validator client and the beacon node share this repository.
+The decision record is `docs/decisions/eth-swarm-monorepo.md`.
+
+- Shared crates live in `crates/common/`.
+- Beacon-node crates live in `crates/bn/`.
+- Validator-client crates live in `crates/vc/`.
+- Tool crates live in `crates/tools/`.
+- `bin/` stays.
+- The layer rule applies to normal dependencies and to dev-dependencies.
+- A crate in `crates/common/` depends only on crates in `crates/common/`.
+- A crate in `crates/bn/` does not depend on a crate in `crates/vc/`.
+- A crate in `crates/vc/` does not depend on a crate in `crates/bn/`.
+- A crate in `crates/tools/` or in `bin/` may depend on any group.
+- The line-cap bullet states the migration exception. Stop at 1,800 adapted lines. The Red check applies to new tests only.
+- The phase plan and the per-crate recipe are in `plan/eth-swarm-migration/README.md`.
 
 ## Spawn census
 `plan/tracing-2026-08-06/spawn-census.md` is checked by `census_anchors_match_sources`. Classify new spawn sites; anchors follow the code. A new executor or bn-manager spawn needs a content row (file, enclosing item, and task or call). A line number is not a key.
