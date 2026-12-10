@@ -341,6 +341,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     // BLS + EIP-2333 + keystore. ARCH-6f extracted remote_signer/ (reqwest +
     // web3signer-wire). Remaining WS out-edges: observability, eth-types (Base).
     ("rvc-crypto", vc(Layer::Base, "crypto", "BLS, EIP-2333, keystore")),
+    // Shared subgroup-checked BLS. Lives in crates/common. No workspace dependency.
+    (
+        "crypto-bls",
+        class(Layer::Base, Group::Common, Product::Shared, "crypto-bls", "subgroup-checked BLS"),
+    ),
     // Beacon-API HTTP client — network I/O.
     ("beacon", vc(Layer::Infra, "beacon", "HTTP client")),
     // Multi-BN pool, failover, SSE — network I/O.
@@ -795,6 +800,16 @@ pub fn assert_generated_agrees_with_policy(graph: &WorkspaceGraph) {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn crypto_bls_is_a_common_base_crate() {
+        let map = classification_map();
+        assert!(map.contains_key("crypto-bls"), "crypto-bls is classified");
+        let row = map["crypto-bls"];
+        assert_eq!(row.layer, Layer::Base);
+        assert_eq!(row.group, Group::Common);
+        assert_eq!(row.product, Product::Shared);
+    }
 
     #[test]
     fn classification_covers_unique_names() {

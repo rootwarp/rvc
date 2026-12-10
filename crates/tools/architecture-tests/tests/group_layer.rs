@@ -5,8 +5,11 @@
 //! A crate in `bn` does not depend on a crate in `vc`.
 //! A crate in `vc` does not depend on a crate in `bn`.
 //! A crate in `tools` or in `bin` may depend on any group.
-//! Synthetic edges prove each forbidden direction fails, because `crates/bn`
-//! does not exist yet.
+//! Synthetic edges prove each forbidden direction.
+//! `network-config` and `crypto-bls` are in `crates/common` and have no
+//! workspace path dependency, so the live graph has no common edge.
+//! `ethswarm-proto` is in `crates/bn` and has no workspace path dependency,
+//! so the live graph has no bn edge.
 
 use std::path::PathBuf;
 

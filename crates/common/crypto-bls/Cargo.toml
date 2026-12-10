@@ -1,0 +1,35 @@
+[package]
+name = "crypto-bls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Subgroup-checked BLS12-381 (min_pk) on blst for the Ethereum consensus layer."
+
+[lints]
+workspace = true
+
+[features]
+# No default: every consumer names exactly what it links. cl-chain takes only `aggregate`.
+default = []
+# Signature verification: verify, eth_fast_aggregate_verify, verify_batch.
+verify = ["dep:getrandom"]
+# Public-key aggregation: eth_aggregate_pubkeys (get_next_sync_committee).
+aggregate = []
+# Dev-only: sign, aggregate_signatures, aggregate_verify for the spec-vector `bls` runner.
+# Only spec-tests may enable it (scripts/check-bls-features.sh).
+test-vectors = []
+
+[dependencies]
+# The workspace spec, shared with cl-verify (and c-kzg's blst) so the lockfile has one blst.
+blst.workspace = true
+thiserror.workspace = true
+# OS CSPRNG for verify_batch randomizers (already in the lockfile; MIT OR Apache-2.0).
+getrandom = { workspace = true, optional = true }
+
+[dev-dependencies]
+hex.workspace = true
+tempfile.workspace = true
+trybuild.workspace = true

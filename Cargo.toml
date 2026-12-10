@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/network-config", "crates/bn/ethswarm-proto", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/ethswarm-proto", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -54,6 +54,7 @@ signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server
 rvc-test-support = { path = "crates/vc/rvc-test-support", version = "0.9.0" }
 rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "0.9.0" }
 repo-root = { path = "crates/tools/repo-root", version = "0.9.0" }
+crypto-bls = { path = "crates/common/crypto-bls", version = "0.9.0" }
 network-config = { path = "crates/common/network-config", version = "0.9.0" }
 ethswarm-proto = { path = "crates/bn/ethswarm-proto", version = "0.9.0" }
 
@@ -113,7 +114,9 @@ lazy_static = "1.5"
 ethereum_serde_utils = "0.8"
 
 # Crypto
-blst = "0.3"
+# One blst, at the eth-swarm pin. Do not enable the `portable` feature.
+blst = "0.3.17"
+getrandom = "0.3"
 hex = "0.4"
 rand = "0.8.6"
 # One SSZ stack. The Rust crate names stay `ssz` and `ssz_derive` (`[lib] name`).
@@ -183,6 +186,8 @@ tracing-test = "0.2"
 # Bench harness (Phase-2 issue 2.13); cargo_bench_support only — no plotters/rayon
 # report deps, keeping the added surface minimal. Not run under nextest/CI.
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# Exact pin. Refresh the `.stderr` files when stable rustc changes a diagnostic.
+trybuild = "=1.0.122"
 
 # Optimize all third-party dependencies (incl. scrypt/bls/sha2 KDF+crypto) even in
 # debug/test builds. Workspace crates stay unoptimized for fast incremental builds and

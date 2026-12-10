@@ -14,6 +14,7 @@
 //! ESM-0.4 (`repo-root`) raises it to 33.
 //! ESM-1.1 (`network-config`) raises it to 34.
 //! ESM-1.6 (`ethswarm-proto`) raises it to 35.
+//! ESM-1.2 (`crypto-bls`) raises it to 36.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -31,7 +32,8 @@ use rvc_architecture_tests::{
 /// ESM-0.4 (`repo-root`) raises to 33.
 /// ESM-1.1 (`network-config`) raises to 34.
 /// ESM-1.6 (`ethswarm-proto`) raises to 35.
-const EXPECTED_MEMBER_COUNT: usize = 35;
+/// ESM-1.2 (`crypto-bls`) raises to 36.
+const EXPECTED_MEMBER_COUNT: usize = 36;
 
 // ---------------------------------------------------------------------------
 // Enumeration

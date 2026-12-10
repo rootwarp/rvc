@@ -221,6 +221,15 @@ jobs:
       - name: Check sigp SSZ revisions
         run: bash scripts/check-ssz-revs.sh
 
+      # Only spec-tests may enable crypto-bls/test-vectors. spec-tests is absent,
+      # so the script passes when no crate enables the feature.
+      - name: Only spec-tests may enable crypto-bls/test-vectors
+        run: bash scripts/check-bls-features.sh
+
+      # Under --all-features the verify gate compiles. This step is the failure mode.
+      - name: crypto-bls feature gate (aggregate only, trybuild)
+        run: cargo test -p crypto-bls --no-default-features --features aggregate --test compile_fail --locked
+
       # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
@@ -688,7 +697,7 @@ jobs:
         run: |
           shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
-          shellcheck scripts/check-dep-cycles.sh scripts/ci-area.sh scripts/ci-area-result.sh
+          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-area-result.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 
