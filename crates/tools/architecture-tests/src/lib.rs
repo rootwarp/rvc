@@ -402,6 +402,8 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     ("rvc-test-support", vc(Layer::Meta, "test-support", "PKI + mTLS harness")),
     // Integration-only spec vectors + KAT codegen; zero workspace out-edges.
     ("rvc-spec-vectors", vc(Layer::Meta, "spec-vectors", "spec vectors + KAT codegen")),
+    // Pinned JSON trusted setup and the PeerDAS cell API. No workspace out-edge.
+    ("crypto-kzg", class(Layer::Base, Group::Bn, Product::BeaconNode, "crypto-kzg", "pinned KZG")),
     // Engine API JSON for Gloas. Beacon-node base. One edge, to consensus-types.
     (
         "engine-api",
@@ -825,6 +827,16 @@ mod unit_tests {
         assert_eq!(row.layer, Layer::Base);
         assert_eq!(row.group, Group::Common);
         assert_eq!(row.product, Product::Shared);
+    }
+
+    #[test]
+    fn crypto_kzg_is_a_beacon_node_base_crate() {
+        let map = classification_map();
+        assert!(map.contains_key("crypto-kzg"), "crypto-kzg is classified");
+        let row = map["crypto-kzg"];
+        assert_eq!(row.layer, Layer::Base);
+        assert_eq!(row.group, Group::Bn);
+        assert_eq!(row.product, Product::BeaconNode);
     }
 
     #[test]

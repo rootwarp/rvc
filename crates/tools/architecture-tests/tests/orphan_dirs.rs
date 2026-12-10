@@ -17,6 +17,7 @@
 //! ESM-1.2 (`crypto-bls`) raises it to 36.
 //! ESM-1.4 (`consensus-types`) raises it to 37.
 //! ESM-1.5 (`engine-api`) raises it to 38.
+//! ESM-1.3 (`crypto-kzg`) raises it to 39.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -37,7 +38,8 @@ use rvc_architecture_tests::{
 /// ESM-1.2 (`crypto-bls`) raises to 36.
 /// ESM-1.4 (`consensus-types`) raises to 37.
 /// ESM-1.5 (`engine-api`) raises to 38.
-const EXPECTED_MEMBER_COUNT: usize = 38;
+/// ESM-1.3 (`crypto-kzg`) raises to 39.
+const EXPECTED_MEMBER_COUNT: usize = 39;
 
 // ---------------------------------------------------------------------------
 // Enumeration

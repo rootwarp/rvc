@@ -1,0 +1,23 @@
+[package]
+name = "crypto-kzg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+c-kzg.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# Pinned: the compile_fail `.stderr` snapshots depend on its normalization.
+trybuild.workspace = true

@@ -9,7 +9,8 @@
 //! `network-config` has no workspace path dependency. `crypto-bls` has no
 //! outgoing workspace path dependency. `rvc-crypto` depends on `crypto-bls`.
 //! `engine-api` is in `crates/bn` and depends on `consensus-types` in `common`.
-//! `ethswarm-proto` has no workspace path dependency.
+//! `crypto-kzg` and `ethswarm-proto` are in `crates/bn` and have no workspace
+//! path dependency.
 
 use std::path::PathBuf;
 

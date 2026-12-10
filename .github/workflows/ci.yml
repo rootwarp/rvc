@@ -230,6 +230,11 @@ jobs:
       - name: crypto-bls feature gate (aggregate only, trybuild)
         run: cargo test -p crypto-bls --no-default-features --features aggregate --test compile_fail --locked
 
+      # The bash test uses fixture trees. The script then checks this workspace.
+      # Do not set CARGO_NET_OFFLINE. cargo tree --target all needs every target.
+      - name: crypto-kzg uses only its pinned setup loader
+        run: bash scripts/tests/check-kzg-loaders.test.sh && bash scripts/check-kzg-loaders.sh
+
       # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
@@ -698,6 +703,8 @@ jobs:
           shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
           shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-area-result.sh
+          shellcheck scripts/check-kzg-loaders.sh
+          shellcheck scripts/tests/check-kzg-loaders.test.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 
