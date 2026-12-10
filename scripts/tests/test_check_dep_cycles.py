@@ -118,7 +118,8 @@ def _real_workspace_result(proc: subprocess.CompletedProcess[str]) -> None:
     """
     assert "dependency cycle:" not in proc.stderr
     if proc.returncode == 0:
-        assert "no dependency cycles among 0 workspace crates" in proc.stdout
+        # network-config is the only crate under crates/common or crates/bn.
+        assert "no dependency cycles among 1 workspace crates" in proc.stdout
         return
     assert "cargo metadata failed" in proc.stderr
     assert "offline mode" in proc.stderr

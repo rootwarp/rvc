@@ -371,6 +371,17 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "repo-root",
         class(Layer::Meta, Group::Tools, Product::Tool, "repo-root", "workspace root walk"),
     ),
+    // Pinned eth-clients network configs. Shared leaf. No workspace edges.
+    (
+        "network-config",
+        class(
+            Layer::Base,
+            Group::Common,
+            Product::Shared,
+            "network-config",
+            "pinned network configs",
+        ),
+    ),
     // Dev-only PKI/mTLS harness; already zero-out-edge pinned. Lives in crates/vc.
     ("rvc-test-support", vc(Layer::Meta, "test-support", "PKI + mTLS harness")),
     // Integration-only spec vectors + KAT codegen; zero workspace out-edges.
@@ -799,6 +810,19 @@ mod unit_tests {
         assert_eq!(
             from_class, from_const,
             "DOMAIN_PACKAGES must match CLASSIFICATION Layer::Domain entries"
+        );
+    }
+
+    #[test]
+    fn network_config_is_a_shared_base_crate() {
+        let row = classification_map().get("network-config").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Common
+                    && row.product == Product::Shared
+            }),
+            "network-config must be a shared Base crate in common, got {row:?}"
         );
     }
 

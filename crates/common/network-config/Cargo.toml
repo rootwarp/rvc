@@ -1,0 +1,22 @@
+[package]
+name = "network-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Pinned eth-clients network configs, the Fulu/Gloas fork schedule and blob parameters."
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# Open network files with O_NOFOLLOW | O_NONBLOCK. Check the owner against the
+# effective UID (geteuid). The workspace dependency enables `fs` and `process`.
+rustix = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

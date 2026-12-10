@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/network-config", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -54,6 +54,7 @@ signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server
 rvc-test-support = { path = "crates/vc/rvc-test-support", version = "0.9.0" }
 rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "0.9.0" }
 repo-root = { path = "crates/tools/repo-root", version = "0.9.0" }
+network-config = { path = "crates/common/network-config", version = "0.9.0" }
 
 # External
 async-trait = "0.1.92"
@@ -161,6 +162,8 @@ fd-lock = "4"
 
 # System info
 libc = "0.2"
+# Unix file and process calls. `fs` opens with O_NOFOLLOW. `process` reads the effective UID.
+rustix = { version = "1", features = ["fs", "process"] }
 
 # Log rotation
 tracing-appender = "0.2"

@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 33 crates (3 binaries + 30 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 34 crates (3 binaries + 31 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -13,6 +13,7 @@ RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 33
 ```mermaid
 graph TD
     BEACON["beacon<br/><i>HTTP client</i>"]
+    NETWORK_CONFIG["network-config<br/><i>pinned network configs</i>"]
     REPO_ROOT["repo-root<br/><i>workspace root walk</i>"]
     RVC["rvc<br/><i>orchestrator</i>"]
     RVC_ARCHITECTURE_TESTS["architecture-tests<br/><i>DAG + doc gates</i>"]
@@ -157,6 +158,7 @@ graph TD
     RVC_WEB3SIGNER_WIRE --> RVC_ETH_TYPES
 
     style BEACON fill:#20c997,color:#fff
+    style NETWORK_CONFIG fill:#51cf66,color:#fff
     style REPO_ROOT fill:#adb5bd,color:#333
     style RVC fill:#ff6b6b,color:#fff
     style RVC_ARCHITECTURE_TESTS fill:#adb5bd,color:#333

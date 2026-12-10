@@ -6,7 +6,7 @@
 //! A crate in `vc` does not depend on a crate in `bn`.
 //! A crate in `tools` or in `bin` may depend on any group.
 //! Synthetic edges prove each forbidden direction fails, because `crates/bn`
-//! and `crates/common` do not exist yet.
+//! does not exist yet.
 
 use std::path::PathBuf;
 
