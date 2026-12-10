@@ -1,6 +1,6 @@
 //! Shared generated bindings for `proto/signer.v2.proto`.
 //!
-//! This is the single `tonic_build` home for the signer v2 contract (RF3-14).
+//! This is the single `tonic_prost_build` home for the signer v2 contract (RF3-14).
 //! Consumers enable additive features:
 //! - `server` — generate server stubs (`*_server` modules)
 //! - `client` — generate client stubs (`*_client` modules)
@@ -415,7 +415,7 @@ mod tests {
             request: PartialSignPayloadAttestationRequest,
         ) -> Result<tonic::Response<PartialSignResponse>, tonic::Status>
         where
-            T: tonic::client::GrpcService<tonic::body::BoxBody>,
+            T: tonic::client::GrpcService<tonic::body::Body>,
             T::Error: Into<tonic::codegen::StdError>,
             T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
             <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
@@ -662,7 +662,7 @@ mod tests {
             root: SignRootRequest,
         ) -> Result<(), tonic::Status>
         where
-            T: tonic::client::GrpcService<tonic::body::BoxBody>,
+            T: tonic::client::GrpcService<tonic::body::Body>,
             T::Error: Into<tonic::codegen::StdError>,
             T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
             <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,

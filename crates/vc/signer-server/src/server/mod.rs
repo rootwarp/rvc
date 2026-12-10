@@ -614,12 +614,11 @@ async fn serve_until_shutdown(
     > = match grpc_listener {
         None => Box::pin(router.serve_with_shutdown(listen_addr, drain_signal)),
         Some(listener) => {
-            let incoming = tonic::transport::server::TcpIncoming::from_listener(
-                listener,
-                crate::grpc_tls::server_builder::TCP_NODELAY,
-                crate::grpc_tls::server_builder::TCP_KEEPALIVE,
-            )
-            .map_err(|e| ServerError::bind(e.to_string()))?;
+            // tonic 0.14 applies these options on each accepted socket.
+            // `From<TcpListener>` replaces `TcpIncoming::from_listener`.
+            let incoming = tonic::transport::server::TcpIncoming::from(listener)
+                .with_nodelay(Some(crate::grpc_tls::server_builder::TCP_NODELAY))
+                .with_keepalive(crate::grpc_tls::server_builder::TCP_KEEPALIVE);
             Box::pin(router.serve_with_incoming_shutdown(incoming, drain_signal))
         }
     };

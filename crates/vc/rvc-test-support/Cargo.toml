@@ -22,5 +22,5 @@ tempfile.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["net", "rt", "macros", "time"] }
 tokio-stream.workspace = true
-tonic = { workspace = true, features = ["transport", "tls"] }
+tonic = { workspace = true, features = ["transport", "tls-ring"] }
 wiremock.workspace = true

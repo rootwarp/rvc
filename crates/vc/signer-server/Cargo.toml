@@ -39,7 +39,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
-tonic = { workspace = true, features = ["tls"] }
+tonic = { workspace = true, features = ["tls-ring"] }
 tree_hash.workspace = true
 web3signer-wire.workspace = true
 # rustls reached via the `tokio_rustls::rustls` re-export so the HTTP transport
@@ -123,7 +123,7 @@ rand.workspace = true
 tokio-stream.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
-tonic = { workspace = true, features = ["tls"] }
+tonic = { workspace = true, features = ["tls-ring"] }
 tracing-test.workspace = true
 grpc-signer.workspace = true
 crypto = { workspace = true, features = ["test-utils"] }

@@ -17,16 +17,17 @@ server = []
 client = []
 
 [dependencies]
-# Used by tonic::include_proto! generated code (OUT_DIR); machete cannot see it.
+# Generated code in OUT_DIR uses these crates. cargo-machete cannot see that use.
 prost.workspace = true
 tonic = { workspace = true }
+tonic-prost.workspace = true
 
 [dev-dependencies]
 eth-types.workspace = true
 
 [build-dependencies]
 repo-root.workspace = true
-tonic-build.workspace = true
+tonic-prost-build.workspace = true
 
 [package.metadata.cargo-machete]
-ignored = ["prost"]
+ignored = ["prost", "tonic-prost"]

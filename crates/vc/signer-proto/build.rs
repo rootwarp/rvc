@@ -8,10 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Unrelated protos keep their own build scripts (see crates/vc/rvc).
     let proto_v2 = proto_root.join("signer.v2.proto");
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_server(cfg!(feature = "server"))
         .build_client(cfg!(feature = "client"))
-        .compile_protos(&[proto_v2], &[&proto_root])?;
+        .compile_protos(&[proto_v2], &[proto_root])?;
 
     Ok(())
 }

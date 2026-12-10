@@ -136,7 +136,7 @@ impl GrpcPeerRequester {
     /// If `peer.sni_cn` is empty and TLS is active, `connect` returns
     /// `Err(PeerClientError::Tls)`.  Callers must go through
     /// [`build_peer_connect_infos`] to guarantee `sni_cn` is populated.
-    /// Dial is lazy: tonic 0.12 `connect_lazy` re-dials after a failed RPC once the peer is listening (Q1), so an unreachable peer does not fail startup. `connect_timeout` bounds only the TCP handshake on the first RPC.
+    /// Dial is lazy: `connect_lazy` re-dials after a failed RPC once the peer is listening (Q1), so an unreachable peer does not fail startup. `connect_timeout` bounds only the TCP handshake on the first RPC.
     // `connect_lazy` is infallible; callers still `.await`.
     // `PeerClientError::Rpc` holds `tonic::Status` (~200 bytes). Rustc 1.98
     // lints that on async fns; the public error shape stays unchanged.
