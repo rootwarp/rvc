@@ -20,8 +20,40 @@ env:
 jobs:
   # Each job that runs Rust tests sets timeout-minutes, so a wedged test fails
   # the job instead of holding the runner for the 6-hour default (#789-6).
+  # The changes job selects an area. A required check still reports when its
+  # work job is skipped.
+  # A beacon-node pull request also runs check, test-all-features, and
+  # arch-gates. Those jobs compile, lint, test, and apply the architecture
+  # gates. The bn-check job is the beacon-node area.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_vc: ${{ steps.area.outputs.run_vc }}
+      run_bn: ${{ steps.area.outputs.run_bn }}
+      run_all: ${{ steps.area.outputs.run_all }}
+      vc_selected: ${{ steps.area.outputs.vc_selected }}
+      bn_selected: ${{ steps.area.outputs.bn_selected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: area
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.sha }}
+          CI_REF: ${{ github.ref }}
+        run: scripts/ci-area.sh
+
   check:
-    name: Check
+    name: Check (validator client)
+    needs: changes
+    if: "needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -275,7 +307,9 @@ jobs:
   # Do not set RVC_SPEC_VECTORS_REQUIRED: missing vector archives must stay
   # skipped. The spec-vectors job is the one that fetches them.
   test-all-features:
-    name: Test (all features)
+    name: Test (validator client)
+    needs: changes
+    if: "needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -435,8 +469,9 @@ jobs:
           exit "$fail"
 
   coverage:
-    name: Coverage
-    if: github.event_name == 'pull_request'
+    name: Coverage (validator client)
+    needs: changes
+    if: "github.event_name == 'pull_request' && needs.changes.outputs.vc_selected == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -509,8 +544,9 @@ jobs:
           path: coverage-summary.md
 
   arch-gates:
-    name: Architecture Gates
-    if: github.event_name == 'pull_request'
+    name: Architecture gates (validator client)
+    needs: changes
+    if: "github.event_name == 'pull_request' && (needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -570,8 +606,9 @@ jobs:
   # REQUIRED is job-local: coverage runs --workspace without fetching vectors
   # and must keep skipping (3.3b). A top-level env would turn that skip into RED.
   spec-vectors:
-    name: Spec Vectors
-    if: github.event_name == 'pull_request'
+    name: Spec vectors (validator client)
+    needs: changes
+    if: "github.event_name == 'pull_request' && needs.changes.outputs.vc_selected == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -628,9 +665,11 @@ jobs:
 
   # P1-A5 / issue 1.6: no Rust toolchain. Issue 6.5 widens pytest to
   # scripts/tests/ (validator_perf + attach + devnet). No cargo, no live job.
+  # Script tests read validator-client files, so this job runs on every pull request.
   scripts:
-    name: Scripts
-    if: github.event_name == 'pull_request'
+    name: Scripts (shared)
+    needs: changes
+    if: "github.event_name == 'pull_request'"
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -649,6 +688,7 @@ jobs:
         run: |
           shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
+          shellcheck scripts/check-dep-cycles.sh scripts/ci-area.sh scripts/ci-area-result.sh
 
       - name: Pytest (scripts)
         run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pyyaml==6.0.3 pytest scripts/tests/ -q
@@ -658,7 +698,8 @@ jobs:
   # script's own slot waits. A hung fixture dies here, not at the runner default.
   trace-e2e:
     name: Trace continuity (end to end)
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: "github.event_name == 'pull_request' && needs.changes.outputs.vc_selected == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -710,3 +751,138 @@ jobs:
           path: target/trace-e2e/spans.json
           if-no-files-found: ignore
           retention-days: 7
+
+  bn-check:
+    name: Check (beacon node work)
+    needs: changes
+    if: "needs.changes.outputs.bn_selected == 'true'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check dependency cycles in beacon-node and common crates
+        run: bash scripts/check-dep-cycles.sh
+
+  check-result:
+    name: Check
+    needs: [changes, check]
+    if: "always() && !cancelled()"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.check.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+
+  test-result:
+    name: Test (all features)
+    needs: [changes, test-all-features]
+    if: "always() && !cancelled()"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.test-all-features.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+
+  coverage-result:
+    name: Coverage
+    needs: [changes, coverage]
+    if: "always() && !cancelled() && github.event_name == 'pull_request'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.coverage.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+
+  arch-result:
+    name: Architecture Gates
+    needs: [changes, arch-gates]
+    if: "always() && !cancelled() && github.event_name == 'pull_request'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.arch-gates.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+
+  spec-result:
+    name: Spec Vectors
+    needs: [changes, spec-vectors]
+    if: "always() && !cancelled() && github.event_name == 'pull_request'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.spec-vectors.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+
+  scripts-result:
+    name: Scripts
+    needs: [changes, scripts]
+    if: "always() && !cancelled() && github.event_name == 'pull_request'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.scripts.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+
+  bn-result:
+    name: Check (beacon node)
+    needs: [changes, bn-check]
+    if: "always() && !cancelled()"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report the required check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WORK_RESULT: ${{ needs.bn-check.result }}
+        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
