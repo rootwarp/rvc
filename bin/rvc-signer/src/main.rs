@@ -115,7 +115,7 @@ async fn main() {
     // Phase-3 issue 3.5 spike conclusion: the appender itself *is* capable of an
     // independent file level — `telemetry::create_file_layer` filters each file
     // layer with its own `EnvFilter::new(config.level)` (see
-    // `crates/telemetry/src/file_appender.rs`), exactly as `bin/rvc` uses it.
+    // `crates/vc/telemetry/src/file_appender.rs`), exactly as `bin/rvc` uses it.
     // Delivering it for rvc-signer would require a new `--logfile`/`logfile_level`
     // CLI + `ResolvedConfig` surface (it has none today); per 3.5's bounded scope
     // it is deferred as a documented fallback rather than a rushed file path in a
@@ -256,8 +256,8 @@ fn default_tracing_sample_rate() -> f64 {
 ///
 /// Deliberate duplicate of the sibling resolver, not a shared helper.
 /// Sibling: `TracingConfig::resolve_endpoint` / `resolve_sample_rate`, cited by
-/// #417 at `crates/rvc/src/config/types.rs:437-458`. Those methods now live in
-/// `crates/rvc-config/src/sections/tracing.rs` (re-exported through `rvc::config`).
+/// #417 at `crates/vc/rvc/src/config/types.rs:437-458`. Those methods now live in
+/// `crates/vc/rvc-config/src/sections/tracing.rs` (re-exported through `rvc::config`).
 /// `test_signer_tracing_flag_env_default_parity_table` is the lock that keeps
 /// this copy equal to `rvc_config::TracingConfig::resolve_*`.
 ///
@@ -1173,8 +1173,8 @@ mod tests {
     ///
     /// Every row is flag → `OTEL_*` env → default, checked against
     /// `rvc_config::TracingConfig::resolve_*` (the sibling at
-    /// `crates/rvc/src/config/types.rs:437-458`, now
-    /// `crates/rvc-config/src/sections/tracing.rs`). The composed endpoint
+    /// `crates/vc/rvc/src/config/types.rs:437-458`, now
+    /// `crates/vc/rvc-config/src/sections/tracing.rs`). The composed endpoint
     /// covers TRC-1b path append. The captured `warn!` covers TRC-1a
     /// (`< 1.0` including `0.0` warns; `1.0` does not) and only runs when an
     /// endpoint resolved, matching `main`.

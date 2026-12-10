@@ -1,0 +1,210 @@
+//! ADR layer rule for `crates/{common,bn,vc,tools}` and `bin/`.
+//!
+//! The rule covers normal dependencies and dev-dependencies.
+//! A crate in `common` depends only on `common`.
+//! A crate in `bn` does not depend on a crate in `vc`.
+//! A crate in `vc` does not depend on a crate in `bn`.
+//! A crate in `tools` or in `bin` may depend on any group.
+//! Synthetic edges prove each forbidden direction fails, because `crates/bn`
+//! and `crates/common` do not exist yet.
+
+use std::path::PathBuf;
+
+use rvc_architecture_tests::{
+    group_deps_from_metadata, group_layer_violations, group_of_manifest_dir, DepKind, Group,
+    GroupDep, Product,
+};
+
+fn dep(from: &str, from_group: Group, to: &str, to_group: Group, kind: DepKind) -> GroupDep {
+    GroupDep { from: from.to_string(), from_group, to: to.to_string(), to_group, kind }
+}
+
+fn violation_text(edge: GroupDep) -> String {
+    group_layer_violations(&[edge]).join("\n")
+}
+
+#[test]
+fn bn_to_vc_normal_edge_is_forbidden() {
+    let text = violation_text(dep("cl-node", Group::Bn, "rvc", Group::Vc, DepKind::Normal));
+    assert!(text.contains("cl-node") && text.contains("rvc"), "{text}");
+    assert!(text.contains("bn") && text.contains("vc"), "{text}");
+    assert!(text.contains("normal"), "{text}");
+}
+
+#[test]
+fn bn_to_vc_dev_edge_is_forbidden() {
+    let text = violation_text(dep("cl-node", Group::Bn, "rvc", Group::Vc, DepKind::Dev));
+    assert!(text.contains("cl-node") && text.contains("rvc"), "{text}");
+    assert!(text.contains("dev"), "{text}");
+    assert!(!text.contains("normal"), "{text}");
+}
+
+#[test]
+fn vc_to_bn_normal_edge_is_forbidden() {
+    let text = violation_text(dep("rvc", Group::Vc, "cl-node", Group::Bn, DepKind::Normal));
+    assert!(text.contains("rvc") && text.contains("cl-node"), "{text}");
+    assert!(text.contains("normal"), "{text}");
+}
+
+#[test]
+fn vc_to_bn_dev_edge_is_forbidden() {
+    let text = violation_text(dep("rvc", Group::Vc, "cl-node", Group::Bn, DepKind::Dev));
+    assert!(text.contains("rvc") && text.contains("cl-node"), "{text}");
+    assert!(text.contains("dev"), "{text}");
+    assert!(!text.contains("normal"), "{text}");
+}
+
+#[test]
+fn common_to_bn_and_vc_edges_are_forbidden() {
+    for (to, to_group, kind) in [
+        ("cl-node", Group::Bn, DepKind::Normal),
+        ("cl-api", Group::Bn, DepKind::Dev),
+        ("rvc", Group::Vc, DepKind::Normal),
+        ("beacon", Group::Vc, DepKind::Dev),
+    ] {
+        let text = violation_text(dep("consensus-types", Group::Common, to, to_group, kind));
+        assert!(text.contains("consensus-types") && text.contains(to), "{text}");
+        assert!(text.contains("common"), "{text}");
+        let kind_word = match kind {
+            DepKind::Normal => "normal",
+            DepKind::Dev => "dev",
+        };
+        assert!(text.contains(kind_word), "{text}");
+    }
+}
+
+#[test]
+fn common_depends_only_on_common() {
+    for (to_group, to) in [(Group::Tools, "repo-root"), (Group::Bin, "rvc-bin")] {
+        let text =
+            violation_text(dep("network-config", Group::Common, to, to_group, DepKind::Normal));
+        assert!(text.contains("network-config") && text.contains(to), "{text}");
+        assert!(text.contains("common"), "{text}");
+    }
+    let ok = group_layer_violations(&[dep(
+        "network-config",
+        Group::Common,
+        "crypto-bls",
+        Group::Common,
+        DepKind::Dev,
+    )]);
+    assert!(ok.is_empty(), "{ok:?}");
+}
+
+#[test]
+fn bn_may_depend_on_common_bn_and_tools() {
+    let edges = [
+        dep("cl-node", Group::Bn, "consensus-types", Group::Common, DepKind::Normal),
+        dep("cl-node", Group::Bn, "cl-api", Group::Bn, DepKind::Dev),
+        dep("cl-node", Group::Bn, "testkit", Group::Tools, DepKind::Normal),
+        dep("cl-node", Group::Bn, "rvc-bin", Group::Bin, DepKind::Dev),
+    ];
+    let violations = group_layer_violations(&edges);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn vc_may_depend_on_common_vc_tools_and_bin() {
+    let edges = [
+        dep("rvc", Group::Vc, "consensus-types", Group::Common, DepKind::Normal),
+        dep("rvc", Group::Vc, "beacon", Group::Vc, DepKind::Normal),
+        dep("rvc", Group::Vc, "repo-root", Group::Tools, DepKind::Dev),
+        dep("rvc", Group::Vc, "rvc-bin", Group::Bin, DepKind::Dev),
+    ];
+    let violations = group_layer_violations(&edges);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn tools_and_bin_may_depend_on_any_group() {
+    let mut edges = Vec::new();
+    for from_group in [Group::Tools, Group::Bin] {
+        for (to_group, to) in [
+            (Group::Common, "consensus-types"),
+            (Group::Bn, "cl-node"),
+            (Group::Vc, "rvc"),
+            (Group::Tools, "repo-root"),
+            (Group::Bin, "rvc-bin"),
+        ] {
+            edges.push(dep("tool", from_group, to, to_group, DepKind::Dev));
+            edges.push(dep("tool", from_group, to, to_group, DepKind::Normal));
+        }
+    }
+    let violations = group_layer_violations(&edges);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn manifest_dir_selects_the_group() {
+    let cases = [
+        ("bin/rvc", Group::Bin),
+        ("crates/common/consensus-types", Group::Common),
+        ("crates/bn/cl-node", Group::Bn),
+        ("crates/vc/beacon", Group::Vc),
+        ("crates/tools/repo-root", Group::Tools),
+    ];
+    for (rel, group) in cases {
+        assert_eq!(group_of_manifest_dir(rel).unwrap(), group, "{rel}");
+        assert_eq!(group_of_manifest_dir(&format!("{rel}/Cargo.toml")).unwrap(), group, "{rel}");
+    }
+}
+
+#[test]
+fn a_crate_directly_under_crates_is_not_a_group() {
+    let result = group_of_manifest_dir("crates/beacon");
+    assert!(result.is_err(), "a flat crate path is not a group: {result:?}");
+    let err = result.unwrap_err();
+    assert!(err.contains("crates/beacon"), "{err}");
+}
+
+#[test]
+fn metadata_keeps_normal_and_dev_edges_and_drops_build_edges() {
+    let root = PathBuf::from("/ws");
+    let packages = serde_json::json!([
+        {
+            "name": "cl-node",
+            "manifest_path": "/ws/crates/bn/cl-node/Cargo.toml",
+            "dependencies": [
+                {"name": "rvc", "path": "/ws/crates/vc/rvc", "kind": null},
+                {"name": "beacon", "path": "/ws/crates/vc/beacon", "kind": "dev"},
+                {"name": "signer-proto", "path": "/ws/crates/vc/signer-proto", "kind": "build"},
+                {"name": "serde", "kind": null}
+            ]
+        },
+        {
+            "name": "rvc",
+            "manifest_path": "/ws/crates/vc/rvc/Cargo.toml",
+            "dependencies": []
+        }
+    ]);
+    let deps = group_deps_from_metadata(&root, packages.as_array().unwrap()).unwrap();
+    assert_eq!(deps.len(), 2, "{deps:?}");
+    assert!(deps.iter().any(|dep| dep.to == "rvc" && dep.kind == DepKind::Normal));
+    assert!(deps.iter().any(|dep| dep.to == "beacon" && dep.kind == DepKind::Dev));
+    assert!(deps.iter().all(|dep| dep.to != "signer-proto"), "{deps:?}");
+    let text = group_layer_violations(&deps).join("\n");
+    assert!(text.contains("normal") && text.contains("dev"), "{text}");
+}
+
+#[test]
+fn vc_layer_rules_apply_only_to_the_validator_client() {
+    assert!(rvc_architecture_tests::vc_layer_rules_apply(Product::ValidatorClient));
+    assert!(!rvc_architecture_tests::vc_layer_rules_apply(Product::BeaconNode));
+    assert!(!rvc_architecture_tests::vc_layer_rules_apply(Product::Shared));
+    assert!(!rvc_architecture_tests::vc_layer_rules_apply(Product::Tool));
+}
+
+#[test]
+fn the_workspace_obeys_the_group_layer_rule() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+    assert!(deps.iter().any(|dep| dep.from_group == Group::Vc), "{deps:?}");
+    assert!(deps.iter().any(|dep| dep.from_group == Group::Tools), "{deps:?}");
+    assert!(deps.iter().any(|dep| dep.kind == DepKind::Dev), "{deps:?}");
+    let err = group_of_manifest_dir("crates/beacon").unwrap_err();
+    assert!(err.contains("crates/beacon"), "{err}");
+}

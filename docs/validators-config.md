@@ -11,7 +11,7 @@ Unknown keys in `config.toml` and in the validators file fail startup.
 - **Global defaults** — fee recipient, gas limit, graffiti applied to every validator that doesn't override them.
 - **Per-validator overrides** — one `[[validators]]` entry per BLS pubkey, overriding any subset of the defaults plus builder/block-selection settings that have no global equivalent.
 
-It is loaded by `ValidatorStore::load_from_config` (`crates/validator-store/src/store.rs:88`), a component independent of the main `Config` struct — the main config only stores the *path* to this file.
+It is loaded by `ValidatorStore::load_from_config` (`crates/vc/validator-store/src/store.rs:88`), a component independent of the main `Config` struct — the main config only stores the *path* to this file.
 
 **Enabling it:**
 
@@ -29,7 +29,7 @@ A ready-to-copy sample lives at [`validators.example.toml`](../validators.exampl
 
 ### This file is effectively mandatory
 
-`rvc` has **no top-level fee recipient setting**. On startup, `ServiceBuilder::build_validator_store` (`crates/rvc/src/config/builder.rs:317-333`) refuses to start if the effective default fee recipient is the zero address:
+`rvc` has **no top-level fee recipient setting**. On startup, `ServiceBuilder::build_validator_store` (`crates/vc/rvc/src/config/builder.rs:317-333`) refuses to start if the effective default fee recipient is the zero address:
 
 ```
 default_fee_recipient is the zero address
@@ -129,7 +129,7 @@ Setting `builder_proposals` to false stops this process from re-sending the vali
 
 For any pubkey, `ValidatorStore::effective_config`/`effective_fee_recipient`/`effective_gas_limit`/`effective_graffiti`/`effective_block_selection_mode` merge the per-validator record over the global defaults in a single locked snapshot — reads are atomic with respect to concurrent writes, so a caller never sees half-updated defaults mixed with a half-updated override.
 
-If a validator is entirely absent from this file (no `[[validators]]` entry) but was loaded from a keystore, `ServiceBuilder::register_loaded_validators` (`crates/rvc/src/config/builder.rs:350-364`) adds it to the store as `enabled = true` with no overrides at startup — otherwise the fail-closed `enabled` default would silently block every validator when no `validators_config` is supplied at all. This registration is additive/idempotent: it never overwrites a pubkey that's already tracked (e.g. explicitly `enabled = false` in the TOML, or already disabled by the doppelganger-detection window).
+If a validator is entirely absent from this file (no `[[validators]]` entry) but was loaded from a keystore, `ServiceBuilder::register_loaded_validators` (`crates/vc/rvc/src/config/builder.rs:350-364`) adds it to the store as `enabled = true` with no overrides at startup — otherwise the fail-closed `enabled` default would silently block every validator when no `validators_config` is supplied at all. This registration is additive/idempotent: it never overwrites a pubkey that's already tracked (e.g. explicitly `enabled = false` in the TOML, or already disabled by the doppelganger-detection window).
 
 ---
 

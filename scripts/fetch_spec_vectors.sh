@@ -8,8 +8,8 @@ if [[ -z "${REPO_ROOT:-}" ]]; then
 else
     REPO_ROOT="$(cd "$REPO_ROOT" && pwd)"
 fi
-LOCK="${VECTORS_LOCK:-$REPO_ROOT/crates/rvc-spec-vectors/vectors.lock}"
-VECTORS_DIR="${VECTORS_DIR:-$REPO_ROOT/crates/rvc-spec-vectors/vectors}"
+LOCK="${VECTORS_LOCK:-$REPO_ROOT/crates/vc/rvc-spec-vectors/vectors.lock}"
+VECTORS_DIR="${VECTORS_DIR:-$REPO_ROOT/crates/vc/rvc-spec-vectors/vectors}"
 PRESET="${PRESET:-minimal}"
 
 # bash 3.2: unquoted regex on the RHS of =~.
@@ -18,7 +18,7 @@ FILE_RE='^[A-Za-z0-9._-]+(\.tar\.gz)?$'
 SHA_RE='^[0-9a-f]{64}$'
 PY_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
 SCRIPT_RE='^scripts/[A-Za-z0-9._-]+\.py$'
-OUTPUT_PREFIX='crates/rvc-spec-vectors/vectors-generated/'
+OUTPUT_PREFIX='crates/vc/rvc-spec-vectors/vectors-generated/'
 ARGV_TOKEN_RE='^(--[A-Za-z0-9-]+|0x[0-9a-fA-F]+|[A-Za-z0-9._-]+)$'
 
 die() {

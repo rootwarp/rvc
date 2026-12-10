@@ -49,8 +49,8 @@ Then adapt only what this repository requires.
 1. Run `scripts/esm/migrate-crate.sh` with the crate name and the group (`common`, `bn`, `vc`, or `tools`). The script copies the crate from `a0b8f25`. The commit trailer is `Migrated-From: rootwarp/eth-swarm@a0b8f25` plus the source path.
 2. Run `scripts/esm/check-provenance.sh`. The script prints verbatim files, adapted files, new files, and the adapted line count. The script exits non-zero above 1,800 adapted lines. Put that summary in the pull-request body. Review the adaptations.
 3. Add the crate to workspace `members`. Each dependency uses `workspace = true`.
-4. Register the crate with the architecture tests. Add a row to `CLASSIFICATION` in `crates/architecture-tests/src/lib.rs`. Update `EXPECTED_MEMBER_COUNT` in `crates/architecture-tests/tests/orphan_dirs.rs`. Run `make architecture-doc`.
-5. Adapt lints, the KAT policy, the layer rule, and paths. A production `unsafe` file in a beacon-node crate follows the decision record. The file sets `#![allow(unsafe_code)]`. Each block has a `// SAFETY:` comment. The file is on the reviewed allow-list. Do not add an entry to `EXEMPTIONS` in `crates/architecture-tests/tests/kat_policy.rs`. A new root test has a KAT constant or a `kat_exempt` reason.
+4. Register the crate with the architecture tests. Add a row to `CLASSIFICATION` in `crates/tools/architecture-tests/src/lib.rs`. Update `EXPECTED_MEMBER_COUNT` in `crates/tools/architecture-tests/tests/orphan_dirs.rs`. Run `make architecture-doc`.
+5. Adapt lints, the KAT policy, the layer rule, and paths. A production `unsafe` file in a beacon-node crate follows the decision record. The file sets `#![allow(unsafe_code)]`. Each block has a `// SAFETY:` comment. The file is on the reviewed allow-list. Do not add an entry to `EXEMPTIONS` in `crates/tools/architecture-tests/tests/kat_policy.rs`. A new root test has a KAT constant or a `kat_exempt` reason.
 6. Port a guard script that names this crate last. Port its tests and its CI step in the same pull request.
 7. Every required CI gate is green before the pull request opens:
    - `cargo fmt --all -- --check`

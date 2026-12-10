@@ -96,7 +96,7 @@ clean:
 	cargo clean
 
 # Regenerate ARCHITECTURE.md crate-count + dependency graph from cargo metadata.
-# CI enforces doc == generated via crates/architecture-tests.
+# CI enforces doc == generated via crates/tools/architecture-tests.
 architecture-doc:
 	cargo run -p rvc-architecture-tests --bin generate-architecture-md
 
@@ -124,13 +124,13 @@ spec-vectors-regen:
 # vectors-generated/signing-roots/signing_roots.yaml (D28). Island L3
 # signing roots are copied into src/gloas_signing_kat.rs (sibling of --out)
 # from vectors-generated/gloas-signing-roots/signing_roots.yaml.
-# --gloas-out emits crates/rvc-gloas/src/spec_kat.rs from both preset archives
-# under crates/rvc-spec-vectors/vectors/<SPEC_TAG>.
+# --gloas-out emits crates/vc/rvc-gloas/src/spec_kat.rs from both preset archives
+# under crates/vc/rvc-spec-vectors/vectors/<SPEC_TAG>.
 spec-kat:
 	cargo run -p rvc-spec-vectors --bin gen-spec-kat -- \
-		--vectors crates/rvc-spec-vectors/tests/fixtures \
-		--out crates/rvc-spec-vectors/src/spec_kat.rs \
-		--gloas-out crates/rvc-gloas/src/spec_kat.rs
+		--vectors crates/vc/rvc-spec-vectors/tests/fixtures \
+		--out crates/vc/rvc-spec-vectors/src/spec_kat.rs \
+		--gloas-out crates/vc/rvc-gloas/src/spec_kat.rs
 
 # All checks (CI)
 ci: fmt-check clippy test

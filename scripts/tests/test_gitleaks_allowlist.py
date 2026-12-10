@@ -318,11 +318,18 @@ def test_every_rule_allowlist_is_and_path_bound_and_anchored():
                     assert len(value) >= 35
 
     assert any("docs/running-guide.md" == unescape_anchored(path) for path in seen_paths)
+    # Historical `crates/<crate>` anchors stay in the allowlist. The files moved.
     for required in (
-        "docs/running-guide.md",
         "crates/beacon/src/types.rs",
         "crates/slashing/src/db/interchange.rs",
         "crates/signer-server/src/http_api/tls_config/tests.rs",
+    ):
+        assert required in seen_files
+        current = required.replace("crates/", "crates/vc/", 1)
+        assert current in seen_files
+        assert (ROOT / current).is_file(), current
+    for required in (
+        "docs/running-guide.md",
         "validators.example.toml",
     ):
         assert required in seen_files

@@ -1,0 +1,28 @@
+[package]
+name = "rvc-architecture-tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+repo-root.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+ra-ap-rustc_lexer = "=0.178.0"
+syn = { version = "=2.0.117", features = ["full", "visit", "extra-traits"] }
+toml.workspace = true
+observability.workspace = true
+# DAG-neutral: build_edge_map / architecture_no_cycles filter production edges only
+# (`kind` null — architecture_no_cycles.rs:132). Dev-deps do not add production
+# out-edges to zero-out-edge leaves rvc-telemetry / rvc-observability (:74-82/:326-342).
+telemetry.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["registry"] }
+
+[[bin]]
+name = "generate-architecture-md"
+path = "src/bin/generate_architecture_md.rs"

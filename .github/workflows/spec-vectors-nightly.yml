@@ -63,8 +63,8 @@ jobs:
         id: spec-vector-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: crates/rvc-spec-vectors/vectors/**/*.tar.gz
-          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/rvc-spec-vectors/vectors.lock') }}
+          path: crates/vc/rvc-spec-vectors/vectors/**/*.tar.gz
+          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/vc/rvc-spec-vectors/vectors.lock') }}
 
       - name: Report spec-vector cache
         run: echo "spec-vector cache-hit=${{ steps.spec-vector-cache.outputs.cache-hit }}"

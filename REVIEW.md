@@ -83,7 +83,7 @@ Most are defensible (e.g., `.expect("non-empty")` after a length check), but the
 
 #### 2. Missing Sync Status Validation at Startup
 
-**File**: `crates/rvc/src/startup.rs:112`
+**File**: `crates/vc/rvc/src/startup.rs:112`
 
 ```
 TODO: integrate actual sync status check via node/syncing endpoint
@@ -117,7 +117,7 @@ The voluntary exit adapter panics if system time is before 1970-01-01. While ext
 
 #### 5. Global Metrics Registry
 
-**File**: `crates/metrics/src/lib.rs:14-20`
+**File**: `crates/vc/metrics/src/lib.rs:14-20`
 
 ```rust
 lazy_static! {

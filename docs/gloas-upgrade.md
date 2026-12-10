@@ -18,7 +18,7 @@ time.
 
 ### `[fork_schedule]` — local Gloas epoch and version
 
-TOML only (`crates/rvc-config/src/sections/fork_schedule.rs`). Unknown keys
+TOML only (`crates/vc/rvc-config/src/sections/fork_schedule.rs`). Unknown keys
 under the table fail startup and name the key.
 
 | Key | Role |
@@ -28,20 +28,20 @@ under the table fail startup and name the key.
 
 The BN half is `/eth/v1/config/spec` keys `GLOAS_FORK_EPOCH` /
 `GLOAS_FORK_VERSION`, parsed by `parse_fork_schedule`
-(`crates/beacon/src/types.rs`). A missing BN key uses the unscheduled sentinels
+(`crates/vc/beacon/src/types.rs`). A missing BN key uses the unscheduled sentinels
 `u64::MAX` / `[0xFF; 4]`. A scheduled `GLOAS_FORK_EPOCH` with no
 `GLOAS_FORK_VERSION` is a parse error. A present but malformed value is a parse
 error that names that key.
 
 On `network = "hoodi"` and `network = "sepolia"`, the preset holds the Gloas
 pair of the network, and an empty table uses it
-(`Config::effective_fork_schedule`, `crates/rvc/src/config/types.rs`). A key
+(`Config::effective_fork_schedule`, `crates/vc/rvc/src/config/types.rs`). A key
 that you set must have the preset value, or startup fails with
 `[fork_schedule] ... does not match <network> preset`. The rvc slashing
 database and the remote-signer probe also use the preset pair.
 
 `rvc-signer` uses the same rule (`ForkScheduleConfig::with_preset_gloas`,
-`crates/rvc-config/src/sections/fork_schedule.rs`) for the Gloas epoch of its
+`crates/vc/rvc-config/src/sections/fork_schedule.rs`) for the Gloas epoch of its
 slashing database. Its network is `--network` or `[signer] network`
 (default `mainnet`). On Hoodi and Sepolia, a signer without `[fork_schedule]`
 rejects a None==None attestation from the Gloas epoch of the preset. A
@@ -58,8 +58,8 @@ pair applies only to the mainnet root or to no root, not to a custom root.
 rvc loads the fork schedule one time, at boot. Set this table before the
 Gloas epoch. You can set it before or after the BNs get the upgrade.
 
-Startup reconciles the two sources (`crates/rvc/src/startup.rs`
-`reconcile_gloas_fork_schedule`, applied from `crates/rvc/src/bootstrap/services.rs`):
+Startup reconciles the two sources (`crates/vc/rvc/src/startup.rs`
+`reconcile_gloas_fork_schedule`, applied from `crates/vc/rvc/src/bootstrap/services.rs`):
 
 - both unscheduled → start
 - BN scheduled → both sources must supply the same epoch **and** version
@@ -92,7 +92,7 @@ gloas_fork_version = "0x07000000"
 
 The admission re-check (one time each epoch, main and proposer pools) compares
 each BN with the schedule of rvc (`classify_identity`,
-`crates/bn-manager/src/admission.rs`):
+`crates/vc/bn-manager/src/admission.rs`):
 
 | The BN schedules | Before the Gloas epoch | From the Gloas epoch |
 |------------------|------------------------|----------------------|
@@ -117,7 +117,7 @@ rvc. A revoked BN is admitted again at the first re-check that matches.
 
 Startup needs the BNs to agree with each other
 (`BnManager::agreed_spec_and_genesis_with_local_fork`,
-`crates/bn-manager/src/manager.rs`). The local Gloas pair (the table, or the
+`crates/vc/bn-manager/src/manager.rs`). The local Gloas pair (the table, or the
 preset pair) goes into that agreement. Before the Gloas epoch, a BN with that
 pair and a BN without Gloas agree, and both are admitted. rvc signs with the
 pair, and the table of the section above applies to each BN. The log line is
@@ -148,7 +148,7 @@ gloas_fork_version = "0x80000910"
 
 ### `[timing]` — six Gloas `*_DUE_BPS*` keys
 
-TOML only (`crates/rvc-config/src/sections/timing.rs`). Unknown keys under the
+TOML only (`crates/vc/rvc-config/src/sections/timing.rs`). Unknown keys under the
 table fail startup and name the key. Values are basis points of the slot
 duration. Deadline milliseconds are `bps * slot_duration_ms / 10000`.
 
@@ -170,9 +170,9 @@ pair and stay on the pre-Gloas TOML keys.
 Pre-Gloas `attestation_due_bps` / `aggregate_due_bps` stay 3333 / 6667 (3999 ms
 / 8000 ms on a 12 s slot). Some devnets set `aggregate_due_bps_gloas = 6667`.
 
-Runtime selection is `DeadlineSchedule::for_fork` (`crates/timing/src/clock.rs`):
+Runtime selection is `DeadlineSchedule::for_fork` (`crates/vc/timing/src/clock.rs`):
 `>= Gloas` takes the Gloas set, built from these six keys in
-`crates/rvc/src/config/builder.rs`. A TOML-only change moves the deadline
+`crates/vc/rvc/src/config/builder.rs`. A TOML-only change moves the deadline
 without a rebuild.
 
 Phase order is validated at startup: Gloas attestation ≤ aggregate ≤ payload
@@ -195,7 +195,7 @@ payload_attestation_due_bps = 7500
 ## `SECONDS_PER_SLOT` → `SLOT_DURATION_MS`
 
 Slot duration is read from the BN `/eth/v1/config/spec` map
-(`crates/beacon/src/types.rs` `parse_slot_duration_ms`):
+(`crates/vc/beacon/src/types.rs` `parse_slot_duration_ms`):
 
 | Spec key | Unit | How rvc uses it |
 |----------|------|-----------------|
@@ -295,7 +295,7 @@ Consequences:
 - Do not point rvc at a third-party Web3Signer for Gloas PTC, proposer
   preferences, builder-request auth, or Gloas block/aggregate duties and
   expect them to sign.
-- The in-tree signer is `bin/rvc-signer` (`crates/signer-server`). Gloas
+- The in-tree signer is `bin/rvc-signer` (`crates/vc/signer-server`). Gloas
   block, aggregate, and self-build envelope duties run over gRPC. The
   Web3Signer HTTP wire for those Gloas types is deferred; an HTTP signer
   without the types must reject them rather than mis-sign.

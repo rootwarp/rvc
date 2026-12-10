@@ -33,8 +33,8 @@
 # crates/beacon/src/client.rs, crates/eth-types/src/duties.rs, and
 # crates/grpc-signer/src/client.rs. That text is not in the current files.
 # The crates/rvc/src/background_tasks/config_url.rs entry is for history
-# findings too. Its identifiers are still in the current file, but no
-# current line has the shape that the rule captures.
+# findings. The same identifiers have a crates/vc/rvc/... entry for the
+# current file. No current line has the shape that the rule captures.
 # crates/duty-tracker/src/tracker.rs and ARCHITECTURE.md are
 # current files and their allowlisted text is in them. ARCHITECTURE.md is
 # generated (generate-architecture-md), so its text changes only with the
@@ -181,6 +181,17 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/beacon/src/client\.rs$''',
+]
+regexes = [
+  '''^0x93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a$''',
+  '''^0xa1234f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74b$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/beacon/src/types\.rs$''',
 ]
 regexes = [
@@ -191,7 +202,27 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/beacon/src/types\.rs$''',
+]
+regexes = [
+  '''^0x93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/crypto/examples/log_sample\.rs$''',
+]
+regexes = [
+  '''^93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/crypto/examples/log_sample\.rs$''',
 ]
 regexes = [
   '''^93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a$''',
@@ -212,7 +243,28 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/crypto/src/key_manager\.rs$''',
+]
+regexes = [
+  '''^9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07$''',
+  '''^a99a76ed7796f7be22d5b7e85deeb7c5677e88e511e0b337618f8c4eb61349b4bf2d153f649f7b53359fe8b94a38e44c$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/crypto/src/keystore\.rs$''',
+]
+regexes = [
+  '''^9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/crypto/src/keystore\.rs$''',
 ]
 regexes = [
   '''^9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07$''',
@@ -244,6 +296,16 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/duty\-tracker/src/tracker\.rs$''',
+]
+regexes = [
+  '''^0xpubkey_1234$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/eth\-types/src/duties\.rs$''',
 ]
 regexes = [
@@ -254,7 +316,27 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/eth\-types/src/duties\.rs$''',
+]
+regexes = [
+  '''^0xabcdef1234567890$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/keymanager\-api/src/auth\.rs$''',
+]
+regexes = [
+  '''^abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/keymanager\-api/src/auth\.rs$''',
 ]
 regexes = [
   '''^abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789$''',
@@ -276,7 +358,29 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/observability/src/logging\.rs$''',
+]
+regexes = [
+  '''^0x0x93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a$''',
+  '''^93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a$''',
+  '''^0x93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/rvc\-spec\-vectors/src/builder_request_auth_kat\.rs$''',
+]
+regexes = [
+  '''^0x1234567890abcdef$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/rvc\-spec\-vectors/src/builder_request_auth_kat\.rs$''',
 ]
 regexes = [
   '''^0x1234567890abcdef$''',
@@ -287,6 +391,17 @@ description = "Rust identifiers (a const name and a local variable) in history, 
 condition = "AND"
 paths = [
   '''^crates/rvc/src/background_tasks/config_url\.rs$''',
+]
+regexes = [
+  '''^DEFAULT_PUBKEY$''',
+  '''^child_keys_are_pubkeys$''',
+]
+
+[[rules.allowlists]]
+description = "current config_url.rs Rust identifiers, not secrets"
+condition = "AND"
+paths = [
+  '''^crates/vc/rvc/src/background_tasks/config_url\.rs$''',
 ]
 regexes = [
   '''^DEFAULT_PUBKEY$''',
@@ -458,7 +573,90 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/slashing/src/db/interchange\.rs$''',
+]
+regexes = [
+  '''^0xb845089a1457f811bfc000588fbb4e713$''',
+  '''^0xb845089a1457f811bfc000588fbb4e7136$''',
+  '''^0xb845089a1457f811bfc000588fbb4e71366$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669b$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8c$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce0$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce06$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060e$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6b$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6e$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ec$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece0$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09a$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09af$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc37$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc379$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc37941$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc379410$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c9$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91c$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca7$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73a$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73ac$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acd$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e54$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e545$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e54571$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e545712$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d5$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d587$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d5872$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723b$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723be$''',
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723bed$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/slashing/src/db/open\.rs$''',
+]
+regexes = [
+  '''^0xabcdef1234567890$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/slashing/src/db/open\.rs$''',
 ]
 regexes = [
   '''^0xabcdef1234567890$''',
@@ -478,7 +676,27 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/slashing/src/types\.rs$''',
+]
+regexes = [
+  '''^0xb845089a1457f811bfc000588fbb4e713669be8ce060ea6be3c6ece09afc3794106c91ca73acda5e5457122d58723bed$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/telemetry/src/format\.rs$''',
+]
+regexes = [
+  '''^0x93247f2209\.\.\.611df74a$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/telemetry/src/format\.rs$''',
 ]
 regexes = [
   '''^0x93247f2209\.\.\.611df74a$''',
@@ -576,7 +794,28 @@ regexes = [
 description = "Exact fixture values"
 condition = "AND"
 paths = [
+  '''^crates/vc/grpc\-signer/src/client\.rs$''',
+]
+regexes = [
+  '''^\-\-\-\-\-BEGIN PRIVATE KEY\-\-\-\-\-\\nMIIB\\n\-\-\-\-\-END PRIVATE KEY\-\-\-\-\-$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
   '''^crates/signer\-server/src/http_api/tls_config/tests\.rs$''',
+]
+regexes = [
+  '''^\-\-\-\-\-BEGIN EC PRIVATE KEY\-\-\-\-\-\\nS0xNTk9QUVJT\\n\-\-\-\-\-END EC PRIVATE KEY\-\-\-\-\-$''',
+  '''^\-\-\-\-\-BEGIN RSA PRIVATE KEY\-\-\-\-\-\\nQUJDRUZHSElK\\n\-\-\-\-\-END RSA PRIVATE KEY\-\-\-\-\-$''',
+  '''^\-\-\-\-\-BEGIN ENCRYPTED PRIVATE KEY\-\-\-\-\-\\nMIIB\.\.\.\\n\-\-\-\-\-END ENCRYPTED PRIVATE KEY\-\-\-\-\-$''',
+]
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/vc/signer\-server/src/http_api/tls_config/tests\.rs$''',
 ]
 regexes = [
   '''^\-\-\-\-\-BEGIN EC PRIVATE KEY\-\-\-\-\-\\nS0xNTk9QUVJT\\n\-\-\-\-\-END EC PRIVATE KEY\-\-\-\-\-$''',

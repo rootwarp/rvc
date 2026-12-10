@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the pinned protoc release on a Linux x64 runner and add it to
-# GITHUB_PATH. Each CI job that builds crates/signer-proto calls this script
+# GITHUB_PATH. Each CI job that builds crates/vc/signer-proto calls this script
 # through .github/actions/install-protoc, so all jobs use one pin.
 #
 # The script makes no GitHub API call. When PROTOC_CACHE_DIR holds the release

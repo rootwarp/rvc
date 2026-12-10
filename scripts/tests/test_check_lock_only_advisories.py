@@ -21,7 +21,7 @@ CANARY_RUN = "python3 scripts/lock_only_advisories_canary.py"
 DENY_RUN = "cargo deny check advisories sources"
 
 CLEAN_GRAPH = """\
-rvc v0.9.0 (/work/crates/rvc)
+rvc v0.9.0 (/work/crates/vc/rvc)
 url v2.5.9
 serde_with v3.17.0
 vsss-rs v5.3.0

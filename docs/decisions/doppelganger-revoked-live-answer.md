@@ -89,7 +89,7 @@ Get a maintainer decision first.
 
 ## Observability
 
-Both counters are in `crates/bn-manager/src/metrics.rs` and have the label
+Both counters are in `crates/vc/bn-manager/src/metrics.rs` and have the label
 `endpoint` (`scheme://host:port`, with no user information and no path):
 
 - `rvc_doppelganger_liveness_revoked_in_flight_total`: one increment for each
@@ -105,7 +105,7 @@ unobserved.
 
 ## Tests that pin this decision
 
-All are in `crates/bn-manager/src/manager.rs`:
+All are in `crates/vc/bn-manager/src/manager.rs`:
 
 - `liveness_from_a_node_revoked_mid_request_is_not_a_live_sample`: the only
   answer is live, from a node revoked in flight. The merged call returns

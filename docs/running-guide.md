@@ -1129,7 +1129,7 @@ Tear down with `docker compose --profile tracing down` (or plain
 
 Head sampling decides keep or drop when the root span is created. The
 `"Missed attestation deadline"` warn
-(`crates/rvc/src/orchestrator/coordinator/mod.rs`, `warn_if_attestation_overrun`
+(`crates/vc/rvc/src/orchestrator/coordinator/mod.rs`, `warn_if_attestation_overrun`
 at line 977, `warn!` at line 981) fires seconds later. A head sampler cannot
 go back and keep a trace it already dropped. Collector-side tail sampling
 can: it holds the trace briefly, then decides.

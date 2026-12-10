@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 32 crates (3 binaries + 29 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 33 crates (3 binaries + 30 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -13,6 +13,7 @@ RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 32
 ```mermaid
 graph TD
     BEACON["beacon<br/><i>HTTP client</i>"]
+    REPO_ROOT["repo-root<br/><i>workspace root walk</i>"]
     RVC["rvc<br/><i>orchestrator</i>"]
     RVC_ARCHITECTURE_TESTS["architecture-tests<br/><i>DAG + doc gates</i>"]
     RVC_BIN["bin/rvc<br/><i>CLI entry point</i>"]
@@ -70,6 +71,7 @@ graph TD
     RVC --> RVC_SLASHING
     RVC --> RVC_TIMING
     RVC --> RVC_VALIDATOR_STORE
+    RVC_ARCHITECTURE_TESTS --> REPO_ROOT
     RVC_BIN --> BEACON
     RVC_BIN --> RVC
     RVC_BIN --> RVC_CRYPTO
@@ -155,6 +157,7 @@ graph TD
     RVC_WEB3SIGNER_WIRE --> RVC_ETH_TYPES
 
     style BEACON fill:#20c997,color:#fff
+    style REPO_ROOT fill:#adb5bd,color:#333
     style RVC fill:#ff6b6b,color:#fff
     style RVC_ARCHITECTURE_TESTS fill:#adb5bd,color:#333
     style RVC_BIN fill:#4a9eff,color:#fff
@@ -378,7 +381,7 @@ flowchart TD
     style J fill:#51cf66,color:#fff
 ```
 
-`sign_block` reserves with `SlashingDb::reserve_block`, which commits the slashing row and releases the SQLite connection before the BLS sign. The per-pubkey `OwnedMutexGuard` is moved into `spawn_blocking` (`core.rs:1077` and `core.rs:1126` in `crates/signer/src/core.rs`) and stays held through reserve, the sign, and any reconcile. A signed block is published with that row already committed. An unsigned outcome under `DiscardStagedRow` (in-process) reconciles the reservation while the same lock is still held. `RetainStagedRow` (remote-capable) leaves the committed row.
+`sign_block` reserves with `SlashingDb::reserve_block`, which commits the slashing row and releases the SQLite connection before the BLS sign. The per-pubkey `OwnedMutexGuard` is moved into `spawn_blocking` (`core.rs:1077` and `core.rs:1126` in `crates/vc/signer/src/core.rs`) and stays held through reserve, the sign, and any reconcile. A signed block is published with that row already committed. An unsigned outcome under `DiscardStagedRow` (in-process) reconciles the reservation while the same lock is still held. `RetainStagedRow` (remote-capable) leaves the committed row.
 
 ## Signing Flow
 
@@ -524,7 +527,7 @@ Defined via `proto/signer.proto`:
 - `SignerService` — `Sign`, `ListPublicKeys`, `GetStatus` RPCs.
 - `PeerSignerService` — `PartialSign` RPC for DVT peer-to-peer coordination.
 
-### `crates/rvc` — Core Orchestrator
+### `crates/vc/rvc` — Core Orchestrator
 
 Central coordination crate. Contains:
 
@@ -534,7 +537,7 @@ Central coordination crate. Contains:
 - **Adapter modules** — `beacon_adapter`, `keymanager_adapters` bridge domain traits to concrete services.
 - **gRPC DutyTracker service** — Exposes a `Healthz` RPC via tonic.
 
-### `crates/bn-manager` — Multi-BN Management
+### `crates/vc/bn-manager` — Multi-BN Management
 
 Manages connections to one or more Beacon Nodes with strategy-based selection, health scoring, failover, sync status monitoring, and SSE event subscription.
 
@@ -545,7 +548,7 @@ Manages connections to one or more Beacon Nodes with strategy-based selection, h
 - **SSE events** — Head, ChainReorg, FinalizedCheckpoint, Block.
 - **Sync checking** — Monitors `el_offline`, `is_optimistic`, `sync_distance`.
 
-### `crates/block-service` — Block Proposals
+### `crates/vc/block-service` — Block Proposals
 
 Orchestrates the block proposal lifecycle: RANDAO reveal → block production → slashing check → signing → publication.
 
@@ -553,7 +556,7 @@ Orchestrates the block proposal lifecycle: RANDAO reveal → block production �
 - **`BeaconBlockClient` trait** — `produce_block`, `publish_block`, `publish_blinded_block`.
 - Handles both full and blinded (MEV) blocks via `Eth-Execution-Payload-Blinded` header.
 
-### `crates/builder` — MEV & Builder Integration
+### `crates/vc/builder` — MEV & Builder Integration
 
 Builder registration management and proposer preparation.
 
@@ -561,7 +564,7 @@ Builder registration management and proposer preparation.
 - **`prepare_proposers`** — Sends fee recipients to BN at epoch start.
 - Registration is the epoch boundary runner's BuilderRegistration step. It re-sends every builder key's registration in each epoch, signs only new or changed keys, and retries a failed send at the next slot of the epoch.
 
-### `crates/doppelganger` — Doppelganger Detection
+### `crates/vc/doppelganger` — Doppelganger Detection
 
 Detects duplicate validator instances before activating signing (Lodestar pattern).
 
@@ -569,19 +572,19 @@ Detects duplicate validator instances before activating signing (Lodestar patter
 - **Restart-aware** — Validators with recent slashing DB entries skip detection.
 - **`ForwardWindowStatus`** — `Unmonitored`, `Pending`, `Safe`, `Detected`.
 
-### `crates/beacon` — Beacon Node HTTP Client
+### `crates/vc/beacon` — Beacon Node HTTP Client
 
 Low-level async HTTP client for the Ethereum Beacon Node API. Provides methods for all standard endpoints: duties, block production, attestations, sync committees, voluntary exits, validator liveness. Includes configurable retry logic with exponential backoff.
 
 Used internally by `bn-manager`; domain crates depend on `BeaconNodeClient` trait instead.
 
-### `crates/eth-types` — Ethereum Consensus Types
+### `crates/vc/eth-types` — Ethereum Consensus Types
 
 Pure data types with SSZ encoding/decoding and tree hashing. Defines all consensus types: `Slot`, `Epoch`, `Root`, `ForkName`, `ForkSchedule`, `AttestationData`, `SingleAttestation` (EIP-7549), `BeaconBlock`, `BlindedBeaconBlock`, `SyncCommitteeMessage`, `SyncCommitteeContribution`, `ValidatorRegistrationV1`, `VoluntaryExit`, `DepositMessage`, `DepositData`, `BLSToExecutionChange`, `SignedBLSToExecutionChange`, and all domain constants.
 
 Quoted-integer serde via `ethereum_serde_utils` for API compatibility. No business logic. No internal dependencies.
 
-### `crates/crypto` — BLS Cryptography, Signing & Key Derivation
+### `crates/vc/crypto` — BLS Cryptography, Signing & Key Derivation
 
 Wraps the `blst` library for BLS12-381 operations and provides key generation:
 
@@ -596,7 +599,7 @@ Wraps the `blst` library for BLS12-381 operations and provides key generation:
 - **Signing functions** — `sign_attestation`, `sign_block`, `sign_randao_reveal`, `sign_sync_committee_message`, `sign_contribution_and_proof`, `sign_aggregate_and_proof`, `sign_selection_proof`, `sign_voluntary_exit`, `sign_builder_registration`.
 - **`Zeroize` on drop**, `SecretString` for passwords.
 
-### `crates/signer` — Safe Signing with Slashing Protection
+### `crates/vc/signer` — Safe Signing with Slashing Protection
 
 Combines `crypto` and `slashing` into a safe signing workflow:
 
@@ -604,7 +607,7 @@ Combines `crypto` and `slashing` into a safe signing workflow:
 - **`ValidatorSigner` trait** — Methods for all message types: attestations, blocks, sync committee, aggregation, RANDAO, voluntary exits, builder registrations.
 - **Fail-closed** — Any slashing DB error refuses to sign.
 
-### `crates/slashing` — Slashing Protection (EIP-3076)
+### `crates/vc/slashing` — Slashing Protection (EIP-3076)
 
 SQLite-backed slashing protection for attestations and blocks:
 
@@ -627,7 +630,7 @@ the 38 minimal-strategy EIP-3076 conformance cases depend on watermark maxima pr
 interchange import (RF2-12). Deleting watermarks would invalidate that oracle and weaken
 minimal-format import safety; RF2-13 completes the operator surface so pruning is reachable.
 
-### `crates/keymanager-api` — Keymanager REST API
+### `crates/vc/keymanager-api` — Keymanager REST API
 
 HTTP server for runtime key management per the Ethereum Keymanager API standard:
 
@@ -636,14 +639,14 @@ HTTP server for runtime key management per the Ethereum Keymanager API standard:
 - **Traits** — `KeystoreManager`, `RemoteKeyManager`, `SlashingProtectionExporter`, `ValidatorManager`, `DoppelgangerMonitor`.
 - **Key import** — Imports keystore → adds to `CompositeSigner` → imports slashing protection → triggers doppelganger detection.
 
-### `crates/validator-store` — Per-Validator Configuration
+### `crates/vc/validator-store` — Per-Validator Configuration
 
 Stores per-validator preferences: fee recipient, graffiti, builder settings.
 
 - **`ValidatorStore`** — TOML-backed config with hot-reload (`reload_config` with parse-first/apply-second atomicity).
 - **Queries** — `effective_fee_recipient`, `effective_graffiti`.
 
-### `crates/duty-tracker` — Validator Duty Caching
+### `crates/vc/duty-tracker` — Validator Duty Caching
 
 Fetches and caches attester, proposer, and sync committee duties from the beacon node.
 
@@ -652,7 +655,7 @@ Fetches and caches attester, proposer, and sync committee duties from the beacon
 - **Sync committee duties** — Per-sync-committee-period cache (~256 epochs).
 - Depends on `BnManager` via `BeaconNodeClient` trait.
 
-### `crates/timing` — Slot Clock
+### `crates/vc/timing` — Slot Clock
 
 Slot timing abstraction:
 
@@ -660,11 +663,11 @@ Slot timing abstraction:
 - **`SystemSlotClock`** — Production implementation using system time relative to genesis.
 - **`MockSlotClock`** — Test implementation with configurable time.
 
-### `crates/metrics` — Prometheus Metrics & Health
+### `crates/vc/metrics` — Prometheus Metrics & Health
 
 Global Prometheus metrics registry. Runs an Axum HTTP server exposing `/metrics`, `/health`, `/livez`, and `/readyz` endpoints. `/health` and `/readyz` ask a `HealthSource` on each request. Metrics cover slot processing, attestations, blocks, sync committees, aggregation, slashing protection, BN health, builder registrations, keymanager requests, and DB pruning.
 
-### `crates/secret-provider` — Cloud Secret Management
+### `crates/vc/secret-provider` — Cloud Secret Management
 
 Pluggable secret provider abstraction for loading validator keys from cloud key management services:
 
@@ -675,17 +678,17 @@ Pluggable secret provider abstraction for loading validator keys from cloud key 
 - **Observability** — `rvc.secret_provider.*` OTel spans, Prometheus metrics (`keys_loaded`, `errors_total`, `load_duration`).
 - **Security** — `Zeroizing<T>` for all key material, `KeyMaterial` intentionally excludes `Debug`.
 
-### `crates/grpc-signer` — gRPC Remote Signer Client
+### `crates/vc/grpc-signer` — gRPC Remote Signer Client
 
 Client library for connecting `bin/rvc` to `bin/rvc-signer` via gRPC with mTLS:
 
-- **`GrpcRemoteSigner`** — Implements the `Signer` trait from `crates/crypto`. Lazily connects to the remote signing server.
+- **`GrpcRemoteSigner`** — Implements the `Signer` trait from `crates/vc/crypto`. Lazily connects to the remote signing server.
 - **`GrpcRemoteSignerConfig`** — mTLS configuration (client cert, key, CA cert).
 - **Proto stubs** — Re-exports `SignerServiceClient` and `PeerSignerServiceClient` generated from `proto/signer.proto`.
 - **Integration** — Added to `CompositeSigner` via `add_remote_signer()` during startup.
 - **Trace propagation** — `sign_rpc` injects W3C `traceparent` into outbound gRPC metadata inside the `sign.grpc_remote_typed` span (`telemetry::inject_trace_context_metadata`, `telemetry` feature `grpc`). Infra → Base.
 
-### `crates/telemetry` — OpenTelemetry Distributed Tracing
+### `crates/vc/telemetry` — OpenTelemetry Distributed Tracing
 
 Provides distributed tracing infrastructure using OpenTelemetry:
 
@@ -714,7 +717,7 @@ Provides distributed tracing infrastructure using OpenTelemetry:
 - **Pluggable secret providers** — `SecretProvider` trait enables cloud key management (GCP Secret Manager) with periodic refresh and `Zeroizing` key material.
 - **Remote signing isolation** — `rvc-signer` runs as a standalone process with mTLS; keys never leave the signer. Slashing protection remains in `rvc`.
 - **DVT threshold signing** — Optional Shamir Secret Sharing backend with peer-to-peer partial signature coordination and Lagrange interpolation.
-- **KAT-first root tests** — Signing-root and container `hash_tree_root` tests assert against reference-client / consensus-spec vectors (`EXTERNAL_*` / `KAT_*` / `SPEC_*`); self-consistency-only checks are banned as sole coverage. Enforced by `crates/architecture-tests/tests/kat_policy.rs` (RF6-22 / H5). Review checklist: new `*_root` / `*tree_hash*` / `*signing_root*` tests must be KAT-anchored or `// kat_exempt: reason`.
+- **KAT-first root tests** — Signing-root and container `hash_tree_root` tests assert against reference-client / consensus-spec vectors (`EXTERNAL_*` / `KAT_*` / `SPEC_*`); self-consistency-only checks are banned as sole coverage. Enforced by `crates/tools/architecture-tests/tests/kat_policy.rs` (RF6-22 / H5). Review checklist: new `*_root` / `*tree_hash*` / `*signing_root*` tests must be KAT-anchored or `// kat_exempt: reason`.
 
 ## Consensus Protocol Parameters
 

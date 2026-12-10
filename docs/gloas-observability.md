@@ -39,7 +39,7 @@ zero and pages on the wrong condition.
 
 ## Scrape
 
-rvc exposes Prometheus text on `GET /metrics` (`crates/metrics/src/server.rs`).
+rvc exposes Prometheus text on `GET /metrics` (`crates/vc/metrics/src/server.rs`).
 Default bind is loopback `metrics_port = 8080` ([running-guide.md](running-guide.md)).
 `rvc-signer` exposes the same `rvc_signer_rejections_total` family on its own
 registry (default `127.0.0.1:9101`).
@@ -54,22 +54,22 @@ sample is observed. The per-family notes below say which is which.
 
 | Family | Owner | Type | Labels | Emitted when |
 |--------|-------|------|--------|--------------|
-| `rvc_fork_current_id` | 8.1 · `crates/rvc/src/metrics.rs` | gauge | none | `ForkName::id()` (phase0=0 … gloas=7) on every slot after the orchestrator loop starts. `init()` creates the series at `0` before the first slot. |
-| `rvc_fork_next_activation_epoch` | 8.1 · `crates/rvc/src/metrics.rs` | gauge | `fork` (lowercase `ForkName`) | Next non-sentinel activation from `ForkSchedule::next_activation` (`crates/eth-types/src/fork.rs`). **Omitted** when the remainder is the far-future sentinel (`u64::MAX`); the child is removed, never set to `0` or `u64::MAX`. |
-| `rvc_ptc_duties_total` | 7.6 / 8.2 · `crates/rvc/src/metrics.rs` | counter | `outcome` = `scheduled` / `skipped_no_data` / `dropped` | PTC duty path. `scheduled` = signed; `dropped` at most once per duty (can follow a signed duty that fails to publish). Children are pre-created at `0` in `init()`. |
-| `rvc_ptc_attestations_total` | 7.6 / 8.2 · `crates/rvc/src/metrics.rs` | counter | `status` = `success` / `failed` | Pool POST of signed payload attestations. Children pre-created at `0`. A 204 skip never increments this family. |
-| `rvc_bn_capability_state` | 6.7 / 8.3 · `crates/bn-manager/src/metrics.rs` | gauge | `endpoint` (`scheme://host:port`, no userinfo/path), `capability` = `fork_recognised` / `produce_block_v4` | `BnManager::new` (`crates/bn-manager/src/manager.rs`) publishes **1** for both capabilities **before any probe** (optimistic). A later `record_outcomes` probe writes `1` (v4 success) or `0` (incapable). **`1` is not evidence that v4 was probed.** `0` is a real post-probe incapable sample. Configured endpoints are present from `new()`, not omitted. |
-| `rvc_signer_rejections_total` | 8.4 · `crates/signer/src/metrics.rs` (VC) and `crates/signer-server/src/metrics.rs` (`rvc-signer`) | counter | `reason`, `sign_type`, `version` | Fail-closed type/version rejections. Children omitted until the first rejection. `reason` is `unsupported_type` / `unsupported_version`; `version` is a lowercase fork name or `unknown`. |
+| `rvc_fork_current_id` | 8.1 · `crates/vc/rvc/src/metrics.rs` | gauge | none | `ForkName::id()` (phase0=0 … gloas=7) on every slot after the orchestrator loop starts. `init()` creates the series at `0` before the first slot. |
+| `rvc_fork_next_activation_epoch` | 8.1 · `crates/vc/rvc/src/metrics.rs` | gauge | `fork` (lowercase `ForkName`) | Next non-sentinel activation from `ForkSchedule::next_activation` (`crates/vc/eth-types/src/fork.rs`). **Omitted** when the remainder is the far-future sentinel (`u64::MAX`); the child is removed, never set to `0` or `u64::MAX`. |
+| `rvc_ptc_duties_total` | 7.6 / 8.2 · `crates/vc/rvc/src/metrics.rs` | counter | `outcome` = `scheduled` / `skipped_no_data` / `dropped` | PTC duty path. `scheduled` = signed; `dropped` at most once per duty (can follow a signed duty that fails to publish). Children are pre-created at `0` in `init()`. |
+| `rvc_ptc_attestations_total` | 7.6 / 8.2 · `crates/vc/rvc/src/metrics.rs` | counter | `status` = `success` / `failed` | Pool POST of signed payload attestations. Children pre-created at `0`. A 204 skip never increments this family. |
+| `rvc_bn_capability_state` | 6.7 / 8.3 · `crates/vc/bn-manager/src/metrics.rs` | gauge | `endpoint` (`scheme://host:port`, no userinfo/path), `capability` = `fork_recognised` / `produce_block_v4` | `BnManager::new` (`crates/vc/bn-manager/src/manager.rs`) publishes **1** for both capabilities **before any probe** (optimistic). A later `record_outcomes` probe writes `1` (v4 success) or `0` (incapable). **`1` is not evidence that v4 was probed.** `0` is a real post-probe incapable sample. Configured endpoints are present from `new()`, not omitted. |
+| `rvc_signer_rejections_total` | 8.4 · `crates/vc/signer/src/metrics.rs` (VC) and `crates/vc/signer-server/src/metrics.rs` (`rvc-signer`) | counter | `reason`, `sign_type`, `version` | Fail-closed type/version rejections. Children omitted until the first rejection. `reason` is `unsupported_type` / `unsupported_version`; `version` is a lowercase fork name or `unknown`. |
 
 Broadcast drain bookkeeping (#639), separate from the six families above:
 
 | Family | Owner | Type | Labels | Emitted when |
 |--------|-------|------|--------|--------------|
-| `rvc_bn_broadcast_drain_health_skipped_total` | #639 · `crates/bn-manager/src/metrics.rs` | counter | none | A broadcast health sample was not recorded. A success is skipped when 16 drains are already recording. When the health-recorder queue is full, an error or a timeout sample can be dropped, and that drop is counted here. The enqueue does not block the publish. A full pool still records an error or a timeout when the queue has room. The cap limits health recording, not sends. The publish still ran. Created at `0` by `metrics::init()`. |
-| `rvc_bn_broadcast_inflight_waits_total` | #721 · `crates/bn-manager/src/metrics.rs` | counter | `endpoint` (`scheme://host:port`, no userinfo/path) | One increment when a broadcast waits for a per-beacon-node permit. The cap is 4 (2 × the default publish concurrency of 2). A free permit does not increment this. The HTTP call starts after the permit is acquired, or the attempt times out at its budget without starting. |
-| `rvc_bn_broadcast_overflow_drains` | #639 · `crates/bn-manager/src/metrics.rs` | gauge | `endpoint` (`scheme://host:port`, no userinfo/path) | In-flight publishes past the 16-permit health-sample cap, per redacted beacon endpoint, so a slow node's backlog is visible. The gauge drops when that HTTP call finishes, or when that attempt is cancelled or panics, before the health sample is queued. The cap limits health recording, not sends. Each publish still runs and ends at the attempt budget, or at the HTTP client timeout when no budget is set. Sends themselves are capped by `rvc_bn_broadcast_inflight_waits_total`'s permit. |
+| `rvc_bn_broadcast_drain_health_skipped_total` | #639 · `crates/vc/bn-manager/src/metrics.rs` | counter | none | A broadcast health sample was not recorded. A success is skipped when 16 drains are already recording. When the health-recorder queue is full, an error or a timeout sample can be dropped, and that drop is counted here. The enqueue does not block the publish. A full pool still records an error or a timeout when the queue has room. The cap limits health recording, not sends. The publish still ran. Created at `0` by `metrics::init()`. |
+| `rvc_bn_broadcast_inflight_waits_total` | #721 · `crates/vc/bn-manager/src/metrics.rs` | counter | `endpoint` (`scheme://host:port`, no userinfo/path) | One increment when a broadcast waits for a per-beacon-node permit. The cap is 4 (2 × the default publish concurrency of 2). A free permit does not increment this. The HTTP call starts after the permit is acquired, or the attempt times out at its budget without starting. |
+| `rvc_bn_broadcast_overflow_drains` | #639 · `crates/vc/bn-manager/src/metrics.rs` | gauge | `endpoint` (`scheme://host:port`, no userinfo/path) | In-flight publishes past the 16-permit health-sample cap, per redacted beacon endpoint, so a slow node's backlog is visible. The gauge drops when that HTTP call finishes, or when that attempt is cancelled or panics, before the health sample is queued. The cap limits health recording, not sends. Each publish still runs and ends at the attempt budget, or at the HTTP client timeout when no budget is set. Sends themselves are capped by `rvc_bn_broadcast_inflight_waits_total`'s permit. |
 
-`rvc_validators_slashed_total` (`crates/metrics/src/definitions.rs`) is **not**
+`rvc_validators_slashed_total` (`crates/vc/metrics/src/definitions.rs`) is **not**
 one of the six. It is the paging-immediately slashing gate and is listed with
 the rules so it is not wired as `== 0`.
 
@@ -239,7 +239,7 @@ only after a probe (`record_outcomes`). A 404, 405, or 501 answer to
 of that node (#1061).
 
 **Boot-time `1` is optimistic, not a probe.** `BnManager::new`
-(`crates/bn-manager/src/manager.rs`) publishes `1` for both capabilities
+(`crates/vc/bn-manager/src/manager.rs`) publishes `1` for both capabilities
 before any BN call. A later successful `produce_block_v4` writes `1` again; an
 incapable outcome writes `0`. **Do not treat panel `1` as evidence that v4 was
 probed**, and do not use `== 1` as a pre-fork readiness gate.
@@ -329,7 +329,7 @@ Annotate fork changes from the `Fork boundary` log (`fork`, `previous`,
 `scripts/gloas_soak_snapshot.sh` (issue 8.7 / #338) turns the soak exit
 criteria into one timestamped JSON per UTC day. It runs
 `scripts/validator_perf.py --json --fail-under target_rate=0.99` for the day's
-epoch window, scrapes rvc `GET /metrics` (`crates/metrics/src/server.rs`), and
+epoch window, scrapes rvc `GET /metrics` (`crates/vc/metrics/src/server.rs`), and
 evaluates:
 
 | Gate | Reads | Fail when |

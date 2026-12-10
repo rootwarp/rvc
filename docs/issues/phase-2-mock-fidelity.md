@@ -17,14 +17,14 @@ fidelity; the refactoring phase only reconciles status after layout changes.
 | **2.1** | **Done** | Landed as `0a1d50b` (`test(block-service): add CapturedCall structs…`). Survives RF6-10 mock merge. |
 | **2.2** | **Done** | Landed as `dfb529f` (`test(block-service): add assertion helpers…`). Content helpers + RED tests for #2/#3/#4 still present. |
 | **2.3** | **Superseded** | Target was the former sync-service crate twin mocks (`SyncService` / `SyncSigner` / `SyncBeaconClient`). **RF2-01 / B1** (`c56ecfc`) deleted that stack; **ARCH-3** removed the residual shell entirely. No mocks remain to extend. |
-| **2.4** | **Superseded** | Same as 2.3 — assertion helpers would have attached to deleted mocks. Do not re-implement on the dead twin. Production path is `SyncCommitteeService` under `crates/rvc/src/orchestrator/sync_committee.rs` (own tests / `MockBeaconNodeClient`). |
+| **2.4** | **Superseded** | Same as 2.3 — assertion helpers would have attached to deleted mocks. Do not re-implement on the dead twin. Production path is `SyncCommitteeService` under `crates/vc/rvc/src/orchestrator/sync_committee.rs` (own tests / `MockBeaconNodeClient`). |
 | 2.5–2.7 | Unchanged by this reconciliation | Signer-side; out of H4 mock-fidelity scope. |
 
 ### Post-RF6-10 home for block-service mocks
 
 Plan text still mentions crates/block-service/src/service.rs (pre-RF6-10 layout; path no longer exists). After RF6-10 the capturing surface lives at:
 
-- `crates/block-service/src/service/tests/mocks.rs` — `CapturedProduceCall`, `CapturedPublishCall`, `CapturedSignBlockCall`, `MockBeaconClient`, `MockSigner`, assertion helpers
+- `crates/vc/block-service/src/service/tests/mocks.rs` — `CapturedProduceCall`, `CapturedPublishCall`, `CapturedSignBlockCall`, `MockBeaconClient`, `MockSigner`, assertion helpers
 - Exactly **one** `impl BeaconBlockClient for` in the crate (merged capture mock)
 
 ### Capture fidelity (2.1/2.2 fields still captured)
@@ -39,7 +39,7 @@ No mock discards an argument that 2.1 previously captured. Helpers: `assert_last
 `assert_last_published_block`, `assert_last_published_blinded_block`, `assert_last_sign_block_domain`,
 `last_produce_call`.
 
-### Count-only assertion review (`assert_eq!(…len(), N)` in `crates/block-service`)
+### Count-only assertion review (`assert_eq!(…len(), N)` in `crates/vc/block-service`)
 
 Every match is either **content-paired** or **justified** (routing / payload shape). None are sole
 coverage for a fidelity finding.
@@ -94,13 +94,13 @@ Findings #5–#6 (sync twin) are closed as **no longer applicable** after RF2-01
 - **Priority:** P1
 - **Blocked By:** none
 - **Blocks:** Issue 2.2
-- **Status:** **Done** (landed; post-RF6-10 home: `crates/block-service/src/service/tests/mocks.rs`)
+- **Status:** **Done** (landed; post-RF6-10 home: `crates/vc/block-service/src/service/tests/mocks.rs`)
 
 **Description:**
 Define `CapturedProduceCall`, `CapturedPublishCall`, and `CapturedSignBlockCall` structs in the block-service test module. Extend `MockBeaconClient` to capture full arguments in `produce_block_v3`, `publish_block`, and `publish_blinded_block`. Extend `MockSigner` to capture `fork_schedule` and `genesis_validators_root` in `sign_block`. Keep all existing fields for backward compatibility.
 
 **Implementation Notes:**
-- File (current): `crates/block-service/src/service/tests/mocks.rs` (was `service.rs` `#[cfg(test)]` before RF6-10)
+- File (current): `crates/vc/block-service/src/service/tests/mocks.rs` (was `service.rs` `#[cfg(test)]` before RF6-10)
 - Add structs (per architecture doc Section 1.2):
   ```
   CapturedProduceCall { slot, randao_reveal, graffiti, builder_boost_factor }
@@ -140,7 +140,7 @@ Define `CapturedProduceCall`, `CapturedPublishCall`, and `CapturedSignBlockCall`
 Add assertion helper methods to `MockBeaconClient` and `MockSigner`. Update existing block-service tests to use the new capture fields, adding assertions that verify correct slot, block content, signature, fork_schedule, and genesis_validators_root are threaded through the pipeline.
 
 **Implementation Notes:**
-- File (current): `crates/block-service/src/service/tests/mocks.rs` (+ call sites in `propose.rs` / `ssz.rs`)
+- File (current): `crates/vc/block-service/src/service/tests/mocks.rs` (+ call sites in `propose.rs` / `ssz.rs`)
 - Add helpers (per architecture doc Section 1.3):
   - `MockBeaconClient::assert_last_produce_slot(expected_slot)`
   - `MockBeaconClient::assert_last_published_block(expected_slot, expected_proposer)`
@@ -258,14 +258,14 @@ retargeted rather than waiting on 2.4.
 Modify the concurrent same-validator signer test to use conflicting attestation data instead of identical data. Currently both concurrent tasks sign `AttestationData(source=59, target=60)`, so the slashing DB's idempotent re-sign path succeeds either way. The test passes even with the per-validator mutex removed. Fix it so one task uses `(source=59, target=60)` and the other uses `(source=58, target=60)` — same target, different source = double-vote attempt.
 
 **Implementation Notes:**
-- File: `crates/signer/src/lib.rs` — modify existing test (around line 1977-2013)
+- File: `crates/vc/signer/src/lib.rs` — modify existing test (around line 1977-2013)
 - Change task B's attestation data from `(source=59, target=60)` to `(source=58, target=60)`
 - Keep the existing `Barrier::new(2)` for synchronization
 - Assert exactly one task succeeds and one fails (order depends on scheduling)
 - Use `results.iter().filter(|r| r.is_ok()).count() == 1` pattern
 - The test proves mutex serialization because without the mutex, both could read "no existing record" before either writes
 - Keep `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`
-- Files NOT to modify: anything outside `crates/signer/src/lib.rs`
+- Files NOT to modify: anything outside `crates/vc/signer/src/lib.rs`
 
 **Acceptance Criteria:**
 - [ ] Test fails if the per-validator mutex is removed (both tasks would race to the DB)
@@ -292,7 +292,7 @@ Modify the concurrent same-validator signer test to use conflicting attestation 
 Add a test that injects a database error and asserts the signer returns a blocking error, not silent success. If a refactor silently swallows `DatabaseError` instead of propagating as `SlashingProtectionBlocked`, no existing test detects it.
 
 **Implementation Notes:**
-- File: `crates/signer/src/lib.rs` — add to existing `#[cfg(test)]` module
+- File: `crates/vc/signer/src/lib.rs` — add to existing `#[cfg(test)]` module
 - Approach: file-backed `SlashingDb` via `tempfile::tempdir()`
   1. Create `SlashingDb::open(&db_path)`
   2. Record one valid attestation via `SignerService`
@@ -302,7 +302,7 @@ Add a test that injects a database error and asserts the signer returns a blocki
 - Prerequisite: confirm `tempfile` is a dev-dependency (likely already is)
 - Alternative if file corruption doesn't trigger right path: use `DROP TABLE` via raw SQL
 - Assert broadly on `result.is_err()`, not specific SQLite error strings (platform-independent)
-- Files NOT to modify: anything outside `crates/signer/src/lib.rs`
+- Files NOT to modify: anything outside `crates/vc/signer/src/lib.rs`
 
 **Acceptance Criteria:**
 - [ ] Test fails if `DatabaseError` is swallowed and signer returns `Ok(signature)` instead of error
@@ -311,7 +311,7 @@ Add a test that injects a database error and asserts the signer returns a blocki
 
 **Testing Notes:**
 - Run with `cargo test -p signer test_db_error`
-- Verify `tempfile` dev-dependency exists: `grep tempfile crates/signer/Cargo.toml`
+- Verify `tempfile` dev-dependency exists: `grep tempfile crates/vc/signer/Cargo.toml`
 
 ---
 
@@ -328,7 +328,7 @@ Add a test that injects a database error and asserts the signer returns a blocki
 Extend the existing `test_signing_failure_after_recording_warns_phantom` test to query the `SlashingDb` after asserting the error type. Currently the test only checks the error type — it doesn't verify the phantom entry actually exists in the database.
 
 **Implementation Notes:**
-- File: `crates/signer/src/lib.rs` — extend existing test (around line 2054-2077)
+- File: `crates/vc/signer/src/lib.rs` — extend existing test (around line 2054-2077)
 - After the existing error type assertion, add:
   ```
   let records = slashing_db.get_attestations(&pubkey_hex).unwrap();
@@ -338,7 +338,7 @@ Extend the existing `test_signing_failure_after_recording_warns_phantom` test to
   ```
 - Uses `SlashingDb::get_attestations()` which already exists as a public method (db.rs line 175)
 - May need to extract `slashing_db` reference from the test setup — check if it's accessible
-- Files NOT to modify: anything outside `crates/signer/src/lib.rs`
+- Files NOT to modify: anything outside `crates/vc/signer/src/lib.rs`
 
 **Acceptance Criteria:**
 - [ ] Test fails if the phantom entry write is removed from production code

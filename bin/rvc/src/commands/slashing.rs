@@ -16,7 +16,7 @@ pub struct PruneArgs {
 /// Open an existing slashing DB for maintenance, refusing accidental fresh create.
 ///
 /// Mirrors `reject_accidental_fresh_create` / `remove_accidental_fresh_db` in
-/// `crates/rvc/src/config/builder.rs`: a prune (or any maintenance command) that
+/// `crates/vc/rvc/src/config/builder.rs`: a prune (or any maintenance command) that
 /// silently creates an empty DB on a typo'd path is a slashing footgun of the
 /// same class as `--init-slashing-db` without opt-in.
 fn open_existing_slashing_db(path: &Path) -> anyhow::Result<SlashingDb> {

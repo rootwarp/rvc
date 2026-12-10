@@ -38,9 +38,9 @@ CONFIG = Path(os.environ.get("RVC_GITLEAKS_CONFIG") or str(ROOT / ".gitleaks.tom
 GITLEAKS = os.environ.get("GITLEAKS_BIN", "gitleaks")
 
 # Not an allowlisted path. A copied fixture value here must still be a finding.
-OTHER_FILE = "crates/beacon/src/lib.rs"
+OTHER_FILE = "crates/vc/beacon/src/lib.rs"
 # Allowlisted file used for the smuggle and graft cases.
-GRAFT_FILE = "crates/beacon/src/types.rs"
+GRAFT_FILE = "crates/vc/beacon/src/types.rs"
 REMOVED = "^__removed__$"
 # The global path allowlist that .gitleaks.toml documents. The probe does not
 # read it from the config, because the probe checks that config.
@@ -277,7 +277,7 @@ def main() -> None:
         expect("inline-allow", scan(inline, CONFIG), 1)
 
         pem_tree = root / "synthetic-pem"
-        write_tree(pem_tree, {"crates/beacon/src/lib.rs": synthetic_pem()})
+        write_tree(pem_tree, {"crates/vc/beacon/src/lib.rs": synthetic_pem()})
         expect("synthetic-pem", scan(pem_tree, CONFIG), 1)
 
         other = root / "smuggle-other"

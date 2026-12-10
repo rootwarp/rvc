@@ -60,7 +60,7 @@ cargo tree --locked -i sqlite-wasm-rs@0.6.3 --workspace --all-features -e all --
 
 For `wasm32-unknown-unknown`, the path is sqlite-wasm-rs -> rusqlite. Then rusqlite goes to
 rvc-slashing (a normal and a dev-dependency) and to rvc (a dev-dependency only,
-`crates/rvc/Cargo.toml`). The workspace does not build or test a wasm target. This record does not
+`crates/vc/rvc/Cargo.toml`). The workspace does not build or test a wasm target. This record does not
 certify a wasm build.
 
 **Source review.** The review read the `.crate` files in the local cargo registry. The SHA-256 of

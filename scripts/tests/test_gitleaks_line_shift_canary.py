@@ -41,7 +41,7 @@ def test_main_passes_with_the_strict_config(faked, capsys):
     assert "line moves allowed; new and grafted values caught" in out
     assert "removed entries still detected" in out
     assert "generic entries without a digit are not checked" in out
-    assert "A fresh token at each of their 2 paths is detected" in out
+    assert "A fresh token at each of their 3 paths is detected" in out
     assert re.search(r"global-allowlist: \d+ files report a fresh token, \d+ under", out)
     assert faked.seen_labels == faked.REQUIRED_LABELS
 
@@ -166,6 +166,7 @@ def _weaken_block(config: Path, description: str) -> None:
     [
         ("Mermaid node ID", r"ARCHITECTURE\.md"),
         ("Rust identifiers", r"crates/rvc/src/background_tasks/config_url\.rs"),
+        ("current config_url.rs", r"crates/vc/rvc/src/background_tasks/config_url\.rs"),
     ],
 )
 def test_a_release_that_drops_digitless_secrets_still_probes_those_paths(

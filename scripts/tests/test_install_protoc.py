@@ -24,7 +24,7 @@ ACTION_REF = "./.github/actions/install-protoc"
 ACTION = ROOT / ".github" / "actions" / "install-protoc" / "action.yml"
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-# The jobs that compile crates/signer-proto (its build.rs runs protoc).
+# The jobs that compile crates/vc/signer-proto (its build.rs runs protoc).
 PROTOC_JOBS = {
     ("ci.yml", "check"),
     ("ci.yml", "test-all-features"),

@@ -820,7 +820,7 @@ mod tests {
 
     // H-07: binary-local mapping — `build_tracing_config` produces a config
     // that `telemetry::init_tracing` accepts. Pure `init_tracing` behaviour
-    // lives in `crates/telemetry` (RF6-19).
+    // lives in `crates/vc/telemetry` (RF6-19).
 
     #[test]
     fn test_build_tracing_config_creates_valid_telemetry_config() {

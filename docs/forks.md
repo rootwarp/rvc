@@ -7,7 +7,7 @@ Fork identity is `ForkName`. Epoch → name → version is `ForkSchedule`. Blob-
 switches that may grow; everything else must call them.
 
 Line numbers were opened on `develop` @ `bc1f63d`. Docs-freshness
-(`crates/architecture-tests/tests/docs_freshness.rs`) checks every backticked
+(`crates/tools/architecture-tests/tests/docs_freshness.rs`) checks every backticked
 `crates/` / `bin/` / `plan/` / `docs/` path in this file. Put `file:line` *outside*
 the backticks — a colon inside `` `…` `` is not a path token.
 
@@ -19,7 +19,7 @@ Pre-fork alerts and dashboard panels: [gloas-observability.md](gloas-observabili
 ## 1. Dispatch sites
 
 Eight `ForkName` variants, activation order: Phase0, Altair, Bellatrix, Capella,
-Deneb, Electra, Fulu, Gloas (`crates/eth-types/src/fork.rs` 9–18, `ALL` at
+Deneb, Electra, Fulu, Gloas (`crates/vc/eth-types/src/fork.rs` 9–18, `ALL` at
 149–158, `COUNT` = 8 at 161). Fulu is live on the schedule and on duty wire
 tags; it **reuses the Electra body layout**. Gloas is a new
 `BodyForkLayout::Gloas` (typed error; no decoder yet).
@@ -28,15 +28,15 @@ tags; it **reuses the Electra body layout**. Gloas is a new
 
 | What | File | Lines | Role |
 |---|---|---|---|
-| `ForkName` enum | `crates/eth-types/src/fork.rs` | 9–18 | Sole fork identity. Exhaustive `match` sites fail to compile when a variant is added. Gloas is last. |
-| `ForkSchedule` | `crates/eth-types/src/fork.rs` | 22–38 | Genesis version + epoch/version pair per post-genesis fork, including `gloas_fork_epoch` / `gloas_fork_version`. |
-| `ForkSchedule::entries` | `crates/eth-types/src/fork.rs` | 99–110 | `[(ForkName, Epoch, Version); ForkName::COUNT]`, ascending, eight rows. **Array length is the fork count.** |
-| `AsRef<str>` / `FromStr` | `crates/eth-types/src/fork.rs` | 113–133 | Lowercase BN `consensus_version` (`"electra"`, `"fulu"`, `"gloas"`). Case-sensitive; `"Gloas"` is `Err`. |
-| `TryFrom<u32>` / `id` | `crates/eth-types/src/fork.rs` | 135–188 | Signer SSZ `fork_id` (Phase0=0 … Gloas=7). `8` is `UnknownForkIdError`. Exhaustive `id()` match is the fork-addition tripwire. |
-| `ForkName::body_layout` | `crates/eth-types/src/fork.rs` | 195–202 | Deneb → `BodyForkLayout::Deneb`; Electra **and Fulu** → `Electra`; **Gloas → `Gloas`**; pre-Deneb → `None`. |
-| `ForkName::from_epoch` | `crates/eth-types/src/fork.rs` | 208–216 | Reverse scan of `entries()`; equal activation epochs pick the latest fork. |
-| `fork_version` / `activation_epoch` | `crates/eth-types/src/fork.rs` | 218–234 | Lookups through `entries()`. |
-| BN `/eth/v1/config/spec` → schedule | `crates/beacon/src/types.rs` | 449–477 | `parse_fork_schedule`. Fulu **and Gloas** epoch/version are optional (`u64::MAX` / `[0xFF; 4]`). |
+| `ForkName` enum | `crates/vc/eth-types/src/fork.rs` | 9–18 | Sole fork identity. Exhaustive `match` sites fail to compile when a variant is added. Gloas is last. |
+| `ForkSchedule` | `crates/vc/eth-types/src/fork.rs` | 22–38 | Genesis version + epoch/version pair per post-genesis fork, including `gloas_fork_epoch` / `gloas_fork_version`. |
+| `ForkSchedule::entries` | `crates/vc/eth-types/src/fork.rs` | 99–110 | `[(ForkName, Epoch, Version); ForkName::COUNT]`, ascending, eight rows. **Array length is the fork count.** |
+| `AsRef<str>` / `FromStr` | `crates/vc/eth-types/src/fork.rs` | 113–133 | Lowercase BN `consensus_version` (`"electra"`, `"fulu"`, `"gloas"`). Case-sensitive; `"Gloas"` is `Err`. |
+| `TryFrom<u32>` / `id` | `crates/vc/eth-types/src/fork.rs` | 135–188 | Signer SSZ `fork_id` (Phase0=0 … Gloas=7). `8` is `UnknownForkIdError`. Exhaustive `id()` match is the fork-addition tripwire. |
+| `ForkName::body_layout` | `crates/vc/eth-types/src/fork.rs` | 195–202 | Deneb → `BodyForkLayout::Deneb`; Electra **and Fulu** → `Electra`; **Gloas → `Gloas`**; pre-Deneb → `None`. |
+| `ForkName::from_epoch` | `crates/vc/eth-types/src/fork.rs` | 208–216 | Reverse scan of `entries()`; equal activation epochs pick the latest fork. |
+| `fork_version` / `activation_epoch` | `crates/vc/eth-types/src/fork.rs` | 218–234 | Lookups through `entries()`. |
+| BN `/eth/v1/config/spec` → schedule | `crates/vc/beacon/src/types.rs` | 449–477 | `parse_fork_schedule`. Fulu **and Gloas** epoch/version are optional (`u64::MAX` / `[0xFF; 4]`). |
 
 `from_epoch`, `fork_version`, `activation_epoch`, `SignContext::resolve`, and
 `body_fork_layout` all go through `entries()` or `body_layout()`. Do not add a
@@ -51,31 +51,31 @@ return `BodySszError::GloasUnsupported` (never `Ok(vec![])`).
 
 | What | File | Lines | Role |
 |---|---|---|---|
-| `BodyForkLayout` | `crates/eth-types/src/block.rs` | 19–26 | `Deneb` (12-field) / `Electra` (13-field; Fulu shares) / **`Gloas` (typed error)**. |
-| `body_fork_layout` | `crates/eth-types/src/block.rs` | 36–42 | `ForkName::from_str(consensus_version).ok().and_then(ForkName::body_layout)`. `"gloas"` → `Some(Gloas)`. |
-| `extract_blob_kzg_commitments` | `crates/eth-types/src/block.rs` | 57–73 | Layout → typed Deneb/Electra decoder. Empty list is `Ok(vec![])`; bad SSZ is `Err`; **Gloas is always `Err`**. |
-| `BlockContents::kzg_commitment_root` | `crates/eth-types/src/block.rs` | 289–291 | Internal KZG fingerprint (not spec `hash_tree_root`). Takes `layout`. |
-| `BeaconBlock::kzg_commitment_root` | `crates/eth-types/src/block.rs` | 357–359 | Same fingerprint on a bare block. |
-| `try_tree_hash_root_for_layout` | `crates/eth-types/src/tree_hash_utils.rs` | 128–150 | Spec block HTR with an explicit layout (prefer this on proposal paths). |
-| `BeaconBlockBodyElectra` | `crates/eth-types/src/block_body.rs` | 968 | 13-field full body. Comment: Fulu shares this layout. |
-| `BlindedBeaconBlockBodyElectra` | `crates/eth-types/src/block_body.rs` | 1000 | Electra blinded (`ExecutionPayloadHeader`). |
-| `BeaconBlockBodyDeneb` | `crates/eth-types/src/block_body.rs` | 1040 | 12-field full body; pre-Electra attestation limits. |
-| `BlindedBeaconBlockBodyDeneb` | `crates/eth-types/src/block_body.rs` | 1072 | Deneb blinded. |
-| `body_tree_hash_root_for_layout` | `crates/eth-types/src/block_body.rs` | 1159–1170 | Full-body leaf HTR, explicit layout. Gloas arm is `Err`. |
-| `blinded_body_tree_hash_root_for_layout` | `crates/eth-types/src/block_body.rs` | 1173–1186 | Blinded leaf HTR, explicit layout. Gloas arm is `Err`. |
-| Auto-detect HTR | `crates/eth-types/src/block_body.rs` | 1137–1156 | Electra decode first, then Deneb. Use only when `consensus_version` is unknown. |
+| `BodyForkLayout` | `crates/vc/eth-types/src/block.rs` | 19–26 | `Deneb` (12-field) / `Electra` (13-field; Fulu shares) / **`Gloas` (typed error)**. |
+| `body_fork_layout` | `crates/vc/eth-types/src/block.rs` | 36–42 | `ForkName::from_str(consensus_version).ok().and_then(ForkName::body_layout)`. `"gloas"` → `Some(Gloas)`. |
+| `extract_blob_kzg_commitments` | `crates/vc/eth-types/src/block.rs` | 57–73 | Layout → typed Deneb/Electra decoder. Empty list is `Ok(vec![])`; bad SSZ is `Err`; **Gloas is always `Err`**. |
+| `BlockContents::kzg_commitment_root` | `crates/vc/eth-types/src/block.rs` | 289–291 | Internal KZG fingerprint (not spec `hash_tree_root`). Takes `layout`. |
+| `BeaconBlock::kzg_commitment_root` | `crates/vc/eth-types/src/block.rs` | 357–359 | Same fingerprint on a bare block. |
+| `try_tree_hash_root_for_layout` | `crates/vc/eth-types/src/tree_hash_utils.rs` | 128–150 | Spec block HTR with an explicit layout (prefer this on proposal paths). |
+| `BeaconBlockBodyElectra` | `crates/vc/eth-types/src/block_body.rs` | 968 | 13-field full body. Comment: Fulu shares this layout. |
+| `BlindedBeaconBlockBodyElectra` | `crates/vc/eth-types/src/block_body.rs` | 1000 | Electra blinded (`ExecutionPayloadHeader`). |
+| `BeaconBlockBodyDeneb` | `crates/vc/eth-types/src/block_body.rs` | 1040 | 12-field full body; pre-Electra attestation limits. |
+| `BlindedBeaconBlockBodyDeneb` | `crates/vc/eth-types/src/block_body.rs` | 1072 | Deneb blinded. |
+| `body_tree_hash_root_for_layout` | `crates/vc/eth-types/src/block_body.rs` | 1159–1170 | Full-body leaf HTR, explicit layout. Gloas arm is `Err`. |
+| `blinded_body_tree_hash_root_for_layout` | `crates/vc/eth-types/src/block_body.rs` | 1173–1186 | Blinded leaf HTR, explicit layout. Gloas arm is `Err`. |
+| Auto-detect HTR | `crates/vc/eth-types/src/block_body.rs` | 1137–1156 | Electra decode first, then Deneb. Use only when `consensus_version` is unknown. |
 
 Proposal path that already has the BN `consensus_version`:
 
 | What | File | Lines | Role |
 |---|---|---|---|
-| SSZ `BlockContents` KZG bind | `crates/block-service/src/service/mod.rs` | 1252–1266 | `body_fork_layout` → `blob_kzg_count` / `kzg_commitment_root`. Fail-closed on bad SSZ. Skipped unless `ssz_block_format` returned `BlockContents`. |
-| JSON `BlockAndBlobs` KZG bind | `crates/block-service/src/service/mod.rs` | 1309–1359 | Same `body_fork_layout` dispatch. |
-| `ssz_block_format` | `crates/block-service/src/service/mod.rs` | 1599–1621 | Exhaustive `match ForkName`. Blinded → always `BeaconBlock`. Unblinded Deneb/Electra/Fulu → `BlockContents`. **Named Gloas `BeaconBlock` arm** (bare `SignedBeaconBlock`; must not share a catch-all with pre-Deneb). Unknown version strings fail closed via `ForkName::from_str`. |
-| `reject_blinded_at_gloas` | `crates/block-service/src/service/mod.rs` | 1625–1640 | Open-ended `>= Gloas` (slot fork or `consensus_version == "gloas"`) drops blinded production. The V4 path calls it before `sign_block_header`. |
-| produceBlockV4 / v3 | `crates/block-service/src/service/mod.rs` | 348–371 | Slot fork `>= Gloas` calls `produce_block_v4` (`POST /eth/v4/validator/blocks/{slot}`); pre-Gloas stays `produce_block_v3` (`GET /eth/v3/validator/blocks/{slot}`). Dispatch is on the slot fork, never on response headers. |
-| V4 HTTP | `crates/beacon/src/client.rs` | 643–693 | `produce_block_v4`; path prefix in `crates/beacon/src/v4_wire.rs` 13. Pre-Gloas v3 is 526. |
-| V4 sign/publish | `crates/block-service/src/service/mod.rs` | 416–446 | Slot fork `>= Gloas` uses `sign_and_publish_v4`; pre-Gloas keeps V3 blinded/unblinded. |
+| SSZ `BlockContents` KZG bind | `crates/vc/block-service/src/service/mod.rs` | 1252–1266 | `body_fork_layout` → `blob_kzg_count` / `kzg_commitment_root`. Fail-closed on bad SSZ. Skipped unless `ssz_block_format` returned `BlockContents`. |
+| JSON `BlockAndBlobs` KZG bind | `crates/vc/block-service/src/service/mod.rs` | 1309–1359 | Same `body_fork_layout` dispatch. |
+| `ssz_block_format` | `crates/vc/block-service/src/service/mod.rs` | 1599–1621 | Exhaustive `match ForkName`. Blinded → always `BeaconBlock`. Unblinded Deneb/Electra/Fulu → `BlockContents`. **Named Gloas `BeaconBlock` arm** (bare `SignedBeaconBlock`; must not share a catch-all with pre-Deneb). Unknown version strings fail closed via `ForkName::from_str`. |
+| `reject_blinded_at_gloas` | `crates/vc/block-service/src/service/mod.rs` | 1625–1640 | Open-ended `>= Gloas` (slot fork or `consensus_version == "gloas"`) drops blinded production. The V4 path calls it before `sign_block_header`. |
+| produceBlockV4 / v3 | `crates/vc/block-service/src/service/mod.rs` | 348–371 | Slot fork `>= Gloas` calls `produce_block_v4` (`POST /eth/v4/validator/blocks/{slot}`); pre-Gloas stays `produce_block_v3` (`GET /eth/v3/validator/blocks/{slot}`). Dispatch is on the slot fork, never on response headers. |
+| V4 HTTP | `crates/vc/beacon/src/client.rs` | 643–693 | `produce_block_v4`; path prefix in `crates/vc/beacon/src/v4_wire.rs` 13. Pre-Gloas v3 is 526. |
+| V4 sign/publish | `crates/vc/block-service/src/service/mod.rs` | 416–446 | Slot fork `>= Gloas` uses `sign_and_publish_v4`; pre-Gloas keeps V3 blinded/unblinded. |
 
 ### 1.3 Duty and signing dispatch
 
@@ -88,43 +88,43 @@ payload-status bit). Electra+ **wire shape** (`SingleAttestation`, committee-ind
 query, Electra aggregate) is open-ended `>= Electra` so Gloas keeps that shape.
 
 EIP-7044 voluntary-exit Capella cap stays open-ended `>= Capella` **by design**
-(`crates/crypto/src/signing_root.rs` 299–303 `capella_capped_fork_version`, test
+(`crates/vc/crypto/src/signing_root.rs` 299–303 `capella_capped_fork_version`, test
 mirror at 350). Gloas must inherit the cap; do not switch that `>=` to `== Capella`
 or to `Electra..Gloas`.
 
 | What | File | Lines | Role |
 |---|---|---|---|
-| Attestation fork + EIP-7549 | `crates/rvc/src/orchestrator/attestation.rs` | 322–323, 415–434 | `from_epoch(target_epoch)`; Electra+ → `SingleAttestation`; exact fork picks `VersionedAttestation::{Electra,Fulu,Gloas}` (not `>= Fulu`). Zeroing only if `zeroes_committee_index`. |
-| Versioned BN wire enums | `crates/beacon/src/types.rs` | 76–99 | `VersionedAttestation` / `VersionedAggregateAttestation` / `VersionedSignedAggregateAndProof` — compile-forced grow-set, each with a **Gloas** arm. |
-| Submit `Eth-Consensus-Version` | `crates/beacon/src/client.rs` | 1403–1413, 1174–1199 | Maps those enums to `"phase0"` / `"electra"` / `"fulu"` / **`"gloas"`**. |
-| Aggregate fork + submit tag | `crates/rvc/src/orchestrator/aggregation.rs` | 84–99, 136–156, 370–375 | Exact Electra/Fulu/Gloas split for the submit tag; `>= Gloas` uses the island root (`sign_and_wrap_gloas`). |
-| EIP-7549 index zeroing | `crates/rvc/src/orchestrator/utils.rs` | 134–136, 162–164 | `zeroes_committee_index`: **`(Electra..Gloas).contains(&fork)`**. Assignment at 163. Shared by attestation and aggregation. |
-| Electra+ attestation wire | `crates/rvc/src/orchestrator/utils.rs` | 143–145 | `uses_electra_attestation_wire`: open-ended `>= Electra` so Gloas keeps `SingleAttestation`. Not the zeroing predicate. |
-| Domain / signing root | `crates/crypto/src/signing_root.rs` | 264–266 | `fork_version_at` = `from_epoch` → `fork_version`. |
-| EIP-7044 Capella cap | `crates/crypto/src/signing_root.rs` | 299–303, 350 | Voluntary-exit domain stays on Capella after Capella. **Definition** is `capella_capped_fork_version`. Open-ended `>= Capella` by design (EIP-7044). |
+| Attestation fork + EIP-7549 | `crates/vc/rvc/src/orchestrator/attestation.rs` | 322–323, 415–434 | `from_epoch(target_epoch)`; Electra+ → `SingleAttestation`; exact fork picks `VersionedAttestation::{Electra,Fulu,Gloas}` (not `>= Fulu`). Zeroing only if `zeroes_committee_index`. |
+| Versioned BN wire enums | `crates/vc/beacon/src/types.rs` | 76–99 | `VersionedAttestation` / `VersionedAggregateAttestation` / `VersionedSignedAggregateAndProof` — compile-forced grow-set, each with a **Gloas** arm. |
+| Submit `Eth-Consensus-Version` | `crates/vc/beacon/src/client.rs` | 1403–1413, 1174–1199 | Maps those enums to `"phase0"` / `"electra"` / `"fulu"` / **`"gloas"`**. |
+| Aggregate fork + submit tag | `crates/vc/rvc/src/orchestrator/aggregation.rs` | 84–99, 136–156, 370–375 | Exact Electra/Fulu/Gloas split for the submit tag; `>= Gloas` uses the island root (`sign_and_wrap_gloas`). |
+| EIP-7549 index zeroing | `crates/vc/rvc/src/orchestrator/utils.rs` | 134–136, 162–164 | `zeroes_committee_index`: **`(Electra..Gloas).contains(&fork)`**. Assignment at 163. Shared by attestation and aggregation. |
+| Electra+ attestation wire | `crates/vc/rvc/src/orchestrator/utils.rs` | 143–145 | `uses_electra_attestation_wire`: open-ended `>= Electra` so Gloas keeps `SingleAttestation`. Not the zeroing predicate. |
+| Domain / signing root | `crates/vc/crypto/src/signing_root.rs` | 264–266 | `fork_version_at` = `from_epoch` → `fork_version`. |
+| EIP-7044 Capella cap | `crates/vc/crypto/src/signing_root.rs` | 299–303, 350 | Voluntary-exit domain stays on Capella after Capella. **Definition** is `capella_capped_fork_version`. Open-ended `>= Capella` by design (EIP-7044). |
 | Keygen EIP-7044 schedule | `bin/rvc-keygen/src/network.rs` | 22–39 | `exit_fork_schedule`: Capella at epoch 0, post-Capella (including Gloas) at `u64::MAX`. Production keygen signs via `sign_voluntary_exit` → `signing_root_for`. |
 | Keygen exit cap (test only) | `bin/rvc-keygen/src/exit.rs` | 106–107 | Re-implements the Capella cap inside `#[cfg(test)]` `test_exit_round_trip_encrypt_decrypt_sign`. Not the production definition. Same open-ended `>= Capella`. |
-| `SignContext` | `crates/crypto/src/typed_signer.rs` | 36–42, 55–78 | Carries resolved `ForkName`. `resolve` matches `fork_info.current_version` against `entries()`; **no silent Deneb default**. |
-| gRPC `fork_id` | `crates/grpc-signer/src/client.rs` | 272–274 | `ctx.fork_name.id()`. |
-| gRPC Gloas RPC | `crates/grpc-signer/src/client.rs` | 276–278 | `uses_gloas_rpc`: open-ended `>= Gloas` keeps header/root RPCs. |
-| `validate_fork_id` | `crates/eth-types/src/ssz_helpers.rs` | 304–321 | **Not** `ForkName::try_from`. Allowlist `DECODER_SUPPORTED_FORK_IDS = 0..=6` (Phase0…Fulu). Gloas id 7 is `Ok` on `ForkName::try_from` and **rejected here** so Gloas SSZ never reaches these pre-Electra layouts. Encoders ignore `fork_id`. |
-| `decode_attestation_ssz` | `crates/eth-types/src/ssz_helpers.rs` | 179–218 | Always pre-Electra three-field layout. Electra-shaped buffers → `ElectraLayoutUnsupported` (81, 204, 217), never a wrong `Attestation`. |
+| `SignContext` | `crates/vc/crypto/src/typed_signer.rs` | 36–42, 55–78 | Carries resolved `ForkName`. `resolve` matches `fork_info.current_version` against `entries()`; **no silent Deneb default**. |
+| gRPC `fork_id` | `crates/vc/grpc-signer/src/client.rs` | 272–274 | `ctx.fork_name.id()`. |
+| gRPC Gloas RPC | `crates/vc/grpc-signer/src/client.rs` | 276–278 | `uses_gloas_rpc`: open-ended `>= Gloas` keeps header/root RPCs. |
+| `validate_fork_id` | `crates/vc/eth-types/src/ssz_helpers.rs` | 304–321 | **Not** `ForkName::try_from`. Allowlist `DECODER_SUPPORTED_FORK_IDS = 0..=6` (Phase0…Fulu). Gloas id 7 is `Ok` on `ForkName::try_from` and **rejected here** so Gloas SSZ never reaches these pre-Electra layouts. Encoders ignore `fork_id`. |
+| `decode_attestation_ssz` | `crates/vc/eth-types/src/ssz_helpers.rs` | 179–218 | Always pre-Electra three-field layout. Electra-shaped buffers → `ElectraLayoutUnsupported` (81, 204, 217), never a wrong `Attestation`. |
 
 Gloas production dispatch that is not a duty-wire enum (every site; class
 inventory in [gloas-fork-hazard-audit.md](gloas-fork-hazard-audit.md)):
 
 | What | File | Lines | Role |
 |---|---|---|---|
-| Proposer-duties v1/v2 | `crates/beacon/src/client.rs` | 482–490 | `>= Gloas` → `/eth/v2/validator/duties/proposer/{epoch}`. No silent v1 fallback. |
-| produceBlockV4 / v3 | `crates/block-service/src/service/mod.rs` | 348–371 | `>= Gloas` → `produce_block_v4` (`POST /eth/v4/validator/blocks/{slot}`); else `produce_block_v3` (`GET /eth/v3/validator/blocks/{slot}`). HTTP in `crates/beacon/src/client.rs` 526 / 643; path prefix `crates/beacon/src/v4_wire.rs` 13. |
-| Deadline set | `crates/timing/src/clock.rs` | 29–35 | `DeadlineSchedule::for_fork`: `>= Gloas` selects the six Gloas `*_DUE_BPS*` offsets. |
-| Coordinator attestation offset | `crates/rvc/src/orchestrator/coordinator/mod.rs` | 162–165, 587–589 | `from_epoch` then `for_fork`; one resolved fork per slot. |
-| PTC phase | `crates/rvc/src/orchestrator/coordinator/mod.rs` | 1479–1514 | `run_payload_attestation_phase`: open-ended `>= Gloas` waits then calls `crates/rvc/src/orchestrator/payload_attestation.rs`. |
-| Proposer preferences | `crates/builder/src/service.rs` | 25–35 | `proposer_preferences_active`: `>= Gloas` broadcasts proposer and builder preferences for the Gloas slots, from the epoch before Gloas. `prepare_beacon_proposer` and `register_validator` continue after Gloas (#1053). |
-| Signer header RPC | `crates/signer/src/lib.rs` | 988 | `>= Gloas` uses `SignBlockHeader` (no Gloas body SSZ into a legacy decoder). |
-| Signer aggregate RPC | `crates/signer/src/lib.rs` | 1264, 1318 | `>= Gloas` rejects legacy `sign_aggregate_and_proof` / `sign_electra_aggregate_and_proof` (`UnsupportedDuty`); Gloas signs via the root RPC (`sign_aggregate_and_proof_root` 1283). |
-| Typed-signer aggregate reject | `crates/crypto/src/typed_signer.rs` | 342, 361 | Same `>= Gloas` `UnsupportedDuty` on the local typed path. |
-| DVT peer Gloas RPC | `crates/signer-server/src/dvt/peer_client.rs` | 210–212 | Same open-ended `>= Gloas` as the gRPC client. |
+| Proposer-duties v1/v2 | `crates/vc/beacon/src/client.rs` | 482–490 | `>= Gloas` → `/eth/v2/validator/duties/proposer/{epoch}`. No silent v1 fallback. |
+| produceBlockV4 / v3 | `crates/vc/block-service/src/service/mod.rs` | 348–371 | `>= Gloas` → `produce_block_v4` (`POST /eth/v4/validator/blocks/{slot}`); else `produce_block_v3` (`GET /eth/v3/validator/blocks/{slot}`). HTTP in `crates/vc/beacon/src/client.rs` 526 / 643; path prefix `crates/vc/beacon/src/v4_wire.rs` 13. |
+| Deadline set | `crates/vc/timing/src/clock.rs` | 29–35 | `DeadlineSchedule::for_fork`: `>= Gloas` selects the six Gloas `*_DUE_BPS*` offsets. |
+| Coordinator attestation offset | `crates/vc/rvc/src/orchestrator/coordinator/mod.rs` | 162–165, 587–589 | `from_epoch` then `for_fork`; one resolved fork per slot. |
+| PTC phase | `crates/vc/rvc/src/orchestrator/coordinator/mod.rs` | 1479–1514 | `run_payload_attestation_phase`: open-ended `>= Gloas` waits then calls `crates/vc/rvc/src/orchestrator/payload_attestation.rs`. |
+| Proposer preferences | `crates/vc/builder/src/service.rs` | 25–35 | `proposer_preferences_active`: `>= Gloas` broadcasts proposer and builder preferences for the Gloas slots, from the epoch before Gloas. `prepare_beacon_proposer` and `register_validator` continue after Gloas (#1053). |
+| Signer header RPC | `crates/vc/signer/src/lib.rs` | 988 | `>= Gloas` uses `SignBlockHeader` (no Gloas body SSZ into a legacy decoder). |
+| Signer aggregate RPC | `crates/vc/signer/src/lib.rs` | 1264, 1318 | `>= Gloas` rejects legacy `sign_aggregate_and_proof` / `sign_electra_aggregate_and_proof` (`UnsupportedDuty`); Gloas signs via the root RPC (`sign_aggregate_and_proof_root` 1283). |
+| Typed-signer aggregate reject | `crates/vc/crypto/src/typed_signer.rs` | 342, 361 | Same `>= Gloas` `UnsupportedDuty` on the local typed path. |
+| DVT peer Gloas RPC | `crates/vc/signer-server/src/dvt/peer_client.rs` | 210–212 | Same open-ended `>= Gloas` as the gRPC client. |
 
 ### 1.4 SEC-9 fail-closed startup gate
 
@@ -133,14 +133,14 @@ Two-source Gloas schedule reconciliation (D12) is a separate fail-closed gate wi
 
 | What | File | Lines | Role |
 |---|---|---|---|
-| `EXIT_UNSUPPORTED_FORK_VERSION` | `crates/rvc/src/startup.rs` | 31 | Exit code 13. |
-| `StartupError::UnsupportedForkVersion` | `crates/rvc/src/startup.rs` | 43–44 | `"unsupported consensus fork version {version}; upgrade rvc"`. |
-| `check_fork_compatibility` | `crates/rvc/src/startup.rs` | 172–198 | Head `current_version` must be in the eight schedule versions (includes `gloas_fork_version` at 189). |
-| Apply + opt-out | `crates/rvc/src/bootstrap/services.rs` | 70–88, 197–200 | `apply_fork_compatibility_result`. Fatal unless `allow_unsupported_fork`. Do not weaken `check_fork_compatibility`. |
-| CLI / config knob | `crates/rvc-config/src/sections/safety.rs` | 79–84 | `--allow-unsupported-fork`. Testnets / experimental forks only. |
+| `EXIT_UNSUPPORTED_FORK_VERSION` | `crates/vc/rvc/src/startup.rs` | 31 | Exit code 13. |
+| `StartupError::UnsupportedForkVersion` | `crates/vc/rvc/src/startup.rs` | 43–44 | `"unsupported consensus fork version {version}; upgrade rvc"`. |
+| `check_fork_compatibility` | `crates/vc/rvc/src/startup.rs` | 172–198 | Head `current_version` must be in the eight schedule versions (includes `gloas_fork_version` at 189). |
+| Apply + opt-out | `crates/vc/rvc/src/bootstrap/services.rs` | 70–88, 197–200 | `apply_fork_compatibility_result`. Fatal unless `allow_unsupported_fork`. Do not weaken `check_fork_compatibility`. |
+| CLI / config knob | `crates/vc/rvc-config/src/sections/safety.rs` | 79–84 | `--allow-unsupported-fork`. Testnets / experimental forks only. |
 | Fail-closed integration test | `bin/rvc/tests/integration_test.rs` | 584 | Head `0xdeadbeef` → exit 13. |
-| `StartupError::ForkScheduleMismatch` | `crates/rvc/src/startup.rs` | 45–46, 67–80 | Names `rvc-config` and `/eth/v1/config/spec` plus both epoch and version values. |
-| Two-source Gloas apply (no opt-out) | `crates/rvc/src/bootstrap/services.rs` | 157–163 | After `build_agreed_fork_schedule`, before SEC-9. Not routed through `apply_fork_compatibility_result`. |
+| `StartupError::ForkScheduleMismatch` | `crates/vc/rvc/src/startup.rs` | 45–46, 67–80 | Names `rvc-config` and `/eth/v1/config/spec` plus both epoch and version values. |
+| Two-source Gloas apply (no opt-out) | `crates/vc/rvc/src/bootstrap/services.rs` | 157–163 | After `build_agreed_fork_schedule`, before SEC-9. Not routed through `apply_fork_compatibility_result`. |
 
 ---
 
@@ -151,7 +151,7 @@ assert against a known-answer vector (`EXTERNAL_*` / `KAT_*` / `SPEC_*`), not
 against another in-tree helper. Self-consistency
 (`compute_x(a) == a.tree_hash_root()`) as the *sole* check is how field-order
 bugs shipped green (F122). Policy: `CLAUDE.md` (KAT-first); gate:
-`crates/architecture-tests/tests/kat_policy.rs`.
+`crates/tools/architecture-tests/tests/kat_policy.rs`.
 
 Name pattern `.*(tree_hash|signing_root|_root)$` must, in the **test body**:
 
@@ -161,11 +161,11 @@ Name pattern `.*(tree_hash|signing_root|_root)$` must, in the **test body**:
 
 ### Pattern to copy — body/block roots
 
-The six body/block KATs live in `crates/eth-types/src/block_body.rs` (1198–1229).
+The six body/block KATs live in `crates/vc/eth-types/src/block_body.rs` (1198–1229).
 They are independent `remerkleable` vectors. A new body-changing fork adds the
 same four-constant set (full body/block + blinded body/block). Deneb blinded
 currently reuses `EXTERNAL_DENEB_BLOCK_ROOT_HEX` because empty-ops full/blinded
-bodies share HTR (`crates/eth-types/src/block.rs` 745–747).
+bodies share HTR (`crates/vc/eth-types/src/block.rs` 745–747).
 
 | Constant | Line | Hex |
 |---|---|---|
@@ -177,7 +177,7 @@ bodies share HTR (`crates/eth-types/src/block.rs` 745–747).
 | `EXTERNAL_DENEB_BLOCK_ROOT_HEX` | 1228 | `86714640e5ee761d6ccc664996816f10ec496324bcac46a999f778abce1f906e` |
 
 Assertions that must stay green and **byte-identical** after any body/SSZ edit
-(`crates/eth-types/src/block.rs`):
+(`crates/vc/eth-types/src/block.rs`):
 
 - `test_beacon_block_body_leaf_is_typed_not_bytelist` (677) — Electra body + block
 - `test_beacon_block_tree_hash_matches_external_electra_vector` (700)
@@ -185,7 +185,7 @@ Assertions that must stay green and **byte-identical** after any body/SSZ edit
 - `test_beacon_block_tree_hash_matches_external_deneb_vector` (724)
 - `test_blinded_beacon_block_tree_hash_matches_external_deneb_vector` (742)
 
-Signing-domain / duty-root KATs: `crates/crypto/tests/signing_root_kat.rs`. New
+Signing-domain / duty-root KATs: `crates/vc/crypto/tests/signing_root_kat.rs`. New
 fork versions that change a domain must add a named `EXTERNAL_*` / `KAT_*` /
 `SPEC_*` vector there (file-level hex that the test body does not mention will
 not satisfy `kat_policy` — put the token in the test body).
@@ -204,7 +204,7 @@ not satisfy `kat_policy` — put the token in the test body).
 | `tree_hash` | root `Cargo.toml` 103 | **0.9** |
 | Lockfile | `Cargo.lock` 1529 / 1544 | both `ethereum_ssz` **0.8.3** and **0.9.1** |
 
-Crate-root types (`Checkpoint` at `crates/eth-types/src/lib.rs` 132–137, and the
+Crate-root types (`Checkpoint` at `crates/vc/eth-types/src/lib.rs` 132–137, and the
 other containers) carry **both** workspace `ssz` 0.9 and `ssz08` 0.8
 `Encode`/`Decode`. Typed block bodies still encode through `ssz_types` 0.10.1
 + `ssz08`. **One struct per container.**
@@ -226,7 +226,7 @@ Naive decorate of `Vec<u8>` encodes List[byte] (signature and committee bits
 become **variable** fields). Empty-ops `EXTERNAL_*` body roots stay green
 anyway because empty `List[T, N]` HTR depends only on `N`. A non-empty
 Electra attestation-list encode/HTR KAT
-(`KAT_ELECTRA_ATTESTATION_LIST_*` in `crates/eth-types/src/block_body.rs`)
+(`KAT_ELECTRA_ATTESTATION_LIST_*` in `crates/vc/eth-types/src/block_body.rs`)
 is the proof the custom impls are spec SSZ.
 
 **Do not take Path A or Path B.** Path A is the `tree_hash` 0.10 workspace
@@ -249,7 +249,7 @@ variant and new body structs.
 - [ ] Decide: new SSZ body, or share the previous layout (as Fulu shares Electra)?
       Gloas added `BodyForkLayout::Gloas` with **no decoder** (typed error).
 - [ ] If new: add `BeaconBlockBody{Fork}` + `BlindedBeaconBlockBody{Fork}` in
-      `crates/eth-types/src/block_body.rs` next to Electra (968 / 1000) and Deneb
+      `crates/vc/eth-types/src/block_body.rs` next to Electra (968 / 1000) and Deneb
       (1040 / 1072). Spec field **order** is merkleization-sensitive.
 - [ ] Wire decode helpers (`decode_beacon_block_body_*`) and both HTR functions
       (`body_tree_hash_root_for_layout` 1159, `blinded_body_tree_hash_root_for_layout` 1173).
@@ -259,19 +259,19 @@ variant and new body structs.
 ### `body_layout` arm
 
 - [ ] Add `ForkName::{NewFork}` (enum, `ALL`, `COUNT`, `AsRef`, `FromStr`, `id`, `TryFrom`).
-- [ ] Extend `ForkName::body_layout` (`crates/eth-types/src/fork.rs` 195). Pre-Deneb stays `None`. A
+- [ ] Extend `ForkName::body_layout` (`crates/vc/eth-types/src/fork.rs` 195). Pre-Deneb stays `None`. A
       non-body-changing fork maps onto the previous `BodyForkLayout` (Fulu → Electra).
       A body-changing fork adds a `BodyForkLayout` variant and arms in
-      `extract_blob_kzg_commitments` (`crates/eth-types/src/block.rs` 57) and both `*_for_layout` functions
+      `extract_blob_kzg_commitments` (`crates/vc/eth-types/src/block.rs` 57) and both `*_for_layout` functions
       (Gloas → `GloasUnsupported`).
-- [ ] Arm `ssz_block_format` (`crates/block-service/src/service/mod.rs` 1599–1621) with a
+- [ ] Arm `ssz_block_format` (`crates/vc/block-service/src/service/mod.rs` 1599–1621) with a
       **named** exhaustive `match ForkName` arm. Do not reintroduce a `"deneb" | "electra" | "fulu"`
       string table or a catch-all `BeaconBlock` inherit (Gloas's named `BeaconBlock` arm is
       separate from pre-Deneb on purpose).
 - [ ] Confirm `body_fork_layout("newfork")` matches `ForkName::from_str("newfork")?.body_layout()`
       (existing pin: `test_body_layout_matches_body_fork_layout_string_mapping` in
-      `crates/eth-types/src/fork.rs` 583).
-- [ ] `ssz_helpers` `validate_fork_id` (`crates/eth-types/src/ssz_helpers.rs` 304–321) is an
+      `crates/vc/eth-types/src/fork.rs` 583).
+- [ ] `ssz_helpers` `validate_fork_id` (`crates/vc/eth-types/src/ssz_helpers.rs` 304–321) is an
       independent `0..=6` decoder allowlist, **not** `ForkName::try_from`. Gloas id 7 is
       accepted by `ForkName` and rejected here. Do not widen to `ForkName::COUNT`.
       `decode_attestation_ssz` must not silently accept a new attestation shape.
@@ -281,13 +281,13 @@ variant and new body structs.
 - [ ] Independent `remerkleable` (or consensus-spec) vectors for full + blinded
       **body** and **block** roots. Name them `EXTERNAL_{FORK}_BODY_ROOT_HEX` /
       `EXTERNAL_{FORK}_BLOCK_ROOT_HEX` (and blinded pair) next to the six
-      constants at `crates/eth-types/src/block_body.rs` 1198–1229.
+      constants at `crates/vc/eth-types/src/block_body.rs` 1198–1229.
 - [ ] Assert them from tests whose names match `*(tree_hash|signing_root|_root)`
       and whose **bodies** mention the `EXTERNAL_*` token (copy
-      `crates/eth-types/src/block.rs` 677–748).
+      `crates/vc/eth-types/src/block.rs` 677–748).
 - [ ] Existing six hex strings must not change. A one-field-order swap in a
       scratch tree must turn the new assertion red before the type is trusted.
-- [ ] Signing-root KATs in `crates/crypto/tests/signing_root_kat.rs` if any
+- [ ] Signing-root KATs in `crates/vc/crypto/tests/signing_root_kat.rs` if any
       domain or fork-version mapping changes.
 
 ### `ForkSchedule` entry
@@ -297,16 +297,16 @@ variant and new body structs.
 - [ ] `entries()` (99) grows by one — the `[; ForkName::COUNT]` length is the compile-time
       checklist (eight today). `from_epoch` / `fork_version` / `activation_epoch` /
       `SignContext::resolve` pick it up automatically.
-- [ ] `parse_fork_schedule` (`crates/beacon/src/types.rs` 449) reads
+- [ ] `parse_fork_schedule` (`crates/vc/beacon/src/types.rs` 449) reads
       `{FORK}_FORK_EPOCH` / `{FORK}_FORK_VERSION`. Until every BN advertises
       the pair, optional-with-sentinel is the Fulu/Gloas pattern (464–475).
 
 ### Startup gate
 
-- [ ] `check_fork_compatibility` known-versions array (`crates/rvc/src/startup.rs` 181–190)
+- [ ] `check_fork_compatibility` known-versions array (`crates/vc/rvc/src/startup.rs` 181–190)
       includes the new `*_fork_version`. An unknown head version still exits 13.
 - [ ] `allow_unsupported_fork` remains the only opt-out
-      (`apply_fork_compatibility_result` in `crates/rvc/src/bootstrap/services.rs`).
+      (`apply_fork_compatibility_result` in `crates/vc/rvc/src/bootstrap/services.rs`).
       Do not make unknown versions a warning by default. Two-source Gloas
       reconciliation is not this knob.
 - [ ] `test_startup_fails_closed_on_unsupported_fork`
@@ -314,19 +314,19 @@ variant and new body structs.
 
 ### Conformance fixtures
 
-- [ ] Duty wire: add a constructor arm on the enums at `crates/beacon/src/types.rs` 76–99
-      and the submit header maps at `crates/beacon/src/client.rs` 1403–1413 (attestations)
+- [ ] Duty wire: add a constructor arm on the enums at `crates/vc/beacon/src/types.rs` 76–99
+      and the submit header maps at `crates/vc/beacon/src/client.rs` 1403–1413 (attestations)
       and 1174–1199 (aggregates). Cover the activation epoch and `activation - 1` in
-      `crates/rvc/src/orchestrator/coordinator/tests/fork_transition.rs`.
+      `crates/vc/rvc/src/orchestrator/coordinator/tests/fork_transition.rs`.
 - [ ] Bound or inherit every `>= ForkName::X` site. EIP-7549 zeroing is
-      `Electra..Gloas` (`crates/rvc/src/orchestrator/utils.rs` 134–136); EIP-7044
+      `Electra..Gloas` (`crates/vc/rvc/src/orchestrator/utils.rs` 134–136); EIP-7044
       stays open-ended `>= Capella`. See §1.3.
 - [ ] If attestation/aggregate SSZ shape changed, add encode/HTR fixtures;
       empty-list body KATs are not enough (see §3).
-- [ ] Slashing interchange (`crates/slashing/tests/conformance.rs`, vectors in
-      `crates/slashing/tests/conformance`) only if EIP-3076 / signing-root
+- [ ] Slashing interchange (`crates/vc/slashing/tests/conformance.rs`, vectors in
+      `crates/vc/slashing/tests/conformance`) only if EIP-3076 / signing-root
       rules changed — usually they do not.
-- [ ] Bump `CONSENSUS_SPEC_VERSION` (`crates/eth-types/src/lib.rs` 129) when the
+- [ ] Bump `CONSENSUS_SPEC_VERSION` (`crates/vc/eth-types/src/lib.rs` 129) when the
       implemented spec tag moves.
 - [ ] This file: every new path is backticked without a line-number colon;
       `cargo nextest run -p rvc-architecture-tests --test docs_freshness` is green.

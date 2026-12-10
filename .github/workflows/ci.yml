@@ -52,7 +52,7 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-protoc
 
-      # T19 / TRC-1e: crates/slashing/src/stage.rs and evaluate.rs (the EIP-3076
+      # T19 / TRC-1e: crates/vc/slashing/src/stage.rs and evaluate.rs (the EIP-3076
       # rule assembly) must stay byte-identical to the A-12 pins. The pins are
       # blobs: a change is one commit, and a commit cannot contain its own SHA.
       # Do not instrument these files; see plan/tracing-2026-08-06/A-12-stage-rs-repin.md.
@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           status=0
           while read -r NAME PIN_BLOB; do
-            FILE="crates/slashing/src/${NAME}"
+            FILE="crates/vc/slashing/src/${NAME}"
             ACTUAL=$(git rev-parse "HEAD:${FILE}")
             ENTRY=$(git ls-tree --format='%(objectmode) %(objecttype) %(objectname)' HEAD -- "$FILE")
             WORKTREE=$(git hash-object --no-filters "$FILE")
@@ -579,8 +579,8 @@ jobs:
         id: spec-vector-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: crates/rvc-spec-vectors/vectors/**/*.tar.gz
-          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/rvc-spec-vectors/vectors.lock') }}
+          path: crates/vc/rvc-spec-vectors/vectors/**/*.tar.gz
+          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/vc/rvc-spec-vectors/vectors.lock') }}
 
       - name: Report spec-vector cache
         run: echo "spec-vector cache-hit=${{ steps.spec-vector-cache.outputs.cache-hit }}"

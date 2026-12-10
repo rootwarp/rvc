@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn test_exit_command_modules_resolve_from_bin_crate() {
         // Compile-time proof that write/read helpers live next to their CLI
-        // consumers under `bin/rvc/src/commands/` (no crates/rvc collision).
+        // consumers under `bin/rvc/src/commands/` (no crates/vc/rvc collision).
         let _ = write_exit_to_file
             as fn(&SignedVoluntaryExit, &Path, &str) -> Result<PathBuf, PrepareExitError>;
         let _ = super::super::submit_exit::read_exit_from_file

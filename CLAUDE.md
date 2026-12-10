@@ -96,7 +96,7 @@ assertions (`compute_x(a) == a.tree_hash_root()`) are never the sole coverage fo
 value — that pattern shipped green tests for wrong tree-hash / field-order bugs (F122).
 
 CI enforces a name-pattern scan (`.*(tree_hash|signing_root|_root)$`) in
-`crates/architecture-tests/tests/kat_policy.rs`. New matches need a KAT constant in the body, a
+`crates/tools/architecture-tests/tests/kat_policy.rs`. New matches need a KAT constant in the body, a
 documented `// kat_exempt: <reason>` marker, or (exceptional) a **removal** from the shrinking-only
 `EXEMPTIONS` list — never a silent addition.
 

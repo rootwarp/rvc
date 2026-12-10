@@ -1,0 +1,15 @@
+[package]
+name = "repo-root"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Find the workspace root from a directory inside the repository"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
