@@ -386,6 +386,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     ("rvc-test-support", vc(Layer::Meta, "test-support", "PKI + mTLS harness")),
     // Integration-only spec vectors + KAT codegen; zero workspace out-edges.
     ("rvc-spec-vectors", vc(Layer::Meta, "spec-vectors", "spec vectors + KAT codegen")),
+    // Beacon-node protobuf. Generated from proto/ethswarm. No workspace out-edge.
+    (
+        "ethswarm-proto",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "ethswarm-proto", "ethswarm protobuf"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.

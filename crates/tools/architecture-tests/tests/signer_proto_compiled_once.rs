@@ -1,9 +1,11 @@
 //! RF3-14: `signer.v2.proto` must be compiled by exactly one `build.rs`.
 //!
 //! Allowed `compile_protos` call sites:
-//! - `crates/vc/signer-proto/build.rs` (signer.v2)
+//! - `crates/vc/signer-proto/build.rs` compiles `signer.v2.proto`.
+//! - `crates/bn/ethswarm-proto/build.rs` compiles the ethswarm contracts.
+//!   That build script does not compile `signer.v2.proto`.
 //!
-//! Any other build script compiling protos is a regression of dual-type generation.
+//! Any other build script that compiles protos compiles the signer contract twice.
 
 use std::path::{Path, PathBuf};
 
@@ -61,10 +63,10 @@ fn test_v2_proto_compiled_once() {
     }
     compile_sites.sort();
 
-    let expected = ["crates/vc/signer-proto/build.rs"];
+    let expected = ["crates/bn/ethswarm-proto/build.rs", "crates/vc/signer-proto/build.rs"];
     assert_eq!(
         compile_sites, expected,
-        "signer.v2.proto must be compiled only in crates/vc/signer-proto/build.rs; found {compile_sites:?}"
+        "compile_protos is allowed only in signer-proto and ethswarm-proto; found {compile_sites:?}"
     );
 
     let signer_proto_build = std::fs::read_to_string(root.join("crates/vc/signer-proto/build.rs"))
@@ -72,6 +74,13 @@ fn test_v2_proto_compiled_once() {
     assert!(
         signer_proto_build.contains("signer.v2.proto"),
         "crates/vc/signer-proto/build.rs must compile signer.v2.proto"
+    );
+
+    let ethswarm_build = std::fs::read_to_string(root.join("crates/bn/ethswarm-proto/build.rs"))
+        .expect("ethswarm-proto build.rs");
+    assert!(
+        !ethswarm_build.contains("signer.v2.proto"),
+        "crates/bn/ethswarm-proto/build.rs must not compile signer.v2.proto"
     );
     assert!(
         !signer_proto_build.contains("duty_tracker.proto"),

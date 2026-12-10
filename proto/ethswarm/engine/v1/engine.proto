@@ -1,0 +1,253 @@
+syntax = "proto3";
+
+package ethswarm.engine.v1;
+
+import "ethswarm/common/v1/envelope.proto";
+
+// Served by cl-engine; called ONLY by cl-chain.
+//
+// cl-engine is an ordered, stateless Engine API adapter (execution-apis/src/engine/*.md):
+//  - It forwards calls to the EL over JSON-RPC with JWT auth (authentication.md). The JWT secret lives
+//    only in cl-engine and never crosses this API.
+//  - Calls are executed in the order received, one at a time per EL, so forkchoiceUpdated never
+//    overtakes an earlier newPayload. cl-chain owns optimistic status and fcU ordering; cl-engine keeps
+//    no fork-choice or optimistic state.
+//  - ForkchoiceUpdatedGated is the one stream. Its send to the EL waits for the caller's word. A
+//    caller that stops itself before it says go also stops the send of a call queued here. A call
+//    it said go to can still reach the EL after that. ForkchoiceUpdated itself is not gated.
+//  - Method version is chosen by the caller via EngineMethodVersion and must match the fork of the payload's
+//    timestamp; the EL answers -38005 "Unsupported fork" otherwise (surfaced as ENGINE_ERROR_UNSUPPORTED_FORK).
+//
+// Method versions per fork (execution-apis at the workspace clone):
+//   Fulu  (EL Osaka,     osaka.md/prague.md/cancun.md): newPayloadV4, forkchoiceUpdatedV3, getPayloadV5, getBlobsV2/V3
+//   Gloas (EL Amsterdam, amsterdam.md):                 newPayloadV5, forkchoiceUpdatedV4, getPayloadV6, getBlobsV4
+// (bogota.md newPayloadV6/forkchoiceUpdatedV5 are a later fork and out of scope for v1.)
+
+enum EngineMethodVersion {
+  // Never valid on the wire: receiving it is ERROR_CODE_CONTRACT_VIOLATION.
+  ENGINE_METHOD_VERSION_UNSPECIFIED = 0;
+  ENGINE_METHOD_VERSION_FULU_OSAKA = 1;
+  ENGINE_METHOD_VERSION_GLOAS_AMSTERDAM = 2;
+}
+
+// Encoding of `data` bytes fields. JSON is the Engine API JSON-RPC param/result object as specified;
+// SSZ follows the Engine API v2 SSZ sketches (refactor-ssz.md, draft) and is reserved for later.
+enum PayloadEncoding {
+  // Never valid on the wire: receiving it is ERROR_CODE_CONTRACT_VIOLATION.
+  PAYLOAD_ENCODING_UNSPECIFIED = 0;
+  PAYLOAD_ENCODING_JSON = 1;
+  PAYLOAD_ENCODING_SSZ = 2;
+}
+
+message VersionedData {
+  EngineMethodVersion version = 1;
+  PayloadEncoding encoding = 2;
+  // Encoded params/result. Max MAX_PAYLOAD_SIZE = 10485760 bytes for SSZ; JSON max 32 MiB (33554432 bytes): hex doubles the 10 MiB SSZ bound (~20 MiB) plus field-name overhead. Exception: GetBlobsResponse.result, capped at 48 MiB (see there).
+  bytes data = 3;
+}
+
+enum PayloadStatusKind {
+  // Never valid on the wire: receiving it is ERROR_CODE_CONTRACT_VIOLATION.
+  PAYLOAD_STATUS_KIND_UNSPECIFIED = 0;
+  PAYLOAD_STATUS_KIND_VALID = 1;
+  PAYLOAD_STATUS_KIND_INVALID = 2;
+  PAYLOAD_STATUS_KIND_SYNCING = 3;
+  PAYLOAD_STATUS_KIND_ACCEPTED = 4;
+  PAYLOAD_STATUS_KIND_INVALID_BLOCK_HASH = 5;
+}
+
+message PayloadStatus {
+  PayloadStatusKind status = 1;
+  // 32 bytes, empty when null.
+  bytes latest_valid_hash = 2;
+  // Max 1024 bytes (MAX_ERROR_BYTES in refactor-ssz.md).
+  string validation_error = 3;
+}
+
+enum EngineErrorKind {
+  // Never valid on the wire: receiving it is ERROR_CODE_CONTRACT_VIOLATION.
+  ENGINE_ERROR_KIND_UNSPECIFIED = 0;
+  ENGINE_ERROR_KIND_EL_UNREACHABLE = 1;
+  ENGINE_ERROR_KIND_TIMEOUT = 2;
+  ENGINE_ERROR_KIND_UNSUPPORTED_FORK = 3;
+  ENGINE_ERROR_KIND_INVALID_PARAMS = 4;
+  ENGINE_ERROR_KIND_UNKNOWN_PAYLOAD = 5;
+  ENGINE_ERROR_KIND_INVALID_FORKCHOICE_STATE = 6;
+  ENGINE_ERROR_KIND_INVALID_PAYLOAD_ATTRIBUTES = 7;
+  ENGINE_ERROR_KIND_TOO_LARGE_REQUEST = 8;
+  ENGINE_ERROR_KIND_OTHER = 9;
+}
+
+message EngineError {
+  EngineErrorKind kind = 1;
+  // JSON-RPC error code, e.g. -38005.
+  int32 rpc_code = 2;
+  // Max 1024 bytes.
+  string message = 3;
+}
+
+message NewPayloadRequest {
+  // Monotonic per-chain sequence assigned by cl-chain; cl-engine executes in this order.
+  uint64 seq = 1;
+  // [executionPayload, expectedBlobVersionedHashes, parentBeaconBlockRoot, executionRequests] per version.
+  VersionedData params = 2;
+  // Raises the spec wait if non-zero; never shortens it (common.md: the CL MUST wait the method's timeout). Spec wait: 6 s for
+  // newPayloadV5 (amsterdam.md), 8 s for newPayloadV4 (prague.md).
+  uint32 timeout_ms = 3;
+}
+
+message NewPayloadResponse {
+  uint64 seq = 1;
+  PayloadStatus status = 2;
+  EngineError error = 3;
+}
+
+message ForkchoiceUpdatedRequest {
+  uint64 seq = 1;
+  // 32 bytes (ForkchoiceStateV1.headBlockHash).
+  bytes head_block_hash = 2;
+  // 32 bytes (ForkchoiceStateV1.safeBlockHash).
+  bytes safe_block_hash = 3;
+  // 32 bytes (ForkchoiceStateV1.finalizedBlockHash).
+  bytes finalized_block_hash = 4;
+  // PayloadAttributes per version (V3 for Fulu, V4 for Gloas); empty = no build. Max 64 KiB (65536 bytes). PayloadAttributesV3/V4 are fixed fields plus withdrawals (MAX_WITHDRAWALS_PER_PAYLOAD = 16, capella/beacon-chain.md), well under 4 KiB in JSON; 64 KiB is headroom for later versions.
+  VersionedData payload_attributes = 5;
+  // Raises the spec wait (8 s for forkchoiceUpdated) if non-zero; never shortens it (common.md: the CL MUST wait the method's timeout).
+  uint32 timeout_ms = 6;
+  // forkchoiceUpdatedV4 (Gloas) only: the third param `custodyColumns` (amsterdam.md, `DATA|null`), the SSZ-serialized
+  // CustodyColumnBits = Bitvector[NUMBER_OF_COLUMNS] (gloas/fork-choice.md, EIP-8070), sent to the EL as is. Exactly 16 bytes,
+  // or empty for `null` (the CL provides no custody). Must be empty for forkchoiceUpdatedV3.
+  bytes custody_columns = 7;
+}
+
+message ForkchoiceUpdatedResponse {
+  uint64 seq = 1;
+  PayloadStatus status = 2;
+  // 8 bytes, empty when null.
+  bytes payload_id = 3;
+  EngineError error = 4;
+}
+
+message GetPayloadRequest {
+  uint64 seq = 1;
+  EngineMethodVersion version = 2;
+  // 8 bytes.
+  bytes payload_id = 3;
+  // Raises cl-engine's 1 s wait if non-zero; never shortens it (getPayload has no spec timeout since execution-apis #958).
+  uint32 timeout_ms = 4;
+}
+
+message GetPayloadResponse {
+  uint64 seq = 1;
+  // ExecutionPayloadEnvelope result (payload, blockValue, blobsBundle, executionRequests, ...).
+  VersionedData result = 2;
+  EngineError error = 3;
+}
+
+message GetBlobsRequest {
+  uint64 seq = 1;
+  // Fulu: getBlobsV2 (all-or-nothing) or V3 (partial); Gloas: getBlobsV4 (cells).
+  EngineMethodVersion version = 2;
+  bool partial = 3;
+  // 32 bytes each. Max 128 entries per call: execution-apis only guarantees 128 versioned hashes (osaka.md engine_getBlobsV2, MAX_VERSIONED_HASHES_PER_REQUEST in refactor-ssz.md); more returns -38004 Too large request. cl-engine must also enforce <= current BLOB_SCHEDULE MAX_BLOBS_PER_BLOCK for per-block calls (21 on Hoodi and Sepolia, eth-clients configs 2026-10-15), so no split is needed per block; split only multi-block requests. (MAX_BLOB_COMMITMENTS_PER_BLOCK = 4096 is a theoretical bound, not an EL limit.) Same 128 minimum for getBlobsV4 (amsterdam.md).
+  repeated bytes versioned_hashes = 4;
+  // getBlobsV4 only: 16 bytes, bitarray of cell indices to retrieve.
+  bytes indices_bitarray = 5;
+  // Raises the spec wait (1 s for getBlobs) if non-zero; never shortens it.
+  uint32 timeout_ms = 6;
+}
+
+message GetBlobsResponse {
+  uint64 seq = 1;
+  // Array of BlobAndProofV2 / BlobCellsAndProofsV1 (null entries preserved). Max 48 MiB (50331648 bytes): 128 entries x (131072-byte blob + 128 x 48-byte cell proofs) is ~17.6 MB raw, ~35 MB as hex JSON.
+  VersionedData result = 2;
+  EngineError error = 3;
+}
+
+message ExchangeCapabilitiesRequest {
+  // Method names cl-chain may call, e.g. "engine_newPayloadV5".
+  repeated string methods = 1;
+}
+
+message ExchangeCapabilitiesResponse {
+  repeated string methods = 1;
+  EngineError error = 2;
+}
+
+// ForkchoiceUpdatedGated: one forkchoiceUpdated whose send to the EL waits for the caller's word.
+// Each direction opens with one hello frame, then sends only body frames (proto/README.md).
+//  - The client sends its hello and a body with `request` at once. cl-engine reads both before it
+//    sends its own hello.
+//  - cl-engine queues the request as ForkchoiceUpdated does: same seq order, request deadline,
+//    grpc-timeout and send-by.
+//  - When its worker is about to send the call to the EL, cl-engine sends a body with `ready`.
+//    The client answers with one body: `go` or `stop`.
+//  - cl-engine sends the call only on `go`. On `stop`, a closed stream, or no answer within
+//    250 ms, it does not send it. The call is then answered with EngineError TIMEOUT, unsent.
+//    The queue moves on in seq order, as for a call answered unsent at its send-by.
+//  - cl-engine ends the stream with one body with `response`. A response that came without
+//    `ready` is for a call that was not sent.
+//  - One call per stream: the stream binds the answer to its request, as a unary call does. So it
+//    carries no request fence.
+message ForkchoiceUpdatedGatedRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    ForkchoiceUpdatedGatedRequestBody body = 2;
+  }
+}
+
+message ForkchoiceUpdatedGatedRequestBody {
+  oneof step {
+    // The first body: the call, as ForkchoiceUpdated takes it.
+    ForkchoiceUpdatedRequest request = 1;
+    // The answer to `ready`: send the call to the EL now.
+    GatedSendGo go = 2;
+    // The answer to `ready`: do not send the call.
+    GatedSendStop stop = 3;
+  }
+}
+
+// Send the gated call to the EL now.
+message GatedSendGo {}
+
+// Do not send the gated call.
+message GatedSendStop {}
+
+message ForkchoiceUpdatedGatedResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    ForkchoiceUpdatedGatedResponseBody body = 2;
+  }
+}
+
+message ForkchoiceUpdatedGatedResponseBody {
+  oneof step {
+    // cl-engine's worker is about to send the call to the EL. Answer `go` or `stop`.
+    GatedSendReady ready = 1;
+    // The last body: the answer, as ForkchoiceUpdated gives it.
+    ForkchoiceUpdatedResponse response = 2;
+  }
+}
+
+// cl-engine is about to send the gated call.
+message GatedSendReady {}
+
+// Milestones: M1 = NewPayload (V5, Gloas), ForkchoiceUpdated (V4) WITHOUT payload_attributes, and
+// ExchangeCapabilities. GetPayload, GetBlobs and fcU payload_attributes (block building) are M3.
+service EngineService {
+  // M1: engine_newPayloadV5.
+  rpc NewPayload(NewPayloadRequest) returns (NewPayloadResponse);
+  // M1: engine_forkchoiceUpdatedV4, payload_attributes unset. Attributes are M3.
+  rpc ForkchoiceUpdated(ForkchoiceUpdatedRequest) returns (ForkchoiceUpdatedResponse);
+  // M3 (block production).
+  rpc GetPayload(GetPayloadRequest) returns (GetPayloadResponse);
+  // M3.
+  rpc GetBlobs(GetBlobsRequest) returns (GetBlobsResponse);
+  // M1.
+  rpc ExchangeCapabilities(ExchangeCapabilitiesRequest) returns (ExchangeCapabilitiesResponse);
+  // engine_forkchoiceUpdatedV4, payload_attributes unset, sent to the EL only on the caller's go
+  // (see ForkchoiceUpdatedGatedRequest). cl-chain's forkchoiceUpdated sender uses it, and no other
+  // method. So cl-engine's method ACL must allow this path for cl-chain. Without it, each of
+  // those calls is refused with PERMISSION_DENIED, and forkchoiceUpdated fails closed.
+  rpc ForkchoiceUpdatedGated(stream ForkchoiceUpdatedGatedRequest) returns (stream ForkchoiceUpdatedGatedResponse);
+}

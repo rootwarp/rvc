@@ -27,6 +27,35 @@ The decision record is `docs/decisions/eth-swarm-monorepo.md`.
 The commands and the rules in the eth-swarm `CLAUDE.md` move into a beacon-node section of this file and of AGENTS.md.
 Move one part with each crate that needs that part.
 
+## Beacon node
+
+`proto/README.md` is normative for the ethswarm service contracts. Read it before a change to a `.proto` file.
+
+```bash
+(cd proto && buf lint && buf build)
+scripts/buf-breaking.sh refs/remotes/origin/develop
+bash scripts/check-proto-baseline.sh
+```
+
+`scripts/buf-breaking.sh` compares `proto/` with a fully qualified ref. The default ref is `refs/heads/develop`, otherwise `refs/remotes/origin/develop`. `--baseline` compares with `proto/.baseline/v1.binpb`. When that commit has no `proto/buf.yaml`, the script compares with `proto/.baseline/v1.binpb`.
+
+Each proto package belongs to the service that serves it.
+
+- cl-chain is the single writer for state transition, fork choice, DA status, and ePBS. It serves gossip validation, req/resp, import, query, and sequenced events.
+- cl-store opens MDBX read-only and has no write RPC. It follows the head and finalized events from chain, so a head read can be one write behind. Every response carries a `ReadMeta` stamp `(as_of_seq, as_of_root, as_of_slot)`.
+- cl-engine is the only holder of the JWT secret, and only cl-chain calls it. Chain owns optimistic status and fcU ordering.
+- cl-verify is called only by cl-chain. It runs BLS and KZG checks. It is stateless apart from the append-only pubkey cache.
+
+Wire rules apply to every package. The full list is in `proto/README.md`.
+
+- An `*_UNSPECIFIED` value of 0 on any enum is `ERROR_CODE_CONTRACT_VIOLATION`. An unknown non-zero value is IGNORE and is never decoded.
+- Timeout, overload, or an unavailable core means IGNORE, never ACCEPT. REJECT is reserved for a proven spec violation.
+- Decode SSZ by the fork of the object slot, never the current fork. A fork-digest mismatch means drop the message without decoding. From Fulu the digest also changes at BPO epochs.
+- Every streamed message is `oneof frame { Hello hello = 1; <Msg>Body body = 2; }`. Each direction sends exactly one hello, and that hello is first. `Envelope.seq` increases strictly from 1. A unary call carries no Hello.
+- Every `bytes` field documents its maximum size in a comment. Use `TODO(vera)` when the spec has no limit yet.
+- Changes are additive only. Put a removed field in `reserved`, with its number and its name. Do not reuse a field number. A breaking change is a new `v2` package served next to `v1`.
+- A re-baseline (`buf build -o .baseline/v1.binpb` from `proto/`) is allowed only before v1. Keep that re-baseline in its own commit. The commit touches only the baseline file and one line in the README re-baseline log.
+
 ## Commands
 
 ```bash

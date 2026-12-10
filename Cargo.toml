@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/network-config", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/network-config", "crates/bn/ethswarm-proto", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -55,6 +55,7 @@ rvc-test-support = { path = "crates/vc/rvc-test-support", version = "0.9.0" }
 rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "0.9.0" }
 repo-root = { path = "crates/tools/repo-root", version = "0.9.0" }
 network-config = { path = "crates/common/network-config", version = "0.9.0" }
+ethswarm-proto = { path = "crates/bn/ethswarm-proto", version = "0.9.0" }
 
 # External
 async-trait = "0.1.92"
@@ -81,6 +82,7 @@ tonic = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
 prost = "0.14.4"
+prost-types = "0.14.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Beacon-node SSE is framed in `crates/vc/bn-manager/src/sse/frame.rs`.
 # `reqwest-eventsource` 0.6.0 depends on `eventsource-stream` 0.2.3 (latest

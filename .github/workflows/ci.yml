@@ -689,6 +689,8 @@ jobs:
           shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
           shellcheck scripts/check-dep-cycles.sh scripts/ci-area.sh scripts/ci-area-result.sh
+          shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
+          shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 
       - name: Pytest (scripts)
         run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pyyaml==6.0.3 pytest scripts/tests/ -q
@@ -751,6 +753,41 @@ jobs:
           path: target/trace-e2e/spans.json
           if-no-files-found: ignore
           retention-days: 7
+
+  # Buf 1.74.0 built proto/.baseline/v1.binpb. fetch-depth 0 so breaking
+  # can read refs/remotes/origin/develop. Until that commit has proto/buf.yaml,
+  # scripts/buf-breaking.sh compares the committed image.
+  proto:
+    name: Proto
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
+        with:
+          setup_only: true
+          version: 1.74.0
+          checksum: 92326d957d613712669fb55f9e4340946a8142a92120e09008459118778273d2 # buf-Linux-x86_64
+
+      - name: buf lint and build
+        working-directory: proto
+        run: buf lint && buf build
+
+      - name: buf breaking against develop
+        run: bash scripts/buf-breaking.sh refs/remotes/origin/develop
+
+      - name: Committed baseline matches a fresh buf build
+        run: bash scripts/check-proto-baseline.sh
+
+      - name: Baseline drift check tests
+        run: bash scripts/tests/check-proto-baseline-test.sh
+
+      - name: Breaking check tests
+        run: bash scripts/tests/buf-breaking-test.sh
 
   bn-check:
     name: Check (beacon node work)

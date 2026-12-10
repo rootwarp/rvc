@@ -1,0 +1,13 @@
+version: v2
+modules:
+  - path: .
+    # buf 1.74.0 excludes a directory only. signer.v2.proto is a file.
+    # This include list makes lint and buf build read ethswarm/** only.
+    includes:
+      - ethswarm
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

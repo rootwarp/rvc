@@ -13,6 +13,7 @@
 //! Issue 5.1a (`rvc-gloas`) raises it to 32.
 //! ESM-0.4 (`repo-root`) raises it to 33.
 //! ESM-1.1 (`network-config`) raises it to 34.
+//! ESM-1.6 (`ethswarm-proto`) raises it to 35.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -25,11 +26,12 @@ use rvc_architecture_tests::{
     load_cargo_metadata, load_workspace_graph, package_dirs, workspace_root, TreeScope,
 };
 
-/// Absolute G-1 pin. ARCH-4e raised to 29; ARCH-6f (`rvc-remote-signer-client`) raises to 30.
+/// Absolute G-1 pin. ARCH-4e raised to 29. ARCH-6f (`rvc-remote-signer-client`) raises to 30.
 /// Issue 3.1 (`rvc-spec-vectors`) raises to 31. Issue 5.1a (`rvc-gloas`) raises to 32.
 /// ESM-0.4 (`repo-root`) raises to 33.
 /// ESM-1.1 (`network-config`) raises to 34.
-const EXPECTED_MEMBER_COUNT: usize = 34;
+/// ESM-1.6 (`ethswarm-proto`) raises to 35.
+const EXPECTED_MEMBER_COUNT: usize = 35;
 
 // ---------------------------------------------------------------------------
 // Enumeration

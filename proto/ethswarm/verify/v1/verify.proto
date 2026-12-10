@@ -1,0 +1,526 @@
+syntax = "proto3";
+
+package ethswarm.verify.v1;
+
+import "ethswarm/common/v1/envelope.proto";
+import "ethswarm/common/v1/error.proto";
+
+// Served by cl-verify (service 8); called ONLY by cl-chain (UID-checked, like cl-engine).
+//
+// cl-verify is stateless apart from an append-only validator pubkey cache fed by cl-chain over
+// PubkeyFeed and a builder key cache fed over BuilderKeyFeed (see there). The two are separate
+// namespaces (KeyNamespace). It runs BLS (blst) and KZG cell-proof checks and returns per-item verdicts.
+// See arch/verify-ipc.md.
+//
+// Cache-safety invariant: once FINALIZED, a validator index never changes pubkey (the registry is
+// append-only, electra beacon-chain.md add_validator_to_registry). Before finality, competing branches can
+// assign the same new index to different pubkeys, so cl-chain feeds ONLY the finalized registry prefix.
+// On import, a signer whose index is at or past the cache high-water mark must carry its pubkey inline
+// (gossip never carries one; see Signer). Such an
+// index with no inline pubkey yields VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE (or retry), never ACCEPT.
+// A lagging cache can therefore only be missing entries, never wrong. Inline keys are used for that
+// call only and never enter the cache. The cache is append-only: a gap, an overlap or a changed key for
+// a cached index is rejected (ERROR_CODE_CONTRACT_VIOLATION on PubkeyFeed), so a cached index is never re-keyed.
+// Restart: cl-verify may load an on-disk snapshot of the cache. Any header, length or root mismatch means
+// rebuild from index 0 via PubkeyFeed, never trust; the high_water it reports covers verified entries only.
+// The snapshot is checked against the finalized registry cl-chain announces on the first PubkeyFeed frame
+// (see Restore at PubkeyFeedRequestBody).
+// Inline cap (per VerifyBlsRequestBody.origin): 0 inline pubkeys on gossip (every active validator is in
+// the finalized prefix, phase0 is_eligible_for_activation); at most 1,024 per VerifyBls request on
+// import. cl-chain splits a larger import batch into several requests in order, never rejects it. 1,024
+// is a packing cap, not a hard limit: a request of exactly one set may exceed it (e.g. one Electra
+// on-chain aggregate with more than 1,024 inline signers after a cache rebuild), and cl-verify MUST
+// accept that request. A request of more than one set whose sets together carry more than 1,024 inline
+// pubkeys is ERROR_CODE_CONTRACT_VIOLATION.
+// Inline bound: cl-chain sends a signer inline only if validator_index >= max(acked, sent), where acked
+// is the last PubkeyFeedResponseBody.high_water and sent the end of the feed range cl-chain has sent.
+// Indices below that bound go without an inline pubkey; if their append has not landed yet they get a
+// transient VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE and retry.
+// Restart: after either side (re)starts, cl-chain sends NO inline signers until a PubkeyFeedResponseBody
+// on the new feed stream reports high_water >= the finalized_registry.len cl-chain announced on that
+// stream's first frame (the restore-complete reply; see Restore at PubkeyFeedRequestBody). Earlier replies
+// do not count. The one sent right after hello reports 0 before a restore, and a matching snapshot then
+// installs the whole registry 0..len at once, ranges cl-chain never sent included, so the hold-back below
+// cannot protect them. The replies during a multi-frame rebuild come before the restore is complete: an
+// inline signer sent after one would make the hold-back delay the next rebuild frame until that request's
+// response, and VerifyBls deadlines can exceed the restore frame timeout, so the rebuild would fail. From
+// the restore-complete reply on, acked is that reply's high_water (then each later reply's), and the
+// inline bound above applies.
+// Feed hold-back: PubkeyFeed and VerifyBls are separate streams with no ordering between them, so a feed
+// range sent after a request could overtake it. A range [start_index, start_index + count) covers an
+// index i when start_index <= i < start_index + count. cl-chain therefore MUST NOT send a PubkeyFeed range
+// that covers an index carried inline by an in-flight VerifyBls request until the matching
+// VerifyBlsResponseBody (same request_id on the same stream; request ids are per stream) has arrived, or
+// the stream-gone wait below has elapsed. Nothing else ends the hold-back: a local cancellation, a timeout
+// or a dropped waiter does NOT, because VerifyBls has no per-request cancel frame and cl-verify may still
+// resolve a request it has already buffered.
+// MAX_CLOCK_SKEW_MS = 1,000 ms: the most the wall clocks of cl-chain and cl-verify, which run on one
+// host, may disagree, a wall-clock step included. Both peers use it wherever one side's deadline is
+// judged against the other side's clock.
+// Stalled stream: cl-chain MUST close a VerifyBls stream on which a request has no response by its
+// deadline_unix_ms + MAX_CLOCK_SKEW_MS (cl-chain's clock). From then on the stream is gone.
+// Stream gone: a VerifyBls stream is gone once it breaks, once either side ends the whole call (cl-verify
+// ends its response side or fails the stream; cl-chain cancels the call or stops reading responses), or
+// once cl-chain closes it as stalled. A request-side half-close is NOT gone: when cl-chain ends its request
+// side and keeps reading, cl-verify still answers every request already sent, and the hold-back for those
+// requests still ends only when the matching response arrives or, if the stream then breaks or stalls, by
+// the stream-gone wait. If the stream is gone before a response arrived, cl-chain waits until its clock has passed the latest
+// deadline_unix_ms + MAX_CLOCK_SKEW_MS of the inline-carrying requests it had in flight on that stream,
+// and only then sends the covering range. This is sound because of cl-verify's deadline rules below and
+// because, on stream close, cl-verify resolves no further signers for that stream's requests.
+// Range priority: once cl-chain has a range ready to send, it MUST NOT admit new VerifyBls requests that
+// carry inline an index the range covers. It waits for the in-flight ones as above, sends the range, then
+// resumes with those indices index-only (no inline_pubkey). Otherwise overlapping imports that keep
+// carrying an index inline could hold the range back forever and leave gossip signed by those validators
+// at VERIFY_STATUS_UNKNOWN_INDEX.
+// If cl-chain breaks these rules, the inline signer meets a cached index and the result is
+// ERROR_CODE_CONTRACT_VIOLATION, which correctly signals a cl-chain bug.
+//
+// Shape checks first: cl-verify checks a request's shape (VerifyBls: set count, signers per set and per
+// request, zero signers, origin, inline-pubkey rules and caps; VerifyKzg: zero cells and the cell caps)
+// BEFORE its deadline. A malformed request therefore fails the call or stream with
+// ERROR_CODE_CONTRACT_VIOLATION even if its deadline_unix_ms is 0 or already past; it is never answered
+// VERIFY_STATUS_DEADLINE_EXCEEDED.
+//
+// Deadline semantics: every request carries deadline_unix_ms (wall-clock ms since the Unix epoch).
+// cl-verify drops work it cannot finish by then and answers VERIFY_STATUS_DEADLINE_EXCEEDED. A request
+// with deadline_unix_ms = 0, or one already past its deadline when cl-verify reads it, gets
+// VERIFY_STATUS_DEADLINE_EXCEEDED at once (for every set, on VerifyBls), with no signer resolution and
+// no BLS or KZG work, provided it passed the shape checks above. On VerifyBls, after any queue wait, cl-verify reads the cache high-water snapshot,
+// then checks now <= deadline_unix_ms immediately before any cache-dependent eligibility check, error
+// branches included; past it, every set is VERIFY_STATUS_DEADLINE_EXCEEDED. So every cache-dependent
+// outcome comes from a snapshot read no later than the deadline. A missing, timed-out, errored or
+// UNSPECIFIED verdict is NEVER treated as valid; only VERIFY_STATUS_VALID is. cl-chain has no in-process
+// fallback.
+//
+// Streams: every stream opens with exactly one `hello` frame from each side, then only `body` frames.
+// A first frame that is not hello, or a hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+//
+// Fencing (VerifyBls, VerifyKzg; proto/README.md, request fencing): cl-verify's hello carries a fresh
+// non-zero generation for each stream, every request carries it back with its request_id, and every
+// result carries a common.v1 Fence. cl-chain sends no request on a stream before it has read
+// cl-verify's hello there. At a request's deadline, or when cl-chain replaces the stream, cl-chain
+// fails the outstanding requests locally as IGNORE; a result that arrives for them later is dropped and
+// counted, never used. The feed hold-back above still ends when that response arrives.
+
+enum VerifyStatus {
+  // Contract violation if sent.
+  VERIFY_STATUS_UNSPECIFIED = 0;
+  VERIFY_STATUS_VALID = 1;
+  VERIFY_STATUS_INVALID = 2;
+  // Index at or past the cache high-water mark with no inline pubkey. For a builder signer: no cached
+  // entry with the same key_version and the same full key, and no inline key (see BuilderSigner).
+  // IGNORE (or retry), never ACCEPT.
+  VERIFY_STATUS_UNKNOWN_INDEX = 3;
+  VERIFY_STATUS_DEADLINE_EXCEEDED = 4;
+  VERIFY_STATUS_OVERLOADED = 5;
+  // Malformed point / wrong length / failed subgroup check.
+  VERIFY_STATUS_DECODE_ERROR = 6;
+}
+
+// Which cl-chain path a VerifyBls request serves; it selects the inline-signer rules (see Signer).
+enum VerifyOrigin {
+  // Contract violation if sent.
+  VERIFY_ORIGIN_UNSPECIFIED = 0;
+  // Gossip validation: no signer may carry an inline pubkey.
+  VERIFY_ORIGIN_GOSSIP = 1;
+  // Block or batch import: inline pubkeys at or past the cache high-water mark, 1,024 packing cap.
+  VERIFY_ORIGIN_IMPORT = 2;
+}
+
+// The key registry that a signer or a key feed frame belongs to. Each namespace has its own cache in
+// cl-verify, so an index of one namespace never resolves to a key of the other.
+enum KeyNamespace {
+  // Contract violation if sent.
+  KEY_NAMESPACE_UNSPECIFIED = 0;
+  // state.validators: the append-only registry that PubkeyFeed feeds.
+  KEY_NAMESPACE_VALIDATOR = 1;
+  // state.builders (Gloas): the builder registry that BuilderKeyFeed feeds. It is not append-only.
+  KEY_NAMESPACE_BUILDER = 2;
+}
+
+// One signer of a BlsSet, in the registry that namespace names.
+// namespace is required: KEY_NAMESPACE_UNSPECIFIED (0) fails the call or stream with
+// ERROR_CODE_CONTRACT_VIOLATION (a request-shape rule). A signer with an unknown non-zero namespace is
+// IGNOREd: its set gets an err with ERROR_CODE_VERSION_MISMATCH, nothing in it is decoded and it is
+// never VALID.
+// KEY_NAMESPACE_VALIDATOR: validator_index and inline_pubkey as below; builder must be unset.
+// KEY_NAMESPACE_BUILDER: builder is required, validator_index must be 0 and inline_pubkey empty.
+// Anything else is ERROR_CODE_CONTRACT_VIOLATION (a request-shape rule).
+// A key carried by the message itself with no registry index (deposits, BLS-to-execution-change
+// withdrawal keys) must not be sent as a Signer of either namespace.
+message Signer {
+  uint64 validator_index = 1;
+  // 48 bytes compressed G1. KEY_NAMESPACE_VALIDATOR only.
+  // The rules depend on the request's VerifyBlsRequestBody.origin.
+  // Gossip: always empty; a non-empty inline_pubkey is ERROR_CODE_CONTRACT_VIOLATION.
+  // Import: required iff validator_index >= the cache high-water mark (unfinalized); empty otherwise.
+  //   Empty at or past the mark yields VERIFY_STATUS_UNKNOWN_INDEX. Non-empty for a cached (finalized)
+  //   index is ERROR_CODE_CONTRACT_VIOLATION, even when it equals the cached key. See the inline bound
+  //   and the feed hold-back above.
+  bytes inline_pubkey = 2;
+  KeyNamespace namespace = 3;
+  // Required for KEY_NAMESPACE_BUILDER, unset otherwise.
+  BuilderSigner builder = 4;
+}
+
+// A Gloas builder signer: state.builders[builder_index] of the state that the signature is verified
+// against (the bid or envelope signer, gloas/beacon-chain.md verify_execution_payload_bid_signature and
+// verify_execution_payload_envelope_signature).
+// Builder indices are reusable (gloas/beacon-chain.md process_builder_deposit_request): a builder that
+// exited and was swept to 0 frees its index, and a new key can take it, also on a branch that is not
+// finalized. Thus (builder_index, key_version) is not a safe cache key, and cl-verify uses a cached key
+// only if it is byte for byte equal to pubkey:
+// - inline false: cl-verify uses its cached builder key at builder_index only if the cached key_version
+//   equals key_version AND the cached 48-byte key equals pubkey. Any other case (no entry, another
+//   version, another key) yields VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE, with no BLS work. pubkey is
+//   compared, never decoded.
+// - inline true: cl-verify decodes pubkey (KeyValidate) and uses it for this call only. It never enters
+//   the cache. A pubkey that is not a valid 48-byte compressed key is ERROR_CODE_CONTRACT_VIOLATION for
+//   the set. Gossip: inline true is ERROR_CODE_CONTRACT_VIOLATION (a request-shape rule; an active
+//   builder has a finalized placement, gloas/beacon-chain.md is_active_builder). Import: cl-chain sends
+//   inline true when state.builders[builder_index] of the branch state is not a builder entry that
+//   cl-verify acknowledged on BuilderKeyFeed. An inline builder key counts against the 1,024 inline
+//   packing cap. An inline key for a cached builder index is allowed: the key comparison, not the cache
+//   high-water mark, decides, so no BuilderKeyFeed hold-back applies.
+message BuilderSigner {
+  uint64 builder_index = 1;
+  // The builder key version of the state (cl-chain's state_transition::accessors::builder_key_version: the
+  // first 8 bytes of SHA-256(pubkey), little-endian). A lookup hint only: two keys can have the same
+  // version (a 64-bit digest), so a version match alone never selects a cached key.
+  uint64 key_version = 2;
+  // 48 bytes compressed G1: state.builders[builder_index].pubkey of the state that the signature is
+  // verified against. Always required; any other length is ERROR_CODE_CONTRACT_VIOLATION for the set.
+  bytes pubkey = 3;
+  // Use pubkey as an inline key (import only, see above).
+  bool inline = 4;
+}
+
+message BlsSet {
+  // >1 signer means a fast-aggregate set (aggregates, sync contributions).
+  // At least one and at most 131,072 signers: MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT =
+  // 2,048 * 64, the bound on an Electra IndexedAttestation.attesting_indices (electra/beacon-chain.md).
+  // A set with zero signers, or with more than 131,072, fails the call or stream with
+  // ERROR_CODE_CONTRACT_VIOLATION (common.v1 Error), like the other request-shape rules; it is never an
+  // in-band BlsResult. Zero signers are refused because eth_fast_aggregate_verify (altair/bls.md) returns
+  // true for zero pubkeys with the G2 point at infinity. cl-chain handles that case (a sync aggregate with
+  // no participants) itself and never sends it.
+  repeated Signer signers = 1;
+  // 32 bytes.
+  bytes signing_root = 2;
+  // 96 bytes, compressed G2.
+  bytes signature = 3;
+}
+
+message VerifyBlsRequestBody {
+  // Echoed in the response; per-stream, monotonic.
+  uint64 request_id = 1;
+  // At most 256 sets, and at most 131,072 signers across all sets (equal to the per-set cap, so one maximal
+  // set always fits on its own). More of either fails the call or stream with ERROR_CODE_CONTRACT_VIOLATION.
+  // cl-chain MUST split a batch that would exceed either cap into several requests, in order; it never
+  // sends it whole.
+  // TODO(vera): encoded message max in bytes.
+  repeated BlsSet sets = 2;
+  // Wall-clock ms since the Unix epoch. 0, or already past when cl-verify reads the request: every set is
+  // VERIFY_STATUS_DEADLINE_EXCEEDED, with no signer resolution and no BLS work (see deadline semantics).
+  // The shape checks run first: a malformed request is ERROR_CODE_CONTRACT_VIOLATION whatever its deadline.
+  uint64 deadline_unix_ms = 3;
+  // The path every set in this request serves; one origin per request, as the inline cap is per request.
+  // VERIFY_ORIGIN_UNSPECIFIED (0) is ERROR_CODE_CONTRACT_VIOLATION, like every enum. An unknown non-zero
+  // value is IGNOREd: no BLS work, and no set is reported VALID.
+  // VERIFY_ORIGIN_GOSSIP: every signer with a non-empty inline_pubkey is ERROR_CODE_CONTRACT_VIOLATION.
+  // VERIFY_ORIGIN_IMPORT: inline_pubkey is required iff validator_index >= the cache high-water mark (a
+  //   cached index with one is ERROR_CODE_CONTRACT_VIOLATION), and the 1,024 inline packing cap applies.
+  VerifyOrigin origin = 4;
+  // The server generation of this stream (common.v1 Hello.generation of cl-verify's hello). Any other
+  // value is ERROR_CODE_CONTRACT_VIOLATION. Item i of the request is sets[i]; BlsResult.fence answers it.
+  uint64 generation = 5;
+}
+
+message BlsResult {
+  oneof result {
+    VerifyStatus status = 1;
+    ethswarm.common.v1.Error err = 2;
+  }
+  // Required. request_id and generation of the request, index of the set answered (equal to this
+  // result's position in results), item_hash = SHA-256 of that BlsSet's protobuf encoding. A missing or
+  // mismatched fence is ERROR_CODE_CONTRACT_VIOLATION; the whole response is dropped, never ACCEPTed.
+  ethswarm.common.v1.Fence fence = 3;
+}
+
+message VerifyBlsResponseBody {
+  uint64 request_id = 1;
+  // One per request set, same order.
+  repeated BlsResult results = 2;
+}
+
+message VerifyBlsRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    VerifyBlsRequestBody body = 2;
+  }
+}
+
+message VerifyBlsResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    VerifyBlsResponseBody body = 2;
+  }
+}
+
+message KzgCellProof {
+  // 48 bytes each.
+  bytes commitment = 1;
+  // < NUMBER_OF_COLUMNS = 128 (fulu/das-core.md).
+  uint64 cell_index = 2;
+  // BYTES_PER_CELL = 2048 bytes.
+  bytes cell = 3;
+  // 48 bytes.
+  bytes proof = 4;
+}
+
+message VerifyKzgRequestBody {
+  uint64 request_id = 1;
+  // Cells of one or more column sidecars, checked with verify_cell_kzg_proof_batch (fulu/polynomial-commitments-sampling.md).
+  // At least one cell: a request body with zero cells is ERROR_CODE_CONTRACT_VIOLATION, never
+  // VERIFY_STATUS_VALID (an empty batch verifies vacuously in the spec, which must not become an ACCEPT).
+  // Like the BLS 256-set rule, it fails the call or stream (common.v1 ErrorCode CONTRACT_VIOLATION); it is
+  // not an in-band VerifyKzgResponseBody.err, which would leave status at 0 and break the zero-enum rule.
+  // TODO(vera): max cells per request and encoded message max in bytes.
+  repeated KzgCellProof cells = 2;
+  // Wall-clock ms since the Unix epoch. 0, or already past when cl-verify reads the request:
+  // VERIFY_STATUS_DEADLINE_EXCEEDED, with no KZG work (see deadline semantics). The shape checks run
+  // first: a request with zero cells or over the cell caps is ERROR_CODE_CONTRACT_VIOLATION whatever its
+  // deadline.
+  uint64 deadline_unix_ms = 3;
+  // The server generation of this stream (common.v1 Hello.generation of cl-verify's hello). Any other
+  // value is ERROR_CODE_CONTRACT_VIOLATION. The request is one item: the whole body.
+  uint64 generation = 4;
+}
+
+message VerifyKzgResponseBody {
+  uint64 request_id = 1;
+  // Batch verdict: VALID only if every cell verified.
+  VerifyStatus status = 2;
+  ethswarm.common.v1.Error err = 3;
+  // Required. request_id and generation of the request, index 0, item_hash = SHA-256 of the request
+  // body's protobuf encoding (request_id and generation included). A missing or mismatched fence is
+  // ERROR_CODE_CONTRACT_VIOLATION; the response is dropped, never ACCEPTed.
+  ethswarm.common.v1.Fence fence = 4;
+}
+
+message VerifyKzgRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    VerifyKzgRequestBody body = 2;
+  }
+}
+
+message VerifyKzgResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    VerifyKzgResponseBody body = 2;
+  }
+}
+
+// Finalized registry entries start_index .. start_index + count. start_index must equal cl-verify's
+// current high-water mark; a gap or an overlap is ERROR_CODE_CONTRACT_VIOLATION. Never sends past the
+// finalized registry length.
+// One rule for restart and lag: cl-verify reports its high-water mark first (PubkeyFeedResponseBody
+// right after its hello), and cl-chain resends from there.
+// cl-chain holds back a range that covers an index carried inline by an in-flight VerifyBls request
+// until that request's response has arrived on the same stream, or, once that stream is gone, until
+// the latest deadline_unix_ms + MAX_CLOCK_SKEW_MS of its in-flight inline requests has passed. A
+// cancellation or timeout on cl-chain's side does not end the hold-back, and a pending range takes
+// priority over new inline requests (see the feed hold-back and range priority above).
+// Frame errors are answered in-band (PubkeyFeedResponseBody.err, high_water unchanged) and the stream stays
+// open, except during a restore (below), where any error fails the stream.
+//
+// Restore: the first body frame of every stream carries finalized_registry. A cl-verify that has not
+// restored its cache since it started (it reports high_water 0) restores from it:
+// - If its on-disk snapshot holds exactly that registry (same len and sha256, and the file passes its
+//   owner, mode and digest checks), it loads the snapshot and replies high_water = len. The entries in
+//   that first frame are then not applied; cl-chain continues from the reported high_water.
+// - Otherwise it rebuilds the whole cache from index 0 over this stream: the first frame must start at 0,
+//   and each reply's high_water is the next start_index wanted. The rebuilt cache is served, and saved, only
+//   once it holds len entries whose SHA-256 equals finalized_registry.sha256; a mismatch is
+//   ERROR_CODE_CONTRACT_VIOLATION. While rebuilding, high_water counts entries received for the rebuild,
+//   which are not served yet, and stays below len; the reply that reports high_water = len is the
+//   restore-complete reply. cl-chain sends no inline signers before it (see Restart above), so nothing
+//   holds a rebuild frame back.
+// Until the restore completes, VerifyBls sees an empty cache: every index is VERIFY_STATUS_UNKNOWN_INDEX
+// (IGNORE), never a partial cache. A stream that ends before its first body frame, or any error during the
+// restore, is ERROR_CODE_CONTRACT_VIOLATION; nothing is kept and the next stream restores again. During
+// the restore cl-verify waits at most its restore frame timeout (default 30 s) for each frame, and for
+// cl-chain to take each reply; a longer stall is ERROR_CODE_CONTRACT_VIOLATION and fails the stream, so
+// a stalled restore cannot hold back later PubkeyFeed streams. A frame that does not decode is
+// ERROR_CODE_CONTRACT_VIOLATION as well; only a broken transport is ERROR_CODE_RESOURCE_UNAVAILABLE. A
+// cl-verify that has already restored only checks that finalized_registry is present and that len is at
+// least its high-water mark, then applies the frame as usual. Its restore-complete reply is the first
+// reply whose high_water is at least the announced len.
+//
+// Lag: every body frame carries feed_finalized_epoch and chain_finalized_epoch. Once the restore is
+// complete, cl-chain sends a frame on every finality update, even with no new entries: count = 0 at
+// cl-verify's current high-water mark is a valid no-op frame. cl-verify evaluates the lag once when the
+// restore completes, with the epochs of the frame whose reply completes it, and then on every frame it
+// applies: verify_pubkey_feed_lag_epochs = chain_finalized_epoch - feed_finalized_epoch, and
+// verify_pubkey_feed_lag_alert = 1 while that exceeds MAX_SEED_LOOKAHEAD (4 in both presets). Other
+// restore frames, and frames refused with err, are not evaluated.
+// Epoch rules: finality only moves forward, so chain_finalized_epoch is never lower than on any frame
+// cl-verify has accepted before, and feed_finalized_epoch is never higher than chain_finalized_epoch. A
+// frame that breaks either rule is ERROR_CODE_CONTRACT_VIOLATION: after the restore it is refused before it
+// is applied (high_water and the lag gauges unchanged); during the restore it fails the restore. A frame
+// that omits both fields decodes as (0, 0), so it is refused once any non-zero chain epoch was accepted.
+// A feed_finalized_epoch of 0 with a non-zero chain_finalized_epoch is allowed: it only raises the lag.
+// An evaluation that a frame with a higher chain_finalized_epoch, on another stream, has overtaken is
+// dropped, so the gauges never move back.
+// While finality advances normally, a deposit activates 1 + MAX_SEED_LOOKAHEAD epochs after the finality
+// that covers it (phase0 compute_activation_exit_epoch), so a lag of 4 cannot hide a usable signer. While
+// finality stalls it can: activation epochs follow the current epoch, not the finalized one, so a signer
+// activated since the feed's checkpoint can be missing at a lag of 4 or less. That costs gossip coverage
+// (VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE), never safety. The lag is reported, never acted on: a lagging
+// cache only misses entries (see the cache-safety invariant above).
+message PubkeyFeedRequestBody {
+  uint64 start_index = 1;
+  // Must equal len(pubkeys); a mismatch is ERROR_CODE_CONTRACT_VIOLATION.
+  uint64 count = 2;
+  // 48 bytes each, compressed G1; cl-verify decompresses and key_validates once on append.
+  // At most 4,096 per frame (cl-verify's rebuild chunk); more is ERROR_CODE_CONTRACT_VIOLATION.
+  repeated bytes pubkeys = 3;
+  // cl-chain's finalized registry. Required on the first body frame of every stream: a missing message, a
+  // len of 0 or a sha256 that is not 32 bytes there is ERROR_CODE_CONTRACT_VIOLATION and fails the stream.
+  // Ignored on later frames, where cl-chain leaves it unset.
+  FinalizedRegistry finalized_registry = 4;
+  // Required on every body frame (see Lag above); 0 only at genesis. On the frames of a restore (see
+  // Restore above), the first one included even when it carries no entries: the epoch of the finalized
+  // checkpoint whose registry finalized_registry announces, the registry cl-verify holds once the restore
+  // completes. After the restore: the finalized epoch whose whole validator registry cl-verify holds once
+  // this frame is applied, i.e. the newest finalized checkpoint epoch whose state's registry has at most
+  // start_index + count entries.
+  uint64 feed_finalized_epoch = 5;
+  // Required on every body frame (see Lag above); 0 only at genesis. cl-chain's finalized checkpoint epoch
+  // when it sends this frame, on restore frames too. Never lower than on an earlier frame, never lower
+  // than feed_finalized_epoch.
+  uint64 chain_finalized_epoch = 6;
+}
+
+// The finalized validator registry prefix cl-chain feeds, as announced on the first PubkeyFeed frame.
+message FinalizedRegistry {
+  // Number of finalized registry entries (indices 0 .. len). Never 0: 0 is ERROR_CODE_CONTRACT_VIOLATION.
+  uint64 len = 1;
+  // 32 bytes: SHA-256 over the concatenated 48-byte compressed pubkeys of indices 0 .. len, in index
+  // order. Any other length is ERROR_CODE_CONTRACT_VIOLATION.
+  bytes sha256 = 2;
+}
+
+message PubkeyFeedResponseBody {
+  // Entries cl-verify holds (next expected start_index). Sent once right after hello, then after every
+  // frame. During a restore it is the next start_index the rebuild wants (see Restore above).
+  uint64 high_water = 1;
+  ethswarm.common.v1.Error err = 2;
+}
+
+message PubkeyFeedRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    PubkeyFeedRequestBody body = 2;
+  }
+}
+
+message PubkeyFeedResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    PubkeyFeedResponseBody body = 2;
+  }
+}
+
+// BuilderKeyFeed: cl-chain feeds the builder registry of its finalized state (state.builders of the
+// finalized checkpoint state) to cl-verify's builder key cache, a cache separate from the validator one.
+// Only finalized entries are fed. A builder that is not finalized travels inline on import (see
+// BuilderSigner), so nothing above finality is cached and a reorg has nothing to roll back.
+//
+// The builder registry is not append-only: a finalized builder can exit, be swept to 0 and its index can
+// go to a new key. Thus a frame can overwrite entries: a frame covers the indices start_index ..
+// start_index + count, start_index must be at most cl-verify's high-water mark (a gap is
+// ERROR_CODE_CONTRACT_VIOLATION), an entry below the mark replaces the cached entry of its index, and the
+// other entries extend the cache. A cached entry is never a safe key on its own: every lookup compares
+// it with the key that the signer carries (see BuilderSigner), so a stale or replaced entry can only
+// miss (VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE), never give a wrong key.
+//
+// Restart: the builder cache is in memory only; the PubkeyFeed snapshot never holds builder keys. After
+// hello, cl-verify sends one BuilderKeyFeedResponseBody with its builder high-water mark (0 after a
+// start). cl-chain waits for it before its first body frame: a stream without that first response is
+// ERROR_CODE_CONTRACT_VIOLATION on cl-chain's side. Until the feed delivers, every builder signer
+// without an inline key is VERIFY_STATUS_UNKNOWN_INDEX.
+// Updates: on every finality update cl-chain sends the entries from the lowest index whose entry in the
+// new finalized state differs from the entry cl-verify acknowledged (or from the high-water mark), to
+// the end of the registry, in frames of at most 4,096 entries. With no change it sends one frame with
+// count = 0 at the high-water mark, which reports the lag.
+// Frame errors are answered in-band (BuilderKeyFeedResponseBody.err, high_water unchanged, nothing of
+// the frame applied) and the stream stays open.
+// One writer: only the newest BuilderKeyFeed stream writes. A stream that completes its hello fences
+// every older one: the next frame of an older stream fails that stream with
+// ERROR_CODE_RESOURCE_UNAVAILABLE and applies nothing, so a late frame of an old stream (a reconnect)
+// never overwrites what a newer stream fed. cl-verify runs each frame's epoch check, apply and lag
+// update as one step, one frame at a time.
+// Lag: as PubkeyFeed (see Lag and the epoch rules at PubkeyFeedRequestBody), but in the separate series
+// verify_pubkey_feed_lag_epochs{namespace="builder"} and verify_pubkey_feed_lag_alert{namespace="builder"};
+// the validator feed reports namespace="validator". Every applied frame is evaluated.
+
+// One builder registry entry: state.builders[i] for i = start_index + its position in the frame.
+message BuilderKeyEntry {
+  // builder_key_version of the finalized state for this index (see BuilderSigner.key_version).
+  uint64 key_version = 1;
+  // 48 bytes compressed G1: state.builders[i].pubkey of the finalized state. cl-verify decompresses and
+  // key_validates it once on apply; an invalid key fails the whole frame (ERROR_CODE_CONTRACT_VIOLATION).
+  bytes pubkey = 2;
+}
+
+message BuilderKeyFeedRequestBody {
+  // Must be KEY_NAMESPACE_BUILDER. KEY_NAMESPACE_UNSPECIFIED (0) and KEY_NAMESPACE_VALIDATOR are
+  // ERROR_CODE_CONTRACT_VIOLATION. An unknown non-zero value is IGNOREd: the frame is not decoded or
+  // applied, and the reply carries ERROR_CODE_VERSION_MISMATCH.
+  KeyNamespace namespace = 1;
+  // At most cl-verify's high-water mark; a gap is ERROR_CODE_CONTRACT_VIOLATION.
+  uint64 start_index = 2;
+  // Must equal len(entries); a mismatch is ERROR_CODE_CONTRACT_VIOLATION.
+  uint64 count = 3;
+  // At most 4,096 per frame (about 220 KiB); more is ERROR_CODE_CONTRACT_VIOLATION.
+  repeated BuilderKeyEntry entries = 4;
+  // The finalized checkpoint epoch whose whole builder registry cl-verify holds once this frame is
+  // applied. Same rules as PubkeyFeedRequestBody.feed_finalized_epoch.
+  uint64 feed_finalized_epoch = 5;
+  // cl-chain's finalized checkpoint epoch when it sends this frame. Same rules as
+  // PubkeyFeedRequestBody.chain_finalized_epoch, checked against this stream kind's own history.
+  uint64 chain_finalized_epoch = 6;
+}
+
+message BuilderKeyFeedResponseBody {
+  // Always KEY_NAMESPACE_BUILDER. Any other value is ERROR_CODE_CONTRACT_VIOLATION on cl-chain's side.
+  KeyNamespace namespace = 1;
+  // Builder entries cl-verify holds: the most start_index can be. Sent once right after hello, then after
+  // every frame.
+  uint64 high_water = 2;
+  ethswarm.common.v1.Error err = 3;
+}
+
+message BuilderKeyFeedRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    BuilderKeyFeedRequestBody body = 2;
+  }
+}
+
+message BuilderKeyFeedResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    BuilderKeyFeedResponseBody body = 2;
+  }
+}
+
+service VerifyService {
+  rpc VerifyBls(stream VerifyBlsRequest) returns (stream VerifyBlsResponse);
+  rpc VerifyKzg(stream VerifyKzgRequest) returns (stream VerifyKzgResponse);
+  rpc PubkeyFeed(stream PubkeyFeedRequest) returns (stream PubkeyFeedResponse);
+  rpc BuilderKeyFeed(stream BuilderKeyFeedRequest) returns (stream BuilderKeyFeedResponse);
+}
