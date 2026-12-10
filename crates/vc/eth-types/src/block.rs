@@ -963,14 +963,16 @@ mod tests {
     /// Valid Deneb body SSZ with the given `blob_kzg_commitments`.
     fn body_with_kzg_commitments(commitments: &[[u8; 48]]) -> Vec<u8> {
         let mut body = crate::block_body::external_vector_deneb_body();
-        body.blob_kzg_commitments = commitments.to_vec().into();
+        body.blob_kzg_commitments =
+            commitments.to_vec().try_into().expect("fixture length is inside the SSZ bound");
         body.as_ssz_bytes()
     }
 
     /// Valid Electra body SSZ with the given `blob_kzg_commitments`.
     fn electra_body_with_kzg_commitments(commitments: &[[u8; 48]]) -> Vec<u8> {
         let mut body = crate::block_body::external_vector_electra_body();
-        body.blob_kzg_commitments = commitments.to_vec().into();
+        body.blob_kzg_commitments =
+            commitments.to_vec().try_into().expect("fixture length is inside the SSZ bound");
         body.as_ssz_bytes()
     }
 

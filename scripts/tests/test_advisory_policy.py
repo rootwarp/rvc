@@ -155,12 +155,21 @@ def test_deny_fails_on_every_unsound_unmaintained_or_yanked_crate():
     assert advisories.get("yanked") == "deny"
 
 
-def test_deny_allows_only_the_crates_io_registry():
+# Git sources stay denied except the three sigp repos that publish the
+# pinned SSZ crates. milhouse is not a workspace dependency.
+SIGP_SSZ_GIT = [
+    "https://github.com/sigp/ethereum_ssz",
+    "https://github.com/sigp/ssz_types",
+    "https://github.com/sigp/tree_hash",
+]
+
+
+def test_deny_allows_only_the_crates_io_registry_and_the_sigp_ssz_repos():
     sources = _deny_config().get("sources", {})
     assert sources.get("unknown-registry") == "deny"
     assert sources.get("unknown-git") == "deny"
     assert sources.get("allow-registry") == [CRATES_IO_INDEX]
-    assert not sources.get("allow-git"), "deny.toml allows a git source"
+    assert sources.get("allow-git") == SIGP_SSZ_GIT
 
 
 def _job_with_run(workflow: dict, command: str) -> tuple[list[dict], int]:

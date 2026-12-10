@@ -15,7 +15,7 @@ use eth_types::{
 };
 use observability::logging::TruncatedPubkey;
 use signer::{is_aggregator, SignerError, ValidatorSigner};
-use ssz08::Encode;
+use ssz::Encode;
 use tree_hash::TreeHash;
 use validator_store::ValidatorStore;
 
@@ -1430,7 +1430,7 @@ mod tests {
         always_enabled, SignerError, SignerService, StubValidatorSigner, ValidatorSigner,
     };
     use slashing::SlashingDb;
-    use ssz08::{Decode, Encode};
+    use ssz::{Decode, Encode};
     use tree_hash::TreeHash;
     use validator_store::{ValidatorConfig, ValidatorStore};
 

@@ -184,9 +184,11 @@ jobs:
         if: github.event_name == 'pull_request'
         run: cargo machete
 
+      - name: Check sigp SSZ revisions
+        run: bash scripts/check-ssz-revs.sh
+
       # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
-      # Not blanket `cargo tree -d` emptiness — ethereum_ssz 0.9 + 0.8.3 is an
-      # intentional existing dual (workspace `ssz` / `ssz08`).
+      # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
       # lock-resident but not tree-linked, so enabling libssz-merkle's
       # `ethereum_types` feature adds ethereum-types + primitive-types 0.13
@@ -244,6 +246,19 @@ jobs:
             echo "REGRESSION: ethereum-types entered Cargo.lock"
             fail=1
           fi
+          echo "=== one sigp SSZ crate (all features) ==="
+          dups_all=$(CARGO_TERM_COLOR=never cargo tree --locked -d --workspace --all-features --color never)
+          for crate in ethereum_ssz ssz_types tree_hash; do
+            if printf '%s\n' "$dups_all" | grep -E "^${crate} v"; then
+              echo "REGRESSION: duplicate ${crate} in cargo tree -d --workspace --all-features"
+              fail=1
+            fi
+            count=$(grep -c "^name = \"${crate}\"\$" Cargo.lock || true)
+            if [ "$count" -ne 1 ]; then
+              echo "REGRESSION: expected one ${crate} in Cargo.lock, found ${count}"
+              fail=1
+            fi
+          done
           exit "$fail"
 
       # 5.15 / #290: island build/test against Cargo.lock (no silent dep float).

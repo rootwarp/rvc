@@ -1885,7 +1885,7 @@ impl BeaconBlockClient for DefaultFeeBlockBeacon {
         _graffiti: Option<&str>,
         _builder_boost_factor: Option<u64>,
     ) -> Result<ProduceBlockResponse, block_service::BlockServiceError> {
-        use ssz08::Encode;
+        use ssz::Encode;
 
         let mut body = eth_types::external_vector_deneb_body();
         body.execution_payload.fee_recipient = self.default_fee;

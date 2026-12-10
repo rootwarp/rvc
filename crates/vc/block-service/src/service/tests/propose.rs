@@ -1394,7 +1394,8 @@ async fn test_propose_block_blinded_proposer_mismatch_drops_duty() {
 /// Electra body SSZ with the given `blob_kzg_commitments` (valid for SEC-6c HTR).
 fn electra_body_with_kzg_commitments_for_test(commitments: &[[u8; 48]]) -> Vec<u8> {
     let mut body = eth_types::external_vector_electra_body();
-    body.blob_kzg_commitments = commitments.to_vec().into();
+    body.blob_kzg_commitments =
+        commitments.to_vec().try_into().expect("fixture length is inside the SSZ bound");
     body.as_ssz_bytes()
 }
 

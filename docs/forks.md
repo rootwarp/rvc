@@ -57,13 +57,13 @@ return `BodySszError::GloasUnsupported` (never `Ok(vec![])`).
 | `BlockContents::kzg_commitment_root` | `crates/vc/eth-types/src/block.rs` | 289–291 | Internal KZG fingerprint (not spec `hash_tree_root`). Takes `layout`. |
 | `BeaconBlock::kzg_commitment_root` | `crates/vc/eth-types/src/block.rs` | 357–359 | Same fingerprint on a bare block. |
 | `try_tree_hash_root_for_layout` | `crates/vc/eth-types/src/tree_hash_utils.rs` | 128–150 | Spec block HTR with an explicit layout (prefer this on proposal paths). |
-| `BeaconBlockBodyElectra` | `crates/vc/eth-types/src/block_body.rs` | 968 | 13-field full body. Comment: Fulu shares this layout. |
-| `BlindedBeaconBlockBodyElectra` | `crates/vc/eth-types/src/block_body.rs` | 1000 | Electra blinded (`ExecutionPayloadHeader`). |
-| `BeaconBlockBodyDeneb` | `crates/vc/eth-types/src/block_body.rs` | 1040 | 12-field full body; pre-Electra attestation limits. |
-| `BlindedBeaconBlockBodyDeneb` | `crates/vc/eth-types/src/block_body.rs` | 1072 | Deneb blinded. |
-| `body_tree_hash_root_for_layout` | `crates/vc/eth-types/src/block_body.rs` | 1159–1170 | Full-body leaf HTR, explicit layout. Gloas arm is `Err`. |
-| `blinded_body_tree_hash_root_for_layout` | `crates/vc/eth-types/src/block_body.rs` | 1173–1186 | Blinded leaf HTR, explicit layout. Gloas arm is `Err`. |
-| Auto-detect HTR | `crates/vc/eth-types/src/block_body.rs` | 1137–1156 | Electra decode first, then Deneb. Use only when `consensus_version` is unknown. |
+| `BeaconBlockBodyElectra` | `crates/vc/eth-types/src/block_body.rs` | 1197 | 13-field full body. Comment: Fulu shares this layout. |
+| `BlindedBeaconBlockBodyElectra` | `crates/vc/eth-types/src/block_body.rs` | 1230 | Electra blinded (`ExecutionPayloadHeader`). |
+| `BeaconBlockBodyDeneb` | `crates/vc/eth-types/src/block_body.rs` | 1271 | 12-field full body; pre-Electra attestation limits. |
+| `BlindedBeaconBlockBodyDeneb` | `crates/vc/eth-types/src/block_body.rs` | 1304 | Deneb blinded. |
+| `body_tree_hash_root_for_layout` | `crates/vc/eth-types/src/block_body.rs` | 1391–1402 | Full-body leaf HTR, explicit layout. Gloas arm is `Err`. |
+| `blinded_body_tree_hash_root_for_layout` | `crates/vc/eth-types/src/block_body.rs` | 1405–1418 | Blinded leaf HTR, explicit layout. Gloas arm is `Err`. |
+| Auto-detect HTR | `crates/vc/eth-types/src/block_body.rs` | 1369–1387 | Electra decode first, then Deneb. Use only when `consensus_version` is unknown. |
 
 Proposal path that already has the BN `consensus_version`:
 
@@ -192,49 +192,45 @@ not satisfy `kat_policy` — put the token in the test body).
 
 ---
 
-## 3. Dual-SSZ status
+## 3. SSZ stack
 
-### Current stack (HEAD)
+### Current stack
 
-| Pin | Where | Value |
+The workspace uses one SSZ codec. `[patch.crates-io]` in the root
+`Cargo.toml` pins the sigp git revisions. `scripts/check-ssz-revs.sh`
+checks those revisions.
+
+| Crate | Workspace requirement | Git revision |
 |---|---|---|
-| Workspace `ssz` | root `Cargo.toml` 92 | `ethereum_ssz` **0.9** |
-| Workspace `ssz08` | root `Cargo.toml` 97 | `ethereum_ssz` **0.8.3** (body Encode/Decode) |
-| `ssz_types` | root `Cargo.toml` 102 | **0.10.1** (`Encode`/`Decode` against 0.8 only) |
-| `tree_hash` | root `Cargo.toml` 103 | **0.9** |
-| Lockfile | `Cargo.lock` 1529 / 1544 | both `ethereum_ssz` **0.8.3** and **0.9.1** |
+| `ethereum_ssz` | `0.10` | `974f78f421fbf70cba4e8f84e0fa28c23ad54f34` |
+| `ethereum_ssz_derive` | `0.10` | `974f78f421fbf70cba4e8f84e0fa28c23ad54f34` |
+| `ssz_types` | `0.14` | `8955d22edc7633f26fe3b5ac933facb5121d717a` |
+| `tree_hash` | `0.12` | `e5ea1875edddf12438506c3751cbb313f9c52d08` |
+| `tree_hash_derive` | `0.12` | `e5ea1875edddf12438506c3751cbb313f9c52d08` |
 
-Crate-root types (`Checkpoint` at `crates/vc/eth-types/src/lib.rs` 132–137, and the
-other containers) carry **both** workspace `ssz` 0.9 and `ssz08` 0.8
-`Encode`/`Decode`. Typed block bodies still encode through `ssz_types` 0.10.1
-+ `ssz08`. **One struct per container.**
+The Rust crate names stay `ssz` and `ssz_derive`. `Cargo.lock` has one
+`ethereum_ssz`, one `ssz_types`, and one `tree_hash`. `rvc-gloas` still
+uses `libssz` `0.3.0`. Do not add a `milhouse` patch in this stack.
 
-### Path C landed (ARCH-7h, 2026-08-18, baseline `ce9048c`)
+### One struct per container (ARCH-7h, 2026-08-18, baseline `ce9048c`)
 
-The eight encode/decode-facing twins were collapsed onto the crate-root
-types. Do not reintroduce a second struct per container.
+The eight encode and decode twins were collapsed onto the crate-root
+types. Do not add a second struct for one container.
 
-How each class was collapsed (spike:
-`plan/architecture-2026-08-12/measurements/wire-twins-spike.md`):
-
-| Class | Types | How |
+| Class | Types | Codec |
 |---|---|---|
-| Isomorphic | `Checkpoint`, `AttestationData`, `BeaconBlockHeader`, `DepositData`, `VoluntaryExit` | `ssz_container! { impl Type { fields… } }` decorate-macro (`ssz08_codec_impls!`) |
-| Not isomorphic (`Vec<u8>` JSON vs BitList / BitVector / `[u8; 96]`) | `Attestation`, `ElectraAttestation`, `SignedVoluntaryExit` | Custom `ssz` 0.9 + `ssz08` impls that treat the existing bytes as spec bitlist / bitvector / Bytes96 |
+| Same field types as the spec | `Checkpoint`, `AttestationData`, `BeaconBlockHeader`, `DepositData`, `VoluntaryExit` | `ssz_derive` `Encode` and `Decode` |
+| JSON `Vec<u8>` for a bitlist, a bitvector, or `[u8; 96]` | `Attestation`, `ElectraAttestation`, `SignedVoluntaryExit` | Custom `Encode` and `Decode` that treat the bytes as spec SSZ |
 
-Naive decorate of `Vec<u8>` encodes List[byte] (signature and committee bits
-become **variable** fields). Empty-ops `EXTERNAL_*` body roots stay green
-anyway because empty `List[T, N]` HTR depends only on `N`. A non-empty
-Electra attestation-list encode/HTR KAT
+A derived impl of `Vec<u8>` encodes `List[byte]`. The signature and the
+committee bits then become variable fields. Empty `EXTERNAL_*` body roots
+can still match, because the hash tree root of an empty `List[T, N]`
+depends only on `N`. The non-empty Electra attestation-list KAT
 (`KAT_ELECTRA_ATTESTATION_LIST_*` in `crates/vc/eth-types/src/block_body.rs`)
-is the proof the custom impls are spec SSZ.
+shows that the custom impls are spec SSZ.
 
-**Do not take Path A or Path B.** Path A is the `tree_hash` 0.10 workspace
-upgrade. Path B abandons 0.9. Path C does not need either.
-
-The old Path A/B trigger comment on the body module is replaced by the
-Path C record (date + baseline). Dual `ethereum_ssz` in `Cargo.lock` is
-expected until a later, separately sized stack unification.
+Do not add a second `Encode` impl for these types. The old 0.8 and 0.9
+codecs are one crate now.
 
 ---
 

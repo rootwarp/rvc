@@ -5,10 +5,10 @@ use tree_hash_derive::TreeHash;
 mod aggregation;
 mod aggregator;
 mod block;
-/// Typed BeaconBlockBody containers + SSZ decode (SEC-6b; foundation for SEC-6c wire).
+/// Typed BeaconBlockBody containers and SSZ decode.
 ///
-/// Path C (ARCH-7h): one struct per container. Crate-root types carry both
-/// `ssz` 0.9 and `ssz08` 0.8 codecs; see `block_body` module docs.
+/// One struct per container. The codec is the pinned `ethereum_ssz` crate.
+/// See the `block_body` module docs.
 pub mod block_body;
 /// JSON ↔ SSZ block-body codec. SSZ stays canonical. Produce and JSON publish call it.
 pub mod block_body_json;

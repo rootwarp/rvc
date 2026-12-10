@@ -120,3 +120,13 @@ ignore = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Git dependencies are denied except the sigp repositories that publish the
+# pinned SSZ crates. cargo-deny cannot check revisions. scripts/check-ssz-revs.sh
+# fails the build when Cargo.toml or Cargo.lock names a different revision.
+# ethereum_ssz_derive is the ethereum_ssz repository. tree_hash_derive is the
+# tree_hash repository. milhouse is not a dependency of this workspace.
+allow-git = [
+  "https://github.com/sigp/ethereum_ssz",
+  "https://github.com/sigp/ssz_types",
+  "https://github.com/sigp/tree_hash",
+]

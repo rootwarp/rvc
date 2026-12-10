@@ -109,19 +109,13 @@ ethereum_serde_utils = "0.8"
 blst = "0.3"
 hex = "0.4"
 rand = "0.8.6"
-ssz = { package = "ethereum_ssz", version = "0.9" }
-ssz_derive = { package = "ethereum_ssz_derive", version = "0.9" }
-# ethereum_ssz 0.8 (lib name `ssz`) aliased as `ssz08` for BeaconBlockBody Encode/Decode.
-# ssz_types 0.10.1 implements Encode/Decode against 0.8 only; workspace `ssz` stays on 0.9
-# for the rest of eth-types. Same resolved crate instance as ssz_types' dep (no new dual).
-ssz08 = { package = "ethereum_ssz", version = "0.8.3" }
-# VariableList / FixedVector / BitVector with compile-time limits. 0.10.1 is the
-# last release on tree_hash 0.9 / ethereum_ssz 0.8 (tree_hash 0.9 itself pins
-# ethereum_ssz 0.8 for Bitfield). Do not jump to 0.11+ without a workspace-wide
-# tree_hash upgrade — those pin tree_hash ≥ 0.10.
-ssz_types = "0.10.1"
-tree_hash = "0.9"
-tree_hash_derive = "0.9"
+# One SSZ stack. The Rust crate names stay `ssz` and `ssz_derive` (`[lib] name`).
+# scripts/check-ssz-revs.sh checks the git revisions in the patch table.
+ethereum_ssz = "0.10"
+ethereum_ssz_derive = "0.10"
+ssz_types = "0.14"
+tree_hash = "0.12"
+tree_hash_derive = "0.12"
 # Exact =0.3.0 (no caret). Do not enable ethereum-types.
 # Published 0.3.0 names: hasher is sha2-backend on libssz-merkle; other crates have no sha2 feature.
 libssz = { version = "=0.3.0", default-features = false, features = ["alloc"] }
@@ -186,3 +180,12 @@ criterion = { version = "0.5", default-features = false, features = ["cargo_benc
 # clean backtraces; only deps are optimized. Cuts crypto-heavy test time ~3-5x.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Lighthouse unstable revisions. Progressive SSZ types are only on these commits.
+# milhouse is not patched here. The first crate that uses it adds that pin.
+[patch.crates-io]
+ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
+ethereum_ssz_derive = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
+ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "8955d22edc7633f26fe3b5ac933facb5121d717a" }
+tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
+tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }

@@ -86,7 +86,7 @@ mod tests {
     use crate::spec_kat::{mainnet, minimal};
     use libssz::{SszDecode, SszEncode};
     use libssz_merkle::{HashTreeRoot, Sha2Hasher};
-    use ssz08::Decode;
+    use ssz::Decode;
     use tree_hash::TreeHash;
 
     fn parse_hex(hex: &str) -> Vec<u8> {

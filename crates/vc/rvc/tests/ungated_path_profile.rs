@@ -30,7 +30,7 @@ use eth_types::{
 use rvc::beacon_adapter::BeaconBlockAdapter;
 use signer::{always_enabled, SignerService, ValidatorSigner};
 use slashing::SlashingDb;
-use ssz08::Encode;
+use ssz::Encode;
 use validator_store::{ValidatorConfig, ValidatorStore};
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};

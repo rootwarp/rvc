@@ -29,10 +29,8 @@ hex.workspace = true
 # Used by `is_aggregator` and `is_sync_committee_aggregator`. External only —
 # keeps the zero workspace-internal out-edge pin for rvc-eth-types.
 sha2.workspace = true
-ssz.workspace = true
-ssz_derive.workspace = true
-# Body-container SSZ Encode/Decode only (ssz_types VariableList/Bit* are 0.8 traits).
-ssz08.workspace = true
+ethereum_ssz.workspace = true
+ethereum_ssz_derive.workspace = true
 ssz_types.workspace = true
 thiserror.workspace = true
 tree_hash.workspace = true
@@ -47,5 +45,6 @@ rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 sha2.workspace = true
 
 [package.metadata.cargo-machete]
-# Crate renames to `serde_utils`; only referenced via serde `with` paths.
-ignored = ["ethereum_serde_utils"]
+# ethereum_serde_utils renames to serde_utils. Code uses it only in serde `with` paths.
+# The package names are ethereum_ssz and ethereum_ssz_derive. The Rust library names are ssz and ssz_derive.
+ignored = ["ethereum_serde_utils", "ethereum_ssz", "ethereum_ssz_derive"]

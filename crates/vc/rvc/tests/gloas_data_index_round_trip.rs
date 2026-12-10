@@ -29,7 +29,7 @@ use rvc::orchestrator::{DutyOrchestrator, OrchestratorConfig, OrchestratorDeps};
 use rvc_gloas::KAT_GLOAS_ATTESTATION_DATA_SIGNING_ROOT;
 use signer::{always_enabled, SignerService};
 use slashing::SlashingDb;
-use ssz08::Encode;
+use ssz::Encode;
 use timing::MockSlotClock;
 use validator_store::{ValidatorConfig, ValidatorStore};
 use wiremock::matchers::{header, method, path};

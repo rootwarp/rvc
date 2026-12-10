@@ -1,8 +1,8 @@
 //! Typed SSZ `BeaconBlockBody` containers for body-leaf `hash_tree_root` (SEC-6).
 //!
-//! Production per-fork full + blinded bodies and shared sub-containers with
-//! `TreeHash` (via `tree_hash_derive`) and SSZ Encode/Decode (via `ssz08` =
-//! ethereum_ssz 0.8, matching `ssz_types` trait impls).
+//! Production per-fork full and blinded bodies and shared sub-containers use
+//! `TreeHash` (via `tree_hash_derive`) and SSZ `Encode`/`Decode` from the one
+//! pinned `ethereum_ssz` crate. `ssz_types` implements those traits.
 //!
 //! Wire `Vec<u8>` bodies still live on [`crate::BeaconBlock`]; SEC-6c/6d decode
 //! them via the Electra or Deneb typed body (and blinded counterparts) inside
@@ -11,33 +11,24 @@
 //! Design (see `plan/security-2026-07-18/spike-sec6-block-body-htr.md`):
 //! hand-typed per-fork containers via `tree_hash_derive` + `ssz_types`
 //! (`VariableList` / `FixedVector` / `BitVector`) — not a full consensus-types
-//! library. Encode/Decode use ethereum_ssz **0.8** because `ssz_types` 0.10.1
-//! implements those traits against 0.8 only (workspace `ssz` remains 0.9).
+//! library.
 //!
 //! Body-variant matrix (SEC-6d):
 //! - [`BeaconBlockBodyElectra`] / [`BlindedBeaconBlockBodyElectra`] — 13 fields
 //! - [`BeaconBlockBodyDeneb`] / [`BlindedBeaconBlockBodyDeneb`] — 12 fields
 //!   (no `execution_requests`; pre-Electra attestation limits/types)
 //!
-//! # Dual SSZ — Path C (one struct per container)
+//! # One struct per container
 //!
-//! Crate-root types carry both workspace `ssz` 0.9 and `ssz08` 0.8
-//! `Encode`/`Decode`. Typed bodies still encode through `ssz08` because
-//! `ssz_types` 0.10.1 implements those traits against 0.8 only.
+//! Isomorphic containers take `Encode` and `Decode` from `ssz_derive`.
+//! JSON `Vec<u8>` fields that are spec bitlist / bitvector / Bytes96 get
+//! custom impls. A derived impl would encode `Vec<u8>` as `List[byte]`
+//! (variable signature / committee bits).
 //!
-//! Isomorphic containers (primitive / already-aliased fields) use
-//! `ssz_container! { impl Type { fields… } }`. JSON `Vec<u8>` fields that are
-//! spec bitlist / bitvector / Bytes96 get **custom** impls — naive decorate
-//! encodes `Vec<u8>` as `List[byte]` (variable signature / committee bits).
-//!
-//! **Path C landed ARCH-7h, 2026-08-18, baseline `ce9048c`.** Do not
-//! reintroduce encode/decode-facing twins. Path A (`ssz_types` 0.11+ /
-//! workspace `tree_hash` 0.10) and Path B (drop `ssz` 0.9) are not required;
-//! see `docs/forks.md` §3 and
-//! `plan/architecture-2026-08-12/measurements/wire-twins-spike.md`.
+//! Do not reintroduce a second struct per container. See `docs/forks.md` §3.
 
 use serde::{Deserialize, Serialize};
-use ssz08::{Decode, DecodeError, Encode, SszDecoderBuilder, SszEncoder, BYTES_PER_LENGTH_OFFSET};
+use ssz::{Decode, DecodeError, Encode, SszDecoderBuilder, SszEncoder, BYTES_PER_LENGTH_OFFSET};
 use ssz_types::{
     typenum::{
         U1, U1048576, U1073741824, U128, U131072, U16, U2, U2048, U256, U32, U33, U4096, U512, U64,
@@ -119,16 +110,17 @@ impl From<DecodeError> for BodySszError {
 }
 
 // ---------------------------------------------------------------------------
-// SSZ container Encode/Decode helper (ethereum_ssz 0.8 trait surface)
+// SSZ container Encode/Decode helper
 // ---------------------------------------------------------------------------
 
-/// `ssz08::{Encode, Decode}` for an existing container (Path C decorate-macro).
+/// `ssz::{Encode, Decode}` for one container.
 ///
-/// Field order is merkleization- and serialization-sensitive — keep in sync
-/// with the consensus-specs container. Used both by [`ssz_container!`] (new
-/// types) and by `ssz_container! { impl ExistingType { … } }` (crate-root
-/// types that already carry `ssz` 0.9 + `TreeHash`).
-macro_rules! ssz08_codec_impls {
+/// Field order is merkleization-sensitive and serialization-sensitive. Keep
+/// the order in sync with the consensus-specs container. [`ssz_container!`]
+/// uses this macro for a new struct. The `impl` arm uses it for an existing
+/// struct. Crate-root types that derive `Encode` and `Decode` do not use
+/// that arm.
+macro_rules! ssz_codec_impls {
     (
         $ty:ty {
             $(
@@ -403,7 +395,7 @@ mod beacon_api_json {
         N: Unsigned + Clone,
         E: serde::de::Error,
     {
-        use ssz08::{Decode, Encode};
+        use ssz::{Decode, Encode};
         use ssz_types::BitList;
 
         let decoded = BitList::<N>::from_ssz_bytes(bytes)
@@ -418,7 +410,7 @@ mod beacon_api_json {
     where
         E: serde::de::Error,
     {
-        use ssz08::{Decode, Encode};
+        use ssz::{Decode, Encode};
         use ssz_types::BitVector;
 
         let decoded = BitVector::<super::MaxCommitteesPerSlot>::from_ssz_bytes(bytes)
@@ -508,7 +500,7 @@ macro_rules! ssz_container_parse {
             $($sfields)*
         }
 
-        ssz08_codec_impls! {
+        ssz_codec_impls! {
             $ty {
                 $($cfields)*
             }
@@ -667,12 +659,14 @@ macro_rules! ssz_container_parse {
     };
 }
 
-/// Define an SSZ container struct and its `ssz08::{Encode, Decode}` impls from
-/// a single field list (merkleization- and serialization-sensitive order).
+/// Define an SSZ container struct and its `ssz::{Encode, Decode}` impls from
+/// one field list. Field order is merkleization-sensitive.
 ///
 /// The struct arm also derives Beacon-API JSON. JSON is a representation at
-/// the edge; SSZ stays canonical. The `impl $ty { fields… }` arm decorates an
-/// existing struct (Path C) and leaves its serde untouched.
+/// the edge. SSZ stays canonical. The `impl $ty { fields… }` arm adds the
+/// codec to an existing struct and does not change its serde derives.
+/// Crate-root types that already derive `Encode` and `Decode` do not use
+/// that arm.
 macro_rules! ssz_container {
     (
         $(#[$meta:meta])*
@@ -697,7 +691,7 @@ macro_rules! ssz_container {
             ),* $(,)?
         }
     ) => {
-        ssz08_codec_impls! {
+        ssz_codec_impls! {
             $ty {
                 $($field: $ftype),*
             }
@@ -709,8 +703,8 @@ macro_rules! ssz_container {
 // Primitive wrappers
 // ---------------------------------------------------------------------------
 
-/// SSZ `uint256` (little-endian 32 bytes). Matches `alloy_primitives::U256`
-/// `TreeHash` used by `tree_hash` 0.9 without pinning a direct alloy version.
+/// SSZ `uint256` (little-endian 32 bytes). The tree-hash root is those
+/// 32 bytes. This type does not depend on alloy directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Uint256(pub [u8; 32]);
 
@@ -792,34 +786,6 @@ ssz_container! {
     }
 }
 
-// Path C: crate-root Checkpoint already has ssz 0.9 + TreeHash.
-ssz_container! {
-    impl crate::Checkpoint {
-        epoch: crate::Epoch,
-        root: crate::Root,
-    }
-}
-
-ssz_container! {
-    impl crate::AttestationData {
-        slot: crate::Slot,
-        index: crate::CommitteeIndex,
-        beacon_block_root: crate::Root,
-        source: crate::Checkpoint,
-        target: crate::Checkpoint,
-    }
-}
-
-ssz_container! {
-    impl crate::BeaconBlockHeader {
-        slot: crate::Slot,
-        proposer_index: u64,
-        parent_root: crate::Root,
-        state_root: crate::Root,
-        body_root: crate::Root,
-    }
-}
-
 ssz_container! {
     #[derive(Debug, Clone, PartialEq, Eq, TreeHash)]
     pub struct SignedBeaconBlockHeader {
@@ -855,9 +821,9 @@ ssz_container! {
     }
 }
 
-// Path C: crate-root Attestation stores JSON `Vec<u8>` for bitlist / Bytes96.
-// Naive decorate-macro would encode those as List[byte] (signature becomes a
-// variable field). Custom impls treat the existing bytes as spec SSZ.
+// Crate-root Attestation stores JSON `Vec<u8>` for a bitlist and for Bytes96.
+// A derived impl encodes `Vec<u8>` as `List[byte]`. The signature then becomes
+// a variable field. These helpers encode the existing bytes as spec SSZ.
 fn ssz08_bitlist<N: ssz_types::typenum::Unsigned + Clone>(
     bytes: &[u8],
 ) -> Result<BitList<N>, DecodeError> {
@@ -877,35 +843,6 @@ fn ssz08_bitvector<N: ssz_types::typenum::Unsigned + Clone>(
     bytes: &[u8],
 ) -> Result<BitVector<N>, DecodeError> {
     BitVector::<N>::from_ssz_bytes(bytes)
-}
-
-/// Variable-length raw bytes for `ssz` 0.9 container fields (bitlist payload).
-struct Ssz09VarBytes<'a>(&'a [u8]);
-
-impl ssz::Encode for Ssz09VarBytes<'_> {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn ssz_bytes_len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn ssz_append(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(self.0);
-    }
-}
-
-struct Ssz09VarBytesOwned(Vec<u8>);
-
-impl ssz::Decode for Ssz09VarBytesOwned {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
-        Ok(Self(bytes.to_vec()))
-    }
 }
 
 impl Encode for crate::Attestation {
@@ -950,53 +887,6 @@ impl Decode for crate::Attestation {
         let data: crate::AttestationData = decoder.decode_next()?;
         let sig: [u8; 96] = decoder.decode_next()?;
         Ok(Self { aggregation_bits: bits.as_ssz_bytes(), data, signature: sig.to_vec() })
-    }
-}
-
-impl ssz::Encode for crate::Attestation {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn ssz_bytes_len(&self) -> usize {
-        BYTES_PER_LENGTH_OFFSET
-            + self.aggregation_bits.len()
-            + <crate::AttestationData as ssz::Encode>::ssz_fixed_len()
-            + <[u8; 96] as ssz::Encode>::ssz_fixed_len()
-    }
-
-    fn ssz_append(&self, buf: &mut Vec<u8>) {
-        let _ = ssz08_bitlist::<MaxValidatorsPerCommittee>(&self.aggregation_bits)
-            .expect("Attestation.aggregation_bits must be Bitlist[MAX_VALIDATORS_PER_COMMITTEE]");
-        let sig = ssz08_sig96(&self.signature).expect("Attestation.signature must be 96 bytes");
-        let offset = BYTES_PER_LENGTH_OFFSET
-            + <crate::AttestationData as ssz::Encode>::ssz_fixed_len()
-            + <[u8; 96] as ssz::Encode>::ssz_fixed_len();
-        let mut encoder = ssz::SszEncoder::container(buf, offset);
-        encoder.append(&Ssz09VarBytes(&self.aggregation_bits));
-        encoder.append(&self.data);
-        encoder.append(&sig);
-        encoder.finalize();
-    }
-}
-
-impl ssz::Decode for crate::Attestation {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
-        let mut builder = ssz::SszDecoderBuilder::new(bytes);
-        builder.register_type::<Ssz09VarBytesOwned>()?;
-        builder.register_type::<crate::AttestationData>()?;
-        builder.register_type::<[u8; 96]>()?;
-        let mut decoder = builder.build()?;
-        let bits = decoder.decode_next::<Ssz09VarBytesOwned>()?;
-        let data: crate::AttestationData = decoder.decode_next()?;
-        let sig: [u8; 96] = decoder.decode_next()?;
-        ssz08_bitlist::<MaxValidatorsPerCommittee>(&bits.0)
-            .map_err(|e| ssz::DecodeError::BytesInvalid(format!("aggregation_bits: {e:?}")))?;
-        Ok(Self { aggregation_bits: bits.0, data, signature: sig.to_vec() })
     }
 }
 
@@ -1075,69 +965,6 @@ impl Decode for crate::ElectraAttestation {
     }
 }
 
-impl ssz::Encode for crate::ElectraAttestation {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn ssz_bytes_len(&self) -> usize {
-        BYTES_PER_LENGTH_OFFSET
-            + self.aggregation_bits.len()
-            + <crate::AttestationData as ssz::Encode>::ssz_fixed_len()
-            + <[u8; 96] as ssz::Encode>::ssz_fixed_len()
-            + 8
-    }
-
-    fn ssz_append(&self, buf: &mut Vec<u8>) {
-        let _ = ssz08_bitlist::<MaxValidatorsPerSlot>(&self.aggregation_bits)
-            .expect("ElectraAttestation.aggregation_bits must be Bitlist[MAX_VALIDATORS_PER_SLOT]");
-        let sig =
-            ssz08_sig96(&self.signature).expect("ElectraAttestation.signature must be 96 bytes");
-        let committee: [u8; 8] = self
-            .committee_bits
-            .as_slice()
-            .try_into()
-            .expect("ElectraAttestation.committee_bits must be Bitvector[64] (8 bytes)");
-        let offset = BYTES_PER_LENGTH_OFFSET
-            + <crate::AttestationData as ssz::Encode>::ssz_fixed_len()
-            + <[u8; 96] as ssz::Encode>::ssz_fixed_len()
-            + 8;
-        let mut encoder = ssz::SszEncoder::container(buf, offset);
-        encoder.append(&Ssz09VarBytes(&self.aggregation_bits));
-        encoder.append(&self.data);
-        encoder.append(&sig);
-        encoder.append(&committee);
-        encoder.finalize();
-    }
-}
-
-impl ssz::Decode for crate::ElectraAttestation {
-    fn is_ssz_fixed_len() -> bool {
-        false
-    }
-
-    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
-        let mut builder = ssz::SszDecoderBuilder::new(bytes);
-        builder.register_type::<Ssz09VarBytesOwned>()?;
-        builder.register_type::<crate::AttestationData>()?;
-        builder.register_type::<[u8; 96]>()?;
-        builder.register_type::<[u8; 8]>()?;
-        let mut decoder = builder.build()?;
-        let bits = decoder.decode_next::<Ssz09VarBytesOwned>()?;
-        let data: crate::AttestationData = decoder.decode_next()?;
-        let sig: [u8; 96] = decoder.decode_next()?;
-        let committee: [u8; 8] = decoder.decode_next()?;
-        ssz08_bitlist::<MaxValidatorsPerSlot>(&bits.0)
-            .map_err(|e| ssz::DecodeError::BytesInvalid(format!("aggregation_bits: {e:?}")))?;
-        Ok(Self {
-            aggregation_bits: bits.0,
-            data,
-            signature: sig.to_vec(),
-            committee_bits: committee.to_vec(),
-        })
-    }
-}
-
 impl Encode for crate::ElectraAggregateAndProof {
     fn is_ssz_fixed_len() -> bool {
         false
@@ -1184,26 +1011,10 @@ impl Decode for crate::ElectraAggregateAndProof {
 }
 
 ssz_container! {
-    impl crate::DepositData {
-        pubkey: [u8; 48],
-        withdrawal_credentials: [u8; 32],
-        amount: u64,
-        signature: [u8; 96],
-    }
-}
-
-ssz_container! {
     #[derive(Debug, Clone, PartialEq, Eq, TreeHash)]
     pub struct Deposit {
         pub proof: FixedVector<[u8; 32], DepositProofLength>,
         pub data: crate::DepositData,
-    }
-}
-
-ssz_container! {
-    impl crate::VoluntaryExit {
-        epoch: crate::Epoch,
-        validator_index: u64,
     }
 }
 
@@ -1242,53 +1053,6 @@ impl Decode for crate::SignedVoluntaryExit {
 
     fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut builder = SszDecoderBuilder::new(bytes);
-        builder.register_type::<crate::VoluntaryExit>()?;
-        builder.register_type::<[u8; 96]>()?;
-        let mut decoder = builder.build()?;
-        Ok(Self {
-            message: decoder.decode_next()?,
-            signature: decoder.decode_next::<[u8; 96]>()?.to_vec(),
-        })
-    }
-}
-
-impl ssz::Encode for crate::SignedVoluntaryExit {
-    fn is_ssz_fixed_len() -> bool {
-        true
-    }
-
-    fn ssz_fixed_len() -> usize {
-        <crate::VoluntaryExit as ssz::Encode>::ssz_fixed_len()
-            + <[u8; 96] as ssz::Encode>::ssz_fixed_len()
-    }
-
-    fn ssz_bytes_len(&self) -> usize {
-        <Self as ssz::Encode>::ssz_fixed_len()
-    }
-
-    fn ssz_append(&self, buf: &mut Vec<u8>) {
-        let sig =
-            ssz08_sig96(&self.signature).expect("SignedVoluntaryExit.signature must be 96 bytes");
-        let offset = <Self as ssz::Encode>::ssz_fixed_len();
-        let mut encoder = ssz::SszEncoder::container(buf, offset);
-        encoder.append(&self.message);
-        encoder.append(&sig);
-        encoder.finalize();
-    }
-}
-
-impl ssz::Decode for crate::SignedVoluntaryExit {
-    fn is_ssz_fixed_len() -> bool {
-        true
-    }
-
-    fn ssz_fixed_len() -> usize {
-        <crate::VoluntaryExit as ssz::Decode>::ssz_fixed_len()
-            + <[u8; 96] as ssz::Decode>::ssz_fixed_len()
-    }
-
-    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
-        let mut builder = ssz::SszDecoderBuilder::new(bytes);
         builder.register_type::<crate::VoluntaryExit>()?;
         builder.register_type::<[u8; 96]>()?;
         let mut decoder = builder.build()?;
@@ -1728,17 +1492,18 @@ fn external_vector_execution_payload() -> ExecutionPayload {
         fee_recipient: [0x66; 20],
         state_root: [0x77; 32],
         receipts_root: [0x88; 32],
-        logs_bloom: FixedVector::from(vec![0u8; 256]),
+        logs_bloom: FixedVector::new(vec![0u8; 256])
+            .expect("fixture length is inside the SSZ bound"),
         prev_randao: [0x99; 32],
         block_number: 12_345,
         gas_limit: 30_000_000,
         gas_used: 1_000_000,
         timestamp: 1_700_000_000,
-        extra_data: VariableList::from(vec![]),
+        extra_data: VariableList::empty(),
         base_fee_per_gas: Uint256::from_u64(7),
         block_hash: [0xaa; 32],
-        transactions: VariableList::from(vec![]),
-        withdrawals: VariableList::from(vec![]),
+        transactions: VariableList::empty(),
+        withdrawals: VariableList::empty(),
         blob_gas_used: 0,
         excess_blob_gas: 0,
     }
@@ -1747,9 +1512,9 @@ fn external_vector_execution_payload() -> ExecutionPayload {
 #[cfg(any(test, feature = "test-fixtures"))]
 fn external_vector_empty_execution_requests() -> ExecutionRequests {
     ExecutionRequests {
-        deposits: VariableList::from(vec![]),
-        withdrawals: VariableList::from(vec![]),
-        consolidations: VariableList::from(vec![]),
+        deposits: VariableList::empty(),
+        withdrawals: VariableList::empty(),
+        consolidations: VariableList::empty(),
     }
 }
 
@@ -1764,15 +1529,15 @@ pub fn external_vector_electra_body() -> BeaconBlockBodyElectra {
         randao_reveal: [0x11; 96],
         eth1_data: external_vector_eth1_data(),
         graffiti,
-        proposer_slashings: VariableList::from(vec![]),
-        attester_slashings: VariableList::from(vec![]),
-        attestations: VariableList::from(vec![]),
-        deposits: VariableList::from(vec![]),
-        voluntary_exits: VariableList::from(vec![]),
+        proposer_slashings: VariableList::empty(),
+        attester_slashings: VariableList::empty(),
+        attestations: VariableList::empty(),
+        deposits: VariableList::empty(),
+        voluntary_exits: VariableList::empty(),
         sync_aggregate: external_vector_sync_aggregate(),
         execution_payload: external_vector_execution_payload(),
-        bls_to_execution_changes: VariableList::from(vec![]),
-        blob_kzg_commitments: VariableList::from(vec![]),
+        bls_to_execution_changes: VariableList::empty(),
+        blob_kzg_commitments: VariableList::empty(),
         execution_requests: external_vector_empty_execution_requests(),
     }
 }
@@ -1798,15 +1563,15 @@ pub fn external_vector_execution_payload_header() -> ExecutionPayloadHeader {
         block_hash: p.block_hash,
         // Empty list roots for transactions / withdrawals (spec empty List roots).
         transactions_root: {
-            let root = VariableList::<Transaction, MaxTransactionsPerPayload>::from(vec![])
-                .tree_hash_root();
+            let root =
+                VariableList::<Transaction, MaxTransactionsPerPayload>::empty().tree_hash_root();
             let mut out = [0u8; 32];
             out.copy_from_slice(root.as_slice());
             out
         },
         withdrawals_root: {
             let root =
-                VariableList::<Withdrawal, MaxWithdrawalsPerPayload>::from(vec![]).tree_hash_root();
+                VariableList::<Withdrawal, MaxWithdrawalsPerPayload>::empty().tree_hash_root();
             let mut out = [0u8; 32];
             out.copy_from_slice(root.as_slice());
             out
@@ -1829,15 +1594,15 @@ pub fn external_vector_blinded_electra_body() -> BlindedBeaconBlockBodyElectra {
         randao_reveal: [0x11; 96],
         eth1_data: external_vector_eth1_data(),
         graffiti,
-        proposer_slashings: VariableList::from(vec![]),
-        attester_slashings: VariableList::from(vec![]),
-        attestations: VariableList::from(vec![]),
-        deposits: VariableList::from(vec![]),
-        voluntary_exits: VariableList::from(vec![]),
+        proposer_slashings: VariableList::empty(),
+        attester_slashings: VariableList::empty(),
+        attestations: VariableList::empty(),
+        deposits: VariableList::empty(),
+        voluntary_exits: VariableList::empty(),
         sync_aggregate: external_vector_sync_aggregate(),
         execution_payload_header: external_vector_execution_payload_header(),
-        bls_to_execution_changes: VariableList::from(vec![]),
-        blob_kzg_commitments: VariableList::from(vec![]),
+        bls_to_execution_changes: VariableList::empty(),
+        blob_kzg_commitments: VariableList::empty(),
         execution_requests: external_vector_empty_execution_requests(),
     }
 }
@@ -1852,15 +1617,15 @@ pub fn external_vector_deneb_body() -> BeaconBlockBodyDeneb {
         randao_reveal: [0x11; 96],
         eth1_data: external_vector_eth1_data(),
         graffiti,
-        proposer_slashings: VariableList::from(vec![]),
-        attester_slashings: VariableList::from(vec![]),
-        attestations: VariableList::from(vec![]),
-        deposits: VariableList::from(vec![]),
-        voluntary_exits: VariableList::from(vec![]),
+        proposer_slashings: VariableList::empty(),
+        attester_slashings: VariableList::empty(),
+        attestations: VariableList::empty(),
+        deposits: VariableList::empty(),
+        voluntary_exits: VariableList::empty(),
         sync_aggregate: external_vector_sync_aggregate(),
         execution_payload: external_vector_execution_payload(),
-        bls_to_execution_changes: VariableList::from(vec![]),
-        blob_kzg_commitments: VariableList::from(vec![]),
+        bls_to_execution_changes: VariableList::empty(),
+        blob_kzg_commitments: VariableList::empty(),
     }
 }
 
@@ -2043,8 +1808,8 @@ mod tests {
             <crate::SignedVoluntaryExit as ssz::Decode>::from_ssz_bytes(&expected).unwrap(),
             signed
         );
-        let list =
-            VariableList::<crate::SignedVoluntaryExit, MaxVoluntaryExits>::from(vec![signed]);
+        let list = VariableList::<crate::SignedVoluntaryExit, MaxVoluntaryExits>::new(vec![signed])
+            .expect("fixture length is inside the SSZ bound");
         assert_eq!(Encode::as_ssz_bytes(&list), expected);
         assert_eq!(list.tree_hash_root(), hex32(KAT_SIGNED_VOLUNTARY_EXIT_LIST_ROOT_HEX));
     }
@@ -2161,7 +1926,8 @@ mod tests {
         assert_eq!(att.tree_hash_root(), hex32(KAT_ATTESTATION_HTR_HEX));
         assert_eq!(<crate::Attestation as Decode>::from_ssz_bytes(&expected).unwrap(), att);
         assert_eq!(<crate::Attestation as ssz::Decode>::from_ssz_bytes(&expected).unwrap(), att);
-        let list = VariableList::<crate::Attestation, MaxAttestations>::from(vec![att]);
+        let list = VariableList::<crate::Attestation, MaxAttestations>::new(vec![att])
+            .expect("fixture length is inside the SSZ bound");
         assert_eq!(
             Encode::as_ssz_bytes(&list),
             hex::decode(KAT_ATTESTATION_LIST_SSZ_HEX).expect("hex"),
@@ -2186,7 +1952,8 @@ mod tests {
             att
         );
         let list =
-            VariableList::<crate::ElectraAttestation, MaxAttestationsElectra>::from(vec![att]);
+            VariableList::<crate::ElectraAttestation, MaxAttestationsElectra>::new(vec![att])
+                .expect("fixture length is inside the SSZ bound");
         assert_eq!(
             Encode::as_ssz_bytes(&list),
             hex::decode(KAT_ELECTRA_ATTESTATION_LIST_SSZ_HEX).expect("hex"),
@@ -2240,22 +2007,21 @@ mod tests {
         // Empty List[Composite, N] roots depend only on N (composite packing_factor=1).
         // remerkleable KATs (same oracle as the body vector):
         assert_eq!(
-            VariableList::<ProposerSlashing, MaxProposerSlashings>::from(vec![]).tree_hash_root(),
+            VariableList::<ProposerSlashing, MaxProposerSlashings>::empty().tree_hash_root(),
             hex32("792930bbd5baac43bcc798ee49aa8185ef76bb3b44ba62b91d86ae569e4bb535"),
         );
         assert_eq!(
-            VariableList::<AttesterSlashingElectra, MaxAttesterSlashingsElectra>::from(vec![])
+            VariableList::<AttesterSlashingElectra, MaxAttesterSlashingsElectra>::empty()
                 .tree_hash_root(),
             hex32("f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"),
         );
         assert_eq!(
-            VariableList::<crate::ElectraAttestation, MaxAttestationsElectra>::from(vec![])
+            VariableList::<crate::ElectraAttestation, MaxAttestationsElectra>::empty()
                 .tree_hash_root(),
             hex32("e8e527e84f666163a90ef900e013f56b0a4d020148b2224057b719f351b003a6"),
         );
         assert_eq!(
-            VariableList::<KzgCommitment, MaxBlobCommitmentsPerBlock>::from(vec![])
-                .tree_hash_root(),
+            VariableList::<KzgCommitment, MaxBlobCommitmentsPerBlock>::empty().tree_hash_root(),
             hex32("dba9671bac9513c9482f1416a53aabd2c6ce90d5a5f865ce5a55c775325c9136"),
         );
     }
@@ -2325,14 +2091,15 @@ mod tests {
 
     fn blinded_electra_with_withdrawal() -> BlindedBeaconBlockBodyElectra {
         let mut body = external_vector_blinded_electra_body();
-        body.execution_requests.withdrawals = VariableList::from(vec![withdrawal_request()]);
+        body.execution_requests.withdrawals = VariableList::new(vec![withdrawal_request()])
+            .expect("fixture length is inside the SSZ bound");
         body
     }
 
     /// 8 aggregation bits set, sentinel in the next byte: `Bitlist` encoding `0xff01`.
     fn nonempty_blinded_electra() -> BlindedBeaconBlockBodyElectra {
         let mut body = blinded_electra_with_withdrawal();
-        body.attestations = VariableList::from(vec![crate::ElectraAttestation {
+        body.attestations = VariableList::new(vec![crate::ElectraAttestation {
             aggregation_bits: vec![0xff, 0x01],
             data: crate::AttestationData {
                 slot: 500,
@@ -2343,8 +2110,10 @@ mod tests {
             },
             signature: vec![0xaa; 96],
             committee_bits: vec![0x01, 0, 0, 0, 0, 0, 0, 0],
-        }]);
-        body.blob_kzg_commitments = VariableList::from(vec![[0xab; 48]]);
+        }])
+        .expect("fixture length is inside the SSZ bound");
+        body.blob_kzg_commitments =
+            VariableList::new(vec![[0xab; 48]]).expect("fixture length is inside the SSZ bound");
         body
     }
 
@@ -2460,11 +2229,11 @@ mod tests {
     fn test_deneb_empty_list_roots_match_pre_electra_limits() {
         // remerkleable KATs for Deneb list limits (distinct from Electra 1 / 8).
         assert_eq!(
-            VariableList::<AttesterSlashing, MaxAttesterSlashings>::from(vec![]).tree_hash_root(),
+            VariableList::<AttesterSlashing, MaxAttesterSlashings>::empty().tree_hash_root(),
             hex32("7a0501f5957bdf9cb3a8ff4966f02265f968658b7a9c62642cba1165e86642f5"),
         );
         assert_eq!(
-            VariableList::<crate::Attestation, MaxAttestations>::from(vec![]).tree_hash_root(),
+            VariableList::<crate::Attestation, MaxAttestations>::empty().tree_hash_root(),
             hex32("96559674a79656e540871e1f39c9b91e152aa8cddb71493e754827c4cc809d57"),
         );
     }
@@ -2514,11 +2283,12 @@ mod tests {
                 signature: [0x5b; 96],
             },
         };
-        body.proposer_slashings = VariableList::from(vec![slashing]);
+        body.proposer_slashings =
+            VariableList::new(vec![slashing]).expect("fixture length is inside the SSZ bound");
 
         let proof_leaves: Vec<[u8; 32]> = (0..33).map(|i| [i as u8; 32]).collect();
         let deposit = Deposit {
-            proof: FixedVector::from(proof_leaves),
+            proof: FixedVector::new(proof_leaves).expect("fixture length is inside the SSZ bound"),
             data: crate::DepositData {
                 pubkey: [0xde; 48],
                 withdrawal_credentials: [0xad; 32],
@@ -2526,24 +2296,30 @@ mod tests {
                 signature: [0xbe; 96],
             },
         };
-        body.deposits = VariableList::from(vec![deposit]);
+        body.deposits =
+            VariableList::new(vec![deposit]).expect("fixture length is inside the SSZ bound");
 
         let withdrawal =
             Withdrawal { index: 9, validator_index: 42, address: [0xca; 20], amount: 1_000 };
-        body.execution_payload.withdrawals = VariableList::from(vec![withdrawal]);
+        body.execution_payload.withdrawals =
+            VariableList::new(vec![withdrawal]).expect("fixture length is inside the SSZ bound");
 
-        let tx: Transaction = VariableList::from(vec![0x02, 0xf8, 0x01]);
-        body.execution_payload.transactions = VariableList::from(vec![tx]);
+        let tx: Transaction = VariableList::new(vec![0x02, 0xf8, 0x01])
+            .expect("fixture length is inside the SSZ bound");
+        body.execution_payload.transactions =
+            VariableList::new(vec![tx]).expect("fixture length is inside the SSZ bound");
 
-        body.blob_kzg_commitments = VariableList::from(vec![[0xbb; 48], [0xcc; 48]]);
+        body.blob_kzg_commitments = VariableList::new(vec![[0xbb; 48], [0xcc; 48]])
+            .expect("fixture length is inside the SSZ bound");
 
-        body.execution_requests.deposits = VariableList::from(vec![DepositRequest {
+        body.execution_requests.deposits = VariableList::new(vec![DepositRequest {
             pubkey: [0x11; 48],
             withdrawal_credentials: [0x22; 32],
             amount: 1,
             signature: [0x33; 96],
             index: 0,
-        }]);
+        }])
+        .expect("fixture length is inside the SSZ bound");
 
         let encoded = body.as_ssz_bytes();
         let decoded =
@@ -2585,7 +2361,7 @@ mod tests {
     fn deposit_sample() -> Deposit {
         let proof_leaves: Vec<[u8; 32]> = (0..33).map(|i| [i as u8; 32]).collect();
         Deposit {
-            proof: FixedVector::from(proof_leaves),
+            proof: FixedVector::new(proof_leaves).expect("fixture length is inside the SSZ bound"),
             data: crate::DepositData {
                 pubkey: [0xde; 48],
                 withdrawal_credentials: [0xad; 32],
@@ -2600,14 +2376,18 @@ mod tests {
         // 2^64, so the quoted decimal is not a u64 hex encoding.
         fee[8] = 1;
         payload.base_fee_per_gas = Uint256(fee);
-        payload.extra_data = VariableList::from(vec![0x01, 0x02]);
-        payload.withdrawals = VariableList::from(vec![Withdrawal {
+        payload.extra_data =
+            VariableList::new(vec![0x01, 0x02]).expect("fixture length is inside the SSZ bound");
+        payload.withdrawals = VariableList::new(vec![Withdrawal {
             index: 9,
             validator_index: 42,
             address: [0xca; 20],
             amount: 1_000,
-        }]);
-        payload.transactions = VariableList::from(vec![VariableList::from(vec![0x02, 0xf8, 0x01])]);
+        }])
+        .expect("fixture length is inside the SSZ bound");
+        payload.transactions = VariableList::new(vec![VariableList::new(vec![0x02, 0xf8, 0x01])
+            .expect("fixture length is inside the SSZ bound")])
+        .expect("fixture length is inside the SSZ bound");
     }
 
     fn bls_change_sample() -> SignedBlsToExecutionChange {
@@ -2630,66 +2410,85 @@ mod tests {
 
     fn execution_requests_sample() -> ExecutionRequests {
         ExecutionRequests {
-            deposits: VariableList::from(vec![DepositRequest {
+            deposits: VariableList::new(vec![DepositRequest {
                 pubkey: [0x11; 48],
                 withdrawal_credentials: [0x22; 32],
                 amount: 1,
                 signature: [0x33; 96],
                 index: 0,
-            }]),
-            withdrawals: VariableList::from(vec![WithdrawalRequest {
+            }])
+            .expect("fixture length is inside the SSZ bound"),
+            withdrawals: VariableList::new(vec![WithdrawalRequest {
                 source_address: [0x44; 20],
                 validator_pubkey: [0x55; 48],
                 amount: 5,
-            }]),
-            consolidations: VariableList::from(vec![ConsolidationRequest {
+            }])
+            .expect("fixture length is inside the SSZ bound"),
+            consolidations: VariableList::new(vec![ConsolidationRequest {
                 source_address: [0x66; 20],
                 source_pubkey: [0x77; 48],
                 target_pubkey: [0x88; 48],
-            }]),
+            }])
+            .expect("fixture length is inside the SSZ bound"),
         }
     }
 
     fn rich_electra_body() -> BeaconBlockBodyElectra {
         let mut body = external_vector_electra_body();
-        body.proposer_slashings = VariableList::from(vec![proposer_slashing_sample()]);
+        body.proposer_slashings = VariableList::new(vec![proposer_slashing_sample()])
+            .expect("fixture length is inside the SSZ bound");
         let indexed = IndexedAttestationElectra {
-            attesting_indices: VariableList::from(vec![1, 2]),
+            attesting_indices: VariableList::new(vec![1, 2])
+                .expect("fixture length is inside the SSZ bound"),
             data: kat_electra_attestation().data,
             signature: [0xaa; 96],
         };
-        body.attester_slashings = VariableList::from(vec![AttesterSlashingElectra {
+        body.attester_slashings = VariableList::new(vec![AttesterSlashingElectra {
             attestation_1: indexed.clone(),
             attestation_2: indexed,
-        }]);
-        body.attestations = VariableList::from(vec![kat_electra_attestation()]);
-        body.deposits = VariableList::from(vec![deposit_sample()]);
-        body.voluntary_exits = VariableList::from(vec![exit_sample()]);
+        }])
+        .expect("fixture length is inside the SSZ bound");
+        body.attestations = VariableList::new(vec![kat_electra_attestation()])
+            .expect("fixture length is inside the SSZ bound");
+        body.deposits = VariableList::new(vec![deposit_sample()])
+            .expect("fixture length is inside the SSZ bound");
+        body.voluntary_exits =
+            VariableList::new(vec![exit_sample()]).expect("fixture length is inside the SSZ bound");
         apply_payload_json_leaves(&mut body.execution_payload);
-        body.bls_to_execution_changes = VariableList::from(vec![bls_change_sample()]);
-        body.blob_kzg_commitments = VariableList::from(vec![[0xbb; 48]]);
+        body.bls_to_execution_changes = VariableList::new(vec![bls_change_sample()])
+            .expect("fixture length is inside the SSZ bound");
+        body.blob_kzg_commitments =
+            VariableList::new(vec![[0xbb; 48]]).expect("fixture length is inside the SSZ bound");
         body.execution_requests = execution_requests_sample();
         body
     }
 
     fn rich_deneb_body() -> BeaconBlockBodyDeneb {
         let mut body = external_vector_deneb_body();
-        body.proposer_slashings = VariableList::from(vec![proposer_slashing_sample()]);
+        body.proposer_slashings = VariableList::new(vec![proposer_slashing_sample()])
+            .expect("fixture length is inside the SSZ bound");
         let indexed = IndexedAttestation {
-            attesting_indices: VariableList::from(vec![1, 2]),
+            attesting_indices: VariableList::new(vec![1, 2])
+                .expect("fixture length is inside the SSZ bound"),
             data: kat_pre_electra_attestation().data,
             signature: [0xaa; 96],
         };
-        body.attester_slashings = VariableList::from(vec![AttesterSlashing {
+        body.attester_slashings = VariableList::new(vec![AttesterSlashing {
             attestation_1: indexed.clone(),
             attestation_2: indexed,
-        }]);
-        body.attestations = VariableList::from(vec![kat_pre_electra_attestation()]);
-        body.deposits = VariableList::from(vec![deposit_sample()]);
-        body.voluntary_exits = VariableList::from(vec![exit_sample()]);
+        }])
+        .expect("fixture length is inside the SSZ bound");
+        body.attestations = VariableList::new(vec![kat_pre_electra_attestation()])
+            .expect("fixture length is inside the SSZ bound");
+        body.deposits = VariableList::new(vec![deposit_sample()])
+            .expect("fixture length is inside the SSZ bound");
+        body.voluntary_exits =
+            VariableList::new(vec![exit_sample()]).expect("fixture length is inside the SSZ bound");
         apply_payload_json_leaves(&mut body.execution_payload);
-        body.bls_to_execution_changes = VariableList::from(vec![bls_change_sample()]);
-        body.blob_kzg_commitments = VariableList::from(vec![[0xbb; 48]]);
+        body.bls_to_execution_changes = VariableList::new(vec![bls_change_sample()])
+            .expect("fixture length is inside the SSZ bound");
+        body.blob_kzg_commitments =
+            VariableList::new(vec![[0xbb; 48]]).expect("fixture length is inside the SSZ bound");
         body
     }
 
@@ -2834,11 +2633,12 @@ mod tests {
 
         // Canonical short bitlist and an 8-byte bitvector are kept byte-for-byte.
         let mut electra = external_vector_electra_body();
-        electra.attestations = VariableList::from(vec![crate::ElectraAttestation {
+        electra.attestations = VariableList::new(vec![crate::ElectraAttestation {
             aggregation_bits: vec![0x01],
             committee_bits: vec![0x00; 8],
             ..kat_electra_attestation()
-        }]);
+        }])
+        .expect("fixture length is inside the SSZ bound");
         let decoded: BeaconBlockBodyElectra =
             serde_json::from_str(&serde_json::to_string(&electra).unwrap()).unwrap();
         assert_eq!(decoded.attestations[0].aggregation_bits, vec![0x01]);
