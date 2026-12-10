@@ -37,6 +37,19 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # ESM-0.3. A migration commit has a Migrated-From trailer.
+      # Count adapted lines for that pull request. Skip every other pull request.
+      - name: Check migration provenance
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          base="origin/${{ github.base_ref }}"
+          if git log --format=%B "${base}..HEAD" | grep -q '^Migrated-From: '; then
+            scripts/esm/check-provenance.sh "$base"
+          else
+            echo "No Migrated-From trailer. Skip the provenance check."
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -616,7 +629,9 @@ jobs:
           checksum: "745765a3b6e360ad76743599ae5c42e9278c7edf8bbff9fc76d05bf2623a04dd"
 
       - name: Shellcheck
-        run: shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
+        run: |
+          shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
+          shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
 
       - name: Pytest (scripts)
         run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pyyaml==6.0.3 pytest scripts/tests/ -q
