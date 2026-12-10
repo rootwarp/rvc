@@ -17,6 +17,7 @@ test-utils = []
 
 [dependencies]
 observability = { workspace = true }
+crypto-bls = { workspace = true, features = ["verify"] }
 aes.workspace = true
 async-trait.workspace = true
 blst.workspace = true

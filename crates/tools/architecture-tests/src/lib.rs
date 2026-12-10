@@ -339,7 +339,7 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     // Pure serde wire types; sole out-edge eth-types (Base).
     ("rvc-web3signer-wire", vc(Layer::Base, "web3signer-wire", "remote sign wire")),
     // BLS + EIP-2333 + keystore. ARCH-6f extracted remote_signer/ (reqwest +
-    // web3signer-wire). Remaining WS out-edges: observability, eth-types (Base).
+    // web3signer-wire). WS out-edges: crypto-bls, observability, eth-types (Base).
     ("rvc-crypto", vc(Layer::Base, "crypto", "BLS, EIP-2333, keystore")),
     // Shared subgroup-checked BLS. Lives in crates/common. No workspace dependency.
     (

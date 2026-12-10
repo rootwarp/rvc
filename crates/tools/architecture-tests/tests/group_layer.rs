@@ -6,8 +6,8 @@
 //! A crate in `vc` does not depend on a crate in `bn`.
 //! A crate in `tools` or in `bin` may depend on any group.
 //! Synthetic edges prove each forbidden direction.
-//! `network-config` and `crypto-bls` are in `crates/common` and have no
-//! workspace path dependency, so the live graph has no common edge.
+//! `network-config` has no workspace path dependency. `crypto-bls` has no
+//! outgoing workspace path dependency. `rvc-crypto` depends on `crypto-bls`.
 //! `ethswarm-proto` is in `crates/bn` and has no workspace path dependency,
 //! so the live graph has no bn edge.
 

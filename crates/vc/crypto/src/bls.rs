@@ -5,7 +5,6 @@ use blst::min_pk::{
     AggregateSignature, PublicKey as BlstPublicKey, SecretKey as BlstSecretKey,
     Signature as BlstSignature,
 };
-use blst::BLST_ERROR;
 use rand::RngCore;
 use zeroize::Zeroizing;
 
@@ -153,6 +152,20 @@ impl fmt::Debug for Keypair {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature(BlstSignature);
 
+/// `from_bytes` does not run `KeyValidate`. Verification checks the bytes here.
+fn validated_public_key(public_key: &PublicKey) -> Result<crypto_bls::PublicKey, BlsError> {
+    let bytes = public_key.to_bytes();
+    crypto_bls::PublicKey::from_validated_bytes(&bytes)
+        .map_err(|_| BlsError::InvalidPublicKey("invalid public key bytes".to_string()))
+}
+
+/// `from_bytes` does not run the G2 subgroup check. Verification checks the bytes here.
+fn validated_signature(signature: &Signature) -> Result<crypto_bls::Signature, BlsError> {
+    let bytes = signature.to_bytes();
+    crypto_bls::Signature::from_validated_bytes(&bytes)
+        .map_err(|_| BlsError::InvalidSignature("invalid signature bytes".to_string()))
+}
+
 impl Signature {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BlsError> {
         BlstSignature::from_bytes(bytes)
@@ -165,8 +178,9 @@ impl Signature {
     }
 
     pub fn verify(&self, public_key: &PublicKey, message: &[u8]) -> Result<(), BlsError> {
-        let result = self.0.verify(true, message, DST, &[], &public_key.0, true);
-        if result == BLST_ERROR::BLST_SUCCESS {
+        let pk = validated_public_key(public_key)?;
+        let sig = validated_signature(self)?;
+        if crypto_bls::verify(&pk, message, &sig) {
             Ok(())
         } else {
             Err(BlsError::SignatureVerificationFailed)
@@ -196,11 +210,13 @@ impl Signature {
             ));
         }
 
-        let blst_pks: Vec<&BlstPublicKey> = public_keys.iter().map(|pk| &pk.0).collect();
-        let msgs: Vec<&[u8]> = vec![message; public_keys.len()];
-
-        let result = self.0.aggregate_verify(true, &msgs, DST, &blst_pks, true);
-        if result == BLST_ERROR::BLST_SUCCESS {
+        // `eth_fast_aggregate_verify` accepts an empty key list. The check
+        // above keeps the empty-list error. Each key is checked before the sum.
+        let validated =
+            public_keys.iter().copied().map(validated_public_key).collect::<Result<Vec<_>, _>>()?;
+        let sig = validated_signature(self)?;
+        let key_refs: Vec<&crypto_bls::PublicKey> = validated.iter().collect();
+        if crypto_bls::eth_fast_aggregate_verify(&key_refs, message, &sig) {
             Ok(())
         } else {
             Err(BlsError::SignatureVerificationFailed)
