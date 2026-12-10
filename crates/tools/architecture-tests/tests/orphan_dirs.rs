@@ -19,6 +19,7 @@
 //! ESM-1.5 (`engine-api`) raises it to 38.
 //! ESM-1.3 (`crypto-kzg`) raises it to 39.
 //! ESM-2.3 (`state-transition`) raises it to 40.
+//! ESM-2.1 (`p2p-wire`) raises it to 41.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -41,7 +42,8 @@ use rvc_architecture_tests::{
 /// ESM-1.5 (`engine-api`) raises to 38.
 /// ESM-1.3 (`crypto-kzg`) raises to 39.
 /// ESM-2.3 (`state-transition`) raises to 40.
-const EXPECTED_MEMBER_COUNT: usize = 40;
+/// ESM-2.1 (`p2p-wire`) raises to 41.
+const EXPECTED_MEMBER_COUNT: usize = 41;
 
 // ---------------------------------------------------------------------------
 // Enumeration

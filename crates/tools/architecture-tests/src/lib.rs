@@ -414,6 +414,12 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "ethswarm-proto",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "ethswarm-proto", "ethswarm protobuf"),
     ),
+    // Req/resp and gossip wire codecs. Beacon-node base.
+    // Edges to consensus-types and network-config.
+    (
+        "p2p-wire",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "p2p-wire", "req/resp and gossip wire"),
+    ),
     // Pure Gloas state transition. One edge, to consensus-types. No I/O and no blst.
     (
         "state-transition",
@@ -980,6 +986,88 @@ mod unit_tests {
             "workspace members must include crates/bn/engine-api"
         );
         assert!(text.contains("regex = \"1\""), "workspace dependencies must provide regex 1");
+    }
+
+    #[test]
+    fn p2p_wire_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("p2p-wire").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "p2p-wire must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn p2p_wire_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/p2p-wire/Cargo.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "p2p-wire must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "p2p-wire must opt in to workspace lints");
+        assert!(
+            lines.contains(&"consensus-types = { workspace = true }"),
+            "p2p-wire must depend on consensus-types through the workspace"
+        );
+        assert!(
+            lines.contains(&"network-config = { workspace = true }"),
+            "p2p-wire must depend on network-config through the workspace"
+        );
+        assert!(
+            lines.contains(&"snap.workspace = true"),
+            "p2p-wire must use the workspace snap dependency"
+        );
+        assert!(
+            lines.contains(&"sha2 = { workspace = true }"),
+            "p2p-wire must use the workspace sha2 dependency"
+        );
+        assert!(
+            lines.contains(&"thiserror = { workspace = true }"),
+            "p2p-wire must use the workspace thiserror dependency"
+        );
+        assert!(
+            text.contains("path = \".\""),
+            "p2p-wire must keep the testkit dev-dependency on itself"
+        );
+    }
+
+    #[test]
+    fn p2p_wire_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("p2p-wire = { path = \"crates/bn/p2p-wire\", version = \"0.9.0\" }"),
+            "workspace dependency must pin p2p-wire at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/p2p-wire\""),
+            "workspace members must include crates/bn/p2p-wire"
+        );
+    }
+
+    #[test]
+    fn p2p_wire_unsafe_is_only_in_the_alloc_bound_test() {
+        let root = workspace_root().join("crates/bn/p2p-wire");
+        let src = root.join("src");
+        assert!(src.is_dir(), "p2p-wire source tree must exist");
+        let mut src_hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut src_hits);
+        assert!(
+            src_hits.is_empty(),
+            "production p2p-wire source must not use unsafe: {src_hits:?}"
+        );
+        let alloc = std::fs::read_to_string(root.join("tests/alloc_bound.rs")).unwrap_or_default();
+        assert!(
+            alloc.contains("#![allow(unsafe_code)]"),
+            "tests/alloc_bound.rs must allow unsafe_code for the counting allocator"
+        );
     }
 
     #[test]

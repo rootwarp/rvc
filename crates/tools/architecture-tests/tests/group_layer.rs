@@ -11,6 +11,8 @@
 //! `engine-api` is in `crates/bn` and depends on `consensus-types` in `common`.
 //! `crypto-kzg` and `ethswarm-proto` are in `crates/bn` and have no workspace
 //! path dependency.
+//! `p2p-wire` is in `crates/bn` and depends on `consensus-types` and
+//! `network-config` in `common`.
 
 use std::path::PathBuf;
 
@@ -213,6 +215,40 @@ fn engine_api_depends_on_consensus_types_in_common() {
                 && dep.kind == DepKind::Normal
         }),
         "engine-api must depend on consensus-types in common: {deps:?}"
+    );
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn p2p_wire_depends_on_common_crates_only() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    assert!(
+        deps.iter().any(|dep| {
+            dep.from == "p2p-wire"
+                && dep.to == "consensus-types"
+                && dep.from_group == Group::Bn
+                && dep.to_group == Group::Common
+                && dep.kind == DepKind::Normal
+        }),
+        "p2p-wire must depend on consensus-types in common: {deps:?}"
+    );
+    assert!(
+        deps.iter().any(|dep| {
+            dep.from == "p2p-wire"
+                && dep.to == "network-config"
+                && dep.from_group == Group::Bn
+                && dep.to_group == Group::Common
+                && dep.kind == DepKind::Normal
+        }),
+        "p2p-wire must depend on network-config in common: {deps:?}"
+    );
+    assert!(
+        deps.iter().all(|dep| dep.from != "p2p-wire" || dep.to_group != Group::Vc),
+        "p2p-wire must not depend on a vc crate: {deps:?}"
     );
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");

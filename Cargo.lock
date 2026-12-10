@@ -3072,6 +3072,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2p-wire"
+version = "0.9.0"
+dependencies = [
+ "consensus-types",
+ "ethereum_ssz",
+ "ethereum_ssz_derive",
+ "network-config",
+ "p2p-wire",
+ "sha2",
+ "snap",
+ "ssz_types",
+ "thiserror 2.0.21",
+ "typenum",
+]
+
+[[package]]
 name = "pairing"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

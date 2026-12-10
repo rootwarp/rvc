@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 40 crates (3 binaries + 37 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 41 crates (3 binaries + 38 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -19,6 +19,7 @@ graph TD
     ENGINE_API["engine-api<br/><i>Engine API JSON</i>"]
     ETHSWARM_PROTO["ethswarm-proto<br/><i>ethswarm protobuf</i>"]
     NETWORK_CONFIG["network-config<br/><i>pinned network configs</i>"]
+    P2P_WIRE["p2p-wire<br/><i>req/resp and gossip wire</i>"]
     REPO_ROOT["repo-root<br/><i>workspace root walk</i>"]
     RVC["rvc<br/><i>orchestrator</i>"]
     RVC_ARCHITECTURE_TESTS["architecture-tests<br/><i>DAG + doc gates</i>"]
@@ -60,6 +61,8 @@ graph TD
     BEACON --> RVC_TELEMETRY
     CONSENSUS_TYPES --> NETWORK_CONFIG
     ENGINE_API --> CONSENSUS_TYPES
+    P2P_WIRE --> CONSENSUS_TYPES
+    P2P_WIRE --> NETWORK_CONFIG
     RVC --> BEACON
     RVC --> RVC_BLOCK_SERVICE
     RVC --> RVC_BN_MANAGER
@@ -174,6 +177,7 @@ graph TD
     style ENGINE_API fill:#51cf66,color:#fff
     style ETHSWARM_PROTO fill:#51cf66,color:#fff
     style NETWORK_CONFIG fill:#51cf66,color:#fff
+    style P2P_WIRE fill:#51cf66,color:#fff
     style REPO_ROOT fill:#adb5bd,color:#333
     style RVC fill:#ff6b6b,color:#fff
     style RVC_ARCHITECTURE_TESTS fill:#adb5bd,color:#333

@@ -1,0 +1,35 @@
+[package]
+name = "p2p-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Eth2 wire format: req/resp ssz_snappy chunk framing, response codes, context bytes and messages; gossip topics, the bounded snappy transform and message-id. No libp2p, so it stays cheap to build and fuzz."
+
+[lints]
+workspace = true
+
+[features]
+# Fixtures for this crate's tests and its users' tests: a Fulu + Gloas ContextTable and small blocks.
+testkit = []
+
+[dependencies]
+consensus-types = { workspace = true }
+# Fork versions, epochs and the BPO-aware digest schedule the ENR fork fields are built from.
+network-config = { workspace = true }
+ethereum_ssz.workspace = true
+ethereum_ssz_derive.workspace = true
+ssz_types.workspace = true
+typenum.workspace = true
+snap.workspace = true
+# The gossip message-id (SHA256); already in the tree at this version.
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+p2p-wire = { path = ".", features = ["testkit"] }
+
+[package.metadata.cargo-machete]
+# The package names are ethereum_ssz and ethereum_ssz_derive. The Rust library names are ssz and ssz_derive.
+ignored = ["ethereum_ssz", "ethereum_ssz_derive"]
