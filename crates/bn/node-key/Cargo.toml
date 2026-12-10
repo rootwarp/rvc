@@ -1,0 +1,34 @@
+[package]
+name = "node-key"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The probe's secp256k1 node key from the systemd credential `nodekey`: checked on the open file, zeroized, never shown."
+
+[lints]
+workspace = true
+
+[dependencies]
+# O_NOFOLLOW open and fstat of the credential file, and geteuid.
+# The workspace entry enables `fs` and `process`.
+rustix = { workspace = true }
+# Wipes the secret bytes on every path.
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Captures every log line of a load (tests/log_capture.rs).
+# The workspace entry keeps its default features. Do not turn them off here.
+# Cargo ignores that override on a workspace dependency.
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+# Base64 of the test key, so the log test can search the captured lines.
+data-encoding = { workspace = true }
+
+# The root-only ACL test plays the service's user on one thread (Linux only).
+# `fs` and `process` come from the workspace entry. This line adds `thread`.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["thread"] }

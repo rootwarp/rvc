@@ -452,6 +452,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
             "finalized pubkey cache",
         ),
     ),
+    // secp256k1 node key from the systemd credential. No workspace out-edge.
+    (
+        "node-key",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "node-key", "systemd node key"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1371,6 +1376,102 @@ mod unit_tests {
             alloc.contains("#![allow(unsafe_code)]"),
             "tests/alloc_bound.rs must allow unsafe_code for the counting allocator"
         );
+    }
+
+    #[test]
+    fn node_key_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("node-key").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "node-key must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn node_key_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/node-key/Cargo.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "node-key must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "node-key must opt in to workspace lints");
+        assert!(
+            lines.contains(&"rustix = { workspace = true }"),
+            "node-key must take rustix from the workspace"
+        );
+        assert!(
+            lines.contains(&"zeroize = { workspace = true }"),
+            "node-key must take zeroize from the workspace"
+        );
+        assert!(
+            lines.contains(&"thiserror = { workspace = true }"),
+            "node-key must take thiserror from the workspace"
+        );
+        assert!(
+            lines.contains(&"tracing = { workspace = true }"),
+            "node-key must take tracing from the workspace"
+        );
+        assert!(
+            lines.contains(&"tempfile = { workspace = true }"),
+            "node-key must take tempfile from the workspace"
+        );
+        assert!(
+            lines.contains(&"data-encoding = { workspace = true }"),
+            "node-key must take data-encoding from the workspace"
+        );
+        assert!(
+            lines.contains(
+                &"tracing-subscriber = { workspace = true, features = [\"fmt\", \"std\"] }"
+            ),
+            "node-key must take tracing-subscriber from the workspace"
+        );
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            lines.contains(&"[target.'cfg(target_os = \"linux\")'.dev-dependencies]"),
+            "the Linux dev-dependency must stay target-gated"
+        );
+        assert!(
+            lines.contains(&"rustix = { workspace = true, features = [\"thread\"] }"),
+            "the Linux rustix dev-dependency must add the thread feature"
+        );
+    }
+
+    #[test]
+    fn node_key_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("node-key = { path = \"crates/bn/node-key\", version = \"0.9.0\" }"),
+            "workspace dependency must pin node-key at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/node-key\""),
+            "workspace members must include crates/bn/node-key"
+        );
+        assert!(
+            text.contains("data-encoding = \"2\""),
+            "workspace dependencies must provide data-encoding 2"
+        );
+    }
+
+    #[test]
+    fn node_key_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/node-key");
+        let src = root.join("src");
+        assert!(src.is_dir(), "node-key source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production node-key source must not use unsafe: {hits:?}");
     }
 
     #[test]

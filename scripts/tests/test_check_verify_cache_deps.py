@@ -72,11 +72,9 @@ def test_root_tests_job_runs_persist_as_root_on_stable() -> None:
 
     The container user is root. The toolchain is stable.
     The job does not use the rust:1.99.0 image or rust-toolchain.toml.
-    The privileged credential job is not in this workflow.
     """
     doc = yaml.safe_load(CI.read_text(encoding="utf-8"))
     jobs = doc["jobs"]
-    assert "credential-root-tests" not in jobs
     job = jobs["root-tests"]
     assert job["needs"] == "changes"
     assert "bn_selected == 'true'" in job["if"]

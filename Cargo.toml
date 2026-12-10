@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -65,6 +65,7 @@ p2p-wire = { path = "crates/bn/p2p-wire", version = "0.9.0" }
 state-transition = { path = "crates/bn/state-transition", version = "0.9.0" }
 store-schema = { path = "crates/bn/store-schema", version = "0.9.0" }
 cl-chain-columns = { path = "crates/bn/cl-chain-columns", version = "0.9.0" }
+node-key = { path = "crates/bn/node-key", version = "0.9.0" }
 
 # External
 async-trait = "0.1.92"
@@ -131,6 +132,8 @@ c-kzg = { version = "2.1.8", default-features = false }
 ethereum_hashing = "0.8.0"
 getrandom = "0.3"
 hex = "0.4"
+# Base64 of the node-key test secret. The version matches eth-swarm. No extra features.
+data-encoding = "2"
 rand = "0.8.6"
 # OpenRPC pattern checks in the engine-api tests. The version matches eth-swarm.
 regex = "1"

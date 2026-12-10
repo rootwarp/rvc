@@ -23,6 +23,7 @@
 //! ESM-2.2 (`store-schema`) raises it to 42.
 //! ESM-2.5 (`cl-verify-cache`) raises it to 43.
 //! ESM-2.4 (`cl-chain-columns`) raises it to 44.
+//! ESM-4.1 (`node-key`) raises it to 45.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -49,7 +50,8 @@ use rvc_architecture_tests::{
 /// ESM-2.2 (`store-schema`) raises it to 42.
 /// ESM-2.5 (`cl-verify-cache`) raises it to 43.
 /// ESM-2.4 (`cl-chain-columns`) raises it to 44.
-const EXPECTED_MEMBER_COUNT: usize = 44;
+/// ESM-4.1 (`node-key`) raises it to 45.
+const EXPECTED_MEMBER_COUNT: usize = 45;
 
 // ---------------------------------------------------------------------------
 // Enumeration

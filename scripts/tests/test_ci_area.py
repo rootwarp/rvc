@@ -562,6 +562,52 @@ def test_secret_scan_has_no_path_filter():
     assert "needs" not in job
 
 
+def test_credential_root_tests_job_is_privileged_and_bn_scoped():
+    """The node-key root job is privileged and runs only that crate.
+
+    The beacon-node path filter selects it. The container is digest-pinned.
+    The toolchain is stable. The job does not use the eth-swarm Rust image
+    or a rust-toolchain.toml file.
+    """
+    jobs = _workflow()["jobs"]
+    assert "credential-root-tests" in jobs
+    job = jobs["credential-root-tests"]
+    assert job["needs"] == "changes"
+    assert job["if"] == "needs.changes.outputs.bn_selected == 'true'"
+    assert job["timeout-minutes"] == 20
+    assert job["runs-on"] == "ubuntu-24.04"
+    container = job["container"]
+    image = container["image"]
+    assert image.startswith("ubuntu:24.04@sha256:")
+    digest = image.split("@sha256:", 1)[1]
+    assert len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
+    assert "rust:1.99.0" not in image
+    assert container["options"] == "--user 0 --privileged"
+    assert job["env"]["ETHSWARM_ROOT_TESTS"] == "1"
+    assert job["env"]["ETHSWARM_REQUIRE_TMPFS_ACL"] == "1"
+    body = "\n".join(str(step.get("run", "")) for step in job["steps"])
+    assert "rust-toolchain.toml" not in body
+    assert "rust:1.99.0" not in body
+    checkout = next(
+        step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert checkout["with"]["persist-credentials"] is False
+    toolchain = next(
+        step
+        for step in job["steps"]
+        if "dtolnay/rust-toolchain@" in str(step.get("uses", ""))
+    )
+    assert toolchain["with"]["toolchain"] == "stable"
+    cargo = [
+        str(step.get("run", "")).strip()
+        for step in job["steps"]
+        if "cargo " in str(step.get("run", ""))
+    ]
+    assert cargo == ["cargo test -p node-key --locked"]
+    assert "cargo nextest" not in body
+    assert body.count("cargo test -p") == 1
+
+
 def test_beacon_node_job_runs_the_cycle_check():
     job = _workflow()["jobs"]["bn-check"]
     assert job["needs"] == "changes"

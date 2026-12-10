@@ -2958,6 +2958,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-key"
+version = "0.9.0"
+dependencies = [
+ "data-encoding",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -17,6 +17,7 @@
 //! `cl-verify-cache` is in `crates/bn`. Its normal graph has no workspace path
 //! dependency. Its dev-dependencies are `consensus-types`, `crypto-bls`, and
 //! `state-transition`.
+//! `node-key` is in `crates/bn` and has no workspace path dependency.
 
 use std::path::PathBuf;
 
@@ -325,6 +326,29 @@ fn cl_verify_cache_is_a_bn_leaf_with_dev_edges_in_common_and_bn() {
         );
     }
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+}
+
+#[test]
+fn node_key_is_a_bn_leaf() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "node-key");
+    assert!(node.is_some(), "node-key must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/bn/node-key/Cargo.toml"),
+        "node-key must live in crates/bn, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    assert!(
+        deps.iter().all(|dep| dep.from != "node-key"),
+        "node-key must not depend on a workspace crate: {deps:?}"
+    );
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
 }
 
 #[test]
