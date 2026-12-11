@@ -1,0 +1,61 @@
+[package]
+name = "cl-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-engine: ordered Engine API transport (JWT, capability gate, per-EL queue) for ethswarm.engine.v1."
+
+[lints]
+workspace = true
+
+[dependencies]
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+# The per-method request deadline is a tower layer over http, like ipc's method ACL.
+tower = { workspace = true }
+tokio-stream = { workspace = true }
+# HS256 (authentication.md). hmac 0.13 and sha2 0.11 are the digest 0.11 pair.
+# sha2-hmac is that sha2. RVC's sha2 stays 0.10.
+hmac = { workspace = true }
+sha2-hmac = { workspace = true }
+serde_json = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+# The workspace tokio entry already enables `full`.
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+# O_NOFOLLOW open and fstat of the JWT credential. The workspace rustix entry
+# already enables `fs` and `process`, the features node-key uses.
+rustix = { workspace = true }
+
+[features]
+# Makes test-only queue reads public (`Queue::waiting`), for the integration tests of cl-engine
+# and cl-chain. Only a `[dev-dependencies]` entry turns it on.
+test-support = []
+
+[dev-dependencies]
+# The integration tests read the queue through `test-support`.
+cl-engine = { path = ".", features = ["test-support"] }
+ipc = { workspace = true, features = ["testkit"] }
+hyper = { workspace = true, features = ["server", "http1", "client", "http2"] }
+tempfile = { workspace = true }
+# The workspace entry keeps default features. Those include `fmt` and `std`.
+tracing-subscriber = { workspace = true }
+data-encoding = { workspace = true }
+# `test-util` is not part of the workspace `full` feature set.
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { workspace = true }
+# `tower::service_fn` in the transport tests.
+tower = { workspace = true, features = ["util"] }
+tonic-prost = { workspace = true }
+# The scriptable mock EL for the transport-fault tests (tests/faults.rs).
+testkit = { workspace = true, features = ["mock-el"] }

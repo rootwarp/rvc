@@ -214,7 +214,14 @@ def config_problems(config: dict) -> list[str]:
             continue
         for entry in allowlists:
             problems.extend(allowlist_problems(entry))
-    if ids.count("generic-api-key") != 1 or ids.count("private-key") != 1 or len(ids) != 2:
+    # jwt is the HS256 fixture in crates/bn/cl-engine/src/jwt.rs. That file is
+    # outside tests/, so the global path allowlist does not cover it.
+    if (
+        ids.count("generic-api-key") != 1
+        or ids.count("private-key") != 1
+        or ids.count("jwt") != 1
+        or len(ids) != 3
+    ):
         problems.append(f"rule ids {ids}")
     return problems
 

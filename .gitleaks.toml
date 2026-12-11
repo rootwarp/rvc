@@ -822,3 +822,16 @@ regexes = [
   '''^\-\-\-\-\-BEGIN RSA PRIVATE KEY\-\-\-\-\-\\nQUJDRUZHSElK\\n\-\-\-\-\-END RSA PRIVATE KEY\-\-\-\-\-$''',
   '''^\-\-\-\-\-BEGIN ENCRYPTED PRIVATE KEY\-\-\-\-\-\\nMIIB\.\.\.\\n\-\-\-\-\-END ENCRYPTED PRIVATE KEY\-\-\-\-\-$''',
 ]
+
+[[rules]]
+id = "jwt"
+
+[[rules.allowlists]]
+description = "Exact fixture values"
+condition = "AND"
+paths = [
+  '''^crates/bn/cl\-engine/src/jwt\.rs$''',
+]
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpYXQiOjE3MDAwMDAwMDB9\.Hb09lNHg9IiC1UttHzXRW1voUqjM97m4oEuKWkSux5g$''',
+]

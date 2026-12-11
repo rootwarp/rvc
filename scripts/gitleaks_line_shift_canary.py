@@ -317,6 +317,10 @@ def main() -> None:
                     raise SystemExit(f"mutation value in {rel} cannot be quoted")
                 if rule == "private-key":
                     body = value if value.endswith("\n") else value + "\n"
+                elif rule == "jwt":
+                    # An api_key assignment is also a generic-api-key. The probe
+                    # is the bare token, which only the jwt rule reports.
+                    body = value if value.endswith("\n") else value + "\n"
                 else:
                     body = f'api_key = "{value}"\n'
                 tree = root / f"mut-{mutations}"

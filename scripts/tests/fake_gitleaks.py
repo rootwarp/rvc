@@ -1,6 +1,6 @@
 """A small stand-in for ``gitleaks detect`` 8.21.2, for canary tests.
 
-It finds ``api_key = "<value>"`` and PEM blocks, and applies the global and
+It finds ``api_key = "<value>"``, JWT tokens, and PEM blocks, and applies the global and
 rule allowlists, the no-git chunking, and the ``git log -p -U0`` reading of
 8.21.2. When git writes to stderr, it reports ``failed to scan Git
 repository`` and still exits 0, as 8.21.2 does. ``FAKE_GITLEAKS_CRASH=1``
@@ -12,6 +12,7 @@ digit. ``gitleaks version`` prints ``$FAKE_GITLEAKS_VERSION`` (default
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,6 +22,11 @@ from pathlib import Path
 
 CHUNK_SIZE = 10_000
 GENERIC = re.compile(r'api_key = "([^"\n]+)"')
+# gitleaks 8.21.2 jwt rule: keyword "ey", entropy 3, this capture.
+JWT = re.compile(
+    r"\b(ey[a-zA-Z0-9]{17,}\.ey[a-zA-Z0-9/\\_-]{17,}\.(?:[a-zA-Z0-9/\\_-]{10,}={0,2})?)"
+    r"(?:['|\"|\n|\r|\s|`]|;|$)"
+)
 # The markers are joined so this file does not hold a private-key header.
 _DASHES = "-" * 5
 PEM = re.compile(
@@ -98,7 +104,27 @@ def _hits(fragment: str) -> list[tuple[str, str, str]]:
         return fragment[start:].split("\n", 1)[0]
 
     hits = [("generic-api-key", m.group(1), line_of(m)) for m in GENERIC.finditer(fragment)]
+    hits += [
+        ("jwt", m.group(1), line_of(m))
+        for m in JWT.finditer(fragment)
+        if _shannon(m.group(1)) >= 3
+    ]
     return hits + [("private-key", m.group(0), line_of(m)) for m in PEM.finditer(fragment)]
+
+
+def _shannon(data: str) -> float:
+    """Shannon entropy in bits, as gitleaks computes it for a captured secret."""
+    if not data:
+        return 0.0
+    counts: dict[str, int] = {}
+    for char in data:
+        counts[char] = counts.get(char, 0) + 1
+    length = len(data)
+    entropy = 0.0
+    for count in counts.values():
+        probability = count / length
+        entropy -= probability * math.log2(probability)
+    return entropy
 
 
 def _findings(config: dict, fragments: list[tuple[str, str]]) -> list[dict]:

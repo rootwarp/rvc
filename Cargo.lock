@@ -915,6 +915,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-engine"
+version = "0.9.0"
+dependencies = [
+ "bytes",
+ "cl-engine",
+ "data-encoding",
+ "ethswarm-proto",
+ "hmac 0.13.0",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipc",
+ "prost",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "testkit",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "cl-verify-cache"
 version = "0.9.0"
 dependencies = [
