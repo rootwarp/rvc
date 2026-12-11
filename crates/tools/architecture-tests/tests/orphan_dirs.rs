@@ -85,7 +85,8 @@ use rvc_architecture_tests::{
 /// ESM-5.6 (`cl-api`) raises it to 58.
 /// ESM-7.1 (`beacon-api-types`) raises it to 59.
 /// ESM-5.8 (`cl-p2p`) raises it to 60.
-const EXPECTED_MEMBER_COUNT: usize = 60;
+/// ESM-6.2 (`devnet-probe`) raises it to 61.
+const EXPECTED_MEMBER_COUNT: usize = 61;
 
 // ---------------------------------------------------------------------------
 // Enumeration

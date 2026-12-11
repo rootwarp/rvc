@@ -2102,6 +2102,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "devnet-probe"
+version = "0.9.0"
+dependencies = [
+ "cl-chain",
+ "cl-chain-columns",
+ "cl-discv5",
+ "cl-p2p",
+ "consensus-types",
+ "devnet-probe",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "futures",
+ "hex",
+ "ipc",
+ "libp2p",
+ "network-config",
+ "p2p-wire",
+ "prometheus-client",
+ "rustix",
+ "serde",
+ "svc-runtime",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tree_hash",
+]
+
+[[package]]
 name = "digest"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

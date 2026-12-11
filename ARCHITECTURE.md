@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 60 crates (3 binaries + 57 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 61 crates (3 binaries + 58 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -28,6 +28,7 @@ graph TD
     CONSENSUS_TYPES["consensus-types<br/><i>Fulu and Gloas containers</i>"]
     CRYPTO_BLS["crypto-bls<br/><i>subgroup-checked BLS</i>"]
     CRYPTO_KZG["crypto-kzg<br/><i>pinned KZG</i>"]
+    DEVNET_PROBE["devnet-probe<br/><i>devnet acceptance probe</i>"]
     ENGINE_API["engine-api<br/><i>Engine API JSON</i>"]
     ETHSWARM_PROTO["ethswarm-proto<br/><i>ethswarm protobuf</i>"]
     FORK_CHOICE["fork-choice<br/><i>Gloas fork choice</i>"]
@@ -124,6 +125,17 @@ graph TD
     CL_VERIFY --> IPC
     CL_VERIFY --> NETWORK_CONFIG
     CONSENSUS_TYPES --> NETWORK_CONFIG
+    DEVNET_PROBE --> CL_CHAIN
+    DEVNET_PROBE --> CL_CHAIN_COLUMNS
+    DEVNET_PROBE --> CL_DISCV5
+    DEVNET_PROBE --> CL_P2P
+    DEVNET_PROBE --> CONSENSUS_TYPES
+    DEVNET_PROBE --> ETHSWARM_PROTO
+    DEVNET_PROBE --> IPC
+    DEVNET_PROBE --> NETWORK_CONFIG
+    DEVNET_PROBE --> P2P_WIRE
+    DEVNET_PROBE --> SVC_RUNTIME
+    DEVNET_PROBE --> TESTKIT
     ENGINE_API --> CONSENSUS_TYPES
     FORK_CHOICE --> CONSENSUS_TYPES
     FORK_CHOICE --> STATE_TRANSITION
@@ -277,6 +289,7 @@ graph TD
     style CONSENSUS_TYPES fill:#51cf66,color:#fff
     style CRYPTO_BLS fill:#51cf66,color:#fff
     style CRYPTO_KZG fill:#51cf66,color:#fff
+    style DEVNET_PROBE fill:#adb5bd,color:#333
     style ENGINE_API fill:#51cf66,color:#fff
     style ETHSWARM_PROTO fill:#51cf66,color:#fff
     style FORK_CHOICE fill:#51cf66,color:#fff

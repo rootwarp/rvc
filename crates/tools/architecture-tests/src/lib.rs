@@ -387,6 +387,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "ci-checks",
         class(Layer::Meta, Group::Tools, Product::Tool, "ci-checks", "workflow and lockfile gates"),
     ),
+    // Kurtosis devnet acceptance probe. Lives in crates/tools.
+    (
+        "devnet-probe",
+        class(Layer::Meta, Group::Tools, Product::Tool, "devnet-probe", "devnet acceptance probe"),
+    ),
     // Fulu and Gloas containers. Shared base. One edge, to network-config.
     (
         "consensus-types",

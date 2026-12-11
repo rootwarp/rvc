@@ -1,0 +1,78 @@
+[package]
+name = "devnet-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The probe's acceptance checks against the reference CLs of a local Kurtosis devnet: discv5 discovery, TCP + Noise + yamux, Status v2 both ways with a held connection, and one finalized epoch by BlocksByRange against the beacon API's roots."
+
+[[bin]]
+name = "devnet-probe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+# The stand-in reference CLs and the fixture beacon API (`fixtures`), for this crate's tests
+# (the binary's included); built on testkit's fixture server and fixture devnet, and on cl-p2p's
+# fixtures for the address that refuses every dial.
+test-support = ["testkit/test-support", "cl-p2p/testkit"]
+
+[dependencies]
+# The probe swarm, its req/resp and range requester (cl-p2p), our discv5 (cl-discv5) and probe
+# mode's Status provider (cl-chain) meet here: cl-p2p links neither discv5 nor cl-chain
+# (scripts/check-m2a-deps.sh), and testkit, which cl-chain's tests use, links neither.
+cl-p2p = { workspace = true }
+cl-discv5 = { workspace = true }
+cl-chain = { workspace = true }
+# serve: probe mode's column store, and cl-chain's chain.v1 socket (ipc's bind, connector and
+# method ACL) that cl-p2p's column responders call; the versions cl-chain and cl-p2p use.
+cl-chain-columns = { workspace = true }
+ipc = { workspace = true }
+ethswarm-proto = { workspace = true }
+tonic = { workspace = true }
+# Unix streams for the column responders. The workspace entry has no `net` feature.
+tokio-stream = { workspace = true, features = ["net"] }
+ethereum_ssz = { workspace = true }
+# The beacon API client (collector's HTTP/1.1 GET, the loopback URL rule).
+testkit = { workspace = true }
+consensus-types = { workspace = true }
+network-config = { workspace = true }
+p2p-wire = { workspace = true }
+# The discv5 identity. The workspace libp2p entry leaves secp256k1 off.
+libp2p = { workspace = true, features = ["secp256k1"] }
+futures = { workspace = true }
+prometheus-client = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# The JSON logs on stderr through the bounded writer (`svc_runtime::telemetry`), as the service
+# binaries log; already in the tree through cl-p2p.
+svc-runtime = { workspace = true }
+serde = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+devnet-probe = { path = ".", features = ["test-support"] }
+# The fixture devnet's helpers (ipc::testkit::devnet): network files written with mode 0644.
+ipc = { workspace = true, features = ["testkit"] }
+# The stand-in reference CL that serves blocks: cl-p2p's scripted loopback peer.
+cl-p2p = { workspace = true, features = ["testkit"] }
+p2p-wire = { workspace = true, features = ["testkit"] }
+testkit = { workspace = true, features = ["test-support"] }
+tree_hash = { workspace = true }
+tempfile = { workspace = true }
+# tests/chain_service.rs: temp directories with no symlink on their path (owned::testkit), for
+# the column store's parent check.
+svc-runtime = { workspace = true, features = ["testkit"] }
+# The stalled-stderr test fills a pipe without blocking (`fcntl` O_NONBLOCK).
+# The workspace entry already enables `fs` and `process`.
+rustix = { workspace = true }
+# `test-util` is outside the workspace `full` set. The tests pause time.
+tokio = { workspace = true, features = ["test-util"] }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+# The crate calls ssz::Encode.
+ignored = ["ethereum_ssz"]

@@ -305,6 +305,12 @@ jobs:
       - name: cl-chain does not link crypto-bls/verify
         run: bash scripts/tests/check-cl-chain-features.test.sh && bash scripts/check-cl-chain-features.sh
 
+      # No service links testkit/test-support. The bash test uses fixture
+      # workspaces, then checks this workspace with cargo tree --target all.
+      # Do not set CARGO_NET_OFFLINE. A host-target cache does not hold every target.
+      - name: No service links testkit/test-support
+        run: bash scripts/tests/check-testkit-features.test.sh && bash scripts/check-testkit-features.sh
+
       # A store-env write commits through store_schema::txn::commit. The scan is
       # crates/{common,bn,tools}/*/src and bin/*/src. crates/vc stays out.
       - name: store-env commits go through the stamp
@@ -791,6 +797,8 @@ jobs:
           shellcheck -x scripts/tests/check-stf-testing.test.sh scripts/tests/check-fork-choice-testing.test.sh
           shellcheck scripts/check-cl-chain-features.sh scripts/check-stamped-commits.sh
           shellcheck -x scripts/tests/check-cl-chain-features.test.sh
+          shellcheck scripts/check-testkit-features.sh
+          shellcheck -x scripts/tests/check-testkit-features.test.sh
           shellcheck scripts/tests/check-stamped-commits.test.sh
           shellcheck scripts/build-mdbx-chk.sh scripts/mdbx-chk-envs.sh
           shellcheck scripts/tests/mdbx-chk-envs.test.sh
