@@ -2708,7 +2708,7 @@ allow_fresh_db = true
             ..Default::default()
         };
         let root = config.effective_genesis_validators_root().unwrap();
-        assert_eq!(root, eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex());
+        assert_eq!(root, eth_types::NetworkPreset::mainnet().genesis_validators_root_hex());
     }
 
     #[test]

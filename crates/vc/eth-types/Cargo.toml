@@ -29,8 +29,10 @@ hex.workspace = true
 # Used by `is_aggregator` and `is_sync_committee_aggregator`.
 sha2.workspace = true
 # Shared Fulu/Gloas SSZ containers. Both crates are Base, so G-5a holds.
-# ESM-3.1a (#1433). The only production workspace out-edge.
+# ESM-3.1a (#1433).
 consensus-types = { workspace = true }
+# Pinned eth-clients configs. ESM-3.2 (#1377). Both crates are Base, so G-5a holds.
+network-config = { workspace = true }
 ethereum_ssz.workspace = true
 ethereum_ssz_derive.workspace = true
 ssz_types.workspace = true

@@ -84,7 +84,15 @@ fn column_sidecar_max_size() {
         assert_eq!(max as u64, ported, "{network}");
 
         // A sidecar of exactly the cap decodes, by fork and by its own slot.
-        let slot = first_slot::<Mainnet>(config.fork_schedule(), ForkName::Gloas);
+        // Slot dispatch follows the schedule. Mainnet and Holesky do not schedule Gloas.
+        let Some(epoch) = config.fork_schedule().fork_epoch(ForkName::Gloas) else {
+            assert!(
+                matches!(network, Network::Mainnet | Network::Holesky),
+                "{network} schedules Gloas"
+            );
+            continue;
+        };
+        let slot = Mainnet::start_slot_at_epoch(epoch);
         let sidecar = gloas_sidecar::<Mainnet>(21, slot);
         let bytes = sidecar.as_ssz_bytes();
         assert_eq!(bytes.len(), max, "{network}");

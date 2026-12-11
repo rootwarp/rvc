@@ -991,7 +991,7 @@ mod tests {
     const HOODI_GLOAS_UNIX_SECS: u64 = 1_797_361_944;
 
     fn hoodi_spec(gloas: Option<(&str, &str)>) -> ConfigSpecResponse {
-        let preset = eth_types::NetworkPreset::HOODI;
+        let preset = eth_types::NetworkPreset::hoodi();
         let mut data = std::collections::HashMap::new();
         data.insert(
             "GENESIS_FORK_VERSION".to_string(),
@@ -1014,7 +1014,7 @@ mod tests {
     }
 
     fn hoodi_genesis() -> Result<GenesisResponse, BeaconError> {
-        let preset = eth_types::NetworkPreset::HOODI;
+        let preset = eth_types::NetworkPreset::hoodi();
         Ok(GenesisResponse {
             data: beacon::GenesisData {
                 genesis_time: preset.genesis_time.to_string(),
@@ -1027,7 +1027,7 @@ mod tests {
     /// Booted on Hoodi before the beacon nodes scheduled Gloas, with the
     /// Hoodi Gloas pair in `[fork_schedule]`.
     fn hoodi_identity_before_gloas() -> ChainIdentity {
-        let preset = eth_types::NetworkPreset::HOODI;
+        let preset = eth_types::NetworkPreset::hoodi();
         let fork_schedule = beacon::parse_fork_schedule(&hoodi_spec(None).data).expect("hoodi");
         let mut local = fork_schedule.clone();
         local.gloas_fork_epoch = HOODI_GLOAS_EPOCH;

@@ -31,11 +31,12 @@ use crate::metrics::{classify_error, classify_gate_error, record_sign, SignerMet
 
 /// Default builder / network genesis fork version (mainnet `0x00000000`).
 ///
-/// Single source for the default: [`eth_types::NetworkPreset::MAINNET`]. All
+/// Single source for the default: [`eth_types::NetworkPreset::mainnet`]. All
 /// transports read the configured network genesis from service state (see
 /// [`RequestCtx::genesis_fork_version`]); they do not hardcode a fork version.
-pub const BUILDER_FORK_VERSION_MAINNET: [u8; 4] =
-    eth_types::NetworkPreset::MAINNET.genesis_fork_version;
+pub fn builder_fork_version_mainnet() -> [u8; 4] {
+    eth_types::NetworkPreset::mainnet().genesis_fork_version
+}
 
 /// The 32-byte zero root — builder registration uses a zero GVR; a present-but
 /// zero client `signingRoot` means "do not verify".
@@ -574,7 +575,7 @@ mod tests {
             (
                 PlanInput::BuilderRegistration {
                     object_root: [5u8; 32],
-                    genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+                    genesis_fork_version: builder_fork_version_mainnet(),
                 },
                 false,
             ),
@@ -601,7 +602,7 @@ mod tests {
             (
                 PlanInput::BuilderRequestAuth {
                     object_root: [9u8; 32],
-                    genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+                    genesis_fork_version: builder_fork_version_mainnet(),
                 },
                 false,
             ),
@@ -675,11 +676,11 @@ mod tests {
             timestamp: 1_700_000_000,
             pubkey: [0xbb; 48],
         };
-        let plan = plan_builder_registration(&registration, BUILDER_FORK_VERSION_MAINNET);
+        let plan = plan_builder_registration(&registration, builder_fork_version_mainnet());
         assert_eq!(plan.slashing, Slashing::NonSlashable);
         let object_root = registration.tree_hash_root().0;
         let domain =
-            compute_domain(DOMAIN_APPLICATION_BUILDER, BUILDER_FORK_VERSION_MAINNET, ZERO_ROOT);
+            compute_domain(DOMAIN_APPLICATION_BUILDER, builder_fork_version_mainnet(), ZERO_ROOT);
         assert_eq!(plan.signing_root, compute_signing_root(&object_root, domain));
     }
 
@@ -873,15 +874,15 @@ mod tests {
         let auth_object_root = [0x44u8; 32];
         let grpc_auth = PlanInput::BuilderRequestAuth {
             object_root: auth_object_root,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         let http_auth = PlanInput::BuilderRequestAuth {
             object_root: auth_object_root,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         let dvt_auth = PlanInput::BuilderRequestAuth {
             object_root: auth_object_root,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         let auth_plan = plan_sign(&grpc_auth);
         assert_eq!(auth_plan, plan_sign(&http_auth));
@@ -970,7 +971,7 @@ mod tests {
             pubkey_bytes: pubkey.to_bytes(),
             pubkey,
             rpc_type: crate::metrics::grpc_sign_type::PAYLOAD_ATTESTATION,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         (gate, ctx, backend)
     }
@@ -1094,7 +1095,7 @@ mod tests {
             pubkey_bytes: pubkey.to_bytes(),
             pubkey,
             rpc_type: crate::metrics::grpc_sign_type::PROPOSER_PREFERENCES,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         (gate, ctx, backend)
     }
@@ -1161,7 +1162,7 @@ mod tests {
         );
         plan_sign(&PlanInput::BuilderRequestAuth {
             object_root,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         })
     }
 
@@ -1180,7 +1181,7 @@ mod tests {
             pubkey_bytes: pubkey.to_bytes(),
             pubkey,
             rpc_type: crate::metrics::grpc_sign_type::BUILDER_REQUEST_AUTH,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         (gate, ctx, backend)
     }
@@ -1267,7 +1268,7 @@ mod tests {
             pubkey_bytes: pubkey.to_bytes(),
             pubkey,
             rpc_type: crate::metrics::grpc_sign_type::EXECUTION_PAYLOAD_ENVELOPE,
-            genesis_fork_version: BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: builder_fork_version_mainnet(),
         };
         (gate, ctx, backend)
     }

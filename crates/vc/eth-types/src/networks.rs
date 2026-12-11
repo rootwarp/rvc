@@ -1,13 +1,12 @@
 //! Named network presets (mainnet / hoodi / holesky / sepolia).
 //!
-//! Single source of truth for genesis fork version, genesis validators root (GVR),
-//! Capella fork version, and genesis time. Byte fields are authoritative; hex
-//! accessors format those bytes so no hex literal is written twice.
-//!
-//! Consumers (keygen, rvc config) adopt this table in RF3-04. `Custom` is not
-//! modelled here — it is an `Option`-returning concern on the rvc side.
+//! Loaded from `network-config`. Each fork epoch and version is a scalar of the
+//! pinned eth-clients `config.yaml`. Genesis time and the validators root are
+//! [`network_config::Network::genesis`]. `Custom` is not modelled here.
 
-use crate::{Epoch, ForkName, Root, Version};
+use std::sync::LazyLock;
+
+use crate::{Epoch, ForkName, ForkSchedule, Root, Version};
 
 /// Consensus network identity constants used for signing-domain construction
 /// and genesis-parameter resolution.
@@ -38,111 +37,54 @@ pub struct NetworkPreset {
 
 impl NetworkPreset {
     /// Ethereum mainnet.
-    pub const MAINNET: Self = Self {
-        name: "mainnet",
-        genesis_fork_version: [0x00, 0x00, 0x00, 0x00],
-        genesis_validators_root: [
-            0x4b, 0x36, 0x3d, 0xb9, 0x4e, 0x28, 0x61, 0x20, 0xd7, 0x6e, 0xb9, 0x05, 0x34, 0x0f,
-            0xdd, 0x4e, 0x54, 0xbf, 0xe9, 0xf0, 0x6b, 0xf3, 0x3f, 0xf6, 0xcf, 0x5a, 0xd2, 0x7f,
-            0x51, 0x1b, 0xfe, 0x95,
-        ],
-        altair_fork_epoch: 74240,
-        altair_fork_version: [0x01, 0x00, 0x00, 0x00],
-        bellatrix_fork_epoch: 144896,
-        bellatrix_fork_version: [0x02, 0x00, 0x00, 0x00],
-        capella_fork_epoch: 194048,
-        capella_fork_version: [0x03, 0x00, 0x00, 0x00],
-        deneb_fork_epoch: 269568,
-        deneb_fork_version: [0x04, 0x00, 0x00, 0x00],
-        electra_fork_epoch: 364032,
-        electra_fork_version: [0x05, 0x00, 0x00, 0x00],
-        fulu_fork_epoch: 411392,
-        fulu_fork_version: [0x06, 0x00, 0x00, 0x00],
-        gloas_fork: None,
-        genesis_time: 1606824023,
-    };
+    pub fn mainnet() -> &'static Self {
+        &loaded()[0]
+    }
 
     /// Hoodi testnet.
-    pub const HOODI: Self = Self {
-        name: "hoodi",
-        genesis_fork_version: [0x10, 0x00, 0x09, 0x10],
-        genesis_validators_root: [
-            0x21, 0x2f, 0x13, 0xfc, 0x4d, 0xf0, 0x78, 0xb6, 0xcb, 0x7d, 0xb2, 0x28, 0xf1, 0xc8,
-            0x30, 0x75, 0x66, 0xdc, 0xec, 0xf9, 0x00, 0x86, 0x74, 0x01, 0xa9, 0x20, 0x23, 0xd7,
-            0xba, 0x99, 0xcb, 0x5f,
-        ],
-        altair_fork_epoch: 0,
-        altair_fork_version: [0x20, 0x00, 0x09, 0x10],
-        bellatrix_fork_epoch: 0,
-        bellatrix_fork_version: [0x30, 0x00, 0x09, 0x10],
-        capella_fork_epoch: 0,
-        capella_fork_version: [0x40, 0x00, 0x09, 0x10],
-        deneb_fork_epoch: 0,
-        deneb_fork_version: [0x50, 0x00, 0x09, 0x10],
-        electra_fork_epoch: 2048,
-        electra_fork_version: [0x60, 0x00, 0x09, 0x10],
-        fulu_fork_epoch: 50688,
-        fulu_fork_version: [0x70, 0x00, 0x09, 0x10],
-        // eth-clients/hoodi `metadata/config.yaml` at 615af5e5c734f1515f1ee1b9f935220bb2601b50.
-        gloas_fork: Some((143616, [0x80, 0x00, 0x09, 0x10])),
-        genesis_time: 1742213400,
-    };
+    pub fn hoodi() -> &'static Self {
+        &loaded()[1]
+    }
 
     /// Holesky testnet.
-    pub const HOLESKY: Self = Self {
-        name: "holesky",
-        genesis_fork_version: [0x01, 0x01, 0x70, 0x00],
-        genesis_validators_root: [
-            0x91, 0x43, 0xaa, 0x7c, 0x61, 0x5a, 0x7f, 0x71, 0x15, 0xe2, 0xb6, 0xaa, 0xc3, 0x19,
-            0xc0, 0x35, 0x29, 0xdf, 0x82, 0x42, 0xae, 0x70, 0x5f, 0xba, 0x9d, 0xf3, 0x9b, 0x79,
-            0xc5, 0x9f, 0xa8, 0xb1,
-        ],
-        altair_fork_epoch: 0,
-        altair_fork_version: [0x02, 0x01, 0x70, 0x00],
-        bellatrix_fork_epoch: 0,
-        bellatrix_fork_version: [0x03, 0x01, 0x70, 0x00],
-        capella_fork_epoch: 256,
-        capella_fork_version: [0x04, 0x01, 0x70, 0x00],
-        deneb_fork_epoch: 29696,
-        deneb_fork_version: [0x05, 0x01, 0x70, 0x00],
-        electra_fork_epoch: 115968,
-        electra_fork_version: [0x06, 0x01, 0x70, 0x00],
-        fulu_fork_epoch: 165120,
-        fulu_fork_version: [0x07, 0x01, 0x70, 0x00],
-        gloas_fork: None,
-        genesis_time: 1695902400,
-    };
+    pub fn holesky() -> &'static Self {
+        &loaded()[2]
+    }
 
     /// Sepolia testnet.
-    pub const SEPOLIA: Self = Self {
-        name: "sepolia",
-        genesis_fork_version: [0x90, 0x00, 0x00, 0x69],
-        genesis_validators_root: [
-            0xd8, 0xea, 0x17, 0x1f, 0x3c, 0x94, 0xae, 0xa2, 0x1e, 0xbc, 0x42, 0xa1, 0xed, 0x61,
-            0x05, 0x2a, 0xcf, 0x3f, 0x92, 0x09, 0xc0, 0x0e, 0x4e, 0xfb, 0xaa, 0xdd, 0xac, 0x09,
-            0xed, 0x9b, 0x80, 0x78,
-        ],
-        altair_fork_epoch: 50,
-        altair_fork_version: [0x90, 0x00, 0x00, 0x70],
-        bellatrix_fork_epoch: 100,
-        bellatrix_fork_version: [0x90, 0x00, 0x00, 0x71],
-        capella_fork_epoch: 56832,
-        capella_fork_version: [0x90, 0x00, 0x00, 0x72],
-        deneb_fork_epoch: 132608,
-        deneb_fork_version: [0x90, 0x00, 0x00, 0x73],
-        electra_fork_epoch: 222464,
-        electra_fork_version: [0x90, 0x00, 0x00, 0x74],
-        fulu_fork_epoch: 272640,
-        fulu_fork_version: [0x90, 0x00, 0x00, 0x75],
-        // eth-clients/sepolia `metadata/config.yaml` at ddd2eb069df914017a3a40672dfb56e7e895e129.
-        gloas_fork: Some((353024, [0x90, 0x00, 0x00, 0x76])),
-        genesis_time: 1655733600,
-    };
+    pub fn sepolia() -> &'static Self {
+        &loaded()[3]
+    }
+
+    /// The eight-fork schedule of this preset.
+    ///
+    /// An unscheduled Gloas fork is epoch `u64::MAX` and version `[0xFF; 4]`.
+    pub fn fork_schedule(&self) -> ForkSchedule {
+        let (gloas_fork_epoch, gloas_fork_version) =
+            self.gloas_fork.unwrap_or((u64::MAX, [0xff; 4]));
+        ForkSchedule {
+            genesis_fork_version: self.genesis_fork_version,
+            altair_fork_epoch: self.altair_fork_epoch,
+            altair_fork_version: self.altair_fork_version,
+            bellatrix_fork_epoch: self.bellatrix_fork_epoch,
+            bellatrix_fork_version: self.bellatrix_fork_version,
+            capella_fork_epoch: self.capella_fork_epoch,
+            capella_fork_version: self.capella_fork_version,
+            deneb_fork_epoch: self.deneb_fork_epoch,
+            deneb_fork_version: self.deneb_fork_version,
+            electra_fork_epoch: self.electra_fork_epoch,
+            electra_fork_version: self.electra_fork_version,
+            fulu_fork_epoch: self.fulu_fork_epoch,
+            fulu_fork_version: self.fulu_fork_version,
+            gloas_fork_epoch,
+            gloas_fork_version,
+        }
+    }
 
     /// Activation epoch and version of each fork from Phase0 to Fulu.
     ///
     /// Gloas is not here: it is [`Self::gloas_fork`], because a beacon node
-    /// that did not get the upgrade yet does not schedule it. To look up a fork by chain, find the preset in [`ALL`] by
+    /// that did not get the upgrade yet does not schedule it. To look up a fork by chain, find the preset in [`all`] by
     /// [`Self::genesis_validators_root`].
     pub fn forks(&self) -> [(ForkName, Epoch, Version); 7] {
         [
@@ -178,26 +120,58 @@ impl NetworkPreset {
     }
 }
 
-/// Module-level aliases matching the historical free-const style in keygen.
-pub const MAINNET: NetworkPreset = NetworkPreset::MAINNET;
-pub const HOODI: NetworkPreset = NetworkPreset::HOODI;
-pub const HOLESKY: NetworkPreset = NetworkPreset::HOLESKY;
-pub const SEPOLIA: NetworkPreset = NetworkPreset::SEPOLIA;
+fn loaded() -> &'static [NetworkPreset; 4] {
+    static PRESETS: LazyLock<[NetworkPreset; 4]> = LazyLock::new(|| {
+        [
+            preset_from(network_config::Network::Mainnet),
+            preset_from(network_config::Network::Hoodi),
+            preset_from(network_config::Network::Holesky),
+            preset_from(network_config::Network::Sepolia),
+        ]
+    });
+    &PRESETS
+}
 
-/// All known named presets, in declaration order.
-pub const ALL: &[&NetworkPreset] = &[
-    &NetworkPreset::MAINNET,
-    &NetworkPreset::HOODI,
-    &NetworkPreset::HOLESKY,
-    &NetworkPreset::SEPOLIA,
-];
+fn preset_from(network: network_config::Network) -> NetworkPreset {
+    let config = network_config::ChainConfig::load(network)
+        .unwrap_or_else(|err| panic!("pinned {network} config loads: {err}"));
+    let schedule = ForkSchedule::from_chain_config(&config)
+        .unwrap_or_else(|err| panic!("pinned {network} fork schedule: {err}"));
+    let genesis = network.genesis().unwrap_or_else(|| panic!("pinned {network} genesis"));
+    let gloas_fork = (schedule.gloas_fork_epoch != u64::MAX)
+        .then_some((schedule.gloas_fork_epoch, schedule.gloas_fork_version));
+    NetworkPreset {
+        name: network.name(),
+        genesis_fork_version: schedule.genesis_fork_version,
+        genesis_validators_root: genesis.genesis_validators_root,
+        altair_fork_epoch: schedule.altair_fork_epoch,
+        altair_fork_version: schedule.altair_fork_version,
+        bellatrix_fork_epoch: schedule.bellatrix_fork_epoch,
+        bellatrix_fork_version: schedule.bellatrix_fork_version,
+        capella_fork_epoch: schedule.capella_fork_epoch,
+        capella_fork_version: schedule.capella_fork_version,
+        deneb_fork_epoch: schedule.deneb_fork_epoch,
+        deneb_fork_version: schedule.deneb_fork_version,
+        electra_fork_epoch: schedule.electra_fork_epoch,
+        electra_fork_version: schedule.electra_fork_version,
+        fulu_fork_epoch: schedule.fulu_fork_epoch,
+        fulu_fork_version: schedule.fulu_fork_version,
+        gloas_fork,
+        genesis_time: genesis.genesis_time,
+    }
+}
+
+/// Every named preset, in the order mainnet, hoodi, holesky, sepolia.
+pub fn all() -> &'static [NetworkPreset] {
+    loaded()
+}
 
 /// Resolve a named preset by case-insensitive name.
 ///
 /// Returns `None` for unknown names (including `"custom"` — that is not a preset).
 pub fn from_name(name: &str) -> Option<&'static NetworkPreset> {
     let lower = name.to_ascii_lowercase();
-    ALL.iter().copied().find(|p| p.name == lower)
+    all().iter().find(|preset| preset.name == lower)
 }
 
 #[cfg(test)]
@@ -375,7 +349,7 @@ mod tests {
 
     #[test]
     fn preset_forks_match_the_official_network_configs() {
-        assert_eq!(CONFIG_KATS.len(), ALL.len());
+        assert_eq!(CONFIG_KATS.len(), all().len());
         for (name, config) in CONFIG_KATS {
             let value = |key: String| {
                 config
@@ -422,18 +396,59 @@ mod tests {
         }
     }
 
+    /// Each named preset is the pinned `network-config` chain: fork scalars and genesis.
+    #[test]
+    fn presets_read_the_pinned_chain_config() {
+        for network in network_config::Network::ALL {
+            let config = network_config::ChainConfig::load(network).unwrap();
+            let preset = from_name(network.name()).unwrap();
+            let name = network.name();
+            let genesis = network.genesis().unwrap();
+            let uint = |key| config.required_uint(key).unwrap();
+            let version = |key| config.required_version(key).unwrap();
+            assert_eq!(preset.name, name);
+            assert_eq!(preset.genesis_time, genesis.genesis_time, "{name}");
+            assert_eq!(preset.genesis_validators_root, genesis.genesis_validators_root, "{name}");
+            assert_eq!(preset.genesis_fork_version, version("GENESIS_FORK_VERSION"), "{name}");
+            assert_eq!(preset.altair_fork_epoch, uint("ALTAIR_FORK_EPOCH"), "{name}");
+            assert_eq!(preset.altair_fork_version, version("ALTAIR_FORK_VERSION"), "{name}");
+            assert_eq!(preset.bellatrix_fork_epoch, uint("BELLATRIX_FORK_EPOCH"), "{name}");
+            assert_eq!(preset.bellatrix_fork_version, version("BELLATRIX_FORK_VERSION"), "{name}");
+            assert_eq!(preset.capella_fork_epoch, uint("CAPELLA_FORK_EPOCH"), "{name}");
+            assert_eq!(preset.capella_fork_version, version("CAPELLA_FORK_VERSION"), "{name}");
+            assert_eq!(preset.deneb_fork_epoch, uint("DENEB_FORK_EPOCH"), "{name}");
+            assert_eq!(preset.deneb_fork_version, version("DENEB_FORK_VERSION"), "{name}");
+            assert_eq!(preset.electra_fork_epoch, uint("ELECTRA_FORK_EPOCH"), "{name}");
+            assert_eq!(preset.electra_fork_version, version("ELECTRA_FORK_VERSION"), "{name}");
+            assert_eq!(preset.fulu_fork_epoch, uint("FULU_FORK_EPOCH"), "{name}");
+            assert_eq!(preset.fulu_fork_version, version("FULU_FORK_VERSION"), "{name}");
+            let gloas_epoch = config.optional_uint("GLOAS_FORK_EPOCH").unwrap();
+            let gloas_version = config.optional_version("GLOAS_FORK_VERSION").unwrap();
+            let want = match (gloas_epoch, gloas_version) {
+                (Some(epoch), Some(version)) if epoch != u64::MAX => Some((epoch, version)),
+                _ => None,
+            };
+            assert_eq!(preset.gloas_fork, want, "{name}");
+            assert_eq!(
+                preset.fork_schedule(),
+                ForkSchedule::from_chain_config(&config).unwrap(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn hoodi_and_sepolia_schedule_gloas_and_mainnet_and_holesky_do_not() {
-        assert_eq!(NetworkPreset::HOODI.gloas_fork, Some((143_616, [0x80, 0x00, 0x09, 0x10])));
-        assert_eq!(NetworkPreset::SEPOLIA.gloas_fork, Some((353_024, [0x90, 0x00, 0x00, 0x76])));
-        assert_eq!(NetworkPreset::MAINNET.gloas_fork, None);
-        assert_eq!(NetworkPreset::HOLESKY.gloas_fork, None);
+        assert_eq!(NetworkPreset::hoodi().gloas_fork, Some((143_616, [0x80, 0x00, 0x09, 0x10])));
+        assert_eq!(NetworkPreset::sepolia().gloas_fork, Some((353_024, [0x90, 0x00, 0x00, 0x76])));
+        assert_eq!(NetworkPreset::mainnet().gloas_fork, None);
+        assert_eq!(NetworkPreset::holesky().gloas_fork, None);
     }
 
     #[test]
     fn test_preset_hex_accessor_matches_keygen_byte_literal() {
         assert_eq!(KEYGEN_KATS.len(), 4);
-        assert_eq!(ALL.len(), 4);
+        assert_eq!(all().len(), 4);
 
         for kat in KEYGEN_KATS {
             let preset = from_name(kat.name).expect("preset must exist for keygen KAT name");
@@ -498,19 +513,19 @@ mod tests {
     #[test]
     fn test_all_networks_have_distinct_gvr() {
         let mut seen = std::collections::HashSet::new();
-        for preset in ALL {
+        for preset in all() {
             assert!(
                 seen.insert(preset.genesis_validators_root),
                 "duplicate GVR for network {}",
                 preset.name
             );
         }
-        assert_eq!(seen.len(), ALL.len());
+        assert_eq!(seen.len(), all().len());
     }
 
     #[test]
     fn test_hex_accessors_are_derived_from_bytes() {
-        for preset in ALL {
+        for preset in all() {
             let expected_gvr = format!("0x{}", hex::encode(preset.genesis_validators_root));
             let expected_genesis_fv = format!("0x{}", hex::encode(preset.genesis_fork_version));
             let expected_capella_fv = format!("0x{}", hex::encode(preset.capella_fork_version));
@@ -525,15 +540,10 @@ mod tests {
 
     #[test]
     fn test_all_lists_every_named_const() {
-        assert_eq!(ALL.len(), 4);
-        assert_eq!(*ALL[0], NetworkPreset::MAINNET);
-        assert_eq!(*ALL[1], NetworkPreset::HOODI);
-        assert_eq!(*ALL[2], NetworkPreset::HOLESKY);
-        assert_eq!(*ALL[3], NetworkPreset::SEPOLIA);
-        // Free aliases match associated consts.
-        assert_eq!(MAINNET, NetworkPreset::MAINNET);
-        assert_eq!(HOODI, NetworkPreset::HOODI);
-        assert_eq!(HOLESKY, NetworkPreset::HOLESKY);
-        assert_eq!(SEPOLIA, NetworkPreset::SEPOLIA);
+        assert_eq!(all().len(), 4);
+        assert_eq!(all()[0], *NetworkPreset::mainnet());
+        assert_eq!(all()[1], *NetworkPreset::hoodi());
+        assert_eq!(all()[2], *NetworkPreset::holesky());
+        assert_eq!(all()[3], *NetworkPreset::sepolia());
     }
 }

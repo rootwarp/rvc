@@ -88,6 +88,48 @@ impl ForkSchedule {
         }
     }
 
+    /// The eight-fork schedule of a pinned `network-config` chain.
+    ///
+    /// Phase0 activates at epoch 0 with `GENESIS_FORK_VERSION`. When both
+    /// `GLOAS_FORK_*` keys are absent, Gloas stays unscheduled (`u64::MAX`,
+    /// version `[0xFF; 4]`). When both keys are present, including a far-future
+    /// epoch, they are stored. One key without the other is
+    /// [`network_config::ConfigError::Missing`].
+    pub fn from_chain_config(
+        config: &network_config::ChainConfig,
+    ) -> Result<Self, network_config::ConfigError> {
+        let (gloas_fork_epoch, gloas_fork_version) = match (
+            config.optional_uint("GLOAS_FORK_EPOCH")?,
+            config.optional_version("GLOAS_FORK_VERSION")?,
+        ) {
+            (None, None) => (u64::MAX, [0xff; 4]),
+            (Some(epoch), Some(version)) => (epoch, version),
+            (None, Some(_)) => {
+                return Err(network_config::ConfigError::Missing("GLOAS_FORK_EPOCH"))
+            }
+            (Some(_), None) => {
+                return Err(network_config::ConfigError::Missing("GLOAS_FORK_VERSION"))
+            }
+        };
+        Ok(Self {
+            genesis_fork_version: config.required_version("GENESIS_FORK_VERSION")?,
+            altair_fork_epoch: config.required_uint("ALTAIR_FORK_EPOCH")?,
+            altair_fork_version: config.required_version("ALTAIR_FORK_VERSION")?,
+            bellatrix_fork_epoch: config.required_uint("BELLATRIX_FORK_EPOCH")?,
+            bellatrix_fork_version: config.required_version("BELLATRIX_FORK_VERSION")?,
+            capella_fork_epoch: config.required_uint("CAPELLA_FORK_EPOCH")?,
+            capella_fork_version: config.required_version("CAPELLA_FORK_VERSION")?,
+            deneb_fork_epoch: config.required_uint("DENEB_FORK_EPOCH")?,
+            deneb_fork_version: config.required_version("DENEB_FORK_VERSION")?,
+            electra_fork_epoch: config.required_uint("ELECTRA_FORK_EPOCH")?,
+            electra_fork_version: config.required_version("ELECTRA_FORK_VERSION")?,
+            fulu_fork_epoch: config.required_uint("FULU_FORK_EPOCH")?,
+            fulu_fork_version: config.required_version("FULU_FORK_VERSION")?,
+            gloas_fork_epoch,
+            gloas_fork_version,
+        })
+    }
+
     /// Fork table in ascending fork order (Phase0 … Gloas).
     ///
     /// When several forks share an activation epoch, reverse iteration over this

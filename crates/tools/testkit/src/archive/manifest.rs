@@ -11,8 +11,8 @@
 //! format_version = 2
 //! network = "hoodi"
 //! preset = "mainnet"
-//! slot_start = 4235263
-//! slot_end = 4235295
+//! slot_start = 4595711
+//! slot_end = 4595743
 //! fork_digests = ["0x…", "0x…"]
 //! topics = ["beacon_block", "data_column_sidecar_3"]
 //! peer_count = 48
@@ -26,13 +26,13 @@
 //! digest = "0x…"
 //!
 //! [[digest_schedule]]
-//! epoch = 132352
+//! epoch = 143616
 //! digest = "0x…"
 //!
 //! [[files]]
-//! path = "beacon_block/4235264_0x….ssz_snappy"
+//! path = "beacon_block/4595712_0x….ssz_snappy"
 //! topic = "beacon_block"
-//! slot = 4235264
+//! slot = 4595712
 //! root = "0x…"
 //! fork_digest = "0x…"
 //! len = 81234
@@ -47,7 +47,7 @@
 //! sorted set of its digests, and each file's `fork_digest` must be the one of its slot. The
 //! schedule has at most [`MAX_DIGEST_SCHEDULE`] entries.
 //!
-//! A network with an embedded config (`sepolia`, `hoodi`) must have the preset of that config.
+//! A network with an embedded config (mainnet, hoodi, holesky, sepolia) must have the preset of that config.
 //!
 //! The values are the network's as the capture computed them. They are not recomputed from
 //! the fork versions and the genesis validators root: from Fulu every digest mixes in the

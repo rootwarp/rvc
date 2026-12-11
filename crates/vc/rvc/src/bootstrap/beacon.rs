@@ -163,7 +163,7 @@ mod tests {
     }
 
     async fn mount_genesis(server: &MockServer, gvr: &str) {
-        let genesis_time = NetworkPreset::MAINNET.genesis_time.to_string();
+        let genesis_time = NetworkPreset::mainnet().genesis_time.to_string();
         Mock::given(method("GET"))
             .and(path("/eth/v1/beacon/genesis"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -249,7 +249,7 @@ mod tests {
             handles.genesis_validators_root_hex,
             format!("0x{}", hex::encode(handles.genesis_validators_root))
         );
-        assert_eq!(handles.genesis_time, NetworkPreset::MAINNET.genesis_time);
+        assert_eq!(handles.genesis_time, NetworkPreset::mainnet().genesis_time);
         assert_eq!(handles.slot_duration_ms, 12_000);
         // Clients constructed and usable
         let _ = handles.beacon_client;
@@ -369,7 +369,7 @@ mod tests {
         let mut config = mainnet_config(&server.uri(), &db_path);
         config.network = crate::config::Network::Custom;
         config.genesis_validators_root = Some(MAINNET_GVR.to_string());
-        config.genesis_time = Some(NetworkPreset::MAINNET.genesis_time);
+        config.genesis_time = Some(NetworkPreset::mainnet().genesis_time);
 
         let handles = connect_beacon(&config, OperationTimeouts::default(), &db)
             .await
@@ -566,7 +566,7 @@ mod tests {
         let mut config = mainnet_config(&live.uri(), &db_path);
         config.network = crate::config::Network::Custom;
         config.genesis_validators_root = Some(MAINNET_GVR.to_string());
-        config.genesis_time = Some(NetworkPreset::MAINNET.genesis_time);
+        config.genesis_time = Some(NetworkPreset::mainnet().genesis_time);
         config.beacon_nodes = vec!["http://127.0.0.1:1".to_string(), live.uri()];
 
         let err = expect_err(

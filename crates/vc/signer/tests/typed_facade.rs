@@ -1540,9 +1540,9 @@ async fn test_in_process_signer_server_attestation_via_facade() {
 #[tokio::test]
 async fn signer_server_signs_the_blocks_of_each_network_and_of_a_devnet() {
     let versions = |n: &eth_types::NetworkPreset| n.forks().map(|fork| fork.2);
-    let mut devnet_versions = versions(&eth_types::NetworkPreset::HOODI);
+    let mut devnet_versions = versions(eth_types::NetworkPreset::hoodi());
     devnet_versions.reverse();
-    let mut networks: Vec<_> = eth_types::NETWORK_PRESETS
+    let mut networks: Vec<_> = eth_types::network_presets()
         .iter()
         .map(|n| (n.name, n.genesis_validators_root, versions(n)))
         .collect();

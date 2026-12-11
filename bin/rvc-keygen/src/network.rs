@@ -183,7 +183,7 @@ mod tests {
         let expected =
             hex::decode("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95")
                 .unwrap();
-        assert_eq!(NetworkPreset::MAINNET.genesis_validators_root, expected.as_slice());
+        assert_eq!(NetworkPreset::mainnet().genesis_validators_root, expected.as_slice());
     }
 
     #[test]
@@ -191,7 +191,7 @@ mod tests {
         let expected =
             hex::decode("212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f")
                 .unwrap();
-        assert_eq!(NetworkPreset::HOODI.genesis_validators_root, expected.as_slice());
+        assert_eq!(NetworkPreset::hoodi().genesis_validators_root, expected.as_slice());
     }
 
     #[test]
@@ -199,7 +199,7 @@ mod tests {
         let expected =
             hex::decode("9143aa7c615a7f7115e2b6aac319c03529df8242ae705fba9df39b79c59fa8b1")
                 .unwrap();
-        assert_eq!(NetworkPreset::HOLESKY.genesis_validators_root, expected.as_slice());
+        assert_eq!(NetworkPreset::holesky().genesis_validators_root, expected.as_slice());
     }
 
     #[test]
@@ -207,7 +207,7 @@ mod tests {
         let expected =
             hex::decode("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078")
                 .unwrap();
-        assert_eq!(NetworkPreset::SEPOLIA.genesis_validators_root, expected.as_slice());
+        assert_eq!(NetworkPreset::sepolia().genesis_validators_root, expected.as_slice());
     }
 
     #[test]

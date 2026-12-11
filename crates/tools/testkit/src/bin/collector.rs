@@ -1,7 +1,7 @@
 //! `collector`: record gossip/SSE arrival times, and compute their offsets afterwards.
 //!
 //! ```text
-//! collector sse --network hoodi|sepolia (--url URL | --url-file PATH) --out DIR --host HOST
+//! collector sse --network mainnet|hoodi|holesky|sepolia (--url URL | --url-file PATH) --out DIR --host HOST
 //!               [--topic EVENT... | --topics-file PATH] [--ntp chrony|timesyncd|none]
 //!               [--max-backoff-secs N]
 //! collector offsets CAPTURE_DIR
@@ -69,7 +69,7 @@ type WriteCapture = fn(
 ) -> Result<Summary, CollectorError>;
 
 const USAGE: &str = "\
-usage: collector sse --network hoodi|sepolia (--url URL | --url-file PATH) --out DIR --host HOST
+usage: collector sse --network mainnet|hoodi|holesky|sepolia (--url URL | --url-file PATH) --out DIR --host HOST
                      [--topic EVENT... | --topics-file PATH] [--ntp chrony|timesyncd|none]
                      [--max-backoff-secs N]
        collector offsets CAPTURE_DIR
@@ -82,7 +82,7 @@ sse streams a reference node's /eth/v1/events into OUT/<network>-<unix start sec
 (capture.toml, records.jsonl, gaps.jsonl, ntp.jsonl, and summary.toml at the end) until
 SIGTERM or SIGINT. Disconnects are reconnected with backoff and recorded as missing intervals.
 
-  --network NAME          hoodi or sepolia (the embedded config); the node's CONFIG_NAME
+  --network NAME          mainnet, hoodi, holesky, or sepolia (the embedded config); the node's CONFIG_NAME
                           (/eth/v1/config/spec) must be the same
   --url URL               the node's beacon API: http:// to a loopback host only (tunnel to a
                           remote node over SSH); its genesis_time is read from it
@@ -236,7 +236,7 @@ fn parse_sse(args: &[String]) -> Result<SseArgs, String> {
         match flag {
             "--network" => {
                 let found = Network::ALL.into_iter().find(|n| n.name() == value);
-                network = Some(found.ok_or("--network: want hoodi or sepolia")?);
+                network = Some(found.ok_or("--network: want mainnet, hoodi, holesky, or sepolia")?);
             }
             // The error says why, never the URL (its path may hold a key).
             "--url" | "--url-file" if url.is_some() => {
@@ -414,8 +414,8 @@ async fn capture_sse(
             ));
         }
     }
-    // Hoodi pins no genesis: on a host that runs both networks, a URL with the other node's
-    // port is caught here. Only a network of ours is ever named, never the node's text.
+    // A node on another network is caught here when its genesis time matches and its
+    // CONFIG_NAME does not. Only a network of ours is ever named, never the node's text.
     match config_name(&args.url, SPEC_TIMEOUT).await {
         Ok(name) if name == network => {}
         Ok(name) => {
@@ -1068,9 +1068,18 @@ mod tests {
     #[tokio::test]
     async fn sse_refuses_a_node_on_another_network() {
         let dir = tempfile::tempdir().unwrap();
-        // Hoodi pins no genesis, so on a host that runs both, the Sepolia node's port is caught
-        // by its CONFIG_NAME only.
+        // Sepolia's genesis time is not Hoodi's pinned time.
         let server = node_on("1655733600", "sepolia").await;
+        let (code, out, err) =
+            capture(&parsed(&format!("http://{}", server.addr), dir.path())).await;
+        assert_eq!(code, EXIT_FAILED);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("the node's genesis_time is not hoodi's pinned 1742213400"),
+            "{err}"
+        );
+        // The same Hoodi time with Sepolia's CONFIG_NAME is still refused.
+        let server = node_on("1742213400", "sepolia").await;
         let (code, out, err) =
             capture(&parsed(&format!("http://{}", server.addr), dir.path())).await;
         assert_eq!(code, EXIT_FAILED);

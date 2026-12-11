@@ -95,16 +95,15 @@ async fn test_builder_registration_happy_path() {
 
 // ── Test 1b: Holesky KAT — server network config supplies the genesis fork ───
 //
-// Holesky GENESIS_FORK_VERSION = 0x01017000 (NetworkPreset::HOLESKY). The
+// Holesky GENESIS_FORK_VERSION = 0x01017000 (NetworkPreset::holesky()). The
 // server is configured with that genesis; request field may be empty or must
 // match. Signature verifies against the byte-pinned holesky domain.
 
 #[tokio::test]
 async fn sign_builder_registration_holesky_domain() {
-    const HOLESKY_GENESIS_FORK_VERSION: [u8; 4] =
-        eth_types::NetworkPreset::HOLESKY.genesis_fork_version;
+    let holesky_genesis_fork_version = eth_types::NetworkPreset::holesky().genesis_fork_version;
 
-    let (svc, _db_path) = make_service_with_genesis(HOLESKY_GENESIS_FORK_VERSION);
+    let (svc, _db_path) = make_service_with_genesis(holesky_genesis_fork_version);
     let pubkey_bytes = KNOWN_PUBKEY_BYTES.to_vec();
 
     // Empty request field → server network config.
@@ -118,7 +117,7 @@ async fn sign_builder_registration_holesky_domain() {
     assert_eq!(sig_bytes.len(), 96, "signature must be 96 bytes");
 
     let pubkey_arr: [u8; 48] = pubkey_bytes.try_into().unwrap();
-    let signing_root = expected_signing_root(pubkey_arr, HOLESKY_GENESIS_FORK_VERSION);
+    let signing_root = expected_signing_root(pubkey_arr, holesky_genesis_fork_version);
     let pubkey = crypto::PublicKey::from_bytes(&pubkey_arr).unwrap();
     let bls_sig = crypto::Signature::from_bytes(&sig_bytes).unwrap();
     assert!(
@@ -133,7 +132,7 @@ async fn sign_builder_registration_holesky_domain() {
 #[tokio::test]
 async fn sign_builder_registration_mismatched_request_genesis_rejected() {
     let (svc, _db_path) = make_service_with_db(); // mainnet default
-    let holesky = eth_types::NetworkPreset::HOLESKY.genesis_fork_version;
+    let holesky = eth_types::NetworkPreset::holesky().genesis_fork_version;
     let req = Request::new(canonical_request(KNOWN_PUBKEY_BYTES.to_vec(), holesky.to_vec()));
     let err = svc
         .sign_builder_registration(req)
@@ -146,12 +145,12 @@ async fn sign_builder_registration_mismatched_request_genesis_rejected() {
 
 #[tokio::test]
 async fn sign_builder_registration_matching_request_genesis_accepted() {
-    const HOLESKY: [u8; 4] = eth_types::NetworkPreset::HOLESKY.genesis_fork_version;
-    let (svc, _db_path) = make_service_with_genesis(HOLESKY);
+    let holesky = eth_types::NetworkPreset::holesky().genesis_fork_version;
+    let (svc, _db_path) = make_service_with_genesis(holesky);
     let pubkey_bytes = KNOWN_PUBKEY_BYTES.to_vec();
 
     let empty = Request::new(canonical_request(pubkey_bytes.clone(), vec![]));
-    let matching = Request::new(canonical_request(pubkey_bytes.clone(), HOLESKY.to_vec()));
+    let matching = Request::new(canonical_request(pubkey_bytes.clone(), holesky.to_vec()));
 
     let sig_empty = svc
         .sign_builder_registration(empty)
@@ -168,7 +167,7 @@ async fn sign_builder_registration_matching_request_genesis_accepted() {
     assert_eq!(sig_empty, sig_match, "empty and matching request must sign identically");
 
     let pubkey_arr: [u8; 48] = pubkey_bytes.try_into().unwrap();
-    let root = expected_signing_root(pubkey_arr, HOLESKY);
+    let root = expected_signing_root(pubkey_arr, holesky);
     let pk = crypto::PublicKey::from_bytes(&pubkey_arr).unwrap();
     let sig = crypto::Signature::from_bytes(&sig_match).unwrap();
     assert!(sig.verify(&pk, &root).is_ok());

@@ -205,7 +205,7 @@ mod tests {
             http_tls_cert: None,
             http_tls_key: None,
             http_tls_ca_cert: None,
-            genesis_fork_version: eth_types::NetworkPreset::MAINNET.genesis_fork_version,
+            genesis_fork_version: eth_types::NetworkPreset::mainnet().genesis_fork_version,
             genesis_validators_root: None,
             insecure: true,
             data_dir: Some(data_dir),
@@ -535,9 +535,9 @@ mod tests {
         unsafe { std::env::remove_var("RVC_ALLOW_INSECURE") };
 
         let custom: eth_types::Root = [0xab; 32];
-        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root;
-        let sepolia = eth_types::NetworkPreset::SEPOLIA.genesis_validators_root;
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
+        let hoodi = eth_types::NetworkPreset::hoodi().genesis_validators_root;
+        let sepolia = eth_types::NetworkPreset::sepolia().genesis_validators_root;
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root;
         for (records, refused) in [
             (vec![hoodi], Some("hoodi")),
             (vec![custom, sepolia], Some("sepolia")),

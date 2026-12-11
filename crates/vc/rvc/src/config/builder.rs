@@ -2470,7 +2470,7 @@ mod tests {
     #[test]
     fn test_parse_genesis_validators_root() {
         let config = Config {
-            genesis_validators_root: Some(NetworkPreset::MAINNET.genesis_validators_root_hex()),
+            genesis_validators_root: Some(NetworkPreset::mainnet().genesis_validators_root_hex()),
             ..create_minimal_config()
         };
 
@@ -2479,7 +2479,7 @@ mod tests {
 
         assert!(result.is_ok());
         let root = result.unwrap();
-        assert_eq!(root, NetworkPreset::MAINNET.genesis_validators_root);
+        assert_eq!(root, NetworkPreset::mainnet().genesis_validators_root);
     }
 
     #[test]
@@ -2498,10 +2498,10 @@ mod tests {
         assert_eq!(config.network, crate::config::Network::Mainnet);
         assert_eq!(
             config.effective_genesis_validators_root().unwrap(),
-            NetworkPreset::MAINNET.genesis_validators_root_hex()
+            NetworkPreset::mainnet().genesis_validators_root_hex()
         );
         let root = ServiceBuilder::new(config).parse_genesis_validators_root().unwrap();
-        assert_eq!(root, NetworkPreset::MAINNET.genesis_validators_root);
+        assert_eq!(root, NetworkPreset::mainnet().genesis_validators_root);
     }
 
     /// RF6-31: ingestion keys by compressed BLS bytes (no hex string keys).
@@ -2994,12 +2994,12 @@ mod tests {
     async fn named_network_boots_on_its_preset_forks() {
         use crate::config::Network;
         for (network, preset) in [
-            (Network::Mainnet, NetworkPreset::MAINNET),
-            (Network::Hoodi, NetworkPreset::HOODI),
-            (Network::Holesky, NetworkPreset::HOLESKY),
-            (Network::Sepolia, NetworkPreset::SEPOLIA),
+            (Network::Mainnet, NetworkPreset::mainnet()),
+            (Network::Hoodi, NetworkPreset::hoodi()),
+            (Network::Holesky, NetworkPreset::holesky()),
+            (Network::Sepolia, NetworkPreset::sepolia()),
         ] {
-            resolve_with_forks(network, &preset, &[]).await.expect("preset forks");
+            resolve_with_forks(network, preset, &[]).await.expect("preset forks");
         }
     }
 
@@ -3009,7 +3009,7 @@ mod tests {
         for version in ["0X10000910", "10000910"] {
             resolve_with_forks(
                 crate::config::Network::Hoodi,
-                &NetworkPreset::HOODI,
+                NetworkPreset::hoodi(),
                 &[("genesis_fork_version", version)],
             )
             .await
@@ -3029,7 +3029,7 @@ mod tests {
         ] {
             let err = resolve_with_forks(
                 crate::config::Network::Mainnet,
-                &NetworkPreset::MAINNET,
+                NetworkPreset::mainnet(),
                 &[(key, value)],
             )
             .await
@@ -3044,7 +3044,7 @@ mod tests {
     async fn named_network_accepts_a_scheduled_gloas() {
         resolve_with_forks(
             crate::config::Network::Hoodi,
-            &NetworkPreset::HOODI,
+            NetworkPreset::hoodi(),
             &[("GLOAS_FORK_EPOCH", "143616"), ("GLOAS_FORK_VERSION", "0x80000910")],
         )
         .await
@@ -3057,13 +3057,13 @@ mod tests {
     async fn named_network_refuses_a_gloas_pair_that_differs_from_the_preset() {
         use crate::config::Network;
         for (network, preset, epoch, version) in [
-            (Network::Hoodi, NetworkPreset::HOODI, "143617", "0x80000910"),
-            (Network::Hoodi, NetworkPreset::HOODI, "143616", "0x80000911"),
-            (Network::Sepolia, NetworkPreset::SEPOLIA, "353024", "0x90000077"),
+            (Network::Hoodi, NetworkPreset::hoodi(), "143617", "0x80000910"),
+            (Network::Hoodi, NetworkPreset::hoodi(), "143616", "0x80000911"),
+            (Network::Sepolia, NetworkPreset::sepolia(), "353024", "0x90000077"),
         ] {
             let err = resolve_with_forks(
                 network,
-                &preset,
+                preset,
                 &[("GLOAS_FORK_EPOCH", epoch), ("GLOAS_FORK_VERSION", version)],
             )
             .await
@@ -3073,7 +3073,7 @@ mod tests {
         }
         resolve_with_forks(
             Network::Sepolia,
-            &NetworkPreset::SEPOLIA,
+            NetworkPreset::sepolia(),
             &[("GLOAS_FORK_EPOCH", "353024"), ("GLOAS_FORK_VERSION", "0x90000076")],
         )
         .await
@@ -3084,7 +3084,7 @@ mod tests {
     async fn mount_hoodi_node(server: &wiremock::MockServer, upgraded: bool, genesis_time: u64) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
-        let preset = NetworkPreset::HOODI;
+        let preset = NetworkPreset::hoodi();
         let mut spec = serde_json::json!({
             "SLOT_DURATION_MS": "12000",
             "SLOTS_PER_EPOCH": "32",
@@ -3131,7 +3131,7 @@ mod tests {
             beacon_nodes: servers.iter().map(|server| server.uri()).collect(),
             network: crate::config::Network::Custom,
             genesis_time: Some(genesis_time),
-            genesis_validators_root: Some(NetworkPreset::HOODI.genesis_validators_root_hex()),
+            genesis_validators_root: Some(NetworkPreset::hoodi().genesis_validators_root_hex()),
             fork_schedule,
             ..create_minimal_config()
         });
@@ -3199,7 +3199,7 @@ mod tests {
     async fn custom_network_boots_with_any_forks() {
         resolve_with_forks(
             crate::config::Network::Custom,
-            &NetworkPreset::MAINNET,
+            NetworkPreset::mainnet(),
             &[("ELECTRA_FORK_EPOCH", "0"), ("FULU_FORK_VERSION", "0x66000000")],
         )
         .await

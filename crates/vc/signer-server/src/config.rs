@@ -746,7 +746,7 @@ fn gloas_preset(
 
 /// The named networks other than mainnet.
 pub(crate) fn named_testnets() -> impl Iterator<Item = &'static eth_types::NetworkPreset> {
-    eth_types::NETWORK_PRESETS.iter().copied().filter(|preset| preset.name != DEFAULT_NETWORK)
+    eth_types::network_presets().iter().filter(|preset| preset.name != DEFAULT_NETWORK)
 }
 
 /// The named network other than mainnet whose genesis validators root is `root`.
@@ -1022,7 +1022,7 @@ index = 1
         assert!(resolved.dvt_peers.is_empty());
         assert_eq!(
             resolved.genesis_fork_version,
-            eth_types::NetworkPreset::MAINNET.genesis_fork_version
+            eth_types::NetworkPreset::mainnet().genesis_fork_version
         );
     }
 
@@ -1039,7 +1039,7 @@ index = 1
         let resolved = merge_with_cli(config, &empty_cli()).unwrap();
         assert_eq!(
             resolved.genesis_fork_version,
-            eth_types::NetworkPreset::HOLESKY.genesis_fork_version
+            eth_types::NetworkPreset::holesky().genesis_fork_version
         );
     }
 
@@ -1061,7 +1061,7 @@ index = 1
         let resolved = merge_with_cli(config, &cli).unwrap();
         assert_eq!(
             resolved.genesis_fork_version,
-            eth_types::NetworkPreset::SEPOLIA.genesis_fork_version
+            eth_types::NetworkPreset::sepolia().genesis_fork_version
         );
     }
 
@@ -1081,7 +1081,7 @@ index = 1
                 .map(|resolved| resolved.genesis_validators_root)
                 .map_err(|e| e.to_string())
         };
-        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root;
+        let hoodi = eth_types::NetworkPreset::hoodi().genesis_validators_root;
         let devnet = format!("0x{}", "ab".repeat(32));
 
         assert_eq!(resolve(None, None), Ok(None));
@@ -1171,19 +1171,19 @@ index = 1
     fn test_resolve_network_genesis_fork_version_table() {
         assert_eq!(
             resolve_network_genesis_fork_version("mainnet").unwrap(),
-            eth_types::NetworkPreset::MAINNET.genesis_fork_version
+            eth_types::NetworkPreset::mainnet().genesis_fork_version
         );
         assert_eq!(
             resolve_network_genesis_fork_version("hoodi").unwrap(),
-            eth_types::NetworkPreset::HOODI.genesis_fork_version
+            eth_types::NetworkPreset::hoodi().genesis_fork_version
         );
         assert_eq!(
             resolve_network_genesis_fork_version("holesky").unwrap(),
-            eth_types::NetworkPreset::HOLESKY.genesis_fork_version
+            eth_types::NetworkPreset::holesky().genesis_fork_version
         );
         assert_eq!(
             resolve_network_genesis_fork_version("sepolia").unwrap(),
-            eth_types::NetworkPreset::SEPOLIA.genesis_fork_version
+            eth_types::NetworkPreset::sepolia().genesis_fork_version
         );
         assert!(resolve_network_genesis_fork_version("goerli").is_err());
     }
@@ -1613,7 +1613,7 @@ tls_ca_cert = "/http/ca.pem"
         );
         assert_eq!(
             resolved.genesis_fork_version,
-            eth_types::NetworkPreset::MAINNET.genesis_fork_version,
+            eth_types::NetworkPreset::mainnet().genesis_fork_version,
             "explicit --network mainnet must beat file holesky"
         );
         assert_eq!(resolved.reload_interval_secs, DEFAULT_RELOAD_INTERVAL_SECS);
@@ -1639,7 +1639,7 @@ tls_ca_cert = "/http/ca.pem"
         assert_eq!(resolved.reload_interval_secs, 7);
         assert_eq!(
             resolved.genesis_fork_version,
-            eth_types::NetworkPreset::SEPOLIA.genesis_fork_version
+            eth_types::NetworkPreset::sepolia().genesis_fork_version
         );
     }
 
@@ -1656,7 +1656,7 @@ tls_ca_cert = "/http/ca.pem"
         assert_eq!(resolved.metrics_address, DEFAULT_METRICS_ADDRESS);
         assert_eq!(
             resolved.genesis_fork_version,
-            eth_types::NetworkPreset::MAINNET.genesis_fork_version
+            eth_types::NetworkPreset::mainnet().genesis_fork_version
         );
     }
 
@@ -1889,9 +1889,9 @@ gloas_fork_epoch = "18446744073709551615"
     #[test]
     fn test_unset_network_with_a_named_testnet_root_refuses_to_start() {
         for preset in [
-            &eth_types::NetworkPreset::HOODI,
-            &eth_types::NetworkPreset::SEPOLIA,
-            &eth_types::NetworkPreset::HOLESKY,
+            eth_types::NetworkPreset::hoodi(),
+            eth_types::NetworkPreset::sepolia(),
+            eth_types::NetworkPreset::holesky(),
         ] {
             let root = format!("0x{}", hex::encode(preset.genesis_validators_root));
             let cli = ServeArgs { genesis_validators_root: Some(root), ..cli_with_keystore("/ks") };
@@ -1905,8 +1905,10 @@ gloas_fork_epoch = "18446744073709551615"
                 "{name}: {err}"
             );
         }
-        let root =
-            format!("0x{}", hex::encode(eth_types::NetworkPreset::MAINNET.genesis_validators_root));
+        let root = format!(
+            "0x{}",
+            hex::encode(eth_types::NetworkPreset::mainnet().genesis_validators_root)
+        );
         let cli = ServeArgs { genesis_validators_root: Some(root), ..cli_with_keystore("/ks") };
         merge_with_cli(SignerConfig::default(), &cli)
             .expect("the mainnet root is the default network");
@@ -1918,7 +1920,7 @@ gloas_fork_epoch = "18446744073709551615"
     fn test_gloas_preset_of_a_custom_root_without_network_is_none() {
         use eth_types::NetworkPreset;
         let custom: eth_types::Root = [0xab; 32];
-        let mainnet = NetworkPreset::MAINNET.genesis_validators_root;
+        let mainnet = NetworkPreset::mainnet().genesis_validators_root;
         let name = |preset: Option<&NetworkPreset>| preset.map(|preset| preset.name);
         assert_eq!(name(gloas_preset(None, None)), Some("mainnet"));
         assert_eq!(name(gloas_preset(None, Some(&mainnet))), Some("mainnet"));

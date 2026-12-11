@@ -156,7 +156,7 @@ fn require_fork_info(req: &SignRequest) -> Result<([u8; 4], eth_types::Root), Ht
 
 #[cfg(test)]
 mod tests {
-    use crate::sign_plan::BUILDER_FORK_VERSION_MAINNET;
+    use crate::sign_plan::builder_fork_version_mainnet;
 
     use super::*;
     use crate::sign_plan::Slashing;
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn block_v2_uses_proposer_domain_and_block_header_root() {
         let req = block_v2(None);
-        let plan = plan_sign(&req, BUILDER_FORK_VERSION_MAINNET).expect("block plan");
+        let plan = plan_sign(&req, builder_fork_version_mainnet()).expect("block plan");
 
         let SignPayload::BlockV2 { beacon_block } = &req.payload else { panic!("block payload") };
         let domain = compute_domain(DOMAIN_BEACON_PROPOSER, CURRENT_VERSION, expected_gvr());
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn attestation_uses_attester_domain_and_carries_epochs() {
         let req = attestation();
-        let plan = plan_sign(&req, BUILDER_FORK_VERSION_MAINNET).expect("attestation plan");
+        let plan = plan_sign(&req, builder_fork_version_mainnet()).expect("attestation plan");
 
         let SignPayload::Attestation { attestation } = &req.payload else { panic!("att payload") };
         let domain = compute_domain(DOMAIN_BEACON_ATTESTER, CURRENT_VERSION, expected_gvr());
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn randao_and_aggregation_slot_are_nonslashable_with_distinct_domains() {
         let randao_plan =
-            plan_sign(&randao(true), BUILDER_FORK_VERSION_MAINNET).expect("randao plan");
+            plan_sign(&randao(true), builder_fork_version_mainnet()).expect("randao plan");
         assert_eq!(randao_plan.slashing, Slashing::NonSlashable);
         let randao_want = compute_signing_root(
             &42u64,
@@ -281,8 +281,8 @@ mod tests {
         );
         assert_eq!(randao_plan.signing_root, randao_want);
 
-        let agg_plan =
-            plan_sign(&aggregation_slot(), BUILDER_FORK_VERSION_MAINNET).expect("aggregation plan");
+        let agg_plan = plan_sign(&aggregation_slot(), builder_fork_version_mainnet())
+            .expect("aggregation plan");
         assert_eq!(agg_plan.slashing, Slashing::NonSlashable);
         let agg_want = compute_signing_root(
             &77u64,
@@ -304,17 +304,17 @@ mod tests {
     #[test]
     fn matching_signing_root_proceeds() {
         let server_root =
-            plan_sign(&block_v2(None), BUILDER_FORK_VERSION_MAINNET).unwrap().signing_root;
+            plan_sign(&block_v2(None), builder_fork_version_mainnet()).unwrap().signing_root;
         let req = block_v2(Some(&format!("0x{}", hex::encode(server_root))));
         let plan =
-            plan_sign(&req, BUILDER_FORK_VERSION_MAINNET).expect("matching signingRoot proceeds");
+            plan_sign(&req, builder_fork_version_mainnet()).expect("matching signingRoot proceeds");
         assert_eq!(plan.signing_root, server_root);
     }
 
     #[test]
     fn mismatching_signing_root_is_400_and_no_plan() {
         let bad = format!("0x{}", "ff".repeat(32));
-        let err = plan_sign(&block_v2(Some(&bad)), BUILDER_FORK_VERSION_MAINNET)
+        let err = plan_sign(&block_v2(Some(&bad)), builder_fork_version_mainnet())
             .expect_err("mismatch must 400");
         let (status, _) = err.status_and_body();
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -323,19 +323,19 @@ mod tests {
     #[test]
     fn absent_or_zero_signing_root_proceeds() {
         assert!(
-            plan_sign(&block_v2(None), BUILDER_FORK_VERSION_MAINNET).is_ok(),
+            plan_sign(&block_v2(None), builder_fork_version_mainnet()).is_ok(),
             "absent signingRoot proceeds"
         );
         let zero = format!("0x{}", "00".repeat(32));
         assert!(
-            plan_sign(&block_v2(Some(&zero)), BUILDER_FORK_VERSION_MAINNET).is_ok(),
+            plan_sign(&block_v2(Some(&zero)), builder_fork_version_mainnet()).is_ok(),
             "zero signingRoot proceeds"
         );
     }
 
     #[test]
     fn missing_fork_info_is_400() {
-        let err = plan_sign(&randao(false), BUILDER_FORK_VERSION_MAINNET)
+        let err = plan_sign(&randao(false), builder_fork_version_mainnet())
             .expect_err("missing fork_info must 400");
         let (status, _) = err.status_and_body();
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -346,15 +346,16 @@ mod tests {
     fn bad_request_bodies_are_static_and_leak_free() {
         let bad_hex = "ff".repeat(32);
         let (_, mismatch_body) =
-            plan_sign(&block_v2(Some(&format!("0x{bad_hex}"))), BUILDER_FORK_VERSION_MAINNET)
+            plan_sign(&block_v2(Some(&format!("0x{bad_hex}"))), builder_fork_version_mainnet())
                 .unwrap_err()
                 .status_and_body();
         assert_eq!(mismatch_body, "signingRoot does not match the server-computed signing root");
         assert!(!mismatch_body.contains(&bad_hex), "must not echo the supplied root");
         assert!(!mismatch_body.contains("0x"), "no hex/material in the body");
 
-        let (_, missing_body) =
-            plan_sign(&randao(false), BUILDER_FORK_VERSION_MAINNET).unwrap_err().status_and_body();
+        let (_, missing_body) = plan_sign(&randao(false), builder_fork_version_mainnet())
+            .unwrap_err()
+            .status_and_body();
         assert_eq!(missing_body, "fork_info is required for this request type");
     }
 
@@ -374,7 +375,7 @@ mod tests {
 
     #[test]
     fn gloas_block_v2_is_rejected_before_root_derivation() {
-        let err = plan_sign(&gloas_block_v2(), BUILDER_FORK_VERSION_MAINNET)
+        let err = plan_sign(&gloas_block_v2(), builder_fork_version_mainnet())
             .expect_err("D19: GLOAS BLOCK_V2 must 400");
         let (status, body) = err.status_and_body();
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -411,7 +412,7 @@ mod tests {
             fi = fork_info_json(),
             data = serde_json::to_string(&unhashable).unwrap(),
         ));
-        let err = plan_sign(&req, BUILDER_FORK_VERSION_MAINNET)
+        let err = plan_sign(&req, builder_fork_version_mainnet())
             .expect_err("D19: GLOAS AGGREGATE_AND_PROOF_V2 must 400");
         let (status, body) = err.status_and_body();
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -445,7 +446,7 @@ mod tests {
     /// L3: HTTP adapter plans the same root as the plan engine / pyspec artifact.
     #[test]
     fn payload_attestation_plan_matches_kat_gloas_payload_attestation_signing_root() {
-        let plan = plan_sign(&gloas_payload_attestation(), BUILDER_FORK_VERSION_MAINNET)
+        let plan = plan_sign(&gloas_payload_attestation(), builder_fork_version_mainnet())
             .expect("D19: GLOAS PAYLOAD_ATTESTATION is in scope");
         assert_eq!(plan.slashing, Slashing::NonSlashable);
         assert_eq!(
@@ -476,7 +477,7 @@ mod tests {
     /// L3: HTTP adapter plans the same root as the plan engine / pyspec artifact.
     #[test]
     fn proposer_preferences_plan_matches_kat_gloas_proposer_preferences_signing_root() {
-        let plan = plan_sign(&gloas_proposer_preferences(), BUILDER_FORK_VERSION_MAINNET)
+        let plan = plan_sign(&gloas_proposer_preferences(), builder_fork_version_mainnet())
             .expect("D19: GLOAS PROPOSER_PREFERENCES is in scope");
         assert_eq!(plan.slashing, Slashing::NonSlashable);
         assert_eq!(
@@ -496,7 +497,7 @@ mod tests {
     /// L3: HTTP adapter plans the same root as the plan engine / pyspec artifact.
     #[test]
     fn builder_request_auth_plan_matches_kat_gloas_builder_request_auth_signing_root() {
-        let plan = plan_sign(&gloas_builder_request_auth(), BUILDER_FORK_VERSION_MAINNET)
+        let plan = plan_sign(&gloas_builder_request_auth(), builder_fork_version_mainnet())
             .expect("BUILDER_REQUEST_AUTH is in scope");
         assert_eq!(plan.slashing, Slashing::NonSlashable);
         assert_eq!(

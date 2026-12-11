@@ -28,10 +28,10 @@ impl Network {
     /// Shared preset for named networks; `Custom` has none.
     pub fn preset(self) -> Option<&'static NetworkPreset> {
         match self {
-            Network::Mainnet => Some(&NetworkPreset::MAINNET),
-            Network::Hoodi => Some(&NetworkPreset::HOODI),
-            Network::Holesky => Some(&NetworkPreset::HOLESKY),
-            Network::Sepolia => Some(&NetworkPreset::SEPOLIA),
+            Network::Mainnet => Some(NetworkPreset::mainnet()),
+            Network::Hoodi => Some(NetworkPreset::hoodi()),
+            Network::Holesky => Some(NetworkPreset::holesky()),
+            Network::Sepolia => Some(NetworkPreset::sepolia()),
             Network::Custom => None,
         }
     }

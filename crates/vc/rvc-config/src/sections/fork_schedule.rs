@@ -176,8 +176,8 @@ mod tests {
     #[test]
     fn empty_table_takes_the_preset_gloas_pair() {
         for (preset, want) in [
-            (&NetworkPreset::HOODI, table(Some(143_616), Some("0x80000910"))),
-            (&NetworkPreset::SEPOLIA, table(Some(353_024), Some("0x90000076"))),
+            (NetworkPreset::hoodi(), table(Some(143_616), Some("0x80000910"))),
+            (NetworkPreset::sepolia(), table(Some(353_024), Some("0x90000076"))),
         ] {
             let (effective, source) =
                 ForkScheduleConfig::default().with_preset_gloas(Some(preset)).expect("preset");
@@ -196,7 +196,7 @@ mod tests {
             table(None, Some("80000910")),
         ] {
             let (effective, source) =
-                local.with_preset_gloas(Some(&NetworkPreset::HOODI)).expect("same pair");
+                local.with_preset_gloas(Some(NetworkPreset::hoodi())).expect("same pair");
             assert_eq!(effective.gloas_fork_epoch, Some(143_616), "{local:?}");
             let version = effective.gloas_fork_version.expect("version");
             assert_eq!(version.to_ascii_lowercase().trim_start_matches("0x"), "80000910");
@@ -217,7 +217,7 @@ mod tests {
             table(None, Some("0x8000091")),
         ] {
             let err = local
-                .with_preset_gloas(Some(&NetworkPreset::HOODI))
+                .with_preset_gloas(Some(NetworkPreset::hoodi()))
                 .expect_err("another pair")
                 .to_string();
             assert!(
@@ -234,7 +234,7 @@ mod tests {
     fn version_with_a_sign_is_refused() {
         let preset = NetworkPreset {
             gloas_fork: Some((600_000, [0x07, 0, 0, 0])),
-            ..NetworkPreset::MAINNET
+            ..*NetworkPreset::mainnet()
         };
         for raw in ["+7000000", "0x+7000000", "-7000000", " 7000000"] {
             let err = table(None, Some(raw)).with_preset_gloas(Some(&preset));
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn table_without_a_preset_pair_is_unchanged() {
         let local = table(Some(600_000), Some("0x07000000"));
-        for preset in [None, Some(&NetworkPreset::MAINNET), Some(&NetworkPreset::HOLESKY)] {
+        for preset in [None, Some(NetworkPreset::mainnet()), Some(NetworkPreset::holesky())] {
             let (effective, source) = local.with_preset_gloas(preset).expect("the table");
             assert_eq!(effective, local);
             assert_eq!(source, GloasPairSource::ForkSchedule);

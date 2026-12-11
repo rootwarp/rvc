@@ -39,8 +39,12 @@ use tree_hash::TreeHash;
 
 const GVR: [u8; 32] = [0xab; 32];
 const CURRENT_VERSION: [u8; 4] = [0x04, 0x00, 0x00, 0x00];
-const HOLESKY_GENESIS: [u8; 4] = eth_types::NetworkPreset::HOLESKY.genesis_fork_version;
-const MAINNET_GENESIS: [u8; 4] = eth_types::NetworkPreset::MAINNET.genesis_fork_version;
+fn holesky_genesis() -> [u8; 4] {
+    eth_types::NetworkPreset::holesky().genesis_fork_version
+}
+fn mainnet_genesis() -> [u8; 4] {
+    eth_types::NetworkPreset::mainnet().genesis_fork_version
+}
 
 // ── Local backend / fixtures ─────────────────────────────────────────────────
 
@@ -168,7 +172,7 @@ async fn http_sign(state: Web3SignerState, pubkey: &[u8; 48], body: String) -> V
 #[tokio::test]
 async fn test_builder_registration_signature_identical_across_transports() {
     // Non-mainnet: the pre-fix divergence (HTTP mainnet-hardcoded vs gRPC request).
-    let s = shared(HOLESKY_GENESIS);
+    let s = shared(holesky_genesis());
     let reg = sample_registration(s.pubkey);
 
     let grpc_resp = SignerServiceV2::sign_builder_registration(
@@ -196,7 +200,7 @@ async fn test_builder_registration_signature_identical_across_transports() {
         "gRPC and HTTP builder-registration signatures must be byte-identical on holesky"
     );
 
-    let domain = compute_domain(DOMAIN_APPLICATION_BUILDER, HOLESKY_GENESIS, [0u8; 32]);
+    let domain = compute_domain(DOMAIN_APPLICATION_BUILDER, holesky_genesis(), [0u8; 32]);
     let root = compute_signing_root(&reg, domain);
     let pk = PublicKey::from_bytes(&s.pubkey).unwrap();
     let sig = Signature::from_bytes(&grpc_resp).unwrap();
@@ -205,7 +209,7 @@ async fn test_builder_registration_signature_identical_across_transports() {
 
 #[tokio::test]
 async fn test_mainnet_builder_registration_kat_unchanged() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let reg = sample_registration(s.pubkey);
 
     let grpc_resp = SignerServiceV2::sign_builder_registration(
@@ -223,7 +227,7 @@ async fn test_mainnet_builder_registration_kat_unchanged() {
     .into_inner()
     .signature;
 
-    let domain = compute_domain(DOMAIN_APPLICATION_BUILDER, MAINNET_GENESIS, [0u8; 32]);
+    let domain = compute_domain(DOMAIN_APPLICATION_BUILDER, mainnet_genesis(), [0u8; 32]);
     let root = compute_signing_root(&reg, domain);
     let expected = s.sk.sign(&root).to_bytes().to_vec();
     assert_eq!(grpc_resp, expected, "mainnet builder KAT must stay unchanged");
@@ -239,7 +243,7 @@ async fn test_mainnet_builder_registration_kat_unchanged() {
 
 #[tokio::test]
 async fn test_attestation_signature_identical_across_transports() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let data = sample_attestation();
 
     let grpc_resp = SignerServiceV2::sign_attestation_data(
@@ -310,7 +314,7 @@ async fn test_attestation_signature_identical_across_transports() {
 
 #[tokio::test]
 async fn test_randao_signature_identical_across_transports() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let epoch: u64 = 42;
 
     let grpc_resp = SignerServiceV2::sign_randao_reveal(
@@ -386,7 +390,7 @@ fn deneb_http_fork_info() -> String {
 
 #[tokio::test]
 async fn test_block_header_signature_identical_across_transports() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let header = BeaconBlockHeader {
         slot: 3_000_000,
         proposer_index: 12_345,
@@ -444,7 +448,7 @@ async fn test_block_header_signature_identical_across_transports() {
 
 #[tokio::test]
 async fn test_aggregate_and_proof_root_rpc_matches_http() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let agg = AggregateAndProof {
         aggregator_index: 1,
         aggregate: Attestation {
@@ -483,7 +487,7 @@ async fn test_aggregate_and_proof_root_rpc_matches_http() {
 
 #[tokio::test]
 async fn test_contribution_and_proof_root_rpc_matches_http() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let cap = ContributionAndProof {
         aggregator_index: 1,
         contribution: SyncCommitteeContribution {
@@ -526,7 +530,7 @@ async fn test_contribution_and_proof_root_rpc_matches_http() {
 
 #[tokio::test]
 async fn test_payload_attestation_plan_identical_across_transports() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let data = PayloadAttestationData {
         beacon_block_root: [0x11; 32],
         slot: 1,
@@ -580,7 +584,7 @@ async fn test_payload_attestation_plan_identical_across_transports() {
 
 #[tokio::test]
 async fn test_proposer_preferences_plan_identical_across_transports() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let data = ProposerPreferences {
         dependent_root: [0x33; 32],
         proposal_slot: 32,
@@ -635,7 +639,7 @@ async fn test_proposer_preferences_plan_identical_across_transports() {
 
 #[tokio::test]
 async fn test_builder_request_auth_plan_identical_across_transports() {
-    let s = shared(MAINNET_GENESIS);
+    let s = shared(mainnet_genesis());
     let data = BuilderRequestAuth::new(hex::decode("1234567890abcdef").unwrap(), 1).unwrap();
     let object_root = data.tree_hash_root().0;
     assert_eq!(
@@ -675,6 +679,6 @@ async fn test_builder_request_auth_plan_identical_across_transports() {
     .expect("32-byte kat");
     let expected = s.sk.sign(&kat).to_bytes().to_vec();
     assert_eq!(grpc_resp, expected);
-    let domain = compute_domain(DOMAIN_BUILDER_REQUEST_AUTH, MAINNET_GENESIS, [0u8; 32]);
+    let domain = compute_domain(DOMAIN_BUILDER_REQUEST_AUTH, mainnet_genesis(), [0u8; 32]);
     assert_eq!(compute_signing_root(&object_root, domain), kat);
 }

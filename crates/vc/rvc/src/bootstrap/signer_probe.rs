@@ -919,7 +919,7 @@ mod tests {
     #[tracing_test::traced_test]
     async fn test_capability_probe_builder_request_auth_uses_configured_genesis() {
         let _lock = probe_metric_lock().await;
-        let holesky = eth_types::NetworkPreset::HOLESKY.genesis_fork_version;
+        let holesky = eth_types::NetworkPreset::holesky().genesis_fork_version;
         let mainnet = [0u8; 4];
         let auth = probe_auth_fixture();
         let (_, holesky_root) = build_builder_request_auth_request(&auth, holesky);

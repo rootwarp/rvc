@@ -100,7 +100,7 @@ impl PeerSignerServiceImpl {
             shares,
             allow_list,
             slashing_db,
-            genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: crate::sign_plan::builder_fork_version_mainnet(),
             allowed_duties: DvtAllowedDuties::default(),
         }
     }
@@ -1217,7 +1217,7 @@ mod tests {
     #[tokio::test]
     async fn partial_block_sign_rejects_a_fork_id_of_another_fork_than_current_version() {
         use eth_types::encode_beacon_block_ssz;
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root;
         let devnet = [0xab; 32];
         for (gvr, version, fork_id, signs) in [
             (mainnet, [4, 0, 0, 0], 4, true),
@@ -1940,8 +1940,8 @@ mod tests {
     async fn test_partial_sign_root_builder_request_auth_uses_configured_genesis() {
         let (pk, share) = make_share(1);
         let al = make_allow_list(vec![("unknown", 1)]);
-        let holesky = eth_types::NetworkPreset::HOLESKY.genesis_fork_version;
-        let mainnet = crate::sign_plan::BUILDER_FORK_VERSION_MAINNET;
+        let holesky = eth_types::NetworkPreset::holesky().genesis_fork_version;
+        let mainnet = crate::sign_plan::builder_fork_version_mainnet();
         assert_ne!(holesky, mainnet, "holesky genesis must differ from mainnet");
 
         let object_root = [0x44u8; 32];
@@ -2121,7 +2121,7 @@ mod tests {
                 previous_version: vec![4, 0, 0, 0],
                 current_version: vec![4, 0, 0, 0],
                 epoch: 0,
-                genesis_validators_root: eth_types::NetworkPreset::MAINNET
+                genesis_validators_root: eth_types::NetworkPreset::mainnet()
                     .genesis_validators_root
                     .to_vec(),
             });

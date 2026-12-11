@@ -35,7 +35,12 @@ fn with_blob_schedule(schedule: &str) -> String {
 proptest! {
     #[test]
     fn rejects_tampered_config(
-        network in prop_oneof![Just(Network::Sepolia), Just(Network::Hoodi)],
+        network in prop_oneof![
+            Just(Network::Mainnet),
+            Just(Network::Hoodi),
+            Just(Network::Holesky),
+            Just(Network::Sepolia),
+        ],
         position in any::<prop::sample::Index>(),
         flip in 1u8..=255,
     ) {
@@ -84,9 +89,51 @@ fn hoodi_schedule_matches_pinned_config() {
     assert_eq!(config.max_blobs_per_block_electra(), 9);
     let schedule = *config.fork_schedule();
     assert_eq!(schedule.fork_epoch(ForkName::Fulu), Some(50_688));
-    assert_eq!(schedule.fork_epoch(ForkName::Gloas), Some(132_352));
-    assert_eq!(schedule.fork_at(132_351), Some(ForkName::Fulu));
-    assert_eq!(schedule.fork_at(132_352), Some(ForkName::Gloas));
+    assert_eq!(schedule.fork_epoch(ForkName::Gloas), Some(143_616));
+    assert_eq!(schedule.fork_at(143_615), Some(ForkName::Fulu));
+    assert_eq!(schedule.fork_at(143_616), Some(ForkName::Gloas));
+}
+
+#[test]
+fn mainnet_and_holesky_leave_gloas_unscheduled() {
+    for (network, fulu, version) in [
+        (Network::Mainnet, 411_392, [0x06, 0, 0, 0]),
+        (Network::Holesky, 165_120, [0x07, 0x01, 0x70, 0x00]),
+    ] {
+        let schedule = *ChainConfig::load(network).unwrap().fork_schedule();
+        assert_eq!(schedule.fork_epoch(ForkName::Fulu), Some(fulu), "{network}");
+        assert_eq!(schedule.fork_version(ForkName::Fulu), version, "{network}");
+        assert_eq!(schedule.fork_epoch(ForkName::Gloas), None, "{network}");
+        assert_eq!(schedule.fork_version(ForkName::Gloas), [0xff; 4], "{network}");
+    }
+}
+
+/// RVC #1330 and eth-clients/hoodi `615af5e5` schedule Gloas at epoch 143616.
+#[test]
+fn hoodi_gloas_epoch_is_143616() {
+    let config = ChainConfig::load(Network::Hoodi).unwrap();
+    assert_eq!(config.fork_schedule().fork_epoch(ForkName::Gloas), Some(143_616));
+}
+
+/// A network that has not scheduled Gloas omits both keys. The load treats that as unscheduled.
+#[test]
+fn absent_gloas_keys_leave_gloas_unscheduled() {
+    let yaml = MINIMAL_CONFIG
+        .replace("GLOAS_FORK_VERSION: 0x07000001\n", "")
+        .replace("GLOAS_FORK_EPOCH: 20\n", "");
+    let schedule = *parse(&yaml).unwrap().fork_schedule();
+    assert_eq!(schedule.fork_epoch(ForkName::Gloas), None);
+    assert_eq!(schedule.fork_version(ForkName::Gloas), [0xff; 4]);
+    assert_eq!(schedule.fork_at(u64::MAX - 1), Some(ForkName::Fulu));
+}
+
+/// One Gloas key without the other is a missing key, not an unscheduled fork.
+#[test]
+fn one_gloas_key_without_the_other_is_missing() {
+    let no_epoch = MINIMAL_CONFIG.replace("GLOAS_FORK_EPOCH: 20\n", "");
+    assert_eq!(parse(&no_epoch).unwrap_err(), ConfigError::Missing("GLOAS_FORK_EPOCH"));
+    let no_version = MINIMAL_CONFIG.replace("GLOAS_FORK_VERSION: 0x07000001\n", "");
+    assert_eq!(parse(&no_version).unwrap_err(), ConfigError::Missing("GLOAS_FORK_VERSION"));
 }
 
 #[test]
@@ -241,7 +288,9 @@ fn network_names_round_trip() {
         assert_eq!(network.name().parse::<Network>(), Ok(network));
         assert_eq!(network.to_string(), network.name());
     }
-    assert!("mainnet".parse::<Network>().is_err());
+    assert!("goerli".parse::<Network>().is_err());
+    assert_eq!("mainnet".parse::<Network>(), Ok(Network::Mainnet));
+    assert_eq!("holesky".parse::<Network>(), Ok(Network::Holesky));
 }
 
 #[test]
@@ -257,8 +306,10 @@ fn large_blob_schedule_loads() {
 #[test]
 fn capella_fork_version_matches_the_pinned_configs() {
     let version = |network| ChainConfig::load(network).unwrap().capella_fork_version().unwrap();
-    assert_eq!(version(Network::Sepolia), [0x90, 0, 0, 0x72]);
+    assert_eq!(version(Network::Mainnet), [0x03, 0, 0, 0x00]);
     assert_eq!(version(Network::Hoodi), [0x40, 0, 0x09, 0x10]);
+    assert_eq!(version(Network::Holesky), [0x04, 0x01, 0x70, 0x00]);
+    assert_eq!(version(Network::Sepolia), [0x90, 0, 0, 0x72]);
     let devnet = parse(&format!("{MINIMAL_CONFIG}CAPELLA_FORK_VERSION: 0x03000001\n")).unwrap();
     assert_eq!(devnet.capella_fork_version(), Ok([0x03, 0, 0, 0x01]));
 }

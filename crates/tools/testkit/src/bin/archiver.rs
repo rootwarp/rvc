@@ -2,7 +2,7 @@
 //! one.
 //!
 //! ```text
-//! archiver capture --network sepolia|hoodi --input DIR --out DIR --host HOST
+//! archiver capture --network mainnet|hoodi|holesky|sepolia --input DIR --out DIR --host HOST
 //!                  --clock-source SOURCE --peer-count N [--topic TOPIC]...
 //!                  [--slots-per-segment N] [--max-bytes N]
 //!                  [--genesis-validators-root 0xROOT]
@@ -16,7 +16,7 @@
 //! under `OUT/<network>/`, printing each sealed segment. The topics default to those in the
 //! input. Each payload's fork digest must be the network's for the object's slot
 //! (`digest_schedule`, blob-parameter changes included), which takes the genesis validators
-//! root: the pinned one, or `--genesis-validators-root` for a network without one (Hoodi). A
+//! root: the pinned one. `--genesis-validators-root` must match that root. A
 //! refused payload is reported and skipped; an error that stops the capture, including an input
 //! file over the gossip size bound (never read past it), seals what was written, marked as
 //! stopped. Each manifest records the digest schedule over its segment's slot range, so a
@@ -42,7 +42,7 @@ use testkit::archive::{
 };
 
 const USAGE: &str = "\
-usage: archiver capture --network sepolia|hoodi --input DIR --out DIR --host HOST
+usage: archiver capture --network mainnet|hoodi|holesky|sepolia --input DIR --out DIR --host HOST
                         --clock-source SOURCE --peer-count N [--topic TOPIC]...
                         [--slots-per-segment N] [--max-bytes N]
                         [--genesis-validators-root 0xROOT]
@@ -55,7 +55,7 @@ capture reads DIR/<seq>_<fork_digest>_<topic>.ssz_snappy (decimal arrival sequen
 digits of fork digest, gossip topic name; snappy-compressed SSZ as gossip delivered it) in
 sequence order and writes OUT/<network>/<slot_start>-<slot_end>/ segments, printing each one.
 
-  --network NAME          sepolia or hoodi (the embedded config; mainnet preset)
+  --network NAME          mainnet, hoodi, holesky, or sepolia (the embedded config)
   --input DIR             the captured payloads
   --out DIR               the archive root
   --host HOST             the capture host, for the manifest
@@ -65,8 +65,8 @@ sequence order and writes OUT/<network>/<slot_start>-<slot_end>/ segments, print
   --slots-per-segment N   the segment window (default 32)
   --max-bytes N           the payload disk budget (default 10 GiB)
   --genesis-validators-root 0xROOT
-                          the network's genesis validators root, for its fork digests:
-                          required where none is pinned (hoodi), else must match the pinned one
+                          the network's genesis validators root, for its fork digests.
+                          It must match the pinned root.
 
 A payload on a fork digest other than the network's for its slot is refused; an input file
 over the gossip size bound stops the capture.
@@ -922,9 +922,10 @@ mod tests {
         ));
     }
 
-    /// A genesis validators root for the Hoodi tests. Hoodi pins none, and any root gives a
-    /// consistent digest schedule.
-    const HOODI_TEST_ROOT: [u8; 32] = [0x21; 32];
+    /// Hoodi's pinned genesis validators root.
+    fn hoodi_root() -> [u8; 32] {
+        Network::Hoodi.genesis().unwrap().genesis_validators_root
+    }
 
     fn hoodi() -> ChainConfig {
         ChainConfig::load(Network::Hoodi).unwrap()
@@ -936,9 +937,9 @@ mod tests {
         (epoch, Mainnet::start_slot_at_epoch(epoch))
     }
 
-    /// Hoodi's digest at an epoch, with [`HOODI_TEST_ROOT`].
+    /// Hoodi's digest at an epoch, with the pinned genesis validators root.
     fn hoodi_digest(epoch: consensus_types::primitives::Epoch) -> ForkDigest {
-        compute_fork_digest(&hoodi(), &HOODI_TEST_ROOT, epoch).unwrap()
+        compute_fork_digest(&hoodi(), &hoodi_root(), epoch).unwrap()
     }
 
     /// Replaces the `fork_digest` of the file at `path` in the manifest text with `to`, and
@@ -954,7 +955,7 @@ mod tests {
         format!("archive_sha256 = \"{digest}\"\n{body}")
     }
 
-    /// A Hoodi segment across the Gloas fork (epoch 132352, slot 4235264): the Gloas block and
+    /// A Hoodi segment across the Gloas fork (epoch 143616, slot 4595712): the Gloas block and
     /// column, then the last Fulu block and column late, then the next Gloas block. The late
     /// payloads join the open segment, so one manifest holds both digests. It round-trips, and
     /// `open_verified` refuses a file whose fork digest is not the one of its slot.
@@ -962,7 +963,7 @@ mod tests {
     fn two_digest_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let (gloas_epoch, gloas) = hoodi_gloas();
-        assert_eq!((gloas_epoch, gloas), (132352, 4_235_264));
+        assert_eq!((gloas_epoch, gloas), (143616, 4_595_712));
         let schedule = *hoodi().fork_schedule();
         let (pre, post) = (hoodi_digest(gloas_epoch - 1), hoodi_digest(gloas_epoch));
         assert_ne!(pre, post);
@@ -1003,7 +1004,7 @@ mod tests {
         }
         let out = tmp.path().join("archive");
         let mut a = capture_args(input.to_str().unwrap(), out.to_str().unwrap());
-        let gvr = format!("0x{}", hex::encode(HOODI_TEST_ROOT));
+        let gvr = format!("0x{}", hex::encode(hoodi_root()));
         a[2] = "hoodi";
         a.extend(["--genesis-validators-root", &gvr]);
         let (code, stdout, stderr) = run_args(&a);
@@ -1392,15 +1393,11 @@ mod tests {
             })
         );
 
-        // Hoodi has no pinned genesis: its root must be given.
-        let mut hoodi: Vec<String> = capture_args(i, o)
+        // Hoodi pins a genesis root. Omitting the flag uses it. A different root is refused.
+        let hoodi: Vec<String> = capture_args(i, o)
             .iter()
             .map(|a| if *a == "sepolia" { "hoodi" } else { a }.to_string())
             .collect();
-        let e = parse(&hoodi).unwrap_err();
-        assert!(e.contains("--genesis-validators-root is required"), "{e}");
-        let gvr = format!("0x{}", "ab".repeat(32));
-        hoodi.extend(["--genesis-validators-root".into(), gvr]);
         let Command::Capture(c) = parse(&hoodi).unwrap() else {
             panic!("capture");
         };
@@ -1415,9 +1412,16 @@ mod tests {
                 Network::Hoodi,
                 DEFAULT_SLOTS_PER_SEGMENT,
                 DEFAULT_MAX_BYTES,
-                [0xab; 32]
+                Network::Hoodi.genesis().unwrap().genesis_validators_root,
             )
         );
+        let mut wrong = hoodi;
+        wrong.extend([
+            "--genesis-validators-root".into(),
+            format!("0x{}", "ab".repeat(32)),
+        ]);
+        let err = parse(&wrong).unwrap_err();
+        assert!(err.contains("is not hoodi's pinned"), "{err}");
 
         // A given root must be the pinned one, and well-formed.
         let pinned = hex::encode(Network::Sepolia.genesis().unwrap().genesis_validators_root);

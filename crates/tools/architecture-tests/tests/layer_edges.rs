@@ -8,8 +8,9 @@
 //! none of them. Under the literal rule `crypto` can never be `Base`.
 //!
 //! `ZERO_OUT_EDGE_IF_PRESENT` still pins the true leaves. ESM-3.1a removed
-//! `rvc-eth-types`: its production edge is `consensus-types`, and both crates
-//! are `Base`, so G-5a still holds. This file does not edit that table.
+//! `rvc-eth-types`. Its production edges are `consensus-types` and
+//! `network-config` (ESM-3.2), and every crate in that set is `Base`, so G-5a
+//! still holds. This file does not edit that table.
 //!
 //! G-5a is a **necessary constraint on** `Base`, not a definition of it (A-6-8).
 //! `rvc-slashing` and `rvc-validator-store` pass G-5a today (out-edges are all

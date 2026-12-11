@@ -91,7 +91,7 @@ fn node_config(
         http_tls_cert: None,
         http_tls_key: None,
         http_tls_ca_cert: None,
-        genesis_fork_version: eth_types::NetworkPreset::MAINNET.genesis_fork_version,
+        genesis_fork_version: eth_types::NetworkPreset::mainnet().genesis_fork_version,
         genesis_validators_root: None,
         insecure: true,
         data_dir: Some(data_dir),
@@ -542,7 +542,7 @@ async fn every_signer_request_gets_a_threshold_signature() {
     );
     // The message holds the key of the test, so no fixed vector exists for it.
     // `signing_root_kat.rs` in crypto checks these two functions for this duty.
-    let genesis = eth_types::NetworkPreset::MAINNET.genesis_fork_version;
+    let genesis = eth_types::NetworkPreset::mainnet().genesis_fork_version;
     let registration = eth_types::ValidatorRegistrationV1 {
         fee_recipient: [0xab; 20],
         gas_limit: 30_000_000,

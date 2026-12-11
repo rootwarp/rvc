@@ -194,7 +194,7 @@ impl SignerServiceImpl {
             metrics: None,
             gate: None,
             client_cn_allow_list: None,
-            genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: crate::sign_plan::builder_fork_version_mainnet(),
             allowed_duties: DvtAllowedDuties::default(),
         }
     }
@@ -259,7 +259,7 @@ impl SignerServiceImpl {
             metrics: None,
             gate: Some(gate),
             client_cn_allow_list: None,
-            genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+            genesis_fork_version: crate::sign_plan::builder_fork_version_mainnet(),
             allowed_duties: DvtAllowedDuties::default(),
         }
     }
@@ -1881,7 +1881,7 @@ mod tests {
     #[tokio::test]
     async fn block_sign_rejects_a_fork_id_of_another_fork_than_current_version() {
         use eth_types::{encode_beacon_block_ssz, encode_blinded_beacon_block_ssz};
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root;
         let devnet = [0xab; 32];
         for (gvr, version, fork_id, signs) in [
             (mainnet, [4, 0, 0, 0], 4, true),
@@ -1982,7 +1982,7 @@ mod tests {
                 previous_version: vec![4, 0, 0, 0],
                 current_version: vec![4, 0, 0, 0],
                 epoch: 0,
-                genesis_validators_root: eth_types::NetworkPreset::MAINNET
+                genesis_validators_root: eth_types::NetworkPreset::mainnet()
                     .genesis_validators_root
                     .to_vec(),
             });
@@ -2146,7 +2146,7 @@ mod tests {
                         previous_version: vec![2, 0, 0, 0],
                         current_version: vec![3, 0, 0, 0],
                         epoch: 194_048,
-                        genesis_validators_root: eth_types::NetworkPreset::MAINNET
+                        genesis_validators_root: eth_types::NetworkPreset::mainnet()
                             .genesis_validators_root
                             .to_vec(),
                     }),

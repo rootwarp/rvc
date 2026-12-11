@@ -552,11 +552,11 @@ mod tests {
     }
 
     fn clock_before_mainnet_capella() -> anyhow::Result<u64> {
-        Ok(eth_types::NetworkPreset::MAINNET.genesis_time + MAINNET_CAPELLA_EPOCH * 384 - 1)
+        Ok(eth_types::NetworkPreset::mainnet().genesis_time + MAINNET_CAPELLA_EPOCH * 384 - 1)
     }
 
     fn clock_after_mainnet_capella() -> anyhow::Result<u64> {
-        Ok(eth_types::NetworkPreset::MAINNET.genesis_time + MAINNET_CAPELLA_EPOCH * 384)
+        Ok(eth_types::NetworkPreset::mainnet().genesis_time + MAINNET_CAPELLA_EPOCH * 384)
     }
 
     fn clock_at_epoch_ten() -> anyhow::Result<u64> {
@@ -683,8 +683,8 @@ mod tests {
         assert_eq!(built.signed_exit.message.epoch, FUTURE_ELECTRA_EPOCH);
         assert_eq!(built.signed_exit.message.validator_index, 42);
 
-        let gvr = eth_types::NetworkPreset::MAINNET.genesis_validators_root;
-        let capella = eth_types::NetworkPreset::MAINNET.capella_fork_version;
+        let gvr = eth_types::NetworkPreset::mainnet().genesis_validators_root;
+        let capella = eth_types::NetworkPreset::mainnet().capella_fork_version;
         let exit = &built.signed_exit.message;
         let capella_root = crypto::compute_signing_root(
             exit,
@@ -800,8 +800,8 @@ mod tests {
     #[tokio::test]
     async fn build_signed_exit_rejects_a_bn_gvr_mismatch() {
         let fixture = exit_fixture();
-        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root_hex();
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex();
+        let hoodi = eth_types::NetworkPreset::hoodi().genesis_validators_root_hex();
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root_hex();
         let bn =
             super::mock_bn::MockBn::builder().with_genesis_validators_root(&hoodi).start().await;
         bn.mount_validator(&fixture.pubkey_hex, "42").await;
@@ -841,8 +841,8 @@ mod tests {
     #[tokio::test]
     async fn prepare_exit_gvr_mismatch_writes_no_file() {
         let fixture = exit_fixture();
-        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root_hex();
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex();
+        let hoodi = eth_types::NetworkPreset::hoodi().genesis_validators_root_hex();
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root_hex();
         let bn =
             super::mock_bn::MockBn::builder().with_genesis_validators_root(&hoodi).start().await;
         bn.mount_validator(&fixture.pubkey_hex, "42").await;
@@ -905,8 +905,8 @@ mod tests {
         assert_exit_domain(
             &built,
             &fixture.pubkey,
-            eth_types::NetworkPreset::MAINNET.capella_fork_version,
-            eth_types::NetworkPreset::MAINNET.genesis_validators_root,
+            eth_types::NetworkPreset::mainnet().capella_fork_version,
+            eth_types::NetworkPreset::mainnet().genesis_validators_root,
         );
     }
 
@@ -1062,15 +1062,15 @@ mod tests {
         assert_exit_domain(
             &built,
             &fixture.pubkey,
-            eth_types::NetworkPreset::MAINNET.capella_fork_version,
-            eth_types::NetworkPreset::MAINNET.genesis_validators_root,
+            eth_types::NetworkPreset::mainnet().capella_fork_version,
+            eth_types::NetworkPreset::mainnet().genesis_validators_root,
         );
     }
 
     #[tokio::test]
     async fn build_signed_exit_checks_the_root_before_the_confirm_gate() {
-        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root_hex();
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex();
+        let hoodi = eth_types::NetworkPreset::hoodi().genesis_validators_root_hex();
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root_hex();
         let bn =
             super::mock_bn::MockBn::builder().with_genesis_validators_root(&hoodi).start().await;
         let pubkey = format!("0x{}", "ab".repeat(48));
@@ -1143,7 +1143,7 @@ mod tests {
         assert_exit_domain(
             &built,
             &fixture.pubkey,
-            eth_types::NetworkPreset::MAINNET.capella_fork_version,
+            eth_types::NetworkPreset::mainnet().capella_fork_version,
             root,
         );
     }
@@ -1151,7 +1151,7 @@ mod tests {
     #[tokio::test]
     async fn build_signed_exit_compares_roots_case_insensitively() {
         let fixture = exit_fixture();
-        let root = eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex();
+        let root = eth_types::NetworkPreset::mainnet().genesis_validators_root_hex();
         let bn = super::mock_bn::MockBn::builder()
             .with_genesis_validators_root(root.to_ascii_uppercase())
             .start()
@@ -1170,8 +1170,8 @@ mod tests {
         assert_exit_domain(
             &built,
             &fixture.pubkey,
-            eth_types::NetworkPreset::MAINNET.capella_fork_version,
-            eth_types::NetworkPreset::MAINNET.genesis_validators_root,
+            eth_types::NetworkPreset::mainnet().capella_fork_version,
+            eth_types::NetworkPreset::mainnet().genesis_validators_root,
         );
     }
 
@@ -1197,7 +1197,7 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("0xnot-hex"), "{text}");
         assert!(
-            text.contains(&eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex()),
+            text.contains(&eth_types::NetworkPreset::mainnet().genesis_validators_root_hex()),
             "{text}"
         );
     }
@@ -1250,7 +1250,7 @@ mod tests {
             &built.signed_exit.message,
             crypto::compute_domain(
                 eth_types::DOMAIN_VOLUNTARY_EXIT,
-                eth_types::NetworkPreset::MAINNET.capella_fork_version,
+                eth_types::NetworkPreset::mainnet().capella_fork_version,
                 root,
             ),
         );
@@ -1264,10 +1264,10 @@ mod tests {
     #[tokio::test]
     async fn build_signed_exit_hoodi_root_override_without_network_checks_mainnet_capella() {
         let fixture = exit_fixture();
-        let hoodi = eth_types::NetworkPreset::HOODI;
+        let hoodi = eth_types::NetworkPreset::hoodi();
         let hoodi_root = hoodi.genesis_validators_root_hex();
         let hoodi_capella = hoodi.capella_fork_version_hex();
-        let mainnet_capella = eth_types::NetworkPreset::MAINNET.capella_fork_version_hex();
+        let mainnet_capella = eth_types::NetworkPreset::mainnet().capella_fork_version_hex();
         let bn = super::mock_bn::MockBn::builder()
             .with_genesis_validators_root(&hoodi_root)
             .with_spec_value("CAPELLA_FORK_VERSION", &hoodi_capella)
@@ -1325,8 +1325,8 @@ mod tests {
     #[tokio::test]
     async fn exit_preflight_errors_are_typed() {
         let fixture = exit_fixture();
-        let hoodi = eth_types::NetworkPreset::HOODI.genesis_validators_root_hex();
-        let mainnet = eth_types::NetworkPreset::MAINNET.genesis_validators_root_hex();
+        let hoodi = eth_types::NetworkPreset::hoodi().genesis_validators_root_hex();
+        let mainnet = eth_types::NetworkPreset::mainnet().genesis_validators_root_hex();
         let bn =
             super::mock_bn::MockBn::builder().with_genesis_validators_root(&hoodi).start().await;
         bn.mount_validator(&fixture.pubkey_hex, "42").await;

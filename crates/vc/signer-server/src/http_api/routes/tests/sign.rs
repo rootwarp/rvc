@@ -538,7 +538,7 @@ async fn proposer_preferences_http_writes_no_slashing_row() {
         audit: crate::http_api::AuditCfg::default(),
         metrics: Arc::new(crate::metrics::SignerMetrics::new()),
         client_cn_allow_list: None,
-        genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+        genesis_fork_version: crate::sign_plan::builder_fork_version_mainnet(),
     };
     let pk_hex = hex::encode(pk_bytes);
     let before_blocks = db.get_blocks(&pk_hex).expect("query blocks").len();
@@ -575,7 +575,7 @@ async fn builder_request_auth_http_writes_no_slashing_row() {
         audit: crate::http_api::AuditCfg::default(),
         metrics: Arc::new(crate::metrics::SignerMetrics::new()),
         client_cn_allow_list: None,
-        genesis_fork_version: crate::sign_plan::BUILDER_FORK_VERSION_MAINNET,
+        genesis_fork_version: crate::sign_plan::builder_fork_version_mainnet(),
     };
     let pk_hex = hex::encode(pk_bytes);
     let before_blocks = db.get_blocks(&pk_hex).expect("query blocks").len();

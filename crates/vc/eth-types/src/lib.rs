@@ -97,7 +97,7 @@ pub use duties::{ProposerDuty, SignedVoluntaryExit, VoluntaryExit};
 #[cfg(feature = "test-fixtures")]
 pub use fixtures::*;
 pub use fork::{ForkName, ForkSchedule, ParseForkNameError, UnknownForkIdError};
-pub use networks::{from_name as network_from_name, NetworkPreset, ALL as NETWORK_PRESETS};
+pub use networks::{all as network_presets, from_name as network_from_name, NetworkPreset};
 pub use payload_attestation::{PayloadAttestationData, PayloadAttestationMessage};
 pub use proposer_preferences::{ProposerPreferences, SignedProposerPreferences};
 pub use ssz_helpers::{

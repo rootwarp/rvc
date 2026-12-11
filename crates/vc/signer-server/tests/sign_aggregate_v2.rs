@@ -315,7 +315,9 @@ fn mainnet_fork_info(version: u8) -> sv2::ForkInfo {
         previous_version: vec![version - 1, 0, 0, 0],
         current_version: vec![version, 0, 0, 0],
         epoch: 0,
-        genesis_validators_root: eth_types::NetworkPreset::MAINNET.genesis_validators_root.to_vec(),
+        genesis_validators_root: eth_types::NetworkPreset::mainnet()
+            .genesis_validators_root
+            .to_vec(),
     }
 }
 

@@ -65,7 +65,7 @@ impl std::ops::Deref for TempDbPath {
 /// Build a `SignerServiceImpl` backed by an in-memory key manager and an
 /// on-disk slashing DB. The returned [`TempDbPath`] keeps the directory alive.
 pub fn make_service_with_db() -> (SignerServiceImpl, TempDbPath) {
-    make_service_with_genesis(eth_types::NetworkPreset::MAINNET.genesis_fork_version)
+    make_service_with_genesis(eth_types::NetworkPreset::mainnet().genesis_fork_version)
 }
 
 /// Like [`make_service_with_db`] but with an explicit network genesis fork version

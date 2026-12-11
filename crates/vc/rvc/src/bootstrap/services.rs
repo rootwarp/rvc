@@ -764,7 +764,7 @@ mod tests {
     /// A Sepolia beacon node: the preset forks, and the Sepolia Gloas pair
     /// when `upgraded`. The head is at Fulu, or at Gloas when `upgraded`.
     async fn mock_sepolia_bn(upgraded: bool) -> MockServer {
-        let preset = eth_types::NetworkPreset::SEPOLIA;
+        let preset = eth_types::NetworkPreset::sepolia();
         let mut data = serde_json::json!({
             "GENESIS_FORK_VERSION": preset.genesis_fork_version_hex(),
             "SECONDS_PER_SLOT": "12",

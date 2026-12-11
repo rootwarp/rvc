@@ -397,14 +397,14 @@ fn architecture_no_cycles() {
     // ------------------------------------------------------------------
     // 6. Zero-out-edge crates (skipped when the crate is not in the workspace)
     // ------------------------------------------------------------------
-    // ESM-3.1a: `rvc-eth-types` left this list. Its only production workspace
-    // edge is `consensus-types` (both Base, so G-5a still holds).
+    // ESM-3.1a: `rvc-eth-types` left this list. ESM-3.2 (#1377) adds
+    // `network-config`. Both edges are Base, so G-5a still holds.
     let eth_deps = edges.get("rvc-eth-types").expect("rvc-eth-types is a workspace package");
     let eth_set: HashSet<&str> = eth_deps.iter().map(String::as_str).collect();
     assert_eq!(
         eth_set,
-        HashSet::from(["consensus-types"]),
-        "rvc-eth-types production out-edges must be exactly consensus-types, got {eth_deps:?}"
+        HashSet::from(["consensus-types", "network-config"]),
+        "rvc-eth-types production out-edges must be consensus-types and network-config, got {eth_deps:?}"
     );
     let all_package_names: HashSet<&str> =
         packages.iter().filter_map(|p| p["name"].as_str()).collect();

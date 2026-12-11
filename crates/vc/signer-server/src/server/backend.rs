@@ -264,7 +264,7 @@ mod tests {
             http_tls_cert: None,
             http_tls_key: None,
             http_tls_ca_cert: None,
-            genesis_fork_version: eth_types::NetworkPreset::MAINNET.genesis_fork_version,
+            genesis_fork_version: eth_types::NetworkPreset::mainnet().genesis_fork_version,
             genesis_validators_root: None,
             insecure: true,
             data_dir: Some(data_dir),

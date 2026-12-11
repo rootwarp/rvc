@@ -912,7 +912,7 @@ builder_boost_factor = 80
 
     // RF3-04: mainnet GVR hex literals below are test-side KAT anchors — an
     // independent check that NetworkPreset delegation did not change the value.
-    // Production source of truth is eth_types::NetworkPreset::MAINNET.
+    // Production source of truth is eth_types::NetworkPreset::mainnet().
 
     #[tokio::test]
     async fn test_validate_genesis_root_matching() {
@@ -1369,7 +1369,7 @@ builder_boost_factor = 80
     /// (eth-clients/hoodi `metadata/config.yaml`).
     #[test]
     fn test_gloas_hoodi_pair_before_the_beacon_nodes_upgrade() {
-        let preset = eth_types::NetworkPreset::HOODI;
+        let preset = eth_types::NetworkPreset::hoodi();
         let mut spec = HashMap::new();
         spec.insert("GENESIS_FORK_VERSION".to_string(), json!(preset.genesis_fork_version_hex()));
         // Each fork after Phase0 has an epoch key and a version key.

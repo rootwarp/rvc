@@ -22,9 +22,9 @@ use eth_types::{
     decode_blinded_beacon_block_ssz as eth_decode_blinded_beacon_block_ssz,
     decode_electra_attestation_ssz as eth_decode_electra_attestation_ssz,
     decode_sync_committee_contribution_ssz as eth_decode_sync_committee_contribution_ssz,
-    Attestation, AttestationData, BeaconBlock, BeaconBlockHeader, BlindedBeaconBlock,
-    BodyForkLayout, Checkpoint, ElectraAttestation, ForkName, ProposerPreferences, SszDecodeError,
-    SyncCommitteeContribution, NETWORK_PRESETS,
+    network_presets, Attestation, AttestationData, BeaconBlock, BeaconBlockHeader,
+    BlindedBeaconBlock, BodyForkLayout, Checkpoint, ElectraAttestation, ForkName,
+    ProposerPreferences, SszDecodeError, SyncCommitteeContribution,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -138,7 +138,7 @@ pub fn decode_block_fork_info(
     fork_id: u32,
 ) -> Result<([u8; 4], [u8; 32]), Status> {
     let (current_version, gvr) = decode_fork_info(fork_info)?;
-    let fork = NETWORK_PRESETS
+    let fork = network_presets()
         .iter()
         .find(|network| network.genesis_validators_root == gvr)
         .and_then(|network| network.forks().into_iter().find(|fork| fork.2 == current_version));

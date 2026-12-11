@@ -5,7 +5,7 @@
 //! changing fork epochs or blob limits.
 
 use crate::flat_yaml::{self, Record, Value};
-use crate::fork_schedule::{Epoch, ForkSchedule, ScheduledFork, Version};
+use crate::fork_schedule::{Epoch, ForkSchedule, ScheduledFork, Version, FAR_FUTURE_EPOCH};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,10 +18,14 @@ pub const MAX_BLOB_COMMITMENTS_PER_BLOCK: u64 = 4096;
 /// A network with an embedded config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Network {
-    /// Sepolia testnet.
-    Sepolia,
+    /// Ethereum mainnet.
+    Mainnet,
     /// Hoodi testnet.
     Hoodi,
+    /// Holesky testnet.
+    Holesky,
+    /// Sepolia testnet.
+    Sepolia,
 }
 
 /// Where an embedded config came from and the digest it must hash to.
@@ -38,39 +42,56 @@ pub struct PinnedSource {
 }
 
 impl Network {
-    /// Every network with an embedded config.
-    pub const ALL: [Network; 2] = [Network::Sepolia, Network::Hoodi];
+    /// Every network with an embedded config, in the same order as the validator-client presets.
+    pub const ALL: [Network; 4] =
+        [Network::Mainnet, Network::Hoodi, Network::Holesky, Network::Sepolia];
 
     /// The `CONFIG_NAME` of the network.
     pub const fn name(self) -> &'static str {
         match self {
-            Network::Sepolia => "sepolia",
+            Network::Mainnet => "mainnet",
             Network::Hoodi => "hoodi",
+            Network::Holesky => "holesky",
+            Network::Sepolia => "sepolia",
         }
     }
 
     /// The embedded `config.yaml` bytes.
     pub const fn embedded_config(self) -> &'static [u8] {
         match self {
-            Network::Sepolia => include_bytes!("../networks/sepolia/config.yaml"),
+            Network::Mainnet => include_bytes!("../networks/mainnet/config.yaml"),
             Network::Hoodi => include_bytes!("../networks/hoodi/config.yaml"),
+            Network::Holesky => include_bytes!("../networks/holesky/config.yaml"),
+            Network::Sepolia => include_bytes!("../networks/sepolia/config.yaml"),
         }
     }
 
     /// The pinned origin and digest of [`Self::embedded_config`].
     pub const fn pinned(self) -> PinnedSource {
         match self {
+            Network::Mainnet => PinnedSource {
+                repo: "eth-clients/mainnet",
+                commit: "980aee8893a2291d473c38f63797d5bc370fa381",
+                path: "metadata/config.yaml",
+                sha256: hex32("ceedf8aab73068b2bae8f1478886ddc48e45a009a3965bf1221d4a58a3c70aee"),
+            },
+            Network::Hoodi => PinnedSource {
+                repo: "eth-clients/hoodi",
+                commit: "615af5e5c734f1515f1ee1b9f935220bb2601b50",
+                path: "metadata/config.yaml",
+                sha256: hex32("52389a6a951e8d3ecb6375f6e2c0b2af7d1cd7e359d30e6b64ca52b4de5ca84e"),
+            },
+            Network::Holesky => PinnedSource {
+                repo: "eth-clients/holesky",
+                commit: "8aec65f11f0c986d6b76b2eb902420635eb9b815",
+                path: "metadata/config.yaml",
+                sha256: hex32("560b5ce92581bec028b7601a6723b00f1f3aa56b4162e8605f9de8839ba59e65"),
+            },
             Network::Sepolia => PinnedSource {
                 repo: "eth-clients/sepolia",
                 commit: "ddd2eb069df914017a3a40672dfb56e7e895e129",
                 path: "metadata/config.yaml",
                 sha256: hex32("53dbfc53e5039b6937851dbb53709a80532e0aa22450067d0d87bad544251458"),
-            },
-            Network::Hoodi => PinnedSource {
-                repo: "eth-clients/hoodi",
-                commit: "ef8998901c1350f41a0bcc0a2a8d4baad973abcf",
-                path: "metadata/config.yaml",
-                sha256: hex32("6bb49140d29d33489f6813cf95896a75d8cdd5f9f28ab5c1d9570966ced6bc8c"),
             },
         }
     }
@@ -89,22 +110,38 @@ pub struct Genesis {
 }
 
 impl Network {
-    /// The pinned genesis, or `None` where none is pinned yet (Hoodi).
+    /// The pinned genesis of every named network.
     ///
-    /// **Unverified constants.** The Sepolia values are written from memory, not taken from a
-    /// pinned file: `genesis_time` 1655733600 (2022-06-20 14:00:00 UTC, which is
-    /// `MIN_GENESIS_TIME + GENESIS_DELAY` of the pinned config) and the genesis validators root
-    /// below. `m2a-session` checks both against the reference node's `/eth/v1/beacon/genesis`
-    /// before it sends a Status, and refuses to go on if either differs.
+    /// Neither field is in `config.yaml`. Sepolia, Hoodi and Holesky started at
+    /// `MIN_GENESIS_TIME + GENESIS_DELAY`. Mainnet's beacon genesis is 1606824023, which is
+    /// inside that window and is not the sum. The validators roots are the genesis-state roots
+    /// published with those networks.
     pub const fn genesis(self) -> Option<Genesis> {
         match self {
+            Network::Mainnet => Some(Genesis {
+                genesis_time: 1_606_824_023,
+                genesis_validators_root: hex32(
+                    "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+                ),
+            }),
+            Network::Hoodi => Some(Genesis {
+                genesis_time: 1_742_213_400,
+                genesis_validators_root: hex32(
+                    "212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
+                ),
+            }),
+            Network::Holesky => Some(Genesis {
+                genesis_time: 1_695_902_400,
+                genesis_validators_root: hex32(
+                    "9143aa7c615a7f7115e2b6aac319c03529df8242ae705fba9df39b79c59fa8b1",
+                ),
+            }),
             Network::Sepolia => Some(Genesis {
                 genesis_time: 1_655_733_600,
                 genesis_validators_root: hex32(
                     "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078",
                 ),
             }),
-            Network::Hoodi => None,
         }
     }
 }
@@ -252,10 +289,7 @@ impl ChainConfig {
             version: r.version("FULU_FORK_VERSION")?,
             epoch: r.uint("FULU_FORK_EPOCH")?,
         };
-        let gloas = ScheduledFork {
-            version: r.version("GLOAS_FORK_VERSION")?,
-            epoch: r.uint("GLOAS_FORK_EPOCH")?,
-        };
+        let gloas = scheduled_gloas(&r)?;
         let fork_schedule = ForkSchedule::new(fulu, gloas).map_err(|e| ConfigError::Invalid {
             key: "GLOAS_FORK_EPOCH",
             value: gloas.epoch.to_string(),
@@ -348,6 +382,34 @@ impl ChainConfig {
         self.scalars.get(key).map(String::as_str)
     }
 
+    /// A required uint64 scalar.
+    pub fn required_uint(&self, key: &'static str) -> Result<u64, ConfigError> {
+        let text = self.get(key).ok_or(ConfigError::Missing(key))?;
+        text.parse().map_err(|_| invalid(key, text, "expected a uint64"))
+    }
+
+    /// A required `0x` fork version.
+    pub fn required_version(&self, key: &'static str) -> Result<Version, ConfigError> {
+        let text = self.get(key).ok_or(ConfigError::Missing(key))?;
+        parse_version(text).ok_or_else(|| invalid(key, text, "expected 0x and 8 hex digits"))
+    }
+
+    /// `None` when `key` is absent.
+    pub fn optional_uint(&self, key: &'static str) -> Result<Option<u64>, ConfigError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(_) => self.required_uint(key).map(Some),
+        }
+    }
+
+    /// `None` when `key` is absent.
+    pub fn optional_version(&self, key: &'static str) -> Result<Option<Version>, ConfigError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(_) => self.required_version(key).map(Some),
+        }
+    }
+
     /// Every scalar key and its value as written (without quotes), sorted by key.
     pub fn scalars(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         self.scalars.iter().map(|(k, v)| (k.as_str(), v.as_str()))
@@ -420,6 +482,14 @@ impl Reader<'_> {
     }
 
     /// `None` if the key is absent.
+    fn optional_uint(&self, key: &'static str) -> Result<Option<u64>, ConfigError> {
+        match self.0.get(key) {
+            None => Ok(None),
+            Some(_) => self.uint(key).map(Some),
+        }
+    }
+
+    /// `None` if the key is absent.
     fn optional_version(&self, key: &'static str) -> Result<Option<Version>, ConfigError> {
         match self.0.get(key) {
             None => Ok(None),
@@ -434,6 +504,18 @@ impl Reader<'_> {
             Some(Value::Scalar(s)) => Err(invalid(key, s, "expected a list")),
             None => Ok(&[]),
         }
+    }
+}
+
+/// Both Gloas keys absent means the fork is not scheduled. One key without the other is missing.
+fn scheduled_gloas(r: &Reader<'_>) -> Result<ScheduledFork, ConfigError> {
+    let epoch = r.optional_uint("GLOAS_FORK_EPOCH")?;
+    let version = r.optional_version("GLOAS_FORK_VERSION")?;
+    match (epoch, version) {
+        (None, None) => Ok(ScheduledFork { epoch: FAR_FUTURE_EPOCH, version: [0xff; 4] }),
+        (Some(epoch), Some(version)) => Ok(ScheduledFork { epoch, version }),
+        (None, Some(_)) => Err(ConfigError::Missing("GLOAS_FORK_EPOCH")),
+        (Some(_), None) => Err(ConfigError::Missing("GLOAS_FORK_VERSION")),
     }
 }
 
@@ -515,14 +597,32 @@ mod tests {
     }
 
     #[test]
-    fn sepolia_genesis_time_is_min_genesis_time_plus_delay() {
-        // A consistency check of the unverified constant, not a proof: Sepolia started exactly
-        // GENESIS_DELAY after MIN_GENESIS_TIME. The root is checked live (m2a-session).
-        let config = ChainConfig::load(Network::Sepolia).unwrap();
-        let field = |k| config.get(k).unwrap().parse::<u64>().unwrap();
-        let genesis = Network::Sepolia.genesis().unwrap();
-        assert_eq!(genesis.genesis_time, field("MIN_GENESIS_TIME") + field("GENESIS_DELAY"));
-        assert_eq!(Network::Hoodi.genesis(), None);
+    fn genesis_time_follows_the_pinned_config() {
+        for network in [Network::Sepolia, Network::Hoodi, Network::Holesky] {
+            let config = ChainConfig::load(network).unwrap();
+            let field = |k: &str| config.get(k).unwrap().parse::<u64>().unwrap();
+            let genesis = network.genesis().unwrap();
+            assert_eq!(
+                genesis.genesis_time,
+                field("MIN_GENESIS_TIME") + field("GENESIS_DELAY"),
+                "{network}"
+            );
+        }
+        // Mainnet's beacon genesis is 23 seconds after MIN_GENESIS_TIME, inside GENESIS_DELAY.
+        let config = ChainConfig::load(Network::Mainnet).unwrap();
+        let field = |k: &str| config.get(k).unwrap().parse::<u64>().unwrap();
+        let min = field("MIN_GENESIS_TIME");
+        let delay = field("GENESIS_DELAY");
+        let time = Network::Mainnet.genesis().unwrap().genesis_time;
+        assert_eq!(time, 1_606_824_023);
+        assert!(time > min && time < min + delay, "{time} not in ({min}, {})", min + delay);
+    }
+
+    #[test]
+    fn every_named_network_pins_genesis() {
+        for network in Network::ALL {
+            assert!(network.genesis().is_some(), "{network}");
+        }
     }
 
     #[test]

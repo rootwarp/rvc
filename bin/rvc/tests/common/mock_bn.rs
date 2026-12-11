@@ -62,7 +62,7 @@ impl Default for MockBnBuilder {
     fn default() -> Self {
         Self {
             genesis_validators_root: MAINNET_GVR.to_string(),
-            genesis_time: NetworkPreset::MAINNET.genesis_time,
+            genesis_time: NetworkPreset::mainnet().genesis_time,
             head_fork: ForkName::Electra,
             head_fork_version_override: None,
             slot_duration_ms: None,

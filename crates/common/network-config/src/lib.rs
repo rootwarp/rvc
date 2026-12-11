@@ -6,7 +6,7 @@
 //! - [`ChainConfig::get_blob_parameters`]: the EIP-7892 blob schedule lookup.
 //! - [`digest`]: `compute_fork_digest` with the Fulu blob-parameter rule, and the wall-clock
 //!   epoch.
-//! - [`Network::genesis`]: the pinned genesis time and validators root.
+//! - [`Network::genesis`]: the pinned genesis time and validators root of every named network.
 //! - [`network_dir`]: a devnet's `config.yaml` and `genesis.ssz`, read from one directory.
 //! - [`window`]: the block serve window, `compute_min_epochs_for_block_requests` before and from
 //!   Gloas.

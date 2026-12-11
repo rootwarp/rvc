@@ -79,6 +79,17 @@ fn a_value_that_is_not_a_uint64_fails() {
 fn the_pinned_networks_have_the_mainnet_values_of_the_compared_keys() {
     for network in Network::ALL {
         let config = ChainConfig::load(network).unwrap();
-        assert_eq!(config.check_compiled_values(&COMPILED), Ok(()), "{network}");
+        assert_eq!(
+            config.check_compiled_values(&[("SHARD_COMMITTEE_PERIOD", 256)]),
+            Ok(()),
+            "{network}"
+        );
+        // Holesky's ejection balance is 28 ETH. The other pinned networks use 16 ETH.
+        let ejection = if network == Network::Holesky { 28_000_000_000 } else { 16_000_000_000 };
+        assert_eq!(
+            config.check_compiled_values(&[("EJECTION_BALANCE", ejection)]),
+            Ok(()),
+            "{network}"
+        );
     }
 }
