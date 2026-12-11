@@ -10,94 +10,20 @@ permissions:
   contents: read
 
 jobs:
-  # Nightly mainnet spec-vectors (#240 / 3.10b).
-  #
-  # Schedule: 05:00 UTC daily (`cron: "0 5 * * *"`). `schedule` runs only on
-  # the default branch and has no PR check; `workflow_dispatch` is the
-  # pre-merge proof.
-  # Archive: consensus-specs v1.7.0-beta.2 mainnet.tar.gz is 910914643 bytes
-  # (~869 MiB). Expected runtime ~15–40 min cold (download + extract dominate);
-  # timeout-minutes is 120.
-  # Cache/steps: reuse 3.10a — archives-only (no restore-keys), always
-  # re-extract from digest-checked tarballs. Same lock-hash key as the PR job
-  # (a prior minimal save of that key omits mainnet.tar.gz; nightly then
-  # re-downloads ~869 MiB, which timeout-minutes covers).
-  # Failures surface as a red run on the Actions tab for this workflow
-  # (Actions → Spec vectors (nightly)); GitHub also emails users who have
-  # Actions failure notifications. Nothing is posted to a PR.
-  spec-vectors-mainnet:
-    name: Spec Vectors (mainnet)
-    runs-on: ubuntu-latest
+  # One archive cache for spec-tests and rvc-spec-vectors.
+  # PRESETS is general, minimal, and mainnet. Optional sets stay off.
+  # The cache key ends in mainnet, so a pull-request save of general+minimal
+  # is not restored here. Archives only: no restore-keys, and the tree is
+  # always re-extracted from the digest-checked archive.
+  # mainnet.tar.gz is 967886924 bytes. timeout-minutes is 120.
+  spec-vectors:
+    name: Spec vectors (mainnet)
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       RVC_SPEC_VECTORS_REQUIRED: "1"
+      PRESETS: general minimal mainnet
       PRESET: mainnet
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-spec-vectors-deps-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-spec-vectors-deps-
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: nextest
-
-      # Archives only: the pin is the tarball digest, not a restored tests/ tree.
-      # No restore-keys: a lock change must miss, not restore a stale archive.
-      - name: Cache spec-vector archives
-        id: spec-vector-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: crates/vc/rvc-spec-vectors/vectors/**/*.tar.gz
-          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/vc/rvc-spec-vectors/vectors.lock') }}
-
-      - name: Report spec-vector cache
-        env:
-          CACHE_HIT: ${{ steps.spec-vector-cache.outputs.cache-hit }}
-        run: echo "spec-vector cache-hit=${CACHE_HIT}"
-
-      - name: Fetch spec vectors
-        run: make spec-vectors
-
-      # Pyspec branch: pin CPython ≥ 3.12 (lock records 3.13.7) and re-run
-      # 3.4b's recipe. PR jobs only sha256-verify; this is the reproduction.
-      - name: Install Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.7"
-
-      - name: Regen pyspec artifact
-        run: make spec-vectors-regen
-
-      - name: Verify generated vector digest
-        run: make spec-vectors-verify
-
-      - name: Run spec-vector suites
-        run: cargo nextest run -p rvc-spec-vectors --locked --final-status-level pass
-
-  # eth-swarm spec-tests, with mainnet added to the pull-request set.
-  # fetch-vectors.sh reads PRESETS and writes target/spec-vectors.
-  # tests/vectors.rs reads SPEC_SETS. This cache key is not the
-  # rvc-spec-vectors archive key. Merging the two runners is ESM-3.4.
-  spec-tests-mainnet:
-    name: Spec tests (mainnet)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
     steps:
       - name: Free disk space for the mainnet archive
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h .
@@ -114,16 +40,46 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: bn-spec-tests-nightly
+          shared-key: spec-vectors-nightly
           cache-all-crates: "false"
 
-      - name: Fetch and verify spec vectors
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+
+      - name: Cache spec-vector archives
+        id: spec-vector-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/spec-vectors/**/*.tar.gz
+            target/spec-vectors/**/*.zip
+          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('testing/vectors.manifest.toml') }}-mainnet
+
+      - name: Report spec-vector cache
         env:
-          PRESETS: general minimal mainnet
-        run: bash testing/fetch-vectors.sh
+          CACHE_HIT: ${{ steps.spec-vector-cache.outputs.cache-hit }}
+        run: echo "spec-vector cache-hit=${CACHE_HIT}"
+
+      - name: Fetch spec vectors
+        run: make spec-vectors
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.7"
+
+      - name: Regen pyspec artifact
+        run: make spec-vectors-regen
+
+      - name: Verify generated vector digest
+        run: make spec-vectors-verify
 
       - name: Run spec-tests vectors
         env:
-          RVC_SPEC_VECTORS_REQUIRED: "1"
           SPEC_SETS: ssz-specs general minimal mainnet
         run: cargo test -p spec-tests --release --locked --test vectors
+
+      - name: Run rvc-spec-vectors
+        run: cargo nextest run -p rvc-spec-vectors --locked --final-status-level pass

@@ -2,7 +2,7 @@
 # compute_domain / get_domain / compute_signing_root match pyspec phase0.
 # DOMAIN_* parsed from phase0 + altair beacon-chain.md at spec_tag.
 package: eth-ssz-specs==0.1.0
-spec_tag: v1.7.0-beta.2
+spec_tag: v1.7.0-beta.4
 fork_version: '0x04000000'
 genesis_validators_root: '0xaabbccddeeff00112233445566778899aabbccddeeff00112233445566778899'
 containers:

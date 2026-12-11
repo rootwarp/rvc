@@ -186,6 +186,68 @@ fn test_vector_root_from_env_skip_vs_required() {
 }
 
 #[test]
+fn test_default_vector_dir_is_the_unified_consensus_tree() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let _prev = EnvSpec::clear();
+    let dir = support::default_vector_dir();
+    let custom = tempfile::tempdir().expect("custom fetch root");
+    unsafe {
+        std::env::set_var("SPEC_VECTORS_DIR", custom.path());
+        std::env::set_var("PRESET", "mainnet");
+    }
+    let overridden = support::default_vector_dir();
+    let tag = support::spec_tag();
+    let expected = repo_root::workspace_root_from(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("workspace")
+        .join("target/spec-vectors/consensus-specs")
+        .join(&tag)
+        .join("minimal");
+    assert_eq!(dir, expected);
+    assert_eq!(overridden, custom.path().join("consensus-specs").join(tag).join("mainnet"));
+}
+
+struct EnvSpec {
+    rvc: Option<OsString>,
+    spec: Option<OsString>,
+    preset: Option<OsString>,
+}
+
+impl EnvSpec {
+    fn clear() -> Self {
+        let prev = Self {
+            rvc: std::env::var_os("RVC_SPEC_VECTORS_DIR"),
+            spec: std::env::var_os("SPEC_VECTORS_DIR"),
+            preset: std::env::var_os("PRESET"),
+        };
+        unsafe {
+            std::env::remove_var("RVC_SPEC_VECTORS_DIR");
+            std::env::remove_var("SPEC_VECTORS_DIR");
+            std::env::remove_var("PRESET");
+        }
+        prev
+    }
+}
+
+impl Drop for EnvSpec {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.rvc {
+                Some(v) => std::env::set_var("RVC_SPEC_VECTORS_DIR", v),
+                None => std::env::remove_var("RVC_SPEC_VECTORS_DIR"),
+            }
+            match &self.spec {
+                Some(v) => std::env::set_var("SPEC_VECTORS_DIR", v),
+                None => std::env::remove_var("SPEC_VECTORS_DIR"),
+            }
+            match &self.preset {
+                Some(v) => std::env::set_var("PRESET", v),
+                None => std::env::remove_var("PRESET"),
+            }
+        }
+    }
+}
+
+#[test]
 fn test_spec_tag_rejects_dot_and_dotdot() {
     assert!(!support::is_safe_tag(""));
     assert!(!support::is_safe_tag("."));

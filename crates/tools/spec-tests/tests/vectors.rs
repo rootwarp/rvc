@@ -1,8 +1,9 @@
 //! One libtest trial per vector case, then the coverage guard.
 //!
 //! - `SPEC_VECTORS_DIR` overrides the default `target/spec-vectors` of `testing/fetch-vectors.sh`.
-//! - A missing vector root skips this binary, including `nextest --list`, unless
-//!   `RVC_SPEC_VECTORS_REQUIRED=1`. The spec-tests CI job sets that variable.
+//! - A missing or empty vector root skips this binary, including `nextest --list`,
+//!   unless `RVC_SPEC_VECTORS_REQUIRED=1`. The spec-vectors CI job sets that
+//!   variable. An empty root still fails closed when the variable is set.
 //! - `SPEC_SETS` picks the sets to run (space or comma separated, each then required):
 //!   `ssz-specs general minimal mainnet comptests cryptography-specs bls12-381-tests`. Unset: ssz-specs
 //!   and minimal are required, the others run when extracted.
@@ -27,6 +28,18 @@ fn vectors_required() -> bool {
     matches!(std::env::var("RVC_SPEC_VECTORS_REQUIRED"), Ok(value) if value == "1")
 }
 
+/// A directory that `create_dir_all` left behind, or that a build cache restored,
+/// is not a fetched tree. A read error is not emptiness: setup still fails.
+fn root_is_absent(root: &std::path::Path) -> bool {
+    if !root.is_dir() {
+        return true;
+    }
+    match std::fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => false,
+    }
+}
+
 fn read(rel: &str) -> Result<String, String> {
     let path = workspace_root().join(rel);
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -47,8 +60,9 @@ fn main() {
     let root = std::env::var_os("SPEC_VECTORS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root().join("target/spec-vectors"));
-    // nextest lists this binary before any trial. A missing tree must not exit 101.
-    if !root.is_dir() && !vectors_required() {
+    // nextest lists this binary before any trial. A missing or empty tree must
+    // not exit 101. RVC_SPEC_VECTORS_REQUIRED=1 still fails that tree in setup.
+    if root_is_absent(&root) && !vectors_required() {
         eprintln!(
             "skipping: spec vectors missing at {}; run testing/fetch-vectors.sh",
             root.display()

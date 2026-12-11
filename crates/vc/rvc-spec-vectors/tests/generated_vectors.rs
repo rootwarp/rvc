@@ -1,4 +1,4 @@
-//! Drive `scripts/fetch_spec_vectors.sh verify` over [[generated]] lock entries.
+//! Drive `testing/generated-vectors.sh verify` over [[generated]] lock entries.
 //!
 //! Hermetic: no network, no Python toolchain.
 
@@ -28,7 +28,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn fetch_script() -> PathBuf {
-    workspace_root().join("scripts/fetch_spec_vectors.sh")
+    workspace_root().join("testing/generated-vectors.sh")
 }
 
 fn combined(output: &Output) -> String {
@@ -364,4 +364,67 @@ fn test_signing_roots_recipe_does_not_hardcode_domain_bytes() {
         "DOMAIN_PROPOSER_PREFERENCES must be parsed from the pinned spec, not hardcoded: {}",
         path.display()
     );
+}
+
+#[test]
+fn test_generated_lock_spec_tag_matches_vectors_manifest() {
+    let root = workspace_root();
+    let lock = fs::read_to_string(root.join("testing/generated.lock")).expect("generated.lock");
+    let spec = lock
+        .lines()
+        .find_map(|line| line.strip_prefix("SPEC_TAG=").map(str::trim))
+        .expect("SPEC_TAG");
+    assert_eq!(spec, "v1.7.0-beta.4");
+    for line in lock.lines() {
+        if line.starts_with("argv=") && line.contains("--spec-tag") {
+            assert!(
+                line.contains("--spec-tag v1.7.0-beta.4"),
+                "generated argv must pin the manifest tag: {line}"
+            );
+        }
+    }
+    let manifest =
+        fs::read_to_string(root.join("testing/vectors.manifest.toml")).expect("manifest");
+    let mut in_consensus = false;
+    let mut manifest_tag = None;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("name") && trimmed.contains("consensus-specs") {
+            in_consensus = true;
+            continue;
+        }
+        if in_consensus && trimmed.starts_with("[[") {
+            break;
+        }
+        if in_consensus && trimmed.starts_with("tag") {
+            let rest = trimmed.split('=').nth(1).expect("tag value").trim();
+            let value = rest.trim_start_matches('"').split('"').next().expect("quoted tag");
+            manifest_tag = Some(value.to_owned());
+            break;
+        }
+    }
+    assert_eq!(manifest_tag.as_deref(), Some(spec));
+}
+
+#[test]
+fn test_make_spec_vectors_uses_the_shared_fetcher() {
+    let makefile = fs::read_to_string(workspace_root().join("Makefile")).expect("Makefile");
+    let recipe = makefile
+        .split("\nspec-vectors:\n")
+        .nth(1)
+        .expect("spec-vectors target")
+        .lines()
+        .take_while(|line| line.starts_with('\t'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        recipe.contains("testing/fetch-vectors.sh"),
+        "spec-vectors must fetch with the shared script: {recipe}"
+    );
+    assert!(
+        !recipe.contains("fetch_spec_vectors.sh"),
+        "spec-vectors must not call the retired fetcher: {recipe}"
+    );
+    assert!(makefile.contains("testing/generated-vectors.sh verify"));
+    assert!(makefile.contains("testing/generated-vectors.sh regen"));
 }

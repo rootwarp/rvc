@@ -39,15 +39,32 @@ fn vectors_in(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> std::process::
 
 #[test]
 fn filtered_run_with_missing_required_set_fails() {
+    // An empty root is an unfetched cache and skips. A root that has an entry
+    // but lacks the selected set is still a setup error, including under a name filter.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("placeholder"), b"not a fetched tree").unwrap();
     for (env, needle) in [
         (&[("SPEC_SETS", "mainnet")][..], "mainnet vectors missing"),
         (&[("SPEC_SETS", "mainnt")][..], "unknown set"),
     ] {
-        let out = vectors(env, &["BeaconState"]);
+        let out = vectors_in(root.path(), env, &["BeaconState"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{env:?} exited 0:\n{stderr}");
         assert!(stderr.contains(needle), "{stderr}");
     }
+}
+
+#[test]
+fn an_empty_root_skips_unless_vectors_are_required() {
+    let skipped = vectors(&[], &["--list"]);
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(skipped.status.success(), "{stderr}");
+    assert!(stderr.contains("skipping:"), "{stderr}");
+
+    let required = vectors(&[("RVC_SPEC_VECTORS_REQUIRED", "1")], &["--list"]);
+    let stderr = String::from_utf8_lossy(&required.stderr);
+    assert_eq!(required.status.code(), Some(101), "{stderr}");
+    assert!(stderr.contains("vectors missing"), "{stderr}");
 }
 
 #[test]

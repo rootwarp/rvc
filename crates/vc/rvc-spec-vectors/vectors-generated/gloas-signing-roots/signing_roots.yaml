@@ -7,11 +7,11 @@
 # Do not copy mix_in_length-wrapped list roots into this file.
 package: eth-ssz-specs==0.1.0
 python: 3.13.7
-spec_tag: v1.7.0-beta.2
+spec_tag: v1.7.0-beta.4
 fork_version: '0x07000001'
 genesis_validators_root: '0x0000000000000000000000000000000000000000000000000000000000000000'
-argv: '--out crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --gloas-out crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --fork-version 0x07000001 --genesis-validators-root 0x0000000000000000000000000000000000000000000000000000000000000000 --spec-tag v1.7.0-beta.2'
-input_sha256: 'e70936c2b4b0ef8e1986ca7507d3ac13746d456f4cebe6aca4ed8a403ba134fe'
+argv: '--out crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --gloas-out crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --fork-version 0x07000001 --genesis-validators-root 0x0000000000000000000000000000000000000000000000000000000000000000 --spec-tag v1.7.0-beta.4'
+input_sha256: '7e5dcd5064d465be2338494213ee16b0f39839cc259fb985f0debd4c918b1bc4'
 domain_beacon_proposer: '0x00000000'
 domain_beacon_attester: '0x01000000'
 domain_aggregate_and_proof: '0x06000000'

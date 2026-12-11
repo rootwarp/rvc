@@ -524,10 +524,11 @@ def test_changes_job_reads_a_full_clone_and_publishes_the_area():
     assert env["CI_REF"] == "${{ github.ref }}"
 
 
-# These jobs compile, lint, test, or apply architecture gates.
-# A beacon-node pull request runs them too. Coverage, spec vectors, and the
-# trace job stay on the validator-client area.
+# These jobs compile, lint, test, or apply architecture gates, or they run
+# the shared spec-vector cache. A beacon-node pull request runs them too.
+# Coverage and the trace job stay on the validator-client area.
 COMPILE_JOBS = {"check", "test-all-features", "arch-gates"}
+BOTH_AREA_JOBS = COMPILE_JOBS | {"spec-vectors"}
 
 
 @pytest.mark.parametrize("job_id", VC_JOBS)
@@ -536,7 +537,7 @@ def test_validator_client_jobs_run_only_when_that_area_is_selected(job_id: str):
     assert job["needs"] == "changes"
     condition = job["if"]
     assert "needs.changes.outputs.vc_selected == 'true'" in condition
-    if job_id in COMPILE_JOBS:
+    if job_id in BOTH_AREA_JOBS:
         assert "needs.changes.outputs.bn_selected == 'true'" in condition
     else:
         assert "bn_selected" not in condition
@@ -544,6 +545,24 @@ def test_validator_client_jobs_run_only_when_that_area_is_selected(job_id: str):
         assert "github.event_name == 'pull_request'" in condition
     else:
         assert "pull_request" not in condition
+
+
+def test_spec_vectors_job_runs_both_suites_from_one_cache():
+    jobs = _workflow()["jobs"]
+    assert "bn-spec-vectors" not in jobs
+    job = jobs["spec-vectors"]
+    runs = [str(step.get("run", "")).strip() for step in job["steps"]]
+    assert "make spec-vectors" in runs
+    assert "make spec-vectors-verify" in runs
+    assert "cargo test -p spec-tests --locked --test vectors" in runs
+    assert "cargo nextest run -p rvc-spec-vectors --locked --final-status-level pass" in runs
+    cache = next(step for step in job["steps"] if step.get("id") == "spec-vector-cache")
+    path = cache["with"]["path"]
+    assert "target/spec-vectors/**/*.tar.gz" in path
+    assert "target/spec-vectors/**/*.zip" in path
+    assert "testing/vectors.manifest.toml" in cache["with"]["key"]
+    assert cache["with"]["key"].endswith("-general-minimal")
+    assert "restore-keys" not in cache["with"]
 
 
 def test_scripts_job_runs_on_every_pull_request():

@@ -11,8 +11,9 @@
 //! roots from `ssz_static`. A sibling `gloas_signing_kat.rs` copies island L3
 //! signing roots from the same recipe. A sibling `gloas_spec_kat.rs` emits the
 //! per-preset island KATs from official `ssz_static` (or a documented residual)
-//! only when `--gloas-vectors` is passed. A fetched `vectors/<SPEC_TAG>` cache
-//! is not an implicit island input: CI may have downloaded only `minimal.tar.gz`.
+//! only when `--gloas-vectors` is passed. The shared
+//! `target/spec-vectors/consensus-specs/<SPEC_TAG>` directory is not an implicit
+//! island input: the pull-request job does not download `mainnet.tar.gz`.
 
 #![forbid(unsafe_code)]
 
@@ -149,7 +150,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         .join("../../..")
         .canonicalize()
         .map_err(|e| format!("canonicalize workspace root: {e}"))?;
-    let lock_path = crate_dir.join("vectors.lock");
+    let lock_path = workspace.join("testing/generated.lock");
     let lock = read_to_string(&lock_path)?;
     let (spec_tag, ssz_tag) = lock_tags(&lock)?;
     let generated = lock_generated_pins(&lock)?;
@@ -209,15 +210,18 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         push_input(&mut inputs, &workspace, &path)?;
     }
     let parsed = progressive_parsed
-        .ok_or_else(|| format!("vectors.lock [[generated]] missing id={PROGRESSIVE_ID}"))?;
+        .ok_or_else(|| format!("generated.lock [[generated]] missing id={PROGRESSIVE_ID}"))?;
     let signing = signing_artifact
-        .ok_or_else(|| format!("vectors.lock [[generated]] missing id={SIGNING_ROOTS_ID}"))?;
-    let gloas_signing = gloas_signing_artifact
-        .ok_or_else(|| format!("vectors.lock [[generated]] missing id={GLOAS_SIGNING_ROOTS_ID}"))?;
-    let duty_signing = duty_signing_artifact
-        .ok_or_else(|| format!("vectors.lock [[generated]] missing id={DUTY_SIGNING_ROOTS_ID}"))?;
-    let gloas_pin = gloas_signing_pin
-        .ok_or_else(|| format!("vectors.lock [[generated]] missing id={GLOAS_SIGNING_ROOTS_ID}"))?;
+        .ok_or_else(|| format!("generated.lock [[generated]] missing id={SIGNING_ROOTS_ID}"))?;
+    let gloas_signing = gloas_signing_artifact.ok_or_else(|| {
+        format!("generated.lock [[generated]] missing id={GLOAS_SIGNING_ROOTS_ID}")
+    })?;
+    let duty_signing = duty_signing_artifact.ok_or_else(|| {
+        format!("generated.lock [[generated]] missing id={DUTY_SIGNING_ROOTS_ID}")
+    })?;
+    let gloas_pin = gloas_signing_pin.ok_or_else(|| {
+        format!("generated.lock [[generated]] missing id={GLOAS_SIGNING_ROOTS_ID}")
+    })?;
 
     let ssz_static_files = collect_ssz_static_inputs(&args.vectors)?;
     for path in &ssz_static_files {
@@ -265,7 +269,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     if let Some(gloas_vectors) = args.gloas_vectors {
         if !gloas_vectors.is_dir() {
             return Err(format!(
-                "--gloas-vectors is not a directory: {} (fetch both presets: PRESET=minimal make spec-vectors && PRESET=mainnet make spec-vectors)",
+                "--gloas-vectors is not a directory: {} (fetch both presets: PRESETS=\"general minimal mainnet\" make spec-vectors)",
                 gloas_vectors.display()
             ));
         }
@@ -274,7 +278,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             .iter()
             .find(|p| p.id == PROGRESSIVE_ID)
             .map(|p| p.output.as_str())
-            .ok_or_else(|| format!("vectors.lock [[generated]] missing id={PROGRESSIVE_ID}"))?;
+            .ok_or_else(|| format!("generated.lock [[generated]] missing id={PROGRESSIVE_ID}"))?;
         let progressive_path = workspace.join(progressive_rel);
         let (families, residuals, mut island_inputs) =
             collect_gloas(&workspace, &gloas_vectors, &progressive_path, &parsed)?;
@@ -435,7 +439,7 @@ fn lock_tags(lock: &str) -> Result<(String, String), String> {
     }
     match (spec, ssz) {
         (Some(spec), Some(ssz)) if !spec.is_empty() && !ssz.is_empty() => Ok((spec, ssz)),
-        _ => Err("vectors.lock missing SPEC_TAG or SSZ_SPECS_TAG".into()),
+        _ => Err("generated.lock missing SPEC_TAG or SSZ_SPECS_TAG".into()),
     }
 }
 
@@ -452,7 +456,7 @@ fn require_generated_id(pins: &[GeneratedPin], id: &str) -> Result<(), String> {
     if pins.iter().any(|p| p.id == id) {
         Ok(())
     } else {
-        Err(format!("vectors.lock [[generated]] missing id={id}"))
+        Err(format!("generated.lock [[generated]] missing id={id}"))
     }
 }
 
@@ -478,7 +482,7 @@ fn finish_generated_pin(
                 argv: argv.unwrap_or_default(),
             })
         }
-        _ => Err("vectors.lock [[generated]] missing id, output, or sha256".into()),
+        _ => Err("generated.lock [[generated]] missing id, output, or sha256".into()),
     }
 }
 
@@ -543,7 +547,7 @@ fn lock_generated_pins(lock: &str) -> Result<Vec<GeneratedPin>, String> {
     }
     flush(&mut id, &mut output, &mut sha256, &mut python, &mut argv)?;
     if pins.is_empty() {
-        return Err("vectors.lock [[generated]] missing id, output, or sha256".into());
+        return Err("generated.lock [[generated]] missing id, output, or sha256".into());
     }
     pins.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(pins)
@@ -854,11 +858,13 @@ fn resolve_island_signing_kat(
 ) -> Result<IslandSigningKat, String> {
     if pin.python.is_empty() {
         return Err(format!(
-            "vectors.lock [[generated]] id={GLOAS_SIGNING_ROOTS_ID} missing python"
+            "generated.lock [[generated]] id={GLOAS_SIGNING_ROOTS_ID} missing python"
         ));
     }
     if pin.argv.is_empty() {
-        return Err(format!("vectors.lock [[generated]] id={GLOAS_SIGNING_ROOTS_ID} missing argv"));
+        return Err(format!(
+            "generated.lock [[generated]] id={GLOAS_SIGNING_ROOTS_ID} missing argv"
+        ));
     }
     if !pin.argv.contains("--fork-version") || !pin.argv.contains("--genesis-validators-root") {
         return Err(
@@ -871,13 +877,13 @@ fn resolve_island_signing_kat(
     }
     if !artifact.argv.is_empty() && artifact.argv != pin.argv {
         return Err(format!(
-            "island YAML argv does not match vectors.lock argv (yaml {} lock {})",
+            "island YAML argv does not match generated.lock argv (yaml {} lock {})",
             artifact.argv, pin.argv
         ));
     }
     if !artifact.python.is_empty() && artifact.python != pin.python {
         return Err(format!(
-            "island YAML python does not match vectors.lock python (yaml {} lock {})",
+            "island YAML python does not match generated.lock python (yaml {} lock {})",
             artifact.python, pin.python
         ));
     }

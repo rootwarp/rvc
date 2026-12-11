@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use rvc_spec_vectors::loader::VectorRoot;
 
-/// `RVC_SPEC_VECTORS_DIR`, or `crates/vc/rvc-spec-vectors/vectors/<tag>` from `vectors.lock`.
+/// `RVC_SPEC_VECTORS_DIR` when set (a directory whose child is `tests/`).
+/// Otherwise `<SPEC_VECTORS_DIR or target/spec-vectors>/consensus-specs/<tag>/<preset>`,
+/// the tree `testing/fetch-vectors.sh` extracts. `tag` is `SPEC_TAG` in
+/// `testing/generated.lock`. `preset` is `PRESET`, or `minimal`.
 ///
 /// Missing cache: `RVC_SPEC_VECTORS_REQUIRED=1` panics (names the dir and
 /// `make spec-vectors`); otherwise prints a skip line and returns `None`.
@@ -40,12 +43,30 @@ fn cache_absent_message(dir: &Path) -> String {
     format!("vector cache missing at {}; run `make spec-vectors`", dir.display())
 }
 
-fn default_vector_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors").join(spec_tag())
+/// Fetch root plus `consensus-specs/<tag>/<preset>`. `RVC_SPEC_VECTORS_DIR` does not apply.
+pub(crate) fn default_vector_dir() -> PathBuf {
+    let preset = std::env::var("PRESET").unwrap_or_else(|_| "minimal".to_owned());
+    assert!(
+        is_safe_tag(&preset),
+        "PRESET `{preset}` must match [A-Za-z0-9._-]+ and must not be `.` or `..`"
+    );
+    fetch_root().join("consensus-specs").join(spec_tag()).join(preset)
 }
 
-fn spec_tag() -> String {
-    let lock = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors.lock");
+fn fetch_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("SPEC_VECTORS_DIR") {
+        return PathBuf::from(dir);
+    }
+    workspace_root().join("target/spec-vectors")
+}
+
+fn workspace_root() -> PathBuf {
+    repo_root::workspace_root_from(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("workspace Cargo.toml")
+}
+
+pub(crate) fn spec_tag() -> String {
+    let lock = workspace_root().join("testing/generated.lock");
     let text =
         std::fs::read_to_string(&lock).unwrap_or_else(|e| panic!("read {}: {e}", lock.display()));
     for line in text.lines() {
@@ -70,7 +91,7 @@ fn spec_tag() -> String {
     panic!("SPEC_TAG missing from {}", lock.display());
 }
 
-/// Same constraints as `require_tag` in `scripts/fetch_spec_vectors.sh`.
+/// Same constraints as a cache path segment: one component, no slashes.
 pub(crate) fn is_safe_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag != "."

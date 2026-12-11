@@ -106,7 +106,8 @@ fn module_spec_tag(mod_src: &str) -> Option<&str> {
 
 #[test]
 fn test_gloas_spec_kat_emits_spec_tag_in_both_preset_headers() {
-    let lock = fs::read_to_string(crate_dir().join("vectors.lock")).expect("vectors.lock");
+    let lock = fs::read_to_string(crate_dir().join("../../../testing/generated.lock"))
+        .expect("generated.lock");
     let tag = lock
         .lines()
         .find_map(|l| l.strip_prefix("SPEC_TAG=").map(str::trim))
@@ -115,7 +116,7 @@ fn test_gloas_spec_kat_emits_spec_tag_in_both_preset_headers() {
     assert_eq!(
         rvc_spec_vectors::gloas_spec_kat::minimal::SPEC_TAG,
         tag,
-        "island SPEC_TAG must match vectors.lock"
+        "island SPEC_TAG must match generated.lock"
     );
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -176,13 +177,14 @@ fn test_gloas_spec_kat_sync_aggregate_roots_differ_in_generated_source() {
 #[test]
 fn test_gloas_spec_kat_checked_in_regeneration_is_noop_when_archives_present() {
     let tag = {
-        let lock = fs::read_to_string(crate_dir().join("vectors.lock")).expect("vectors.lock");
+        let lock = fs::read_to_string(crate_dir().join("../../../testing/generated.lock"))
+            .expect("generated.lock");
         lock.lines()
             .find_map(|l| l.strip_prefix("SPEC_TAG=").map(str::trim))
             .expect("SPEC_TAG")
             .to_owned()
     };
-    let archives = crate_dir().join("vectors").join(&tag);
+    let archives = crate_dir().join("../../../target/spec-vectors/consensus-specs").join(&tag);
     let minimal = archives.join("minimal.tar.gz");
     let mainnet = archives.join("mainnet.tar.gz");
     if !minimal.is_file() || !mainnet.is_file() {
@@ -223,19 +225,20 @@ fn test_gloas_spec_kat_refuses_to_drop_previously_emitted_root_names() {
     );
 }
 
-/// CI's validator-client spec-vector job fetches only `minimal.tar.gz` into
-/// `vectors/<SPEC_TAG>`. Omitting `--gloas-vectors` must still regenerate the
-/// P3/P4 output. Island KATs stay off unless that flag is passed.
+/// A pull-request fetch can leave `mainnet.tar.gz` absent under
+/// `target/spec-vectors/consensus-specs/<SPEC_TAG>`. Omitting `--gloas-vectors`
+/// must still regenerate the P3/P4 output. Island KATs stay off unless that flag is passed.
 #[test]
 fn test_minimal_only_preset_cache_without_gloas_vectors_succeeds() {
     let tag = {
-        let lock = fs::read_to_string(crate_dir().join("vectors.lock")).expect("vectors.lock");
+        let lock = fs::read_to_string(crate_dir().join("../../../testing/generated.lock"))
+            .expect("generated.lock");
         lock.lines()
             .find_map(|l| l.strip_prefix("SPEC_TAG=").map(str::trim))
             .expect("SPEC_TAG")
             .to_owned()
     };
-    let vectors = crate_dir().join("vectors");
+    let vectors = crate_dir().join("../../../target/spec-vectors/consensus-specs");
     let cache = vectors.join(&tag);
     let minimal = cache.join("minimal.tar.gz");
     let mainnet_present = cache.join("mainnet.tar.gz").is_file();
@@ -264,11 +267,34 @@ fn test_minimal_only_preset_cache_without_gloas_vectors_succeeds() {
     );
 }
 
+#[test]
+fn test_preset_cache_guard_removes_a_spec_vectors_root_it_created() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("spec-vectors");
+    let vectors = root.join("consensus-specs");
+    let cache = vectors.join("v1.7.0-beta.4");
+    let minimal = cache.join("minimal.tar.gz");
+    assert!(!root.exists(), "the spec-vectors root must start absent");
+    let guard = PresetCacheGuard::minimal_only_if_mainnet_absent(&vectors, &cache, &minimal, false);
+    assert!(minimal.is_file(), "the guard must install minimal.tar.gz");
+    assert!(root.is_dir(), "create_dir_all must create the spec-vectors root");
+    drop(guard);
+    assert!(
+        !root.exists(),
+        "PresetCacheGuard must remove target/spec-vectors when it created that directory"
+    );
+}
+
 /// Installs a CI-shaped cache (`minimal.tar.gz` only) when `mainnet.tar.gz` is
-/// absent, and removes only the files this test created.
+/// absent, and removes only the files and directories this test created.
+/// `create_dir_all` also creates `target/spec-vectors` when that root is
+/// absent. Drop removes that root too, so an empty directory is not left
+/// for the Rust build cache to save.
 struct PresetCacheGuard {
+    root: PathBuf,
     vectors: PathBuf,
     cache: PathBuf,
+    created_root: bool,
     created_vectors: bool,
     created_cache: bool,
     created_minimal: bool,
@@ -281,6 +307,12 @@ impl PresetCacheGuard {
         minimal: &Path,
         mainnet_present: bool,
     ) -> Self {
+        let root = vectors
+            .parent()
+            .unwrap_or_else(|| panic!("consensus-specs cache has a parent: {}", vectors.display()))
+            .to_path_buf();
+        // Record absence before `create_dir_all`, which creates every parent.
+        let created_root = !root.exists();
         let created_vectors = !vectors.exists();
         let created_cache = !cache.exists();
         let created_minimal = !mainnet_present && !minimal.is_file();
@@ -290,8 +322,10 @@ impl PresetCacheGuard {
                 .unwrap_or_else(|e| panic!("write {}: {e}", minimal.display()));
         }
         Self {
+            root,
             vectors: vectors.to_path_buf(),
             cache: cache.to_path_buf(),
+            created_root,
             created_vectors,
             created_cache,
             created_minimal,
@@ -309,6 +343,9 @@ impl Drop for PresetCacheGuard {
         }
         if self.created_vectors {
             let _ = fs::remove_dir(&self.vectors);
+        }
+        if self.created_root {
+            let _ = fs::remove_dir(&self.root);
         }
     }
 }

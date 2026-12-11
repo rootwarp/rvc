@@ -4,19 +4,19 @@
 //!
 //! # Provenance
 //!
-//! provenance-source: ethereum/consensus-specs@v1.7.0-beta.2 ethereum/ssz-specs@v0.1.0
-//! provenance-generated: id=duty-signing-roots sha256=89e6ae077dcd001dab3889e612729774f44b2f14cf0c751e7c5fe3dbd31d75b3
-//! provenance-generated: id=gloas-signing-roots sha256=273741ec65f0582942e4f0ea9394a9397e50d6d16ff31633d5fe4e9f7da7c985
+//! provenance-source: ethereum/consensus-specs@v1.7.0-beta.4 ethereum/ssz-specs@v0.1.0
+//! provenance-generated: id=duty-signing-roots sha256=af1341ee5af1febbe77f9edc7b381dd89a798e183b4696bc001095fd29349c6a
+//! provenance-generated: id=gloas-signing-roots sha256=946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
 //! provenance-generated: id=progressive sha256=af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
-//! provenance-generated: id=signing-roots sha256=ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
+//! provenance-generated: id=signing-roots sha256=5ce74ca84a46a56d067328d479d930fd2b98a8b5617a6f41c498962f20e92dd9
 //! provenance-generator: gen-spec-kat 0.9.0
-//! provenance-date: 2026-12-04
-//! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:89e6ae077dcd001dab3889e612729774f44b2f14cf0c751e7c5fe3dbd31d75b3
-//! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:273741ec65f0582942e4f0ea9394a9397e50d6d16ff31633d5fe4e9f7da7c985
+//! provenance-date: 2026-12-11
+//! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:af1341ee5af1febbe77f9edc7b381dd89a798e183b4696bc001095fd29349c6a
+//! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
 //! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/progressive/roots.yaml sha256:af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
-//! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/signing-roots/signing_roots.yaml sha256:ed6ddbabb85f37f3bb5d82ca44f3962aa9d75a4c3f6b1c84850478d38fabc135
-//! provenance-input: crates/vc/rvc-spec-vectors/vectors/v1.7.0-beta.2/mainnet.tar.gz sha256:0047b48f19fe6f74114291a46d0a16804871338ebec7166de6f3e4690da4313b
-//! provenance-input: crates/vc/rvc-spec-vectors/vectors/v1.7.0-beta.2/minimal.tar.gz sha256:86645aa51423de5dadcc279c785c1f0d03b0e07e054232c7f36ce0e3ec7ffa37
+//! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/signing-roots/signing_roots.yaml sha256:5ce74ca84a46a56d067328d479d930fd2b98a8b5617a6f41c498962f20e92dd9
+//! provenance-input: target/spec-vectors/consensus-specs/v1.7.0-beta.4/mainnet.tar.gz sha256:67762986572372a08d3b182535aa760433c86e174e14e0bbd756f350dd19398c
+//! provenance-input: target/spec-vectors/consensus-specs/v1.7.0-beta.4/minimal.tar.gz sha256:26d09aea70c62ed235a120a95082d544ab1c2e6fe36bd35ea1bd5da62f3b7b68
 //!
 //! # Residuals
 //!
@@ -24,10 +24,10 @@
 
 #![allow(dead_code)]
 
-/// `minimal` Gloas island KATs at consensus-specs `v1.7.0-beta.2`.
+/// `minimal` Gloas island KATs at consensus-specs `v1.7.0-beta.4`.
 pub mod minimal {
     /// Pinned `ethereum/consensus-specs` release this preset module is generated against.
-    pub const SPEC_TAG: &str = "v1.7.0-beta.2";
+    pub const SPEC_TAG: &str = "v1.7.0-beta.4";
 
     /// Chunk counts from eth-ssz-specs `PROGRESSIVE_CHUNK_COUNTS` (issue 3.4a).
     pub const SPEC_PROGRESSIVE_CHUNK_COUNTS: &[u32] = &[0, 1, 2, 4, 5, 6, 20, 21, 22, 84, 85, 86];
@@ -1609,10 +1609,10 @@ pub mod minimal {
     );
 }
 
-/// `mainnet` Gloas island KATs at consensus-specs `v1.7.0-beta.2`.
+/// `mainnet` Gloas island KATs at consensus-specs `v1.7.0-beta.4`.
 pub mod mainnet {
     /// Pinned `ethereum/consensus-specs` release this preset module is generated against.
-    pub const SPEC_TAG: &str = "v1.7.0-beta.2";
+    pub const SPEC_TAG: &str = "v1.7.0-beta.4";
 
     /// Chunk counts from eth-ssz-specs `PROGRESSIVE_CHUNK_COUNTS` (issue 3.4a).
     pub const SPEC_PROGRESSIVE_CHUNK_COUNTS: &[u32] = &[0, 1, 2, 4, 5, 6, 20, 21, 22, 84, 85, 86];

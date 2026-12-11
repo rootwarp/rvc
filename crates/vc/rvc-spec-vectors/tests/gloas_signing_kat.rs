@@ -95,7 +95,8 @@ fn parse_signing_roots(body: &str) -> (std::collections::BTreeMap<String, String
 }
 
 fn lock_signing_argv() -> String {
-    let lock = fs::read_to_string(crate_dir().join("vectors.lock")).expect("vectors.lock");
+    let lock = fs::read_to_string(crate_dir().join("../../../testing/generated.lock"))
+        .expect("generated.lock");
     let mut in_block = false;
     let mut id = String::new();
     let mut argv = String::new();
@@ -152,7 +153,7 @@ fn test_gloas_signing_kat_header_provenance_fields_are_nonempty() {
     assert!(argv.contains("--fork-version"), "argv must record fork version: {argv}");
     assert!(argv.contains("--genesis-validators-root"), "argv must record GVR: {argv}");
     assert!(!argv.contains("gloas_fork_version"), "argv must not name an rs-vc symbol: {argv}");
-    assert_eq!(argv, lock_signing_argv(), "header argv must match vectors.lock");
+    assert_eq!(argv, lock_signing_argv(), "header argv must match generated.lock");
     let python = header_field(&src, "provenance-python");
     assert!(python.starts_with("3."), "python patch version: {python}");
     let ssz = header_field(&src, "provenance-eth-ssz-specs");
@@ -277,7 +278,7 @@ fn test_gen_spec_kat_source_has_no_compute_oracle_fn() {
 #[test]
 fn test_gloas_signing_lock_argv_is_not_an_rsvc_symbol() {
     let argv = lock_signing_argv();
-    assert!(!argv.is_empty(), "gloas-signing-roots argv missing from vectors.lock");
+    assert!(!argv.is_empty(), "gloas-signing-roots argv missing from generated.lock");
     assert!(argv.contains("--fork-version 0x"), "{argv}");
     assert!(argv.contains("--genesis-validators-root 0x"), "{argv}");
     assert!(!argv.contains("gloas_fork_version"), "{argv}");

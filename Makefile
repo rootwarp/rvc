@@ -100,21 +100,20 @@ clean:
 architecture-doc:
 	cargo run -p rvc-architecture-tests --bin generate-architecture-md
 
-# Fetched consensus-specs / ssz-specs vector cache (gitignored).
-# Export rather than splicing PRESET into the recipe (values with quotes/spaces).
-PRESET ?= minimal
-export PRESET
-
+# One archive cache for spec-tests and rvc-spec-vectors (testing/vectors.manifest.toml).
+# PRESETS defaults to the pull-request set. mainnet is nightly and `make spec-kat`.
 spec-vectors:
-	./scripts/fetch_spec_vectors.sh
+	dest="$${SPEC_VECTORS_DIR:-target/spec-vectors}"; \
+	PRESETS="$${PRESETS:-general minimal}" \
+		testing/fetch-vectors.sh testing/vectors.manifest.toml "$$dest"
 
-# Digest-check tracked pyspec artifacts ([[generated]] in vectors.lock). No Python.
+# Digest-check tracked pyspec artifacts (testing/generated.lock). No Python.
 spec-vectors-verify:
-	./scripts/fetch_spec_vectors.sh verify
+	testing/generated-vectors.sh verify
 
 # Re-run the pinned pyspec recipe. Nightly only; PR jobs verify the digest.
 spec-vectors-regen:
-	./scripts/fetch_spec_vectors.sh regen
+	testing/generated-vectors.sh regen
 
 # Codegen SPEC_PROGRESSIVE_* / SPEC_GLOAS_* / KAT_GLOAS_* from artifacts + the
 # 3.3a fixture tree (no network). --vectors is the fixture tree so P3/4.0
@@ -125,14 +124,15 @@ spec-vectors-regen:
 # signing roots are copied into src/gloas_signing_kat.rs (sibling of --out)
 # from vectors-generated/gloas-signing-roots/signing_roots.yaml.
 # Island container KATs are written to src/gloas_spec_kat.rs (sibling of --out)
-# only when --gloas-vectors is passed. This target always passes the fetched
-# preset cache, so a missing mainnet archive fails here instead of being skipped.
+# only when --gloas-vectors is passed. This target passes the shared archive
+# directory, so a missing mainnet.tar.gz fails here instead of being skipped.
 spec-kat:
-	spec_tag=$$(sed -n 's/^SPEC_TAG=//p' crates/vc/rvc-spec-vectors/vectors.lock | head -n 1); \
+	spec_tag=$$(sed -n 's/^SPEC_TAG=//p' testing/generated.lock | head -n 1); \
+	root="$${SPEC_VECTORS_DIR:-target/spec-vectors}"; \
 	cargo run -p rvc-spec-vectors --bin gen-spec-kat -- \
 		--vectors crates/vc/rvc-spec-vectors/tests/fixtures \
 		--out crates/vc/rvc-spec-vectors/src/spec_kat.rs \
-		--gloas-vectors "crates/vc/rvc-spec-vectors/vectors/$$spec_tag"
+		--gloas-vectors "$$root/consensus-specs/$$spec_tag"
 
 # All checks (CI)
 ci: fmt-check clippy test
