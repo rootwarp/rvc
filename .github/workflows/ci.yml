@@ -248,6 +248,18 @@ jobs:
       - name: crypto-kzg uses only its pinned setup loader
         run: bash scripts/tests/check-kzg-loaders.test.sh && bash scripts/check-kzg-loaders.sh
 
+      # cl-verify is the only production caller of load_pinned, and that call
+      # passes BETA4_MAINNET_SHA256. The bash test uses fixture trees.
+      # The script scans crates/ and bin/. Do not set CARGO_NET_OFFLINE.
+      - name: cl-verify is the only load_pinned caller, with the beta.4 mainnet digest
+        run: bash scripts/tests/check-setup-pin.test.sh && bash scripts/check-setup-pin.sh
+
+      # Only cl-verify's own dev-dependency enables cl-verify/test-backends.
+      # cargo metadata covers every member, including bin/. Do not set
+      # CARGO_NET_OFFLINE.
+      - name: Only cl-verify's own tests enable cl-verify/test-backends
+        run: bash scripts/tests/check-test-backends.test.sh && bash scripts/check-test-backends.sh
+
       # The bash test uses fixture workspaces. The script then checks this workspace.
       # Do not set CARGO_NET_OFFLINE. cargo tree --target all needs every target.
       - name: store-schema depends only on consensus-types, libmdbx and thiserror
@@ -741,6 +753,10 @@ jobs:
           shellcheck scripts/tests/check-verify-cache-deps.test.sh
           shellcheck scripts/check-stf-testing.sh scripts/check-fork-choice-testing.sh
           shellcheck -x scripts/tests/check-stf-testing.test.sh scripts/tests/check-fork-choice-testing.test.sh
+          shellcheck scripts/check-setup-pin.sh
+          shellcheck scripts/tests/check-setup-pin.test.sh
+          shellcheck scripts/check-test-backends.sh
+          shellcheck -x scripts/tests/check-test-backends.test.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 

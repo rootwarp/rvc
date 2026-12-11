@@ -484,6 +484,12 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
             "Gloas gossip validation",
         ),
     ),
+    // BLS and KZG verification service. Edges to cl-verify-cache, crypto-kzg,
+    // ethswarm-proto, and ipc in bn, and to network-config in common.
+    (
+        "cl-verify",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-verify", "BLS and KZG verification"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1379,6 +1385,19 @@ mod unit_tests {
     }
 
     #[test]
+    fn cl_verify_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-verify").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-verify must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
     fn fork_choice_workspace_dependency_pins_version_0_9_0() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
@@ -1391,6 +1410,20 @@ mod unit_tests {
         assert!(
             text.contains("\"crates/bn/fork-choice\""),
             "workspace members must include crates/bn/fork-choice"
+        );
+    }
+
+    #[test]
+    fn cl_verify_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-verify = { path = \"crates/bn/cl-verify\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-verify at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-verify\""),
+            "workspace members must include crates/bn/cl-verify"
         );
     }
 
@@ -1424,6 +1457,48 @@ mod unit_tests {
         assert!(
             !text.contains("path = \"../"),
             "fork-choice must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn cl_verify_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-verify/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-verify must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-verify must opt in to workspace lints");
+        for dep in [
+            "cl-verify-cache = { workspace = true }",
+            "crypto-kzg = { workspace = true }",
+            "network-config = { workspace = true }",
+            "ethswarm-proto = { workspace = true }",
+            "ipc = { workspace = true }",
+            "blst = { workspace = true }",
+            "tonic = { workspace = true }",
+            "prost = { workspace = true }",
+            "tokio = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "tracing = { workspace = true }",
+            "prometheus-client = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "cl-verify must use the workspace {dep}");
+        }
+        assert!(
+            lines.iter().any(|line| line.starts_with("cl-verify = { path = \".\"")),
+            "the test-backends dev-dependency stays a path dependency"
+        );
+        assert!(
+            text.contains("ipc = { workspace = true, features = [\"testkit\"] }"),
+            "the ipc dev-dependency must enable testkit through the workspace"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-verify must not use a relative path to another crate"
         );
     }
 
@@ -1570,6 +1645,16 @@ mod unit_tests {
             hits.is_empty(),
             "production gossip-validation source must not use unsafe: {hits:?}"
         );
+    }
+
+    #[test]
+    fn cl_verify_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/cl-verify");
+        let src = root.join("src");
+        assert!(src.is_dir(), "cl-verify source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production cl-verify source must not use unsafe: {hits:?}");
     }
 
     #[test]

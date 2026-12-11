@@ -946,6 +946,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-verify"
+version = "0.9.0"
+dependencies = [
+ "blst",
+ "cl-verify",
+ "cl-verify-cache",
+ "crypto-kzg",
+ "ethswarm-proto",
+ "hex",
+ "hyper-util",
+ "ipc",
+ "network-config",
+ "prometheus-client",
+ "prost",
+ "rand 0.8.6",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "cl-verify-cache"
 version = "0.9.0"
 dependencies = [

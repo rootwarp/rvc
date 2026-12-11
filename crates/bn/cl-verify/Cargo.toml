@@ -1,0 +1,43 @@
+[package]
+name = "cl-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-verify: the ethswarm.verify.v1 gRPC server (BLS batch and KZG cell-proof checks, pubkey feed)."
+
+[lints]
+workspace = true
+
+[dependencies]
+cl-verify-cache = { workspace = true }
+blst = { workspace = true }
+crypto-kzg = { workspace = true }
+network-config = { workspace = true }
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+rand = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+prometheus-client = { workspace = true }
+
+[features]
+# Test-only: exposes `VerifyServer::with_backends*` and `kzg::KzgBackend`, which build a server
+# over any verifier. Only this crate's own tests enable it (scripts/check-test-backends.sh).
+test-backends = []
+
+[dev-dependencies]
+cl-verify = { path = ".", features = ["test-backends"] }
+ipc = { workspace = true, features = ["testkit"] }
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+sha2 = { workspace = true }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+hyper-util = { workspace = true }
