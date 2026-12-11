@@ -1,0 +1,31 @@
+[package]
+name = "vc-bn-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "In-process validator client against the beacon node (cl-engine, cl-chain, cl-api)."
+
+[lints]
+workspace = true
+
+[dependencies]
+cl-api = { workspace = true }
+cl-chain = { workspace = true }
+cl-engine = { workspace = true }
+# `socket_tempdir` is behind this feature. macOS `sun_path` does not fit `/var/folders`.
+ipc = { workspace = true, features = ["testkit"] }
+network-config = { workspace = true }
+svc-runtime = { workspace = true }
+testkit = { workspace = true, features = ["mock-el"] }
+hex = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+beacon = { workspace = true }
+bn-manager = { workspace = true }
+consensus-types = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }

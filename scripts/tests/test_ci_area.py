@@ -627,6 +627,23 @@ def test_credential_root_tests_job_is_privileged_and_bn_scoped():
     assert body.count("cargo test -p") == 1
 
 
+def test_vc_bn_e2e_runs_for_either_area():
+    job = _workflow()["jobs"]["vc-bn-e2e"]
+    assert job["needs"] == "changes"
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["if"] == (
+        "needs.changes.outputs.vc_selected == 'true' || "
+        "needs.changes.outputs.bn_selected == 'true'"
+    )
+    assert isinstance(job["timeout-minutes"], int) and job["timeout-minutes"] > 0
+    assert "permissions" not in job
+    assert "pull_request" not in job["if"]
+    runs = [str(step.get("run", "")).strip() for step in job["steps"]]
+    cargo = [run for run in runs if run.startswith("cargo")]
+    assert cargo == ["cargo nextest run -p vc-bn-e2e --locked"]
+    assert all("--locked" in run for run in cargo)
+
+
 def test_beacon_node_job_runs_the_cycle_check():
     job = _workflow()["jobs"]["bn-check"]
     assert job["needs"] == "changes"

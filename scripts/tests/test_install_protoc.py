@@ -33,6 +33,7 @@ PROTOC_JOBS = {
     ("ci.yml", "arch-gates"),
     ("ci.yml", "trace-e2e"),
     ("ci.yml", "root-tests"),
+    ("ci.yml", "vc-bn-e2e"),
     ("devnet-nightly.yml", "build"),
 }
 

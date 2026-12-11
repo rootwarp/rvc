@@ -392,6 +392,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "devnet-probe",
         class(Layer::Meta, Group::Tools, Product::Tool, "devnet-probe", "devnet acceptance probe"),
     ),
+    // In-process validator client against cl-engine, cl-chain and cl-api.
+    (
+        "vc-bn-e2e",
+        class(Layer::Meta, Group::Tools, Product::Tool, "vc-bn-e2e", "VC against the beacon node"),
+    ),
     // Fulu and Gloas containers. Shared base. One edge, to network-config.
     (
         "consensus-types",

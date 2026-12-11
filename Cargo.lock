@@ -8467,6 +8467,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vc-bn-e2e"
+version = "0.9.0"
+dependencies = [
+ "beacon",
+ "cl-api",
+ "cl-chain",
+ "cl-engine",
+ "consensus-types",
+ "hex",
+ "ipc",
+ "network-config",
+ "reqwest 0.12.28",
+ "rvc-bn-manager",
+ "serde_json",
+ "svc-runtime",
+ "tempfile",
+ "testkit",
+ "tokio",
+]
+
+[[package]]
 name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
