@@ -417,9 +417,10 @@ fn parse_signer_server_allowed_edges(src: &str) -> Vec<&str> {
 fn real_tree_has_no_legacy_ssz_imports_outside_cfg_test() {
     let root = workspace_root();
     let files = gloas_rs_files(&root);
-    // #1446 leaves 8 `.rs` files. The floor is that count, so an empty walk still fails.
+    // #1447 leaves 2 `.rs` files (`lib.rs` and `merkle.rs`). The floor is that
+    // count, so an empty walk still fails.
     assert!(
-        files.len() >= 8,
+        files.len() >= 2,
         "scanned only {} rvc-gloas .rs files; walk likely broke",
         files.len()
     );
