@@ -507,6 +507,9 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-discv5",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-discv5", "discv5 peer discovery"),
     ),
+    // ethswarm.sync.v1 and the checkpoint anchor fetcher. Edges to ethswarm-proto
+    // and ipc in bn, and to consensus-types in common.
+    ("cl-sync", class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-sync", "checkpoint sync")),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1945,6 +1948,97 @@ mod unit_tests {
     }
 
     #[test]
+    fn cl_sync_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-sync").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-sync must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn cl_sync_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-sync = { path = \"crates/bn/cl-sync\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-sync at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-sync\""),
+            "workspace members must include crates/bn/cl-sync"
+        );
+        assert!(
+            text.contains(
+                "rustls = { version = \"0.23\", default-features = false, features = [\"ring\", \"std\", \"tls12\"] }"
+            ),
+            "workspace dependencies must pin rustls 0.23 with ring, std, and tls12"
+        );
+        assert!(
+            text.contains(
+                "tokio-rustls = { version = \"0.26\", default-features = false, features = [\"ring\", \"tls12\"] }"
+            ),
+            "workspace dependencies must pin tokio-rustls 0.26 with ring and tls12"
+        );
+        assert!(
+            text.contains("webpki-roots = \"1\""),
+            "workspace dependencies must provide webpki-roots 1"
+        );
+    }
+
+    #[test]
+    fn cl_sync_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-sync/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-sync must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-sync must opt in to workspace lints");
+        for dep in [
+            "ethswarm-proto = { workspace = true }",
+            "ipc = { workspace = true }",
+            "tonic = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "tokio = { workspace = true }",
+            "hyper = { workspace = true, features = [\"client\", \"http1\"] }",
+            "hyper = { workspace = true, features = [\"server\", \"http1\"] }",
+            "rustls = { workspace = true }",
+            "tokio-rustls = { workspace = true }",
+            "webpki-roots = { workspace = true }",
+            "rustix = { workspace = true }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+        ] {
+            assert!(text.contains(dep), "cl-sync must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-sync must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn cl_sync_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/cl-sync");
+        let src = root.join("src");
+        assert!(src.is_dir(), "cl-sync source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production cl-sync source must not use unsafe: {hits:?}");
+    }
+
+    #[test]
     fn testkit_is_a_tools_meta_crate() {
         let row = classification_map().get("testkit").copied();
         assert!(
@@ -2262,6 +2356,20 @@ mod unit_tests {
         );
     }
 
+    fn has_unsafe_word(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        let word = b"unsafe";
+        bytes.windows(word.len()).enumerate().any(|(index, window)| {
+            window == word
+                && (index == 0 || !is_ident_byte(bytes[index - 1]))
+                && bytes.get(index + word.len()).is_none_or(|byte| !is_ident_byte(*byte))
+        })
+    }
+
+    fn is_ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
     fn collect_unsafe_lines(dir: &std::path::Path, root: &std::path::Path, hits: &mut Vec<String>) {
         let entries =
             std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
@@ -2277,7 +2385,8 @@ mod unit_tests {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             for (index, line) in text.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or("");
-                if code.contains("unsafe") {
+                // The word `unsafe`, not a name such as `unsafe_path`.
+                if has_unsafe_word(code) {
                     let rel = path.strip_prefix(root).unwrap_or(&path).display();
                     hits.push(format!("{rel}:{}", index + 1));
                 }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/bn/fork-choice", "crates/bn/cl-engine", "crates/bn/gossip-validation", "crates/bn/cl-verify", "crates/bn/svc-runtime", "crates/bn/cl-discv5", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/tools/testkit", "crates/tools/spec-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/bn/fork-choice", "crates/bn/cl-engine", "crates/bn/gossip-validation", "crates/bn/cl-verify", "crates/bn/svc-runtime", "crates/bn/cl-discv5", "crates/bn/cl-sync", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/tools/testkit", "crates/tools/spec-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -73,6 +73,7 @@ gossip-validation = { path = "crates/bn/gossip-validation", version = "0.9.0" }
 cl-verify = { path = "crates/bn/cl-verify", version = "0.9.0" }
 svc-runtime = { path = "crates/bn/svc-runtime", version = "0.9.0" }
 cl-discv5 = { path = "crates/bn/cl-discv5", version = "0.9.0" }
+cl-sync = { path = "crates/bn/cl-sync", version = "0.9.0" }
 testkit = { path = "crates/tools/testkit", version = "0.9.0" }
 spec-tests = { path = "crates/tools/spec-tests", version = "0.9.0" }
 
@@ -103,6 +104,12 @@ tonic-prost-build = "0.14.6"
 prost = "0.14.4"
 prost-types = "0.14.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Checkpoint TLS for cl-sync. One rustls, the same 0.23 line reqwest's rustls-tls
+# already locks. Versions and features match crates/cl-sync at eth-swarm a0b8f25.
+# default-features stays off so aws-lc is not built. ring is the provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 # Beacon-node SSE is framed in `crates/vc/bn-manager/src/sse/frame.rs`.
 # `reqwest-eventsource` 0.6.0 depends on `eventsource-stream` 0.2.3 (latest
 # crates.io release). That parser grows its line and `data` buffers without a

@@ -1,0 +1,55 @@
+[package]
+name = "cl-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-sync: the ethswarm.sync.v1 service (stub: contract layer only, every RPC answers UNIMPLEMENTED) and the two-provider checkpoint anchor fetcher."
+
+[[bin]]
+name = "anchor-fetch"
+path = "src/bin/anchor-fetch.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+tonic = { workspace = true }
+# Checkpoint anchor fetcher (`checkpoint::fetch`): Gloas block and state, decoded and hashed.
+consensus-types = { workspace = true }
+tree_hash = { workspace = true }
+alloy-primitives = { workspace = true }
+# The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,
+# `net`, `fs`, `io-util`, `time`, and `signal`.
+tokio = { workspace = true }
+# The workspace hyper entry enables no features. The client is HTTP/1.1.
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+# One rustls, shared with reqwest. The workspace entry turns default features off and
+# enables ring, std, and tls12. aws-lc stays off.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# The workspace rustix entry already enables `fs` and `process`.
+rustix = { workspace = true }
+getrandom = { workspace = true }
+
+[dev-dependencies]
+ipc = { workspace = true, features = ["testkit"] }
+# Fixture beacon nodes: plain HTTP/1.1 on 127.0.0.1.
+hyper = { workspace = true, features = ["server", "http1"] }
+ethereum_ssz = { workspace = true }
+ssz_types = { workspace = true }
+milhouse = { workspace = true }
+tempfile = { workspace = true }

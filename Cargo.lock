@@ -1061,6 +1061,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-sync"
+version = "0.9.0"
+dependencies = [
+ "alloy-primitives",
+ "bytes",
+ "consensus-types",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "getrandom 0.3.4",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipc",
+ "milhouse",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ssz_types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "toml 0.8.23",
+ "tonic",
+ "tree_hash",
+ "webpki-roots",
+]
+
+[[package]]
 name = "cl-verify"
 version = "0.9.0"
 dependencies = [

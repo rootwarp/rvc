@@ -118,13 +118,13 @@ def _real_workspace_result(proc: subprocess.CompletedProcess[str]) -> None:
     The in-scope crates are consensus-types, crypto-bls, network-config,
     crypto-kzg, engine-api, ethswarm-proto, p2p-wire, state-transition,
     store-schema, cl-verify-cache, cl-chain-columns, node-key, ipc,
-    fork-choice, cl-engine, gossip-validation, cl-verify, svc-runtime, and
-    cl-discv5. None of those crates has a cycle.
+    fork-choice, cl-engine, gossip-validation, cl-verify, svc-runtime,
+    cl-discv5, and cl-sync. None of those crates has a cycle.
     """
     assert "dependency cycle:" not in proc.stderr
     if proc.returncode == 0:
-        # Those nineteen crates are the crates under crates/common or crates/bn.
-        assert "no dependency cycles among 19 workspace crates" in proc.stdout
+        # Those twenty crates are the crates under crates/common or crates/bn.
+        assert "no dependency cycles among 20 workspace crates" in proc.stdout
         return
     assert "cargo metadata failed" in proc.stderr
     assert "offline mode" in proc.stderr
