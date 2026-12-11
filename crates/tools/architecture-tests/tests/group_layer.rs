@@ -259,6 +259,30 @@ fn p2p_wire_depends_on_common_crates_only() {
 }
 
 #[test]
+fn cl_chain_columns_depends_on_store_schema_in_bn() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    assert!(
+        deps.iter().any(|dep| {
+            dep.from == "cl-chain-columns"
+                && dep.to == "store-schema"
+                && dep.from_group == Group::Bn
+                && dep.to_group == Group::Bn
+                && dep.kind == DepKind::Normal
+        }),
+        "cl-chain-columns must depend on store-schema in bn: {deps:?}"
+    );
+    assert!(
+        deps.iter().all(|dep| dep.from != "cl-chain-columns" || dep.to_group != Group::Vc),
+        "cl-chain-columns must not depend on a vc crate: {deps:?}"
+    );
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
 fn store_schema_depends_on_consensus_types_in_common() {
     let root = rvc_architecture_tests::workspace_root();
     let metadata = rvc_architecture_tests::load_cargo_metadata();

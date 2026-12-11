@@ -887,6 +887,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-chain-columns"
+version = "0.9.0"
+dependencies = [
+ "alloy-primitives",
+ "cl-chain-columns",
+ "consensus-types",
+ "ethereum_ssz",
+ "libmdbx",
+ "mdbx-sys",
+ "network-config",
+ "proptest",
+ "ssz_types",
+ "store-schema",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tree_hash",
+]
+
+[[package]]
 name = "cl-verify-cache"
 version = "0.9.0"
 dependencies = [

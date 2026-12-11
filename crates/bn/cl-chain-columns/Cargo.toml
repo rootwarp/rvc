@@ -1,0 +1,47 @@
+[package]
+name = "cl-chain-columns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Seams for tests only: `ColumnWriter::set_before_commit`, a hook that runs in every column
+# write transaction after its puts and before its commit, so a test can kill the writer
+# mid-write; `ColumnWriter::put_legacy_pending_link`, a link row in the layout stores wrote
+# before, for a reader of an env not migrated yet; and `ColumnWriter::open_seeded` /
+# `seed_stamp`, a store's first stamp, since no column or custody write commits before one.
+# Only dev-dependencies enable it (this crate's own, cl-chain's and cl-p2p's),
+# so a normal build of a service leaves it off; `--all-features` (or a dependent's tests in the
+# same build) turns it on, so release artifacts come from per-service builds without it.
+test-hooks = []
+
+[dependencies]
+# MPL-2.0, unmodified. Builds the native mdbx-sys 12.13.2. Exact pin: bumps need a dependency review.
+libmdbx.workspace = true
+thiserror.workspace = true
+# The env, its options, tables and schema version (the column tables are store-schema's).
+store-schema = { workspace = true }
+
+[dev-dependencies]
+# test-hooks: the integration tests open their stores stamped (`ColumnWriter::open_seeded`).
+cl-chain-columns = { path = ".", features = ["test-hooks"] }
+# test-hooks: tests reach the env itself (`WriterEnv::raw_env`) and a write txn's libmdbx txn
+# (`RwTxn::raw_txn`) to write rows no writer path may, committed raw.
+store-schema = { workspace = true, features = ["test-hooks"] }
+# Same crate libmdbx links; tests read env flags and options straight from the C API.
+mdbx-sys.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+# examples/fill_env.rs: real blocks and sidecars from store-schema's tests/common, built and
+# encoded in code (no spec vectors), for the env scripts/mdbx-chk-envs.sh checks.
+alloy-primitives.workspace = true
+consensus-types = { workspace = true }
+ethereum_ssz.workspace = true
+network-config = { workspace = true }
+ssz_types.workspace = true
+tree_hash.workspace = true

@@ -22,6 +22,7 @@
 //! ESM-2.1 (`p2p-wire`) raises it to 41.
 //! ESM-2.2 (`store-schema`) raises it to 42.
 //! ESM-2.5 (`cl-verify-cache`) raises it to 43.
+//! ESM-2.4 (`cl-chain-columns`) raises it to 44.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -47,7 +48,8 @@ use rvc_architecture_tests::{
 /// ESM-2.1 (`p2p-wire`) raises to 41.
 /// ESM-2.2 (`store-schema`) raises it to 42.
 /// ESM-2.5 (`cl-verify-cache`) raises it to 43.
-const EXPECTED_MEMBER_COUNT: usize = 43;
+/// ESM-2.4 (`cl-chain-columns`) raises it to 44.
+const EXPECTED_MEMBER_COUNT: usize = 44;
 
 // ---------------------------------------------------------------------------
 // Enumeration

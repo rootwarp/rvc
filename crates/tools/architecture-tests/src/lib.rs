@@ -436,6 +436,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "store-schema",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "store-schema", "MDBX store schema"),
     ),
+    // Column sidecars in the shared MDBX env. One edge, to store-schema.
+    (
+        "cl-chain-columns",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-chain-columns", "MDBX column store"),
+    ),
     // Finalized validator pubkey cache. A leaf. No BLS library and no state transition.
     (
         "cl-verify-cache",
@@ -1085,6 +1090,138 @@ mod unit_tests {
             text.contains("mdbx-sys = \"=12.13.2\""),
             "workspace dependencies must pin mdbx-sys =12.13.2"
         );
+    }
+
+    #[test]
+    fn cl_chain_columns_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-chain-columns").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-chain-columns must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn cl_chain_columns_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-chain-columns/Cargo.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-chain-columns must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-chain-columns must opt in to workspace lints");
+        assert!(
+            lines.contains(&"libmdbx.workspace = true"),
+            "cl-chain-columns must use the workspace libmdbx dependency"
+        );
+        assert!(
+            lines.contains(&"thiserror.workspace = true"),
+            "cl-chain-columns must use the workspace thiserror dependency"
+        );
+        assert!(
+            lines.contains(&"store-schema = { workspace = true }"),
+            "cl-chain-columns must depend on store-schema through the workspace"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("cl-chain-columns = { path = \".\"")),
+            "the test-hooks dev-dependency stays a path dependency"
+        );
+        assert!(
+            lines.contains(&"store-schema = { workspace = true, features = [\"test-hooks\"] }"),
+            "the store-schema dev-dependency must enable test-hooks through the workspace"
+        );
+        for name in [
+            "mdbx-sys",
+            "proptest",
+            "tempfile",
+            "alloy-primitives",
+            "ethereum_ssz",
+            "ssz_types",
+            "tree_hash",
+        ] {
+            assert!(
+                lines.contains(&format!("{name}.workspace = true").as_str()),
+                "cl-chain-columns must use the workspace {name} dependency"
+            );
+        }
+        assert!(
+            lines.contains(&"consensus-types = { workspace = true }"),
+            "cl-chain-columns must depend on consensus-types through the workspace"
+        );
+        assert!(
+            lines.contains(&"network-config = { workspace = true }"),
+            "cl-chain-columns must depend on network-config through the workspace"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-chain-columns must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn cl_chain_columns_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "cl-chain-columns = { path = \"crates/bn/cl-chain-columns\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin cl-chain-columns at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-chain-columns\""),
+            "workspace members must include crates/bn/cl-chain-columns"
+        );
+    }
+
+    #[test]
+    fn cl_chain_columns_unsafe_stays_in_test_code() {
+        let root = workspace_root().join("crates/bn/cl-chain-columns");
+        let sole = std::fs::read_to_string(root.join("tests/sole_writer.rs")).unwrap_or_default();
+        assert!(
+            sole.contains("#![allow(unsafe_code)]"),
+            "tests/sole_writer.rs must allow unsafe_code for the test-only MDBX calls"
+        );
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap_or_default();
+        assert!(!lib.contains("allow(unsafe_code)"), "src/lib.rs must not allow unsafe_code");
+        for rel in ["src/env.rs", "src/reader.rs", "src/writer.rs"] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
+            assert!(text.contains("unsafe"), "{rel} must exist and keep its test unsafe calls");
+            assert!(
+                !text.contains("#![allow(unsafe_code)]"),
+                "{rel} must not allow unsafe_code for the whole file"
+            );
+            let production = text.split("#[cfg(test)]").next().unwrap_or("");
+            let production_unsafe = production.lines().any(|line| {
+                let code = line.split("//").next().unwrap_or("");
+                code.contains("unsafe")
+            });
+            assert!(!production_unsafe, "{rel} must not use unsafe outside #[cfg(test)]");
+        }
+        let env = std::fs::read_to_string(root.join("src/env.rs")).unwrap_or_default();
+        let reader = std::fs::read_to_string(root.join("src/reader.rs")).unwrap_or_default();
+        let writer = std::fs::read_to_string(root.join("src/writer.rs")).unwrap_or_default();
+        for (label, text, name) in [
+            ("src/env.rs", env.as_str(), "unstamped_probe_store"),
+            ("src/reader.rs", reader.as_str(), "reader_env_is_read_only"),
+            ("src/writer.rs", writer.as_str(), "make_legacy_for_test"),
+            ("src/writer.rs", writer.as_str(), "env_opens_with_max_tables"),
+        ] {
+            assert!(allows_unsafe_on_fn(text, name), "{label} must allow unsafe_code on {name}");
+        }
+    }
+
+    fn allows_unsafe_on_fn(text: &str, name: &str) -> bool {
+        let Some(at) = text.find(&format!("fn {name}")) else {
+            return false;
+        };
+        text[..at].lines().rev().take(6).any(|line| line.contains("allow(unsafe_code)"))
     }
 
     #[test]
