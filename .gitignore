@@ -32,7 +32,7 @@ validator_keys/
 deposit_data-*.json
 slashing_protection.sqlite
 
-# Fetched spec-vector cache (lockfile is tracked)
+# Fetched spec-vector cache. Pins are testing/vectors.manifest.toml and testing/generated.lock.
 crates/rvc-spec-vectors/vectors/
 crates/vc/rvc-spec-vectors/vectors/
 

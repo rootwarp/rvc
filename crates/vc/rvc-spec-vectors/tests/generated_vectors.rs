@@ -86,7 +86,7 @@ fn write_generated_lock(path: &Path, fields: GeneratedFields<'_>) {
         output = fields.output,
         sha256 = fields.sha256,
     );
-    fs::write(path, body).expect("write vectors.lock");
+    fs::write(path, body).expect("write generated.lock");
 }
 
 struct GenFixture {
@@ -109,7 +109,7 @@ impl GenFixture {
             .expect("write stub requirements");
         fs::write(&output, b"artifact-body\n").expect("write artifact");
         let sha = sha256_hex(&output);
-        let lock = repo.join("crates/vc/rvc-spec-vectors/vectors.lock");
+        let lock = repo.join("testing/generated.lock");
         fs::create_dir_all(lock.parent().unwrap()).expect("mkdir lock dir");
         write_generated_lock(
             &lock,
@@ -281,8 +281,9 @@ fn test_verify_generated_requirements_must_pin_pydantic() {
 fn test_verify_generated_missing_block_fails() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path();
-    let lock = repo.join("vectors.lock");
-    fs::write(&lock, "SPEC_TAG=v-test\nSSZ_SPECS_TAG=ssz-test\n").expect("write lock");
+    let lock = repo.join("testing/generated.lock");
+    fs::create_dir_all(lock.parent().unwrap()).expect("mkdir lock dir");
+    fs::write(&lock, "SPEC_TAG=v-test\nSSZ_SPECS_TAG=ssz-test\n").expect("write generated.lock");
     let result = run_verify(&lock, repo);
     let log = combined(&result);
     assert!(!result.status.success(), "lock without [[generated]] must fail: {log}");

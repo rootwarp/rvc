@@ -794,12 +794,12 @@ def main() -> int:
     parser.add_argument(
         "--fork-version",
         required=True,
-        help="4-byte fork version (0x-prefixed hex); recorded in vectors.lock argv",
+        help="4-byte fork version (0x-prefixed hex); recorded in generated.lock argv",
     )
     parser.add_argument(
         "--genesis-validators-root",
         required=True,
-        help="32-byte genesis validators root (0x-prefixed hex); recorded in vectors.lock argv",
+        help="32-byte genesis validators root (0x-prefixed hex); recorded in generated.lock argv",
     )
     parser.add_argument(
         "--spec-tag",
