@@ -472,6 +472,18 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-engine",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-engine", "Engine API transport"),
     ),
+    // Pure Gloas gossip validation. Edges to consensus-types, fork-choice, and state-transition.
+    // No I/O and no BLS.
+    (
+        "gossip-validation",
+        class(
+            Layer::Base,
+            Group::Bn,
+            Product::BeaconNode,
+            "gossip-validation",
+            "Gloas gossip validation",
+        ),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1490,6 +1502,74 @@ mod unit_tests {
             .expect("jwt.rs");
         assert!(jwt.contains("use sha2_hmac::Sha256"), "jwt.rs must import Sha256 from sha2_hmac");
         assert!(!jwt.contains("use sha2::Sha256"), "jwt.rs must not import sha2 0.10");
+    }
+
+    #[test]
+    fn gossip_validation_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("gossip-validation").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "gossip-validation must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn gossip_validation_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "gossip-validation = { path = \"crates/bn/gossip-validation\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin gossip-validation at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/gossip-validation\""),
+            "workspace members must include crates/bn/gossip-validation"
+        );
+    }
+
+    #[test]
+    fn gossip_validation_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/gossip-validation/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "gossip-validation must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "gossip-validation must opt in to workspace lints");
+        for dep in [
+            "consensus-types = { workspace = true }",
+            "fork-choice = { workspace = true }",
+            "state-transition = { workspace = true }",
+            "state-transition = { workspace = true, features = [\"testing\"] }",
+        ] {
+            assert!(text.contains(dep), "gossip-validation must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("path = \"../"),
+            "gossip-validation must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn gossip_validation_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/gossip-validation");
+        let src = root.join("src");
+        assert!(src.is_dir(), "gossip-validation source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(
+            hits.is_empty(),
+            "production gossip-validation source must not use unsafe: {hits:?}"
+        );
     }
 
     #[test]

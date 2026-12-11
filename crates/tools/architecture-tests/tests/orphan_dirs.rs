@@ -28,6 +28,7 @@
 //! ESM-2.7 (`testkit`) raises it to 47.
 //! ESM-2.8 (`fork-choice`) raises it to 48.
 //! ESM-4.3 (`cl-engine`) raises it to 49.
+//! ESM-2.9 (`gossip-validation`) raises it to 50.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -59,7 +60,8 @@ use rvc_architecture_tests::{
 /// ESM-2.7 (`testkit`) raises it to 47.
 /// ESM-2.8 (`fork-choice`) raises it to 48.
 /// ESM-4.3 (`cl-engine`) raises it to 49.
-const EXPECTED_MEMBER_COUNT: usize = 49;
+/// ESM-2.9 (`gossip-validation`) raises it to 50.
+const EXPECTED_MEMBER_COUNT: usize = 50;
 
 // ---------------------------------------------------------------------------
 // Enumeration

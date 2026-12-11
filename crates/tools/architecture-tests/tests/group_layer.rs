@@ -30,6 +30,9 @@
 //! on `ipc` for `socket_tempdir`.
 //! `cl-engine` is in `crates/bn`. It depends on `ethswarm-proto` and `ipc` in `bn`.
 //! It dev-depends on `testkit` in `tools` and on itself.
+//! `gossip-validation` is in `crates/bn`. It depends on `consensus-types` in
+//! `common` and on `fork-choice` and `state-transition` in `bn`. It dev-depends
+//! on `state-transition` for the testing feature.
 
 use std::path::PathBuf;
 
@@ -495,6 +498,29 @@ fn cl_engine_depends_on_bn_and_tools_and_not_on_vc() {
         mine.iter().any(|dep| dep.to == "cl-engine" && dep.kind == DepKind::Dev),
         "cl-engine must dev-depend on itself for test-support: {mine:?}"
     );
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn gossip_validation_depends_on_bn_and_common_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "gossip-validation").collect();
+    for (to, group, kind) in [
+        ("consensus-types", Group::Common, DepKind::Normal),
+        ("fork-choice", Group::Bn, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Dev),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "gossip-validation must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");
