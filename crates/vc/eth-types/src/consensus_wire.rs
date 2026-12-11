@@ -7,8 +7,9 @@
 //! Electra attestations map to `fulu` (the Electra shape Fulu inherits). Gloas
 //! progressive attestations are a different shape and are not used here.
 //! `SyncAggregatorSelectionData` is the `consensus-types` container itself.
-//! Electra/Fulu blocks are a later step. Pre-Electra and blinded containers
-//! have no `consensus-types` twin.
+//! Electra/Fulu bodies map to `fulu::BeaconBlockBody`. `BeaconBlock` and
+//! `SignedBeaconBlock` stay: their body is opaque SSZ bytes. Blinded bodies,
+//! Deneb bodies, and pre-Electra containers stay in this crate.
 
 use consensus_types::common::Deposit as CtDeposit;
 use consensus_types::common::{
@@ -21,13 +22,18 @@ use consensus_types::common::{
     SignedBeaconBlockHeader as CtSignedBeaconBlockHeader,
     SignedContributionAndProof as CtSignedContributionAndProof,
     SignedVoluntaryExit as CtSignedVoluntaryExit, SigningData as CtSigningData,
-    SyncCommitteeContribution as CtSyncCommitteeContribution,
+    SyncAggregate as CtSyncAggregate, SyncCommitteeContribution as CtSyncCommitteeContribution,
     SyncCommitteeMessage as CtSyncCommitteeMessage, VoluntaryExit as CtVoluntaryExit,
-    Withdrawal as CtWithdrawal,
+    Withdrawal as CtWithdrawal, WithdrawalRequest as CtWithdrawalRequest,
+};
+use consensus_types::common::{
+    ConsolidationRequest as CtConsolidationRequest, DepositRequest as CtDepositRequest,
 };
 use consensus_types::fulu::{
     AggregateAndProof as CtAggregateAndProof, Attestation as CtFuluAttestation,
-    AttesterSlashing as CtAttesterSlashing, IndexedAttestation as CtIndexedAttestation,
+    AttesterSlashing as CtAttesterSlashing, BeaconBlockBody as CtBeaconBlockBody,
+    ExecutionPayload as CtExecutionPayload, ExecutionPayloadHeader as CtExecutionPayloadHeader,
+    ExecutionRequests as CtExecutionRequests, IndexedAttestation as CtIndexedAttestation,
     SignedAggregateAndProof as CtSignedAggregateAndProof,
 };
 use consensus_types::gloas::{
@@ -36,19 +42,22 @@ use consensus_types::gloas::{
     ProposerPreferences as CtProposerPreferences,
     SignedProposerPreferences as CtSignedProposerPreferences,
 };
-use consensus_types::primitives::{Address, B256};
+use consensus_types::primitives::{Address, B256, U256};
 use consensus_types::Mainnet;
 use ssz::{BitList, BitVector, Decode, Encode};
 use ssz_types::typenum::Unsigned;
-use ssz_types::FixedVector;
+use ssz_types::{FixedVector, VariableList};
 
 use crate::aggregation::{
     ElectraAggregateAndProof, ElectraAttestation, SignedElectraAggregateAndProof,
 };
 use crate::block_body::{
-    AttesterSlashingElectra, BlsToExecutionChange as BodyBlsToExecutionChange, Deposit, Eth1Data,
+    AttesterSlashingElectra, BeaconBlockBodyElectra,
+    BlsToExecutionChange as BodyBlsToExecutionChange, ConsolidationRequest, Deposit,
+    DepositRequest, Eth1Data, ExecutionPayload, ExecutionPayloadHeader, ExecutionRequests,
     IndexedAttestationElectra, ProposerSlashing, SignedBeaconBlockHeader,
-    SignedBlsToExecutionChange as BodySignedBlsToExecutionChange, Withdrawal,
+    SignedBlsToExecutionChange as BodySignedBlsToExecutionChange, SyncAggregate, Uint256,
+    Withdrawal, WithdrawalRequest,
 };
 use crate::deposit::{
     BLSToExecutionChange, DepositData, DepositMessage, SignedBLSToExecutionChange,
@@ -76,6 +85,12 @@ pub enum ConsensusWireError {
     /// SSZ bytes are not a `Bitvector` of `expected` bytes.
     #[error("bitvector must be {expected} bytes, got {len}")]
     BitVectorLength { expected: usize, len: usize },
+    /// A `List` is longer than its spec limit.
+    #[error("list length {len} exceeds {limit}")]
+    ListLength { limit: u64, len: usize },
+    /// A `Vector` does not have its spec length.
+    #[error("vector must hold {limit} items, got {len}")]
+    VectorLength { limit: u64, len: usize },
 }
 
 /// `C` is the `consensus-types` twin of `Self`.
@@ -154,6 +169,16 @@ impl FieldWire<Address> for [u8; 20] {
 
     fn from_consensus(value: Address) -> Self {
         value.0 .0
+    }
+}
+
+impl FieldWire<U256> for Uint256 {
+    fn to_consensus(self) -> U256 {
+        U256::from_le_bytes(self.0)
+    }
+
+    fn from_consensus(value: U256) -> Self {
+        Self(value.to_le_bytes())
     }
 }
 
@@ -544,6 +569,299 @@ impl From<CtSignedContributionAndProof<Mainnet>> for SignedContributionAndProof 
     }
 }
 
+wire_struct!(
+    DepositRequest,
+    CtDepositRequest,
+    pubkey,
+    withdrawal_credentials,
+    amount,
+    signature,
+    index
+);
+wire_struct!(WithdrawalRequest, CtWithdrawalRequest, source_address, validator_pubkey, amount);
+wire_struct!(
+    ConsolidationRequest,
+    CtConsolidationRequest,
+    source_address,
+    source_pubkey,
+    target_pubkey
+);
+
+fn bounded_list<T, N: Unsigned>(items: Vec<T>) -> Result<VariableList<T, N>, ConsensusWireError> {
+    let len = items.len();
+    VariableList::new(items).map_err(|_| ConsensusWireError::ListLength { limit: N::to_u64(), len })
+}
+
+fn bounded_vector<T, N: Unsigned>(items: Vec<T>) -> Result<FixedVector<T, N>, ConsensusWireError> {
+    let len = items.len();
+    FixedVector::new(items)
+        .map_err(|_| ConsensusWireError::VectorLength { limit: N::to_u64(), len })
+}
+
+fn map_list<T, U, N: Unsigned>(
+    list: VariableList<T, N>,
+    f: impl FnMut(T) -> Result<U, ConsensusWireError>,
+) -> Result<VariableList<U, N>, ConsensusWireError> {
+    let items = list.into_iter().map(f).collect::<Result<Vec<_>, _>>()?;
+    bounded_list(items)
+}
+
+fn map_byte_lists<N: Unsigned, M: Unsigned>(
+    list: VariableList<VariableList<u8, M>, N>,
+) -> Result<VariableList<VariableList<u8, M>, N>, ConsensusWireError> {
+    map_list(list, |tx| map_list(tx, Ok))
+}
+
+fn sync_bits<N: Unsigned>(bits: &BitVector<N>) -> Result<BitVector<N>, ConsensusWireError> {
+    bitvector_from_ssz(&bits.as_ssz_bytes())
+}
+
+impl TryFrom<SyncAggregate> for CtSyncAggregate<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: SyncAggregate) -> Result<Self, Self::Error> {
+        Ok(Self {
+            sync_committee_bits: sync_bits(&value.sync_committee_bits)?,
+            sync_committee_signature: value.sync_committee_signature,
+        })
+    }
+}
+
+impl TryFrom<CtSyncAggregate<Mainnet>> for SyncAggregate {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: CtSyncAggregate<Mainnet>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            sync_committee_bits: sync_bits(&value.sync_committee_bits)?,
+            sync_committee_signature: value.sync_committee_signature,
+        })
+    }
+}
+
+fn execution_payload_to(
+    value: ExecutionPayload,
+) -> Result<CtExecutionPayload<Mainnet>, ConsensusWireError> {
+    Ok(CtExecutionPayload {
+        parent_hash: FieldWire::to_consensus(value.parent_hash),
+        fee_recipient: FieldWire::to_consensus(value.fee_recipient),
+        state_root: FieldWire::to_consensus(value.state_root),
+        receipts_root: FieldWire::to_consensus(value.receipts_root),
+        logs_bloom: bounded_vector(value.logs_bloom.into_iter().collect())?,
+        prev_randao: FieldWire::to_consensus(value.prev_randao),
+        block_number: value.block_number,
+        gas_limit: value.gas_limit,
+        gas_used: value.gas_used,
+        timestamp: value.timestamp,
+        extra_data: map_list(value.extra_data, Ok)?,
+        base_fee_per_gas: FieldWire::to_consensus(value.base_fee_per_gas),
+        block_hash: FieldWire::to_consensus(value.block_hash),
+        transactions: map_byte_lists(value.transactions)?,
+        withdrawals: map_list(value.withdrawals, |item| Ok(CtWithdrawal::from(item)))?,
+        blob_gas_used: value.blob_gas_used,
+        excess_blob_gas: value.excess_blob_gas,
+    })
+}
+
+fn execution_payload_from(
+    value: CtExecutionPayload<Mainnet>,
+) -> Result<ExecutionPayload, ConsensusWireError> {
+    Ok(ExecutionPayload {
+        parent_hash: FieldWire::from_consensus(value.parent_hash),
+        fee_recipient: FieldWire::from_consensus(value.fee_recipient),
+        state_root: FieldWire::from_consensus(value.state_root),
+        receipts_root: FieldWire::from_consensus(value.receipts_root),
+        logs_bloom: bounded_vector(value.logs_bloom.into_iter().collect())?,
+        prev_randao: FieldWire::from_consensus(value.prev_randao),
+        block_number: value.block_number,
+        gas_limit: value.gas_limit,
+        gas_used: value.gas_used,
+        timestamp: value.timestamp,
+        extra_data: map_list(value.extra_data, Ok)?,
+        base_fee_per_gas: FieldWire::from_consensus(value.base_fee_per_gas),
+        block_hash: FieldWire::from_consensus(value.block_hash),
+        transactions: map_byte_lists(value.transactions)?,
+        withdrawals: map_list(value.withdrawals, |item| Ok(Withdrawal::from(item)))?,
+        blob_gas_used: value.blob_gas_used,
+        excess_blob_gas: value.excess_blob_gas,
+    })
+}
+
+impl TryFrom<ExecutionPayload> for CtExecutionPayload<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: ExecutionPayload) -> Result<Self, Self::Error> {
+        execution_payload_to(value)
+    }
+}
+
+impl TryFrom<CtExecutionPayload<Mainnet>> for ExecutionPayload {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: CtExecutionPayload<Mainnet>) -> Result<Self, Self::Error> {
+        execution_payload_from(value)
+    }
+}
+
+fn execution_payload_header_to(
+    value: ExecutionPayloadHeader,
+) -> Result<CtExecutionPayloadHeader<Mainnet>, ConsensusWireError> {
+    Ok(CtExecutionPayloadHeader {
+        parent_hash: FieldWire::to_consensus(value.parent_hash),
+        fee_recipient: FieldWire::to_consensus(value.fee_recipient),
+        state_root: FieldWire::to_consensus(value.state_root),
+        receipts_root: FieldWire::to_consensus(value.receipts_root),
+        logs_bloom: bounded_vector(value.logs_bloom.into_iter().collect())?,
+        prev_randao: FieldWire::to_consensus(value.prev_randao),
+        block_number: value.block_number,
+        gas_limit: value.gas_limit,
+        gas_used: value.gas_used,
+        timestamp: value.timestamp,
+        extra_data: map_list(value.extra_data, Ok)?,
+        base_fee_per_gas: FieldWire::to_consensus(value.base_fee_per_gas),
+        block_hash: FieldWire::to_consensus(value.block_hash),
+        transactions_root: FieldWire::to_consensus(value.transactions_root),
+        withdrawals_root: FieldWire::to_consensus(value.withdrawals_root),
+        blob_gas_used: value.blob_gas_used,
+        excess_blob_gas: value.excess_blob_gas,
+    })
+}
+
+fn execution_payload_header_from(
+    value: CtExecutionPayloadHeader<Mainnet>,
+) -> Result<ExecutionPayloadHeader, ConsensusWireError> {
+    Ok(ExecutionPayloadHeader {
+        parent_hash: FieldWire::from_consensus(value.parent_hash),
+        fee_recipient: FieldWire::from_consensus(value.fee_recipient),
+        state_root: FieldWire::from_consensus(value.state_root),
+        receipts_root: FieldWire::from_consensus(value.receipts_root),
+        logs_bloom: bounded_vector(value.logs_bloom.into_iter().collect())?,
+        prev_randao: FieldWire::from_consensus(value.prev_randao),
+        block_number: value.block_number,
+        gas_limit: value.gas_limit,
+        gas_used: value.gas_used,
+        timestamp: value.timestamp,
+        extra_data: map_list(value.extra_data, Ok)?,
+        base_fee_per_gas: FieldWire::from_consensus(value.base_fee_per_gas),
+        block_hash: FieldWire::from_consensus(value.block_hash),
+        transactions_root: FieldWire::from_consensus(value.transactions_root),
+        withdrawals_root: FieldWire::from_consensus(value.withdrawals_root),
+        blob_gas_used: value.blob_gas_used,
+        excess_blob_gas: value.excess_blob_gas,
+    })
+}
+
+impl TryFrom<ExecutionPayloadHeader> for CtExecutionPayloadHeader<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: ExecutionPayloadHeader) -> Result<Self, Self::Error> {
+        execution_payload_header_to(value)
+    }
+}
+
+impl TryFrom<CtExecutionPayloadHeader<Mainnet>> for ExecutionPayloadHeader {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: CtExecutionPayloadHeader<Mainnet>) -> Result<Self, Self::Error> {
+        execution_payload_header_from(value)
+    }
+}
+
+fn execution_requests_to(
+    value: ExecutionRequests,
+) -> Result<CtExecutionRequests<Mainnet>, ConsensusWireError> {
+    Ok(CtExecutionRequests {
+        deposits: map_list(value.deposits, |item| Ok(CtDepositRequest::from(item)))?,
+        withdrawals: map_list(value.withdrawals, |item| Ok(CtWithdrawalRequest::from(item)))?,
+        consolidations: map_list(value.consolidations, |item| {
+            Ok(CtConsolidationRequest::from(item))
+        })?,
+    })
+}
+
+fn execution_requests_from(
+    value: CtExecutionRequests<Mainnet>,
+) -> Result<ExecutionRequests, ConsensusWireError> {
+    Ok(ExecutionRequests {
+        deposits: map_list(value.deposits, |item| Ok(DepositRequest::from(item)))?,
+        withdrawals: map_list(value.withdrawals, |item| Ok(WithdrawalRequest::from(item)))?,
+        consolidations: map_list(value.consolidations, |item| {
+            Ok(ConsolidationRequest::from(item))
+        })?,
+    })
+}
+
+impl TryFrom<ExecutionRequests> for CtExecutionRequests<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: ExecutionRequests) -> Result<Self, Self::Error> {
+        execution_requests_to(value)
+    }
+}
+
+impl TryFrom<CtExecutionRequests<Mainnet>> for ExecutionRequests {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: CtExecutionRequests<Mainnet>) -> Result<Self, Self::Error> {
+        execution_requests_from(value)
+    }
+}
+
+fn beacon_block_body_to(
+    value: BeaconBlockBodyElectra,
+) -> Result<CtBeaconBlockBody<Mainnet>, ConsensusWireError> {
+    Ok(CtBeaconBlockBody {
+        randao_reveal: value.randao_reveal,
+        eth1_data: value.eth1_data.into(),
+        graffiti: FieldWire::to_consensus(value.graffiti),
+        proposer_slashings: map_list(value.proposer_slashings, |item| Ok(item.into()))?,
+        attester_slashings: map_list(value.attester_slashings, |item| Ok(item.into()))?,
+        attestations: map_list(value.attestations, |item| item.try_into())?,
+        deposits: map_list(value.deposits, |item| Ok(item.into()))?,
+        voluntary_exits: map_list(value.voluntary_exits, |item| item.try_into())?,
+        sync_aggregate: value.sync_aggregate.try_into()?,
+        execution_payload: value.execution_payload.try_into()?,
+        bls_to_execution_changes: map_list(value.bls_to_execution_changes, |item| Ok(item.into()))?,
+        blob_kzg_commitments: map_list(value.blob_kzg_commitments, Ok)?,
+        execution_requests: value.execution_requests.try_into()?,
+    })
+}
+
+fn beacon_block_body_from(
+    value: CtBeaconBlockBody<Mainnet>,
+) -> Result<BeaconBlockBodyElectra, ConsensusWireError> {
+    Ok(BeaconBlockBodyElectra {
+        randao_reveal: value.randao_reveal,
+        eth1_data: value.eth1_data.into(),
+        graffiti: FieldWire::from_consensus(value.graffiti),
+        proposer_slashings: map_list(value.proposer_slashings, |item| Ok(item.into()))?,
+        attester_slashings: map_list(value.attester_slashings, |item| Ok(item.into()))?,
+        attestations: map_list(value.attestations, |item| Ok(item.into()))?,
+        deposits: map_list(value.deposits, |item| Ok(item.into()))?,
+        voluntary_exits: map_list(value.voluntary_exits, |item| Ok(item.into()))?,
+        sync_aggregate: value.sync_aggregate.try_into()?,
+        execution_payload: value.execution_payload.try_into()?,
+        bls_to_execution_changes: map_list(value.bls_to_execution_changes, |item| Ok(item.into()))?,
+        blob_kzg_commitments: map_list(value.blob_kzg_commitments, Ok)?,
+        execution_requests: value.execution_requests.try_into()?,
+    })
+}
+
+impl TryFrom<BeaconBlockBodyElectra> for CtBeaconBlockBody<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: BeaconBlockBodyElectra) -> Result<Self, Self::Error> {
+        beacon_block_body_to(value)
+    }
+}
+
+impl TryFrom<CtBeaconBlockBody<Mainnet>> for BeaconBlockBodyElectra {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: CtBeaconBlockBody<Mainnet>) -> Result<Self, Self::Error> {
+        beacon_block_body_from(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +906,23 @@ mod tests {
         let consensus = C::try_from(eth.clone()).expect("sample BLS signature is 96 bytes");
         assert_eq!(E::from(consensus.clone()), eth);
         assert_eq!(consensus.as_ssz_bytes(), eth_ssz);
+        assert_eq!(eth.tree_hash_root(), consensus.tree_hash_root());
+    }
+
+    fn assert_try_both<E, C>(eth: E)
+    where
+        E: Clone
+            + PartialEq
+            + std::fmt::Debug
+            + Encode
+            + TreeHash
+            + TryFrom<C, Error = ConsensusWireError>,
+        C: Clone + Encode + TreeHash + TryFrom<E, Error = ConsensusWireError>,
+    {
+        let consensus = C::try_from(eth.clone()).expect("sample fits the consensus container");
+        let back = E::try_from(consensus.clone()).expect("sample fits the eth container");
+        assert_eq!(back, eth);
+        assert_eq!(eth.as_ssz_bytes(), consensus.as_ssz_bytes());
         assert_eq!(eth.tree_hash_root(), consensus.tree_hash_root());
     }
 
@@ -1263,5 +1598,397 @@ mod tests {
         assert_rejects_bad_signatures::<_, CtSignedContributionAndProof<Mainnet>>(|signature| {
             SignedContributionAndProof { message: sample_contribution_and_proof(), signature }
         });
+    }
+
+    fn one<T, N: Unsigned>(item: T) -> VariableList<T, N> {
+        VariableList::new(vec![item]).expect("one sample item fits the spec list")
+    }
+
+    fn logs_bloom(first: u8, last: u8) -> FixedVector<u8, crate::block_body::BytesPerLogsBloom> {
+        let mut bytes = vec![0u8; 256];
+        bytes[0] = first;
+        bytes[255] = last;
+        FixedVector::new(bytes).expect("logs bloom is 256 bytes")
+    }
+
+    fn sample_base_fee() -> Uint256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x10;
+        bytes[15] = 0x7a;
+        bytes[31] = 0x02;
+        Uint256(bytes)
+    }
+
+    fn sample_sync_aggregate() -> SyncAggregate {
+        let mut bits = vec![0u8; 64];
+        bits[0] = 0xa5;
+        bits[31] = 0x3c;
+        bits[63] = 0x81;
+        SyncAggregate {
+            sync_committee_bits: BitVector::from_ssz_bytes(&bits)
+                .expect("sync aggregate bits are 64 bytes"),
+            sync_committee_signature: [0x5a; 96],
+        }
+    }
+
+    fn sample_deposit() -> Deposit {
+        let mut nodes = vec![[0u8; 32]; 33];
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node[0] = u8::try_from(i).expect("proof index fits in one byte");
+            node[31] = 0xcd;
+        }
+        Deposit {
+            proof: FixedVector::new(nodes).expect("deposit proof has 33 nodes"),
+            data: sample_deposit_data(),
+        }
+    }
+
+    fn sample_proposer_slashing() -> ProposerSlashing {
+        ProposerSlashing {
+            signed_header_1: sample_signed_header(),
+            signed_header_2: SignedBeaconBlockHeader {
+                message: BeaconBlockHeader {
+                    slot: 129,
+                    proposer_index: 9,
+                    parent_root: root(0x01),
+                    state_root: root(0x08),
+                    body_root: root(0x09),
+                },
+                signature: [0x47; 96],
+            },
+        }
+    }
+
+    fn sample_attester_slashing() -> AttesterSlashingElectra {
+        AttesterSlashingElectra {
+            attestation_1: sample_indexed(vec![3, 9], 0x44),
+            attestation_2: sample_indexed(vec![4, 10], 0x45),
+        }
+    }
+
+    fn sample_body_bls_change() -> BodySignedBlsToExecutionChange {
+        BodySignedBlsToExecutionChange {
+            message: BodyBlsToExecutionChange {
+                validator_index: 42,
+                from_bls_pubkey: [0xdd; 48],
+                to_execution_address: [0xee; 20],
+            },
+            signature: [0xff; 96],
+        }
+    }
+
+    fn sample_deposit_request() -> DepositRequest {
+        DepositRequest {
+            pubkey: [0x11; 48],
+            withdrawal_credentials: root(0x22),
+            amount: 32_000_000_000,
+            signature: [0x33; 96],
+            index: 7,
+        }
+    }
+
+    fn sample_withdrawal_request() -> WithdrawalRequest {
+        WithdrawalRequest {
+            source_address: [0x44; 20],
+            validator_pubkey: [0x55; 48],
+            amount: 1_000_000_000,
+        }
+    }
+
+    fn sample_consolidation_request() -> ConsolidationRequest {
+        ConsolidationRequest {
+            source_address: [0x66; 20],
+            source_pubkey: [0x77; 48],
+            target_pubkey: [0x88; 48],
+        }
+    }
+
+    fn sample_execution_requests() -> ExecutionRequests {
+        ExecutionRequests {
+            deposits: one(sample_deposit_request()),
+            withdrawals: one(sample_withdrawal_request()),
+            consolidations: one(sample_consolidation_request()),
+        }
+    }
+
+    fn sample_execution_payload() -> ExecutionPayload {
+        let tx = VariableList::<u8, crate::block_body::MaxBytesPerTransaction>::new(vec![
+            0x02, 0xab, 0xcd, 0x11,
+        ])
+        .expect("sample transaction fits MAX_BYTES_PER_TRANSACTION");
+        ExecutionPayload {
+            parent_hash: root(0x55),
+            fee_recipient: [0x66; 20],
+            state_root: root(0x77),
+            receipts_root: root(0x88),
+            logs_bloom: logs_bloom(0xab, 0xcd),
+            prev_randao: root(0x99),
+            block_number: 12_345,
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            timestamp: 1_700_000_000,
+            extra_data: VariableList::new(b"rvc-wire".to_vec())
+                .expect("sample extra data fits MAX_EXTRA_DATA_BYTES"),
+            base_fee_per_gas: sample_base_fee(),
+            block_hash: root(0xaa),
+            transactions: one(tx),
+            withdrawals: one(Withdrawal {
+                index: 5,
+                validator_index: 6,
+                address: [0xab; 20],
+                amount: 1_000_000_000,
+            }),
+            blob_gas_used: 131_072,
+            excess_blob_gas: 3_938_176,
+        }
+    }
+
+    fn sample_execution_payload_header() -> ExecutionPayloadHeader {
+        let payload = sample_execution_payload();
+        ExecutionPayloadHeader {
+            parent_hash: payload.parent_hash,
+            fee_recipient: payload.fee_recipient,
+            state_root: payload.state_root,
+            receipts_root: payload.receipts_root,
+            logs_bloom: payload.logs_bloom,
+            prev_randao: payload.prev_randao,
+            block_number: payload.block_number,
+            gas_limit: payload.gas_limit,
+            gas_used: payload.gas_used,
+            timestamp: payload.timestamp,
+            extra_data: payload.extra_data,
+            base_fee_per_gas: payload.base_fee_per_gas,
+            block_hash: payload.block_hash,
+            transactions_root: root(0x71),
+            withdrawals_root: root(0x72),
+            blob_gas_used: payload.blob_gas_used,
+            excess_blob_gas: payload.excess_blob_gas,
+        }
+    }
+
+    fn sample_electra_body() -> BeaconBlockBodyElectra {
+        let mut graffiti = [0x42u8; 32];
+        graffiti[0] = 0x72;
+        graffiti[31] = 0x21;
+        BeaconBlockBodyElectra {
+            randao_reveal: [0x11; 96],
+            eth1_data: Eth1Data {
+                deposit_root: root(0x10),
+                deposit_count: 4,
+                block_hash: root(0x20),
+            },
+            graffiti,
+            proposer_slashings: one(sample_proposer_slashing()),
+            attester_slashings: one(sample_attester_slashing()),
+            attestations: one(sample_electra_attestation()),
+            deposits: one(sample_deposit()),
+            voluntary_exits: one(SignedVoluntaryExit {
+                message: VoluntaryExit { epoch: 100, validator_index: 42 },
+                signature: vec![0xaa; 96],
+            }),
+            sync_aggregate: sample_sync_aggregate(),
+            execution_payload: sample_execution_payload(),
+            bls_to_execution_changes: one(sample_body_bls_change()),
+            blob_kzg_commitments: one([0xab; 48]),
+            execution_requests: sample_execution_requests(),
+        }
+    }
+
+    round_trip_test!(
+        test_deposit_request_consensus_round_trip,
+        CtDepositRequest,
+        sample_deposit_request()
+    );
+    round_trip_test!(
+        test_withdrawal_request_consensus_round_trip,
+        CtWithdrawalRequest,
+        sample_withdrawal_request()
+    );
+    round_trip_test!(
+        test_consolidation_request_consensus_round_trip,
+        CtConsolidationRequest,
+        sample_consolidation_request()
+    );
+
+    #[test]
+    fn test_sync_aggregate_consensus_round_trip() {
+        assert_try_both::<_, CtSyncAggregate<Mainnet>>(sample_sync_aggregate());
+    }
+
+    #[test]
+    fn test_execution_requests_consensus_round_trip() {
+        assert_try_both::<_, CtExecutionRequests<Mainnet>>(sample_execution_requests());
+    }
+
+    #[test]
+    fn test_execution_payload_consensus_round_trip() {
+        assert_try_both::<_, CtExecutionPayload<Mainnet>>(sample_execution_payload());
+    }
+
+    #[test]
+    fn test_execution_payload_header_consensus_round_trip() {
+        assert_try_both::<_, CtExecutionPayloadHeader<Mainnet>>(sample_execution_payload_header());
+    }
+
+    #[test]
+    fn test_beacon_block_body_electra_consensus_round_trip() {
+        assert_try_both::<_, CtBeaconBlockBody<Mainnet>>(sample_electra_body());
+    }
+
+    #[test]
+    fn test_external_electra_body_consensus_round_trip() {
+        assert_try_both::<_, CtBeaconBlockBody<Mainnet>>(
+            crate::block_body::external_vector_electra_body(),
+        );
+    }
+
+    #[test]
+    fn test_sync_aggregate_rejects_bad_bits() {
+        let expected = <Mainnet as EthSpec>::SyncCommitteeSize::to_usize().div_ceil(8);
+        assert_eq!(expected, 64);
+        for len in [0usize, 63, 65] {
+            let err = bitvector_from_ssz::<crate::block_body::SyncCommitteeSize>(&vec![0xa5; len])
+                .expect_err("bad sync aggregate bits");
+            assert_eq!(err, ConsensusWireError::BitVectorLength { expected, len });
+        }
+    }
+
+    #[test]
+    fn test_logs_bloom_rejects_bad_width() {
+        let limit = <Mainnet as EthSpec>::BytesPerLogsBloom::to_u64();
+        for len in [0usize, 255, 257] {
+            let err = bounded_vector::<u8, crate::block_body::BytesPerLogsBloom>(vec![0xab; len])
+                .expect_err("bad logs bloom");
+            assert_eq!(err, ConsensusWireError::VectorLength { limit, len });
+        }
+    }
+
+    fn reject_over_cap<N: Unsigned>() {
+        let len = N::to_usize() + 1;
+        let err = bounded_list::<u8, N>(vec![0xab; len]).expect_err("list over the spec cap");
+        assert_eq!(err, ConsensusWireError::ListLength { limit: N::to_u64(), len });
+    }
+
+    #[test]
+    fn test_body_lists_reject_over_cap() {
+        use crate::block_body::{
+            MaxAttestationsElectra, MaxAttesterSlashingsElectra, MaxBlobCommitmentsPerBlock,
+            MaxBlsToExecutionChanges, MaxBytesPerTransaction, MaxConsolidationRequestsPerPayload,
+            MaxDepositRequestsPerPayload, MaxDeposits, MaxExtraDataBytes, MaxProposerSlashings,
+            MaxTransactionsPerPayload, MaxVoluntaryExits, MaxWithdrawalRequestsPerPayload,
+            MaxWithdrawalsPerPayload,
+        };
+        reject_over_cap::<MaxAttesterSlashingsElectra>();
+        reject_over_cap::<MaxConsolidationRequestsPerPayload>();
+        reject_over_cap::<MaxAttestationsElectra>();
+        reject_over_cap::<MaxProposerSlashings>();
+        reject_over_cap::<MaxDeposits>();
+        reject_over_cap::<MaxVoluntaryExits>();
+        reject_over_cap::<MaxBlsToExecutionChanges>();
+        reject_over_cap::<MaxWithdrawalsPerPayload>();
+        reject_over_cap::<MaxWithdrawalRequestsPerPayload>();
+        reject_over_cap::<MaxExtraDataBytes>();
+        reject_over_cap::<MaxBlobCommitmentsPerBlock>();
+        reject_over_cap::<MaxDepositRequestsPerPayload>();
+        reject_over_cap::<MaxTransactionsPerPayload>();
+        assert_eq!(
+            MaxBytesPerTransaction::USIZE,
+            <Mainnet as EthSpec>::MaxBytesPerTransaction::USIZE
+        );
+        assert_eq!(MaxBytesPerTransaction::USIZE, 1_073_741_824);
+        let short = bounded_list::<u8, MaxBytesPerTransaction>(vec![0x02, 0xab, 0xcd]);
+        assert!(short.is_ok(), "a short transaction fits MAX_BYTES_PER_TRANSACTION");
+    }
+
+    #[test]
+    fn test_electra_body_bounds_match_mainnet() {
+        use crate::block_body::{
+            BytesPerLogsBloom, MaxAttestationsElectra, MaxAttesterSlashingsElectra,
+            MaxBlobCommitmentsPerBlock, MaxBlsToExecutionChanges, MaxBytesPerTransaction,
+            MaxConsolidationRequestsPerPayload, MaxDepositRequestsPerPayload, MaxDeposits,
+            MaxExtraDataBytes, MaxProposerSlashings, MaxTransactionsPerPayload, MaxVoluntaryExits,
+            MaxWithdrawalRequestsPerPayload, MaxWithdrawalsPerPayload, SyncCommitteeSize,
+        };
+        macro_rules! same {
+            ($eth:ty, $ct:ty) => {
+                assert_eq!(<$eth as Unsigned>::USIZE, <$ct as Unsigned>::USIZE);
+            };
+        }
+        same!(MaxProposerSlashings, <Mainnet as EthSpec>::MaxProposerSlashings);
+        same!(MaxAttesterSlashingsElectra, <Mainnet as EthSpec>::MaxAttesterSlashings);
+        same!(MaxAttestationsElectra, <Mainnet as EthSpec>::MaxAttestations);
+        same!(MaxDeposits, <Mainnet as EthSpec>::MaxDeposits);
+        same!(MaxVoluntaryExits, <Mainnet as EthSpec>::MaxVoluntaryExits);
+        same!(MaxBlsToExecutionChanges, <Mainnet as EthSpec>::MaxBlsToExecutionChanges);
+        same!(MaxBytesPerTransaction, <Mainnet as EthSpec>::MaxBytesPerTransaction);
+        same!(MaxTransactionsPerPayload, <Mainnet as EthSpec>::MaxTransactionsPerPayload);
+        same!(BytesPerLogsBloom, <Mainnet as EthSpec>::BytesPerLogsBloom);
+        same!(MaxExtraDataBytes, <Mainnet as EthSpec>::MaxExtraDataBytes);
+        same!(MaxWithdrawalsPerPayload, <Mainnet as EthSpec>::MaxWithdrawalsPerPayload);
+        same!(MaxBlobCommitmentsPerBlock, <Mainnet as EthSpec>::MaxBlobCommitmentsPerBlock);
+        same!(MaxDepositRequestsPerPayload, <Mainnet as EthSpec>::MaxDepositRequestsPerPayload);
+        same!(
+            MaxWithdrawalRequestsPerPayload,
+            <Mainnet as EthSpec>::MaxWithdrawalRequestsPerPayload
+        );
+        same!(
+            MaxConsolidationRequestsPerPayload,
+            <Mainnet as EthSpec>::MaxConsolidationRequestsPerPayload
+        );
+        same!(SyncCommitteeSize, <Mainnet as EthSpec>::SyncCommitteeSize);
+    }
+
+    #[test]
+    fn test_beacon_block_body_electra_rejects_bad_attestation_signature() {
+        for len in [0usize, 95, 97] {
+            let mut eth = sample_electra_body();
+            eth.attestations = one(ElectraAttestation {
+                signature: vec![0x11; len],
+                ..sample_electra_attestation()
+            });
+            let err = CtBeaconBlockBody::<Mainnet>::try_from(eth).expect_err("bad signature");
+            assert_eq!(err, ConsensusWireError::SignatureLength { len });
+        }
+    }
+
+    #[test]
+    fn test_beacon_block_body_electra_rejects_bad_aggregation_bits() {
+        let limit = <Mainnet as EthSpec>::MaxValidatorsPerSlot::to_u64();
+        for bits in [Vec::new(), vec![0x00], vec![0xff; 16_386]] {
+            let mut eth = sample_electra_body();
+            eth.attestations = one(ElectraAttestation {
+                aggregation_bits: bits.clone(),
+                ..sample_electra_attestation()
+            });
+            let err = CtBeaconBlockBody::<Mainnet>::try_from(eth).expect_err("bad bitlist");
+            assert_eq!(err, ConsensusWireError::BitList { limit, len: bits.len() });
+        }
+    }
+
+    #[test]
+    fn test_beacon_block_body_electra_rejects_bad_committee_bits() {
+        let expected = <Mainnet as EthSpec>::MaxCommitteesPerSlot::to_usize().div_ceil(8);
+        for len in [0usize, 7, 9] {
+            let mut eth = sample_electra_body();
+            eth.attestations = one(ElectraAttestation {
+                committee_bits: vec![0x01; len],
+                ..sample_electra_attestation()
+            });
+            let err = CtBeaconBlockBody::<Mainnet>::try_from(eth).expect_err("bad bitvector");
+            assert_eq!(err, ConsensusWireError::BitVectorLength { expected, len });
+        }
+    }
+
+    #[test]
+    fn test_beacon_block_body_electra_rejects_bad_exit_signature() {
+        for len in [0usize, 95, 97] {
+            let mut eth = sample_electra_body();
+            eth.voluntary_exits = one(SignedVoluntaryExit {
+                message: VoluntaryExit { epoch: 100, validator_index: 42 },
+                signature: vec![0x11; len],
+            });
+            let err = CtBeaconBlockBody::<Mainnet>::try_from(eth).expect_err("bad signature");
+            assert_eq!(err, ConsensusWireError::SignatureLength { len });
+        }
     }
 }
