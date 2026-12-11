@@ -501,6 +501,12 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "svc-runtime",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "svc-runtime", "service bootstrap"),
     ),
+    // discv5 peer discovery. Edges to ethswarm-proto, ipc, p2p-wire, node-key,
+    // and svc-runtime in bn, and to consensus-types and network-config in common.
+    (
+        "cl-discv5",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-discv5", "discv5 peer discovery"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1823,6 +1829,119 @@ mod unit_tests {
         let mut hits = Vec::new();
         collect_unsafe_lines(&src, &root, &mut hits);
         assert!(hits.is_empty(), "production svc-runtime source must not use unsafe: {hits:?}");
+    }
+
+    #[test]
+    fn cl_discv5_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-discv5").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-discv5 must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn cl_discv5_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-discv5 = { path = \"crates/bn/cl-discv5\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-discv5 at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-discv5\""),
+            "workspace members must include crates/bn/cl-discv5"
+        );
+        assert!(
+            text.contains("discv5 = \"0.12.0\""),
+            "workspace dependencies must provide discv5 0.12.0 with no features"
+        );
+        assert!(text.contains("enr = \"0.14\""), "workspace dependencies must provide enr 0.14");
+        assert!(
+            text.contains("alloy-rlp = \"0.3\""),
+            "workspace dependencies must provide alloy-rlp 0.3"
+        );
+        let discv5_enables_libp2p = text.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("discv5") && trimmed.contains("libp2p")
+        });
+        assert!(
+            !discv5_enables_libp2p,
+            "the discv5 workspace entry must not enable the libp2p feature"
+        );
+    }
+
+    #[test]
+    fn cl_discv5_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-discv5/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-discv5 must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-discv5 must opt in to workspace lints");
+        for dep in [
+            "ethswarm-proto = { workspace = true }",
+            "ipc = { workspace = true }",
+            "tonic = { workspace = true }",
+            "p2p-wire = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "discv5 = { workspace = true }",
+            "enr = { workspace = true }",
+            "alloy-rlp = { workspace = true }",
+            "tokio = { workspace = true }",
+            "prometheus-client = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "node-key = { workspace = true }",
+            "tracing = { workspace = true }",
+            "svc-runtime = { workspace = true }",
+            "network-config = { workspace = true }",
+            "serde = { workspace = true }",
+            "tokio-stream = { workspace = true }",
+            "cl-discv5 = { path = \".\", features = [\"test-config\"] }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+            "svc-runtime = { workspace = true, features = [\"testkit\"] }",
+            "tokio = { workspace = true, features = [\"test-util\"] }",
+            "tempfile = { workspace = true }",
+            "data-encoding = { workspace = true }",
+            "rustix = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "cl-discv5 must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            !text.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#')
+                    && trimmed.contains("discv5")
+                    && trimmed.contains("libp2p")
+            }),
+            "cl-discv5 must not enable discv5's libp2p feature"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-discv5 must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn cl_discv5_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/cl-discv5");
+        let src = root.join("src");
+        assert!(src.is_dir(), "cl-discv5 source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production cl-discv5 source must not use unsafe: {hits:?}");
     }
 
     #[test]
