@@ -36,6 +36,9 @@
 //! `gossip-validation` is in `crates/bn`. It depends on `consensus-types` in
 //! `common` and on `fork-choice` and `state-transition` in `bn`. It dev-depends
 //! on `state-transition` for the testing feature.
+//! `svc-runtime` is in `crates/bn`. It depends on `ethswarm-proto` and `ipc` in
+//! `bn`, and on `network-config` in `common`. It dev-depends on `cl-engine` and
+//! on `ipc` for the testkit feature.
 
 use std::path::PathBuf;
 
@@ -592,6 +595,39 @@ fn spec_tests_is_tools_and_depends_on_bn_and_common() {
         assert!(
             mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
             "spec-tests must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn svc_runtime_depends_on_bn_and_common_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "svc-runtime");
+    assert!(node.is_some(), "svc-runtime must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/bn/svc-runtime/Cargo.toml"),
+        "svc-runtime must live in crates/bn, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "svc-runtime").collect();
+    for (to, group, kind) in [
+        ("ethswarm-proto", Group::Bn, DepKind::Normal),
+        ("ipc", Group::Bn, DepKind::Normal),
+        ("network-config", Group::Common, DepKind::Normal),
+        ("cl-engine", Group::Bn, DepKind::Dev),
+        ("ipc", Group::Bn, DepKind::Dev),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "svc-runtime must {kind:?}-depend on {to}: {mine:?}"
         );
     }
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");

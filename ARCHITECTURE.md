@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 52 crates (3 binaries + 49 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 53 crates (3 binaries + 50 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -63,6 +63,7 @@ graph TD
     SPEC_TESTS["spec-tests<br/><i>consensus spec runner</i>"]
     STATE_TRANSITION["state-transition<br/><i>Gloas state transition</i>"]
     STORE_SCHEMA["store-schema<br/><i>MDBX store schema</i>"]
+    SVC_RUNTIME["svc-runtime<br/><i>service bootstrap</i>"]
     TESTKIT["testkit<br/><i>capture and replay</i>"]
 
     BEACON --> RVC_ETH_TYPES
@@ -203,6 +204,9 @@ graph TD
     SPEC_TESTS --> STATE_TRANSITION
     STATE_TRANSITION --> CONSENSUS_TYPES
     STORE_SCHEMA --> CONSENSUS_TYPES
+    SVC_RUNTIME --> ETHSWARM_PROTO
+    SVC_RUNTIME --> IPC
+    SVC_RUNTIME --> NETWORK_CONFIG
     TESTKIT --> CONSENSUS_TYPES
     TESTKIT --> CRYPTO_BLS
     TESTKIT --> ENGINE_API
@@ -263,6 +267,7 @@ graph TD
     style SPEC_TESTS fill:#adb5bd,color:#333
     style STATE_TRANSITION fill:#51cf66,color:#fff
     style STORE_SCHEMA fill:#51cf66,color:#fff
+    style SVC_RUNTIME fill:#51cf66,color:#fff
     style TESTKIT fill:#adb5bd,color:#333
 ```
 

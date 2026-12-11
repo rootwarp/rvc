@@ -987,6 +987,9 @@ jobs:
       - name: Peer credentials, socket directory and stale-socket tests
         run: cargo test -p ipc --test peercred --locked
 
+      - name: Service runtime multi-UID tests
+        run: cargo test -p svc-runtime --locked
+
   # eth-swarm spec-tests. Separate from the validator-client spec-vectors job:
   # that job caches crates/vc/rvc-spec-vectors/vectors and reads PRESET.
   # fetch-vectors.sh reads PRESETS and writes target/spec-vectors.

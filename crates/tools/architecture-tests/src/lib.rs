@@ -495,6 +495,12 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-verify",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-verify", "BLS and KZG verification"),
     ),
+    // Service bootstrap. Edges to ethswarm-proto and ipc in bn, and to
+    // network-config in common.
+    (
+        "svc-runtime",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "svc-runtime", "service bootstrap"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1729,6 +1735,94 @@ mod unit_tests {
             !text.contains("path = \"../"),
             "spec-tests must not use a relative path to another crate"
         );
+    }
+
+    #[test]
+    fn svc_runtime_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("svc-runtime").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "svc-runtime must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn svc_runtime_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "svc-runtime = { path = \"crates/bn/svc-runtime\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin svc-runtime at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/svc-runtime\""),
+            "workspace members must include crates/bn/svc-runtime"
+        );
+    }
+
+    #[test]
+    fn svc_runtime_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/svc-runtime/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "svc-runtime must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "svc-runtime must opt in to workspace lints");
+        for dep in [
+            "ipc = { workspace = true }",
+            "network-config = { workspace = true }",
+            "ethswarm-proto = { workspace = true }",
+            "prost = { workspace = true }",
+            "tonic = { workspace = true }",
+            "axum = { workspace = true }",
+            "tokio = { workspace = true }",
+            "hyper = { workspace = true, features = [\"server\", \"http1\"] }",
+            "prometheus-client = { workspace = true }",
+            "tracing = { workspace = true }",
+            "tracing-subscriber = { workspace = true, features = [\"json\"] }",
+            "thiserror = { workspace = true }",
+            "rustix = { workspace = true }",
+            "cl-engine = { workspace = true }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+        ] {
+            assert!(text.contains(dep), "svc-runtime must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            lines.contains(&"[target.'cfg(target_os = \"linux\")'.dev-dependencies]"),
+            "the Linux dev-dependency must stay target-gated"
+        );
+        assert!(
+            lines.contains(&"rustix = { workspace = true, features = [\"thread\"] }"),
+            "the Linux rustix dev-dependency must add the thread feature"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "svc-runtime must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn svc_runtime_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/svc-runtime");
+        let src = root.join("src");
+        assert!(src.is_dir(), "svc-runtime source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production svc-runtime source must not use unsafe: {hits:?}");
     }
 
     #[test]

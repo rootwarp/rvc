@@ -1,0 +1,66 @@
+[package]
+name = "svc-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Service bootstrap: config and method ACL from /etc/ethswarm/<svc>.toml, the service-owned socket, JSON tracing with trace ids, loopback /metrics, sd_notify and a bounded SIGTERM drain."
+
+[lints]
+workspace = true
+
+[features]
+# The helpers other crates' tests use to read a config through `owned::read_root_owned` as an
+# ordinary user (`owned::testkit`). Adds no dependency.
+testkit = []
+
+[dependencies]
+ipc = { workspace = true }
+network-config = { workspace = true }
+# The served services' method paths, from the compiled descriptor set, to check the ACL.
+ethswarm-proto = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+tonic = { workspace = true }
+# Only for the bound on tonic's `Routes::add_service`.
+# The workspace axum entry keeps its default features. Do not turn them off here.
+# Cargo ignores that override on a workspace dependency.
+axum = { workspace = true }
+# The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,
+# `net`, `signal`, `sync`, and `time`.
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+# `ServiceExt` and `service_fn` in the trace tests. `ServiceBuilder` needs no extra feature.
+tower = { workspace = true, features = ["util"] }
+http = { workspace = true }
+# /metrics is plain HTTP/1.1 on 127.0.0.1. The workspace hyper entry enables no features.
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+# Same version as cl-verify's feed-lag metrics. ESM-7.4 removes this crate.
+prometheus-client = { workspace = true }
+tracing = { workspace = true }
+# The workspace entry keeps its default features (`fmt` and `std`). `json` is the extra one.
+# Do not turn default features off here. Cargo ignores that override on a workspace dependency.
+tracing-subscriber = { workspace = true, features = ["json"] }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+# owned::read_root_owned walks the config path with openat and fstat.
+# The workspace rustix entry already enables `fs` and `process`.
+rustix = { workspace = true }
+
+[dev-dependencies]
+cl-engine = { workspace = true }
+ipc = { workspace = true, features = ["testkit"] }
+# `io-util` is part of the workspace `full` feature set. `test-util` is not.
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+
+# Root-only tests switch one thread's credentials to play another user (Linux only).
+# `fs` and `process` come from the workspace entry. This line adds `thread`.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["thread"] }

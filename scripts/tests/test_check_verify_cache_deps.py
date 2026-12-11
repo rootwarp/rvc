@@ -90,6 +90,7 @@ def test_root_tests_job_runs_persist_as_root_on_stable() -> None:
     runs = [str(step.get("run", "")) for step in job["steps"]]
     assert any("cargo test -p cl-verify-cache --test persist --locked" in run for run in runs)
     assert any("cargo test -p ipc --test peercred --locked" in run for run in runs)
+    assert any("cargo test -p svc-runtime --locked" in run for run in runs)
     uses = [str(step.get("uses", "")) for step in job["steps"]]
     assert "./.github/actions/install-protoc" in uses
     create = next(run for run in runs if "useradd" in run)
