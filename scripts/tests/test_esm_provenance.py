@@ -561,6 +561,22 @@ def test_many_trailers_cover_proto_testing_fuzz_ops_and_a_crate(tmp_path: Path) 
     ]
 
 
+def test_bench_tree_is_an_allowed_source(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    files = {"bench/verify-ipc/Cargo.toml": b"[package]\nname = \"verify-ipc\"\n"}
+    sha = commit_source(repo, files)
+    git(repo, "checkout", "-q", "-b", "pr")
+    write_files(repo, files)
+    commit(repo, "bench\n\n" + trailer(sha, "bench/verify-ipc") + "\n")
+    proc = run(CHECK, repo, "develop", env=pin_env(sha))
+    assert proc.returncode == 0, proc.stderr
+    report = parse_report(proc.stdout)
+    assert report["verbatim"] == 1
+    assert report["adapted-lines"] == 0
+    assert report["verbatim-files"] == ["bench/verify-ipc/Cargo.toml"]
+
+
 def test_gitlink_is_not_verbatim_adapted_or_new(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base = init_repo(repo)

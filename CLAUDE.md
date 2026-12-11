@@ -100,6 +100,15 @@ cargo test -p ci-checks
 
 `scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests stay ignored until ESM-6.3. The Kurtosis pin tests stay ignored until ESM-6.5.
 
+### IPC benchmark (`bench/verify-ipc`)
+
+`bench/verify-ipc` is a standalone workspace. Its `Cargo.toml` has an empty `[workspace]` table. The root workspace does not list this bench, and pull-request CI does not run it. `tonic-prost-build` needs `protoc`. The bench measures BLS batch verification over a Unix socket. It compares gRPC with raw frames. `cargo run --release --locked --manifest-path bench/verify-ipc/Cargo.toml` runs the bench and starts its own `server` child. The proto package `ethswarm.benchverify.v1` is local to the bench. The service contract stays in `proto/ethswarm/verify/v1`.
+
+```bash
+cargo build --locked --manifest-path bench/verify-ipc/Cargo.toml
+cargo test --locked --manifest-path bench/verify-ipc/Cargo.toml
+```
+
 ## Commands
 
 ```bash

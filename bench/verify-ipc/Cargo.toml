@@ -1,0 +1,29 @@
+[package]
+name = "verify-ipc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+blst = "0.3.16"
+tonic = "0.14.6"
+tonic-prost = "0.14.6"
+prost = "0.14.4"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tower = "0.5"
+hyper-util = { version = "0.1", features = ["tokio"] }
+rand = "0.8"
+anyhow = "1"
+c-kzg = "2"
+
+[build-dependencies]
+tonic-prost-build = "0.14.6"
+
+[package.metadata.cargo-machete]
+ignored = ["tonic-prost"]
+
+[profile.release]
+debug = false
+
+[workspace]

@@ -1,0 +1,5 @@
+# The workspace rustfmt.toml sets use_small_heuristics = "Max".
+# That setting rewrites this copied bench.
+# The provenance cap is 1,800 adapted lines.
+# This file keeps the default heuristics. cargo fmt then leaves the copied source unchanged.
+edition = "2021"
