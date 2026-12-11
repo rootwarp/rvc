@@ -59,8 +59,14 @@
 //! `ipc`, and `store-schema` in `bn`, and on `network-config` and
 //! `consensus-types` in `common`.
 //! `cl-api` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`, and
-//! `svc-runtime` in `bn`, and on `network-config` in `common`. It dev-depends
-//! on `cl-chain` and `ipc` in `bn`, and on `consensus-types` in `common`.
+//! `svc-runtime` in `bn`, and on `beacon-api-types` and `network-config` in
+//! `common`. It dev-depends on `cl-chain` and `ipc` in `bn`, and on
+//! `consensus-types` in `common`.
+//! `cl-p2p` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`,
+//! `p2p-wire`, `svc-runtime`, and `node-key` in `bn`, and on `consensus-types`
+//! and `network-config` in `common`. It dev-depends on itself, on `cl-chain`,
+//! `cl-chain-columns`, `cl-store`, `store-schema`, `ipc`, `p2p-wire`, and
+//! `svc-runtime` in `bn`.
 
 use std::path::PathBuf;
 
@@ -871,6 +877,48 @@ fn cl_api_depends_on_bn_and_common_and_not_on_vc() {
         assert!(
             mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
             "cl-api must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn cl_p2p_depends_on_bn_and_common_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "cl-p2p");
+    assert!(node.is_some(), "cl-p2p must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/bn/cl-p2p/Cargo.toml"),
+        "cl-p2p must live in crates/bn, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-p2p").collect();
+    for (to, group, kind) in [
+        ("ethswarm-proto", Group::Bn, DepKind::Normal),
+        ("ipc", Group::Bn, DepKind::Normal),
+        ("p2p-wire", Group::Bn, DepKind::Normal),
+        ("svc-runtime", Group::Bn, DepKind::Normal),
+        ("node-key", Group::Bn, DepKind::Normal),
+        ("consensus-types", Group::Common, DepKind::Normal),
+        ("network-config", Group::Common, DepKind::Normal),
+        ("cl-chain", Group::Bn, DepKind::Dev),
+        ("cl-chain-columns", Group::Bn, DepKind::Dev),
+        ("cl-store", Group::Bn, DepKind::Dev),
+        ("store-schema", Group::Bn, DepKind::Dev),
+        ("ipc", Group::Bn, DepKind::Dev),
+        ("p2p-wire", Group::Bn, DepKind::Dev),
+        ("svc-runtime", Group::Bn, DepKind::Dev),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "cl-p2p must {kind:?}-depend on {to}: {mine:?}"
         );
     }
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");

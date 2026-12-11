@@ -231,6 +231,21 @@ jobs:
       - name: Check sigp SSZ revisions
         run: bash scripts/check-ssz-revs.sh
 
+      # Every libp2p* crate comes from one rust-libp2p commit.
+      # The script fetches that commit. Do not set CARGO_NET_OFFLINE.
+      - name: libp2p crates share one rust-libp2p commit
+        run: bash scripts/tests/check-libp2p-revs.test.sh && bash scripts/check-libp2p-revs.sh
+
+      # m2a-session links no discv5 and no store crate.
+      # cargo tree --target all needs every target. Do not set CARGO_NET_OFFLINE.
+      - name: m2a-session links no discv5 and no store crate
+        run: bash scripts/tests/check-m2a-deps.test.sh && bash scripts/check-m2a-deps.sh
+
+      # A proto package with no crate directory is skipped (ethswarm-proto landed first).
+      # cargo test --list compiles each landed contract suite. Do not set CARGO_NET_OFFLINE.
+      - name: Every landed service runs the ipc contract suite
+        run: bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh
+
       # Only spec-tests may enable crypto-bls/test-vectors. spec-tests is absent,
       # so the script passes when no crate enables the feature.
       - name: Only spec-tests may enable crypto-bls/test-vectors
@@ -789,6 +804,9 @@ jobs:
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
           shellcheck scripts/check-locked.sh scripts/check-workflows.sh
           shellcheck scripts/tests/check-locked.test.sh
+          shellcheck scripts/check-libp2p-revs.sh scripts/check-m2a-deps.sh scripts/check-contract-tests.sh
+          shellcheck scripts/tests/check-libp2p-revs.test.sh scripts/tests/check-contract-tests.test.sh
+          shellcheck -x scripts/tests/check-m2a-deps.test.sh
           shellcheck testing/fetch-vectors.sh testing/generated-vectors.sh
 
       - name: Pytest (scripts)

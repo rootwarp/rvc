@@ -537,6 +537,21 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-api",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-api", "Beacon API front end"),
     ),
+    // ethswarm.p2p.v1, the outbound req/resp codec, and the pinned-peer
+    // m2a-session. Edges to ethswarm-proto, ipc, p2p-wire, svc-runtime, and
+    // node-key in bn, and to consensus-types and network-config in common.
+    // Dev-deps cl-chain, cl-chain-columns, cl-store, and store-schema stay
+    // dev-only: check-m2a-deps.sh reads the normal graph.
+    (
+        "cl-p2p",
+        class(
+            Layer::Base,
+            Group::Bn,
+            Product::BeaconNode,
+            "cl-p2p",
+            "libp2p service and pinned-peer session",
+        ),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -2333,6 +2348,19 @@ mod unit_tests {
     }
 
     #[test]
+    fn cl_p2p_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-p2p").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-p2p must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
     fn cl_api_workspace_dependency_pins_version_0_9_0() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
@@ -2351,6 +2379,20 @@ mod unit_tests {
         assert!(
             text.contains("futures-util = { version = \"0.3\", default-features = false }"),
             "workspace dependencies must pin futures-util 0.3 with default features off"
+        );
+    }
+
+    #[test]
+    fn cl_p2p_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-p2p = { path = \"crates/bn/cl-p2p\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-p2p at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-p2p\""),
+            "workspace members must include crates/bn/cl-p2p"
         );
     }
 
@@ -2412,6 +2454,76 @@ mod unit_tests {
         let mut hits = Vec::new();
         collect_unsafe_lines(&src, &root, &mut hits);
         assert!(hits.is_empty(), "production cl-api source must not use unsafe: {hits:?}");
+    }
+
+    #[test]
+    fn cl_p2p_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-p2p/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-p2p must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-p2p must opt in to workspace lints");
+        for dep in [
+            "ethswarm-proto = { workspace = true }",
+            "ipc = { workspace = true }",
+            "p2p-wire = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "tree_hash = { workspace = true }",
+            "network-config = { workspace = true }",
+            "libp2p = { workspace = true, features = [\"secp256k1\"] }",
+            "libp2p-mplex = { workspace = true }",
+            "prometheus-client = { workspace = true }",
+            "tonic = { workspace = true }",
+            "futures = { workspace = true }",
+            "tokio = { workspace = true }",
+            "tracing = { workspace = true }",
+            "tracing-subscriber = { workspace = true, features = [\"fmt\", \"std\"] }",
+            "svc-runtime = { workspace = true }",
+            "rustix = { workspace = true }",
+            "libc = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "zeroize = { workspace = true }",
+            "node-key = { workspace = true }",
+            "serde = { workspace = true }",
+            "toml = { workspace = true }",
+            "http = { workspace = true }",
+            "hyper = { workspace = true, features = [\"client\", \"http1\"] }",
+            "hyper-util = { workspace = true }",
+            "http-body-util = { workspace = true }",
+            "bytes = { workspace = true }",
+            "serde_json = { workspace = true }",
+            "data-encoding = { workspace = true }",
+            "cl-p2p = { path = \".\", features = [\"testkit\", \"test-run-as\", \"test-config\"] }",
+            "svc-runtime = { workspace = true, features = [\"testkit\"] }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+            "hyper = { workspace = true, features = [\"server\", \"http1\"] }",
+            "p2p-wire = { workspace = true, features = [\"testkit\"] }",
+            "tokio = { workspace = true, features = [\"test-util\"] }",
+            "tempfile = { workspace = true }",
+            "ethereum_ssz = { workspace = true }",
+            "bs58 = { workspace = true }",
+            "proptest = { workspace = true }",
+            "cl-chain = { workspace = true }",
+            "cl-chain-columns = { workspace = true, features = [\"test-hooks\"] }",
+            "cl-store = { workspace = true, features = [\"test-hooks\"] }",
+            "store-schema = { workspace = true, features = [\"test-hooks\"] }",
+            "prost = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "cl-p2p must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-p2p must not use a relative path to another crate"
+        );
     }
 
     #[test]

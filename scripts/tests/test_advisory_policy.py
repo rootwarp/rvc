@@ -157,21 +157,23 @@ def test_deny_fails_on_every_unsound_unmaintained_or_yanked_crate():
 
 
 # Git sources stay denied except the sigp repos that publish the pinned
-# SSZ crates. consensus-types adds milhouse.
-SIGP_SSZ_GIT = [
+# SSZ crates, and the rust-libp2p commit pinned for the gossipsub PRUNE fix.
+# consensus-types adds milhouse. scripts/check-libp2p-revs.sh checks the rev.
+ALLOWED_GIT = [
     "https://github.com/sigp/ethereum_ssz",
     "https://github.com/sigp/ssz_types",
     "https://github.com/sigp/tree_hash",
     "https://github.com/sigp/milhouse",
+    "https://github.com/libp2p/rust-libp2p",
 ]
 
 
-def test_deny_allows_only_the_crates_io_registry_and_the_sigp_ssz_repos():
+def test_deny_allows_only_the_crates_io_registry_and_the_pinned_git_repos():
     sources = _deny_config().get("sources", {})
     assert sources.get("unknown-registry") == "deny"
     assert sources.get("unknown-git") == "deny"
     assert sources.get("allow-registry") == [CRATES_IO_INDEX]
-    assert sources.get("allow-git") == SIGP_SSZ_GIT
+    assert sources.get("allow-git") == ALLOWED_GIT
 
 
 def test_deny_bans_wildcard_versions_and_allows_path_wildcards():

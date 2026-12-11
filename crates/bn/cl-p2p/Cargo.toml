@@ -1,0 +1,140 @@
+[package]
+name = "cl-p2p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-p2p: the ethswarm.p2p.v1 service (stub: contract layer only, every RPC answers UNIMPLEMENTED), the outbound req/resp codec and the pinned-peer m2a-session."
+# build.rs embeds what the m2a fuzz gate must hold for the decoders it is built from.
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[features]
+# Fixtures for this crate's tests: a loopback libp2p peer that answers Status v2.
+testkit = ["p2p-wire/testkit"]
+# Builds the test binary m2a-session-test (below), which passes test_build = true to the
+# m2a-session pre-flight: it takes a run_as other than m2a-session, keeps that user's groups and
+# accepts a config the test user owns, so the integration tests can run it as the developer's
+# user. Only cl-p2p's own dev-dependency turns it on. The feature changes no code of the library
+# or of m2a-session, which always passes test_build = false, whatever is built with it.
+test-run-as = []
+# Builds the test binary cl-p2p-test (below): the same code as cl-p2p, but it reads its config
+# from $CL_P2P_TEST_CONFIG, accepts a config and a topic list that the test user owns and lets
+# the OS pick the /metrics port. Only cl-p2p's own dev-dependency turns it on; the cl-p2p
+# binary never reads the variable.
+test-config = []
+
+# The test binary of the session: the same code as m2a-session with test_build = true. Built
+# only with the test-run-as feature; its unit tests are m2a-session's, so it has none of its own.
+[[bin]]
+name = "m2a-session-test"
+path = "src/bin/m2a-session/test_main.rs"
+required-features = ["test-run-as"]
+test = false
+
+# The test binary of the service, built only with test-config. Its unit tests are cl-p2p's.
+[[bin]]
+name = "cl-p2p-test"
+path = "src/bin/cl-p2p-test.rs"
+required-features = ["test-config"]
+test = false
+
+[dependencies]
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+p2p-wire = { workspace = true }
+consensus-types = { workspace = true }
+# `hash_tree_root` of the blocks the session fetches: consensus-types derives `TreeHash` but does
+# not re-export the trait. Already in the tree through consensus-types, at the pinned rev.
+tree_hash = { workspace = true }
+# compute_fork_digest and the pinned Sepolia config, for the Status the session sends.
+network-config = { workspace = true }
+# secp256k1: Ethereum node keys are secp256k1 (the peer ID must map to a discv5 node ID).
+libp2p = { workspace = true, features = ["secp256k1"] }
+libp2p-mplex = { workspace = true }
+# `p2p_conn_budget_exceeded_total`; the version cl-verify and svc-runtime use, already in the
+# tree through libp2p's `metrics` feature.
+prometheus-client = { workspace = true }
+tonic = { workspace = true }
+futures = { workspace = true }
+# `sync`: the bounded IGNORE queues (`rpc::limits`). The workspace tokio entry already
+# enables `full`, including `rt`, `macros`, `time`, `net`, and `sync`.
+tokio = { workspace = true }
+tracing = { workspace = true }
+# JSON lines are selected by svc-runtime. `fmt` and `std` are what this binary's subscriber uses.
+# The workspace entry keeps its default features. Cargo ignores a default-feature
+# override on a workspace dependency.
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+# The binaries' logging: JSON lines through the bounded stderr writer (a stalled stderr drops
+# lines, never blocks the session) and the bounded flush before each exit. Also the owner walk
+# that m2a-session reads its config through (svc_runtime::owned), which every service shares.
+svc-runtime = { workspace = true }
+# The workspace rustix entry already enables `fs` and `process`.
+rustix = { workspace = true }
+# getpwnam_r for the m2a-session pre-flight (m2a_session::os_user): the UID of the run_as user,
+# through the system's name service. rustix has no getpwnam. The version already in the
+# dependency graph (through tokio, socket2 and others), so no new crate; the one call is the
+# crate's only unsafe code.
+libc = { workspace = true }
+thiserror = { workspace = true }
+# Wipes the node-key bytes read from a key file on every path.
+zeroize = { workspace = true }
+# The service's node key from the systemd credential `nodekey` (src/identity.rs).
+node-key = { workspace = true }
+# The m2a-session config (/etc/ethswarm/m2a-session.toml). The workspace serde entry already
+# enables `derive`.
+serde = { workspace = true }
+toml = { workspace = true }
+# `http::Uri` checks reference_api_url. The reference beacon API client is hyper 1 over plain
+# TCP (localhost or an SSH tunnel); the same versions svc-runtime and cl-sync use, all already
+# in the tree through tonic.
+http = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+# The workspace hyper-util entry already enables `tokio`.
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+# Beacon API JSON, the m2a fuzz gate file and the session's JSON log line.
+serde_json = { workspace = true }
+# base64url of the reference node's ENR (`/eth/v1/node/identity`); already in the tree through
+# multiaddr.
+data-encoding = { workspace = true }
+
+[dev-dependencies]
+# test-run-as: the integration tests run the test binary m2a-session-test.
+cl-p2p = { path = ".", features = ["testkit", "test-run-as", "test-config"] }
+# owned::testkit: temp directories with no symlink on their path, for the owner walk.
+svc-runtime = { workspace = true, features = ["testkit"] }
+ipc = { workspace = true, features = ["testkit"] }
+# The mock reference beacon API: plain HTTP/1.1 on 127.0.0.1.
+hyper = { workspace = true, features = ["server", "http1"] }
+p2p-wire = { workspace = true, features = ["testkit"] }
+# test-util is not in the workspace tokio `full` set.
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+ethereum_ssz = { workspace = true }
+bs58 = { workspace = true }
+# limits::outbound_semaphore_proptest; the version cl-verify-cache already uses.
+proptest = { workspace = true }
+# gossip::tests::custody_columns: cl-chain's custody column store behind the ignore-all
+# gossipsub, on a temp column env. Test-only: the binaries link no store
+# (scripts/check-m2a-deps.sh reads the normal dependencies).
+cl-chain = { workspace = true }
+# test-hooks: the tests' column stores open stamped (`ColumnWriter::open_seeded`).
+cl-chain-columns = { workspace = true, features = ["test-hooks"] }
+# tests/byrange_serve.rs: the real cl-store and cl-chain servers over one env (#146).
+# test-hooks: cl-store reads through the writer's env (`Reader::over`), and the env is written
+# with blocks and a stamp (`env::test_writer`, `WriterEnv::raw_env`). Workspace crates, test-only
+# (scripts/check-m2a-deps.sh reads the normal dependencies).
+cl-store = { workspace = true, features = ["test-hooks"] }
+store-schema = { workspace = true, features = ["test-hooks"] }
+# blocks_ipc::tests write a store answer's field by its tag; the version the workspace pins.
+prost = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+# Tests call ssz::Encode.
+ignored = ["ethereum_ssz"]

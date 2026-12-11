@@ -39,6 +39,8 @@
 //! ESM-3.5d (`rvc-gloas`) lowers it to 56.
 //! ESM-5.5 (`cl-store`) raises it to 57.
 //! ESM-5.6 (`cl-api`) raises it to 58.
+//! ESM-7.1 (`beacon-api-types`) raises it to 59.
+//! ESM-5.8 (`cl-p2p`) raises it to 60.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -82,7 +84,8 @@ use rvc_architecture_tests::{
 /// ESM-5.5 (`cl-store`) raises it to 57.
 /// ESM-5.6 (`cl-api`) raises it to 58.
 /// ESM-7.1 (`beacon-api-types`) raises it to 59.
-const EXPECTED_MEMBER_COUNT: usize = 59;
+/// ESM-5.8 (`cl-p2p`) raises it to 60.
+const EXPECTED_MEMBER_COUNT: usize = 60;
 
 // ---------------------------------------------------------------------------
 // Enumeration

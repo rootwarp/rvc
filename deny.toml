@@ -136,8 +136,11 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Git dependencies are denied except the sigp repositories that publish the
-# pinned SSZ crates. cargo-deny cannot check revisions. scripts/check-ssz-revs.sh
-# fails the build when Cargo.toml or Cargo.lock names a different revision.
+# pinned SSZ crates, and one rust-libp2p commit (the gossipsub PRUNE pin).
+# cargo-deny cannot check revisions. scripts/check-ssz-revs.sh
+# fails the build when Cargo.toml or Cargo.lock names a different SSZ revision.
+# scripts/check-libp2p-revs.sh fails when a libp2p* crate is not that commit.
+# No libp2p* crate belongs in [bans] skip or skip-tree.
 # ethereum_ssz_derive is the ethereum_ssz repository. tree_hash_derive is the
 # tree_hash repository. consensus-types uses milhouse.
 allow-git = [
@@ -145,4 +148,5 @@ allow-git = [
   "https://github.com/sigp/ssz_types",
   "https://github.com/sigp/tree_hash",
   "https://github.com/sigp/milhouse",
+  "https://github.com/libp2p/rust-libp2p",
 ]
