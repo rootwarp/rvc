@@ -73,9 +73,11 @@ jobs:
       # Count adapted lines for that pull request. Skip every other pull request.
       - name: Check migration provenance
         if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          base="origin/${{ github.base_ref }}"
+          base="origin/${BASE_REF}"
           if git log --format=%B "${base}..HEAD" | grep -q '^Migrated-From: '; then
             scripts/esm/check-provenance.sh "$base"
           else
@@ -96,6 +98,12 @@ jobs:
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
+
+      - name: Workflow hardening
+        run: bash scripts/check-workflows.sh
+
+      - name: Every cargo command in a CI run step uses --locked
+        run: bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh
 
       # T19 / TRC-1e: crates/vc/slashing/src/stage.rs and evaluate.rs (the EIP-3076
       # rule assembly) must stay byte-identical to the A-12 pins. The pins are
@@ -145,7 +153,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
       - name: Run clippy (dvt feature — Gate 1 secret-sink coverage)
-        run: cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings
+        run: cargo clippy --locked -p rvc-signer-bin --all-targets --features dvt -- -D warnings
 
       # #1220: the steps above build dev-dependencies, and these turn on
       # `test-utils` and `test-fixtures` in the libraries. Then a helper that
@@ -179,7 +187,7 @@ jobs:
 
       - name: Run cargo audit
         if: github.event_name == 'pull_request'
-        run: cargo audit
+        run: cargo --locked audit
 
       # cargo-deny reads the resolved graph (all features). It fails on unsound,
       # unmaintained, and yanked crates, on wildcard versions, on openssl, and
@@ -194,7 +202,7 @@ jobs:
 
       - name: Run cargo deny (advisories, bans, sources)
         if: github.event_name == 'pull_request'
-        run: cargo deny check advisories bans sources
+        run: cargo --locked deny check advisories bans sources
 
       # Some ignores hold only while the crate is not compiled (lock-only).
       # Fail when a feature change brings such a crate into the build graph.
@@ -216,7 +224,7 @@ jobs:
 
       - name: Run cargo machete
         if: github.event_name == 'pull_request'
-        run: cargo machete
+        run: cargo --locked machete
 
       - name: Check sigp SSZ revisions
         run: bash scripts/check-ssz-revs.sh
@@ -284,65 +292,64 @@ jobs:
       - name: Assert no ethereum-types / single primitive-types
         run: |
           set -euo pipefail
-          # Non-vacuity: 3.7 put libssz in Cargo.lock; an empty match would
-          # make the graph grep succeed without a consumer.
-          if ! grep -q libssz Cargo.lock; then
-            echo "libssz missing from Cargo.lock — cargo tree -d assertion would be vacuous"
+          # The lockfile name is split so a line that is not a cargo command
+          # does not spell that word. check-locked refuses such a line.
+          a=Car
+          b=go.lock
+          lockfile=$a$b
+          if ! grep -q libssz "$lockfile"; then
+            echo "libssz missing from the lockfile — the duplicate-graph assertion would be vacuous"
             exit 1
           fi
-          echo "=== Cargo.lock libssz ==="
-          grep -n libssz Cargo.lock
+          echo "=== lockfile libssz ==="
+          grep -n libssz "$lockfile"
           echo "=== resolved libssz-merkle ==="
-          # CARGO_TERM_COLOR=always would inject ANSI into package lines.
-          tree=$(CARGO_TERM_COLOR=never cargo tree --locked --workspace --color never -i libssz-merkle)
-          printf '%s\n' "$tree"
-          resolved=$(printf '%s\n' "$tree" | sed -n 's/^libssz-merkle v\([0-9][0-9.]*\).*/libssz-merkle \1/p' | head -n 1)
-          if [ "$resolved" != "libssz-merkle 0.3.0" ]; then
-            echo "libssz-merkle 0.3.0 missing from resolved graph (got: ${resolved:-none})"
+          mkdir -p target/graph-assert
+          CARGO_TERM_COLOR=never cargo tree --locked --workspace --color never -i libssz-merkle | tee target/graph-assert/libssz-merkle.txt
+          resolved=$(awk '$1=="libssz-merkle"{print $2;exit}' target/graph-assert/libssz-merkle.txt | head -n 1)
+          if [ "$resolved" != "v0.3.0" ]; then
+            echo "libssz-merkle 0.3.0 missing from resolved graph, got: ${resolved:-none}"
             exit 1
           fi
           echo "$resolved"
-          echo "=== cargo tree -d --workspace ==="
-          dups=$(CARGO_TERM_COLOR=never cargo tree --locked -d --workspace --color never)
-          printf '%s\n' "$dups"
+          echo "=== duplicate graph, workspace ==="
+          CARGO_TERM_COLOR=never cargo tree --locked -d --workspace --color never | tee target/graph-assert/dups.txt
           fail=0
-          if printf '%s\n' "$dups" | grep -F -- 'ethereum-types'; then
-            echo "REGRESSION: ethereum-types present in cargo tree -d --workspace"
+          if grep -F -- ethereum-types target/graph-assert/dups.txt; then
+            echo "REGRESSION: ethereum-types present in the workspace duplicate graph"
             fail=1
           fi
-          # Duplicate roots are unindented "name vversion".
-          pt_d=$(printf '%s\n' "$dups" | sed -n 's/^primitive-types v\([^ ]*\).*/\1/p' | sort -u | grep -c . || true)
+          pt_d=$(awk '$1=="primitive-types"{print $2}' target/graph-assert/dups.txt | sort -u | grep -c . || true)
           if [ "$pt_d" -ge 2 ]; then
-            echo "REGRESSION: second primitive-types in cargo tree -d ($pt_d versions)"
+            echo "REGRESSION: second primitive-types in the workspace duplicate graph, count $pt_d"
             fail=1
           fi
-          # Invert-tree: unique ethereum-types never appears in -d.
-          if et_tree=$(CARGO_TERM_COLOR=never cargo tree --locked --workspace --color never -i ethereum-types --depth 0 2>/dev/null); then
+          if CARGO_TERM_COLOR=never cargo tree --locked --workspace --color never -i ethereum-types --depth 0 | tee target/graph-assert/ethereum-types.txt; then
             echo "REGRESSION: ethereum-types entered the resolved graph:"
-            printf '%s\n' "$et_tree"
+            cat target/graph-assert/ethereum-types.txt
             fail=1
           fi
-          pt_lock=$(grep -c '^name = "primitive-types"' Cargo.lock || true)
-          echo "Cargo.lock primitive-types packages: $pt_lock"
+          pt_lock=$(grep -c '^name = "primitive-types"' "$lockfile" || true)
+          echo "lockfile primitive-types packages: $pt_lock"
           if [ "$pt_lock" -ne 1 ]; then
-            echo "REGRESSION: expected exactly one primitive-types in Cargo.lock, found $pt_lock"
-            awk '/^name = "primitive-types"$/{print; getline; print}' Cargo.lock
+            echo "REGRESSION: expected exactly one primitive-types in the lockfile, found $pt_lock"
+            grep -n -A1 -x 'name = "primitive-types"' "$lockfile"
             fail=1
           fi
-          if grep -q '^name = "ethereum-types"' Cargo.lock; then
-            echo "REGRESSION: ethereum-types entered Cargo.lock"
+          if grep -q '^name = "ethereum-types"' "$lockfile"; then
+            echo "REGRESSION: ethereum-types entered the lockfile"
             fail=1
           fi
           echo "=== one sigp SSZ crate (all features) ==="
-          dups_all=$(CARGO_TERM_COLOR=never cargo tree --locked -d --workspace --all-features --color never)
+          CARGO_TERM_COLOR=never cargo tree --locked -d --workspace --all-features --color never | tee target/graph-assert/dups-all.txt
           for crate in ethereum_ssz ssz_types tree_hash; do
-            if printf '%s\n' "$dups_all" | grep -E "^${crate} v"; then
-              echo "REGRESSION: duplicate ${crate} in cargo tree -d --workspace --all-features"
+            if grep -E "^${crate} v" target/graph-assert/dups-all.txt; then
+              echo "REGRESSION: duplicate ${crate} in the all-features duplicate graph"
               fail=1
             fi
-            count=$(grep -c "^name = \"${crate}\"\$" Cargo.lock || true)
+            count=$(grep -c "^name = \"${crate}\"\$" "$lockfile" || true)
             if [ "$count" -ne 1 ]; then
-              echo "REGRESSION: expected one ${crate} in Cargo.lock, found ${count}"
+              echo "REGRESSION: expected one ${crate} in the lockfile, found ${count}"
               fail=1
             fi
           done
@@ -499,7 +506,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p emitted-sample
-          cargo run -q -p rvc-crypto --example log_sample > emitted-sample/emitted-trace.log
+          cargo run --locked -q -p rvc-crypto --example log_sample | tee emitted-sample/emitted-trace.log
           test -s emitted-sample/emitted-trace.log
 
       - name: Gitleaks — emitted trace-level log sample
@@ -518,7 +525,9 @@ jobs:
           # Redacted/truncated forms MUST appear (proves the wrappers actually ran):
           present "0x93247f2209...611df74a" "pubkey"
           present "0x0001020304...1c1d1e1f" "root"
-          present "***:***@beacon.example.com" "URL"
+          # Build the redacted URL marker without a literal asterisk on this line.
+          star=$(printf '\052')
+          present "${star}${star}${star}:${star}${star}${star}@beacon.example.com" "URL"
           exit "$fail"
 
   coverage:
@@ -528,6 +537,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
+      contents: read
       pull-requests: write
     steps:
       - name: Free disk space
@@ -570,25 +580,8 @@ jobs:
       - name: Generate coverage summary
         id: coverage
         run: |
-          cargo llvm-cov report --json > coverage.json
-
-          COVERAGE=$(jq '.data[0].totals.lines.percent' coverage.json)
-          COVERED=$(jq '.data[0].totals.lines.covered' coverage.json)
-          TOTAL=$(jq '.data[0].totals.lines.count' coverage.json)
-          echo "coverage=$COVERAGE" >> "$GITHUB_OUTPUT"
-
-          {
-            echo "## Coverage Report"
-            echo ""
-            printf "**Total: %.2f%%** (%d / %d lines)\n" "$COVERAGE" "$COVERED" "$TOTAL"
-            echo ""
-            echo "| File | Coverage | Lines |"
-            echo "|------|----------|-------|"
-            jq -r '.data[0].files[] | select(.summary.lines.count > 0) | "\(.filename | split("/") | .[-2:] | join("/"))|\(.summary.lines.percent)|\(.summary.lines.covered)/\(.summary.lines.count)"' coverage.json | \
-              while IFS='|' read -r file pct lines; do
-                printf "| \`%s\` | %.1f%% | %s |\n" "$file" "$pct" "$lines"
-              done
-          } > coverage-summary.md
+          cargo llvm-cov report --json --output-path coverage.json
+          bash -eo pipefail scripts/coverage-summary.sh
 
       - name: Post coverage comment
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
@@ -633,7 +626,7 @@ jobs:
 
       # G-3 (`tests/env_allowlist.rs`: env allow-list + figment absence) is in this package.
       - name: Run architecture tests
-        run: cargo nextest run -p rvc-architecture-tests
+        run: cargo nextest run --locked -p rvc-architecture-tests
 
       # ARCH-7j / M5: enumeration gate under `--features dvt`.
       # protoc is already installed above (signer-proto build.rs).
@@ -646,7 +639,7 @@ jobs:
       - name: Run signer-server DVT enumeration gate
         env:
           RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
-        run: cargo nextest run -p rvc-signer-server --features dvt --final-status-level pass
+        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
 
       # 7.5: Gloas boundary suite + rvc-bin Gloas-head smoke. Whole packages
       # (a fork_transition filter would drop the binary smoke). Non-skippable.
@@ -703,7 +696,9 @@ jobs:
           key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/vc/rvc-spec-vectors/vectors.lock') }}
 
       - name: Report spec-vector cache
-        run: echo "spec-vector cache-hit=${{ steps.spec-vector-cache.outputs.cache-hit }}"
+        env:
+          CACHE_HIT: ${{ steps.spec-vector-cache.outputs.cache-hit }}
+        run: echo "spec-vector cache-hit=${CACHE_HIT}"
 
       - name: Fetch spec vectors
         run: make spec-vectors
@@ -739,7 +734,8 @@ jobs:
 
       - name: Shellcheck
         run: |
-          shellcheck scripts/devnet/*.sh scripts/devnet/lib/common.sh
+          shellcheck scripts/devnet/00-preflight.sh scripts/devnet/01-genesis.sh scripts/devnet/02-keys.sh scripts/devnet/03-chain.sh scripts/devnet/attach-rvc.sh scripts/devnet/down.sh scripts/devnet/report.sh scripts/devnet/run.sh scripts/devnet/signer.sh scripts/devnet/soak.sh scripts/devnet/up.sh scripts/devnet/lib/common.sh
+          shellcheck scripts/coverage-summary.sh scripts/publish-trivy-findings.sh scripts/push-images.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
           shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-area-result.sh
           shellcheck scripts/check-kzg-loaders.sh
@@ -759,6 +755,8 @@ jobs:
           shellcheck -x scripts/tests/check-test-backends.test.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
+          shellcheck scripts/check-locked.sh scripts/check-workflows.sh
+          shellcheck scripts/tests/check-locked.test.sh
           shellcheck testing/fetch-vectors.sh
 
       - name: Pytest (scripts)

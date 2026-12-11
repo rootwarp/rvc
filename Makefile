@@ -37,7 +37,7 @@ fmt-check:
 clippy:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
-	cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings
+	cargo clippy --locked -p rvc-signer-bin --all-targets --features dvt -- -D warnings
 	cargo clippy --locked --workspace --lib --bins -- -D warnings
 
 # Test. `cargo nextest` is the default. Plain `cargo test` still runs the
@@ -59,19 +59,19 @@ test-verbose:
 # Named Gloas boundary gate (issue 7.5). Whole packages: a bare
 # `test(fork_transition)` filter would drop the rvc-bin Gloas-head smoke.
 test-fork-transition:
-	@count=$$(CARGO_TERM_COLOR=never cargo nextest list -p rvc -E 'test(fork_transition)' | grep -c fork_transition || true); \
+	@count=$$(CARGO_TERM_COLOR=never cargo nextest list --locked -p rvc -E 'test(fork_transition)' | grep -c fork_transition || true); \
 	if [ "$$count" -eq 0 ]; then \
-		echo "error: cargo nextest list -p rvc -E 'test(fork_transition)' matched 0 tests" >&2; \
+		echo "error: cargo nextest list --locked -p rvc -E 'test(fork_transition)' matched 0 tests" >&2; \
 		exit 1; \
 	fi; \
 	echo "fork_transition tests: $$count"; \
-	smoke=$$(CARGO_TERM_COLOR=never cargo nextest list -p rvc-bin -E 'test(test_startup_reaches_ready_against_gloas_mock_bn)' | grep -c test_startup_reaches_ready_against_gloas_mock_bn || true); \
+	smoke=$$(CARGO_TERM_COLOR=never cargo nextest list --locked -p rvc-bin -E 'test(test_startup_reaches_ready_against_gloas_mock_bn)' | grep -c test_startup_reaches_ready_against_gloas_mock_bn || true); \
 	if [ "$$smoke" -eq 0 ]; then \
-		echo "error: cargo nextest list -p rvc-bin -E 'test(test_startup_reaches_ready_against_gloas_mock_bn)' matched 0 tests" >&2; \
+		echo "error: cargo nextest list --locked -p rvc-bin -E 'test(test_startup_reaches_ready_against_gloas_mock_bn)' matched 0 tests" >&2; \
 		exit 1; \
 	fi; \
 	echo "gloas smoke tests: $$smoke"; \
-	cargo nextest run -p rvc -p rvc-bin --final-status-level pass
+	cargo nextest run --locked -p rvc -p rvc-bin --final-status-level pass
 
 # Fast tests via cargo-nextest (install once: cargo install cargo-nextest --locked).
 # Falls back to plain cargo test if nextest is missing.

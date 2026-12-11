@@ -46,6 +46,7 @@
 //! `cl-sync` is in `crates/bn`. It depends on `ethswarm-proto` and `ipc` in
 //! `bn`, and on `consensus-types` in `common`. It dev-depends on `ipc` for the
 //! testkit feature.
+//! `ci-checks` is in `crates/tools`. It has no workspace path dependency.
 
 use std::path::PathBuf;
 
@@ -711,6 +712,27 @@ fn cl_sync_depends_on_bn_and_common_and_not_on_vc() {
         );
     }
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn ci_checks_is_tools_and_has_no_workspace_path_dependency() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "ci-checks");
+    assert!(node.is_some(), "ci-checks must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/tools/ci-checks/Cargo.toml"),
+        "ci-checks must live in crates/tools, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "ci-checks").collect();
+    assert!(mine.is_empty(), "ci-checks must have no workspace path dependency: {mine:?}");
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");
 }

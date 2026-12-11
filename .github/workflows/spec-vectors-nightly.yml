@@ -67,7 +67,9 @@ jobs:
           key: ${{ runner.os }}-spec-vectors-${{ hashFiles('crates/vc/rvc-spec-vectors/vectors.lock') }}
 
       - name: Report spec-vector cache
-        run: echo "spec-vector cache-hit=${{ steps.spec-vector-cache.outputs.cache-hit }}"
+        env:
+          CACHE_HIT: ${{ steps.spec-vector-cache.outputs.cache-hit }}
+        run: echo "spec-vector cache-hit=${CACHE_HIT}"
 
       - name: Fetch spec vectors
         run: make spec-vectors

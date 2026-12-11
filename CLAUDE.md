@@ -90,6 +90,16 @@ To make an `ssz_static` handler runnable:
 
 ssz-specs types go in the `(handler, type_name)` table in `crates/tools/spec-tests/src/ssz_generic.rs`. The key is the pair, because filler modules reuse a type name with a different definition. The `ssz_static` types are the containers in `crates/common/consensus-types`. The ssz-specs sample types stay in `crates/tools/spec-tests/src/ssz_generic.rs`.
 
+### CI checks (`crates/tools/ci-checks`)
+
+```bash
+bash scripts/check-workflows.sh
+bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh
+cargo test -p ci-checks
+```
+
+`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests stay ignored until ESM-6.3. The Kurtosis pin tests stay ignored until ESM-6.5.
+
 ## Commands
 
 ```bash

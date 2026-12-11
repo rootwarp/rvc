@@ -1424,7 +1424,9 @@ def test_trivy_uses_line_is_identical_and_gate_holds():
     tables = trivy_table_steps(scan)
     assert len(tables) == 1
     assert str(tables[0]["with"]["exit-code"]) == "0"
-    assert "GITHUB_STEP_SUMMARY" in scan_text
+    publish = ROOT / "scripts" / "publish-trivy-findings.sh"
+    assert "bash -eo pipefail scripts/publish-trivy-findings.sh" in scan_text
+    assert "GITHUB_STEP_SUMMARY" in publish.read_text(encoding="utf-8")
 
     scan_job = docker["jobs"]["scan"]
     assert scan_job["name"] == "scan (${{ matrix.target }}, ${{ matrix.arch }})"
@@ -1530,7 +1532,10 @@ def _publish_findings_script() -> str:
         if step.get("name") == "Publish Trivy findings"
     ]
     assert len(steps) == 1, "docker-scan.yml must have one step named Publish Trivy findings."
-    return steps[0]["run"]
+    run = steps[0]["run"].strip()
+    script = ROOT / "scripts" / "publish-trivy-findings.sh"
+    assert run == "bash -eo pipefail scripts/publish-trivy-findings.sh", run
+    return script.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -1551,7 +1556,13 @@ def test_trivy_summary_fence_cannot_be_closed_by_the_report(tmp_path, report, fe
     (tmp_path / "trivy-rvc.txt").write_text(report, encoding="utf-8")
     summary = tmp_path / "summary.md"
     env = {"PATH": os.environ["PATH"], "TARGET": "rvc", "GITHUB_STEP_SUMMARY": str(summary)}
-    subprocess.run(["bash", "-e", str(script)], cwd=tmp_path, env=env, check=True, timeout=60)
+    subprocess.run(
+        ["bash", "-eo", "pipefail", str(script)],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        timeout=60,
+    )
     expected = f"### Trivy HIGH and CRITICAL findings (rvc)\n\n{fence}\n{report}{fence}\n"
     actual = summary.read_text(encoding="utf-8")
     assert actual == expected, f"The summary must be {expected!r}, not {actual!r}."
@@ -1665,8 +1676,9 @@ def _run_push(tmp_path, manifests: int = 1, skopeo_exit: int = 0):
             index = {"manifests": [{"digest": f"sha256:{arch}-{target}"}] * manifests}
             (layout / "index.json").write_text(json.dumps(index), encoding="utf-8")
     (step,) = [step for step in _docker_jobs()["push"]["steps"] if "run" in step]
+    assert step["run"].strip() == "bash -eo pipefail scripts/push-images.sh"
     result = subprocess.run(
-        ["bash", "-e", "-c", step["run"]],
+        ["bash", "-eo", "pipefail", str(ROOT / "scripts" / "push-images.sh")],
         cwd=tmp_path,
         env={
             "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
@@ -1820,3 +1832,103 @@ def test_ci_runs_doctests():
         f"The Makefile test target must run nextest and {DOCTEST_COMMAND!r}."
     )
     assert doctest[0] > nextest[0], "The Makefile test target must run the doctests after nextest."
+
+
+_CI_CHECKS_LIB = ROOT / "crates" / "tools" / "ci-checks" / "src" / "lib.rs"
+_JOB_PERM = re.compile(
+    r'file: "(?P<file>[^"]+)",\s*'
+    r'job: "(?P<job>[^"]+)",\s*'
+    r'scope: "(?P<scope>[^"]+)",\s*'
+    r'access: "(?P<access>[^"]+)",'
+)
+_JOB_SECRET = re.compile(
+    r'file: "(?P<file>[^"]+)",\s*job: "(?P<job>[^"]+)",\s*name: "(?P<name>[^"]+)",'
+)
+_SECRET_DOT = re.compile(r"secrets\.([A-Za-z0-9_-]+)")
+_READ_ACCESS = {"read", "none"}
+
+
+def _const_body(name: str) -> str:
+    text = _CI_CHECKS_LIB.read_text(encoding="utf-8")
+    start = text.index(f"pub const {name}")
+    end = text.index("];", start)
+    return text[start:end]
+
+
+def reviewed_job_permissions() -> set[tuple[str, str, str, str]]:
+    body = _const_body("JOB_PERMISSIONS")
+    return {
+        (match["file"], match["job"], match["scope"], match["access"])
+        for match in _JOB_PERM.finditer(body)
+    }
+
+
+def reviewed_job_secrets() -> set[tuple[str, str, str]]:
+    body = _const_body("JOB_SECRETS")
+    return {(match["file"], match["job"], match["name"]) for match in _JOB_SECRET.finditer(body)}
+
+
+def _job_at_line(lines: list[str], index: int) -> str | None:
+    """The job key indented by two spaces that contains `lines[index]`."""
+    job = None
+    in_jobs = False
+    for line in lines[: index + 1]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not in_jobs:
+            if stripped == "jobs:" or stripped.startswith("jobs:"):
+                in_jobs = True
+            continue
+        if not line.startswith((" ", "\t")):
+            in_jobs = False
+            continue
+        if not line.startswith("  ") or line.startswith(("   ", "  -", "  #", "  \t")):
+            continue
+        rest = line[2:]
+        name = rest.split(":", 1)[0].strip().strip("\"'")
+        if name and " " not in name and ":" in rest:
+            job = name
+    return job
+
+
+def live_job_writes() -> set[tuple[str, str, str, str]]:
+    found: set[tuple[str, str, str, str]] = set()
+    for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
+        doc = load_workflow(path.read_text(encoding="utf-8"))
+        for job, body in (doc.get("jobs") or {}).items():
+            perms = body.get("permissions")
+            if not isinstance(perms, dict):
+                continue
+            for scope, access in perms.items():
+                if str(access) not in _READ_ACCESS:
+                    found.add((path.name, str(job), str(scope), str(access)))
+    return found
+
+
+def live_pull_request_secret_names() -> set[tuple[str, str, str]]:
+    found: set[tuple[str, str, str]] = set()
+    for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
+        text = path.read_text(encoding="utf-8")
+        doc = load_workflow(text)
+        events = doc.get("on") or {}
+        if isinstance(events, str):
+            events = {events: None}
+        if not isinstance(events, dict) or "pull_request" not in events:
+            continue
+        lines = text.splitlines()
+        for index, line in enumerate(lines):
+            job = _job_at_line(lines, index)
+            if job is None:
+                continue
+            for match in _SECRET_DOT.finditer(line):
+                found.add((path.name, job, match.group(1)))
+    return found
+
+
+def test_reviewed_workflow_exceptions_match_the_live_workflows():
+    """The ci-checks exception list is the live write permissions and secret names."""
+    assert reviewed_job_permissions() == live_job_writes()
+    assert reviewed_job_secrets() == live_pull_request_secret_names()
+    for body in (_const_body("JOB_PERMISSIONS"), _const_body("JOB_SECRETS")):
+        assert 'reason: ""' not in body

@@ -448,6 +448,12 @@ def test_ci_scripts_job_no_cargo_no_devnet():
     assert "pytest-socket==0.8.1" in body
     assert "shellcheck scripts/devnet/" in body
     assert "scripts/devnet/lib/common.sh" in body
+    listed = " ".join(
+        line.strip() for line in body.splitlines() if "shellcheck " in line
+    )
+    for path in sorted(DEVNET_DIR.rglob("*.sh")):
+        rel = path.relative_to(DEVNET_DIR.parents[1]).as_posix()
+        assert rel in listed, rel
     assert "pytest scripts/tests/ -q" in body
     assert "test_devnet_*.py" not in body
     on_block = text.split("jobs:", 1)[0]

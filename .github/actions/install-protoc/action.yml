@@ -16,10 +16,11 @@ runs:
 
     - name: Install protoc
       shell: bash
+      working-directory: ${{ github.workspace }}
       env:
         PROTOC_CACHE_DIR: ${{ runner.temp }}/protoc-cache
         PROTOC_INSTALL_DIR: ${{ runner.temp }}/protoc
-      run: '"${GITHUB_WORKSPACE}/scripts/install_protoc.sh"'
+      run: bash scripts/install_protoc.sh
 
     # Save at once, not at the end of the job: a later failed step must not
     # lose the zip. A save error is only a warning.

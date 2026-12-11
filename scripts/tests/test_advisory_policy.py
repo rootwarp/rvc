@@ -15,7 +15,8 @@ AUDIT_TOML = ROOT / ".cargo" / "audit.toml"
 DENY_TOML = ROOT / "deny.toml"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
-DENY_RUN = "cargo deny check advisories bans sources"
+DENY_RUN = "cargo --locked deny check advisories bans sources"
+AUDIT_RUN = "cargo --locked audit"
 CRATES_IO_INDEX = "https://github.com/rust-lang/crates.io-index"
 
 _ADVISORY_ID_RE = re.compile(r"RUSTSEC-\d{4}-\d{4}")
@@ -230,7 +231,7 @@ def _job_with_run(workflow: dict, command: str) -> tuple[list[dict], int]:
 
 def test_ci_fails_when_cargo_deny_or_cargo_audit_fails():
     workflow = yaml.safe_load(CI_YML.read_text())
-    for command in ("cargo audit", DENY_RUN):
+    for command in (AUDIT_RUN, DENY_RUN):
         steps, index = _job_with_run(workflow, command)
         job = next(job for job in workflow["jobs"].values() if job.get("steps") is steps)
         for part in (job, steps[index]):
@@ -239,7 +240,7 @@ def test_ci_fails_when_cargo_deny_or_cargo_audit_fails():
 
 def test_ci_runs_cargo_deny_where_it_runs_cargo_audit():
     workflow = yaml.safe_load(CI_YML.read_text())
-    audit_steps, audit_index = _job_with_run(workflow, "cargo audit")
+    audit_steps, audit_index = _job_with_run(workflow, AUDIT_RUN)
     steps, deny_index = _job_with_run(workflow, DENY_RUN)
     assert steps is audit_steps, "cargo deny and cargo audit run in different jobs"
     audit_if = audit_steps[audit_index].get("if")

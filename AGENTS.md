@@ -16,7 +16,7 @@ Guidance for coding agents (Cursor, Claude Code, Codex) working in rvc. `CLAUDE.
 - The four clippy commands of the CI `check` job, as `ci.yml` gives them. Without `--workspace`, clippy checks only the `default-members`, with a different feature set. `make clippy` runs the same commands. `scripts/tests/test_agents_clippy_parity.py` keeps this list and the `Makefile` the same as `ci.yml`. The other developer docs point to this list.
   - `cargo clippy --locked --workspace --all-targets -- -D warnings`
   - `cargo clippy --locked --workspace --all-features --all-targets -- -D warnings`
-  - `cargo clippy -p rvc-signer-bin --all-targets --features dvt -- -D warnings`
+  - `cargo clippy --locked -p rvc-signer-bin --all-targets --features dvt -- -D warnings`
   - `cargo clippy --locked --workspace --lib --bins -- -D warnings` builds no dev-dependencies, so `test-utils` and `test-fixtures` stay off. It finds a helper that only test-gated code calls, and a binary that calls a `test-utils` item.
 - `cargo nextest run --workspace --all-features` (or `-p` for touched crates plus dependents)
 - Use gitleaks 8.21.2, the release that `scripts/install_gitleaks.sh` installs in CI. The strict configs hold its rules, but the local binary runs them. Release 8.24.0 and later report a `generic-api-key` secret without a digit, so they show findings that CI does not. `gitleaks_strict_config.py` writes a warning when `$GITLEAKS_BIN` (default `gitleaks`) is a different release. Give the 8.21.2 binary to the range scan with `GITLEAKS_BIN`.
@@ -94,6 +94,10 @@ Wire rules apply to every package. The full list is in `proto/README.md`.
 `crates/tools/spec-tests/src/suite.rs` walks each set, `crates/tools/spec-tests/src/plan.rs` applies `testing/skip.toml`, and `crates/tools/spec-tests/src/coverage.rs` fails an unfiltered run when a scanned file was never read. The run also fails on a case that is neither runnable nor skipped, on a skip entry past its `expires` date (current entries expire on 2027-01-01), and on a skip entry that matches nothing in a scanned set. Each entry needs `reason`, `owner`, `issue`, and `expires`. An unknown handler directory under `bls/` or `kzg/` fails setup, and a skip entry leaves that failure in place. A matching skip entry takes a known case ahead of its handler.
 
 An `ssz_static` handler runs after its container is added in `crates/common/consensus-types/src/fulu/mod.rs`, `crates/common/consensus-types/src/gloas/mod.rs`, or `crates/common/consensus-types/src/common/mod.rs` (a new length goes on `EthSpec` in `crates/common/consensus-types/src/preset.rs`, for `Minimal` and for `Mainnet`) and its name is on the `fork_table!` and `with_common!` lists in `crates/tools/spec-tests/src/ssz_static.rs`. Delete the matching skip entry in the same change. ssz-specs types go in the `(handler, type_name)` table in `crates/tools/spec-tests/src/ssz_generic.rs`.
+
+### CI checks (`crates/tools/ci-checks`)
+
+`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests stay ignored until ESM-6.3. The Kurtosis pin tests stay ignored until ESM-6.5. Run `bash scripts/check-workflows.sh`, `bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh`, and `cargo test -p ci-checks`.
 
 ## Spawn census
 `plan/tracing-2026-08-06/spawn-census.md` is checked by `census_anchors_match_sources`. Classify new spawn sites; anchors follow the code. A new executor or bn-manager spawn needs a content row (file, enclosing item, and task or call). A line number is not a key.

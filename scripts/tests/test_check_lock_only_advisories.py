@@ -18,7 +18,7 @@ from conftest import load_script
 ROOT = Path(__file__).resolve().parents[2]
 CHECK_RUN = "python3 scripts/check_lock_only_advisories.py"
 CANARY_RUN = "python3 scripts/lock_only_advisories_canary.py"
-DENY_RUN = "cargo deny check advisories bans sources"
+DENY_RUN = "cargo --locked deny check advisories bans sources"
 
 CLEAN_GRAPH = """\
 rvc v0.9.0 (/work/crates/vc/rvc)

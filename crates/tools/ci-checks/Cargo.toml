@@ -1,0 +1,32 @@
+[package]
+name = "ci-checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "CI gates: GitHub Actions workflow hardening, --locked cargo calls in workflows, Kurtosis devnet image pins, plus tests for the CI shell scripts."
+
+[lints]
+workspace = true
+
+[dependencies]
+# default-features off drops encoding_rs; workflows are UTF-8.
+yaml-rust2 = { workspace = true }
+# Reads the repository's .cargo/config.toml files (the check-locked alias rule).
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "check-workflows"
+path = "src/main.rs"
+
+[[bin]]
+name = "check-kurtosis-pins"
+path = "src/kurtosis_main.rs"
+
+[[bin]]
+name = "check-locked"
+path = "src/locked_main.rs"

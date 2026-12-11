@@ -384,6 +384,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "spec-tests",
         class(Layer::Meta, Group::Tools, Product::Tool, "spec-tests", "consensus spec runner"),
     ),
+    // Workflow hardening and lockfile gates. Lives in crates/tools.
+    (
+        "ci-checks",
+        class(Layer::Meta, Group::Tools, Product::Tool, "ci-checks", "workflow and lockfile gates"),
+    ),
     // Fulu and Gloas containers. Shared base. One edge, to network-config.
     (
         "consensus-types",
@@ -1760,6 +1765,19 @@ mod unit_tests {
     }
 
     #[test]
+    fn ci_checks_is_a_tools_meta_crate() {
+        let row = classification_map().get("ci-checks").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Meta
+                    && row.group == Group::Tools
+                    && row.product == Product::Tool
+            }),
+            "ci-checks must be a tools Meta crate, got {row:?}"
+        );
+    }
+
+    #[test]
     fn svc_runtime_workspace_dependency_pins_version_0_9_0() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
@@ -1772,6 +1790,20 @@ mod unit_tests {
         assert!(
             text.contains("\"crates/bn/svc-runtime\""),
             "workspace members must include crates/bn/svc-runtime"
+        );
+    }
+
+    #[test]
+    fn ci_checks_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("ci-checks = { path = \"crates/tools/ci-checks\", version = \"0.9.0\" }"),
+            "workspace dependency must pin ci-checks at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/tools/ci-checks\""),
+            "workspace members must include crates/tools/ci-checks"
         );
     }
 
@@ -1821,6 +1853,31 @@ mod unit_tests {
         assert!(
             !text.contains("path = \"../"),
             "svc-runtime must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn ci_checks_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/tools/ci-checks/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "ci-checks must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "ci-checks must opt in to workspace lints");
+        for dep in [
+            "yaml-rust2 = { workspace = true }",
+            "toml = { workspace = true }",
+            "tempfile = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "ci-checks must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("path = \"../"),
+            "ci-checks must not use a relative path to another crate"
         );
     }
 
