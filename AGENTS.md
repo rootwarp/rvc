@@ -72,7 +72,7 @@ bash scripts/check-proto-baseline.sh
 
 Each proto package belongs to the service that serves it.
 
-- cl-chain is the single writer for state transition, fork choice, DA status, and ePBS. It serves gossip validation, req/resp, import, query, and sequenced events.
+- cl-chain is the single writer for state transition, fork choice, DA status, and ePBS. It serves gossip validation, req/resp, import, query, and sequenced events. It feeds only its finalized builder registry over `BuilderKeyFeed` (`crates/bn/cl-chain/src/verify/pubkey_feed.rs`, frames of 4,096, overwrites allowed). A builder above finality is inline on import and never inline on gossip.
 - cl-store opens MDBX read-only and has no write RPC. It follows the head and finalized events from chain, so a head read can be one write behind. Every response carries a `ReadMeta` stamp `(as_of_seq, as_of_root, as_of_slot)`.
 - cl-engine is the only holder of the JWT secret, and only cl-chain calls it. Chain owns optimistic status and fcU ordering.
 - cl-verify is called only by cl-chain. It runs BLS and KZG checks. It is stateless apart from the append-only pubkey cache.

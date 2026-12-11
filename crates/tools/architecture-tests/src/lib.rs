@@ -515,6 +515,13 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     // ethswarm.sync.v1 and the checkpoint anchor fetcher. Edges to ethswarm-proto
     // and ipc in bn, and to consensus-types in common.
     ("cl-sync", class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-sync", "checkpoint sync")),
+    // Chain service. Edges to ethswarm-proto, ipc, cl-chain-columns, store-schema,
+    // state-transition, engine-api, fork-choice, and svc-runtime in bn, and to
+    // network-config, crypto-bls, and consensus-types in common.
+    (
+        "cl-chain",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-chain", "consensus chain service"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -2093,6 +2100,129 @@ mod unit_tests {
         let mut hits = Vec::new();
         collect_unsafe_lines(&src, &root, &mut hits);
         assert!(hits.is_empty(), "production cl-sync source must not use unsafe: {hits:?}");
+    }
+
+    #[test]
+    fn cl_chain_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-chain").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-chain must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn cl_chain_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-chain = { path = \"crates/bn/cl-chain\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-chain at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-chain\""),
+            "workspace members must include crates/bn/cl-chain"
+        );
+    }
+
+    #[test]
+    fn cl_chain_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-chain/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-chain must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-chain must opt in to workspace lints");
+        for dep in [
+            "ethswarm-proto = { workspace = true }",
+            "ipc = { workspace = true }",
+            "tonic = { workspace = true }",
+            "network-config = { workspace = true }",
+            "tokio = { workspace = true }",
+            "tokio-stream = { workspace = true }",
+            "prost = { workspace = true }",
+            "crypto-bls = { workspace = true, features = [\"aggregate\"] }",
+            "thiserror = { workspace = true }",
+            "tracing = { workspace = true }",
+            "cl-chain-columns = { workspace = true }",
+            "store-schema = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "state-transition = { workspace = true }",
+            "engine-api = { workspace = true }",
+            "fork-choice = { workspace = true }",
+            "tree_hash = { workspace = true }",
+            "ethereum_ssz = { workspace = true }",
+            "hyper = { workspace = true, features = [\"client\", \"http1\"] }",
+            "hyper-util = { workspace = true }",
+            "http = { workspace = true }",
+            "http-body-util = { workspace = true }",
+            "bytes = { workspace = true }",
+            "serde = { workspace = true }",
+            "serde_json = { workspace = true }",
+            "hex = { workspace = true }",
+            "prometheus-client = { workspace = true }",
+            "rustix = { workspace = true }",
+            "svc-runtime = { workspace = true }",
+            "cl-chain = { path = \".\", features = [\"test-config\", \"test-hooks\"] }",
+            "store-schema = { workspace = true, features = [\"test-hooks\"] }",
+            "libmdbx = { workspace = true }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+            "svc-runtime = { workspace = true, features = [\"testkit\"] }",
+            "cl-chain-columns = { workspace = true, features = [\"test-hooks\"] }",
+            "tokio = { workspace = true, features = [\"test-util\"] }",
+            "tempfile = { workspace = true }",
+            "cl-discv5 = { workspace = true }",
+            "p2p-wire = { workspace = true, features = [\"testkit\"] }",
+            "cl-verify = { workspace = true }",
+            "crypto-kzg = { workspace = true }",
+            "fork-choice = { workspace = true, features = [\"testing\"] }",
+            "testkit = { workspace = true, features = [\"test-support\", \"mock-el\"] }",
+            "cl-engine = { workspace = true, features = [\"test-support\"] }",
+            "tokio-stream = { workspace = true, features = [\"net\"] }",
+            "milhouse = { workspace = true }",
+            "ssz_types = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "cl-chain must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            !text.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#') && trimmed.contains("crypto-bls/verify")
+            }),
+            "cl-chain must not enable crypto-bls/verify"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-chain must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn cl_chain_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/cl-chain");
+        let src = root.join("src");
+        assert!(src.is_dir(), "cl-chain source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production cl-chain source must not use unsafe: {hits:?}");
+        let fixture = std::fs::read_to_string(root.join("tests/finalized_index.rs"))
+            .expect("tests/finalized_index.rs");
+        assert!(
+            fixture.contains("#![allow(unsafe_code)]"),
+            "tests/finalized_index.rs must allow unsafe_code for the test-only table drop"
+        );
     }
 
     #[test]

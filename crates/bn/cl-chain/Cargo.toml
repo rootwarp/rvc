@@ -1,0 +1,133 @@
+[package]
+name = "cl-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-chain: the ethswarm.chain.v1 service (stub: contract layer only, every RPC answers UNIMPLEMENTED)."
+
+[lints]
+workspace = true
+
+[features]
+# Builds the test binary cl-chain-test (below): the same code as cl-chain, but it reads its
+# config from $CL_CHAIN_TEST_CONFIG, accepts a config that the test user owns and lets the OS
+# pick the /metrics port, so the integration tests can run it as the developer's user. Only
+# cl-chain's own dev-dependency turns it on; the cl-chain binary never reads the variable.
+test-config = []
+# The crash-injection seam of persist::durable (`FileSet::open_crashing`, `Step`,
+# `Error::Crashed`): at a named step of a durable write an injected crash returns early and
+# leaves the disk as it is. Also the chain core's seams (`ChainCore::with_walk_hook`,
+# `with_advanced_state`, `with_fork_choice`) and `NewPayloadClient::with_checked_hook`. Only
+# cl-chain's own dev-dependency turns it on.
+test-hooks = []
+
+# The test binary of the service, built only with test-config. Its unit tests are cl-chain's.
+[[bin]]
+name = "cl-chain-test"
+path = "src/bin/cl-chain-test.rs"
+required-features = ["test-config"]
+test = false
+
+[dependencies]
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+tonic = { workspace = true }
+# Probe mode's Status: compute_fork_digest at the wall-clock epoch of the pinned config.
+network-config = { workspace = true }
+# The reference API's bounded timeout. The workspace tokio entry already enables `full`,
+# including `sync`, `net`, `rt`, and `time`.
+tokio = { workspace = true }
+# The verify.v1 KZG client's request stream.
+tokio-stream = { workspace = true }
+# The encoded size of a VerifyBls set, for the 4 MiB request cap. The version tonic-prost and
+# ethswarm-proto already link.
+prost = { workspace = true }
+# import::block: eth_aggregate_pubkeys for the next sync committee (PubkeyAggregator). Only
+# `aggregate`: every signature check goes through cl-verify (scripts/check-cl-chain-features.sh).
+crypto-bls = { workspace = true, features = ["aggregate"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# da::custody: the custody record lives in the column env until it moves into the store schema.
+cl-chain-columns = { workspace = true }
+# probe::service: a new store's first stamp, from the anchor block it stores (blocks::put).
+store-schema = { workspace = true }
+# da::custody: get_custody_groups and the custody constants.
+consensus-types = { workspace = true }
+# verify::pubkey_feed: builder_key_version, the version of each builder key it feeds to cl-verify.
+# The pure state transition: it links no BLS library (scripts/check-state-transition-deps.sh).
+state-transition = { workspace = true }
+# engine::client: the engine_newPayloadV5 params of an envelope and its bid, and the
+# PayloadStatusV1 that engine::verdict maps. Pure, no I/O; it adds no crate to Cargo.lock.
+engine-api = { workspace = true }
+# core: verify_execution_payload_envelope of an envelope import, and the data availability and
+# engine hooks it takes. Pure, no I/O and no BLS; it adds no crate to Cargo.lock.
+fork-choice = { workspace = true }
+# probe::storage_contract: block roots of the reference node's blocks, the stored sidecar's SSZ.
+tree_hash = { workspace = true }
+ethereum_ssz = { workspace = true }
+# The reference Beacon API client (probe::BeaconApi): hyper 1 over plain TCP to a loopback host,
+# the crates and versions testkit's collector and cl-sync already use. No new HTTP client crate.
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+# probe_column_dropped_total{reason}; the version cl-verify and cl-p2p use.
+prometheus-client = { workspace = true }
+# persist::budget::Statvfs: the free space under the reserved floor. The workspace rustix
+# entry already enables `fs` and `process`.
+rustix = { workspace = true }
+# The binary: the config from /etc/ethswarm/cl-chain.toml (read only if root owns it and its
+# path), the socket, the method ACL, /metrics, JSON logs and the SIGTERM drain. A workspace
+# crate; it adds no crate to Cargo.lock.
+svc-runtime = { workspace = true }
+
+[dev-dependencies]
+# test-config: tests/service.rs runs the test binary cl-chain-test.
+# test-hooks: tests/durable.rs injects crashes into the durable file set.
+cl-chain = { path = ".", features = ["test-config", "test-hooks"] }
+# tests/durable.rs: the MDBX env beside the durable file set (blocks, schema version), written
+# raw through test-hooks (`WriterEnv::raw_env`).
+store-schema = { workspace = true, features = ["test-hooks"] }
+libmdbx = { workspace = true }
+ipc = { workspace = true, features = ["testkit"] }
+# owned::testkit: temp directories with no symlink on their path, for the owner walk.
+svc-runtime = { workspace = true, features = ["testkit"] }
+# tests/service.rs sends SIGTERM to the child. The workspace rustix entry already enables
+# `process`.
+rustix = { workspace = true }
+# tests/probe_restart.rs pauses a column write before its commit and kills the process there.
+cl-chain-columns = { workspace = true, features = ["test-hooks"] }
+# The workspace tokio entry already enables `full`. `test-util` is not in that set.
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+# da::custody tests drive a real local ENR (re-signed, seq-bumped) through cl-discv5's `enr`.
+cl-discv5 = { workspace = true }
+p2p-wire = { workspace = true, features = ["testkit"] }
+# probe::tests: an in-process cl-verify (the pinned trusted setup through VerifyServer::new) that
+# the verify.v1 client talks to over a Unix socket. cl-verify links blst directly, never
+# crypto-bls (scripts/check-cl-chain-features.sh).
+cl-verify = { workspace = true }
+# tests/kzg_fixture.rs: the fixture blobs' cells and proofs, from the pinned setup.
+crypto-kzg = { workspace = true }
+# The seams of the fork choice store that `ChainCore::with_fork_choice` edits in the core tests
+# (a verified anchor payload, a finalized checkpoint).
+fork-choice = { workspace = true, features = ["testing"] }
+# The reference-API fixture server (testkit::collector::testing::FixtureServer), and the
+# scriptable mock EL behind an in-process cl-engine (tests/envelope_import.rs).
+testkit = { workspace = true, features = ["test-support", "mock-el"] }
+cl-engine = { workspace = true, features = ["test-support"] }
+tokio-stream = { workspace = true, features = ["net"] }
+# verify::pubkey_feed tests and tests/builders.rs build Gloas states with builders; the versions
+# consensus-types links.
+milhouse = { workspace = true }
+ssz_types = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ignored = ["ethereum_ssz"]

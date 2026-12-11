@@ -282,6 +282,27 @@ jobs:
       - name: fork-choice testing feature stays dev-only
         run: bash scripts/tests/check-fork-choice-testing.test.sh && bash scripts/check-fork-choice-testing.sh
 
+      # cl-chain may link crypto-bls/aggregate only. The bash test uses fixture
+      # workspaces, then checks this workspace with cargo tree --target all.
+      # Do not set CARGO_NET_OFFLINE. A host-target cache does not hold every target.
+      - name: cl-chain does not link crypto-bls/verify
+        run: bash scripts/tests/check-cl-chain-features.test.sh && bash scripts/check-cl-chain-features.sh
+
+      # A store-env write commits through store_schema::txn::commit. The scan is
+      # crates/{common,bn,tools}/*/src and bin/*/src. crates/vc stays out.
+      - name: store-env commits go through the stamp
+        run: bash scripts/tests/check-stamped-commits.test.sh && bash scripts/check-stamped-commits.sh
+
+      # mdbx_chk is built from the libmdbx sources mdbx-sys 12.13.2 vendors.
+      # Do not set CARGO_NET_OFFLINE. cargo metadata --locked reads the lockfile.
+      - name: Build mdbx_chk from the pinned libmdbx sources
+        run: bash scripts/build-mdbx-chk.sh
+
+      # The bash test builds mdbx_chk, fills an env, and corrupts copies of it.
+      # The script then fills its own env and checks it. Do not set CARGO_NET_OFFLINE.
+      - name: mdbx_chk on written store envs
+        run: bash scripts/tests/mdbx-chk-envs.test.sh && bash scripts/mdbx-chk-envs.sh
+
       # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
@@ -749,6 +770,11 @@ jobs:
           shellcheck scripts/tests/check-verify-cache-deps.test.sh
           shellcheck scripts/check-stf-testing.sh scripts/check-fork-choice-testing.sh
           shellcheck -x scripts/tests/check-stf-testing.test.sh scripts/tests/check-fork-choice-testing.test.sh
+          shellcheck scripts/check-cl-chain-features.sh scripts/check-stamped-commits.sh
+          shellcheck -x scripts/tests/check-cl-chain-features.test.sh
+          shellcheck scripts/tests/check-stamped-commits.test.sh
+          shellcheck scripts/build-mdbx-chk.sh scripts/mdbx-chk-envs.sh
+          shellcheck scripts/tests/mdbx-chk-envs.test.sh
           shellcheck scripts/check-setup-pin.sh
           shellcheck scripts/tests/check-setup-pin.test.sh
           shellcheck scripts/check-test-backends.sh

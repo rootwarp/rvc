@@ -993,6 +993,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-chain"
+version = "0.9.0"
+dependencies = [
+ "bytes",
+ "cl-chain",
+ "cl-chain-columns",
+ "cl-discv5",
+ "cl-engine",
+ "cl-verify",
+ "consensus-types",
+ "crypto-bls",
+ "crypto-kzg",
+ "engine-api",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "fork-choice",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipc",
+ "libmdbx",
+ "milhouse",
+ "network-config",
+ "p2p-wire",
+ "prometheus-client",
+ "prost",
+ "rustix",
+ "serde",
+ "serde_json",
+ "ssz_types",
+ "state-transition",
+ "store-schema",
+ "svc-runtime",
+ "tempfile",
+ "testkit",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tree_hash",
+]
+
+[[package]]
 name = "cl-chain-columns"
 version = "0.9.0"
 dependencies = [

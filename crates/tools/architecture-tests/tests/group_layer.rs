@@ -47,6 +47,13 @@
 //! `bn`, and on `consensus-types` in `common`. It dev-depends on `ipc` for the
 //! testkit feature.
 //! `ci-checks` is in `crates/tools`. It has no workspace path dependency.
+//! `cl-chain` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`,
+//! `cl-chain-columns`, `store-schema`, `state-transition`, `engine-api`,
+//! `fork-choice`, and `svc-runtime` in `bn`, and on `network-config`,
+//! `crypto-bls`, and `consensus-types` in `common`. It dev-depends on itself,
+//! on `store-schema`, `cl-chain-columns`, `ipc`, `svc-runtime`, `cl-discv5`,
+//! `p2p-wire`, `cl-verify`, `crypto-kzg`, `fork-choice`, and `cl-engine` in
+//! `bn`, and on `testkit` in `tools`.
 
 use std::path::PathBuf;
 
@@ -733,6 +740,60 @@ fn ci_checks_is_tools_and_has_no_workspace_path_dependency() {
     let deps = group_deps_from_metadata(&root, packages).expect("group edges");
     let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "ci-checks").collect();
     assert!(mine.is_empty(), "ci-checks must have no workspace path dependency: {mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn cl_chain_depends_on_bn_and_common_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "cl-chain");
+    assert!(node.is_some(), "cl-chain must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/bn/cl-chain/Cargo.toml"),
+        "cl-chain must live in crates/bn, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-chain").collect();
+    for (to, group, kind) in [
+        ("ethswarm-proto", Group::Bn, DepKind::Normal),
+        ("ipc", Group::Bn, DepKind::Normal),
+        ("network-config", Group::Common, DepKind::Normal),
+        ("crypto-bls", Group::Common, DepKind::Normal),
+        ("cl-chain-columns", Group::Bn, DepKind::Normal),
+        ("store-schema", Group::Bn, DepKind::Normal),
+        ("consensus-types", Group::Common, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Normal),
+        ("engine-api", Group::Bn, DepKind::Normal),
+        ("fork-choice", Group::Bn, DepKind::Normal),
+        ("svc-runtime", Group::Bn, DepKind::Normal),
+        ("store-schema", Group::Bn, DepKind::Dev),
+        ("ipc", Group::Bn, DepKind::Dev),
+        ("svc-runtime", Group::Bn, DepKind::Dev),
+        ("cl-chain-columns", Group::Bn, DepKind::Dev),
+        ("cl-discv5", Group::Bn, DepKind::Dev),
+        ("p2p-wire", Group::Bn, DepKind::Dev),
+        ("cl-verify", Group::Bn, DepKind::Dev),
+        ("crypto-kzg", Group::Bn, DepKind::Dev),
+        ("fork-choice", Group::Bn, DepKind::Dev),
+        ("testkit", Group::Tools, DepKind::Dev),
+        ("cl-engine", Group::Bn, DepKind::Dev),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "cl-chain must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(
+        mine.iter().any(|dep| dep.to == "cl-chain" && dep.kind == DepKind::Dev),
+        "cl-chain must dev-depend on itself for test-config and test-hooks: {mine:?}"
+    );
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");
 }

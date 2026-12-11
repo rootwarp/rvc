@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 56 crates (3 binaries + 53 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 57 crates (3 binaries + 54 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -14,6 +14,7 @@ RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 56
 graph TD
     BEACON["beacon<br/><i>HTTP client</i>"]
     CI_CHECKS["ci-checks<br/><i>workflow and lockfile gates</i>"]
+    CL_CHAIN["cl-chain<br/><i>consensus chain service</i>"]
     CL_CHAIN_COLUMNS["cl-chain-columns<br/><i>MDBX column store</i>"]
     CL_DISCV5["cl-discv5<br/><i>discv5 peer discovery</i>"]
     CL_ENGINE["cl-engine<br/><i>Engine API transport</i>"]
@@ -73,6 +74,17 @@ graph TD
     BEACON --> RVC_METRICS
     BEACON --> RVC_OBSERVABILITY
     BEACON --> RVC_TELEMETRY
+    CL_CHAIN --> CL_CHAIN_COLUMNS
+    CL_CHAIN --> CONSENSUS_TYPES
+    CL_CHAIN --> CRYPTO_BLS
+    CL_CHAIN --> ENGINE_API
+    CL_CHAIN --> ETHSWARM_PROTO
+    CL_CHAIN --> FORK_CHOICE
+    CL_CHAIN --> IPC
+    CL_CHAIN --> NETWORK_CONFIG
+    CL_CHAIN --> STATE_TRANSITION
+    CL_CHAIN --> STORE_SCHEMA
+    CL_CHAIN --> SVC_RUNTIME
     CL_CHAIN_COLUMNS --> STORE_SCHEMA
     CL_DISCV5 --> CONSENSUS_TYPES
     CL_DISCV5 --> ETHSWARM_PROTO
@@ -231,6 +243,7 @@ graph TD
 
     style BEACON fill:#20c997,color:#fff
     style CI_CHECKS fill:#adb5bd,color:#333
+    style CL_CHAIN fill:#51cf66,color:#fff
     style CL_CHAIN_COLUMNS fill:#51cf66,color:#fff
     style CL_DISCV5 fill:#51cf66,color:#fff
     style CL_ENGINE fill:#51cf66,color:#fff

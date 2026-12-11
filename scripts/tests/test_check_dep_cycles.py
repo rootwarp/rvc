@@ -113,21 +113,67 @@ def _run(
 def _real_workspace_result(proc: subprocess.CompletedProcess[str]) -> None:
     """A validator-client cycle is out of scope.
 
-    Full metadata needs cached git sources. An empty cargo home cannot fetch
-    those sources while offline. That failure is not a dependency cycle.
+    Full metadata needs cached git sources and a complete crates.io index.
+    An empty cargo home prints ``offline mode``. A partial index prints
+    ``--offline was specified`` when a locked crate is missing from the cache.
+    Either line is an offline metadata failure.
     The in-scope crates are consensus-types, crypto-bls, network-config,
     crypto-kzg, engine-api, ethswarm-proto, p2p-wire, state-transition,
     store-schema, cl-verify-cache, cl-chain-columns, node-key, ipc,
     fork-choice, cl-engine, gossip-validation, cl-verify, svc-runtime,
-    cl-discv5, and cl-sync. None of those crates has a cycle.
+    cl-discv5, cl-sync, and cl-chain. None of those crates has a cycle.
     """
     assert "dependency cycle:" not in proc.stderr
     if proc.returncode == 0:
-        # Those twenty crates are the crates under crates/common or crates/bn.
-        assert "no dependency cycles among 20 workspace crates" in proc.stdout
+        # Those twenty-one crates are the crates under crates/common or crates/bn.
+        assert "no dependency cycles among 21 workspace crates" in proc.stdout
         return
     assert "cargo metadata failed" in proc.stderr
-    assert "offline mode" in proc.stderr
+    assert "offline mode" in proc.stderr or "--offline was specified" in proc.stderr
+
+
+def _metadata_failure(stderr: str, returncode: int = 101) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=["bash", str(SCRIPT)],
+        returncode=returncode,
+        stdout="",
+        stderr=stderr,
+    )
+
+
+def test_real_workspace_accepts_either_cargo_offline_phrase():
+    http = (
+        "error: failed to download `adler2 v2.0.1`\n\n"
+        "Caused by:\n"
+        "  attempting to make an HTTP request, but --offline was specified\n"
+        "ERROR: cargo metadata failed (exit 101); a cycle of normal dependencies fails here\n"
+    )
+    _real_workspace_result(_metadata_failure(http))
+
+    git = (
+        "error: failed to load source for dependency `foo`\n\n"
+        "Caused by:\n"
+        "  can't checkout from 'https://github.com/example/foo': "
+        "you are in the offline mode (--offline)\n"
+        "ERROR: cargo metadata failed (exit 101); a cycle of normal dependencies fails here\n"
+    )
+    _real_workspace_result(_metadata_failure(git))
+
+
+def test_real_workspace_still_fails_on_a_dependency_cycle():
+    stderr = (
+        "ERROR: dependency cycle: a -> b -> a\n"
+        "attempting to make an HTTP request, but --offline was specified\n"
+        "ERROR: cargo metadata failed (exit 101); a cycle of normal dependencies fails here\n"
+    )
+    with pytest.raises(AssertionError):
+        _real_workspace_result(_metadata_failure(stderr, returncode=1))
+
+
+def test_real_workspace_rejects_a_metadata_failure_without_an_offline_phrase():
+    stderr = "ERROR: cargo metadata failed (exit 101); a cycle of normal dependencies fails here\n"
+    with pytest.raises(AssertionError):
+        _real_workspace_result(_metadata_failure(stderr))
 
 
 def test_acyclic_beacon_node_workspace(tmp_path: Path):
