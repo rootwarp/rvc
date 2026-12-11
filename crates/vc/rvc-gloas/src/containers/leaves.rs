@@ -269,4 +269,24 @@ mod tests {
             eth_types::block_body::SignedBeaconBlockHeader,
         >(mainnet::SPEC_GLOAS_SIGNED_BEACON_BLOCK_HEADER_SSZ);
     }
+
+    mod fuzz {
+        use super::super::Eth1Data;
+        use libssz::{SszDecode, SszEncode};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn test_eth1data_ssz_roundtrip(
+                deposit_count in any::<u64>(),
+                deposit_root in any::<[u8; 32]>(),
+                block_hash in any::<[u8; 32]>(),
+            ) {
+                let value = Eth1Data { deposit_root, deposit_count, block_hash };
+                let encoded = value.to_ssz();
+                let decoded = Eth1Data::from_ssz_bytes(&encoded).expect("Eth1Data SSZ round-trip");
+                prop_assert_eq!(decoded, value);
+            }
+        }
+    }
 }
