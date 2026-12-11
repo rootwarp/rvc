@@ -1290,6 +1290,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-node"
+version = "0.9.0"
+dependencies = [
+ "cl-node",
+ "libc",
+ "rustix",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cl-p2p"
 version = "0.9.0"
 dependencies = [

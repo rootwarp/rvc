@@ -804,6 +804,8 @@ jobs:
           shellcheck scripts/tests/mdbx-chk-envs.test.sh
           shellcheck scripts/check-store-readonly.sh
           shellcheck scripts/tests/check-store-readonly.test.sh
+          shellcheck scripts/store-two-users.sh
+          shellcheck scripts/tests/store-two-users.test.sh
           shellcheck scripts/check-setup-pin.sh
           shellcheck scripts/tests/check-setup-pin.test.sh
           shellcheck scripts/check-test-backends.sh
@@ -988,9 +990,11 @@ jobs:
 
   # Snapshot owner checks need a second UID. Peer-credential checks need
   # three: chain (the allowed caller), api (in the socket group), and other
-  # (outside the group). The container runs as root. ETHSWARM_ROOT_TESTS=1
-  # makes those cases fail instead of skip when root or a user is missing.
-  # Later crates add their steps to this job. The toolchain is stable.
+  # (outside the group). store is cl-store's reader for store-two-users.sh.
+  # ethswarm-verify is not created: cl-node's root cases refuse the launch
+  # when that unit user is absent. The container runs as root.
+  # ETHSWARM_ROOT_TESTS=1 makes those cases fail instead of skip when root
+  # or a user is missing. The toolchain is stable.
   # This job is not privileged. The credential job is credential-root-tests.
   root-tests:
     name: multi-UID tests as root
@@ -1016,7 +1020,7 @@ jobs:
 
       - name: Create the throwaway users
         run: |
-          for user in other chain api; do
+          for user in other chain api store; do
             useradd --no-create-home --user-group --shell /usr/sbin/nologin "ethswarm-$user"
             upper=$(echo "$user" | tr '[:lower:]' '[:upper:]')
             echo "ETHSWARM_${upper}_UID=$(id -u "ethswarm-$user")" >> "$GITHUB_ENV"
@@ -1045,6 +1049,20 @@ jobs:
 
       - name: Service runtime multi-UID tests
         run: cargo test -p svc-runtime --locked
+
+      # Only the root cases: the other launch tests run in the test job, as a
+      # non-root user. ethswarm-verify is not among the throwaway users.
+      - name: cl-node as root (launch refuses without the unit users; staging never follows a symlink)
+        run: cargo test -p cl-node --lib --test launch --locked -- root_
+
+      # sudo switches users for the two-user store run. libclang-dev is for
+      # mdbx-sys bindgen: cl-store's tests are the first in this container to
+      # build libmdbx.
+      - name: Install sudo and libclang (the two-user store run builds mdbx-sys and uses sudo -u)
+        run: apt-get update && apt-get install -y --no-install-recommends sudo libclang-dev
+
+      - name: cl-store's read-only tests as ethswarm-store against an env ethswarm-chain wrote (sudo -u)
+        run: bash scripts/tests/store-two-users.test.sh && bash scripts/store-two-users.sh ethswarm-chain ethswarm-store
 
   check-result:
     name: Check

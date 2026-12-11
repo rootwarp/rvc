@@ -15,8 +15,12 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, ImplItem, Item, Meta, TraitItem};
 
 /// Production files that may contain `unsafe`. The list is sorted.
-const PRODUCTION_UNSAFE: &[&str] =
-    &["crates/bn/cl-p2p/src/m2a_session/os_user.rs", "crates/bn/cl-verify-cache/src/persist.rs"];
+const PRODUCTION_UNSAFE: &[&str] = &[
+    "crates/bn/cl-node/src/bin/fake-service.rs",
+    "crates/bn/cl-node/src/launch.rs",
+    "crates/bn/cl-p2p/src/m2a_session/os_user.rs",
+    "crates/bn/cl-verify-cache/src/persist.rs",
+];
 
 fn code_of(line: &str) -> &str {
     line.split("//").next().unwrap_or("")
