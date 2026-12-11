@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 51 crates (3 binaries + 48 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 52 crates (3 binaries + 49 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -60,6 +60,7 @@ graph TD
     RVC_TIMING["timing<br/><i>slot clock</i>"]
     RVC_VALIDATOR_STORE["validator-store<br/><i>validator config</i>"]
     RVC_WEB3SIGNER_WIRE["web3signer-wire<br/><i>remote sign wire</i>"]
+    SPEC_TESTS["spec-tests<br/><i>consensus spec runner</i>"]
     STATE_TRANSITION["state-transition<br/><i>Gloas state transition</i>"]
     STORE_SCHEMA["store-schema<br/><i>MDBX store schema</i>"]
     TESTKIT["testkit<br/><i>capture and replay</i>"]
@@ -196,6 +197,13 @@ graph TD
     RVC_VALIDATOR_STORE --> RVC_ETH_TYPES
     RVC_VALIDATOR_STORE --> RVC_OBSERVABILITY
     RVC_WEB3SIGNER_WIRE --> RVC_ETH_TYPES
+    SPEC_TESTS --> CONSENSUS_TYPES
+    SPEC_TESTS --> CRYPTO_BLS
+    SPEC_TESTS --> CRYPTO_KZG
+    SPEC_TESTS --> FORK_CHOICE
+    SPEC_TESTS --> GOSSIP_VALIDATION
+    SPEC_TESTS --> NETWORK_CONFIG
+    SPEC_TESTS --> STATE_TRANSITION
     STATE_TRANSITION --> CONSENSUS_TYPES
     STORE_SCHEMA --> CONSENSUS_TYPES
     TESTKIT --> CONSENSUS_TYPES
@@ -255,6 +263,7 @@ graph TD
     style RVC_TIMING fill:#51cf66,color:#fff
     style RVC_VALIDATOR_STORE fill:#20c997,color:#fff
     style RVC_WEB3SIGNER_WIRE fill:#51cf66,color:#fff
+    style SPEC_TESTS fill:#adb5bd,color:#333
     style STATE_TRANSITION fill:#51cf66,color:#fff
     style STORE_SCHEMA fill:#51cf66,color:#fff
     style TESTKIT fill:#adb5bd,color:#333

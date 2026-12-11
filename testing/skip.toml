@@ -1,0 +1,790 @@
+# Skip list for crates/spec-tests (schema: testing/skip.toml.example).
+# The run FAILS on any case that is neither run nor matched here, on an expired entry,
+# and on an entry that matches no file in a vector set that was scanned (stale).
+# The coverage guard also FAILS the run on any vector file that no handler read, unless its
+# case is skipped here or a `file` entry excuses it.
+#
+# The first matching entry gives a case its reason, so narrow groups come before the
+# fork-wide ones. `issue` is the plan item whose work removes the entry, or "none" when no
+# plan item will. Every entry expires on 2027-01-01 and is re-audited then.
+#
+# After every manifest bump: run all seven sets guarded (testing/README.md, "Skip list"),
+# delete each entry reported stale, and add an entry with a reason for each new unaccounted
+# case or unread file.
+
+# ---------------------------------------------------------------------------------------
+# ssz_static types consensus-types does not define.
+# Light-client containers (5): no light-client server is planned.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "ssz_static"
+handler = "LightClientBootstrap"
+reason  = "Light-client containers: no light-client server is planned (the beacon node follows the chain), so consensus-types does not define them"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "ssz_static"
+handler = "LightClientFinalityUpdate"
+reason  = "Light-client containers: no light-client server is planned (the beacon node follows the chain), so consensus-types does not define them"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "ssz_static"
+handler = "LightClientHeader"
+reason  = "Light-client containers: no light-client server is planned (the beacon node follows the chain), so consensus-types does not define them"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "ssz_static"
+handler = "LightClientOptimisticUpdate"
+reason  = "Light-client containers: no light-client server is planned (the beacon node follows the chain), so consensus-types does not define them"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "ssz_static"
+handler = "LightClientUpdate"
+reason  = "Light-client containers: no light-client server is planned (the beacon node follows the chain), so consensus-types does not define them"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# Runners the test layout assigns to the skip list. They come before the fork entries so a
+# pre-Fulu case of these runners (genesis exists only for phase0) shows this reason.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "light_client"
+handler = "*"
+reason  = "No light_client runner: no light-client server is planned (sync protocol, update ranking, data collection)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "merkle_proof"
+handler = "*"
+reason  = "No merkle_proof runner yet: the Fulu vectors check the blob_kzg_commitments inclusion proof that DataColumnSidecar carries; it lands with column sidecar verification"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "minimal"
+runner  = "genesis"
+handler = "*"
+reason  = "No genesis runner: a Fulu or Gloas node starts from a checkpoint state, never from eth1 genesis; at this pin genesis vectors exist only for phase0 minimal"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "sync"
+handler = "*"
+reason  = "No sync (optimistic sync) runner yet; it lands with cl-chain's engine integration. Fulu only among in-scope forks at this pin"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# No Fulu state transition. fork (upgrade_to_fulu) starts from an Electra state and transition
+# replays Electra blocks, so neither can ever run; the Fulu processing runners have no STF.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "fork"
+handler = "*"
+reason  = "upgrade_to_fulu takes an Electra pre-state; there is no pre-Fulu state transition (Fulu and Gloas only), so fork vectors never run"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "transition"
+handler = "*"
+reason  = "Electra-to-Fulu transition vectors replay Electra blocks; there is no pre-Fulu state transition (Fulu and Gloas only), so transition vectors never run"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "operations"
+handler = "*"
+reason  = "No Fulu state transition: the state-transition milestone implements Gloas processing only, so Fulu operations vectors have no runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "epoch_processing"
+handler = "*"
+reason  = "No Fulu state transition: the state-transition milestone implements Gloas processing only, so Fulu epoch_processing vectors have no runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "sanity"
+handler = "*"
+reason  = "No Fulu state transition: the state-transition milestone implements Gloas processing only, so Fulu sanity vectors have no runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "finality"
+handler = "*"
+reason  = "No Fulu state transition: the state-transition milestone implements Gloas processing only, so Fulu finality vectors have no runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "random"
+handler = "*"
+reason  = "No Fulu state transition: the state-transition milestone implements Gloas processing only, so Fulu random vectors have no runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "rewards"
+handler = "*"
+reason  = "No Fulu state transition: the state-transition milestone implements Gloas processing only, so Fulu rewards vectors have no runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# Gloas runners outside the exit of the state-transition milestone. Every Gloas case of
+# sanity, epoch_processing, operations, finality, rewards and random runs, and so does every
+# phase0 shuffling case (crates/spec-tests/tests/skip_list.rs, skip_toml_has_no_m3_entries),
+# so no entry of those runners is left. beta.4 has no operations/randao handler.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "fork"
+handler = "*"
+reason  = "No fork runner: upgrade_to_gloas (gloas/fork.md) is not ported, because the state-transition milestone runs Gloas blocks and epochs only; no plan item names the Fulu-to-Gloas upgrade yet (tracked in GitHub issue 269)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "transition"
+handler = "*"
+reason  = "No transition runner: each Fulu-to-Gloas transition vector starts from a Fulu state before the fork epoch and needs Fulu slot and epoch processing (some also Fulu blocks); there is no Fulu state transition (Fulu and Gloas only); tracked in GitHub issue 269"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# Fork choice. crates/spec-tests/src/fork_choice.rs runs every Gloas handler of
+# consensus-specs v1.7.0-beta.4 (on_block, get_head, get_parent_payload_status,
+# filter_node_tree_variants, ex_ante, on_attestation, reorg, withholding,
+# should_apply_proposer_boost, on_execution_payload_envelope, deposit_with_reorg,
+# on_payload_attestation_message, payload_timeliness and payload_data_availability) with tick,
+# block, attestation, attester_slashing, execution_payload and payload_attestation_message
+# steps and store checks (viable_for_head_roots_and_weights and the payload vote checks
+# included), and it fails closed on any other step or check. No entry skips a Gloas case. A
+# new case runs and fails until it gets an entry or a handler. Every Fulu case is skipped
+# whole, and heze cases fall to the heze entry.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "fork_choice"
+handler = "*"
+reason  = "No Fulu fork choice: the fork-choice crate and its runner are Gloas only, and the Fulu cases need the Fulu state transition and data availability checks, which are out of scope"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# Networking gossip validation and fast confirmation. The networking custody handlers
+# (get_custody_groups, compute_columns_for_custody_group) run, and so do the Gloas gossip
+# handlers of crates/spec-tests/src/gossip.rs RUNNABLE (gossip_execution_payload_envelope,
+# gossip_payload_attestation_message): no entry may reach them. Each other Gloas gossip
+# handler (gossip.rs NOT_RUN) has its own entry, so a new Gloas handler fails setup until
+# gossip.rs classifies it. No plan item names the other topics yet.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "minimal"
+runner  = "fast_confirmation"
+handler = "*"
+reason  = "No fast_confirmation runner yet; it lands with cl-chain's fork choice (minimal-only vectors)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "fulu"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_*"
+reason  = "No Fulu gossip validation: crates/gossip-validation has only the Gloas execution_payload and payload_attestation_message topics, and the gossip runner takes only Gloas"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_attester_slashing"
+reason  = "No gossip validation of the Gloas `attester_slashing` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_beacon_aggregate_and_proof"
+reason  = "No gossip validation of the Gloas `beacon_aggregate_and_proof` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_beacon_attestation"
+reason  = "No gossip validation of the Gloas `beacon_attestation` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_beacon_block"
+reason  = "No gossip validation of the Gloas `beacon_block` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_bls_to_execution_change"
+reason  = "No gossip validation of the Gloas `bls_to_execution_change` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_data_column_sidecar"
+reason  = "No gossip validation of the Gloas `data_column_sidecar` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_execution_payload_bid"
+reason  = "No gossip validation of the Gloas `execution_payload_bid` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_partial_data_column_sidecar"
+reason  = "No gossip validation of the Gloas `partial_data_column_sidecar` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_proposer_preferences"
+reason  = "No gossip validation of the Gloas `proposer_preferences` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_proposer_slashing"
+reason  = "No gossip validation of the Gloas `proposer_slashing` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_sync_committee_contribution_and_proof"
+reason  = "No gossip validation of the Gloas `sync_committee_contribution_and_proof` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_sync_committee_message"
+reason  = "No gossip validation of the Gloas `sync_committee_message` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "gloas"
+preset  = "*"
+runner  = "networking"
+handler = "gossip_voluntary_exit"
+reason  = "No gossip validation of the Gloas `voluntary_exit` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+owner   = "rust-developer"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# Out-of-scope forks (Fulu and Gloas only). general/altair/bls is not skipped: the bls runner
+# runs it, so altair is skipped per preset. phase0 is skipped per runner: the shuffling runner
+# runs its shuffling/core vectors (Gloas shuffles the same way, and only phase0 has them).
+# phase0 genesis (minimal only) is skipped by the genesis runner entry above, and its own
+# entry here would be stale in a mainnet-only run.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "epoch_processing"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "finality"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "networking"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "operations"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "random"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "rewards"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "sanity"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "phase0"
+preset  = "*"
+runner  = "ssz_static"
+handler = "*"
+reason  = "Pre-Fulu fork phase0: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "bellatrix"
+preset  = "*"
+runner  = "*"
+handler = "*"
+reason  = "Pre-Fulu fork bellatrix: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "capella"
+preset  = "*"
+runner  = "*"
+handler = "*"
+reason  = "Pre-Fulu fork capella: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "deneb"
+preset  = "*"
+runner  = "*"
+handler = "*"
+reason  = "Pre-Fulu fork deneb: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "electra"
+preset  = "*"
+runner  = "*"
+handler = "*"
+reason  = "Pre-Fulu fork electra: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "altair"
+preset  = "minimal"
+runner  = "*"
+handler = "*"
+reason  = "Pre-Fulu fork altair: out of scope (Fulu and Gloas only); general/altair/bls runs through the bls runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "altair"
+preset  = "mainnet"
+runner  = "*"
+handler = "*"
+reason  = "Pre-Fulu fork altair: out of scope (Fulu and Gloas only); general/altair/bls runs through the bls runner"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "heze"
+preset  = "*"
+runner  = "*"
+handler = "*"
+reason  = "Post-Gloas fork heze: out of scope (Fulu and Gloas only)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# Files of run cases that no handler reads.
+
+[[skip]]
+source  = "consensus-specs"
+fork    = "*"
+preset  = "*"
+runner  = "ssz_static"
+handler = "*"
+file    = "value.yaml"
+reason  = "value.yaml is the YAML rendering of serialized.ssz_snappy; the runner checks the bytes by round trip and hash_tree_root and has no YAML decoder for consensus-types"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# cryptography-specs v0.1.0 KZG handlers the kzg runner does not run (crates/spec-tests/src/kzg.rs NOT_RUN).
+# Blob-level KZG and recovery: removed by the blob and reconstruction KZG work.
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "blob_to_kzg_commitment"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "compute_blob_kzg_proof"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "compute_challenge"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "compute_kzg_proof"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "verify_blob_kzg_proof"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "verify_blob_kzg_proof_batch"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "verify_kzg_proof"
+reason  = "Blob-level (EIP-4844) KZG: cl-verify checks only cell proofs since Fulu, and crypto-kzg exposes only the cell API"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "recover_cells_and_kzg_proofs"
+reason  = "crypto-kzg does not expose recover_cells_and_kzg_proofs yet; it lands with column reconstruction"
+owner   = "ian"
+issue   = "6.7"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "cryptography-specs"
+fork    = "none"
+preset  = "none"
+runner  = "kzg"
+handler = "compute_verify_cell_kzg_proof_batch_challenge"
+reason  = "Internal Fiat-Shamir challenge of verify_cell_kzg_proof_batch; c-kzg does not expose it, and verify_cell_kzg_proof_batch vectors cover it end to end"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# bls12-381-tests v0.1.2 handlers the bls runner does not run (crates/spec-tests/src/bls.rs NOT_RUN).
+
+[[skip]]
+source  = "bls12-381-tests"
+fork    = "none"
+preset  = "none"
+runner  = "bls"
+handler = "hash_to_G2"
+reason  = "crypto-bls does not expose hash-to-curve on its own; sign and verify vectors cover it through blst"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# ---------------------------------------------------------------------------------------
+# consensus-specs comptests.tar.gz (fetched by the nightly with INCLUDE_OPTIONAL=1): the
+# fork_choice_compliance vectors and the pyspec/generator Python sources shipped with them.
+
+[[skip]]
+source  = "comptests"
+fork    = "*"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "*"
+reason  = "No fork-choice-compliance runner yet; it lands with cl-chain's state transition and fork choice"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+# The Python sources shipped in the archive, one entry per tree (preset = top-level dir).
+
+[[skip]]
+source  = "comptests"
+fork    = "*"
+preset  = "core"
+runner  = "*"
+handler = "*"
+reason  = "Generator code shipped in comptests.tar.gz, not vectors: pyspec sources (tests/core)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "*"
+preset  = "formats"
+runner  = "*"
+handler = "*"
+reason  = "Generator code shipped in comptests.tar.gz, not vectors: test-format docs (tests/formats)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "*"
+preset  = "generators"
+runner  = "*"
+handler = "*"
+reason  = "Generator code shipped in comptests.tar.gz, not vectors: vector generator sources (tests/generators)"
+owner   = "ian"
+issue   = "none"
+expires = "2027-01-01"

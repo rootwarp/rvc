@@ -564,6 +564,42 @@ fn gossip_validation_depends_on_bn_and_common_and_not_on_vc() {
 }
 
 #[test]
+fn spec_tests_is_tools_and_depends_on_bn_and_common() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "spec-tests");
+    assert!(node.is_some(), "spec-tests must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/tools/spec-tests/Cargo.toml"),
+        "spec-tests must live in crates/tools, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "spec-tests").collect();
+    for (to, group, kind) in [
+        ("consensus-types", Group::Common, DepKind::Normal),
+        ("network-config", Group::Common, DepKind::Normal),
+        ("crypto-bls", Group::Common, DepKind::Normal),
+        ("crypto-kzg", Group::Bn, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Dev),
+        ("fork-choice", Group::Bn, DepKind::Normal),
+        ("gossip-validation", Group::Bn, DepKind::Normal),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "spec-tests must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
 fn the_workspace_obeys_the_group_layer_rule() {
     let root = rvc_architecture_tests::workspace_root();
     let metadata = rvc_architecture_tests::load_cargo_metadata();

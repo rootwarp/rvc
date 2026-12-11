@@ -379,6 +379,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     ),
     // Capture and replay tooling. Lives in crates/tools.
     ("testkit", class(Layer::Meta, Group::Tools, Product::Tool, "testkit", "capture and replay")),
+    // Consensus-spec and ssz-specs vector runner. Lives in crates/tools.
+    (
+        "spec-tests",
+        class(Layer::Meta, Group::Tools, Product::Tool, "spec-tests", "consensus spec runner"),
+    ),
     // Fulu and Gloas containers. Shared base. One edge, to network-config.
     (
         "consensus-types",
@@ -1655,6 +1660,75 @@ mod unit_tests {
         let mut hits = Vec::new();
         collect_unsafe_lines(&src, &root, &mut hits);
         assert!(hits.is_empty(), "production cl-verify source must not use unsafe: {hits:?}");
+    }
+
+    #[test]
+    fn spec_tests_is_a_tools_meta_crate() {
+        let row = classification_map().get("spec-tests").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Meta
+                    && row.group == Group::Tools
+                    && row.product == Product::Tool
+            }),
+            "spec-tests must be a tools Meta crate, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn spec_tests_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "spec-tests = { path = \"crates/tools/spec-tests\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin spec-tests at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/tools/spec-tests\""),
+            "workspace members must include crates/tools/spec-tests"
+        );
+        assert!(
+            text.contains("libtest-mimic = \"0.8\""),
+            "workspace dependencies must provide libtest-mimic 0.8"
+        );
+        assert!(
+            text.contains("yaml-rust2 = { version = \"0.13\", default-features = false }"),
+            "workspace dependencies must provide yaml-rust2 0.13 with default features off"
+        );
+    }
+
+    #[test]
+    fn spec_tests_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/tools/spec-tests/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "spec-tests must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "spec-tests must opt in to workspace lints");
+        for dep in [
+            "consensus-types = { workspace = true }",
+            "state-transition = { workspace = true }",
+            "fork-choice = { workspace = true }",
+            "gossip-validation = { workspace = true }",
+            "network-config = { workspace = true }",
+            "crypto-kzg = { workspace = true }",
+            "crypto-bls = { workspace = true, features = [\"verify\", \"aggregate\", \"test-vectors\"] }",
+            "yaml-rust2.workspace = true",
+            "libtest-mimic.workspace = true",
+            "state-transition = { workspace = true, features = [\"testing\"] }",
+        ] {
+            assert!(text.contains(dep), "spec-tests must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("path = \"../"),
+            "spec-tests must not use a relative path to another crate"
+        );
     }
 
     #[test]

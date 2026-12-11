@@ -744,6 +744,62 @@ def test_unknown_base_fails(tmp_path: Path) -> None:
     assert proc.returncode == 2, proc.stderr
 
 
+def test_file_trailer_classifies_one_blob_and_ignores_siblings(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    sha = commit_source(
+        repo,
+        {
+            "testing/fetch-vectors.sh": b"#!/bin/sh\necho fetch\n",
+            "testing/skip.toml": b"skip\n",
+            "testing/kurtosis/README.md": b"later\n",
+        },
+    )
+    git(repo, "checkout", "-q", "-b", "pr")
+    commit(
+        repo,
+        "files\n\n" + trailer(sha, "testing/fetch-vectors.sh") + "\n",
+        {"testing/fetch-vectors.sh": b"#!/bin/sh\necho fetch\n"},
+    )
+    proc = run(CHECK, repo, "develop", env=pin_env(sha))
+    assert proc.returncode == 0, proc.stderr
+    report = parse_report(proc.stdout)
+    assert report["verbatim"] == 1
+    assert report["adapted"] == 0
+    assert report["new"] == 0
+    assert report["adapted-lines"] == 0
+    assert report["verbatim-files"] == ["testing/fetch-vectors.sh"]
+
+
+def test_file_trailer_counts_adapted_lines(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    sha = commit_source(repo, {"testing/skip.toml": b"keep\n"})
+    git(repo, "checkout", "-q", "-b", "pr")
+    commit(
+        repo,
+        "edit\n\n" + trailer(sha, "testing/skip.toml") + "\n",
+        {"testing/skip.toml": b"kept\n"},
+    )
+    proc = run(CHECK, repo, "develop", env=pin_env(sha))
+    assert proc.returncode == 0, proc.stderr
+    report = parse_report(proc.stdout)
+    assert report["adapted"] == 1
+    assert report["adapted-lines"] == 2
+    assert report["adapted-files"] == ["testing/skip.toml"]
+
+
+def test_file_trailer_missing_destination_fails(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    sha = commit_source(repo, {"testing/README.md": b"readme\n"})
+    git(repo, "checkout", "-q", "-b", "pr")
+    commit(repo, "absent\n\n" + trailer(sha, "testing/README.md") + "\n")
+    proc = run(CHECK, repo, "develop", env=pin_env(sha))
+    assert proc.returncode == 1, proc.stderr
+    assert "No destination for testing/README.md." in proc.stderr
+
+
 def test_ci_runs_the_provenance_check_for_a_migration_pull_request() -> None:
     text = CI.read_text(encoding="utf-8")
     doc = yaml.safe_load(text)
@@ -763,3 +819,4 @@ def test_ci_runs_the_provenance_check_for_a_migration_pull_request() -> None:
     assert "shellcheck scripts/devnet/" in shell
     assert "scripts/devnet/lib/common.sh" in shell
     assert "shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh" in shell
+    assert "shellcheck testing/fetch-vectors.sh" in shell

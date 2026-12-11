@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Compare migrated trees with the frozen eth-swarm commit.
+# Compare migrated trees and files with the frozen eth-swarm commit.
 #
 # Usage: check-provenance.sh [<base>]
 #
 # The base defaults to origin/develop, then develop.
 # The script reads Migrated-From trailers in <base>..HEAD.
+# A trailer names a tree or one file. A file trailer compares that file only.
 # It prints verbatim files, adapted files, new files, and the adapted line count.
 # A binary file is verbatim when the bytes match, and adapted when they do not.
 # A binary change does not add to the adapted line count.
@@ -65,6 +66,54 @@ read_tree() {
     _type["$rel"]=$type
     _obj["$rel"]=$obj
   done < <(git ls-tree -r -z "$treeish" -- "$root")
+}
+
+# One ls-tree line for a blob: mode, type, object.
+read_blob_entry() {
+  local treeish=$1 path=$2 line mode rest type obj
+  line=$(git ls-tree "$treeish" -- "$path")
+  if [[ -z "$line" ]]; then
+    return 1
+  fi
+  mode=${line%% *}
+  rest=${line#* }
+  type=${rest%% *}
+  rest=${rest#* }
+  obj=${rest%%$'\t'*}
+  if [[ "$type" != blob ]]; then
+    return 1
+  fi
+  printf '%s %s %s\n' "$mode" "$type" "$obj"
+}
+
+dest_for_blob() {
+  local src=$1 kind
+  if ! kind=$(git cat-file -t "HEAD:${src}" 2>/dev/null); then
+    echo "No destination for ${src}." >&2
+    return 1
+  fi
+  if [[ "$kind" != blob ]]; then
+    echo "Destination ${src} is not a blob." >&2
+    return 1
+  fi
+  printf '%s\n' "$src"
+}
+
+classify_blob() {
+  local src=$1 dest=$2 sline dline smode stype sobj dmode dtype dobj
+  if ! sline=$(read_blob_entry "$pin" "$src"); then
+    echo "Source path ${src} is not a blob." >&2
+    policy=1
+    return 0
+  fi
+  if ! dline=$(read_blob_entry HEAD "$dest"); then
+    echo "Destination ${dest} is not a blob." >&2
+    policy=1
+    return 0
+  fi
+  read -r smode stype sobj <<<"$sline"
+  read -r dmode dtype dobj <<<"$dline"
+  classify_one "$dest" "$smode" "$stype" "$sobj" "$dmode" "$dtype" "$dobj"
 }
 
 dest_for() {
@@ -342,6 +391,7 @@ while [[ "$index" -lt ${#sources[@]} ]]; do
 done
 
 declare -a dests=()
+declare -a kinds=()
 index=0
 while [[ "$index" -lt ${#sources[@]} ]]; do
   src=${sources[$index]}
@@ -349,14 +399,20 @@ while [[ "$index" -lt ${#sources[@]} ]]; do
     echo "Source path ${src} is not in ${pin}." >&2
     exit 1
   fi
-  if [[ "$kind" != tree ]]; then
-    echo "Source path ${src} is not a tree." >&2
-    exit 1
-  fi
-  if ! dest=$(dest_for "$src"); then
+  if [[ "$kind" == tree ]]; then
+    if ! dest=$(dest_for "$src"); then
+      exit 1
+    fi
+  elif [[ "$kind" == blob ]]; then
+    if ! dest=$(dest_for_blob "$src"); then
+      exit 1
+    fi
+  else
+    echo "Source path ${src} is not a tree or a blob." >&2
     exit 1
   fi
   dests+=("$dest")
+  kinds+=("$kind")
   index=$((index + 1))
 done
 
@@ -365,7 +421,11 @@ trap 'rm -rf "$work"' EXIT
 
 index=0
 while [[ "$index" -lt ${#sources[@]} ]]; do
-  classify_tree "${sources[$index]}" "${dests[$index]}"
+  if [[ "${kinds[$index]}" == blob ]]; then
+    classify_blob "${sources[$index]}" "${dests[$index]}"
+  else
+    classify_tree "${sources[$index]}" "${dests[$index]}"
+  fi
   index=$((index + 1))
 done
 

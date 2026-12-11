@@ -1,0 +1,54 @@
+[package]
+name = "spec-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runner for ssz-specs and consensus-spec-tests vectors."
+
+[lints]
+workspace = true
+
+[dependencies]
+consensus-types = { workspace = true }
+state-transition = { workspace = true }
+# The fork_choice runner. Without its `testing` feature: the runner uses no test seam.
+fork-choice = { workspace = true }
+# The gossip runner: the Gloas `execution_payload` and `payload_attestation_message` topics.
+gossip-validation = { workspace = true }
+network-config = { workspace = true }
+crypto-kzg = { workspace = true }
+# `test-vectors` (sign, aggregate_signatures, aggregate_verify) is for this runner only;
+# scripts/check-bls-features.sh keeps every other crate off it.
+crypto-bls = { workspace = true, features = ["verify", "aggregate", "test-vectors"] }
+ethereum_ssz.workspace = true
+ethereum_ssz_derive.workspace = true
+ssz_types.workspace = true
+tree_hash.workspace = true
+tree_hash_derive.workspace = true
+alloy-primitives.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+toml.workspace = true
+hex.workspace = true
+snap.workspace = true
+thiserror.workspace = true
+# bls/kzg fixtures are UTF-8 YAML. The workspace entry turns default features off.
+yaml-rust2.workspace = true
+
+[dev-dependencies]
+libtest-mimic.workspace = true
+# Test states of the sanity runner (the tree type of `BeaconState`).
+milhouse.workspace = true
+tempfile.workspace = true
+# Test states and blocks of the fork_choice runner tests (dev-only: scripts/check-stf-testing.sh).
+state-transition = { workspace = true, features = ["testing"] }
+
+[[test]]
+name = "vectors"
+harness = false
+
+[package.metadata.cargo-machete]
+# The package names are ethereum_ssz and ethereum_ssz_derive. The Rust library names are ssz and ssz_derive.
+ignored = ["ethereum_ssz", "ethereum_ssz_derive"]

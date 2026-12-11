@@ -56,6 +56,40 @@ Wire rules apply to every package. The full list is in `proto/README.md`.
 - Changes are additive only. Put a removed field in `reserved`, with its number and its name. Do not reuse a field number. A breaking change is a new `v2` package served next to `v1`.
 - A re-baseline (`buf build -o .baseline/v1.binpb` from `proto/`) is allowed only before v1. Keep that re-baseline in its own commit. The commit touches only the baseline file and one line in the README re-baseline log.
 
+### Spec-vector runner (`crates/tools/spec-tests`)
+
+Fetch the pinned archives, then run the `vectors` target (`harness = false`):
+
+```bash
+PRESETS="general minimal" testing/fetch-vectors.sh
+INCLUDE_OPTIONAL=1 testing/fetch-vectors.sh
+SPEC_SETS="ssz-specs general minimal" cargo test -p spec-tests --locked --test vectors
+cargo test -p spec-tests --release --locked --test vectors
+cargo test -p spec-tests --locked --test vectors -- gloas_ssz_static_minimal::BeaconState
+cargo test -p spec-tests --locked --test vectors -- ssz_generic::test_basic_types
+```
+
+`testing/fetch-vectors.sh` checks each selected tag against its pinned commit, checks sha256, and extracts under `target/spec-vectors`. `PRESETS` keeps consensus-specs assets whose file stem is `general`, `minimal`, `mainnet`, or `comptests`. `INCLUDE_OPTIONAL=1` also fetches the optional assets: mainnet, cryptography-specs, bls12-381-tests, and comptests. `ssz-specs` is fetched on every run.
+
+`SPEC_SETS` is a space-separated or comma-separated list of `ssz-specs`, `general`, `minimal`, `mainnet`, `cryptography-specs`, `bls12-381-tests`, and `comptests`. Each named set is required. With `SPEC_SETS` unset, `ssz-specs` and `minimal` are required and the other sets run when their trees are present. `SPEC_VECTORS_DIR` replaces `target/spec-vectors`.
+
+A missing vector directory skips `crates/tools/spec-tests/tests/vectors.rs`, including `nextest --list`. `RVC_SPEC_VECTORS_REQUIRED=1` makes that missing directory a setup failure. The spec-tests CI job sets the variable. A directory that exists and holds no files still fails each required set.
+
+Trial names are `ssz_generic::<handler>::<case>`, `<fork>_<runner>_<preset>::<handler>::<case>`, `cryptography_specs_<runner>::<handler>::<case>`, `bls12_381::<handler>::<case>`, and `comptests_<fork>_<runner>_<preset>::<handler>::<case>`. A name filter, `--skip`, `--ignored`, `--list`, or `--bench` turns the coverage guard off. The pull-request job runs `cargo test -p spec-tests --locked --test vectors` with `SPEC_SETS="ssz-specs general minimal"` and no name filter. The nightly job adds `mainnet` and passes `--release`. nextest supplies a filter for each trial, so that job uses `cargo test`.
+
+`crates/tools/spec-tests/src/suite.rs` walks each extracted set. `crates/tools/spec-tests/src/plan.rs` applies `testing/skip.toml`. `crates/tools/spec-tests/tests/vectors.rs` runs one libtest trial per case, then the coverage guard. `crates/tools/spec-tests/src/ssz_generic.rs` reads the ssz-specs JSON fixtures. `crates/tools/spec-tests/src/ssz_static.rs` decodes, re-encodes to the same bytes, and compares `hash_tree_root`. `crates/tools/spec-tests/src/kzg.rs` runs the cell handlers through `crates/bn/crypto-kzg` (`TrustedSetup::load_pinned`). `crates/tools/spec-tests/src/bls.rs` runs every handler except the skipped `hash_to_G2`, through `crates/common/crypto-bls`. `sign`, `aggregate`, and `aggregate_verify` use the `test-vectors` feature. A required set with no files, or without a runnable subtree, fails setup. Setup errors exit non-zero under a name filter. An unknown handler directory under `bls/` or `kzg/` fails the run. A skip entry leaves that failure in place.
+
+`crates/tools/spec-tests/src/coverage.rs` records each vector file a runner opens through `Reads`. After an unfiltered run, a file under a scanned root that no runner read fails the run and is listed. A skipped case is exempt. A skip entry with a `file` field excuses that file, and the case still runs.
+
+The run fails when a case is neither runnable nor skipped, when a skip entry is past its `expires` date (current entries expire on 2027-01-01), or when a skip entry matches no case in a set that was scanned. Every entry needs `reason`, `owner`, `issue`, and `expires`. `source` and `preset` must be known values. A matching skip entry takes the case ahead of a handler. Delete that entry when you add the type, or the type stays skipped.
+
+To make an `ssz_static` handler runnable:
+
+1. Add the container in `crates/common/consensus-types/src/fulu/mod.rs` or `crates/common/consensus-types/src/gloas/mod.rs`. A container both forks share goes in `crates/common/consensus-types/src/common/mod.rs`. A new preset-dependent length goes on `EthSpec` in `crates/common/consensus-types/src/preset.rs`, for `Minimal` and for `Mainnet`.
+2. Add the type name to the `fork_table!` and `with_common!` lists in `crates/tools/spec-tests/src/ssz_static.rs`.
+
+ssz-specs types go in the `(handler, type_name)` table in `crates/tools/spec-tests/src/ssz_generic.rs`. The key is the pair, because filler modules reuse a type name with a different definition. The `ssz_static` types are the containers in `crates/common/consensus-types`. The ssz-specs sample types stay in `crates/tools/spec-tests/src/ssz_generic.rs`.
+
 ## Commands
 
 ```bash
