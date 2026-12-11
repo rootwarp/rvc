@@ -209,8 +209,8 @@ checks those revisions.
 | `tree_hash_derive` | `0.12` | `e5ea1875edddf12438506c3751cbb313f9c52d08` |
 
 The Rust crate names stay `ssz` and `ssz_derive`. `Cargo.lock` has one
-`ethereum_ssz`, one `ssz_types`, and one `tree_hash`. `rvc-gloas` still
-uses `libssz` `0.3.0`. Do not add a `milhouse` patch in this stack.
+`ethereum_ssz`, one `ssz_types`, and one `tree_hash`. Do not add a
+`milhouse` patch in this stack.
 
 ### One struct per container (ARCH-7h, 2026-08-18, baseline `ce9048c`)
 

@@ -303,13 +303,11 @@ jobs:
       - name: mdbx_chk on written store envs
         run: bash scripts/tests/mdbx-chk-envs.test.sh && bash scripts/mdbx-chk-envs.sh
 
-      # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
-      # lock-resident but not tree-linked, so enabling libssz-merkle's
-      # `ethereum_types` feature adds ethereum-types + primitive-types 0.13
-      # without a -d duplicate. Also scan Cargo.lock / invert-tree.
-      # 5.15: no ethereum-types, exactly one primitive-types (island stack purity).
+      # lock-resident but not tree-linked, so a second primitive-types can
+      # appear without a -d duplicate. Also scan the lockfile and the invert-tree.
+      # No ethereum-types. Exactly one primitive-types.
       - name: Assert no ethereum-types / single primitive-types
         run: |
           set -euo pipefail
@@ -318,21 +316,7 @@ jobs:
           a=Car
           b=go.lock
           lockfile=$a$b
-          if ! grep -q libssz "$lockfile"; then
-            echo "libssz missing from the lockfile — the duplicate-graph assertion would be vacuous"
-            exit 1
-          fi
-          echo "=== lockfile libssz ==="
-          grep -n libssz "$lockfile"
-          echo "=== resolved libssz-merkle ==="
           mkdir -p target/graph-assert
-          CARGO_TERM_COLOR=never cargo tree --locked --workspace --color never -i libssz-merkle | tee target/graph-assert/libssz-merkle.txt
-          resolved=$(awk '$1=="libssz-merkle"{print $2;exit}' target/graph-assert/libssz-merkle.txt | head -n 1)
-          if [ "$resolved" != "v0.3.0" ]; then
-            echo "libssz-merkle 0.3.0 missing from resolved graph, got: ${resolved:-none}"
-            exit 1
-          fi
-          echo "$resolved"
           echo "=== duplicate graph, workspace ==="
           CARGO_TERM_COLOR=never cargo tree --locked -d --workspace --color never | tee target/graph-assert/dups.txt
           fail=0
@@ -375,13 +359,6 @@ jobs:
             fi
           done
           exit "$fail"
-
-      # 5.15 / #290: island build/test against Cargo.lock (no silent dep float).
-      - name: Build rvc-gloas
-        run: cargo build -p rvc-gloas --locked
-
-      - name: Test rvc-gloas
-        run: cargo test -p rvc-gloas --locked --all-targets
 
   # OQ-3 / #612. Default nextest does not enable test-utils, dvt, or gcp-*.
   # `cargo test --workspace` deadlocks here; the invariant is nextest (#488).

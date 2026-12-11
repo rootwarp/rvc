@@ -325,8 +325,6 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     // Beacon-API consensus types. One production out-edge: consensus-types
     // (shared Base). G-5a is Base -> Base. ESM-3.1a.
     ("rvc-eth-types", vc(Layer::Base, "eth-types", "consensus types")),
-    // Gloas progressive SSZ island. Permitted production out-edge: rvc-eth-types.
-    ("rvc-gloas", vc(Layer::Base, "rvc-gloas", "Gloas progressive SSZ")),
     // Zero WS out-edges; ADR-011 pure leaf. Tension (A-6-3): axum listener in server.rs.
     ("rvc-metrics", vc(Layer::Base, "metrics", "prometheus")),
     // Logging-field registry + redaction helpers; zero out-edges, already pinned.

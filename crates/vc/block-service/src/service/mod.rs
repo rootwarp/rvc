@@ -1858,7 +1858,7 @@ fn gloas_header_and_root(
         },
         &block.body,
     )?;
-    // libssz vs tree_hash 0.9 must not sign one root and return the other.
+    // The signed header object root and the returned block root must match.
     if header.object_root() != block_root {
         return Err(BlockServiceError::Parse(
             "Gloas island block root diverged from header object_root".to_string(),
