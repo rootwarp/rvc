@@ -30,11 +30,11 @@ fn tight_payload_schedule() -> DeadlineSchedule {
 async fn test_self_build_json_signs_block_then_envelope() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
-    let spec_root = rvc_gloas::gloas_execution_payload_envelope_root(&gloas_envelope_ssz())
+    let spec_root = eth_types::gloas_execution_payload_envelope_root(&gloas_envelope_ssz())
         .expect("spec envelope SSZ");
     assert_eq!(
         hex::encode(spec_root),
-        rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_ROOT
+        rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_ROOT
     );
     let response = self_build_json_response(slot);
     let envelope_hex = response.data["execution_payload_envelope"]
@@ -44,7 +44,7 @@ async fn test_self_build_json_signs_block_then_envelope() {
     let envelope_ssz = hex::decode(envelope_hex.strip_prefix("0x").expect("0x prefix"))
         .expect("bound envelope hex");
     let expected_root =
-        rvc_gloas::gloas_execution_payload_envelope_root(&envelope_ssz).expect("bound envelope");
+        eth_types::gloas_execution_payload_envelope_root(&envelope_ssz).expect("bound envelope");
 
     let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
     let signer = Arc::new(MockSigner::new().with_trace(trace.clone()));
@@ -56,11 +56,20 @@ async fn test_self_build_json_signs_block_then_envelope() {
 
     assert_eq!(signer.header_calls.lock().unwrap().len(), 1);
     let header = signer.header_calls.lock().unwrap()[0].header.clone();
-    assert_eq!(hex::encode(header.body_root), rvc_gloas::KAT_GLOAS_SELF_BUILD_BODY_ROOT);
-    assert_eq!(hex::encode(header.object_root()), rvc_gloas::KAT_GLOAS_SELF_BUILD_BLOCK_ROOT);
+    assert_eq!(
+        hex::encode(header.body_root),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_SELF_BUILD_BODY_ROOT
+    );
+    assert_eq!(
+        hex::encode(header.object_root()),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_SELF_BUILD_BLOCK_ROOT
+    );
     assert_eq!(signer.envelope_calls.lock().unwrap().len(), 1);
     assert_eq!(signer.envelope_calls.lock().unwrap()[0].object_root, expected_root);
-    assert_eq!(hex::encode(expected_root), rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_ROOT);
+    assert_eq!(
+        hex::encode(expected_root),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_BOUND_ENVELOPE_ROOT
+    );
     assert_eq!(signer.envelope_calls.lock().unwrap()[0].slot, slot);
     assert_eq!(beacon.publish_full_calls.lock().unwrap().len(), 1);
     assert!(beacon.publish_full_calls.lock().unwrap()[0].builder_url.is_none());
@@ -102,10 +111,16 @@ async fn test_self_build_ssz_signs_block_then_envelope() {
 
     assert_eq!(signer.header_calls.lock().unwrap().len(), 1);
     let header = signer.header_calls.lock().unwrap()[0].header.clone();
-    assert_eq!(hex::encode(header.object_root()), rvc_gloas::KAT_GLOAS_SELF_BUILD_BLOCK_ROOT);
+    assert_eq!(
+        hex::encode(header.object_root()),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_SELF_BUILD_BLOCK_ROOT
+    );
     assert_eq!(signer.envelope_calls.lock().unwrap().len(), 1);
     let envelope_root = signer.envelope_calls.lock().unwrap()[0].object_root;
-    assert_eq!(hex::encode(envelope_root), rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_ROOT);
+    assert_eq!(
+        hex::encode(envelope_root),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_BOUND_ENVELOPE_ROOT
+    );
     assert_eq!(beacon.publish_ssz_calls.lock().unwrap().len(), 1);
     assert!(beacon.publish_calls.lock().unwrap().is_empty());
     let envelopes = beacon.envelope_publish_calls.lock().unwrap();

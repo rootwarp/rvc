@@ -41,10 +41,11 @@ fn near_gloas_fork() -> ForkSchedule {
 
 fn self_build_block(slot: u64) -> BeaconBlock {
     let parent_root = [1u8; 32];
-    let spec = hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ).unwrap();
-    let body = rvc_gloas::body_with_bid_binding(
+    let spec =
+        hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ).unwrap();
+    let body = eth_types::body_with_bid_binding(
         &spec,
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         slot,
         parent_root,
     )
@@ -54,8 +55,8 @@ fn self_build_block(slot: u64) -> BeaconBlock {
 
 fn contents_json(slot: u64) -> serde_json::Value {
     let block = self_build_block(slot);
-    let root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -65,10 +66,11 @@ fn contents_json(slot: u64) -> serde_json::Value {
     )
     .expect("self-build block root");
     let spec =
-        hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ).unwrap();
-    let bound = rvc_gloas::envelope_with_binding(
+        hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ)
+            .unwrap();
+    let bound = eth_types::envelope_with_binding(
         &spec,
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         root,
         block.parent_root,
     )

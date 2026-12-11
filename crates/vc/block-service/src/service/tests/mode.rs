@@ -954,8 +954,8 @@ async fn test_mode_shape_self_build_envelope_mismatch_is_unsigned() {
     // kat_exempt: error-string only.
     let slot = test_gloas_slot();
     let block = self_build_block(slot);
-    let block_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let block_root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -966,7 +966,7 @@ async fn test_mode_shape_self_build_envelope_mismatch_is_unsigned() {
     .expect("block root");
     let bound = bound_self_build_envelope(&block);
 
-    let wrong_index = rvc_gloas::envelope_with_binding(&bound, 1, block_root, block.parent_root)
+    let wrong_index = eth_types::envelope_with_binding(&bound, 1, block_root, block.parent_root)
         .expect("index rewrite");
     let mut response = self_build_json_response(slot);
     response.data["execution_payload_envelope"] =
@@ -982,9 +982,9 @@ async fn test_mode_shape_self_build_envelope_mismatch_is_unsigned() {
         "parse error: self-build envelope builder_index 1 does not match bid builder_index 18446744073709551615"
     );
 
-    let wrong_root = rvc_gloas::envelope_with_binding(
+    let wrong_root = eth_types::envelope_with_binding(
         &bound,
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         [0xee; 32],
         block.parent_root,
     )
@@ -1080,8 +1080,8 @@ async fn test_mode_shape_self_build_envelope_mismatch_ssz_is_unsigned() {
         state_root: [0x22; 32],
         body: self_build_body(slot, parent_root),
     };
-    let block_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let block_root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -1092,7 +1092,7 @@ async fn test_mode_shape_self_build_envelope_mismatch_ssz_is_unsigned() {
     .expect("block root");
     let bound = bound_self_build_envelope(&block);
 
-    let wrong_index = rvc_gloas::envelope_with_binding(&bound, 1, block_root, parent_root)
+    let wrong_index = eth_types::envelope_with_binding(&bound, 1, block_root, parent_root)
         .expect("index rewrite");
     let (service, signer, beacon, pubkey) =
         gloas_pair(ssz_self_build_with_envelope(slot, &wrong_index));
@@ -1106,9 +1106,9 @@ async fn test_mode_shape_self_build_envelope_mismatch_ssz_is_unsigned() {
         "parse error: self-build envelope builder_index 1 does not match bid builder_index 18446744073709551615"
     );
 
-    let wrong_root = rvc_gloas::envelope_with_binding(
+    let wrong_root = eth_types::envelope_with_binding(
         &bound,
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         [0xee; 32],
         parent_root,
     )
@@ -1136,8 +1136,8 @@ async fn test_mode_shape_envelope_parent_mismatch_is_unsigned() {
     // kat_exempt: error-string only.
     let slot = test_gloas_slot();
     let block = self_build_block(slot);
-    let block_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let block_root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -1147,9 +1147,9 @@ async fn test_mode_shape_envelope_parent_mismatch_is_unsigned() {
     )
     .expect("block root");
     let bound = bound_self_build_envelope(&block);
-    let wrong_parent = rvc_gloas::envelope_with_binding(
+    let wrong_parent = eth_types::envelope_with_binding(
         &bound,
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         block_root,
         [0xab; 32],
     )
@@ -1264,8 +1264,8 @@ async fn test_mode_shape_envelope_parent_mismatch_ssz_is_unsigned() {
         state_root: [0x22; 32],
         body: self_build_body(slot, parent_root),
     };
-    let block_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let block_root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -1275,9 +1275,9 @@ async fn test_mode_shape_envelope_parent_mismatch_ssz_is_unsigned() {
     )
     .expect("block root");
     let bound = bound_self_build_envelope(&block);
-    let wrong_parent = rvc_gloas::envelope_with_binding(
+    let wrong_parent = eth_types::envelope_with_binding(
         &bound,
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         block_root,
         [0xab; 32],
     )
@@ -1319,7 +1319,7 @@ async fn test_mode_shape_envelope_parent_mismatch_ssz_is_unsigned() {
 async fn test_mode_shape_bid_slot_and_parent_mismatch_are_unsigned() {
     let slot = test_gloas_slot();
     let block = external_bid_block(slot);
-    let wrong_slot = rvc_gloas::body_with_bid_binding(&block.body, 1, slot + 1, block.parent_root)
+    let wrong_slot = eth_types::body_with_bid_binding(&block.body, 1, slot + 1, block.parent_root)
         .expect("slot rewrite");
     let mut shifted = block.clone();
     shifted.body = wrong_slot;
@@ -1337,7 +1337,7 @@ async fn test_mode_shape_bid_slot_and_parent_mismatch_are_unsigned() {
     );
 
     let wrong_parent =
-        rvc_gloas::body_with_bid_binding(&block.body, 1, slot, [0xab; 32]).expect("parent rewrite");
+        eth_types::body_with_bid_binding(&block.body, 1, slot, [0xab; 32]).expect("parent rewrite");
     let mut shifted = block;
     shifted.body = wrong_parent;
     let response =

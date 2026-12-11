@@ -1,15 +1,15 @@
 //! L1 gate (a): `merkleize_progressive` at the twelve chunk counts (issue 3.7 / #235).
 //!
 //! `SPEC_PROGRESSIVE_*` assertions are implementation-agnostic and stay green.
-//! The libssz comparison is the falsifiable ADR-001 half.
+//! The sha2 EIP-7916 checks and sigp `ProgressiveMerkleHasher` are the gate.
 
-use libssz_merkle::{merkleize_progressive, Sha2Hasher};
 use rvc_spec_vectors::spec_kat::{
     SPEC_PROGRESSIVE_CHUNKS_0, SPEC_PROGRESSIVE_CHUNKS_2, SPEC_PROGRESSIVE_CHUNKS_22,
     SPEC_PROGRESSIVE_CHUNKS_6, SPEC_PROGRESSIVE_CHUNKS_86, SPEC_PROGRESSIVE_CHUNK_COUNTS,
     SPEC_PROGRESSIVE_CHUNK_ROOTS,
 };
 use sha2::{Digest, Sha256};
+use tree_hash::{Hash256, ProgressiveMerkleHasher};
 
 type Node = [u8; 32];
 
@@ -150,13 +150,22 @@ fn test_x4_growth_subtree_is_left_child_root() {
     assert_eq!(cases_run, 12);
 }
 
+/// sigp `ProgressiveMerkleHasher` over `chunk_run(count)` for every SPEC count.
+fn sigp_progressive_root(chunks: &[Node]) -> Hash256 {
+    let mut hasher = ProgressiveMerkleHasher::new();
+    for chunk in chunks {
+        hasher.write(chunk).expect("a 32-byte chunk is a valid progressive leaf");
+    }
+    hasher.finish().expect("progressive hasher finishes after complete chunks")
+}
+
 #[test]
-fn test_libssz_merkleize_progressive_matches_spec_root() {
+fn test_sigp_merkleize_progressive_matches_spec_root() {
     let mut cases_run = 0usize;
     let mut records = Vec::new();
     for (count, hex) in SPEC_PROGRESSIVE_CHUNK_ROOTS {
-        let got = merkleize_progressive(&Sha2Hasher, &chunk_run(*count));
-        let spec = parse_root(hex);
+        let got = sigp_progressive_root(&chunk_run(*count));
+        let spec = Hash256::from(parse_root(hex));
         records.push((*count, hex::encode(got), *hex, got == spec));
         cases_run += 1;
     }
@@ -164,11 +173,11 @@ fn test_libssz_merkleize_progressive_matches_spec_root() {
     let diffs: Vec<String> = records
         .iter()
         .filter(|(_, _, _, ok)| !*ok)
-        .map(|(count, got, spec, _)| format!("count={count} libssz={got} spec={spec}"))
+        .map(|(count, got, spec, _)| format!("count={count} sigp={got} spec={spec}"))
         .collect();
     assert!(
         diffs.is_empty(),
-        "libssz-merkle 0.3.0 merkleize_progressive vs SPEC_PROGRESSIVE_*:\n{}",
+        "sigp ProgressiveMerkleHasher vs SPEC_PROGRESSIVE_CHUNK_ROOTS:\n{}",
         diffs.join("\n")
     );
 }

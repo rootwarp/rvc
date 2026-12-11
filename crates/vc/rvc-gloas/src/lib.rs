@@ -8,12 +8,11 @@
 //! let _: rvc_gloas::Root = [0u8; 32];
 //! ```
 //!
-// `test-fixtures` re-exports the KAT constants, so this check exists only
-// without that feature.
-#![cfg_attr(
-    not(feature = "test-fixtures"),
-    doc = "```compile_fail\nlet _ = rvc_gloas::KAT_GLOAS_BLOCK_SIGNING_ROOT;\n```"
-)]
+//! KAT constants live in `rvc-spec-vectors`. This name is not on the crate root.
+//!
+//! ```compile_fail
+//! let _ = rvc_gloas::KAT_GLOAS_BLOCK_SIGNING_ROOT;
+//! ```
 
 /// Pinned `ethereum/consensus-specs` release this island is generated against.
 pub const SPEC_TAG: &str = "v1.7.0-beta.2";
@@ -113,45 +112,12 @@ mod public_surface_tests {
     }
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
-#[allow(unused_imports)]
-mod spec_kat;
-
-#[cfg(any(test, feature = "test-fixtures"))]
-mod kat;
-
-/// Spec-vector hex for downstream tests. Not on the default public surface.
-#[cfg(any(test, feature = "test-fixtures"))]
-pub mod test_fixtures {
-    pub use crate::kat::{
-        KAT_GLOAS_AGGREGATE_AND_PROOF_SIGNING_ROOT, KAT_GLOAS_ATTESTATION_DATA_SIGNING_ROOT,
-        KAT_GLOAS_BLOCK_SIGNING_ROOT, KAT_GLOAS_BOUND_ENVELOPE_ROOT,
-        KAT_GLOAS_BOUND_ENVELOPE_SIGNING_ROOT, KAT_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SIGNING_ROOT,
-        KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT, KAT_GLOAS_EXTERNAL_BID_BODY_ROOT,
-        KAT_GLOAS_SELF_BUILD_BLOCK_ROOT, KAT_GLOAS_SELF_BUILD_BLOCK_SIGNING_ROOT,
-        KAT_GLOAS_SELF_BUILD_BODY_ROOT,
-    };
-    pub use crate::spec_kat::mainnet::{
-        SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT as SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT_MAINNET,
-        SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ as SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ_MAINNET,
-    };
-    pub use crate::spec_kat::minimal::{
-        SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT, SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ,
-        SPEC_GLOAS_BEACON_BLOCK_BODY_ROOT, SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ,
-        SPEC_GLOAS_BEACON_BLOCK_ROOT, SPEC_GLOAS_BEACON_BLOCK_SSZ,
-        SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_ROOT, SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ,
-    };
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+mod spec_kat {
+    #[allow(clippy::wildcard_imports)]
+    pub use rvc_spec_vectors::gloas_spec_kat::*;
 }
-
-#[cfg(feature = "test-fixtures")]
-pub use test_fixtures::{
-    KAT_GLOAS_AGGREGATE_AND_PROOF_SIGNING_ROOT, KAT_GLOAS_ATTESTATION_DATA_SIGNING_ROOT,
-    KAT_GLOAS_BLOCK_SIGNING_ROOT, KAT_GLOAS_BOUND_ENVELOPE_ROOT,
-    KAT_GLOAS_BOUND_ENVELOPE_SIGNING_ROOT, KAT_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SIGNING_ROOT,
-    KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT, KAT_GLOAS_EXTERNAL_BID_BODY_ROOT,
-    KAT_GLOAS_SELF_BUILD_BLOCK_ROOT, KAT_GLOAS_SELF_BUILD_BLOCK_SIGNING_ROOT,
-    KAT_GLOAS_SELF_BUILD_BODY_ROOT,
-};
 
 #[cfg(test)]
 mod spec_kat_tests {

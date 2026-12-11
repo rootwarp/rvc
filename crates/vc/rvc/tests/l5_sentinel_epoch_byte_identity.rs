@@ -387,8 +387,8 @@ async fn test_l5_sentinel_epoch_v3_production_path() {
     assert_eq!(proposal.consensus_version, "fulu");
     assert!(!proposal.is_blinded);
 
-    if let Ok(island) = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    if let Ok(island) = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,

@@ -48,7 +48,6 @@ timing.workspace = true
 libc.workspace = true
 reqwest.workspace = true
 rvc-config.workspace = true
-rvc-gloas.workspace = true
 ethereum_ssz.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -76,7 +75,7 @@ duty-tracker = { workspace = true, features = ["test-utils"] }
 crypto = { workspace = true, features = ["test-utils"] }
 # ARCH-7b: valid Deneb body fixtures for proposal success path in M1 harness.
 eth-types = { workspace = true, features = ["test-fixtures"] }
-rvc-gloas = { workspace = true, features = ["test-fixtures"] }
+rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 http-body-util.workspace = true
 # Used by pipeline_slashing.rs to poison a file-backed SlashingDb (DROP TABLE)
 # for the RF1-02 fail-closed DB-error integration test.

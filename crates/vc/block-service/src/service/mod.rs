@@ -1839,7 +1839,7 @@ fn signed_envelope_wire(
 fn gloas_header_and_root(
     block: &eth_types::BeaconBlock,
 ) -> Result<(BeaconBlockHeaderFields, Root), BlockServiceError> {
-    let body_root = rvc_gloas::gloas_body_root(&block.body)?;
+    let body_root = eth_types::gloas_body_root(&block.body)?;
     let header = BeaconBlockHeaderFields {
         slot: block.slot,
         proposer_index: block.proposer_index,
@@ -1849,8 +1849,8 @@ fn gloas_header_and_root(
         body_ssz: block.body.clone(),
         is_blinded: false,
     };
-    let block_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let block_root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,

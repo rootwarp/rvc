@@ -124,13 +124,15 @@ spec-vectors-regen:
 # vectors-generated/signing-roots/signing_roots.yaml (D28). Island L3
 # signing roots are copied into src/gloas_signing_kat.rs (sibling of --out)
 # from vectors-generated/gloas-signing-roots/signing_roots.yaml.
-# --gloas-out emits crates/vc/rvc-gloas/src/spec_kat.rs from both preset archives
-# under crates/vc/rvc-spec-vectors/vectors/<SPEC_TAG>.
+# Island container KATs are written to src/gloas_spec_kat.rs (sibling of --out)
+# only when --gloas-vectors is passed. This target always passes the fetched
+# preset cache, so a missing mainnet archive fails here instead of being skipped.
 spec-kat:
+	spec_tag=$$(sed -n 's/^SPEC_TAG=//p' crates/vc/rvc-spec-vectors/vectors.lock | head -n 1); \
 	cargo run -p rvc-spec-vectors --bin gen-spec-kat -- \
 		--vectors crates/vc/rvc-spec-vectors/tests/fixtures \
 		--out crates/vc/rvc-spec-vectors/src/spec_kat.rs \
-		--gloas-out crates/vc/rvc-gloas/src/spec_kat.rs
+		--gloas-vectors "crates/vc/rvc-spec-vectors/vectors/$$spec_tag"
 
 # All checks (CI)
 ci: fmt-check clippy test

@@ -1,9 +1,8 @@
 //! L1 gate (b): `mix_in_active_fields` + LSB-first `pack_bits` (issue 3.8 / #236).
 //!
 //! `SPEC_PROGRESSIVE_*` assertions are implementation-agnostic and stay green.
-//! The libssz comparison is the falsifiable ADR-001 half.
+//! The sha2 EIP-7495 checks and sigp `mix_in_active_fields` are the gate.
 
-use libssz_merkle::{mix_in_active_fields, Sha2Hasher};
 use rvc_spec_vectors::spec_kat::{
     SPEC_PROGRESSIVE_ACTIVE_FIELDS_13_ALL_ONES,
     SPEC_PROGRESSIVE_ACTIVE_FIELDS_13_SPARSE_BIT0_CLEAR, SPEC_PROGRESSIVE_ACTIVE_FIELDS_3_ALL_ONES,
@@ -12,6 +11,7 @@ use rvc_spec_vectors::spec_kat::{
     SPEC_PROGRESSIVE_ACTIVE_FIELD_WIDTHS,
 };
 use sha2::{Digest, Sha256};
+use tree_hash::{mix_in_active_fields, Hash256};
 
 type Node = [u8; 32];
 
@@ -209,14 +209,14 @@ fn test_mix_in_active_fields_equals_hash_nodes_pack_bits_root() {
 }
 
 #[test]
-fn test_libssz_mix_in_active_fields_matches_spec_root() {
+fn test_sigp_mix_in_active_fields_matches_spec_root() {
     let mut cases_run = 0usize;
     let mut records = Vec::new();
     for (width, pattern, hex) in SPEC_PROGRESSIVE_ACTIVE_FIELD_ROOTS {
         let bits = bits_for(*width, pattern);
-        let spec = parse_root(hex);
-        let via_hash = hash_nodes(&sample_root(), &pack_bits(&bits));
-        let got = mix_in_active_fields(&Sha2Hasher, &sample_root(), &bits);
+        let spec = Hash256::from(parse_root(hex));
+        let via_hash = Hash256::from(hash_nodes(&sample_root(), &pack_bits(&bits)));
+        let got = mix_in_active_fields(&Hash256::from(sample_root()), pack_bits(&bits));
         records.push((*width, *pattern, hex::encode(got), *hex, got == spec, got == via_hash));
         cases_run += 1;
     }
@@ -226,13 +226,13 @@ fn test_libssz_mix_in_active_fields_matches_spec_root() {
         .filter(|(_, _, _, _, vs_spec, vs_hash)| !(*vs_spec && *vs_hash))
         .map(|(width, pattern, got, spec, vs_spec, vs_hash)| {
             format!(
-                "width={width} pattern={pattern} libssz={got} spec={spec} vs_spec={vs_spec} vs_hash_nodes_pack_bits={vs_hash}"
+                "width={width} pattern={pattern} sigp={got} spec={spec} vs_spec={vs_spec} vs_hash_nodes_pack_bits={vs_hash}"
             )
         })
         .collect();
     assert!(
         diffs.is_empty(),
-        "libssz-merkle 0.3.0 mix_in_active_fields vs hash_nodes(root, pack_bits) / SPEC_PROGRESSIVE_*:\n{}",
+        "sigp mix_in_active_fields vs hash_nodes(root, pack_bits) / SPEC_PROGRESSIVE_ACTIVE_FIELD_ROOTS:\n{}",
         diffs.join("\n")
     );
 }

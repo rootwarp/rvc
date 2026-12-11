@@ -1721,9 +1721,9 @@ fn gloas_duty(parent: u8, reorg_parent: Option<u8>) -> ProduceDuty {
 
 /// A Gloas block with an external bid. The body is the consensus-spec vector.
 fn v4_builder_block(slot: u64, parent_byte: u8, payload_value: &str) -> ResponseTemplate {
-    let spec = hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ)
+    let spec = hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ)
         .expect("spec body hex");
-    let body = rvc_gloas::body_with_bid_binding(&spec, 1, slot, [parent_byte; 32])
+    let body = eth_types::body_with_bid_binding(&spec, 1, slot, [parent_byte; 32])
         .expect("spec body accepts a bid binding");
     ResponseTemplate::new(200)
         .set_body_json(json!({
@@ -1784,18 +1784,18 @@ fn v4_self_build_ssz(slot: u64, parent_byte: u8, payload_value: &str) -> Respons
     let spec = |text: &str| hex::decode(text).expect("spec hex");
     let parent_root = [parent_byte; 32];
     let state_root = [0x02; 32];
-    let body = rvc_gloas::body_with_bid_binding(
-        &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ),
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+    let body = eth_types::body_with_bid_binding(
+        &spec(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ),
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         slot,
         parent_root,
     )
     .expect("spec body accepts a bid binding");
-    let header = rvc_gloas::HeaderFields { slot, proposer_index: 42, parent_root, state_root };
-    let envelope = rvc_gloas::envelope_with_binding(
-        &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ),
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
-        rvc_gloas::gloas_block_root(&header, &body).expect("block root"),
+    let header = eth_types::HeaderFields { slot, proposer_index: 42, parent_root, state_root };
+    let envelope = eth_types::envelope_with_binding(
+        &spec(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ),
+        eth_types::BUILDER_INDEX_SELF_BUILD,
+        eth_types::gloas_block_root(&header, &body).expect("block root"),
         parent_root,
     )
     .expect("spec envelope accepts a binding");

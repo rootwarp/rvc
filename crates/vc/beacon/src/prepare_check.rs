@@ -149,7 +149,7 @@ pub enum PrepareReject {
     Parse(String),
     /// A Gloas body or envelope that does not decode.
     #[error(transparent)]
-    Gloas(#[from] rvc_gloas::GloasError),
+    Gloas(#[from] eth_types::GloasError),
 }
 
 /// Decode `response` under `slot_fork` and `shape`.
@@ -233,7 +233,7 @@ fn prepare_gloas(
             blobs,
         }) => (block, block_ssz, Some((execution_payload_envelope, blobs, kzg_proofs))),
     };
-    let bid = rvc_gloas::gloas_bid_binding(&block.body)?;
+    let bid = eth_types::gloas_bid_binding(&block.body)?;
     if !shape.allows_builder_index(bid.builder_index) {
         return Err(PrepareReject::Shape);
     }
@@ -242,7 +242,7 @@ fn prepare_gloas(
             "BlockContents must not include Eth-Builder-Url".to_string(),
         ));
     }
-    let self_build = bid.builder_index == rvc_gloas::BUILDER_INDEX_SELF_BUILD;
+    let self_build = bid.builder_index == eth_types::BUILDER_INDEX_SELF_BUILD;
     if envelope.is_some() != self_build {
         return Err(PrepareReject::Parse(if self_build {
             "self-build bid requires an execution payload envelope".to_string()
@@ -262,13 +262,13 @@ fn prepare_gloas(
         "block parent",
         block.parent_root,
     )?;
-    let header = rvc_gloas::HeaderFields {
+    let header = eth_types::HeaderFields {
         slot: block.slot,
         proposer_index: block.proposer_index,
         parent_root: block.parent_root,
         state_root: block.state_root,
     };
-    let block_root = rvc_gloas::gloas_block_root(&header, &block.body)?;
+    let block_root = eth_types::gloas_block_root(&header, &block.body)?;
     let envelope = envelope
         .map(|(body, blobs, kzg_proofs)| {
             let root = bound_envelope_root(&body, bid.builder_index, block_root, &block)?;
@@ -289,7 +289,7 @@ fn bound_envelope_root(
     block: &BeaconBlock,
 ) -> Result<[u8; 32], PrepareReject> {
     let ssz = envelope_ssz(body)?;
-    let binding = rvc_gloas::gloas_envelope_binding(&ssz)?;
+    let binding = eth_types::gloas_envelope_binding(&ssz)?;
     if binding.builder_index != builder_index {
         return Err(PrepareReject::Parse(format!(
             "self-build envelope builder_index {} does not match bid builder_index {builder_index}",
@@ -308,7 +308,7 @@ fn bound_envelope_root(
         "block parent",
         block.parent_root,
     )?;
-    Ok(rvc_gloas::gloas_execution_payload_envelope_root(&ssz)?)
+    Ok(eth_types::gloas_execution_payload_envelope_root(&ssz)?)
 }
 
 fn require_root(
@@ -825,8 +825,8 @@ mod tests {
 
         fn response(self) -> ProduceBlockResponse {
             let spec = |text: &str| hex::decode(text).expect("spec hex");
-            let body = rvc_gloas::body_with_bid_binding(
-                &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ),
+            let body = eth_types::body_with_bid_binding(
+                &spec(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ),
                 self.builder_index,
                 self.bid_slot,
                 self.bid_parent,
@@ -839,18 +839,18 @@ mod tests {
                 "state_root": hex32("22"),
                 "body": format!("0x{}", hex::encode(&body)),
             });
-            let header = rvc_gloas::HeaderFields {
+            let header = eth_types::HeaderFields {
                 slot: 7,
                 proposer_index: 42,
                 parent_root: PARENT,
                 state_root: [0x22; 32],
             };
-            let root = rvc_gloas::gloas_block_root(&header, &body).expect("block root");
+            let root = eth_types::gloas_block_root(&header, &body).expect("block root");
             let data = match self.envelope {
                 None => block,
                 Some((index, parent)) => {
-                    let envelope = rvc_gloas::envelope_with_binding(
-                        &spec(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ),
+                    let envelope = eth_types::envelope_with_binding(
+                        &spec(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ),
                         index,
                         self.envelope_root.unwrap_or(root),
                         parent,

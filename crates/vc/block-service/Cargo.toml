@@ -30,13 +30,12 @@ tracing.workspace = true
 tree_hash.workspace = true
 serde_json.workspace = true
 validator-store.workspace = true
-rvc-gloas.workspace = true
 
 [dev-dependencies]
 repo-root.workspace = true
 crypto.workspace = true
 eth-types = { workspace = true, features = ["test-fixtures"] }
-rvc-gloas = { workspace = true, features = ["test-fixtures"] }
+rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 # `always_enabled` and `require_beacon_admission_scope` for admission tests.
 # Production dependency lines do not enable this feature.
 signer = { workspace = true, features = ["test-utils"] }

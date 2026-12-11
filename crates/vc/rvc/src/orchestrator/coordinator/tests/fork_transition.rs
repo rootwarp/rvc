@@ -2258,27 +2258,28 @@ fn gloas_beacon_block(slot: Slot) -> eth_types::BeaconBlock {
 fn gloas_beacon_block_with_state(slot: Slot, state_root: Root) -> eth_types::BeaconBlock {
     let parent_root = [1u8; 32];
     let spec = spec_body_ssz();
-    let index = rvc_gloas::gloas_bid_builder_index(&spec).expect("spec body");
-    let body = rvc_gloas::body_with_bid_binding(&spec, index, slot, parent_root)
+    let index = eth_types::gloas_bid_builder_index(&spec).expect("spec body");
+    let body = eth_types::body_with_bid_binding(&spec, index, slot, parent_root)
         .expect("spec body accepts a bid binding");
     eth_types::BeaconBlock { slot, proposer_index: PROPOSER_INDEX, parent_root, state_root, body }
 }
 
 fn spec_body_ssz() -> Vec<u8> {
-    hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ).unwrap()
+    hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ).unwrap()
 }
 
 fn spec_envelope_ssz() -> Vec<u8> {
-    hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ).unwrap()
+    hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ)
+        .unwrap()
 }
 
 /// Spec body with `builder_index == BUILDER_INDEX_SELF_BUILD`. The unmodified
 /// spec bid is an external index, so a contents wrapper is not a self-build.
 fn self_build_block_with_state(slot: Slot, state_root: Root) -> eth_types::BeaconBlock {
     let parent_root = [1u8; 32];
-    let body = rvc_gloas::body_with_bid_binding(
+    let body = eth_types::body_with_bid_binding(
         &spec_body_ssz(),
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         slot,
         parent_root,
     )
@@ -2287,8 +2288,8 @@ fn self_build_block_with_state(slot: Slot, state_root: Root) -> eth_types::Beaco
 }
 
 fn bound_self_build_envelope_hex(block: &eth_types::BeaconBlock) -> String {
-    let root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -2297,9 +2298,9 @@ fn bound_self_build_envelope_hex(block: &eth_types::BeaconBlock) -> String {
         &block.body,
     )
     .expect("self-build block root");
-    let bound = rvc_gloas::envelope_with_binding(
+    let bound = eth_types::envelope_with_binding(
         &spec_envelope_ssz(),
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         root,
         block.parent_root,
     )
@@ -2495,15 +2496,20 @@ async fn test_gloas_slot_dispatches_produce_block_v4() {
             let message = value["message"].as_str().expect("envelope hex");
             let envelope_ssz = hex::decode(message.trim_start_matches("0x")).expect("envelope ssz");
             let envelope_root =
-                rvc_gloas::gloas_execution_payload_envelope_root(&envelope_ssz).unwrap();
-            assert_eq!(hex::encode(envelope_root), rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_ROOT);
+                eth_types::gloas_execution_payload_envelope_root(&envelope_ssz).unwrap();
+            assert_eq!(
+                hex::encode(envelope_root),
+                rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_BOUND_ENVELOPE_ROOT
+            );
             let schedule = create_test_fork_schedule();
             let ctx = SigningCtx {
                 fork_schedule: schedule.as_ref(),
                 genesis_validators_root: [0xaa; 32],
             };
-            let builder_signing =
-                hex::decode(rvc_gloas::KAT_GLOAS_BOUND_ENVELOPE_SIGNING_ROOT).unwrap();
+            let builder_signing = hex::decode(
+                rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_BOUND_ENVELOPE_SIGNING_ROOT,
+            )
+            .unwrap();
             sig.verify(&pubkey, &builder_signing)
                 .expect("envelope must verify under DOMAIN_BEACON_BUILDER");
             let proposer_signing = signing_root_for(
@@ -2523,7 +2529,8 @@ async fn test_gloas_slot_dispatches_produce_block_v4() {
         block.try_tree_hash_root().is_err(),
         "Gloas body must not merkleize through the Electra/Deneb tree_hash bridge"
     );
-    let expected_signing = rvc_gloas::KAT_GLOAS_SELF_BUILD_BLOCK_SIGNING_ROOT;
+    let expected_signing =
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_SELF_BUILD_BLOCK_SIGNING_ROOT;
     let block_sig = Signature::from_bytes(&publish[0].2).expect("block signature");
     block_sig
         .verify(&pubkey, &hex::decode(expected_signing).unwrap())

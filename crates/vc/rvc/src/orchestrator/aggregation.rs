@@ -991,7 +991,7 @@ impl AggregationService {
     /// Island root + sign + wrap for Gloas aggregate-and-proof.
     ///
     /// Pre-Gloas `try_tree_hash_root` is intentionally not used: the island
-    /// decode is the validity gate. A [`rvc_gloas::GloasError`] skips the
+    /// decode is the validity gate. A [`eth_types::GloasError`] skips the
     /// duty with a failure increment and no signer call.
     #[allow(clippy::too_many_arguments)]
     async fn sign_and_wrap_gloas(
@@ -1012,7 +1012,7 @@ impl AggregationService {
                 return None;
             }
         };
-        let object_root = match rvc_gloas::gloas_aggregate_and_proof_root(&ssz) {
+        let object_root = match eth_types::gloas_aggregate_and_proof_root(&ssz) {
             Ok(root) => root,
             Err(e) => {
                 skip_gloas_aggregate(slot, validator_index, "island_root", &e);
@@ -1342,7 +1342,7 @@ fn skip_gloas_aggregate(
     slot: Slot,
     validator_index: &str,
     stage: &'static str,
-    error: &rvc_gloas::GloasError,
+    error: &eth_types::GloasError,
 ) {
     warn!(
         slot,
@@ -1356,20 +1356,20 @@ fn skip_gloas_aggregate(
 
 fn encode_electra_aggregate_and_proof(
     message: &ElectraAggregateAndProof,
-) -> Result<Vec<u8>, rvc_gloas::GloasError> {
+) -> Result<Vec<u8>, eth_types::GloasError> {
     const COMMITTEE_BITS_LEN: usize = (MAX_COMMITTEES_PER_SLOT as usize).div_ceil(8);
     if message.selection_proof.len() != 96 || message.aggregate.signature.len() != 96 {
-        return Err(rvc_gloas::GloasError::InvalidBody {
+        return Err(eth_types::GloasError::InvalidBody {
             reason: "bls signature fields must be 96 bytes".to_string(),
         });
     }
     if message.aggregate.committee_bits.len() != COMMITTEE_BITS_LEN {
-        return Err(rvc_gloas::GloasError::InvalidBody {
+        return Err(eth_types::GloasError::InvalidBody {
             reason: "committee_bits must be Bitvector[MAX_COMMITTEES_PER_SLOT]".to_string(),
         });
     }
     eth_types::try_electra_aggregation_bits(&message.aggregate.aggregation_bits).map_err(|e| {
-        rvc_gloas::GloasError::InvalidBody { reason: format!("aggregation_bits: {e:?}") }
+        eth_types::GloasError::InvalidBody { reason: format!("aggregation_bits: {e:?}") }
     })?;
     Ok(Encode::as_ssz_bytes(message))
 }
@@ -1858,27 +1858,31 @@ mod tests {
 
     #[test]
     fn test_gloas_aggregate_and_proof_signing_root() {
-        let spec_ssz = parse_hex(rvc_gloas::test_fixtures::SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ);
-        let object_root = rvc_gloas::gloas_aggregate_and_proof_root(&spec_ssz)
+        let spec_ssz =
+            parse_hex(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ);
+        let object_root = eth_types::gloas_aggregate_and_proof_root(&spec_ssz)
             .expect("spec AggregateAndProof SSZ");
         assert_eq!(
             object_root,
-            parse_root(rvc_gloas::test_fixtures::SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT)
+            parse_root(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT)
         );
 
-        let mainnet_ssz =
-            parse_hex(rvc_gloas::test_fixtures::SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ_MAINNET);
-        let mainnet_root = rvc_gloas::gloas_aggregate_and_proof_root(&mainnet_ssz)
+        let mainnet_ssz = parse_hex(
+            rvc_spec_vectors::gloas_spec_kat::mainnet::SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ,
+        );
+        let mainnet_root = eth_types::gloas_aggregate_and_proof_root(&mainnet_ssz)
             .expect("mainnet spec AggregateAndProof SSZ");
         assert_eq!(
             mainnet_root,
-            parse_root(rvc_gloas::test_fixtures::SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT_MAINNET)
+            parse_root(
+                rvc_spec_vectors::gloas_spec_kat::mainnet::SPEC_GLOAS_AGGREGATE_AND_PROOF_ROOT
+            )
         );
         match ElectraAggregateAndProof::from_ssz_bytes(&mainnet_ssz) {
             Ok(proof) => {
                 let encoded = Encode::as_ssz_bytes(&proof);
                 assert_eq!(
-                    rvc_gloas::gloas_aggregate_and_proof_root(&encoded)
+                    eth_types::gloas_aggregate_and_proof_root(&encoded)
                         .expect("6.9a re-encode of mainnet SPEC"),
                     mainnet_root
                 );
@@ -1892,7 +1896,7 @@ mod tests {
                     aggregate: electra_attestation(1),
                     selection_proof: vec![0xbb; 96],
                 });
-                rvc_gloas::gloas_aggregate_and_proof_root(&encoded)
+                eth_types::gloas_aggregate_and_proof_root(&encoded)
                     .expect("6.9a-encoded ElectraAggregateAndProof must be island-decodable");
             }
         }
@@ -1901,7 +1905,12 @@ mod tests {
         let ctx = SigningCtx { fork_schedule: &schedule, genesis_validators_root: [0u8; 32] };
         let got =
             signing_root_for(&DutyRef::AggregateAndProofRoot { root: &object_root, slot: 1 }, &ctx);
-        assert_eq!(got, parse_root(rvc_gloas::KAT_GLOAS_AGGREGATE_AND_PROOF_SIGNING_ROOT));
+        assert_eq!(
+            got,
+            parse_root(
+                rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_AGGREGATE_AND_PROOF_SIGNING_ROOT
+            )
+        );
     }
 
     #[tokio::test]

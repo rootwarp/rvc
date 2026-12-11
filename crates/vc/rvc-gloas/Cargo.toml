@@ -26,4 +26,5 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 ethereum_ssz.workspace = true
+rvc-spec-vectors.workspace = true
 tree_hash.workspace = true

@@ -20,7 +20,11 @@ fn gen_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gen-spec-kat"))
 }
 
-fn run_gen(vectors: &Path, out: &Path, gloas_vectors: &Path, gloas_out: &Path) -> Output {
+fn island_out(out: &Path) -> PathBuf {
+    out.parent().unwrap_or_else(|| Path::new(".")).join("gloas_spec_kat.rs")
+}
+
+fn run_gen(vectors: &Path, out: &Path, gloas_vectors: &Path) -> Output {
     Command::new(gen_bin())
         .arg("--vectors")
         .arg(vectors)
@@ -28,8 +32,6 @@ fn run_gen(vectors: &Path, out: &Path, gloas_vectors: &Path, gloas_out: &Path) -
         .arg(out)
         .arg("--gloas-vectors")
         .arg(gloas_vectors)
-        .arg("--gloas-out")
-        .arg(gloas_out)
         .output()
         .unwrap_or_else(|e| panic!("spawn gen-spec-kat: {e}"))
 }
@@ -56,11 +58,11 @@ fn header_field(src: &str, key: &str) -> String {
 fn test_gloas_spec_kat_regeneration_is_byte_identical() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
-    let gloas_out = tmp.path().join("gloas.rs");
-    let first = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let gloas_out = island_out(&out);
+    let first = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(first.status.success(), "first gen failed: {}", combined(&first));
     let a = fs::read(&gloas_out).expect("read first");
-    let second = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let second = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(second.status.success(), "second gen failed: {}", combined(&second));
     let b = fs::read(&gloas_out).expect("read second");
     assert_eq!(a, b, "gloas spec_kat twice must be byte-identical");
@@ -70,8 +72,8 @@ fn test_gloas_spec_kat_regeneration_is_byte_identical() {
 fn test_gloas_spec_kat_header_provenance_fields_are_nonempty() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
-    let gloas_out = tmp.path().join("gloas.rs");
-    let result = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let gloas_out = island_out(&out);
+    let result = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(result.status.success(), "gen failed: {}", combined(&result));
     let src = fs::read_to_string(&gloas_out).expect("read gloas");
     for key in
@@ -110,12 +112,16 @@ fn test_gloas_spec_kat_emits_spec_tag_in_both_preset_headers() {
         .find_map(|l| l.strip_prefix("SPEC_TAG=").map(str::trim))
         .expect("SPEC_TAG")
         .to_owned();
-    assert_eq!(rvc_gloas::SPEC_TAG, tag, "crate SPEC_TAG must match vectors.lock");
+    assert_eq!(
+        rvc_spec_vectors::gloas_spec_kat::minimal::SPEC_TAG,
+        tag,
+        "island SPEC_TAG must match vectors.lock"
+    );
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
-    let gloas_out = tmp.path().join("gloas.rs");
-    let result = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let gloas_out = island_out(&out);
+    let result = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(result.status.success(), "gen failed: {}", combined(&result));
     let src = fs::read_to_string(&gloas_out).expect("read gloas");
     let provenance = header_field(&src, "provenance-source");
@@ -143,8 +149,8 @@ fn test_gloas_spec_kat_emits_spec_tag_in_both_preset_headers() {
 fn test_gloas_spec_kat_sync_aggregate_roots_differ_in_generated_source() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
-    let gloas_out = tmp.path().join("gloas.rs");
-    let result = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let gloas_out = island_out(&out);
+    let result = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(result.status.success(), "gen failed: {}", combined(&result));
     let src = fs::read_to_string(&gloas_out).expect("read gloas");
     let min_idx = src.find("pub mod minimal").expect("minimal");
@@ -185,16 +191,16 @@ fn test_gloas_spec_kat_checked_in_regeneration_is_noop_when_archives_present() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
-    let gloas_out = tmp.path().join("gloas.rs");
-    let checked = crate_dir().join("../rvc-gloas/src/spec_kat.rs");
+    let gloas_out = island_out(&out);
+    let checked = crate_dir().join("src/gloas_spec_kat.rs");
     fs::copy(&checked, &gloas_out).unwrap_or_else(|e| panic!("copy {}: {e}", checked.display()));
     let before = fs::read(&gloas_out).expect("read copy");
-    let result = run_gen(&p3_fixtures(), &out, &archives, &gloas_out);
+    let result = run_gen(&p3_fixtures(), &out, &archives);
     assert!(result.status.success(), "regen failed: {}", combined(&result));
     let after = fs::read(&gloas_out).expect("read regenerated");
     assert_eq!(
         before, after,
-        "regeneration must be a no-op (checked-in rvc-gloas spec_kat.rs is stale); run `make spec-kat`"
+        "regeneration must be a no-op (checked-in src/gloas_spec_kat.rs is stale); run `make spec-kat`"
     );
 }
 
@@ -202,13 +208,13 @@ fn test_gloas_spec_kat_checked_in_regeneration_is_noop_when_archives_present() {
 fn test_gloas_spec_kat_refuses_to_drop_previously_emitted_root_names() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
-    let gloas_out = tmp.path().join("gloas.rs");
-    let first = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let gloas_out = island_out(&out);
+    let first = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(first.status.success(), "first gen failed: {}", combined(&first));
     let mut src = fs::read_to_string(&gloas_out).expect("read gloas");
     src.push_str("\npub const SPEC_GLOAS_MUST_NOT_DISAPPEAR_ROOT: &str =\n    \"0000000000000000000000000000000000000000000000000000000000000000\";\n");
     fs::write(&gloas_out, src).expect("inject extra root name");
-    let second = run_gen(&p3_fixtures(), &out, &gloas_fixtures(), &gloas_out);
+    let second = run_gen(&p3_fixtures(), &out, &gloas_fixtures());
     assert!(!second.status.success(), "dropping a previously emitted name must fail");
     let log = combined(&second);
     assert!(
@@ -217,8 +223,98 @@ fn test_gloas_spec_kat_refuses_to_drop_previously_emitted_root_names() {
     );
 }
 
+/// CI's validator-client spec-vector job fetches only `minimal.tar.gz` into
+/// `vectors/<SPEC_TAG>`. Omitting `--gloas-vectors` must still regenerate the
+/// P3/P4 output. Island KATs stay off unless that flag is passed.
 #[test]
-fn test_gloas_vectors_requires_gloas_out() {
+fn test_minimal_only_preset_cache_without_gloas_vectors_succeeds() {
+    let tag = {
+        let lock = fs::read_to_string(crate_dir().join("vectors.lock")).expect("vectors.lock");
+        lock.lines()
+            .find_map(|l| l.strip_prefix("SPEC_TAG=").map(str::trim))
+            .expect("SPEC_TAG")
+            .to_owned()
+    };
+    let vectors = crate_dir().join("vectors");
+    let cache = vectors.join(&tag);
+    let minimal = cache.join("minimal.tar.gz");
+    let mainnet_present = cache.join("mainnet.tar.gz").is_file();
+    let guard = PresetCacheGuard::minimal_only_if_mainnet_absent(
+        &vectors,
+        &cache,
+        &minimal,
+        mainnet_present,
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path().join("spec_kat.rs");
+    let output = Command::new(gen_bin())
+        .arg("--vectors")
+        .arg(p3_fixtures())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("spawn");
+    drop(guard);
+    assert!(output.status.success(), "regen failed: {}", combined(&output));
+    assert!(out.is_file(), "P3 spec_kat.rs must be written");
+    assert!(
+        !island_out(&out).exists(),
+        "omitting --gloas-vectors must not write gloas_spec_kat.rs"
+    );
+}
+
+/// Installs a CI-shaped cache (`minimal.tar.gz` only) when `mainnet.tar.gz` is
+/// absent, and removes only the files this test created.
+struct PresetCacheGuard {
+    vectors: PathBuf,
+    cache: PathBuf,
+    created_vectors: bool,
+    created_cache: bool,
+    created_minimal: bool,
+}
+
+impl PresetCacheGuard {
+    fn minimal_only_if_mainnet_absent(
+        vectors: &Path,
+        cache: &Path,
+        minimal: &Path,
+        mainnet_present: bool,
+    ) -> Self {
+        let created_vectors = !vectors.exists();
+        let created_cache = !cache.exists();
+        let created_minimal = !mainnet_present && !minimal.is_file();
+        if created_minimal {
+            fs::create_dir_all(cache).unwrap_or_else(|e| panic!("create {}: {e}", cache.display()));
+            fs::write(minimal, b"not a gzip archive")
+                .unwrap_or_else(|e| panic!("write {}: {e}", minimal.display()));
+        }
+        Self {
+            vectors: vectors.to_path_buf(),
+            cache: cache.to_path_buf(),
+            created_vectors,
+            created_cache,
+            created_minimal,
+        }
+    }
+}
+
+impl Drop for PresetCacheGuard {
+    fn drop(&mut self) {
+        if self.created_minimal {
+            let _ = fs::remove_file(self.cache.join("minimal.tar.gz"));
+        }
+        if self.created_cache {
+            let _ = fs::remove_dir(&self.cache);
+        }
+        if self.created_vectors {
+            let _ = fs::remove_dir(&self.vectors);
+        }
+    }
+}
+
+#[test]
+fn test_gloas_out_flag_is_rejected() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path().join("p3.rs");
     let output = Command::new(gen_bin())
@@ -226,11 +322,11 @@ fn test_gloas_vectors_requires_gloas_out() {
         .arg(p3_fixtures())
         .arg("--out")
         .arg(&out)
-        .arg("--gloas-vectors")
-        .arg(gloas_fixtures())
+        .arg("--gloas-out")
+        .arg(tmp.path().join("ignored.rs"))
         .output()
         .expect("spawn");
-    assert!(!output.status.success(), "gloas-vectors without gloas-out must fail");
+    assert!(!output.status.success(), "--gloas-out must be rejected");
     let log = combined(&output);
-    assert!(log.contains("--gloas-out"), "{log}");
+    assert!(log.contains("unexpected argument: --gloas-out"), "{log}");
 }

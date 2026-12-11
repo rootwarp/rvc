@@ -46,28 +46,19 @@ fn test_public_surface_implemented_root_fns() {
 }
 
 #[test]
-fn test_kat_gloas_constants_are_feature_gated() {
+fn test_kat_gloas_constants_are_not_reexported() {
     let src = include_str!("../src/lib.rs");
-    let needle = "pub use test_fixtures::{";
-    let at = src.find(needle).expect("crate-root re-export of test_fixtures");
-    let prev = src[..at]
-        .trim_end()
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .expect("cfg attribute on crate-root re-export");
-    assert_eq!(
-        prev.trim(),
-        "#[cfg(feature = \"test-fixtures\")]",
-        "crate-root KAT re-export must be immediately cfg-gated, got {prev:?}"
-    );
     assert!(
-        src[at..].contains("KAT_GLOAS_BLOCK_SIGNING_ROOT"),
-        "crate-root re-export must name KAT_GLOAS_BLOCK_SIGNING_ROOT"
+        !src.contains("pub use test_fixtures::{"),
+        "KAT constants moved to rvc-spec-vectors; rvc-gloas must not re-export them"
     );
     assert!(
         !src.contains("\npub const KAT_GLOAS"),
         "ungated crate-root pub const KAT_GLOAS_* is forbidden"
+    );
+    assert!(
+        src.contains("rvc_gloas::KAT_GLOAS_BLOCK_SIGNING_ROOT"),
+        "compile_fail doctest must still name the moved constant"
     );
 }
 

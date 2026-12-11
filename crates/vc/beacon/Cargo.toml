@@ -22,7 +22,6 @@ test-utils = []
 bytes = { workspace = true }
 observability = { workspace = true }
 eth-types = { workspace = true }
-rvc-gloas = { workspace = true }
 metrics = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }
@@ -47,7 +46,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 crypto = { workspace = true }
 metrics = { workspace = true }
 eth-types = { workspace = true, features = ["test-fixtures"] }
-rvc-gloas = { workspace = true, features = ["test-fixtures"] }
+rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 timing = { workspace = true }
 wiremock = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }

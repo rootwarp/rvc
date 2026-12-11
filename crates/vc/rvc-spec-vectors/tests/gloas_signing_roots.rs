@@ -1,18 +1,20 @@
-//! L3 signing-root KATs over `rvc_gloas::roots::*` (issue 5.13b).
+//! L3 signing-root KATs over the sigp Gloas roots (issue 5.13b / #1445).
 //!
-//! Official `ssz_static` minimal `ssz_random/case_0` bytes live in the island's
-//! `spec_kat.rs` (`#[cfg(test)]` there, so this target cannot import them).
-//! Reading that checked-in source keeps the test hermetic: no Python, no
-//! network, no tarball.
+//! Official `ssz_static` minimal `ssz_random/case_0` bytes are the public
+//! `gloas_spec_kat` constants. No Python, no network, no tarball.
 
 use crypto::{compute_domain, compute_signing_root};
-use rvc_gloas::roots::{
+use eth_types::{
     gloas_aggregate_and_proof_root, gloas_block_root, gloas_execution_payload_envelope_root,
     HeaderFields,
 };
 use rvc_spec_vectors::gloas_signing_kat::{
     KAT_GLOAS_AGGREGATE_AND_PROOF_SIGNING_ROOT, KAT_GLOAS_BLOCK_SIGNING_ROOT,
     KAT_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SIGNING_ROOT,
+};
+use rvc_spec_vectors::gloas_spec_kat::minimal::{
+    SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ, SPEC_GLOAS_BEACON_BLOCK_SSZ,
+    SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ,
 };
 
 /// Same argv as 5.13a `gloas_signing_kat` provenance (`0x07000001`, zero GVR).
@@ -26,8 +28,6 @@ const DOMAIN_BEACON_BUILDER: [u8; 4] = [0x0B, 0x00, 0x00, 0x00];
 
 /// `BeaconBlock` SSZ: slot, proposer_index, parent_root, state_root, body offset.
 const BEACON_BLOCK_BODY_OFFSET: usize = 8 + 8 + 32 + 32 + 4;
-
-const ISLAND_SPEC_KAT: &str = include_str!("../../rvc-gloas/src/spec_kat.rs");
 
 fn parse_hex(hex: &str) -> Vec<u8> {
     assert!(!hex.starts_with("0x"), "SPEC_* hex follows EXTERNAL_* style (no 0x prefix)");
@@ -61,28 +61,6 @@ fn header_and_body(block_ssz: &[u8]) -> (HeaderFields, &[u8]) {
     (header, &block_ssz[offset..])
 }
 
-fn minimal_ssz(const_name: &str) -> Vec<u8> {
-    let start = ISLAND_SPEC_KAT.find("pub mod minimal").expect("pub mod minimal");
-    let rest = &ISLAND_SPEC_KAT[start..];
-    let end = rest.find("pub mod mainnet").expect("pub mod mainnet");
-    let minimal = &rest[..end];
-    let needle = format!("pub const {const_name}");
-    let at = minimal.find(&needle).unwrap_or_else(|| panic!("missing {const_name} in minimal"));
-    let after = &minimal[at + needle.len()..];
-    let concat_at = after.find("concat!(").unwrap_or_else(|| panic!("{const_name} is not concat!"));
-    let body = &after[concat_at + "concat!(".len()..];
-    let term = body.find(");").expect("concat terminator");
-    let mut hex = String::new();
-    for line in body[..term].lines() {
-        let t = line.trim().trim_end_matches(',').trim();
-        if let Some(s) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            hex.push_str(s);
-        }
-    }
-    assert!(!hex.is_empty(), "{const_name} concat yielded no hex");
-    parse_hex(&hex)
-}
-
 fn signing_root_of(object_root: [u8; 32], domain_type: [u8; 4]) -> [u8; 32] {
     let domain = compute_domain(domain_type, GLOAS_FORK_VERSION, GVR);
     compute_signing_root(&object_root, domain)
@@ -90,7 +68,7 @@ fn signing_root_of(object_root: [u8; 32], domain_type: [u8; 4]) -> [u8; 32] {
 
 #[test]
 fn test_gloas_block_signing_root() {
-    let ssz = minimal_ssz("SPEC_GLOAS_BEACON_BLOCK_SSZ");
+    let ssz = parse_hex(SPEC_GLOAS_BEACON_BLOCK_SSZ);
     let (header, body) = header_and_body(&ssz);
     let object_root = gloas_block_root(&header, body).expect("valid BeaconBlock SSZ");
     assert_eq!(
@@ -101,7 +79,7 @@ fn test_gloas_block_signing_root() {
 
 #[test]
 fn test_gloas_aggregate_and_proof_signing_root() {
-    let ssz = minimal_ssz("SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ");
+    let ssz = parse_hex(SPEC_GLOAS_AGGREGATE_AND_PROOF_SSZ);
     let object_root = gloas_aggregate_and_proof_root(&ssz).expect("valid AggregateAndProof SSZ");
     assert_eq!(
         signing_root_of(object_root, DOMAIN_AGGREGATE_AND_PROOF),
@@ -111,7 +89,7 @@ fn test_gloas_aggregate_and_proof_signing_root() {
 
 #[test]
 fn test_gloas_execution_payload_envelope_signing_root() {
-    let ssz = minimal_ssz("SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ");
+    let ssz = parse_hex(SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ);
     let object_root =
         gloas_execution_payload_envelope_root(&ssz).expect("valid ExecutionPayloadEnvelope SSZ");
     assert_eq!(

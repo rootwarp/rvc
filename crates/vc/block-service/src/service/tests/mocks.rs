@@ -1107,13 +1107,13 @@ pub(crate) fn test_gloas_slot() -> Slot {
 }
 
 pub(crate) fn gloas_body_ssz() -> Vec<u8> {
-    hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ).unwrap()
+    hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_BODY_SSZ).unwrap()
 }
 
 pub(crate) fn gloas_block(slot: Slot) -> BeaconBlock {
     let parent_root = [1u8; 32];
     let spec = gloas_body_ssz();
-    let index = rvc_gloas::gloas_bid_builder_index(&spec).expect("spec body");
+    let index = eth_types::gloas_bid_builder_index(&spec).expect("spec body");
     BeaconBlock {
         slot,
         proposer_index: 42,
@@ -1130,13 +1130,13 @@ fn bid_aligned(
     slot: Slot,
     parent_block_root: [u8; 32],
 ) -> Vec<u8> {
-    rvc_gloas::body_with_bid_binding(body, builder_index, slot, parent_block_root)
+    eth_types::body_with_bid_binding(body, builder_index, slot, parent_block_root)
         .expect("spec body accepts a bid binding")
 }
 
 /// Spec body with `builder_index == BUILDER_INDEX_SELF_BUILD` and a matching slot and parent.
 pub(crate) fn self_build_body(slot: Slot, parent_block_root: [u8; 32]) -> Vec<u8> {
-    bid_aligned(&gloas_body_ssz(), rvc_gloas::BUILDER_INDEX_SELF_BUILD, slot, parent_block_root)
+    bid_aligned(&gloas_body_ssz(), eth_types::BUILDER_INDEX_SELF_BUILD, slot, parent_block_root)
 }
 
 /// Spec body with external bid index 1 and a matching slot and parent.
@@ -1158,8 +1158,8 @@ pub(crate) fn external_bid_block(slot: Slot) -> BeaconBlock {
 
 /// Envelope whose index, block root, and beacon parent match `block`.
 pub(crate) fn bound_self_build_envelope(block: &BeaconBlock) -> Vec<u8> {
-    let root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -1168,9 +1168,9 @@ pub(crate) fn bound_self_build_envelope(block: &BeaconBlock) -> Vec<u8> {
         &block.body,
     )
     .expect("self-build block root");
-    rvc_gloas::envelope_with_binding(
+    eth_types::envelope_with_binding(
         &gloas_envelope_ssz(),
-        rvc_gloas::BUILDER_INDEX_SELF_BUILD,
+        eth_types::BUILDER_INDEX_SELF_BUILD,
         root,
         block.parent_root,
     )
@@ -1178,7 +1178,8 @@ pub(crate) fn bound_self_build_envelope(block: &BeaconBlock) -> Vec<u8> {
 }
 
 pub(crate) fn gloas_envelope_ssz() -> Vec<u8> {
-    hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ).unwrap()
+    hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_EXECUTION_PAYLOAD_ENVELOPE_SSZ)
+        .unwrap()
 }
 
 pub(crate) fn build_gloas_beacon_block_ssz(

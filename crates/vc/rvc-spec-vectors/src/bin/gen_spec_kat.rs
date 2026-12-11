@@ -1,16 +1,18 @@
 //! Emit `spec_kat.rs` (`SPEC_PROGRESSIVE_*`, `SPEC_GLOAS_*`, `KAT_GLOAS_*`)
 //! and `gloas_signing_kat.rs` from vector files.
 //!
-//! Argv only: `--vectors <dir> --out <path>` and optional `--gloas-out` /
-//! `--gloas-vectors`. L1 roots are copied from the 3.4b pyspec artifact
+//! Argv only: `--vectors <dir> --out <path>` and optional `--gloas-vectors`.
+//! L1 roots are copied from the 3.4b pyspec artifact
 //! (`vectors-generated/progressive/roots.yaml`), never from shipped JSON
 //! `root` fields (`mix_in_length`-wrapped). `--out` copies P4 Gloas container
 //! roots from `ssz_static` when present, else the 4.0 pyspec artifact, and
 //! copies L3 signing roots from `gen_signing_roots.py` (this binary never
 //! computes a domain). It also copies the altair sync-committee container
 //! roots from `ssz_static`. A sibling `gloas_signing_kat.rs` copies island L3
-//! signing roots from the same recipe. `--gloas-out` emits the rvc-gloas
-//! per-preset island KATs from official `ssz_static` (or a documented residual).
+//! signing roots from the same recipe. A sibling `gloas_spec_kat.rs` emits the
+//! per-preset island KATs from official `ssz_static` (or a documented residual)
+//! only when `--gloas-vectors` is passed. A fetched `vectors/<SPEC_TAG>` cache
+//! is not an implicit island input: CI may have downloaded only `minimal.tar.gz`.
 
 #![forbid(unsafe_code)]
 
@@ -127,7 +129,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             eprintln!(
-                "usage: {GENERATOR_NAME} --vectors <dir> --out <path> [--gloas-out <path>] [--gloas-vectors <dir>]"
+                "usage: {GENERATOR_NAME} --vectors <dir> --out <path> [--gloas-vectors <dir>]"
             );
             ExitCode::FAILURE
         }
@@ -260,9 +262,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     })?;
     write_stable(&signing_kat_path, &signing_kat_body)?;
 
-    if let Some(gloas_out) = args.gloas_out.as_ref() {
-        let gloas_vectors =
-            args.gloas_vectors.clone().unwrap_or_else(|| crate_dir.join("vectors").join(&spec_tag));
+    if let Some(gloas_vectors) = args.gloas_vectors {
         if !gloas_vectors.is_dir() {
             return Err(format!(
                 "--gloas-vectors is not a directory: {} (fetch both presets: PRESET=minimal make spec-vectors && PRESET=mainnet make spec-vectors)",
@@ -286,7 +286,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         }
         island_inputs.sort_by(|a, b| a.rel.cmp(&b.rel));
         island_inputs.dedup_by(|a, b| a.rel == b.rel);
-        refuse_dropped_gloas_names(gloas_out, &families)?;
+        let gloas_out = args
+            .out
+            .parent()
+            .map(|parent| parent.join("gloas_spec_kat.rs"))
+            .unwrap_or_else(|| PathBuf::from("gloas_spec_kat.rs"));
+        refuse_dropped_gloas_names(&gloas_out, &families)?;
         let island_body = render_island(&IslandRenderInput {
             date: DATE_PLACEHOLDER,
             source: &source,
@@ -298,7 +303,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             families: &families,
             residuals: &residuals,
         })?;
-        write_stable(gloas_out, &island_body)?;
+        write_stable(&gloas_out, &island_body)?;
     }
     Ok(())
 }
@@ -306,7 +311,6 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
 struct Args {
     vectors: PathBuf,
     out: PathBuf,
-    gloas_out: Option<PathBuf>,
     gloas_vectors: Option<PathBuf>,
 }
 
@@ -315,7 +319,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
     let _argv0 = args.next();
     let mut vectors = None;
     let mut out = None;
-    let mut gloas_out = None;
     let mut gloas_vectors = None;
     while let Some(raw) = args.next() {
         let flag = raw.to_string_lossy();
@@ -332,12 +335,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
                     return Err("duplicate --out".into());
                 }
             }
-            "--gloas-out" => {
-                let value = args.next().ok_or("missing value for --gloas-out")?;
-                if gloas_out.replace(PathBuf::from(value)).is_some() {
-                    return Err("duplicate --gloas-out".into());
-                }
-            }
             "--gloas-vectors" => {
                 let value = args.next().ok_or("missing value for --gloas-vectors")?;
                 if gloas_vectors.replace(PathBuf::from(value)).is_some() {
@@ -347,13 +344,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
             other => return Err(format!("unexpected argument: {other}")),
         }
     }
-    if gloas_vectors.is_some() && gloas_out.is_none() {
-        return Err("--gloas-vectors requires --gloas-out".into());
-    }
     Ok(Args {
         vectors: vectors.ok_or("missing --vectors <dir>")?,
         out: out.ok_or("missing --out <path>")?,
-        gloas_out,
         gloas_vectors,
     })
 }

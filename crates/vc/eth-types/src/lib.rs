@@ -21,6 +21,7 @@ mod deposit;
 mod domains;
 mod duties;
 mod fork;
+mod gloas;
 pub(crate) mod hex_fixed;
 pub mod networks;
 mod payload_attestation;
@@ -97,6 +98,14 @@ pub use duties::{ProposerDuty, SignedVoluntaryExit, VoluntaryExit};
 #[cfg(feature = "test-fixtures")]
 pub use fixtures::*;
 pub use fork::{ForkName, ForkSchedule, ParseForkNameError, UnknownForkIdError};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use gloas::{body_with_bid_binding, body_with_bid_builder_index, envelope_with_binding};
+pub use gloas::{
+    gloas_aggregate_and_proof_root, gloas_attestation_root, gloas_bid_binding,
+    gloas_bid_builder_index, gloas_block_root, gloas_body_root, gloas_envelope_binding,
+    gloas_execution_payload_envelope_root, gloas_indexed_attestation_root, BidBinding,
+    EnvelopeBinding, GloasError, HeaderFields, BUILDER_INDEX_SELF_BUILD,
+};
 pub use networks::{all as network_presets, from_name as network_from_name, NetworkPreset};
 pub use payload_attestation::{PayloadAttestationData, PayloadAttestationMessage};
 pub use proposer_preferences::{ProposerPreferences, SignedProposerPreferences};

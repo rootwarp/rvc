@@ -26,7 +26,7 @@ use crypto::{
 use duty_tracker::DutyTracker;
 use eth_types::{AttestationData, Checkpoint, ForkName, ForkSchedule, Root, Slot, SLOTS_PER_EPOCH};
 use rvc::orchestrator::{DutyOrchestrator, OrchestratorConfig, OrchestratorDeps};
-use rvc_gloas::KAT_GLOAS_ATTESTATION_DATA_SIGNING_ROOT;
+use rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_ATTESTATION_DATA_SIGNING_ROOT;
 use signer::{always_enabled, SignerService};
 use slashing::SlashingDb;
 use ssz::Encode;

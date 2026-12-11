@@ -29,9 +29,9 @@ thiserror.workspace = true
 [dev-dependencies]
 repo-root.workspace = true
 crypto = { workspace = true }
-libssz-merkle.workspace = true
-rvc-gloas = { workspace = true }
+eth-types = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
+tree_hash = { workspace = true }
 
 [[bin]]
 name = "gen-spec-kat"

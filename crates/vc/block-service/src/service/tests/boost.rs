@@ -251,7 +251,7 @@ fn selection_mode_is_execution_only_only_while_tripped() {
 
 #[test]
 fn gloas_self_build_index_matches_the_consensus_constant() {
-    assert_eq!(beacon::GLOAS_SELF_BUILD_BUILDER_INDEX, rvc_gloas::BUILDER_INDEX_SELF_BUILD);
+    assert_eq!(beacon::GLOAS_SELF_BUILD_BUILDER_INDEX, eth_types::BUILDER_INDEX_SELF_BUILD);
 }
 
 /// A tripped breaker signs no blinded header under max-profit.

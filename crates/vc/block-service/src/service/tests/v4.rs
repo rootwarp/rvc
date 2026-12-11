@@ -340,9 +340,18 @@ async fn test_gloas_electra_body_fails_closed_without_signer() {
 
 /// The signed header and the returned root of [`gloas_block`] at the Gloas slot.
 fn assert_external_bid_kat(header: &signer::BeaconBlockHeaderFields, block_root: Root) {
-    assert_eq!(hex::encode(header.body_root), rvc_gloas::KAT_GLOAS_EXTERNAL_BID_BODY_ROOT);
-    assert_eq!(hex::encode(header.object_root()), rvc_gloas::KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT);
-    assert_eq!(hex::encode(block_root), rvc_gloas::KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT);
+    assert_eq!(
+        hex::encode(header.body_root),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_EXTERNAL_BID_BODY_ROOT
+    );
+    assert_eq!(
+        hex::encode(header.object_root()),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT
+    );
+    assert_eq!(
+        hex::encode(block_root),
+        rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_EXTERNAL_BID_BLOCK_ROOT
+    );
 }
 
 #[tokio::test]
@@ -451,15 +460,15 @@ async fn test_v4_builders_empty_without_provider_even_if_store_has_urls() {
 fn test_gloas_block_signing_root() {
     use crypto::{compute_domain, compute_signing_root, DOMAIN_BEACON_PROPOSER};
 
-    let ssz = hex::decode(rvc_gloas::test_fixtures::SPEC_GLOAS_BEACON_BLOCK_SSZ).unwrap();
+    let ssz = hex::decode(rvc_spec_vectors::gloas_spec_kat::SPEC_GLOAS_BEACON_BLOCK_SSZ).unwrap();
     let (block, _) = beacon::ssz_deser::deserialize_beacon_block_from_ssz(
         &ssz,
         beacon::ssz_deser::SszBlockFormat::BeaconBlock,
     )
     .expect("official BeaconBlock SSZ");
     let (header, block_root) = gloas_header_and_root(&block).expect("valid Gloas body");
-    let island_root = rvc_gloas::gloas_block_root(
-        &rvc_gloas::HeaderFields {
+    let island_root = eth_types::gloas_block_root(
+        &eth_types::HeaderFields {
             slot: block.slot,
             proposer_index: block.proposer_index,
             parent_root: block.parent_root,
@@ -468,14 +477,14 @@ fn test_gloas_block_signing_root() {
         &block.body,
     )
     .expect("valid Gloas body");
-    assert_eq!(header.body_root, rvc_gloas::gloas_body_root(&block.body).unwrap());
+    assert_eq!(header.body_root, eth_types::gloas_body_root(&block.body).unwrap());
     assert_eq!(block_root, island_root);
     assert_eq!(header.object_root(), island_root);
 
     // pyspec argv: --fork-version 0x07000001, zero GVR (gloas_signing_kat provenance).
     let domain = compute_domain(DOMAIN_BEACON_PROPOSER, [0x07, 0x00, 0x00, 0x01], [0u8; 32]);
     let got = compute_signing_root(&block_root, domain);
-    assert_eq!(hex::encode(got), rvc_gloas::KAT_GLOAS_BLOCK_SIGNING_ROOT);
+    assert_eq!(hex::encode(got), rvc_spec_vectors::gloas_fixture_kat::KAT_GLOAS_BLOCK_SIGNING_ROOT);
 }
 
 #[tokio::test]
@@ -499,7 +508,7 @@ async fn test_gloas_invalid_body_drops_duty_without_signer_or_publish() {
         .await
         .expect_err("InvalidBody must drop the duty");
     assert!(
-        matches!(err, BlockServiceError::Gloas(rvc_gloas::GloasError::InvalidBody { .. })),
+        matches!(err, BlockServiceError::Gloas(eth_types::GloasError::InvalidBody { .. })),
         "expected GloasError::InvalidBody, got {err:?}"
     );
     assert!(signer.header_calls.lock().unwrap().is_empty());
