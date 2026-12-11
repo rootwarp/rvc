@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 45 crates (3 binaries + 42 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 46 crates (3 binaries + 43 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -20,6 +20,7 @@ graph TD
     CRYPTO_KZG["crypto-kzg<br/><i>pinned KZG</i>"]
     ENGINE_API["engine-api<br/><i>Engine API JSON</i>"]
     ETHSWARM_PROTO["ethswarm-proto<br/><i>ethswarm protobuf</i>"]
+    IPC["ipc<br/><i>service contract layer</i>"]
     NETWORK_CONFIG["network-config<br/><i>pinned network configs</i>"]
     NODE_KEY["node-key<br/><i>systemd node key</i>"]
     P2P_WIRE["p2p-wire<br/><i>req/resp and gossip wire</i>"]
@@ -66,6 +67,9 @@ graph TD
     CL_CHAIN_COLUMNS --> STORE_SCHEMA
     CONSENSUS_TYPES --> NETWORK_CONFIG
     ENGINE_API --> CONSENSUS_TYPES
+    IPC --> CONSENSUS_TYPES
+    IPC --> ETHSWARM_PROTO
+    IPC --> NETWORK_CONFIG
     P2P_WIRE --> CONSENSUS_TYPES
     P2P_WIRE --> NETWORK_CONFIG
     RVC --> BEACON
@@ -184,6 +188,7 @@ graph TD
     style CRYPTO_KZG fill:#51cf66,color:#fff
     style ENGINE_API fill:#51cf66,color:#fff
     style ETHSWARM_PROTO fill:#51cf66,color:#fff
+    style IPC fill:#51cf66,color:#fff
     style NETWORK_CONFIG fill:#51cf66,color:#fff
     style NODE_KEY fill:#51cf66,color:#fff
     style P2P_WIRE fill:#51cf66,color:#fff

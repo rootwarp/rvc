@@ -2567,6 +2567,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc"
+version = "0.9.0"
+dependencies = [
+ "consensus-types",
+ "ethswarm-proto",
+ "getrandom 0.3.4",
+ "http",
+ "hyper-util",
+ "ipc",
+ "network-config",
+ "prost",
+ "prost-types",
+ "rustix",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.23",
+ "tonic",
+ "tonic-prost",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

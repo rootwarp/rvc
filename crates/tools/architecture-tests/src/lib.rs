@@ -457,6 +457,8 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "node-key",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "node-key", "systemd node key"),
     ),
+    // Service contract layer. Edges to ethswarm-proto, consensus-types, and network-config.
+    ("ipc", class(Layer::Base, Group::Bn, Product::BeaconNode, "ipc", "service contract layer")),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1279,6 +1281,63 @@ mod unit_tests {
         for dep in ["thiserror = { workspace = true }", "sha2 = { workspace = true }"] {
             assert!(text.contains(dep), "cl-verify-cache must use the workspace {dep}");
         }
+    }
+
+    #[test]
+    fn ipc_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("ipc").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "ipc must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn ipc_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("ipc = { path = \"crates/bn/ipc\", version = \"0.9.0\" }"),
+            "workspace dependency must pin ipc at version 0.9.0"
+        );
+        assert!(text.contains("\"crates/bn/ipc\""), "workspace members must include crates/bn/ipc");
+        assert!(text.contains("http = \"1\""), "workspace dependencies must provide http 1");
+        assert!(
+            text.contains("hyper-util = { version = \"0.1\", features = [\"tokio\"] }"),
+            "workspace dependencies must provide hyper-util 0.1 with the tokio feature"
+        );
+    }
+
+    #[test]
+    fn ipc_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/ipc/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(lines.contains(&"version.workspace = true"), "ipc must use the workspace version");
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "ipc must opt in to workspace lints");
+        for dep in [
+            "ethswarm-proto = { workspace = true }",
+            "network-config = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "tonic = { workspace = true }",
+            "prost = { workspace = true }",
+            "http = { workspace = true }",
+            "hyper-util = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "sha2 = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "ipc must use the workspace {dep}");
+        }
+        assert!(
+            lines.iter().any(|line| line.starts_with("ipc = { path = \".\"")),
+            "the testkit dev-dependency stays a path dependency"
+        );
     }
 
     #[test]

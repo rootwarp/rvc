@@ -89,6 +89,14 @@ def test_root_tests_job_runs_persist_as_root_on_stable() -> None:
     assert "privileged" not in options
     runs = [str(step.get("run", "")) for step in job["steps"]]
     assert any("cargo test -p cl-verify-cache --test persist --locked" in run for run in runs)
+    assert any("cargo test -p ipc --test peercred --locked" in run for run in runs)
+    uses = [str(step.get("uses", "")) for step in job["steps"]]
+    assert "./.github/actions/install-protoc" in uses
+    create = next(run for run in runs if "useradd" in run)
+    assert "for user in other chain api" in create
+    assert '"ethswarm-$user"' in create
+    assert "ETHSWARM_${upper}_UID" in create
+    assert "ETHSWARM_${upper}_GID" in create
     assert all("CARGO_NET_OFFLINE" not in run for run in runs)
     assert all("rust-toolchain.toml" not in run for run in runs)
     assert all("rust:1.99.0" not in str(step) for step in job["steps"])

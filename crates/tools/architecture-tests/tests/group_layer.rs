@@ -18,6 +18,9 @@
 //! dependency. Its dev-dependencies are `consensus-types`, `crypto-bls`, and
 //! `state-transition`.
 //! `node-key` is in `crates/bn` and has no workspace path dependency.
+//! `ipc` is in `crates/bn`. It depends on `ethswarm-proto` in `bn` and on
+//! `consensus-types` and `network-config` in `common`. Its testkit dev-dependency
+//! is itself.
 
 use std::path::PathBuf;
 
@@ -347,6 +350,34 @@ fn node_key_is_a_bn_leaf() {
         deps.iter().all(|dep| dep.from != "node-key"),
         "node-key must not depend on a workspace crate: {deps:?}"
     );
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn ipc_depends_on_bn_and_common_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "ipc").collect();
+    for (to, group) in [
+        ("ethswarm-proto", Group::Bn),
+        ("consensus-types", Group::Common),
+        ("network-config", Group::Common),
+    ] {
+        assert!(
+            mine.iter().any(|dep| {
+                dep.to == to && dep.to_group == group && dep.kind == DepKind::Normal
+            }),
+            "ipc must depend on {to}: {mine:?}"
+        );
+    }
+    assert!(
+        mine.iter().any(|dep| dep.to == "ipc" && dep.kind == DepKind::Dev),
+        "ipc must dev-depend on itself for the testkit feature: {mine:?}"
+    );
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");
 }

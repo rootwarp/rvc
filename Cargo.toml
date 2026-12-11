@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -61,6 +61,7 @@ cl-verify-cache = { path = "crates/bn/cl-verify-cache", version = "0.9.0" }
 crypto-kzg = { path = "crates/bn/crypto-kzg", version = "0.9.0" }
 engine-api = { path = "crates/bn/engine-api", version = "0.9.0" }
 ethswarm-proto = { path = "crates/bn/ethswarm-proto", version = "0.9.0" }
+ipc = { path = "crates/bn/ipc", version = "0.9.0" }
 p2p-wire = { path = "crates/bn/p2p-wire", version = "0.9.0" }
 state-transition = { path = "crates/bn/state-transition", version = "0.9.0" }
 store-schema = { path = "crates/bn/store-schema", version = "0.9.0" }
@@ -102,6 +103,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 futures = "0.3"
 hyper = "1"
 http-body-util = "0.1"
+# The ipc ACL is a tower layer over http. hyper-util hands tonic a peer-checked Unix stream.
+# Versions and features match crates/ipc at eth-swarm a0b8f25. The root workspace there has neither.
+http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = "0.13"
 
 # OpenTelemetry
