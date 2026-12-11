@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/bn/fork-choice", "crates/bn/cl-engine", "crates/bn/gossip-validation", "crates/bn/cl-verify", "crates/bn/svc-runtime", "crates/bn/cl-discv5", "crates/bn/cl-sync", "crates/bn/cl-chain", "crates/bn/cl-store", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/tools/testkit", "crates/tools/spec-tests", "crates/tools/ci-checks", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/bn/fork-choice", "crates/bn/cl-engine", "crates/bn/gossip-validation", "crates/bn/cl-verify", "crates/bn/svc-runtime", "crates/bn/cl-discv5", "crates/bn/cl-sync", "crates/bn/cl-chain", "crates/bn/cl-store", "crates/bn/cl-api", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/tools/testkit", "crates/tools/spec-tests", "crates/tools/ci-checks", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -75,6 +75,7 @@ cl-discv5 = { path = "crates/bn/cl-discv5", version = "0.9.0" }
 cl-sync = { path = "crates/bn/cl-sync", version = "0.9.0" }
 cl-chain = { path = "crates/bn/cl-chain", version = "0.9.0" }
 cl-store = { path = "crates/bn/cl-store", version = "0.9.0" }
+cl-api = { path = "crates/bn/cl-api", version = "0.9.0" }
 testkit = { path = "crates/tools/testkit", version = "0.9.0" }
 spec-tests = { path = "crates/tools/spec-tests", version = "0.9.0" }
 ci-checks = { path = "crates/tools/ci-checks", version = "0.9.0" }
@@ -118,6 +119,12 @@ webpki-roots = "1"
 # cap, and strips a leading U+FEFF with `&str[1..]`, which panics. Do not
 # reintroduce either crate. See `docs/releases/UNRELEASED.md`.
 futures = "0.3"
+# Beacon API query strings. eth-swarm a0b8f25 pins 1 on crates/cl-api.
+# The root workspace there has none.
+form_urlencoded = "1"
+# stream::unfold for the Beacon API event body. eth-swarm a0b8f25 sets
+# default features off on crates/cl-api. The root workspace there has none.
+futures-util = { version = "0.3", default-features = false }
 hyper = "1"
 http-body-util = "0.1"
 # The ipc ACL is a tower layer over http. hyper-util hands tonic a peer-checked Unix stream.

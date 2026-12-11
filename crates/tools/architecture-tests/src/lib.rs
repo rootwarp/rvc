@@ -526,6 +526,12 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-store",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-store", "read-only store service"),
     ),
+    // Beacon API on HTTP and ethswarm.api.v1. Edges to ethswarm-proto, ipc,
+    // and svc-runtime in bn, and to network-config in common.
+    (
+        "cl-api",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-api", "Beacon API front end"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -2306,6 +2312,100 @@ mod unit_tests {
             !text.contains("path = \"../"),
             "cl-store must not use a relative path to another crate"
         );
+    }
+
+    #[test]
+    fn cl_api_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-api").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-api must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn cl_api_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-api = { path = \"crates/bn/cl-api\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-api at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-api\""),
+            "workspace members must include crates/bn/cl-api"
+        );
+        assert!(
+            text.contains("form_urlencoded = \"1\""),
+            "workspace dependencies must provide form_urlencoded 1"
+        );
+        assert!(
+            text.contains("futures-util = { version = \"0.3\", default-features = false }"),
+            "workspace dependencies must pin futures-util 0.3 with default features off"
+        );
+    }
+
+    #[test]
+    fn cl_api_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-api/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-api must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-api must opt in to workspace lints");
+        for dep in [
+            "axum = { workspace = true }",
+            "ethswarm-proto = { workspace = true }",
+            "form_urlencoded = { workspace = true }",
+            "futures-util = { workspace = true }",
+            "http = { workspace = true }",
+            "hyper-util = { workspace = true, features = [\"http1\", \"server\", \"service\"] }",
+            "ipc = { workspace = true }",
+            "network-config = { workspace = true }",
+            "serde = { workspace = true }",
+            "serde_json = { workspace = true }",
+            "svc-runtime = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "tokio = { workspace = true }",
+            "tonic = { workspace = true }",
+            "tracing = { workspace = true }",
+            "cl-chain = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "http-body-util = { workspace = true }",
+            "hyper = { workspace = true, features = [\"client\", \"http1\"] }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+            "tempfile = { workspace = true }",
+            "tokio-stream = { workspace = true, features = [\"net\"] }",
+            "tower = { workspace = true, features = [\"util\"] }",
+        ] {
+            assert!(text.contains(dep), "cl-api must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-api must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn cl_api_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/cl-api");
+        let src = root.join("src");
+        assert!(src.is_dir(), "cl-api source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production cl-api source must not use unsafe: {hits:?}");
     }
 
     #[test]

@@ -38,6 +38,7 @@
 //! ESM-5.4 (`cl-chain`) raises it to 57.
 //! ESM-3.5d (`rvc-gloas`) lowers it to 56.
 //! ESM-5.5 (`cl-store`) raises it to 57.
+//! ESM-5.6 (`cl-api`) raises it to 58.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -79,7 +80,8 @@ use rvc_architecture_tests::{
 /// ESM-5.4 (`cl-chain`) raises it to 57.
 /// ESM-3.5d (`rvc-gloas`) lowers it to 56.
 /// ESM-5.5 (`cl-store`) raises it to 57.
-const EXPECTED_MEMBER_COUNT: usize = 57;
+/// ESM-5.6 (`cl-api`) raises it to 58.
+const EXPECTED_MEMBER_COUNT: usize = 58;
 
 // ---------------------------------------------------------------------------
 // Enumeration

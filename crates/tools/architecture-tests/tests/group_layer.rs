@@ -58,6 +58,9 @@
 //! `store-schema`, and `svc-runtime` in `bn`. It dev-depends on `cl-chain`,
 //! `ipc`, and `store-schema` in `bn`, and on `network-config` and
 //! `consensus-types` in `common`.
+//! `cl-api` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`, and
+//! `svc-runtime` in `bn`, and on `network-config` in `common`. It dev-depends
+//! on `cl-chain` and `ipc` in `bn`, and on `consensus-types` in `common`.
 
 use std::path::PathBuf;
 
@@ -832,6 +835,41 @@ fn cl_store_depends_on_bn_and_common_and_not_on_vc() {
         assert!(
             mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
             "cl-store must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn cl_api_depends_on_bn_and_common_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "cl-api");
+    assert!(node.is_some(), "cl-api must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/bn/cl-api/Cargo.toml"),
+        "cl-api must live in crates/bn, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-api").collect();
+    for (to, group, kind) in [
+        ("ethswarm-proto", Group::Bn, DepKind::Normal),
+        ("ipc", Group::Bn, DepKind::Normal),
+        ("network-config", Group::Common, DepKind::Normal),
+        ("svc-runtime", Group::Bn, DepKind::Normal),
+        ("cl-chain", Group::Bn, DepKind::Dev),
+        ("consensus-types", Group::Common, DepKind::Dev),
+        ("ipc", Group::Bn, DepKind::Dev),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "cl-api must {kind:?}-depend on {to}: {mine:?}"
         );
     }
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");

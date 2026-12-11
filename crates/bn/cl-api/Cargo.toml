@@ -1,0 +1,55 @@
+[package]
+name = "cl-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-api: the Beacon API on HTTP (node, config and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
+
+[lints]
+workspace = true
+
+[dependencies]
+# The Beacon API server: axum 0.8 on hyper 1, already in the tree through tonic (svc-runtime
+# names it too). The workspace axum entry keeps its default features. Do not turn them off here.
+# Cargo ignores that override on a workspace dependency.
+axum = { workspace = true }
+ethswarm-proto = { workspace = true }
+# The `syncing_status` and `topics` query parameters. The version matches eth-swarm a0b8f25.
+# The root workspace there has none. The crate manifest sets version 1.
+form_urlencoded = { workspace = true }
+# `stream::unfold`: the body of an /eth/v1/events stream.
+# The workspace entry keeps default features off, as eth-swarm a0b8f25 does.
+futures-util = { workspace = true }
+http = { workspace = true }
+# The server's connections: auto::Builder, TokioTimer and TowerToHyperService.
+# The workspace hyper-util entry enables `tokio`. This line adds `http1`, `server`, and `service`.
+hyper-util = { workspace = true, features = ["http1", "server", "service"] }
+ipc = { workspace = true }
+network-config = { workspace = true }
+# The workspace serde entry already enables `derive`.
+serde = { workspace = true }
+serde_json = { workspace = true }
+svc-runtime = { workspace = true }
+thiserror = { workspace = true }
+# The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,
+# `net`, `sync`, and `time`.
+tokio = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The end-to-end test of /eth/v1/events: cl-chain's own EventsService and its event types.
+cl-chain = { workspace = true }
+consensus-types = { workspace = true }
+# The test SSE client: hyper's HTTP/1 client, as cl-chain's reference API client uses it.
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+ipc = { workspace = true, features = ["testkit"] }
+tempfile = { workspace = true }
+# `io-util` is part of the workspace `full` feature set.
+tokio = { workspace = true }
+# A Unix socket served behind a method ACL (tonic's incoming stream).
+tokio-stream = { workspace = true, features = ["net"] }
+tower = { workspace = true, features = ["util"] }
