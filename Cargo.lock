@@ -4485,6 +4485,7 @@ dependencies = [
 name = "rvc-eth-types"
 version = "0.9.0"
 dependencies = [
+ "consensus-types",
  "ethereum_serde_utils",
  "ethereum_ssz",
  "ethereum_ssz_derive",

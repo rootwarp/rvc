@@ -131,6 +131,7 @@ graph TD
     RVC_DUTY_TRACKER --> RVC_ETH_TYPES
     RVC_DUTY_TRACKER --> RVC_METRICS
     RVC_DUTY_TRACKER --> RVC_OBSERVABILITY
+    RVC_ETH_TYPES --> CONSENSUS_TYPES
     RVC_GLOAS --> RVC_ETH_TYPES
     RVC_GRPC_SIGNER --> RVC_CRYPTO
     RVC_GRPC_SIGNER --> RVC_ETH_TYPES
@@ -619,7 +620,7 @@ Used internally by `bn-manager`; domain crates depend on `BeaconNodeClient` trai
 
 Pure data types with SSZ encoding/decoding and tree hashing. Defines all consensus types: `Slot`, `Epoch`, `Root`, `ForkName`, `ForkSchedule`, `AttestationData`, `SingleAttestation` (EIP-7549), `BeaconBlock`, `BlindedBeaconBlock`, `SyncCommitteeMessage`, `SyncCommitteeContribution`, `ValidatorRegistrationV1`, `VoluntaryExit`, `DepositMessage`, `DepositData`, `BLSToExecutionChange`, `SignedBLSToExecutionChange`, and all domain constants.
 
-Quoted-integer serde via `ethereum_serde_utils` for API compatibility. No business logic. No internal dependencies.
+Quoted-integer serde via `ethereum_serde_utils` for API compatibility. No business logic. Depends on `consensus-types` for the shared SSZ containers.
 
 ### `crates/vc/crypto` — BLS Cryptography, Signing & Key Derivation
 

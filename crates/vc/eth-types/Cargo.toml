@@ -26,9 +26,11 @@ serde_json.workspace = true
 # Package renames to `serde_utils`; used via #[serde(with = "serde_utils::…")].
 ethereum_serde_utils.workspace = true
 hex.workspace = true
-# Used by `is_aggregator` and `is_sync_committee_aggregator`. External only —
-# keeps the zero workspace-internal out-edge pin for rvc-eth-types.
+# Used by `is_aggregator` and `is_sync_committee_aggregator`.
 sha2.workspace = true
+# Shared Fulu/Gloas SSZ containers. Both crates are Base, so G-5a holds.
+# ESM-3.1a (#1433). The only production workspace out-edge.
+consensus-types = { workspace = true }
 ethereum_ssz.workspace = true
 ethereum_ssz_derive.workspace = true
 ssz_types.workspace = true
@@ -40,8 +42,7 @@ tree_hash_derive.workspace = true
 proptest.workspace = true
 rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 # Independent SSZ-Merkleization oracle for the BeaconBlockHeader KAT (FR-31).
-# Dev-only: not a production out-edge, so the architecture-tests
-# zero-out-edge invariant for rvc-eth-types is unaffected.
+# Dev-only: not a production out-edge.
 sha2.workspace = true
 
 [package.metadata.cargo-machete]

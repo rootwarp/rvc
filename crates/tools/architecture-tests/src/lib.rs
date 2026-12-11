@@ -322,7 +322,8 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     // Reclassified Domain → Base (VD-3): pure slot arithmetic; sole WS out-edge
     // is eth-types (Base). No I/O, no duty policy. Lock-step with DOMAIN_PACKAGES.
     ("rvc-timing", vc(Layer::Base, "timing", "slot clock")),
-    // Consensus types + SSZ; zero workspace out-edges, already pinned.
+    // Beacon-API consensus types. One production out-edge: consensus-types
+    // (shared Base). G-5a is Base -> Base. ESM-3.1a.
     ("rvc-eth-types", vc(Layer::Base, "eth-types", "consensus types")),
     // Gloas progressive SSZ island. Permitted production out-edge: rvc-eth-types.
     ("rvc-gloas", vc(Layer::Base, "rvc-gloas", "Gloas progressive SSZ")),

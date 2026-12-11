@@ -15,6 +15,8 @@ pub mod block_body_json;
 mod builder;
 mod builder_request_auth;
 pub mod canonical;
+/// `From` / `TryFrom` between Beacon-API containers and `consensus-types`.
+pub mod consensus_wire;
 mod deposit;
 mod domains;
 mod duties;
