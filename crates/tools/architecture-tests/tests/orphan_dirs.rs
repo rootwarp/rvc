@@ -25,6 +25,7 @@
 //! ESM-2.4 (`cl-chain-columns`) raises it to 44.
 //! ESM-4.1 (`node-key`) raises it to 45.
 //! ESM-2.6 (`ipc`) raises it to 46.
+//! ESM-2.7 (`testkit`) raises it to 47.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -53,7 +54,8 @@ use rvc_architecture_tests::{
 /// ESM-2.4 (`cl-chain-columns`) raises it to 44.
 /// ESM-4.1 (`node-key`) raises it to 45.
 /// ESM-2.6 (`ipc`) raises it to 46.
-const EXPECTED_MEMBER_COUNT: usize = 46;
+/// ESM-2.7 (`testkit`) raises it to 47.
+const EXPECTED_MEMBER_COUNT: usize = 47;
 
 // ---------------------------------------------------------------------------
 // Enumeration

@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 46 crates (3 binaries + 43 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 47 crates (3 binaries + 44 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -58,6 +58,7 @@ graph TD
     RVC_WEB3SIGNER_WIRE["web3signer-wire<br/><i>remote sign wire</i>"]
     STATE_TRANSITION["state-transition<br/><i>Gloas state transition</i>"]
     STORE_SCHEMA["store-schema<br/><i>MDBX store schema</i>"]
+    TESTKIT["testkit<br/><i>capture and replay</i>"]
 
     BEACON --> RVC_ETH_TYPES
     BEACON --> RVC_GLOAS
@@ -180,6 +181,14 @@ graph TD
     RVC_WEB3SIGNER_WIRE --> RVC_ETH_TYPES
     STATE_TRANSITION --> CONSENSUS_TYPES
     STORE_SCHEMA --> CONSENSUS_TYPES
+    TESTKIT --> CONSENSUS_TYPES
+    TESTKIT --> CRYPTO_BLS
+    TESTKIT --> ENGINE_API
+    TESTKIT --> ETHSWARM_PROTO
+    TESTKIT --> IPC
+    TESTKIT --> NETWORK_CONFIG
+    TESTKIT --> P2P_WIRE
+    TESTKIT --> STATE_TRANSITION
 
     style BEACON fill:#20c997,color:#fff
     style CL_CHAIN_COLUMNS fill:#51cf66,color:#fff
@@ -227,6 +236,7 @@ graph TD
     style RVC_WEB3SIGNER_WIRE fill:#51cf66,color:#fff
     style STATE_TRANSITION fill:#51cf66,color:#fff
     style STORE_SCHEMA fill:#51cf66,color:#fff
+    style TESTKIT fill:#adb5bd,color:#333
 ```
 
 **Layer colors:**

@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
+members = ["bin/rvc", "bin/rvc-keygen", "bin/rvc-signer", "crates/common/consensus-types", "crates/common/crypto-bls", "crates/common/network-config", "crates/bn/cl-verify-cache", "crates/bn/crypto-kzg", "crates/bn/engine-api", "crates/bn/ethswarm-proto", "crates/bn/ipc", "crates/bn/p2p-wire", "crates/bn/state-transition", "crates/bn/store-schema", "crates/bn/cl-chain-columns", "crates/bn/node-key", "crates/tools/repo-root", "crates/tools/architecture-tests", "crates/tools/testkit", "crates/vc/beacon", "crates/vc/block-service", "crates/vc/bn-manager", "crates/vc/builder", "crates/vc/crypto", "crates/vc/doppelganger", "crates/vc/duty-tracker", "crates/vc/eth-types", "crates/vc/grpc-signer", "crates/vc/keymanager-api", "crates/vc/metrics", "crates/vc/observability", "crates/vc/remote-signer-client", "crates/vc/rvc", "crates/vc/rvc-config", "crates/vc/rvc-gloas", "crates/vc/rvc-spec-vectors", "crates/vc/rvc-test-support", "crates/vc/secret-provider", "crates/vc/signer", "crates/vc/signer-proto", "crates/vc/signer-registry", "crates/vc/signer-server", "crates/vc/slashing", "crates/vc/telemetry", "crates/vc/timing", "crates/vc/validator-store", "crates/vc/web3signer-wire"]
 default-members = ["bin/rvc", "crates/tools/architecture-tests"]
 resolver = "2"
 
@@ -67,6 +67,7 @@ state-transition = { path = "crates/bn/state-transition", version = "0.9.0" }
 store-schema = { path = "crates/bn/store-schema", version = "0.9.0" }
 cl-chain-columns = { path = "crates/bn/cl-chain-columns", version = "0.9.0" }
 node-key = { path = "crates/bn/node-key", version = "0.9.0" }
+testkit = { path = "crates/tools/testkit", version = "0.9.0" }
 
 # External
 async-trait = "0.1.92"
@@ -122,6 +123,8 @@ opentelemetry-otlp = { version = "0.31", default-features = false, features = ["
 
 # Metrics
 prometheus = { version = "0.14", default-features = false }
+# Soak gauges in testkit. The version matches eth-swarm a0b8f25. ESM-7.4 removes this crate.
+prometheus-client = "0.25.1"
 lazy_static = "1.5"
 
 # Serde utils
@@ -160,6 +163,11 @@ libssz-merkle = { version = "=0.3.0", default-features = false, features = ["all
 libssz-types = { version = "=0.3.0", default-features = false, features = ["alloc"] }
 libssz-derive = { version = "=0.3.0", default-features = false }
 sha2 = "0.10"
+# JWT HMAC in testkit. The archive hash stays on sha2 0.10. This rename is sha2 0.11.
+sha2-hmac = { package = "sha2", version = "0.11" }
+hmac = "0.13"
+# JWT payload encoding in the testkit Engine API fixture. The version matches eth-swarm.
+base64 = "0.22"
 url = "2"
 scrypt = "0.11"
 pbkdf2 = "0.12"

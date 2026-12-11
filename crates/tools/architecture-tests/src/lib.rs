@@ -377,6 +377,8 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "repo-root",
         class(Layer::Meta, Group::Tools, Product::Tool, "repo-root", "workspace root walk"),
     ),
+    // Capture and replay tooling. Lives in crates/tools.
+    ("testkit", class(Layer::Meta, Group::Tools, Product::Tool, "testkit", "capture and replay")),
     // Fulu and Gloas containers. Shared base. One edge, to network-config.
     (
         "consensus-types",
@@ -1338,6 +1340,101 @@ mod unit_tests {
         assert!(
             lines.iter().any(|line| line.starts_with("ipc = { path = \".\"")),
             "the testkit dev-dependency stays a path dependency"
+        );
+    }
+
+    #[test]
+    fn testkit_is_a_tools_meta_crate() {
+        let row = classification_map().get("testkit").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Meta
+                    && row.group == Group::Tools
+                    && row.product == Product::Tool
+            }),
+            "testkit must be a tools Meta crate, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn testkit_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("testkit = { path = \"crates/tools/testkit\", version = \"0.9.0\" }"),
+            "workspace dependency must pin testkit at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/tools/testkit\""),
+            "workspace members must include crates/tools/testkit"
+        );
+        assert!(
+            text.contains("base64 = \"0.22\""),
+            "workspace dependencies must provide base64 0.22"
+        );
+        assert!(text.contains("hmac = \"0.13\""), "workspace dependencies must provide hmac 0.13");
+        assert!(
+            text.contains("prometheus-client = \"0.25.1\""),
+            "workspace dependencies must provide prometheus-client 0.25.1"
+        );
+        assert!(
+            text.contains("sha2-hmac = { package = \"sha2\", version = \"0.11\" }"),
+            "workspace dependencies must provide sha2 0.11 as sha2-hmac"
+        );
+    }
+
+    #[test]
+    fn testkit_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/tools/testkit/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "testkit must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "testkit must opt in to workspace lints");
+        for dep in [
+            "consensus-types = { workspace = true }",
+            "network-config = { workspace = true }",
+            "p2p-wire = { workspace = true }",
+            "engine-api = { workspace = true, optional = true }",
+            "ipc = { workspace = true, optional = true }",
+            "ethswarm-proto = { workspace = true, optional = true }",
+            "crypto-bls = { workspace = true, optional = true, features = [\"verify\", \"aggregate\"] }",
+            "state-transition = { workspace = true, optional = true }",
+            "sha2 = { workspace = true }",
+            "prometheus-client = { workspace = true, optional = true }",
+            "hmac = { workspace = true, optional = true }",
+            "sha2-hmac = { workspace = true, optional = true }",
+            "base64 = { workspace = true, optional = true }",
+        ] {
+            assert!(text.contains(dep), "testkit must use the workspace {dep}");
+        }
+        assert!(
+            lines.iter().any(|line| line.starts_with("testkit = { path = \".\"")),
+            "the dev-dependency on this crate stays a path dependency"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "testkit must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn testkit_unsafe_is_only_in_the_export_state_bound_test() {
+        let root = workspace_root().join("crates/tools/testkit");
+        let src = root.join("src");
+        assert!(src.is_dir(), "testkit source tree must exist");
+        let mut src_hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut src_hits);
+        assert!(src_hits.is_empty(), "production testkit source must not use unsafe: {src_hits:?}");
+        let bound =
+            std::fs::read_to_string(root.join("tests/export_state_bound.rs")).unwrap_or_default();
+        assert!(
+            bound.contains("#![allow(unsafe_code)]"),
+            "tests/export_state_bound.rs must allow unsafe_code for the counting allocator"
         );
     }
 

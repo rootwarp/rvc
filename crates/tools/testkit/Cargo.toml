@@ -1,0 +1,134 @@
+[package]
+name = "testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Capture and replay tooling for live-network runs: the gossip/SSE arrival collector, the block/column archiver with a verified sha256 manifest, the devnet block and root export, and genesis replay of that export. Never links cl-sync."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "archiver"
+path = "src/bin/archiver.rs"
+
+[[bin]]
+name = "collector"
+path = "src/bin/collector.rs"
+
+[[bin]]
+name = "export-blocks"
+path = "src/bin/export-blocks.rs"
+
+[[bin]]
+name = "replay"
+path = "src/bin/replay.rs"
+required-features = ["replay"]
+
+[[bin]]
+name = "root-diff"
+path = "src/bin/root-diff.rs"
+required-features = ["soak"]
+
+[[bin]]
+name = "head-lag"
+path = "src/bin/head-lag.rs"
+required-features = ["soak"]
+
+[features]
+# For this crate's tests and its users' tests: write-fault injection (`archive::Fault`: an
+# interrupted write, a full disk), payload fixtures (`archive::fixtures`), and the collector's
+# scripted clock and fixture beacon node (`collector::testing`, a hyper server on 127.0.0.1), and
+# the export's fixture devnet (`export_blocks::fixtures`), and the anchor loader (`anchor`, with
+# `anchor::fixtures`).
+test-support = ["p2p-wire/testkit", "dep:ssz_types", "hyper/server"]
+# Genesis replay. Not a default: cl-chain's dev-dependency on this crate must not pull
+# `crypto-bls/verify` (scripts/check-cl-chain-features.sh). `cargo run --bin replay` turns it on.
+replay = ["dep:crypto-bls", "dep:state-transition"]
+
+# Scriptable loopback Engine API fixture; consumers opt in from dev-dependencies only.
+mock-el = ["dep:engine-api", "dep:hmac", "dep:sha2-hmac", "dep:base64", "hyper/server"]
+
+# Offline-testable soak tooling and QueryService adapter. Does not link service crates.
+soak = ["dep:prometheus-client", "dep:ipc", "dep:ethswarm-proto", "dep:tonic", "dep:tokio-stream", "tokio/fs", "tokio/io-util", "tokio/io-std"]
+
+[dependencies]
+engine-api = { workspace = true, optional = true }
+# Match the production JWT digest pair without changing archive hashing's sha2 API.
+hmac = { workspace = true, optional = true }
+sha2-hmac = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+prometheus-client = { workspace = true, optional = true }
+ipc = { workspace = true, optional = true }
+ethswarm-proto = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tokio-stream = { workspace = true, features = ["net"], optional = true }
+consensus-types = { workspace = true }
+network-config = { workspace = true }
+# In-process BLS for genesis replay (`crypto-bls` verify + aggregate), feature `replay` only.
+# Sign stays off this crate: scripts/check-bls-features.sh allows `test-vectors` on spec-tests only.
+crypto-bls = { workspace = true, optional = true, features = ["verify", "aggregate"] }
+# The pure Gloas transition, feature `replay` only. `testing` is a dev-dependency only.
+state-transition = { workspace = true, optional = true }
+# `max_compressed_len`, the gossip snappy bound.
+p2p-wire = { workspace = true }
+tree_hash = { workspace = true }
+# Gossip payloads are snappy block-compressed SSZ; the same crate p2p-wire frames req/resp with.
+snap = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+# The collector's SSE client for a reference node's /eth/v1/events: hyper 1 over plain TCP to a
+# loopback host (localhost or an SSH tunnel). The workspace tokio entry already enables `full`.
+tokio = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+# The URL file's O_NOFOLLOW | O_NONBLOCK open and geteuid, for its owner check.
+rustix = { workspace = true }
+# Arrival records, gaps and NTP samples are JSON lines; beacon API and SSE event bodies are JSON.
+serde_json = { workspace = true }
+# SSZ of the genesis state and of blocks. Also used by the `test-support` fixtures.
+ethereum_ssz = { workspace = true }
+ssz_types = { workspace = true, optional = true }
+
+[dev-dependencies]
+testkit = { path = ".", features = ["test-support", "replay", "mock-el", "soak"] }
+tempfile = { workspace = true }
+# The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs
+# (`genesis_state`, `bid_for_state`). `testing` is dev-only (scripts/check-stf-testing.sh).
+state-transition = { workspace = true, features = ["testing"] }
+# `SecretKey::key_gen` and `sign` for that fixture. blst is already the workspace BLS library
+# (crypto-bls); this dev-dependency does not enable crypto-bls `test-vectors`.
+blst = { workspace = true }
+crypto-bls = { workspace = true, features = ["verify", "aggregate"] }
+consensus-types = { workspace = true }
+network-config = { workspace = true }
+ethereum_ssz = { workspace = true }
+tree_hash = { workspace = true }
+# `test-util` is not part of the workspace `full` feature set.
+tokio = { workspace = true, features = ["test-util"] }
+# Soak tests bind a Unix socket. `socket_tempdir` lives behind ipc's testkit
+# feature. On macOS the default temp directory is under `/var`, a symlink,
+# and `ipc::uds::bind` refuses that ancestor. This stays a dev-dependency so
+# the soak binaries do not link ipc's contract suite.
+ipc = { workspace = true, features = ["testkit"] }
+# Integration tests import these crates directly. The library dependency does not
+# put them on the test crate's extern prelude.
+bytes = { workspace = true }
+engine-api = { workspace = true }
+hex = { workspace = true }
+http-body-util = { workspace = true }
+hyper-util = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ignored = ["ethereum_ssz"]

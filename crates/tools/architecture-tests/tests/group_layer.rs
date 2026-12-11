@@ -21,6 +21,10 @@
 //! `ipc` is in `crates/bn`. It depends on `ethswarm-proto` in `bn` and on
 //! `consensus-types` and `network-config` in `common`. Its testkit dev-dependency
 //! is itself.
+//! `testkit` is in `crates/tools`. It depends on `consensus-types`, `network-config`,
+//! and `crypto-bls` in `common`, and on `p2p-wire`, `engine-api`, `ipc`,
+//! `ethswarm-proto`, and `state-transition` in `bn`. It dev-depends on itself and
+//! on `ipc` for `socket_tempdir`.
 
 use std::path::PathBuf;
 
@@ -376,6 +380,52 @@ fn ipc_depends_on_bn_and_common_and_not_on_vc() {
     assert!(
         mine.iter().any(|dep| dep.to == "ipc" && dep.kind == DepKind::Dev),
         "ipc must dev-depend on itself for the testkit feature: {mine:?}"
+    );
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn testkit_is_tools_and_depends_on_bn_and_common() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let node = packages.iter().find(|pkg| pkg["name"] == "testkit");
+    assert!(node.is_some(), "testkit must be a workspace package");
+    let manifest = node.unwrap()["manifest_path"].as_str().expect("manifest_path");
+    let rel =
+        manifest.strip_prefix(root.to_str().unwrap_or("")).unwrap_or(manifest).replace('\\', "/");
+    assert!(
+        rel.contains("crates/tools/testkit/Cargo.toml"),
+        "testkit must live in crates/tools, got {manifest}"
+    );
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "testkit").collect();
+    for (to, group) in [
+        ("consensus-types", Group::Common),
+        ("network-config", Group::Common),
+        ("crypto-bls", Group::Common),
+        ("p2p-wire", Group::Bn),
+        ("engine-api", Group::Bn),
+        ("ipc", Group::Bn),
+        ("ethswarm-proto", Group::Bn),
+        ("state-transition", Group::Bn),
+    ] {
+        assert!(
+            mine.iter().any(|dep| {
+                dep.to == to && dep.to_group == group && dep.kind == DepKind::Normal
+            }),
+            "testkit must depend on {to}: {mine:?}"
+        );
+    }
+    assert!(
+        mine.iter().any(|dep| dep.to == "testkit" && dep.kind == DepKind::Dev),
+        "testkit must dev-depend on itself: {mine:?}"
+    );
+    assert!(
+        mine.iter().any(|dep| dep.to == "state-transition" && dep.kind == DepKind::Dev),
+        "testkit must dev-depend on state-transition for the testing feature: {mine:?}"
     );
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
     let violations = group_layer_violations(&deps);
