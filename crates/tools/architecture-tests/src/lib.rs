@@ -520,6 +520,12 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-chain",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-chain", "consensus chain service"),
     ),
+    // Read-only store service. Edges to ethswarm-proto, ipc, store-schema, and
+    // svc-runtime in bn.
+    (
+        "cl-store",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-store", "read-only store service"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -2220,6 +2226,85 @@ mod unit_tests {
         assert!(
             fixture.contains("#![allow(unsafe_code)]"),
             "tests/finalized_index.rs must allow unsafe_code for the test-only table drop"
+        );
+    }
+
+    #[test]
+    fn cl_store_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("cl-store").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "cl-store must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn cl_store_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains("cl-store = { path = \"crates/bn/cl-store\", version = \"0.9.0\" }"),
+            "workspace dependency must pin cl-store at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/cl-store\""),
+            "workspace members must include crates/bn/cl-store"
+        );
+    }
+
+    #[test]
+    fn cl_store_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/cl-store/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "cl-store must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "cl-store must opt in to workspace lints");
+        for dep in [
+            "ethswarm-proto = { workspace = true }",
+            "ipc = { workspace = true }",
+            "libmdbx = { workspace = true }",
+            "prometheus-client = { workspace = true }",
+            "serde = { workspace = true }",
+            "store-schema = { workspace = true }",
+            "svc-runtime = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "tokio = { workspace = true }",
+            "tokio-stream = { workspace = true }",
+            "tonic = { workspace = true }",
+            "prost = { workspace = true }",
+            "tracing = { workspace = true }",
+            "cl-chain = { workspace = true }",
+            "ipc = { workspace = true, features = [\"testkit\"] }",
+            "network-config = { workspace = true }",
+            "store-schema = { workspace = true, features = [\"test-hooks\"] }",
+            "mdbx-sys = { workspace = true }",
+            "tempfile = { workspace = true }",
+            "tokio = { workspace = true, features = [\"test-util\"] }",
+            "tokio-stream = { workspace = true, features = [\"net\"] }",
+            "alloy-primitives = { workspace = true }",
+            "consensus-types = { workspace = true }",
+            "ethereum_ssz = { workspace = true }",
+            "ssz_types = { workspace = true }",
+            "tree_hash = { workspace = true }",
+        ] {
+            assert!(text.contains(dep), "cl-store must use the workspace {dep}");
+        }
+        assert!(
+            !text.contains("default-features = false"),
+            "a workspace dependency cannot turn default features off"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "cl-store must not use a relative path to another crate"
         );
     }
 

@@ -36,6 +36,17 @@ def test_ci_builds_mdbx_chk_then_checks_envs() -> None:
     assert all("CARGO_NET_OFFLINE" not in line for line in run_lines)
 
 
+def test_ci_runs_the_reader_list_with_mdbx_chk() -> None:
+    text = CI.read_text(encoding="utf-8")
+    assert "MDBX_CHK: ${{ github.workspace }}/target/mdbx-chk/mdbx_chk" in text
+    assert (
+        "cargo test -p cl-store --lib --locked -- "
+        "--exact reader::tests::registered_in_reader_list --nocapture 2>&1 | "
+        "tee target/reader-list.log"
+    ) in text
+    assert 'grep -F "the reader table lists cl-store\'s pid" target/reader-list.log' in text
+
+
 def test_scripts_use_the_grouped_fill_example_and_linux_lrt() -> None:
     envs = SCRIPT.read_text(encoding="utf-8")
     build = BUILD.read_text(encoding="utf-8")

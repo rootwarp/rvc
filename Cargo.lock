@@ -1116,6 +1116,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-store"
+version = "0.9.0"
+dependencies = [
+ "alloy-primitives",
+ "cl-chain",
+ "consensus-types",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "ipc",
+ "libmdbx",
+ "mdbx-sys",
+ "network-config",
+ "prometheus-client",
+ "prost",
+ "serde",
+ "ssz_types",
+ "store-schema",
+ "svc-runtime",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tree_hash",
+]
+
+[[package]]
 name = "cl-sync"
 version = "0.9.0"
 dependencies = [

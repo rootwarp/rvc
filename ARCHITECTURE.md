@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 56 crates (3 binaries + 53 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 57 crates (3 binaries + 54 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -18,6 +18,7 @@ graph TD
     CL_CHAIN_COLUMNS["cl-chain-columns<br/><i>MDBX column store</i>"]
     CL_DISCV5["cl-discv5<br/><i>discv5 peer discovery</i>"]
     CL_ENGINE["cl-engine<br/><i>Engine API transport</i>"]
+    CL_STORE["cl-store<br/><i>read-only store service</i>"]
     CL_SYNC["cl-sync<br/><i>checkpoint sync</i>"]
     CL_VERIFY["cl-verify<br/><i>BLS and KZG verification</i>"]
     CL_VERIFY_CACHE["cl-verify-cache<br/><i>finalized pubkey cache</i>"]
@@ -94,6 +95,10 @@ graph TD
     CL_DISCV5 --> SVC_RUNTIME
     CL_ENGINE --> ETHSWARM_PROTO
     CL_ENGINE --> IPC
+    CL_STORE --> ETHSWARM_PROTO
+    CL_STORE --> IPC
+    CL_STORE --> STORE_SCHEMA
+    CL_STORE --> SVC_RUNTIME
     CL_SYNC --> CONSENSUS_TYPES
     CL_SYNC --> ETHSWARM_PROTO
     CL_SYNC --> IPC
@@ -245,6 +250,7 @@ graph TD
     style CL_CHAIN_COLUMNS fill:#51cf66,color:#fff
     style CL_DISCV5 fill:#51cf66,color:#fff
     style CL_ENGINE fill:#51cf66,color:#fff
+    style CL_STORE fill:#51cf66,color:#fff
     style CL_SYNC fill:#51cf66,color:#fff
     style CL_VERIFY fill:#51cf66,color:#fff
     style CL_VERIFY_CACHE fill:#51cf66,color:#fff

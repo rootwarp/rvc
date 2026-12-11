@@ -1,0 +1,70 @@
+[package]
+name = "cl-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cl-store: the ethswarm.store.v1 service, the read side of the store env (MDBX opened read-only)."
+
+[lints]
+workspace = true
+
+[features]
+# Seam for other crates' tests only: `Reader::over`, a reader of an env this process already
+# has open (cl-p2p's tests/byrange_serve.rs serves cl-store and cl-chain over one env). Only
+# dev-dependencies enable it, so a normal build of the service leaves it off.
+test-hooks = []
+
+[dependencies]
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+# MPL-2.0, unmodified; the version store-schema pins. Read transactions and their errors.
+libmdbx = { workspace = true }
+# The follower's gauges and the reopen counter, as svc-runtime's /metrics serves them. The
+# version svc-runtime and cl-verify use; already in Cargo.lock.
+prometheus-client = { workspace = true }
+# The `[store]` table (`settings`). The workspace serde entry already enables `derive`.
+serde = { workspace = true }
+# The env's options, tables, keys and stamp; opened only through `env::open_reader`.
+store-schema = { workspace = true }
+# The `[store]` table through the service config (`Config::section`).
+svc-runtime = { workspace = true }
+thiserror = { workspace = true }
+# `spawn_blocking` for every MDBX read, the channel of a streamed walk, and the follower's
+# task: its backoff sleeps and its select on the stop. The workspace tokio entry already
+# enables `full`, including `rt`, `sync`, `time`, and `macros`.
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The follower's tests subscribe to cl-chain's own EventsService (its `events` source) over a
+# Unix socket. A workspace crate: it adds no crate to Cargo.lock.
+cl-chain = { workspace = true }
+ipc = { workspace = true, features = ["testkit"] }
+network-config = { workspace = true }
+# test-hooks: tests stand in for cl-chain (`env::test_writer`, `txn::seed_unstamped`) and read
+# through the writer's own env (`WriterEnv::raw_env`): one process cannot open an env twice.
+store-schema = { workspace = true, features = ["test-hooks"] }
+# Same crate libmdbx links; `cannot_write` tries writes straight through the C API.
+mdbx-sys = { workspace = true }
+tempfile = { workspace = true }
+# test-util: a stalled GetBlocksByHead stream's tests run on a paused clock.
+# The workspace tokio entry already enables `full`. `test-util` is not in that set.
+tokio = { workspace = true, features = ["test-util"] }
+# cl-chain's EventsService served on a Unix socket (tonic's incoming stream).
+tokio-stream = { workspace = true, features = ["net"] }
+# Real blocks from store-schema's tests/common, built and encoded in code (no spec vectors).
+alloy-primitives = { workspace = true }
+consensus-types = { workspace = true }
+ethereum_ssz = { workspace = true }
+ssz_types = { workspace = true }
+tree_hash = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+# reader tests and the included store-schema block helper call ssz::Encode.
+ignored = ["ethereum_ssz"]

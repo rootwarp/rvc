@@ -293,6 +293,11 @@ jobs:
       - name: store-env commits go through the stamp
         run: bash scripts/tests/check-stamped-commits.test.sh && bash scripts/check-stamped-commits.sh
 
+      # cl-store opens the env read-only. The bash test uses fixture trees.
+      # The script then scans crates/bn/cl-store.
+      - name: cl-store never opens the store env for write
+        run: bash scripts/tests/check-store-readonly.test.sh && bash scripts/check-store-readonly.sh
+
       # mdbx_chk is built from the libmdbx sources mdbx-sys 12.13.2 vendors.
       # Do not set CARGO_NET_OFFLINE. cargo metadata --locked reads the lockfile.
       - name: Build mdbx_chk from the pinned libmdbx sources
@@ -302,6 +307,16 @@ jobs:
       # The script then fills its own env and checks it. Do not set CARGO_NET_OFFLINE.
       - name: mdbx_chk on written store envs
         run: bash scripts/tests/mdbx-chk-envs.test.sh && bash scripts/mdbx-chk-envs.sh
+
+      # The test returns early unless MDBX_CHK is set. mdbx_stat is built beside
+      # mdbx_chk. The step fails unless the reader table lists cl-store's pid.
+      - name: While cl-store holds a read txn, mdbx_stat lists its pid
+        env:
+          MDBX_CHK: ${{ github.workspace }}/target/mdbx-chk/mdbx_chk
+        run: |
+          set -o pipefail
+          cargo test -p cl-store --lib --locked -- --exact reader::tests::registered_in_reader_list --nocapture 2>&1 | tee target/reader-list.log
+          grep -F "the reader table lists cl-store's pid" target/reader-list.log
 
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
@@ -752,6 +767,8 @@ jobs:
           shellcheck scripts/tests/check-stamped-commits.test.sh
           shellcheck scripts/build-mdbx-chk.sh scripts/mdbx-chk-envs.sh
           shellcheck scripts/tests/mdbx-chk-envs.test.sh
+          shellcheck scripts/check-store-readonly.sh
+          shellcheck scripts/tests/check-store-readonly.test.sh
           shellcheck scripts/check-setup-pin.sh
           shellcheck scripts/tests/check-setup-pin.test.sh
           shellcheck scripts/check-test-backends.sh
