@@ -46,6 +46,9 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use beacon_api_types::{
+    BlockEvent, ChainReorgEvent, FinalizedCheckpointEvent, HeadEvent, Hex32, Quoted,
+};
 use ethswarm_proto::chain as pb;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderValue, StatusCode, Uri};
@@ -55,7 +58,7 @@ use network_config::{ForkName, ForkSchedule};
 use pb::events_service_client::EventsServiceClient;
 use pb::EventKind;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tonic::transport::Channel;
 
@@ -238,11 +241,14 @@ pub fn render(body: &pb::SubscribeResponseBody, forks: &Forks) -> Result<Option<
     let data = &body.data_json;
     let events = match EventKind::try_from(body.kind) {
         Ok(EventKind::Head) => heads(data, forks)?,
-        Ok(EventKind::Block) => vec![again::<BlockData>(Topic::Block, data)?],
+        Ok(EventKind::Block) => vec![again::<BlockEvent>(Topic::Block, data)?],
         Ok(EventKind::FinalizedCheckpoint) => {
-            vec![again::<FinalizedData>(Topic::FinalizedCheckpoint, data)?]
+            vec![again::<FinalizedCheckpointEvent>(
+                Topic::FinalizedCheckpoint,
+                data,
+            )?]
         }
-        Ok(EventKind::ChainReorg) => vec![again::<ReorgData>(Topic::ChainReorg, data)?],
+        Ok(EventKind::ChainReorg) => vec![again::<ChainReorgEvent>(Topic::ChainReorg, data)?],
         _ => return Ok(None),
     };
     Ok(Some(Rendered { events }))
@@ -269,83 +275,28 @@ fn sse(topic: Topic, data: &impl Serialize) -> Bytes {
 
 /// `head`, then `head_v2` if the head's slot has a fork.
 fn heads(data: &[u8], forks: &Forks) -> Result<Vec<(Topic, Bytes)>, String> {
-    let h: HeadData = parse(Topic::Head, data)?;
-    let v1 = HeadV1 {
-        slot: h.slot,
-        block: &h.block,
-        state: &h.state,
-        epoch_transition: h.epoch_transition,
-        previous_duty_dependent_root: &h.previous_duty_dependent_root,
-        current_duty_dependent_root: &h.current_duty_dependent_root,
-        execution_optimistic: h.execution_optimistic,
-    };
-    let mut events = vec![(Topic::Head, sse(Topic::Head, &v1))];
-    let Some(fork) = forks.at_slot(h.slot.0) else {
-        tracing::debug!(slot = h.slot.0, "a head before Fulu: no head_v2");
+    let frame: HeadFrame = parse(Topic::Head, data)?;
+    let mut events = vec![(Topic::Head, sse(Topic::Head, &frame.head))];
+    let slot = frame.head.slot.get();
+    let Some(fork) = forks.at_slot(slot) else {
+        tracing::debug!(slot, "a head before Fulu: no head_v2");
         return Ok(events);
     };
     let v2 = HeadV2 {
         version: fork.as_str(),
         data: HeadV2Data {
-            slot: h.slot,
-            block: &h.block,
-            state: &h.state,
-            payload_status: h.payload_status,
-            epoch_transition: h.epoch_transition,
-            current_epoch_dependent_root: &h.previous_duty_dependent_root,
-            next_epoch_dependent_root: &h.current_duty_dependent_root,
-            execution_optimistic: h.execution_optimistic,
+            slot: frame.head.slot,
+            block: &frame.head.block,
+            state: &frame.head.state,
+            payload_status: frame.payload_status,
+            epoch_transition: frame.head.epoch_transition,
+            current_epoch_dependent_root: &frame.head.previous_duty_dependent_root,
+            next_epoch_dependent_root: &frame.head.current_duty_dependent_root,
+            execution_optimistic: frame.head.execution_optimistic,
         },
     };
     events.push((Topic::HeadV2, sse(Topic::HeadV2, &v2)));
     Ok(events)
-}
-
-/// A `uint64` as the beacon APIs write it: a quoted decimal.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(try_from = "String")]
-struct Quoted(u64);
-
-impl TryFrom<String> for Quoted {
-    type Error = String;
-
-    fn try_from(s: String) -> Result<Self, String> {
-        // Digits only: `u64::from_str` would also take a leading `+`.
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("{s:?} is not a quoted decimal"));
-        }
-        s.parse().map(Self).map_err(|e| format!("{s:?}: {e}"))
-    }
-}
-
-impl Serialize for Quoted {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
-    }
-}
-
-/// A root or a hash: `0x` and 64 hex digits, kept in lowercase.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(try_from = "String")]
-struct Hex32(String);
-
-impl TryFrom<String> for Hex32 {
-    type Error = String;
-
-    fn try_from(s: String) -> Result<Self, String> {
-        match s.strip_prefix("0x") {
-            Some(hex) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                Ok(Self(s.to_ascii_lowercase()))
-            }
-            _ => Err(format!("{s:?} is not 0x and 32 bytes of hex")),
-        }
-    }
-}
-
-impl Serialize for Hex32 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
 }
 
 /// The fork-choice head node's payload status (`head_v2`).
@@ -357,29 +308,12 @@ enum PayloadStatus {
     Pending,
 }
 
-/// HEAD's `data_json`: the `head` fields and the head node's `payload_status`.
+/// HEAD's `data_json`: the shared `head` event plus the head node's `payload_status`.
 #[derive(Deserialize)]
-struct HeadData {
-    slot: Quoted,
-    block: Hex32,
-    state: Hex32,
-    epoch_transition: bool,
-    previous_duty_dependent_root: Hex32,
-    current_duty_dependent_root: Hex32,
-    execution_optimistic: bool,
+struct HeadFrame {
+    #[serde(flatten)]
+    head: HeadEvent,
     payload_status: PayloadStatus,
-}
-
-/// `head`.
-#[derive(Serialize)]
-struct HeadV1<'a> {
-    slot: Quoted,
-    block: &'a Hex32,
-    state: &'a Hex32,
-    epoch_transition: bool,
-    previous_duty_dependent_root: &'a Hex32,
-    current_duty_dependent_root: &'a Hex32,
-    execution_optimistic: bool,
 }
 
 /// `head_v2`.
@@ -398,40 +332,6 @@ struct HeadV2Data<'a> {
     epoch_transition: bool,
     current_epoch_dependent_root: &'a Hex32,
     next_epoch_dependent_root: &'a Hex32,
-    execution_optimistic: bool,
-}
-
-/// `block`; the bid's fields from Gloas.
-#[derive(Serialize, Deserialize)]
-struct BlockData {
-    slot: Quoted,
-    block: Hex32,
-    execution_optimistic: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    builder_index: Option<Quoted>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    block_hash: Option<Hex32>,
-}
-
-/// `finalized_checkpoint`.
-#[derive(Serialize, Deserialize)]
-struct FinalizedData {
-    block: Hex32,
-    state: Hex32,
-    epoch: Quoted,
-    execution_optimistic: bool,
-}
-
-/// `chain_reorg`.
-#[derive(Serialize, Deserialize)]
-struct ReorgData {
-    slot: Quoted,
-    depth: Quoted,
-    old_head_block: Hex32,
-    new_head_block: Hex32,
-    old_head_state: Hex32,
-    new_head_state: Hex32,
-    epoch: Quoted,
     execution_optimistic: bool,
 }
 
@@ -634,8 +534,6 @@ mod tests {
         self, event, FakeEvents, RunningChain, SseClient, SseEvent, SseParser, WITHIN,
     };
 
-    const FIXTURE: &str = include_str!("../tests/fixtures/beacon-apis-01e99a6-eventstream.json");
-
     /// Sepolia: 32 slots per epoch, Fulu at epoch 272640, Gloas at 353024.
     const SLOTS: u64 = 32;
     const FULU_EPOCH: u64 = 272_640;
@@ -761,10 +659,10 @@ mod tests {
     }
 
     fn spec() -> Value {
-        let spec: Value = serde_json::from_str(FIXTURE).unwrap();
+        let spec: Value = serde_json::from_str(beacon_api_types::EVENTSTREAM_FIXTURE).unwrap();
         assert_eq!(
             spec["source"]["commit"],
-            "01e99a6530b22941f619bde525cbf8bb61991d42"
+            beacon_api_types::BEACON_APIS_COMMIT
         );
         spec
     }

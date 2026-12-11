@@ -409,6 +409,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
             "pinned network configs",
         ),
     ),
+    // Beacon API JSON shared by the validator client and the beacon node.
+    (
+        "beacon-api-types",
+        class(Layer::Base, Group::Common, Product::Shared, "beacon-api-types", "Beacon API JSON"),
+    ),
     // Dev-only PKI/mTLS harness; already zero-out-edge pinned. Lives in crates/vc.
     ("rvc-test-support", vc(Layer::Meta, "test-support", "PKI + mTLS harness")),
     // Integration-only spec vectors + KAT codegen; zero workspace out-edges.
@@ -2363,6 +2368,7 @@ mod unit_tests {
         assert!(lints, "cl-api must opt in to workspace lints");
         for dep in [
             "axum = { workspace = true }",
+            "beacon-api-types = { workspace = true }",
             "ethswarm-proto = { workspace = true }",
             "form_urlencoded = { workspace = true }",
             "futures-util = { workspace = true }",

@@ -45,8 +45,8 @@ pub use mock::{
 pub use revocation_commit::ContentionHook;
 pub use revocation_commit::{RevocationCommit, RevocationCommitGuard};
 pub use sse::{
-    parse_sse_event, BlockEvent, ChainReorgEvent, FinalizedCheckpointEvent, HeadEvent, SseConfig,
-    SseConnectionState, SseError, SseEvent, DEFAULT_SSE_TOPICS,
+    parse_sse_event, BlockEvent, ChainReorgEvent, FinalizedCheckpointEvent, HeadEvent, Hex32,
+    Quoted, SseConfig, SseConnectionState, SseError, SseEvent, DEFAULT_SSE_TOPICS,
 };
 pub use submit::{
     AttestationSubmitter, PropagationOutcome, PropagationResult, Propagator, PropagatorError,

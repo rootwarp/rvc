@@ -19,6 +19,7 @@ default = []
 test-utils = []
 
 [dependencies]
+beacon-api-types = { workspace = true }
 bytes = { workspace = true }
 observability = { workspace = true }
 eth-types = { workspace = true }

@@ -12,8 +12,8 @@ use axum::extract::{RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use beacon_api_types::{DataResponse, NodeVersionData, Quoted, SyncingData};
 use http::StatusCode;
-use serde_json::json;
 
 use crate::node_state::Health;
 use crate::server::{json_response, ApiError, ApiState, JsonOnly};
@@ -74,21 +74,28 @@ fn syncing_status(query: Option<&str>) -> Result<Option<StatusCode>, ApiError> {
 
 async fn syncing(_: JsonOnly, State(state): State<ApiState>) -> Response {
     let s = state.node.syncing();
-    let data = json!({
-        "head_slot": s.head_slot.to_string(),
-        "sync_distance": s.sync_distance.to_string(),
-        "is_syncing": s.is_syncing,
-        "is_optimistic": s.is_optimistic,
-        "el_offline": s.el_offline,
-    });
-    json_response(StatusCode::OK, &json!({ "data": data }))
+    let body = DataResponse {
+        data: SyncingData {
+            head_slot: Quoted(s.head_slot),
+            sync_distance: Quoted(s.sync_distance),
+            is_syncing: s.is_syncing,
+            is_optimistic: s.is_optimistic,
+            el_offline: s.el_offline,
+        },
+    };
+    // Quoted, bools, and a string: this value is JSON.
+    let value = serde_json::to_value(&body).expect("syncing data is JSON");
+    json_response(StatusCode::OK, &value)
 }
 
 async fn version(_: JsonOnly) -> Response {
-    json_response(
-        StatusCode::OK,
-        &json!({ "data": { "version": version_string() } }),
-    )
+    let body = DataResponse {
+        data: NodeVersionData {
+            version: version_string(),
+        },
+    };
+    let value = serde_json::to_value(&body).expect("version data is JSON");
+    json_response(StatusCode::OK, &value)
 }
 
 #[cfg(test)]

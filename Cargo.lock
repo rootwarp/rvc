@@ -680,6 +680,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "beacon"
 version = "0.9.0"
 dependencies = [
+ "beacon-api-types",
  "bytes",
  "ethereum_serde_utils",
  "hex",
@@ -702,6 +703,14 @@ dependencies = [
  "tree_hash",
  "url",
  "wiremock",
+]
+
+[[package]]
+name = "beacon-api-types"
+version = "0.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -997,6 +1006,7 @@ name = "cl-api"
 version = "0.9.0"
 dependencies = [
  "axum",
+ "beacon-api-types",
  "cl-chain",
  "consensus-types",
  "ethswarm-proto",
@@ -5101,6 +5111,7 @@ version = "0.9.0"
 dependencies = [
  "async-trait",
  "beacon",
+ "beacon-api-types",
  "futures",
  "hex",
  "reqwest 0.12.28",

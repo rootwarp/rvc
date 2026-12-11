@@ -43,7 +43,7 @@ impl BnSyncStatus {
 pub struct BnSyncDetail {
     pub status: BnSyncStatus,
     pub sync_distance: Option<u64>,
-    /// Latest head slot reported by `/eth/v1/node/syncing`, when parseable.
+    /// Latest head slot reported by `/eth/v1/node/syncing`.
     pub head_slot: Option<u64>,
     pub is_optimistic: bool,
     pub el_offline: bool,
@@ -61,8 +61,7 @@ impl BnSyncDetail {
         }
     }
 
-    /// The detail of one `/eth/v1/node/syncing` answer. A field that does not
-    /// parse is `None`.
+    /// The detail of one `/eth/v1/node/syncing` answer.
     pub(crate) fn from_syncing(data: &SyncingData) -> Self {
         let status = if data.is_syncing || data.is_optimistic {
             BnSyncStatus::Syncing
@@ -73,8 +72,8 @@ impl BnSyncDetail {
         };
         Self {
             status,
-            sync_distance: data.sync_distance.parse::<u64>().ok(),
-            head_slot: data.head_slot.parse::<u64>().ok(),
+            sync_distance: Some(data.sync_distance.get()),
+            head_slot: Some(data.head_slot.get()),
             is_optimistic: data.is_optimistic,
             el_offline: data.el_offline,
         }

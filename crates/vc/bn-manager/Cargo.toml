@@ -20,6 +20,7 @@ test-utils = []
 
 [dependencies]
 beacon = { workspace = true }
+beacon-api-types = { workspace = true }
 observability = { workspace = true }
 eth-types = { workspace = true }
 metrics = { workspace = true }

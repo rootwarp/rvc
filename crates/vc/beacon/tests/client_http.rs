@@ -4885,8 +4885,8 @@ async fn test_get_node_syncing_synced() {
     let client = BeaconClient::new(config).unwrap();
 
     let result = client.get_node_syncing().await.unwrap();
-    assert_eq!(result.data.head_slot, "1000");
-    assert_eq!(result.data.sync_distance, "0");
+    assert_eq!(result.data.head_slot.get(), 1000);
+    assert_eq!(result.data.sync_distance.get(), 0);
     assert!(!result.data.is_syncing);
     assert!(!result.data.is_optimistic);
     assert!(!result.data.el_offline);
@@ -4909,8 +4909,8 @@ async fn test_get_node_syncing_still_syncing() {
     let client = BeaconClient::new(config).unwrap();
 
     let result = client.get_node_syncing().await.unwrap();
-    assert_eq!(result.data.head_slot, "500");
-    assert_eq!(result.data.sync_distance, "500");
+    assert_eq!(result.data.head_slot.get(), 500);
+    assert_eq!(result.data.sync_distance.get(), 500);
     assert!(result.data.is_syncing);
 }
 

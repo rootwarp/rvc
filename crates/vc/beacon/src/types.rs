@@ -124,11 +124,7 @@ pub struct AttesterDuty {
     pub slot: String,
 }
 
-/// Wrapper for beacon API data responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DataResponse<T> {
-    pub data: T,
-}
+pub use beacon_api_types::{DataResponse, NodeVersionData, SyncingData};
 
 /// Wrapper for beacon API data responses with dependent root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,24 +1079,8 @@ pub struct ValidatorLiveness {
 /// Response type for the validator liveness endpoint.
 pub type ValidatorLivenessResponse = DataResponse<Vec<ValidatorLiveness>>;
 
-/// Sync status data from the beacon node's `/eth/v1/node/syncing` endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncingData {
-    pub head_slot: String,
-    pub sync_distance: String,
-    pub is_syncing: bool,
-    pub is_optimistic: bool,
-    pub el_offline: bool,
-}
-
 /// Response type for the node syncing endpoint.
 pub type SyncingResponse = DataResponse<SyncingData>;
-
-/// Node version data from the beacon node's `/eth/v1/node/version` endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct NodeVersionData {
-    pub version: String,
-}
 
 /// Response type for the node version v1 endpoint.
 pub type NodeVersionResponse = DataResponse<NodeVersionData>;
@@ -2551,8 +2531,8 @@ mod tests {
         }"#;
 
         let data: SyncingData = serde_json::from_str(json).unwrap();
-        assert_eq!(data.head_slot, "1000");
-        assert_eq!(data.sync_distance, "0");
+        assert_eq!(data.head_slot.get(), 1000);
+        assert_eq!(data.sync_distance.get(), 0);
         assert!(!data.is_syncing);
         assert!(!data.is_optimistic);
         assert!(!data.el_offline);
@@ -2571,7 +2551,7 @@ mod tests {
         let data: SyncingData = serde_json::from_str(json).unwrap();
         assert!(data.is_syncing);
         assert!(data.is_optimistic);
-        assert_eq!(data.sync_distance, "500");
+        assert_eq!(data.sync_distance.get(), 500);
     }
 
     #[test]
@@ -2587,7 +2567,7 @@ mod tests {
         }"#;
 
         let response: SyncingResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.data.head_slot, "1000");
+        assert_eq!(response.data.head_slot.get(), 1000);
         assert!(!response.data.is_syncing);
     }
 

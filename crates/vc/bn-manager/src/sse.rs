@@ -22,55 +22,15 @@ fn note_sse_callback_drop() {
     txs.retain(|tx| tx.send(()).is_ok());
 }
 
-use serde::Deserialize;
-
 mod frame;
 
 use frame::{SseFramer, SseMessage};
 
 use crate::admission::LinkWatch;
 
-/// Data from a `head` SSE event.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct HeadEvent {
-    pub slot: String,
-    pub block: String,
-    pub state: String,
-    pub epoch_transition: bool,
-    pub previous_duty_dependent_root: String,
-    pub current_duty_dependent_root: String,
-    pub execution_optimistic: bool,
-}
-
-/// Data from a `block` SSE event.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct BlockEvent {
-    pub slot: String,
-    pub block: String,
-    pub execution_optimistic: bool,
-}
-
-/// Data from a `chain_reorg` SSE event.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ChainReorgEvent {
-    pub slot: String,
-    pub depth: String,
-    pub old_head_block: String,
-    pub new_head_block: String,
-    pub old_head_state: String,
-    pub new_head_state: String,
-    pub epoch: String,
-    pub execution_optimistic: bool,
-}
-
-/// Data from a `finalized_checkpoint` SSE event.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FinalizedCheckpointEvent {
-    pub block: String,
-    pub state: String,
-    pub epoch: String,
-    pub execution_optimistic: bool,
-}
+pub use beacon_api_types::{
+    BlockEvent, ChainReorgEvent, FinalizedCheckpointEvent, HeadEvent, Hex32, Quoted,
+};
 
 /// Parsed SSE event from the beacon node event stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,8 +170,7 @@ struct Progress {
 }
 
 impl Progress {
-    fn note(&mut self, slot: &str) {
-        let Ok(slot) = slot.parse::<u64>() else { return };
+    fn note(&mut self, slot: u64) {
         if self.last_slot.is_none_or(|last| slot > last) {
             self.last_slot = Some(slot);
             self.new_slots = self.new_slots.saturating_add(1);
@@ -250,12 +209,14 @@ fn forward_sse_message(
     match parse_sse_event(&msg.event, &msg.data) {
         Ok(sse_event) => {
             let slot = match &sse_event {
-                SseEvent::Head(h) => h.slot.as_str(),
-                SseEvent::Block(b) => b.slot.as_str(),
-                SseEvent::ChainReorg(r) => r.slot.as_str(),
-                SseEvent::FinalizedCheckpoint(_) => "",
+                SseEvent::Head(h) => Some(h.slot.get()),
+                SseEvent::Block(b) => Some(b.slot.get()),
+                SseEvent::ChainReorg(r) => Some(r.slot.get()),
+                SseEvent::FinalizedCheckpoint(_) => None,
             };
-            progress.note(slot);
+            if let Some(slot) = slot {
+                progress.note(slot);
+            }
             // One new slot for each connection is not a recovery.
             if *consecutive_failures > 0 && progress.new_slots > 1 {
                 debug!(
@@ -793,28 +754,35 @@ async fn subscribe_events_admitted_inner<F>(
 mod tests {
     use super::*;
 
+    /// `0x` and 64 hex digits of `byte`.
+    fn fill(byte: u8) -> String {
+        format!("0x{}", format!("{byte:02x}").repeat(32))
+    }
+
+    fn hx(byte: u8) -> Hex32 {
+        Hex32::try_from(fill(byte)).expect("32 bytes of hex")
+    }
+
     // -- parse_sse_event: Head --
 
     #[test]
     fn test_parse_head_event() {
-        let data = r#"{
-            "slot": "1234",
-            "block": "0xabcdef",
-            "state": "0x123456",
-            "epoch_transition": false,
-            "previous_duty_dependent_root": "0xaaa",
-            "current_duty_dependent_root": "0xbbb",
-            "execution_optimistic": false
-        }"#;
-        let event = parse_sse_event("head", data).unwrap();
+        let data = format!(
+            r#"{{"slot":"1234","block":"{}","state":"{}","epoch_transition":false,"previous_duty_dependent_root":"{}","current_duty_dependent_root":"{}","execution_optimistic":false}}"#,
+            fill(0xab),
+            fill(0x12),
+            fill(0xaa),
+            fill(0xbb),
+        );
+        let event = parse_sse_event("head", &data).unwrap();
         match event {
             SseEvent::Head(h) => {
-                assert_eq!(h.slot, "1234");
-                assert_eq!(h.block, "0xabcdef");
-                assert_eq!(h.state, "0x123456");
+                assert_eq!(h.slot.get(), 1234);
+                assert_eq!(h.block.as_str(), fill(0xab));
+                assert_eq!(h.state.as_str(), fill(0x12));
                 assert!(!h.epoch_transition);
-                assert_eq!(h.previous_duty_dependent_root, "0xaaa");
-                assert_eq!(h.current_duty_dependent_root, "0xbbb");
+                assert_eq!(h.previous_duty_dependent_root.as_str(), fill(0xaa));
+                assert_eq!(h.current_duty_dependent_root.as_str(), fill(0xbb));
                 assert!(!h.execution_optimistic);
             }
             _ => panic!("expected Head event"),
@@ -823,16 +791,14 @@ mod tests {
 
     #[test]
     fn test_parse_head_event_epoch_transition() {
-        let data = r#"{
-            "slot": "31",
-            "block": "0xabc",
-            "state": "0xdef",
-            "epoch_transition": true,
-            "previous_duty_dependent_root": "0x111",
-            "current_duty_dependent_root": "0x222",
-            "execution_optimistic": true
-        }"#;
-        let event = parse_sse_event("head", data).unwrap();
+        let data = format!(
+            r#"{{"slot":"31","block":"{}","state":"{}","epoch_transition":true,"previous_duty_dependent_root":"{}","current_duty_dependent_root":"{}","execution_optimistic":true}}"#,
+            fill(0xab),
+            fill(0xde),
+            fill(0x11),
+            fill(0x22),
+        );
+        let event = parse_sse_event("head", &data).unwrap();
         match event {
             SseEvent::Head(h) => {
                 assert!(h.epoch_transition);
@@ -846,16 +812,15 @@ mod tests {
 
     #[test]
     fn test_parse_block_event() {
-        let data = r#"{
-            "slot": "5678",
-            "block": "0xdeadbeef",
-            "execution_optimistic": false
-        }"#;
-        let event = parse_sse_event("block", data).unwrap();
+        let data =
+            format!(r#"{{"slot":"5678","block":"{}","execution_optimistic":false}}"#, fill(0xde),);
+        let event = parse_sse_event("block", &data).unwrap();
         match event {
             SseEvent::Block(b) => {
-                assert_eq!(b.slot, "5678");
-                assert_eq!(b.block, "0xdeadbeef");
+                assert_eq!(b.slot.get(), 5678);
+                assert_eq!(b.block.as_str(), fill(0xde));
+                assert!(b.builder_index.is_none());
+                assert!(b.block_hash.is_none());
                 assert!(!b.execution_optimistic);
             }
             _ => panic!("expected Block event"),
@@ -866,26 +831,23 @@ mod tests {
 
     #[test]
     fn test_parse_chain_reorg_event() {
-        let data = r#"{
-            "slot": "100",
-            "depth": "2",
-            "old_head_block": "0xold",
-            "new_head_block": "0xnew",
-            "old_head_state": "0xoldstate",
-            "new_head_state": "0xnewstate",
-            "epoch": "3",
-            "execution_optimistic": false
-        }"#;
-        let event = parse_sse_event("chain_reorg", data).unwrap();
+        let data = format!(
+            r#"{{"slot":"100","depth":"2","old_head_block":"{}","new_head_block":"{}","old_head_state":"{}","new_head_state":"{}","epoch":"3","execution_optimistic":false}}"#,
+            fill(1),
+            fill(2),
+            fill(3),
+            fill(4),
+        );
+        let event = parse_sse_event("chain_reorg", &data).unwrap();
         match event {
             SseEvent::ChainReorg(r) => {
-                assert_eq!(r.slot, "100");
-                assert_eq!(r.depth, "2");
-                assert_eq!(r.old_head_block, "0xold");
-                assert_eq!(r.new_head_block, "0xnew");
-                assert_eq!(r.old_head_state, "0xoldstate");
-                assert_eq!(r.new_head_state, "0xnewstate");
-                assert_eq!(r.epoch, "3");
+                assert_eq!(r.slot.get(), 100);
+                assert_eq!(r.depth.get(), 2);
+                assert_eq!(r.old_head_block.as_str(), fill(1));
+                assert_eq!(r.new_head_block.as_str(), fill(2));
+                assert_eq!(r.old_head_state.as_str(), fill(3));
+                assert_eq!(r.new_head_state.as_str(), fill(4));
+                assert_eq!(r.epoch.get(), 3);
                 assert!(!r.execution_optimistic);
             }
             _ => panic!("expected ChainReorg event"),
@@ -906,14 +868,14 @@ mod tests {
         match event {
             SseEvent::FinalizedCheckpoint(f) => {
                 assert_eq!(
-                    f.block,
+                    f.block.as_str(),
                     "0x9a2fefd2fdb57f74993c7780ea5b9030d2897b615b89f808011ca5aebed54eaf"
                 );
                 assert_eq!(
-                    f.state,
+                    f.state.as_str(),
                     "0x600e852a08c1200654ddf11025f1ceacb3c2e74bdd5c630cde0838b2591b69f9"
                 );
-                assert_eq!(f.epoch, "2");
+                assert_eq!(f.epoch.get(), 2);
                 assert!(!f.execution_optimistic);
             }
             _ => panic!("expected FinalizedCheckpoint event"),
@@ -984,12 +946,12 @@ mod tests {
     #[test]
     fn test_sse_event_debug() {
         let head = SseEvent::Head(HeadEvent {
-            slot: "0".to_string(),
-            block: "0x00".to_string(),
-            state: "0x00".to_string(),
+            slot: Quoted(0),
+            block: hx(0),
+            state: hx(0),
             epoch_transition: false,
-            previous_duty_dependent_root: "0x00".to_string(),
-            current_duty_dependent_root: "0x00".to_string(),
+            previous_duty_dependent_root: hx(0),
+            current_duty_dependent_root: hx(1),
             execution_optimistic: false,
         });
         let debug = format!("{:?}", head);
@@ -999,9 +961,11 @@ mod tests {
     #[test]
     fn test_sse_event_clone() {
         let event = SseEvent::Block(BlockEvent {
-            slot: "1".to_string(),
-            block: "0xabc".to_string(),
+            slot: Quoted(1),
+            block: hx(0xab),
             execution_optimistic: false,
+            builder_index: None,
+            block_hash: None,
         });
         let cloned = event.clone();
         assert_eq!(event, cloned);
@@ -1131,9 +1095,9 @@ mod tests {
     async fn test_subscribe_events_receives_head_event() {
         use std::sync::{Arc, Mutex};
 
-        let sse_body = "event: head\ndata: {\"slot\":\"999\",\"block\":\"0xabc\",\"state\":\"0xdef\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0x111\",\"current_duty_dependent_root\":\"0x222\",\"execution_optimistic\":false}\n\n";
+        let sse_body = format!("event: head\ndata: {}\n\n", head_json("999"));
 
-        let (port, server_handle) = start_sse_server(sse_body).await;
+        let (port, server_handle) = start_sse_server(&sse_body).await;
 
         let events: Arc<Mutex<Vec<SseEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_clone = events.clone();
@@ -1168,8 +1132,8 @@ mod tests {
         assert!(!received.is_empty(), "should have received at least one event");
         match &received[0] {
             SseEvent::Head(h) => {
-                assert_eq!(h.slot, "999");
-                assert_eq!(h.block, "0xabc");
+                assert_eq!(h.slot.get(), 999);
+                assert_eq!(h.block.as_str(), fill(0xab));
             }
             other => panic!("expected Head event, got: {:?}", other),
         }
@@ -1179,16 +1143,14 @@ mod tests {
     async fn test_subscribe_events_receives_multiple_events() {
         use std::sync::{Arc, Mutex};
 
-        let sse_body = concat!(
-            "event: head\n",
-            "data: {\"slot\":\"100\",\"block\":\"0xa\",\"state\":\"0xb\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0xc\",\"current_duty_dependent_root\":\"0xd\",\"execution_optimistic\":false}\n\n",
-            "event: block\n",
-            "data: {\"slot\":\"100\",\"block\":\"0xa\",\"execution_optimistic\":false}\n\n",
-            "event: finalized_checkpoint\n",
-            "data: {\"block\":\"0xe\",\"state\":\"0xf\",\"epoch\":\"3\",\"execution_optimistic\":false}\n\n",
+        let sse_body = format!(
+            "event: head\ndata: {}\n\nevent: block\ndata: {}\n\nevent: finalized_checkpoint\ndata: {}\n\n",
+            head_json("100"),
+            block_json("100"),
+            checkpoint_json(),
         );
 
-        let (port, server_handle) = start_sse_server(sse_body).await;
+        let (port, server_handle) = start_sse_server(&sse_body).await;
 
         let events: Arc<Mutex<Vec<SseEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_clone = events.clone();
@@ -1229,14 +1191,12 @@ mod tests {
     async fn test_subscribe_events_ignores_unknown_event_types() {
         use std::sync::{Arc, Mutex};
 
-        let sse_body = concat!(
-            "event: attestation\n",
-            "data: {\"some\":\"data\"}\n\n",
-            "event: head\n",
-            "data: {\"slot\":\"50\",\"block\":\"0xa\",\"state\":\"0xb\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0xc\",\"current_duty_dependent_root\":\"0xd\",\"execution_optimistic\":false}\n\n",
+        let sse_body = format!(
+            "event: attestation\ndata: {{\"some\":\"data\"}}\n\nevent: head\ndata: {}\n\n",
+            head_json("50"),
         );
 
-        let (port, server_handle) = start_sse_server(sse_body).await;
+        let (port, server_handle) = start_sse_server(&sse_body).await;
 
         let events: Arc<Mutex<Vec<SseEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_clone = events.clone();
@@ -1298,10 +1258,7 @@ mod tests {
                         *count
                     };
 
-                    let sse_body = format!(
-                        "event: head\ndata: {{\"slot\":\"{}\",\"block\":\"0xa\",\"state\":\"0xb\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0xc\",\"current_duty_dependent_root\":\"0xd\",\"execution_optimistic\":false}}\n\n",
-                        n
-                    );
+                    let sse_body = format!("event: head\ndata: {}\n\n", head_json(&n.to_string()));
 
                     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
                     let _ = stream.write_all(headers.as_bytes()).await;
@@ -1370,9 +1327,9 @@ mod tests {
 
         // Primary endpoint: always refuses connections (port with no listener)
         // Secondary endpoint: serves events
-        let sse_body = "event: head\ndata: {\"slot\":\"42\",\"block\":\"0xa\",\"state\":\"0xb\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0xc\",\"current_duty_dependent_root\":\"0xd\",\"execution_optimistic\":false}\n\n";
+        let sse_body = format!("event: head\ndata: {}\n\n", head_json("42"));
 
-        let (secondary_port, server_handle) = start_sse_server(sse_body).await;
+        let (secondary_port, server_handle) = start_sse_server(&sse_body).await;
 
         let events: Arc<Mutex<Vec<SseEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_clone = events.clone();
@@ -1414,16 +1371,35 @@ mod tests {
             "should have received events from secondary endpoint after failover"
         );
         match &received[0] {
-            SseEvent::Head(h) => assert_eq!(h.slot, "42"),
+            SseEvent::Head(h) => assert_eq!(h.slot.get(), 42),
             other => panic!("expected Head event, got: {:?}", other),
         }
     }
 
     fn head_json(slot: &str) -> String {
         format!(
-            "{{\"slot\":\"{slot}\",\"block\":\"0xabc\",\"state\":\"0xdef\",\
-             \"epoch_transition\":false,\"previous_duty_dependent_root\":\"0x111\",\
-             \"current_duty_dependent_root\":\"0x222\",\"execution_optimistic\":false}}"
+            "{{\"slot\":\"{slot}\",\"block\":\"{block}\",\"state\":\"{state}\",\
+             \"epoch_transition\":false,\"previous_duty_dependent_root\":\"{previous}\",\
+             \"current_duty_dependent_root\":\"{current}\",\"execution_optimistic\":false}}",
+            block = fill(0xab),
+            state = fill(0xde),
+            previous = fill(0x11),
+            current = fill(0x22),
+        )
+    }
+
+    fn block_json(slot: &str) -> String {
+        format!(
+            "{{\"slot\":\"{slot}\",\"block\":\"{}\",\"execution_optimistic\":false}}",
+            fill(0xab)
+        )
+    }
+
+    fn checkpoint_json() -> String {
+        format!(
+            "{{\"block\":\"{}\",\"state\":\"{}\",\"epoch\":\"3\",\"execution_optimistic\":false}}",
+            fill(0x0e),
+            fill(0x0f),
         )
     }
 
@@ -1536,7 +1512,7 @@ mod tests {
         let received = events.lock().unwrap();
         assert!(!received.is_empty(), "BOM-prefixed head event must be parsed");
         match &received[0] {
-            SseEvent::Head(h) => assert_eq!(h.slot, "7"),
+            SseEvent::Head(h) => assert_eq!(h.slot.get(), 7),
             other => panic!("expected Head event, got: {other:?}"),
         }
     }
@@ -1675,7 +1651,7 @@ mod tests {
             "oversize multi-data event must count as a failure and fail over"
         );
         match &received[0] {
-            SseEvent::Head(h) => assert_eq!(h.slot, "42"),
+            SseEvent::Head(h) => assert_eq!(h.slot.get(), 42),
             other => panic!("expected Head event from the secondary BN, got: {other:?}"),
         }
     }
@@ -1729,7 +1705,7 @@ mod tests {
             "invalid UTF-8 mid-line must close and fail over without waiting for EOL"
         );
         match &received[0] {
-            SseEvent::Head(h) => assert_eq!(h.slot, "99"),
+            SseEvent::Head(h) => assert_eq!(h.slot.get(), 99),
             other => panic!("expected Head event from the secondary BN, got: {other:?}"),
         }
     }
@@ -1793,9 +1769,7 @@ mod tests {
     }
 
     fn head_frame(slot: &str) -> String {
-        format!(
-            "event: head\ndata: {{\"slot\":\"{slot}\",\"block\":\"0xabc\",\"state\":\"0xdef\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0x11\",\"current_duty_dependent_root\":\"0x22\",\"execution_optimistic\":false}}\n\n"
-        )
+        format!("event: head\ndata: {}\n\n", head_json(slot))
     }
 
     /// Chunked SSE server. Each body is one HTTP chunk. `release` gates every body after the first.
@@ -1909,13 +1883,15 @@ mod tests {
         );
         let delivered = events.lock().unwrap().clone();
         assert!(
-            delivered.iter().any(|event| matches!(event, SseEvent::Head(head) if head.slot == "2")),
+            delivered
+                .iter()
+                .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 2)),
             "head from the later admitted node must be delivered: {delivered:?}"
         );
         assert!(
             delivered.iter().all(|event| match event {
-                SseEvent::Head(head) => head.slot != "1",
-                SseEvent::ChainReorg(reorg) => reorg.slot != "1",
+                SseEvent::Head(head) => head.slot.get() != 1,
+                SseEvent::ChainReorg(reorg) => reorg.slot.get() != 1,
                 SseEvent::Block(_) | SseEvent::FinalizedCheckpoint(_) => true,
             }),
             "the unadmitted node must not deliver events: {delivered:?}"
@@ -2055,13 +2031,15 @@ mod tests {
         }
         let delivered = probe.finish().await;
         assert!(
-            delivered.iter().any(|event| matches!(event, SseEvent::Head(head) if head.slot == "1")),
+            delivered
+                .iter()
+                .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 1)),
             "{delivered:?}"
         );
         assert!(
             delivered
                 .iter()
-                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot == "2")),
+                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot.get() == 2)),
             "{delivered:?}"
         );
     }
@@ -2090,7 +2068,7 @@ mod tests {
         assert!(
             delivered
                 .iter()
-                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot == "2")),
+                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot.get() == 2)),
             "{delivered:?}"
         );
     }
@@ -2340,7 +2318,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|event| matches!(event, SseEvent::Head(head) if head.slot == "1"))
+                    .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 1))
         })
         .await;
         assert!(saw_first, "the first head must arrive before the revoke");
@@ -2354,7 +2332,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| matches!(event, SseEvent::Head(head) if head.slot == "9"))
+                .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 9))
         })
         .await;
         let delivered = events.lock().unwrap().clone();
@@ -2362,7 +2340,7 @@ mod tests {
         assert!(
             delivered
                 .iter()
-                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot == "2")),
+                .all(|event| !matches!(event, SseEvent::Head(head) if head.slot.get() == 2)),
             "the post-revoke chunk must not be delivered: {delivered:?}"
         );
 
@@ -2401,12 +2379,12 @@ mod tests {
         TwoNodes { admitted, events, shutdown, handle }
     }
 
-    fn has_head(events: &std::sync::Mutex<Vec<SseEvent>>, slot: &str) -> bool {
+    fn has_head(events: &std::sync::Mutex<Vec<SseEvent>>, slot: u64) -> bool {
         events
             .lock()
             .unwrap()
             .iter()
-            .any(|event| matches!(event, SseEvent::Head(head) if head.slot == slot))
+            .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == slot))
     }
 
     /// `revoke_at` moves the generation before it clears the flag. A connect
@@ -2420,11 +2398,11 @@ mod tests {
         let (next_url, next_server) = status_then_head(0, "9").await;
         let TwoNodes { admitted, events, shutdown, handle } = subscribe_two(revoked_url, next_url);
 
-        let saw_first = spin_until(|| *written.borrow() >= 1 && has_head(&events, "1")).await;
+        let saw_first = spin_until(|| *written.borrow() >= 1 && has_head(&events, 1)).await;
         assert!(saw_first, "the first head must arrive before the flag clears");
         admitted[0].store(false, Ordering::Release);
 
-        let saw_failover = spin_until(|| has_head(&events, "9")).await;
+        let saw_failover = spin_until(|| has_head(&events, 9)).await;
         let delivered = events.lock().unwrap().clone();
         assert!(saw_failover, "a cleared flag must fail over: {delivered:?}");
 
@@ -2443,7 +2421,7 @@ mod tests {
         let (next_url, next_server) = status_then_head(0, "9").await;
         let TwoNodes { admitted, events, shutdown, handle } = subscribe_two(revoked_url, next_url);
 
-        let saw_first = spin_until(|| *written.borrow() >= 1 && has_head(&events, "1")).await;
+        let saw_first = spin_until(|| *written.borrow() >= 1 && has_head(&events, 1)).await;
         assert!(saw_first, "the first head must arrive before the flag clears");
         admitted[0].store(false, Ordering::Release);
 
@@ -2454,7 +2432,7 @@ mod tests {
             for _ in 0..25 {
                 tokio::task::yield_now().await;
             }
-            if has_head(&events, "9") {
+            if has_head(&events, 9) {
                 saw_failover = true;
                 break;
             }
@@ -2543,7 +2521,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| matches!(event, SseEvent::Head(head) if head.slot == "7"))
+                .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 7))
         })
         .await;
         let delivered = events.lock().unwrap().clone();
@@ -2641,7 +2619,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| matches!(event, SseEvent::Head(head) if head.slot == "9"))
+                .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 9))
         })
         .await;
         let delivered = events.lock().unwrap().clone();
@@ -2731,7 +2709,7 @@ mod tests {
         let handle = tokio::spawn(subscribe_events(
             configs.into(),
             move |event| {
-                if matches!(event, SseEvent::Head(head) if head.slot == "999") {
+                if matches!(event, SseEvent::Head(head) if head.slot.get() == 999) {
                     seen_tx.send_replace(true);
                 }
             },

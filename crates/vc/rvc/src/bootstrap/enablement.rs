@@ -271,9 +271,10 @@ async fn wire_signing_enablement_body(
 /// `true` when every admitted beacon node, whatever its role, is synced and
 /// reports a head in epoch 0.
 ///
-/// Synced is [`bn_manager::AdmittedHead::synced`]. An error, an empty set, a
-/// missing slot, or a slot that does not parse closes the bypass. `head_slot`
-/// is the decimal slot from `/eth/v1/node/syncing`.
+/// Synced is [`bn_manager::AdmittedHead::synced`]. An error, an empty set, or
+/// a head outside epoch 0 closes the bypass. A syncing body that does not
+/// decode is that error. `head_slot` is the decimal slot from
+/// `/eth/v1/node/syncing`.
 async fn admitted_heads_in_epoch_zero(manager: &BnManager) -> bool {
     match manager.admitted_heads().await {
         Ok(heads)

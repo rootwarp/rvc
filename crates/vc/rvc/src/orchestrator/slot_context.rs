@@ -1761,13 +1761,14 @@ mod tests {
             .with_method_delay(MockMethod::GetBlockRoot, Duration::from_millis(200))
             .with_slot_aware_block_root(40, &[], |_| hex_for_head());
         let (bridge, heads) = HeadEventGate::pair();
+        let root = bn_manager::Hex32::try_from(hex_for_head()).expect("head root");
         bridge.publish(bn_manager::SseEvent::Head(bn_manager::HeadEvent {
-            slot: "40".to_string(),
-            block: hex_for_head(),
-            state: hex_for_head(),
+            slot: bn_manager::Quoted(40),
+            block: root.clone(),
+            state: root.clone(),
             epoch_transition: false,
-            previous_duty_dependent_root: hex_for_head(),
-            current_duty_dependent_root: hex_for_head(),
+            previous_duty_dependent_root: root.clone(),
+            current_duty_dependent_root: root,
             execution_optimistic: false,
         }));
         let start = tokio::time::Instant::now();

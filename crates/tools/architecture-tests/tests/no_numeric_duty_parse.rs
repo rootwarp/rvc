@@ -64,18 +64,11 @@ const RESPONSE_FIELD_PARSES: &[ResponseFieldParse] = &[
         file: "crates/vc/rvc/src/orchestrator/utils.rs",
         parts: &["beacon_data", "target", "epoch"],
     },
-    // `head_events.rs`: `head.slot.parse()` (issue text said ~116; the call is `event_matches`).
-    ResponseFieldParse {
-        file: "crates/vc/rvc/src/orchestrator/head_events.rs",
-        parts: &["head", "slot"],
-    },
 ];
 
 /// Hits the numeric-field matcher sees that are response fields, not duties.
-const ALLOWED_NUMERIC_HITS: &[(&str, &str, &str)] = &[
-    ("crates/vc/rvc/src/orchestrator/head_events.rs", "head", "slot"),
-    ("crates/vc/rvc/src/orchestrator/utils.rs", "beacon_data", "slot"),
-];
+const ALLOWED_NUMERIC_HITS: &[(&str, &str, &str)] =
+    &[("crates/vc/rvc/src/orchestrator/utils.rs", "beacon_data", "slot")];
 
 /// `ident.parse::<u64>()` that is not a second parse of a duty validator index.
 ///
@@ -447,8 +440,8 @@ fn no_numeric_duty_parse_remains_downstream_of_the_cache() {
     assert_eq!(
         allowed_hits.len(),
         ALLOWED_NUMERIC_HITS.len(),
-        "the matcher must still see the allowed response `slot` parses \
-         (head.slot, beacon_data.slot); a narrower field list hides them\n  {}",
+        "the matcher must still see the allowed response `slot` parse \
+         (beacon_data.slot); a narrower field list hides it\n  {}",
         allowed_hits
             .iter()
             .map(|hit| format!("{}:{} {}.{}", hit.file, hit.line, hit.receiver, hit.field))

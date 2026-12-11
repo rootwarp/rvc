@@ -24,10 +24,15 @@ use tokio::sync::watch;
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 fn head_event_json(slot: u64) -> String {
+    let root = |byte: u8| format!("0x{}", format!("{byte:02x}").repeat(32));
     format!(
-        "{{\"slot\":\"{slot}\",\"block\":\"0xa\",\"state\":\"0xb\",\
-         \"epoch_transition\":false,\"previous_duty_dependent_root\":\"0xc\",\
-         \"current_duty_dependent_root\":\"0xd\",\"execution_optimistic\":false}}"
+        "{{\"slot\":\"{slot}\",\"block\":\"{}\",\"state\":\"{}\",\
+         \"epoch_transition\":false,\"previous_duty_dependent_root\":\"{}\",\
+         \"current_duty_dependent_root\":\"{}\",\"execution_optimistic\":false}}",
+        root(0x0a),
+        root(0x0b),
+        root(0x0c),
+        root(0x0d),
     )
 }
 

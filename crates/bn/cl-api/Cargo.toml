@@ -15,6 +15,7 @@ workspace = true
 # names it too). The workspace axum entry keeps its default features. Do not turn them off here.
 # Cargo ignores that override on a workspace dependency.
 axum = { workspace = true }
+beacon-api-types = { workspace = true }
 ethswarm-proto = { workspace = true }
 # The `syncing_status` and `topics` query parameters. The version matches eth-swarm a0b8f25.
 # The root workspace there has none. The crate manifest sets version 1.

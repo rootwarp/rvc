@@ -127,7 +127,7 @@ impl HeadEventGate {
 }
 
 fn event_matches(ev: &Option<HeadEvent>, slot: Slot) -> bool {
-    ev.as_ref().and_then(|head| head.slot.parse().ok()) == Some(slot)
+    ev.as_ref().is_some_and(|head| head.slot.get() == slot)
 }
 
 fn record_trigger(reason: TriggerReason) {
@@ -192,14 +192,18 @@ mod tests {
         }
     }
 
-    fn sample_head(slot: &str) -> HeadEvent {
+    fn sample_head(slot: u64) -> HeadEvent {
+        let root = |byte: u8| {
+            bn_manager::Hex32::try_from(format!("0x{}", format!("{byte:02x}").repeat(32)))
+                .expect("32 bytes of hex")
+        };
         HeadEvent {
-            slot: slot.to_string(),
-            block: "0xab".to_string(),
-            state: "0xcd".to_string(),
+            slot: bn_manager::Quoted(slot),
+            block: root(0xab),
+            state: root(0xcd),
             epoch_transition: false,
-            previous_duty_dependent_root: "0x00".to_string(),
-            current_duty_dependent_root: "0x01".to_string(),
+            previous_duty_dependent_root: root(0),
+            current_duty_dependent_root: root(1),
             execution_optimistic: false,
         }
     }
@@ -207,8 +211,8 @@ mod tests {
     #[test]
     fn test_head_event_bridge_publishes_the_latest_event() {
         let (bridge, gate) = HeadEventGate::pair();
-        let first = sample_head("10");
-        let second = sample_head("11");
+        let first = sample_head(10);
+        let second = sample_head(11);
 
         let start = Instant::now();
         bridge.publish(SseEvent::Head(first));
@@ -227,7 +231,7 @@ mod tests {
     async fn test_wait_for_head_or_is_timer_only() {
         let _guard = trigger_metric_lock().await;
         let (bridge, gate) = HeadEventGate::pair();
-        bridge.publish(SseEvent::Head(sample_head("99")));
+        bridge.publish(SseEvent::Head(sample_head(99)));
 
         let reason = tokio::time::timeout(
             Duration::from_millis(200),
@@ -245,8 +249,8 @@ mod tests {
         drop(gate);
 
         let start = Instant::now();
-        bridge.publish(SseEvent::Head(sample_head("1")));
-        bridge.publish(SseEvent::Head(sample_head("2")));
+        bridge.publish(SseEvent::Head(sample_head(1)));
+        bridge.publish(SseEvent::Head(sample_head(2)));
         assert!(
             start.elapsed() < Duration::from_millis(50),
             "no-receiver send_replace must return promptly"
@@ -260,19 +264,19 @@ mod tests {
         let before = RVC_SSE_EVENTS_DROPPED_TOTAL.get();
         let (bridge, gate) = HeadEventGate::pair();
 
-        bridge.publish(SseEvent::Head(sample_head("1")));
+        bridge.publish(SseEvent::Head(sample_head(1)));
         assert_eq!(
             RVC_SSE_EVENTS_DROPPED_TOTAL.get(),
             before,
             "first published head is not a drop"
         );
-        bridge.publish(SseEvent::Head(sample_head("2")));
+        bridge.publish(SseEvent::Head(sample_head(2)));
 
         assert!(
             RVC_SSE_EVENTS_DROPPED_TOTAL.get() > before,
             "latest-wins overwrite with a live gate is an expected-path drop"
         );
-        assert_eq!(gate.latest().expect("live gate").slot, "2");
+        assert_eq!(gate.latest().expect("live gate").slot.get(), 2);
         assert!(!logs_contain("ERROR"), "C7: drop must not error-log");
 
         let gathered = metrics::REGISTRY.gather();
@@ -310,7 +314,7 @@ mod tests {
         poll_pending(&mut wait).await;
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        bridge.publish(SseEvent::Head(sample_head("10")));
+        bridge.publish(SseEvent::Head(sample_head(10)));
 
         let reason = try_complete(&mut wait)
             .await
@@ -357,7 +361,7 @@ mod tests {
         tokio::pin!(wait);
         poll_pending(&mut wait).await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        bridge.publish(SseEvent::Head(sample_head("10")));
+        bridge.publish(SseEvent::Head(sample_head(10)));
 
         let reason = try_complete(&mut wait)
             .await
@@ -371,7 +375,7 @@ mod tests {
         let wait_again = gate.wait_for_head_or(10, ATT_TIMER);
         tokio::pin!(wait_again);
         poll_pending(&mut wait_again).await;
-        bridge.publish(SseEvent::Head(sample_head("10")));
+        bridge.publish(SseEvent::Head(sample_head(10)));
         assert!(
             try_complete(&mut wait_again).await.is_none(),
             "a further event for an already-entered slot must not re-trigger"
@@ -397,7 +401,7 @@ mod tests {
         poll_pending(&mut wait).await;
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        bridge.publish(SseEvent::Head(sample_head("9")));
+        bridge.publish(SseEvent::Head(sample_head(9)));
         assert!(
             try_complete(&mut wait).await.is_none(),
             "a head event for another slot must not enter phase 2"
@@ -415,7 +419,7 @@ mod tests {
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
 
-        bridge.publish(SseEvent::Head(sample_head("10")));
+        bridge.publish(SseEvent::Head(sample_head(10)));
         // SSE at t≈0 marks the stored receiver seen; wait must still consume latest.
         let _ = gate.rx.borrow_and_update();
 
@@ -432,7 +436,7 @@ mod tests {
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
 
-        bridge.publish(SseEvent::Head(sample_head("9")));
+        bridge.publish(SseEvent::Head(sample_head(9)));
         let _ = gate.rx.borrow_and_update();
 
         let wait = gate.wait_for_head_or(10, ATT_TIMER);
@@ -442,7 +446,7 @@ mod tests {
             "a leftover head for another slot must not enter phase 2"
         );
 
-        bridge.publish(SseEvent::Head(sample_head("10")));
+        bridge.publish(SseEvent::Head(sample_head(10)));
         let reason =
             try_complete(&mut wait).await.expect("a later matching head must beat the timer");
         assert_eq!(reason, TriggerReason::HeadEvent);
@@ -465,8 +469,8 @@ mod tests {
             poll_pending(&mut wait).await;
         }
 
-        bridge.publish(SseEvent::Head(sample_head("7")));
-        bridge.publish(SseEvent::Head(sample_head("8")));
+        bridge.publish(SseEvent::Head(sample_head(7)));
+        bridge.publish(SseEvent::Head(sample_head(8)));
         drop(bridge);
 
         let wait_after = gate.wait_for_head_or(9, ATT_TIMER);

@@ -1,7 +1,7 @@
 # Architecture
 
 <!-- BEGIN GENERATED -->
-RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 58 crates (3 binaries + 55 libraries).
+RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 59 crates (3 binaries + 56 libraries).
 
 > **Generated section.** Crate count and the dependency graph below are produced from `cargo metadata --format-version=1 --no-deps`. Do not hand-edit this block (the HTML comment markers that wrap it). Regenerate with:
 > ```
@@ -13,6 +13,7 @@ RVC is a Rust-based Ethereum Validator Client built as a modular workspace of 58
 ```mermaid
 graph TD
     BEACON["beacon<br/><i>HTTP client</i>"]
+    BEACON_API_TYPES["beacon-api-types<br/><i>Beacon API JSON</i>"]
     CI_CHECKS["ci-checks<br/><i>workflow and lockfile gates</i>"]
     CL_API["cl-api<br/><i>Beacon API front end</i>"]
     CL_CHAIN["cl-chain<br/><i>consensus chain service</i>"]
@@ -71,10 +72,12 @@ graph TD
     SVC_RUNTIME["svc-runtime<br/><i>service bootstrap</i>"]
     TESTKIT["testkit<br/><i>capture and replay</i>"]
 
+    BEACON --> BEACON_API_TYPES
     BEACON --> RVC_ETH_TYPES
     BEACON --> RVC_METRICS
     BEACON --> RVC_OBSERVABILITY
     BEACON --> RVC_TELEMETRY
+    CL_API --> BEACON_API_TYPES
     CL_API --> ETHSWARM_PROTO
     CL_API --> IPC
     CL_API --> NETWORK_CONFIG
@@ -161,6 +164,7 @@ graph TD
     RVC_BLOCK_SERVICE --> RVC_TIMING
     RVC_BLOCK_SERVICE --> RVC_VALIDATOR_STORE
     RVC_BN_MANAGER --> BEACON
+    RVC_BN_MANAGER --> BEACON_API_TYPES
     RVC_BN_MANAGER --> RVC_ETH_TYPES
     RVC_BN_MANAGER --> RVC_METRICS
     RVC_BN_MANAGER --> RVC_OBSERVABILITY
@@ -250,6 +254,7 @@ graph TD
     TESTKIT --> STATE_TRANSITION
 
     style BEACON fill:#20c997,color:#fff
+    style BEACON_API_TYPES fill:#51cf66,color:#fff
     style CI_CHECKS fill:#adb5bd,color:#333
     style CL_API fill:#51cf66,color:#fff
     style CL_CHAIN fill:#51cf66,color:#fff

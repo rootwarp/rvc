@@ -859,6 +859,7 @@ fn cl_api_depends_on_bn_and_common_and_not_on_vc() {
     let deps = group_deps_from_metadata(&root, packages).expect("group edges");
     let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-api").collect();
     for (to, group, kind) in [
+        ("beacon-api-types", Group::Common, DepKind::Normal),
         ("ethswarm-proto", Group::Bn, DepKind::Normal),
         ("ipc", Group::Bn, DepKind::Normal),
         ("network-config", Group::Common, DepKind::Normal),

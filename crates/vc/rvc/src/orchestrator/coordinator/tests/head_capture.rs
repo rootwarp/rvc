@@ -1237,13 +1237,14 @@ async fn run_with_head_events(
     let (bridge, gate) = crate::orchestrator::HeadEventGate::pair();
     deps.head_gate = gate;
     let publish = move |slot: Slot| {
+        let root = |byte: u8| bn_manager::Hex32::try_from(hex_root(byte)).expect("32-byte root");
         bridge.publish(bn_manager::SseEvent::Head(bn_manager::HeadEvent {
-            slot: slot.to_string(),
-            block: hex_root(0xab),
-            state: hex_root(0),
+            slot: bn_manager::Quoted(slot),
+            block: root(0xab),
+            state: root(0),
             epoch_transition: false,
-            previous_duty_dependent_root: hex_root(0),
-            current_duty_dependent_root: hex_root(0),
+            previous_duty_dependent_root: root(0),
+            current_duty_dependent_root: root(0),
             execution_optimistic: false,
         }));
     };

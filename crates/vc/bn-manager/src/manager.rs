@@ -3127,8 +3127,8 @@ impl BnManager {
     /// Head and sync state of every admitted node, whatever its role.
     ///
     /// The duty fence is taken before the calls. A node revoked while the
-    /// call is in flight, a missing `head_slot`, or a value that is not a
-    /// base-10 slot number fails the call.
+    /// call is in flight, or a syncing body that does not decode, fails the
+    /// call.
     pub async fn admitted_heads(&self) -> Result<Vec<AdmittedHead>, BeaconError> {
         let thresholds = self.tier_thresholds.clone();
         let broadcast = self
@@ -3137,7 +3137,7 @@ impl BnManager {
                 let thresholds = thresholds.clone();
                 Box::pin(async move {
                     let syncing = client.get_node_syncing().await?;
-                    let head_slot = parse_head_slot(&syncing.data.head_slot)?;
+                    let head_slot = syncing.data.head_slot.get();
                     let synced = sample_is_synced_witness(&syncing.data, &thresholds);
                     Ok(AdmittedHead { head_slot, synced })
                 })
@@ -3937,25 +3937,12 @@ fn json_fixed_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
 ///
 /// Only a node in the Synced tier that is not syncing, not optimistic, and
 /// has its execution client online is a witness. A SmallLag node can miss up
-/// to `synced + small` slots of the epoch it answers for. A missing distance
-/// is not a witness: an unreadable sync sample must not open the gate.
+/// to `synced + small` slots of the epoch it answers for.
 fn sample_is_synced_witness(sample: &SyncingData, thresholds: &TierThresholds) -> bool {
     !sample.is_syncing
         && !sample.is_optimistic
         && !sample.el_offline
-        && sample
-            .sync_distance
-            .parse::<u64>()
-            .is_ok_and(|distance| thresholds.tier_for_distance(distance) == HealthTier::Synced)
-}
-
-fn parse_head_slot(text: &str) -> Result<u64, BeaconError> {
-    // `u64::from_str` also takes a leading `+`. A slot is base-10 digits only.
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(BeaconError::ParseError("head_slot is not a slot number".into()));
-    }
-    text.parse::<u64>()
-        .map_err(|_| BeaconError::ParseError("head_slot is not a slot number".into()))
+        && thresholds.tier_for_distance(sample.sync_distance.get()) == HealthTier::Synced
 }
 
 /// The head of one admitted beacon node, read for the epoch-0 bypass.
@@ -13217,7 +13204,6 @@ mod tests {
             r#"{"data":{"head_slot":"11","sync_distance":"0","is_syncing":true,"is_optimistic":false,"el_offline":false}}"#,
             r#"{"data":{"head_slot":"12","sync_distance":"64","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
             r#"{"data":{"head_slot":"13","sync_distance":"0","is_syncing":false,"is_optimistic":true,"el_offline":false}}"#,
-            r#"{"data":{"head_slot":"14","sync_distance":"nope","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
             r#"{"data":{"head_slot":"15","sync_distance":"9","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
         ];
         let mut servers = Vec::new();
@@ -13237,10 +13223,23 @@ mod tests {
                 AdmittedHead { head_slot: 11, synced: false },
                 AdmittedHead { head_slot: 12, synced: false },
                 AdmittedHead { head_slot: 13, synced: false },
-                AdmittedHead { head_slot: 14, synced: false },
                 AdmittedHead { head_slot: 15, synced: false },
             ]
         );
+    }
+
+    /// A distance that is not a quoted decimal fails the head read.
+    #[tokio::test]
+    async fn admitted_heads_fail_when_the_syncing_body_does_not_decode() {
+        let server = wiremock::MockServer::start().await;
+        mount_sync_body(
+            &server,
+            r#"{"data":{"head_slot":"14","sync_distance":"nope","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
+        )
+        .await;
+        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let err = manager.admitted_heads().await.expect_err("the body does not decode");
+        assert!(err.to_string().contains("nope"), "{err}");
     }
 
     fn liveness_outcome(
@@ -13327,21 +13326,6 @@ mod tests {
             matches!(merged, Err(BeaconError::RevokedInFlight)),
             "an answer of a revoked node is no evidence: {merged:?}"
         );
-    }
-
-    /// `u64::from_str` takes `+31`. The digit check in `parse_head_slot` refuses it.
-    #[test]
-    fn parse_head_slot_accepts_only_base_10_digits() {
-        for (text, slot) in [("0", 0), ("31", 31), ("0031", 31), ("18446744073709551615", u64::MAX)]
-        {
-            assert_eq!(parse_head_slot(text).ok(), Some(slot), "{text:?} is a base-10 slot");
-        }
-        for text in ["+31", "", "-1", " 31", "0x1f", "31 ", "18446744073709551616"] {
-            assert!(
-                matches!(parse_head_slot(text), Err(BeaconError::ParseError(_))),
-                "{text:?} is not a base-10 slot"
-            );
-        }
     }
 
     fn not_live_unwitnessed(endpoint: &str) -> u64 {
@@ -14405,8 +14389,17 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_task = Arc::clone(&accepts);
+        let root = |byte: u8| format!("0x{}", format!("{byte:02x}").repeat(32));
         let body = format!(
-            "event: head\ndata: {{\"slot\":\"{slot}\",\"block\":\"0xabc\",\"state\":\"0xdef\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"0x11\",\"current_duty_dependent_root\":\"0x22\",\"execution_optimistic\":false}}\n\nevent: chain_reorg\ndata: {{\"slot\":\"{slot}\",\"depth\":\"1\",\"old_head_block\":\"0x01\",\"new_head_block\":\"0x02\",\"old_head_state\":\"0x03\",\"new_head_state\":\"0x04\",\"epoch\":\"1\",\"execution_optimistic\":false}}\n\n"
+            "event: head\ndata: {{\"slot\":\"{slot}\",\"block\":\"{block}\",\"state\":\"{state}\",\"epoch_transition\":false,\"previous_duty_dependent_root\":\"{previous}\",\"current_duty_dependent_root\":\"{current}\",\"execution_optimistic\":false}}\n\nevent: chain_reorg\ndata: {{\"slot\":\"{slot}\",\"depth\":\"1\",\"old_head_block\":\"{old_block}\",\"new_head_block\":\"{new_block}\",\"old_head_state\":\"{old_state}\",\"new_head_state\":\"{new_state}\",\"epoch\":\"1\",\"execution_optimistic\":false}}\n\n",
+            block = root(0xab),
+            state = root(0xde),
+            previous = root(0x11),
+            current = root(0x22),
+            old_block = root(1),
+            new_block = root(2),
+            old_state = root(3),
+            new_state = root(4),
         );
         let handle = tokio::spawn(async move {
             loop {
@@ -14464,13 +14457,15 @@ mod tests {
         assert!(live_hits.load(Ordering::SeqCst) > 0, "the admitted node is the stream");
         let delivered = events.lock().expect("events").clone();
         assert!(
-            delivered.iter().any(|event| matches!(event, SseEvent::Head(head) if head.slot == "2")),
+            delivered
+                .iter()
+                .any(|event| matches!(event, SseEvent::Head(head) if head.slot.get() == 2)),
             "admitted head must be delivered: {delivered:?}"
         );
         assert!(
             delivered.iter().all(|event| match event {
-                SseEvent::Head(head) => head.slot != "1",
-                SseEvent::ChainReorg(reorg) => reorg.slot != "1",
+                SseEvent::Head(head) => head.slot.get() != 1,
+                SseEvent::ChainReorg(reorg) => reorg.slot.get() != 1,
                 SseEvent::Block(_) | SseEvent::FinalizedCheckpoint(_) => true,
             }),
             "unadmitted head and reorg events must be dropped: {delivered:?}"

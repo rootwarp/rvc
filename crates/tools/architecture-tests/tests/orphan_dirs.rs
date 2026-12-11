@@ -81,7 +81,8 @@ use rvc_architecture_tests::{
 /// ESM-3.5d (`rvc-gloas`) lowers it to 56.
 /// ESM-5.5 (`cl-store`) raises it to 57.
 /// ESM-5.6 (`cl-api`) raises it to 58.
-const EXPECTED_MEMBER_COUNT: usize = 58;
+/// ESM-7.1 (`beacon-api-types`) raises it to 59.
+const EXPECTED_MEMBER_COUNT: usize = 59;
 
 // ---------------------------------------------------------------------------
 // Enumeration
