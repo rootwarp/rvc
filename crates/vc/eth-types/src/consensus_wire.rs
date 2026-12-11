@@ -4,22 +4,31 @@
 //! copies fields onto the `consensus-types` container with the same SSZ shape.
 //! A round trip preserves the SSZ bytes and `hash_tree_root`.
 //!
-//! Electra attestations, sync-committee containers, and Electra/Fulu blocks are
-//! later steps. Pre-Electra and blinded containers have no `consensus-types` twin.
+//! Electra attestations map to `fulu` (the Electra shape Fulu inherits). Gloas
+//! progressive attestations are a different shape and are not used here.
+//! `SyncAggregatorSelectionData` is the `consensus-types` container itself.
+//! Electra/Fulu blocks are a later step. Pre-Electra and blinded containers
+//! have no `consensus-types` twin.
 
 use consensus_types::common::Deposit as CtDeposit;
 use consensus_types::common::{
     AttestationData as CtAttestationData, BLSToExecutionChange as CtBlsToExecutionChange,
     BeaconBlockHeader as CtBeaconBlockHeader, Checkpoint as CtCheckpoint,
-    DepositData as CtDepositData, DepositMessage as CtDepositMessage, Eth1Data as CtEth1Data,
-    Fork as CtFork, ForkData as CtForkData, ProposerSlashing as CtProposerSlashing,
+    ContributionAndProof as CtContributionAndProof, DepositData as CtDepositData,
+    DepositMessage as CtDepositMessage, Eth1Data as CtEth1Data, Fork as CtFork,
+    ForkData as CtForkData, ProposerSlashing as CtProposerSlashing,
     SignedBLSToExecutionChange as CtSignedBlsToExecutionChange,
     SignedBeaconBlockHeader as CtSignedBeaconBlockHeader,
+    SignedContributionAndProof as CtSignedContributionAndProof,
     SignedVoluntaryExit as CtSignedVoluntaryExit, SigningData as CtSigningData,
-    VoluntaryExit as CtVoluntaryExit, Withdrawal as CtWithdrawal,
+    SyncCommitteeContribution as CtSyncCommitteeContribution,
+    SyncCommitteeMessage as CtSyncCommitteeMessage, VoluntaryExit as CtVoluntaryExit,
+    Withdrawal as CtWithdrawal,
 };
 use consensus_types::fulu::{
+    AggregateAndProof as CtAggregateAndProof, Attestation as CtFuluAttestation,
     AttesterSlashing as CtAttesterSlashing, IndexedAttestation as CtIndexedAttestation,
+    SignedAggregateAndProof as CtSignedAggregateAndProof,
 };
 use consensus_types::gloas::{
     PayloadAttestationData as CtPayloadAttestationData,
@@ -29,8 +38,13 @@ use consensus_types::gloas::{
 };
 use consensus_types::primitives::{Address, B256};
 use consensus_types::Mainnet;
+use ssz::{BitList, BitVector, Decode, Encode};
+use ssz_types::typenum::Unsigned;
 use ssz_types::FixedVector;
 
+use crate::aggregation::{
+    ElectraAggregateAndProof, ElectraAttestation, SignedElectraAggregateAndProof,
+};
 use crate::block_body::{
     AttesterSlashingElectra, BlsToExecutionChange as BodyBlsToExecutionChange, Deposit, Eth1Data,
     IndexedAttestationElectra, ProposerSlashing, SignedBeaconBlockHeader,
@@ -41,6 +55,10 @@ use crate::deposit::{
 };
 use crate::payload_attestation::{PayloadAttestationData, PayloadAttestationMessage};
 use crate::proposer_preferences::{ProposerPreferences, SignedProposerPreferences};
+use crate::sync_committee::{
+    ContributionAndProof, SignedContributionAndProof, SyncCommitteeContribution,
+    SyncCommitteeMessage,
+};
 use crate::{
     AttestationData, BeaconBlockHeader, Checkpoint, Fork, ForkData, SignedVoluntaryExit,
     SigningData, VoluntaryExit,
@@ -52,6 +70,12 @@ pub enum ConsensusWireError {
     /// `signature` is not the spec `Bytes96` length.
     #[error("BLS signature must be 96 bytes, got {len}")]
     SignatureLength { len: usize },
+    /// SSZ bytes are not a `Bitlist[limit]` (missing sentinel, excess bits, or over the limit).
+    #[error("bitlist is not a valid Bitlist[{limit}] ({len} bytes)")]
+    BitList { limit: u64, len: usize },
+    /// SSZ bytes are not a `Bitvector` of `expected` bytes.
+    #[error("bitvector must be {expected} bytes, got {len}")]
+    BitVectorLength { expected: usize, len: usize },
 }
 
 /// `C` is the `consensus-types` twin of `Self`.
@@ -136,6 +160,23 @@ impl FieldWire<Address> for [u8; 20] {
 fn signature_array(bytes: Vec<u8>) -> Result<[u8; 96], ConsensusWireError> {
     let len = bytes.len();
     bytes.try_into().map_err(|_| ConsensusWireError::SignatureLength { len })
+}
+
+fn bitlist_from_ssz<N>(bytes: &[u8]) -> Result<BitList<N>, ConsensusWireError>
+where
+    N: Unsigned + Clone,
+{
+    BitList::<N>::from_ssz_bytes(bytes)
+        .map_err(|_| ConsensusWireError::BitList { limit: N::to_u64(), len: bytes.len() })
+}
+
+fn bitvector_from_ssz<N>(bytes: &[u8]) -> Result<BitVector<N>, ConsensusWireError>
+where
+    N: Unsigned + Clone,
+{
+    let expected = N::to_usize().div_ceil(8);
+    BitVector::<N>::from_ssz_bytes(bytes)
+        .map_err(|_| ConsensusWireError::BitVectorLength { expected, len: bytes.len() })
 }
 
 macro_rules! wire_struct {
@@ -351,12 +392,167 @@ impl From<CtAttesterSlashing<Mainnet>> for AttesterSlashingElectra {
     }
 }
 
+impl TryFrom<ElectraAttestation> for CtFuluAttestation<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: ElectraAttestation) -> Result<Self, Self::Error> {
+        Ok(Self {
+            aggregation_bits: bitlist_from_ssz(&value.aggregation_bits)?,
+            data: value.data.into(),
+            signature: signature_array(value.signature)?,
+            committee_bits: bitvector_from_ssz(&value.committee_bits)?,
+        })
+    }
+}
+
+impl From<CtFuluAttestation<Mainnet>> for ElectraAttestation {
+    fn from(value: CtFuluAttestation<Mainnet>) -> Self {
+        Self {
+            aggregation_bits: value.aggregation_bits.as_ssz_bytes(),
+            data: value.data.into(),
+            signature: value.signature.to_vec(),
+            committee_bits: value.committee_bits.as_ssz_bytes(),
+        }
+    }
+}
+
+impl TryFrom<ElectraAggregateAndProof> for CtAggregateAndProof<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: ElectraAggregateAndProof) -> Result<Self, Self::Error> {
+        Ok(Self {
+            aggregator_index: value.aggregator_index,
+            aggregate: value.aggregate.try_into()?,
+            selection_proof: signature_array(value.selection_proof)?,
+        })
+    }
+}
+
+impl From<CtAggregateAndProof<Mainnet>> for ElectraAggregateAndProof {
+    fn from(value: CtAggregateAndProof<Mainnet>) -> Self {
+        Self {
+            aggregator_index: value.aggregator_index,
+            aggregate: value.aggregate.into(),
+            selection_proof: value.selection_proof.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<SignedElectraAggregateAndProof> for CtSignedAggregateAndProof<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: SignedElectraAggregateAndProof) -> Result<Self, Self::Error> {
+        Ok(Self {
+            message: value.message.try_into()?,
+            signature: signature_array(value.signature)?,
+        })
+    }
+}
+
+impl From<CtSignedAggregateAndProof<Mainnet>> for SignedElectraAggregateAndProof {
+    fn from(value: CtSignedAggregateAndProof<Mainnet>) -> Self {
+        Self { message: value.message.into(), signature: value.signature.to_vec() }
+    }
+}
+
+impl TryFrom<SyncCommitteeMessage> for CtSyncCommitteeMessage {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: SyncCommitteeMessage) -> Result<Self, Self::Error> {
+        Ok(Self {
+            slot: value.slot,
+            beacon_block_root: FieldWire::to_consensus(value.beacon_block_root),
+            validator_index: value.validator_index,
+            signature: signature_array(value.signature)?,
+        })
+    }
+}
+
+impl From<CtSyncCommitteeMessage> for SyncCommitteeMessage {
+    fn from(value: CtSyncCommitteeMessage) -> Self {
+        Self {
+            slot: value.slot,
+            beacon_block_root: FieldWire::from_consensus(value.beacon_block_root),
+            validator_index: value.validator_index,
+            signature: value.signature.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<SyncCommitteeContribution> for CtSyncCommitteeContribution<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: SyncCommitteeContribution) -> Result<Self, Self::Error> {
+        Ok(Self {
+            slot: value.slot,
+            beacon_block_root: FieldWire::to_consensus(value.beacon_block_root),
+            subcommittee_index: value.subcommittee_index,
+            aggregation_bits: bitvector_from_ssz(&value.aggregation_bits)?,
+            signature: signature_array(value.signature)?,
+        })
+    }
+}
+
+impl From<CtSyncCommitteeContribution<Mainnet>> for SyncCommitteeContribution {
+    fn from(value: CtSyncCommitteeContribution<Mainnet>) -> Self {
+        Self {
+            slot: value.slot,
+            beacon_block_root: FieldWire::from_consensus(value.beacon_block_root),
+            subcommittee_index: value.subcommittee_index,
+            aggregation_bits: value.aggregation_bits.as_ssz_bytes(),
+            signature: value.signature.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<ContributionAndProof> for CtContributionAndProof<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: ContributionAndProof) -> Result<Self, Self::Error> {
+        Ok(Self {
+            aggregator_index: value.aggregator_index,
+            contribution: value.contribution.try_into()?,
+            selection_proof: signature_array(value.selection_proof)?,
+        })
+    }
+}
+
+impl From<CtContributionAndProof<Mainnet>> for ContributionAndProof {
+    fn from(value: CtContributionAndProof<Mainnet>) -> Self {
+        Self {
+            aggregator_index: value.aggregator_index,
+            contribution: value.contribution.into(),
+            selection_proof: value.selection_proof.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<SignedContributionAndProof> for CtSignedContributionAndProof<Mainnet> {
+    type Error = ConsensusWireError;
+
+    fn try_from(value: SignedContributionAndProof) -> Result<Self, Self::Error> {
+        Ok(Self {
+            message: value.message.try_into()?,
+            signature: signature_array(value.signature)?,
+        })
+    }
+}
+
+impl From<CtSignedContributionAndProof<Mainnet>> for SignedContributionAndProof {
+    fn from(value: CtSignedContributionAndProof<Mainnet>) -> Self {
+        Self { message: value.message.into(), signature: value.signature.to_vec() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ssz::Encode;
+    use crate::SyncAggregatorSelectionData;
+    use consensus_types::preset::EthSpec;
+    use ssz::{Decode, Encode};
+    use ssz_types::typenum::Unsigned;
     use ssz_types::VariableList;
-    use tree_hash::TreeHash;
+    use tree_hash::{MerkleHasher, TreeHash};
 
     fn root(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -733,6 +929,339 @@ mod tests {
                 },
                 signature,
             }
+        });
+    }
+
+    fn container_root(leaves: &[tree_hash::Hash256]) -> tree_hash::Hash256 {
+        let mut hasher = MerkleHasher::with_leaves(leaves.len());
+        for leaf in leaves {
+            hasher.write(leaf.as_slice()).expect("leaf fits the container tree");
+        }
+        hasher.finish().expect("container tree finishes")
+    }
+
+    fn ssz_offset_then_fixed(variable: &[u8], fixed: &[u8]) -> Vec<u8> {
+        let offset = u32::try_from(4 + fixed.len()).expect("offset fits in u32");
+        let mut out = Vec::with_capacity(4 + fixed.len() + variable.len());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(fixed);
+        out.extend_from_slice(variable);
+        out
+    }
+
+    /// EIP-7549 Electra `Attestation` fixture. `index` is 0. The other fields are non-zero.
+    /// The same bytes are the known-answer sample in `aggregation.rs`.
+    fn sample_electra_attestation() -> ElectraAttestation {
+        ElectraAttestation {
+            aggregation_bits: vec![0xff; 4],
+            data: AttestationData {
+                slot: 100,
+                index: 0,
+                beacon_block_root: [1u8; 32],
+                source: Checkpoint { epoch: 3, root: [2u8; 32] },
+                target: Checkpoint { epoch: 4, root: [3u8; 32] },
+            },
+            signature: vec![0xaa; 96],
+            committee_bits: vec![0x01; 8],
+        }
+    }
+
+    fn sample_electra_aggregate() -> ElectraAggregateAndProof {
+        ElectraAggregateAndProof {
+            aggregator_index: 42,
+            aggregate: sample_electra_attestation(),
+            selection_proof: vec![0xbb; 96],
+        }
+    }
+
+    fn sample_sync_message() -> SyncCommitteeMessage {
+        SyncCommitteeMessage {
+            slot: 100,
+            beacon_block_root: [0x11; 32],
+            validator_index: 42,
+            signature: vec![0xaa; 96],
+        }
+    }
+
+    fn sample_contribution() -> SyncCommitteeContribution {
+        let mut aggregation_bits = vec![0u8; 16];
+        aggregation_bits[0] = 0xa5;
+        aggregation_bits[7] = 0x3c;
+        aggregation_bits[15] = 0x81;
+        SyncCommitteeContribution {
+            slot: 100,
+            beacon_block_root: [0x11; 32],
+            subcommittee_index: 3,
+            aggregation_bits,
+            signature: vec![0xbb; 96],
+        }
+    }
+
+    fn sample_contribution_and_proof() -> ContributionAndProof {
+        ContributionAndProof {
+            aggregator_index: 42,
+            contribution: sample_contribution(),
+            selection_proof: vec![0xcc; 96],
+        }
+    }
+
+    fn contribution_ssz(value: &SyncCommitteeContribution) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(&value.slot.to_le_bytes());
+        out.extend_from_slice(&value.beacon_block_root);
+        out.extend_from_slice(&value.subcommittee_index.to_le_bytes());
+        out.extend_from_slice(&value.aggregation_bits);
+        out.extend_from_slice(&value.signature);
+        out
+    }
+
+    fn contribution_and_proof_ssz(value: &ContributionAndProof) -> Vec<u8> {
+        let mut out = Vec::with_capacity(264);
+        out.extend_from_slice(&value.aggregator_index.to_le_bytes());
+        out.extend_from_slice(&contribution_ssz(&value.contribution));
+        out.extend_from_slice(&value.selection_proof);
+        out
+    }
+
+    fn sync_message_ssz(value: &SyncCommitteeMessage) -> Vec<u8> {
+        let mut out = Vec::with_capacity(144);
+        out.extend_from_slice(&value.slot.to_le_bytes());
+        out.extend_from_slice(&value.beacon_block_root);
+        out.extend_from_slice(&value.validator_index.to_le_bytes());
+        out.extend_from_slice(&value.signature);
+        out
+    }
+
+    fn signature_root(bytes: &[u8]) -> tree_hash::Hash256 {
+        let sig: [u8; 96] = bytes.try_into().expect("sample BLS signature is 96 bytes");
+        sig.tree_hash_root()
+    }
+
+    #[test]
+    fn test_electra_attestation_consensus_round_trip() {
+        assert_try_codec_round_trip::<_, CtFuluAttestation<Mainnet>>(sample_electra_attestation());
+    }
+
+    #[test]
+    fn test_electra_aggregate_and_proof_consensus_round_trip() {
+        assert_try_codec_round_trip::<_, CtAggregateAndProof<Mainnet>>(sample_electra_aggregate());
+    }
+
+    #[test]
+    fn test_signed_electra_aggregate_and_proof_consensus_round_trip() {
+        let message = sample_electra_aggregate();
+        let signature = vec![0xcc; 96];
+        let eth = SignedElectraAggregateAndProof {
+            message: message.clone(),
+            signature: signature.clone(),
+        };
+        let consensus = CtSignedAggregateAndProof::<Mainnet>::try_from(eth.clone())
+            .expect("sample BLS signature is 96 bytes");
+        assert_eq!(SignedElectraAggregateAndProof::from(consensus.clone()), eth);
+        assert_eq!(
+            consensus.as_ssz_bytes(),
+            ssz_offset_then_fixed(&message.as_ssz_bytes(), &signature)
+        );
+        assert_eq!(
+            consensus.tree_hash_root(),
+            container_root(&[message.tree_hash_root(), signature_root(&signature)])
+        );
+    }
+
+    #[test]
+    fn test_sync_committee_message_consensus_round_trip() {
+        let eth = sample_sync_message();
+        let consensus = CtSyncCommitteeMessage::try_from(eth.clone())
+            .expect("sample BLS signature is 96 bytes");
+        assert_eq!(SyncCommitteeMessage::from(consensus.clone()), eth);
+        assert_eq!(consensus.as_ssz_bytes(), sync_message_ssz(&eth));
+        assert_eq!(
+            consensus.tree_hash_root(),
+            container_root(&[
+                eth.slot.tree_hash_root(),
+                eth.beacon_block_root.tree_hash_root(),
+                eth.validator_index.tree_hash_root(),
+                signature_root(&eth.signature),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_sync_committee_contribution_consensus_round_trip() {
+        let eth = sample_contribution();
+        let consensus = CtSyncCommitteeContribution::<Mainnet>::try_from(eth.clone())
+            .expect("sample bits and signature fit the spec");
+        assert_eq!(SyncCommitteeContribution::from(consensus.clone()), eth);
+        assert_eq!(consensus.as_ssz_bytes(), contribution_ssz(&eth));
+        assert_eq!(eth.tree_hash_root(), consensus.tree_hash_root());
+    }
+
+    #[test]
+    fn test_contribution_and_proof_consensus_round_trip() {
+        let eth = sample_contribution_and_proof();
+        let consensus = CtContributionAndProof::<Mainnet>::try_from(eth.clone())
+            .expect("sample bits and signature fit the spec");
+        assert_eq!(ContributionAndProof::from(consensus.clone()), eth);
+        assert_eq!(consensus.as_ssz_bytes(), contribution_and_proof_ssz(&eth));
+        assert_eq!(eth.tree_hash_root(), consensus.tree_hash_root());
+    }
+
+    #[test]
+    fn test_signed_contribution_and_proof_consensus_round_trip() {
+        let message = sample_contribution_and_proof();
+        let signature = vec![0xdd; 96];
+        let eth =
+            SignedContributionAndProof { message: message.clone(), signature: signature.clone() };
+        let consensus = CtSignedContributionAndProof::<Mainnet>::try_from(eth.clone())
+            .expect("sample BLS signature is 96 bytes");
+        assert_eq!(SignedContributionAndProof::from(consensus.clone()), eth);
+        let mut expected = contribution_and_proof_ssz(&message);
+        expected.extend_from_slice(&signature);
+        assert_eq!(consensus.as_ssz_bytes(), expected);
+        assert_eq!(
+            consensus.tree_hash_root(),
+            container_root(&[message.tree_hash_root(), signature_root(&signature)])
+        );
+    }
+
+    #[test]
+    fn test_sync_aggregator_selection_data_consensus_round_trip() {
+        let data = assert_selection_is_consensus(SyncAggregatorSelectionData {
+            slot: 100,
+            subcommittee_index: 3,
+        });
+        let mut expected = 100u64.as_ssz_bytes();
+        expected.extend(3u64.as_ssz_bytes());
+        assert_eq!(data.as_ssz_bytes(), expected);
+        let back = SyncAggregatorSelectionData::from_ssz_bytes(&expected)
+            .expect("selection data is two u64 fields");
+        assert_eq!(back, data);
+        assert_eq!(
+            data.tree_hash_root(),
+            container_root(&[data.slot.tree_hash_root(), data.subcommittee_index.tree_hash_root()])
+        );
+    }
+
+    fn assert_selection_is_consensus(
+        data: consensus_types::common::SyncAggregatorSelectionData,
+    ) -> consensus_types::common::SyncAggregatorSelectionData {
+        data
+    }
+
+    #[test]
+    fn test_electra_attestation_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtFuluAttestation<Mainnet>>(|signature| {
+            ElectraAttestation { signature, ..sample_electra_attestation() }
+        });
+    }
+
+    #[test]
+    fn test_electra_attestation_rejects_bad_aggregation_bits() {
+        let limit = <Mainnet as EthSpec>::MaxValidatorsPerSlot::to_u64();
+        for bits in [Vec::new(), vec![0x00], vec![0xff; 16_386]] {
+            let eth = ElectraAttestation {
+                aggregation_bits: bits.clone(),
+                ..sample_electra_attestation()
+            };
+            let err = CtFuluAttestation::<Mainnet>::try_from(eth).expect_err("bad bitlist");
+            assert_eq!(err, ConsensusWireError::BitList { limit, len: bits.len() });
+        }
+    }
+
+    #[test]
+    fn test_electra_attestation_rejects_bad_committee_bits() {
+        let expected = <Mainnet as EthSpec>::MaxCommitteesPerSlot::to_usize().div_ceil(8);
+        for len in [0usize, 7, 9] {
+            let eth = ElectraAttestation {
+                committee_bits: vec![0x01; len],
+                ..sample_electra_attestation()
+            };
+            let err = CtFuluAttestation::<Mainnet>::try_from(eth).expect_err("bad bitvector");
+            assert_eq!(err, ConsensusWireError::BitVectorLength { expected, len });
+        }
+    }
+
+    #[test]
+    fn test_electra_aggregate_and_proof_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtAggregateAndProof<Mainnet>>(|selection_proof| {
+            ElectraAggregateAndProof { selection_proof, ..sample_electra_aggregate() }
+        });
+    }
+
+    #[test]
+    fn test_electra_aggregate_and_proof_rejects_bad_aggregate_bits() {
+        let limit = <Mainnet as EthSpec>::MaxValidatorsPerSlot::to_u64();
+        let eth = ElectraAggregateAndProof {
+            aggregate: ElectraAttestation {
+                aggregation_bits: Vec::new(),
+                ..sample_electra_attestation()
+            },
+            ..sample_electra_aggregate()
+        };
+        let err = CtAggregateAndProof::<Mainnet>::try_from(eth).expect_err("bad bitlist");
+        assert_eq!(err, ConsensusWireError::BitList { limit, len: 0 });
+    }
+
+    #[test]
+    fn test_signed_electra_aggregate_and_proof_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtSignedAggregateAndProof<Mainnet>>(|signature| {
+            SignedElectraAggregateAndProof { message: sample_electra_aggregate(), signature }
+        });
+    }
+
+    #[test]
+    fn test_sync_committee_message_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtSyncCommitteeMessage>(|signature| {
+            SyncCommitteeMessage { signature, ..sample_sync_message() }
+        });
+    }
+
+    #[test]
+    fn test_sync_committee_contribution_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtSyncCommitteeContribution<Mainnet>>(|signature| {
+            SyncCommitteeContribution { signature, ..sample_contribution() }
+        });
+    }
+
+    #[test]
+    fn test_sync_committee_contribution_rejects_bad_aggregation_bits() {
+        let expected = <Mainnet as EthSpec>::SyncSubcommitteeSize::to_usize().div_ceil(8);
+        for len in [0usize, 15, 17] {
+            let eth = SyncCommitteeContribution {
+                aggregation_bits: vec![0xa5; len],
+                ..sample_contribution()
+            };
+            let err =
+                CtSyncCommitteeContribution::<Mainnet>::try_from(eth).expect_err("bad bitvector");
+            assert_eq!(err, ConsensusWireError::BitVectorLength { expected, len });
+        }
+    }
+
+    #[test]
+    fn test_contribution_and_proof_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtContributionAndProof<Mainnet>>(|selection_proof| {
+            ContributionAndProof { selection_proof, ..sample_contribution_and_proof() }
+        });
+    }
+
+    #[test]
+    fn test_contribution_and_proof_rejects_bad_aggregation_bits() {
+        let expected = <Mainnet as EthSpec>::SyncSubcommitteeSize::to_usize().div_ceil(8);
+        let eth = ContributionAndProof {
+            contribution: SyncCommitteeContribution {
+                aggregation_bits: vec![0xa5; 15],
+                ..sample_contribution()
+            },
+            ..sample_contribution_and_proof()
+        };
+        let err = CtContributionAndProof::<Mainnet>::try_from(eth).expect_err("bad bitvector");
+        assert_eq!(err, ConsensusWireError::BitVectorLength { expected, len: 15 });
+    }
+
+    #[test]
+    fn test_signed_contribution_and_proof_rejects_bad_signature() {
+        assert_rejects_bad_signatures::<_, CtSignedContributionAndProof<Mainnet>>(|signature| {
+            SignedContributionAndProof { message: sample_contribution_and_proof(), signature }
         });
     }
 }

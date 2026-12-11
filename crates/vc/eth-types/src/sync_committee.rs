@@ -85,18 +85,8 @@ impl_container_tree_hash!(
     ]
 );
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncAggregatorSelectionData {
-    pub slot: Slot,
-    pub subcommittee_index: u64,
-}
-
-// Leaf order: slot, subcommittee_index
-impl_container_tree_hash!(
-    SyncAggregatorSelectionData,
-    "valid SyncAggregatorSelectionData",
-    [|s| Ok(s.slot.tree_hash_root()), |s| Ok(s.subcommittee_index.tree_hash_root()),]
-);
+/// Altair `SyncAggregatorSelectionData`. The `consensus-types` container (no serde).
+pub use consensus_types::common::SyncAggregatorSelectionData;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContributionAndProof {
