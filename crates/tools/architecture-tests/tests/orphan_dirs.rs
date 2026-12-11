@@ -26,6 +26,7 @@
 //! ESM-4.1 (`node-key`) raises it to 45.
 //! ESM-2.6 (`ipc`) raises it to 46.
 //! ESM-2.7 (`testkit`) raises it to 47.
+//! ESM-2.8 (`fork-choice`) raises it to 48.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -55,7 +56,8 @@ use rvc_architecture_tests::{
 /// ESM-4.1 (`node-key`) raises it to 45.
 /// ESM-2.6 (`ipc`) raises it to 46.
 /// ESM-2.7 (`testkit`) raises it to 47.
-const EXPECTED_MEMBER_COUNT: usize = 47;
+/// ESM-2.8 (`fork-choice`) raises it to 48.
+const EXPECTED_MEMBER_COUNT: usize = 48;
 
 // ---------------------------------------------------------------------------
 // Enumeration

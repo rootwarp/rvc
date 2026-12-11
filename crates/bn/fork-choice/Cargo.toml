@@ -1,0 +1,44 @@
+[package]
+name = "fork-choice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The pure Gloas fork choice: the Store, on_tick, on_block and get_head. No I/O and no BLS: block states come through a StateProvider."
+
+[lints]
+workspace = true
+
+[features]
+# Dev-only: the seams of `testing`, which change the store without the checks of a handler:
+# `mark_payload_verified` (a root in `store.payloads` without an envelope),
+# `set_finalized_checkpoint`, `set_latest_message` and `add_equivocating_index`. Only a
+# dev-dependency may enable it
+# (scripts/check-fork-choice-testing.sh).
+testing = []
+
+[dependencies]
+consensus-types = { workspace = true }
+# The pure transition helpers that fork choice calls: process_justification_and_finalization,
+# get_ptc, the committees and the balances. No blst.
+state-transition = { workspace = true }
+ssz_types.workspace = true
+tree_hash.workspace = true
+thiserror = { workspace = true }
+# kzg_commitment_to_versioned_hash of verify_execution_payload_envelope.
+sha2 = { workspace = true }
+
+[dev-dependencies]
+fork-choice = { path = ".", features = ["testing"] }
+# Test states and blocks, and ContractBackend for the replay fixture (dev-only:
+# scripts/check-stf-testing.sh).
+state-transition = { workspace = true, features = ["testing"] }
+# The replay fixture: open_export_pinned and its root list.
+testkit = { workspace = true }
+network-config = { workspace = true }
+milhouse.workspace = true
+ethereum_ssz.workspace = true
+toml = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }

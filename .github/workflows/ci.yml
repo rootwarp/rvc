@@ -253,6 +253,15 @@ jobs:
       - name: store-schema depends only on consensus-types, libmdbx and thiserror
         run: bash scripts/tests/check-store-schema-deps.test.sh && bash scripts/check-store-schema-deps.sh
 
+      # state-transition/testing and fork-choice/testing stay dev-only.
+      # The bash tests use fixture workspaces, then check this workspace.
+      # Do not set CARGO_NET_OFFLINE. cargo metadata --locked reads the lockfile.
+      - name: state-transition testing feature stays dev-only
+        run: bash scripts/tests/check-stf-testing.test.sh && bash scripts/check-stf-testing.sh
+
+      - name: fork-choice testing feature stays dev-only
+        run: bash scripts/tests/check-fork-choice-testing.test.sh && bash scripts/check-fork-choice-testing.sh
+
       # 3.9b + 5.15 / #290: graph assertion on a real libssz consumer.
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
@@ -730,6 +739,8 @@ jobs:
           shellcheck scripts/tests/workspace-fixture.sh
           shellcheck scripts/check-verify-cache-deps.sh
           shellcheck scripts/tests/check-verify-cache-deps.test.sh
+          shellcheck scripts/check-stf-testing.sh scripts/check-fork-choice-testing.sh
+          shellcheck -x scripts/tests/check-stf-testing.test.sh scripts/tests/check-fork-choice-testing.test.sh
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
 

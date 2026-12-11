@@ -21,6 +21,9 @@
 //! `ipc` is in `crates/bn`. It depends on `ethswarm-proto` in `bn` and on
 //! `consensus-types` and `network-config` in `common`. Its testkit dev-dependency
 //! is itself.
+//! `fork-choice` is in `crates/bn`. It depends on `consensus-types` in `common`
+//! and on `state-transition` in `bn`. It dev-depends on itself, on `state-transition`,
+//! on `network-config` in `common`, and on `testkit` in `tools`.
 //! `testkit` is in `crates/tools`. It depends on `consensus-types`, `network-config`,
 //! and `crypto-bls` in `common`, and on `p2p-wire`, `engine-api`, `ipc`,
 //! `ethswarm-proto`, and `state-transition` in `bn`. It dev-depends on itself and
@@ -380,6 +383,34 @@ fn ipc_depends_on_bn_and_common_and_not_on_vc() {
     assert!(
         mine.iter().any(|dep| dep.to == "ipc" && dep.kind == DepKind::Dev),
         "ipc must dev-depend on itself for the testkit feature: {mine:?}"
+    );
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    let violations = group_layer_violations(&deps);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn fork_choice_depends_on_bn_common_and_tools_and_not_on_vc() {
+    let root = rvc_architecture_tests::workspace_root();
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let deps = group_deps_from_metadata(&root, packages).expect("group edges");
+    let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "fork-choice").collect();
+    for (to, group, kind) in [
+        ("consensus-types", Group::Common, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Normal),
+        ("state-transition", Group::Bn, DepKind::Dev),
+        ("network-config", Group::Common, DepKind::Dev),
+        ("testkit", Group::Tools, DepKind::Dev),
+    ] {
+        assert!(
+            mine.iter().any(|dep| dep.to == to && dep.to_group == group && dep.kind == kind),
+            "fork-choice must {kind:?}-depend on {to}: {mine:?}"
+        );
+    }
+    assert!(
+        mine.iter().any(|dep| dep.to == "fork-choice" && dep.kind == DepKind::Dev),
+        "fork-choice must dev-depend on itself for the testing feature: {mine:?}"
     );
     assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
     let violations = group_layer_violations(&deps);

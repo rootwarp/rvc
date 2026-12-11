@@ -462,6 +462,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     ),
     // Service contract layer. Edges to ethswarm-proto, consensus-types, and network-config.
     ("ipc", class(Layer::Base, Group::Bn, Product::BeaconNode, "ipc", "service contract layer")),
+    // Pure Gloas fork choice. Edges to consensus-types and state-transition. No I/O and no BLS.
+    (
+        "fork-choice",
+        class(Layer::Base, Group::Bn, Product::BeaconNode, "fork-choice", "Gloas fork choice"),
+    ),
 ];
 
 /// Workspace package snapshot used by generators and gates.
@@ -1341,6 +1346,78 @@ mod unit_tests {
             lines.iter().any(|line| line.starts_with("ipc = { path = \".\"")),
             "the testkit dev-dependency stays a path dependency"
         );
+    }
+
+    #[test]
+    fn fork_choice_is_a_beacon_node_base_crate() {
+        let row = classification_map().get("fork-choice").copied();
+        assert!(
+            row.is_some_and(|row| {
+                row.layer == Layer::Base
+                    && row.group == Group::Bn
+                    && row.product == Product::BeaconNode
+            }),
+            "fork-choice must be a beacon-node Base crate in bn, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn fork_choice_workspace_dependency_pins_version_0_9_0() {
+        let path = workspace_root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
+        assert!(
+            text.contains(
+                "fork-choice = { path = \"crates/bn/fork-choice\", version = \"0.9.0\" }"
+            ),
+            "workspace dependency must pin fork-choice at version 0.9.0"
+        );
+        assert!(
+            text.contains("\"crates/bn/fork-choice\""),
+            "workspace members must include crates/bn/fork-choice"
+        );
+    }
+
+    #[test]
+    fn fork_choice_manifest_uses_workspace_lints_and_version() {
+        let path = workspace_root().join("crates/bn/fork-choice/Cargo.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert!(
+            lines.contains(&"version.workspace = true"),
+            "fork-choice must use the workspace version"
+        );
+        let lints = lines.windows(2).any(|pair| pair == ["[lints]", "workspace = true"]);
+        assert!(lints, "fork-choice must opt in to workspace lints");
+        for dep in [
+            "consensus-types = { workspace = true }",
+            "state-transition = { workspace = true }",
+            "thiserror = { workspace = true }",
+            "sha2 = { workspace = true }",
+            "testkit = { workspace = true }",
+            "network-config = { workspace = true }",
+            "state-transition = { workspace = true, features = [\"testing\"] }",
+        ] {
+            assert!(text.contains(dep), "fork-choice must use the workspace {dep}");
+        }
+        assert!(
+            lines.iter().any(|line| line.starts_with("fork-choice = { path = \".\"")),
+            "the testing dev-dependency stays a path dependency"
+        );
+        assert!(
+            !text.contains("path = \"../"),
+            "fork-choice must not use a relative path to another crate"
+        );
+    }
+
+    #[test]
+    fn fork_choice_production_source_has_no_unsafe() {
+        let root = workspace_root().join("crates/bn/fork-choice");
+        let src = root.join("src");
+        assert!(src.is_dir(), "fork-choice source tree must exist");
+        let mut hits = Vec::new();
+        collect_unsafe_lines(&src, &root, &mut hits);
+        assert!(hits.is_empty(), "production fork-choice source must not use unsafe: {hits:?}");
     }
 
     #[test]

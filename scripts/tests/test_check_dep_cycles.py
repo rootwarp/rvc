@@ -117,13 +117,14 @@ def _real_workspace_result(proc: subprocess.CompletedProcess[str]) -> None:
     those sources while offline. That failure is not a dependency cycle.
     The in-scope crates are consensus-types, crypto-bls, network-config,
     crypto-kzg, engine-api, ethswarm-proto, p2p-wire, state-transition,
-    store-schema, cl-verify-cache, cl-chain-columns, node-key, and ipc.
+    store-schema, cl-verify-cache, cl-chain-columns, node-key, ipc, and
+    fork-choice.
     None of those crates has a cycle.
     """
     assert "dependency cycle:" not in proc.stderr
     if proc.returncode == 0:
-        # Those thirteen crates are the crates under crates/common or crates/bn.
-        assert "no dependency cycles among 13 workspace crates" in proc.stdout
+        # Those fourteen crates are the crates under crates/common or crates/bn.
+        assert "no dependency cycles among 14 workspace crates" in proc.stdout
         return
     assert "cargo metadata failed" in proc.stderr
     assert "offline mode" in proc.stderr
