@@ -289,10 +289,15 @@ async fn three_nodes_threshold_two_start_from_cold_and_sign() {
         .iter()
         .map(|addr| PeerConnectInfo { addr: addr.clone(), sni_cn: String::new() })
         .collect();
-    let requester =
-        GrpcPeerRequester::connect(&infos, None, Duration::from_secs(5), Duration::from_secs(2))
-            .await
-            .expect("lazy connect");
+    let requester = GrpcPeerRequester::connect(
+        &infos,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        Arc::new(SignerMetrics::new().dvt),
+    )
+    .await
+    .expect("lazy connect");
     let coord = cluster.loaded.remove(0);
     let coord_index = coord.index;
     let pubkey = coord.aggregate_pubkey;
@@ -882,9 +887,7 @@ impl PeerSignerService for StubPeer {
     }
 }
 
-#[tokio::test]
-async fn peer_ready_gauge_flips_zero_to_one_on_first_successful_rpc() {
-    let metrics = SignerMetrics::new();
+async fn start_stub_peer() -> (SocketAddr, JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -895,21 +898,32 @@ async fn peer_ready_gauge_flips_zero_to_one_on_first_successful_rpc() {
             .await
             .unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    (addr, handle)
+}
+
+async fn connect_to(peer: &str, metrics: &SignerMetrics) -> GrpcPeerRequester {
+    GrpcPeerRequester::connect(
+        &[PeerConnectInfo { addr: peer.to_string(), sni_cn: String::new() }],
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Arc::new(metrics.dvt.clone()),
+    )
+    .await
+    .expect("lazy connect")
+}
+
+#[tokio::test]
+async fn peer_ready_gauge_flips_zero_to_one_on_first_successful_rpc() {
+    let metrics = SignerMetrics::new();
+    let (addr, handle) = start_stub_peer().await;
 
     let peer = addr.to_string();
     assert!(
         peer_ready_sample(&metrics, &peer).is_none(),
         "gauge must not exist before connect_lazy"
     );
-    let requester = GrpcPeerRequester::connect(
-        &[PeerConnectInfo { addr: peer.clone(), sni_cn: String::new() }],
-        None,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-    )
-    .await
-    .expect("lazy connect");
+    let requester = connect_to(&peer, &metrics).await;
     assert_eq!(peer_ready_sample(&metrics, &peer), Some(0));
 
     let duty = sync_duty([1, 0, 0, 0], [0; 32], [0xAB; 32]);
@@ -917,5 +931,29 @@ async fn peer_ready_gauge_flips_zero_to_one_on_first_successful_rpc() {
     assert_eq!(peer_ready_sample(&metrics, &peer), Some(1));
     requester.request_partial(&peer, &duty, &[0u8; 48], 1).await.expect("second rpc");
     assert_eq!(peer_ready_sample(&metrics, &peer), Some(1));
+    handle.abort();
+}
+
+/// Two signers in one process with the same peer address: each one reports
+/// only its own connect and its own RPCs.
+#[tokio::test]
+async fn peer_ready_is_reported_only_on_the_registry_of_its_own_signer() {
+    let first = SignerMetrics::new();
+    let second = SignerMetrics::new();
+    let (addr, handle) = start_stub_peer().await;
+    let peer = addr.to_string();
+    let samples = || (peer_ready_sample(&first, &peer), peer_ready_sample(&second, &peer));
+    let duty = sync_duty([1, 0, 0, 0], [0; 32], [0xAB; 32]);
+
+    let first_requester = connect_to(&peer, &first).await;
+    assert_eq!(samples(), (Some(0), None));
+    first_requester.request_partial(&peer, &duty, &[0u8; 48], 1).await.expect("first signer rpc");
+    assert_eq!(samples(), (Some(1), None));
+
+    let second_requester = connect_to(&peer, &second).await;
+    assert_eq!(samples(), (Some(1), Some(0)), "a connect must not reset the other signer");
+    let partials = second_requester.request_all_partials(&duty, &[0u8; 48], 1).await;
+    assert_eq!(partials.len(), 1);
+    assert_eq!(samples(), (Some(1), Some(1)));
     handle.abort();
 }

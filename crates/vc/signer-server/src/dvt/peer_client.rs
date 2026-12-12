@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,6 +11,7 @@ use eth_types::ForkName;
 use crate::backend::dvt::{PartialSignDuty, PeerPartial, PeerRequestError, PeerRequester};
 use crate::dvt::allow_list::AllowedPeers;
 use crate::grpc_tls::TlsConfig;
+use crate::metrics::DvtMetrics;
 use crate::proto::signer_v2::peer_signer_service_client::PeerSignerServiceClient;
 use crate::proto::signer_v2::{
     PartialSignAttestationDataRequest, PartialSignBeaconBlockRequest,
@@ -116,6 +118,7 @@ pub fn build_peer_connect_infos(
 pub struct GrpcPeerRequester {
     peers: Vec<(String, PeerSignerServiceClient<Channel>)>,
     timeout: Duration,
+    metrics: Arc<DvtMetrics>,
 }
 
 impl GrpcPeerRequester {
@@ -137,6 +140,9 @@ impl GrpcPeerRequester {
     /// `Err(PeerClientError::Tls)`.  Callers must go through
     /// [`build_peer_connect_infos`] to guarantee `sni_cn` is populated.
     /// Dial is lazy: `connect_lazy` re-dials after a failed RPC once the peer is listening (Q1), so an unreachable peer does not fail startup. `connect_timeout` bounds only the TCP handshake on the first RPC.
+    ///
+    /// `metrics` gets `rvc_dvt_peer_ready`: 0 for each peer here, 1 after the
+    /// first successful RPC to that peer.
     // `connect_lazy` is infallible; callers still `.await`.
     // `PeerClientError::Rpc` holds `tonic::Status` (~200 bytes). Rustc 1.98
     // lints that on async fns; the public error shape stays unchanged.
@@ -146,6 +152,7 @@ impl GrpcPeerRequester {
         tls_config: Option<&TlsConfig>,
         timeout: Duration,
         connect_timeout: Duration,
+        metrics: Arc<DvtMetrics>,
     ) -> Result<Self, PeerClientError> {
         let client_tls = match tls_config {
             Some(tls) => {
@@ -193,10 +200,11 @@ impl GrpcPeerRequester {
 
             let channel = endpoint.connect_timeout(connect_timeout).connect_lazy();
 
-            connected.push((Self::mark_peer(&peer.addr), PeerSignerServiceClient::new(channel)));
+            super::peer_ready::record_configured(&metrics.peer_ready, &peer.addr);
+            connected.push((peer.addr.clone(), PeerSignerServiceClient::new(channel)));
         }
 
-        Ok(Self { peers: connected, timeout })
+        Ok(Self { peers: connected, timeout, metrics })
     }
 
     /// Configured peer addresses. `connect_lazy` has not dialled them yet.
@@ -209,11 +217,6 @@ impl GrpcPeerRequester {
 
     fn uses_gloas_rpc(fork_id: u32) -> bool {
         matches!(ForkName::try_from(fork_id), Ok(name) if name >= ForkName::Gloas)
-    }
-
-    fn mark_peer(addr: &str) -> String {
-        super::peer_ready::record_configured(addr);
-        addr.to_string()
     }
 
     #[allow(clippy::result_large_err)]
@@ -387,7 +390,7 @@ impl GrpcPeerRequester {
         while let Some(join_result) = handles.join_next().await {
             match join_result {
                 Ok(Ok((addr, share_index, sig))) => {
-                    super::peer_ready::record_ready(&addr);
+                    super::peer_ready::record_ready(&self.metrics.peer_ready, &addr);
                     results.push((share_index, sig));
                 }
                 Ok(Err(e)) => {
@@ -435,7 +438,7 @@ impl PeerRequester for GrpcPeerRequester {
         let sig: [u8; 96] = inner.partial_signature.try_into().map_err(|_| {
             PeerRequestError::RequestFailed("invalid signature length from peer".to_string())
         })?;
-        super::peer_ready::record_ready(peer_addr);
+        super::peer_ready::record_ready(&self.metrics.peer_ready, peer_addr);
 
         // gRPC `PartialSignResponse` has no session fields. Do not stamp the
         // request session onto the response (that made the 4.11c tag filter a
@@ -588,6 +591,10 @@ mod tests {
         (addr, calls, handle)
     }
 
+    fn dvt_metrics() -> Arc<DvtMetrics> {
+        Arc::new(crate::metrics::SignerMetrics::new().dvt)
+    }
+
     fn fi(version: u8) -> ForkInfo {
         ForkInfo {
             previous_version: vec![version.saturating_sub(1), 0, 0, 0],
@@ -605,6 +612,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             Duration::from_secs(2),
+            dvt_metrics(),
         )
         .await
         .unwrap();
@@ -660,6 +668,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             Duration::from_secs(2),
+            dvt_metrics(),
         )
         .await
         .unwrap();
@@ -700,6 +709,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             Duration::from_secs(2),
+            dvt_metrics(),
         )
         .await
         .unwrap();
@@ -736,6 +746,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             Duration::from_secs(2),
+            dvt_metrics(),
         )
         .await
         .unwrap();

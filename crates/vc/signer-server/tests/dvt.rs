@@ -17,6 +17,7 @@ use crypto::{EncryptionKdf, Keystore, SecretKey};
 use signer_server::backend::dvt::{PartialSignDuty, PeerRequestError, PeerRequester};
 use signer_server::config::{Backend, HttpTlsMode, ResolvedConfig};
 use signer_server::dvt::peer_client::{GrpcPeerRequester, PeerConnectInfo};
+use signer_server::metrics::SignerMetrics;
 use signer_server::proto::signer_v2::signer_service_client::SignerServiceClient;
 use signer_server::proto::signer_v2::ForkInfo;
 use signer_server::proto::signer_v2::GetStatusRequest;
@@ -379,6 +380,7 @@ async fn connect_timeout_bounds_unfinished_tcp_handshake() {
         None,
         rpc_timeout,
         connect_timeout,
+        Arc::new(SignerMetrics::new().dvt),
     )
     .await
     .expect("lazy connect does not dial");

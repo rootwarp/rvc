@@ -47,6 +47,7 @@ use signer_server::dvt::peer_client::{
 use signer_server::dvt::peer_service::PeerSignerServiceImpl;
 use signer_server::dvt::types::ShareInfo;
 use signer_server::grpc_tls::TlsConfig;
+use signer_server::metrics::SignerMetrics;
 use signer_server::proto::signer_v2::{AttestationData, ForkInfo};
 use signer_server::PeerSignerServiceServerV2;
 
@@ -146,6 +147,7 @@ async fn rpc_after_lazy_connect(peer: &PeerConnectInfo, tls: &TlsConfig) -> Stri
         Some(tls),
         Duration::from_secs(5),
         Duration::from_secs(5),
+        Arc::new(SignerMetrics::new().dvt),
     )
     .await
     .expect("lazy connect does not dial");
