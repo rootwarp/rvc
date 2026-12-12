@@ -36,6 +36,8 @@ const CAPABILITY_REPROBE_SKIP: u32 = 1;
 #[derive(Debug)]
 pub struct BnHealthTracker {
     endpoint: String,
+    /// Place of this node in the pool. `None` for a tracker outside a pool.
+    bn_index: Option<usize>,
     latency_ema_ms: Option<f64>,
     ema_alpha: f64,
     outcomes: VecDeque<bool>,
@@ -54,6 +56,7 @@ impl Clone for BnHealthTracker {
     fn clone(&self) -> Self {
         Self {
             endpoint: self.endpoint.clone(),
+            bn_index: self.bn_index,
             latency_ema_ms: self.latency_ema_ms,
             ema_alpha: self.ema_alpha,
             outcomes: self.outcomes.clone(),
@@ -73,6 +76,7 @@ impl BnHealthTracker {
     pub fn new(endpoint: String) -> Self {
         Self {
             endpoint,
+            bn_index: None,
             latency_ema_ms: None,
             ema_alpha: DEFAULT_EMA_ALPHA,
             outcomes: VecDeque::with_capacity(DEFAULT_WINDOW_SIZE),
@@ -92,6 +96,7 @@ impl BnHealthTracker {
         let new_score = self.score();
         if (new_score - old_score).abs() > 0.01 {
             debug!(
+                bn_index = self.bn_index,
                 bn_url = %RedactedUrl(&self.endpoint),
                 old_score = format!("{:.3}", old_score),
                 new_score = format!("{:.3}", new_score),
@@ -100,6 +105,7 @@ impl BnHealthTracker {
         }
         if !was_healthy && self.is_healthy() {
             info!(
+                bn_index = self.bn_index,
                 bn_url = %RedactedUrl(&self.endpoint),
                 old_status = "unhealthy",
                 new_status = "healthy",
@@ -116,6 +122,7 @@ impl BnHealthTracker {
         let new_score = self.score();
         if (new_score - old_score).abs() > 0.01 {
             debug!(
+                bn_index = self.bn_index,
                 bn_url = %RedactedUrl(&self.endpoint),
                 old_score = format!("{:.3}", old_score),
                 new_score = format!("{:.3}", new_score),
@@ -126,6 +133,7 @@ impl BnHealthTracker {
             // A BN degrading is a handled-but-degraded event (the manager fails
             // over to healthy peers), so it is `warn`, not `info`.
             warn!(
+                bn_index = self.bn_index,
                 bn_url = %RedactedUrl(&self.endpoint),
                 old_status = "healthy",
                 new_status = "unhealthy",
@@ -246,7 +254,14 @@ impl SharedHealthTrackers {
 }
 
 pub fn new_shared_health_trackers(endpoints: &[String]) -> SharedHealthTrackers {
-    let trackers = endpoints.iter().map(|e| BnHealthTracker::new(e.clone())).collect();
+    let trackers = endpoints
+        .iter()
+        .enumerate()
+        .map(|(index, endpoint)| BnHealthTracker {
+            bn_index: Some(index),
+            ..BnHealthTracker::new(endpoint.clone())
+        })
+        .collect();
     SharedHealthTrackers {
         inner: Arc::new(RwLock::new(trackers)),
         write_lock_count: Arc::new(AtomicUsize::new(0)),
@@ -459,8 +474,8 @@ mod tests {
             if transition.contains("secretpw") {
                 return Err(format!("bn_url credentials leaked: {transition}"));
             }
-            if !transition.contains("***:***@") {
-                return Err(format!("bn_url must be redacted: {transition}"));
+            if !transition.contains("bn_url=http://bn:5052/ ") {
+                return Err(format!("bn_url must show only the host and port: {transition}"));
             }
             Ok(())
         });

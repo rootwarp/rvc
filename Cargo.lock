@@ -6171,6 +6171,7 @@ dependencies = [
  "rvc-bn-manager",
  "rvc-crypto",
  "rvc-eth-types",
+ "rvc-observability",
  "rvc-signer",
  "rvc-slashing",
  "rvc-validator-store",
@@ -6318,7 +6319,6 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "tree_hash",
- "url",
  "zeroize",
 ]
 

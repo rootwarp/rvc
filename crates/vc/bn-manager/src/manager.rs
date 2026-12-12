@@ -662,19 +662,21 @@ fn mark_op_incapable(tracker: &mut BnHealthTracker, op_name: &str) {
 pub(crate) fn log_partial_failure_endpoints(
     op_name: &str,
     successes: usize,
-    failures: &[(String, Duration)],
+    failures: &[(usize, String, Duration)],
 ) {
     if successes == 0 || failures.is_empty() {
         return;
     }
     let failed_endpoints: Vec<String> =
-        failures.iter().map(|(endpoint, _)| RedactedUrl(endpoint).to_string()).collect();
+        failures.iter().map(|(_, endpoint, _)| RedactedUrl(endpoint).to_string()).collect();
+    let failed_bn_indices: Vec<usize> = failures.iter().map(|(index, _, _)| *index).collect();
     let failed_latency_ms: Vec<u64> =
-        failures.iter().map(|(_, latency)| latency.as_millis() as u64).collect();
+        failures.iter().map(|(_, _, latency)| latency.as_millis() as u64).collect();
     warn!(
         op = op_name,
         successes,
         failures = failures.len(),
+        failed_bn_indices = ?failed_bn_indices,
         failed_endpoints = ?failed_endpoints,
         failed_latency_ms = ?failed_latency_ms,
         "partial broadcast failure"
@@ -861,7 +863,8 @@ impl BnManager {
 
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 return Err(BnManagerError::InvalidEndpoint(format!(
-                    "endpoint must use http or https scheme: {endpoint}"
+                    "endpoint must use http or https scheme: {}",
+                    RedactedUrl(endpoint)
                 )));
             }
 
@@ -1754,6 +1757,7 @@ impl BnManager {
             self.after_selection(i);
             let attempt_span = tracing::info_span!(
                 "bn.attempt",
+                bn_index = i,
                 bn_url = %RedactedUrl(client.endpoint()),
             );
             let start = tokio::time::Instant::now();
@@ -1801,7 +1805,9 @@ impl BnManager {
                     } else if let Some(&next_i) = indices.get(pos + 1) {
                         let next_client = &self.clients[next_i];
                         warn!(
+                            bn_index = i,
                             failed_bn = %RedactedUrl(client.endpoint()),
+                            selected_bn_index = next_i,
                             selected_bn = %RedactedUrl(next_client.endpoint()),
                             reason = %e,
                             "BN failover triggered"
@@ -1870,8 +1876,11 @@ impl BnManager {
             .iter()
             .map(|&stamp| {
                 let client = &self.clients[stamp.index];
-                let span =
-                    tracing::info_span!("bn.attempt", bn_url = %RedactedUrl(client.endpoint()));
+                let span = tracing::info_span!(
+                    "bn.attempt",
+                    bn_index = stamp.index,
+                    bn_url = %RedactedUrl(client.endpoint()),
+                );
                 let fut = op(client).instrument(span);
                 async move {
                     let start = tokio::time::Instant::now();
@@ -1896,6 +1905,7 @@ impl BnManager {
                     }
                     warn!(
                         op = OP,
+                        bn_index = stamp.index,
                         endpoint = %RedactedUrl(self.clients[stamp.index].endpoint()),
                         timeout_ms = limit.as_millis() as u64,
                         "BN did not answer the header lookup in time"
@@ -1918,12 +1928,12 @@ impl BnManager {
                 Ok(header) => headers.push((stamp.index, elapsed, *header)),
                 Err(err) if is_api_not_found(err) => {
                     let endpoint = RedactedUrl(self.clients[stamp.index].endpoint());
-                    debug!(op = OP, %endpoint, block_id, "BN has no block at that id");
+                    debug!(op = OP, bn_index = stamp.index, %endpoint, block_id, "BN has no block at that id");
                     not_found.push((stamp.index, elapsed));
                 }
                 Err(err) => {
                     let endpoint = RedactedUrl(self.clients[stamp.index].endpoint());
-                    warn!(op = OP, %endpoint, error = %err, "BN header lookup failed");
+                    warn!(op = OP, bn_index = stamp.index, %endpoint, error = %err, "BN header lookup failed");
                     outcomes.push((stamp.index, error_outcome(OP, err)));
                 }
             }
@@ -1952,6 +1962,7 @@ impl BnManager {
             if wrong_slot || outvoted || agreed.is_none() {
                 warn!(
                     op = OP,
+                    bn_index = index,
                     endpoint = %RedactedUrl(self.clients[index].endpoint()),
                     block_id,
                     header_slot = header.slot,
@@ -2053,6 +2064,7 @@ impl BnManager {
             tried += 1;
             let attempt_span = tracing::info_span!(
                 "bn.attempt",
+                bn_index = i,
                 bn_url = %RedactedUrl(client.endpoint()),
             );
             let start = tokio::time::Instant::now();
@@ -2119,7 +2131,9 @@ impl BnManager {
                     if let Some(&next_i) = indices.get(pos + 1) {
                         let next_client = &self.clients[next_i];
                         warn!(
+                            bn_index = i,
                             failed_bn = %RedactedUrl(client.endpoint()),
+                            selected_bn_index = next_i,
                             selected_bn = %RedactedUrl(next_client.endpoint()),
                             reason = %e,
                             "BN failover triggered"
@@ -2284,6 +2298,7 @@ impl BnManager {
             tried += 1;
             let attempt_span = tracing::info_span!(
                 "bn.attempt",
+                bn_index = i,
                 bn_url = %RedactedUrl(client.endpoint()),
             );
             let start = tokio::time::Instant::now();
@@ -2342,7 +2357,9 @@ impl BnManager {
                     if is_production_failover_error(&e) {
                         if let Some(&next_i) = indices.get(pos + 1) {
                             warn!(
+                                bn_index = i,
                                 failed_bn = %RedactedUrl(client.endpoint()),
+                                selected_bn_index = next_i,
                                 selected_bn = %RedactedUrl(self.clients[next_i].endpoint()),
                                 reason = %e,
                                 "BN failover triggered"
@@ -2707,6 +2724,7 @@ impl BnManager {
             let start = tokio::time::Instant::now();
             let attempt_span = tracing::info_span!(
                 "bn.attempt",
+                bn_index = i,
                 bn_url = %RedactedUrl(client.endpoint()),
             );
             match await_attempt(op_name, bound, op(client)).instrument(attempt_span).await {
@@ -2962,11 +2980,11 @@ impl BnManager {
         // Latencies stay on the outcomes; both are redacted at the log site.
         let erred: std::collections::HashSet<&str> =
             broadcast.failures().into_iter().map(|(endpoint, _)| endpoint).collect();
-        let failures: Vec<(String, Duration)> = broadcast
+        let failures: Vec<(usize, String, Duration)> = broadcast
             .outcomes
             .iter()
             .filter(|outcome| erred.contains(outcome.endpoint.as_str()))
-            .map(|outcome| (outcome.endpoint.clone(), outcome.latency))
+            .map(|outcome| (outcome.index, outcome.endpoint.clone(), outcome.latency))
             .collect();
         log_partial_failure_endpoints(op_name, successes, &failures);
     }

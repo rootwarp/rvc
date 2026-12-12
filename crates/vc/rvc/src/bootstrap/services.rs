@@ -22,7 +22,7 @@ use super::enablement::EnablementHandles;
 use super::keys::LoadedKeys;
 use super::BootstrapError;
 use crate::beacon_adapter::BeaconBlockAdapter;
-use crate::config::{redact_url, redact_urls, Config, ServiceBuilder};
+use crate::config::{log_url, log_urls, Config, ServiceBuilder};
 use crate::orchestrator::OrchestratorConfig;
 use crate::quiesce::QuiesceRegistry;
 use crate::startup::{self, StartupError};
@@ -69,17 +69,17 @@ fn log_remote_signer_url(config: &Config) {
     };
     if !config.keymanager.enabled {
         warn!(
-            url = %redact_url(url),
+            url = %log_url(url),
             "Remote signer URL configured but Keymanager API is disabled; \
              enable --keymanager-enabled to manage remote keys at runtime"
         );
     }
-    info!(url = %redact_url(url), "Remote signer URL configured");
+    info!(url = %log_url(url), "Remote signer URL configured");
 }
 
 fn log_proposer_nodes(proposer_nodes: &[String]) {
     info!(
-        proposer_nodes = ?redact_urls(proposer_nodes),
+        proposer_nodes = ?log_urls(proposer_nodes),
         "Proposer nodes configured — block production will use dedicated pool"
     );
 }
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     #[tracing_test::traced_test]
     fn proposer_node_logs_are_redacted() {
-        log_proposer_nodes(&["http://pn1:5052/?apikey=PNSECRET".to_string()]);
+        log_proposer_nodes(&["http://pn1:5052/PNSECRET/?apikey=PNSECRET".to_string()]);
         assert!(logs_contain("Proposer nodes configured"));
         assert!(logs_contain("pn1:5052"));
         assert!(!logs_contain("PNSECRET"));
@@ -361,7 +361,7 @@ mod tests {
     fn remote_signer_url_logs_are_redacted() {
         let mut config = Config::default();
         config.keymanager.remote_signer_url =
-            Some("https://alice:RSSECRET@signer:9000/?k=RSTOKEN".to_string());
+            Some("https://alice:RSSECRET@signer:9000/RSTOKEN?k=RSTOKEN".to_string());
         config.keymanager.enabled = false;
         log_remote_signer_url(&config);
         assert!(logs_contain("Remote signer URL configured"));

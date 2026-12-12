@@ -24,7 +24,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tonic = { workspace = true, features = ["transport", "tls-ring"] }
 tracing.workspace = true
 tree_hash.workspace = true
-url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

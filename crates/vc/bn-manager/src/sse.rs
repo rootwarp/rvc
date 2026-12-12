@@ -237,6 +237,7 @@ fn forward_sse_message(
                 }
                 Err(TrySendError::Closed(_)) => {
                     warn!(
+                        bn_index = index,
                         bn_url = %RedactedUrl(endpoint),
                         "SSE callback consumer exited; reconnecting"
                     );
@@ -492,7 +493,9 @@ async fn subscribe_events_admitted_inner<F>(
             if configs.len() > 1 {
                 let next_idx = (current_idx + 1) % configs.len();
                 warn!(
+                    bn_index = current_idx,
                     from = %RedactedUrl(&configs[current_idx].endpoint),
+                    selected_bn_index = next_idx,
                     to = %RedactedUrl(&configs[next_idx].endpoint),
                     "SSE failover to secondary endpoint"
                 );
@@ -540,6 +543,7 @@ async fn subscribe_events_admitted_inner<F>(
             format!("{}/eth/v1/events?topics={}", beacon::request_base(&config.endpoint), topics);
 
         debug!(
+            bn_index = current_idx,
             bn_url = %RedactedUrl(&config.endpoint),
             event_types = %topics,
             "Connecting to SSE stream"
@@ -570,12 +574,14 @@ async fn subscribe_events_admitted_inner<F>(
             Ok(resp) => resp,
             Err(err) => {
                 warn!(
+                    bn_index = current_idx,
                     bn_url = %RedactedUrl(endpoint),
                     reason = %err,
                     "SSE disconnection"
                 );
                 consecutive_failures += 1;
                 info!(
+                    bn_index = current_idx,
                     bn_url = %RedactedUrl(endpoint),
                     attempt = consecutive_failures,
                     "SSE reconnecting"
@@ -587,6 +593,7 @@ async fn subscribe_events_admitted_inner<F>(
 
         if resp.status() != reqwest::StatusCode::OK {
             warn!(
+                bn_index = current_idx,
                 bn_url = %RedactedUrl(endpoint),
                 status = %resp.status(),
                 "SSE response status is not 200; dropping connection"
@@ -594,6 +601,7 @@ async fn subscribe_events_admitted_inner<F>(
             consecutive_failures += 1;
             drop(resp);
             info!(
+                bn_index = current_idx,
                 bn_url = %RedactedUrl(endpoint),
                 attempt = consecutive_failures,
                 "SSE reconnecting"
@@ -606,12 +614,14 @@ async fn subscribe_events_admitted_inner<F>(
         if !content_type.as_ref().is_some_and(content_type_is_event_stream) {
             warn!(
                 content_type = ?content_type,
+                bn_index = current_idx,
                 bn_url = %RedactedUrl(endpoint),
                 "SSE response Content-Type is not text/event-stream; dropping connection"
             );
             consecutive_failures += 1;
             drop(resp);
             info!(
+                bn_index = current_idx,
                 bn_url = %RedactedUrl(endpoint),
                 attempt = consecutive_failures,
                 "SSE reconnecting"
@@ -621,6 +631,7 @@ async fn subscribe_events_admitted_inner<F>(
         }
 
         debug!(
+            bn_index = current_idx,
             bn_url = %RedactedUrl(endpoint),
             event_types = %topics,
             "SSE connection established"
@@ -637,6 +648,7 @@ async fn subscribe_events_admitted_inner<F>(
                 }
                 _ = tokio::time::sleep_until(progress.since + slot * STALL_SLOTS) => {
                     warn!(
+                        bn_index = current_idx,
                         bn_url = %RedactedUrl(endpoint),
                         reason = "no new slot in time",
                         "SSE disconnection"
@@ -681,6 +693,7 @@ async fn subscribe_events_admitted_inner<F>(
                             Ok(keep_going) => !keep_going,
                             Err(err) => {
                                 warn!(
+                                    bn_index = current_idx,
                                     bn_url = %RedactedUrl(endpoint),
                                     error = %err,
                                     cap = max_event_bytes,
@@ -708,6 +721,7 @@ async fn subscribe_events_admitted_inner<F>(
                             )
                         }) {
                             warn!(
+                                bn_index = current_idx,
                                 bn_url = %RedactedUrl(endpoint),
                                 error = %err,
                                 cap = max_event_bytes,
@@ -716,6 +730,7 @@ async fn subscribe_events_admitted_inner<F>(
                         }
                     }
                     warn!(
+                        bn_index = current_idx,
                         bn_url = %RedactedUrl(endpoint),
                         reason = "stream ended",
                         "SSE disconnection"
@@ -726,6 +741,7 @@ async fn subscribe_events_admitted_inner<F>(
                 Err(err) => {
                     note_lost(current_idx);
                     warn!(
+                        bn_index = current_idx,
                         bn_url = %RedactedUrl(endpoint),
                         reason = %beacon::transport_error_text(err),
                         "SSE disconnection"
@@ -742,6 +758,7 @@ async fn subscribe_events_admitted_inner<F>(
         drop(resp);
 
         info!(
+            bn_index = current_idx,
             bn_url = %RedactedUrl(endpoint),
             attempt = consecutive_failures,
             "SSE reconnecting"
@@ -2819,8 +2836,7 @@ mod tests {
 
     /// Runs the subscriber on `http://user:<marker>@<host>/<marker>/?<marker>`
     /// until its first disconnection. Returns the `reason` of that event. No
-    /// field has a marker. `bn_url` shows the endpoint through `RedactedUrl`
-    /// (#669, #1045), which hides only the userinfo.
+    /// field has a marker.
     async fn first_disconnection_reason(host: &str) -> String {
         use tracing_subscriber::layer::SubscriberExt;
 
@@ -2843,12 +2859,7 @@ mod tests {
         let events = events.lock().expect("The lock must not be poisoned.");
         for fields in events.iter() {
             for (name, value) in fields {
-                let markers: &[&str] = if name == "bn_url" {
-                    &[USER_MARKER]
-                } else {
-                    &[PATH_MARKER, QUERY_MARKER, USER_MARKER]
-                };
-                for marker in markers {
+                for marker in [PATH_MARKER, QUERY_MARKER, USER_MARKER] {
                     assert!(
                         !value.contains(marker),
                         "The field {name} contains {marker}: {fields:?}"

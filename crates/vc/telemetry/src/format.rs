@@ -1010,7 +1010,7 @@ mod tests {
         // what `observability::logging::TruncatedPubkey` / `RedactedUrl` produce at the
         // VALUE level before the field is handed to any layer).
         let redacted_pubkey = "0x93247f2209...611df74a";
-        let redacted_url = "http://***:***@beacon.internal:5052/";
+        let redacted_url = "http://beacon.internal:5052/";
 
         let buf = SharedBuf::default();
         let layer =

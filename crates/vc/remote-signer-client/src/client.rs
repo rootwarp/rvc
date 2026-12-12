@@ -248,14 +248,11 @@ impl RemoteSigner {
         let identifier = format!("0x{}", hex::encode(pubkey));
         let url = format!("{}/api/v1/eth2/sign/{}", self.url, identifier);
 
-        // Logged URL truncates the pubkey path segment; the real request uses `url`.
-        let log_url =
-            format!("{}/api/v1/eth2/sign/{}", self.url, TruncatedPubkey::new(&identifier));
-
         let span = tracing::info_span!(
             "sign.remote",
             http.method = "POST",
-            http.url = %RedactedUrl(&log_url),
+            http.url = %RedactedUrl(&self.url),
+            pubkey = %TruncatedPubkey::new(&identifier),
             http.status_code = tracing::field::Empty,
             signer_type = "remote",
             web3signer_type = request.payload.type_name(),

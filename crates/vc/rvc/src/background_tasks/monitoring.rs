@@ -5,7 +5,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, Instrument};
 
-use crate::config::redact_url;
+use crate::config::log_url;
 
 /// beaconcha.in monitoring API v1 payload for the validator process.
 #[derive(Debug, Clone, Serialize)]
@@ -140,7 +140,7 @@ pub async fn start_monitoring_push(
 ) {
     if !config.insecure && !config.endpoint.starts_with("https://") {
         warn!(
-            endpoint = %redact_url(&config.endpoint),
+            endpoint = %log_url(&config.endpoint),
             "Monitoring endpoint requires HTTPS. Use --monitoring-endpoint-insecure to allow HTTP."
         );
         return;

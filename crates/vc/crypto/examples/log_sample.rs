@@ -6,7 +6,8 @@
 //! CI runs: `cargo run -p rvc-crypto --example log_sample > emitted-trace.log`
 //! then gitleaks scans `emitted-trace.log`. Secret-shaped inputs are logged THROUGH
 //! `TruncatedRoot` / `TruncatedPubkey` / `RedactedUrl`, so only truncated/redacted forms
-//! appear — the full pubkey/root hex and the URL password must be ABSENT from the output.
+//! appear — the full pubkey/root hex and the URL userinfo, path, query and fragment must be
+//! ABSENT from the output.
 //!
 //! The inputs here are not real secrets, but they are the *shape* of values the wrappers
 //! must never emit verbatim (a 96-hex pubkey, a 64-byte-ish root, a `user:pass@` URL).
@@ -34,7 +35,8 @@ fn main() {
         trace_id_bytes[0] = 1;
     }
     let trace_id = hex::encode(trace_id_bytes);
-    let credentialed_url = "https://user:hunter2pw@beacon.example.com:5052/eth/v1/node/version";
+    let credentialed_url =
+        "https://user:hunter2pw@beacon.example.com:5052/path-secret?token=query-secret#frag-secret";
 
     let req_id = new_request_id();
 

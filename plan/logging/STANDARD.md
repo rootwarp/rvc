@@ -117,7 +117,7 @@ Standardize on the existing redaction primitives, **hard-forbid** raw secrets at
 |---|---|---|
 | Public key (hex string) | `crypto::logging::TruncatedPubkey` + `%` | `0x{first10}...{last8}` |
 | 32-byte root / signature / hash (`&[u8]`) | `crypto::logging::TruncatedRoot` + `%` | `0x{first10hex}...{last8hex}` |
-| URL / endpoint (`bn_url`) | `crypto::logging::RedactedUrl` + `%` (the workspace-wide mandate) | `***:***@host` (strips `user:pass@`) |
+| URL / endpoint (`bn_url`) | `crypto::logging::RedactedUrl` + `%` (the workspace-wide mandate) | `scheme://host[:port]/`, or `<invalid endpoint>`; add `bn_index` to tell nodes on one host apart |
 
 > `telemetry`'s init-time endpoint redactor `redact_endpoint` renders `***@host` (no `:***`) and is
 > telemetry-internal; for the `bn_url` event field use `RedactedUrl`. **Caveat on `TruncatedPubkey`:**

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::bootstrap::{ShutdownTier, TaskExecutor};
-use crate::config::{redact_url, Config};
+use crate::config::{log_url, Config};
 use crate::deletion_denylist::DeletionDenylist;
 use crate::key_admission::{AdmissionOutcome, KeyAdmissionService};
 
@@ -149,7 +149,7 @@ impl Web3SignerKeyRefresh {
     ) -> Self {
         Self {
             config: RemoteSignerConfig::new(url),
-            url: redact_url(url),
+            url: log_url(url),
             composite_signer,
             denylist,
             admissions,
@@ -333,7 +333,7 @@ pub(crate) fn spawn_web3signer_key_refresh(
         refresh.run(WEB3SIGNER_KEY_REFRESH_INTERVAL, executor.token()),
     );
     info!(
-        url = %redact_url(url),
+        url = %log_url(url),
         interval_secs = WEB3SIGNER_KEY_REFRESH_INTERVAL.as_secs(),
         "Web3Signer key refresh task started"
     );

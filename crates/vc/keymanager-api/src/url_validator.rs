@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use observability::logging::RedactedUrl;
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
@@ -54,7 +55,7 @@ pub fn validate_remote_signer_url(
     match url.scheme() {
         "https" => {}
         "http" if allow_insecure => {
-            tracing::warn!(url = %url, "Remote signer URL uses plaintext HTTP");
+            tracing::warn!(url = %RedactedUrl(url_str), "Remote signer URL uses plaintext HTTP");
         }
         "http" => {
             return Err(UrlValidationError::HttpNotAllowed);
@@ -286,6 +287,37 @@ mod tests {
     fn test_http_url_accepted_with_flag() {
         let result = validate_remote_signer_url("http://signer.example.com:9000", true);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_plaintext_http_warning_shows_only_the_host() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("output lock").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Output::default();
+        let writer = output.clone();
+        let subscriber =
+            tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            validate_remote_signer_url("http://s3user:s3pass@signer.example:9000/s3path", true)
+                .expect("The flag must allow plaintext HTTP.");
+        });
+
+        let bytes = output.0.lock().expect("output lock").clone();
+        let line = String::from_utf8(bytes).expect("The log must be UTF-8.");
+        assert!(line.contains("url=http://signer.example:9000/\n"), "{line}");
+        for secret in ["s3user", "s3pass", "s3path"] {
+            assert!(!line.contains(secret), "{line}");
+        }
     }
 
     #[test]

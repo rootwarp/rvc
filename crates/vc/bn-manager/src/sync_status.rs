@@ -161,6 +161,7 @@ pub async fn check_all_sync_statuses_publishing(
         let old_status = previous.get(i).map(|d| d.status).unwrap_or(BnSyncStatus::Unknown);
         if old_status != detail.status {
             info!(
+                bn_index = i,
                 bn_url = %RedactedUrl(&endpoint),
                 sync_distance = detail.sync_distance.map(|d| d.to_string()).as_deref().unwrap_or("unknown"),
                 old_status = ?old_status,

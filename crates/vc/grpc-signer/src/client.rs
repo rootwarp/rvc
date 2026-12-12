@@ -38,7 +38,6 @@ use async_trait::async_trait;
 use tonic::transport::Channel;
 use tracing::Instrument;
 use tree_hash::TreeHash;
-use url::Url;
 use zeroize::Zeroizing;
 
 use crypto::typed_signer::SignContext;
@@ -57,7 +56,7 @@ use eth_types::{
     DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE, DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
     DOMAIN_VOLUNTARY_EXIT,
 };
-use observability::logging::TruncatedPubkey;
+use observability::logging::{RedactedUrl, TruncatedPubkey};
 
 use crate::proto::signer_v2::signer_service_client::SignerServiceClient as SignerServiceClientV2;
 use crate::proto::signer_v2::{
@@ -82,18 +81,6 @@ pub const SIGNER_V2_PACKAGE_NAME: &str = "signer.v2";
 /// `http://` gRPC remote-signer URLs.  `https://` URLs always pass without
 /// consulting this variable.
 pub const REMOTE_SIGNER_INSECURE_ENV_VAR: &str = "RVC_REMOTE_SIGNER_ALLOW_INSECURE";
-
-fn redact_url(url: &str) -> String {
-    if let Ok(mut parsed) = Url::parse(url) {
-        if parsed.password().is_some() || !parsed.username().is_empty() {
-            let _ = parsed.set_username("***");
-            let _ = parsed.set_password(Some("***"));
-        }
-        parsed.to_string()
-    } else {
-        url.to_string()
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct GrpcRemoteSignerConfig {
@@ -198,13 +185,13 @@ impl GrpcRemoteSigner {
 
         let channel = build_endpoint(&url, tls)?.connect().await.map_err(|e| {
             tracing::error!(
-                endpoint = %redact_url(&url),
+                endpoint = %RedactedUrl(&url),
                 error = %e,
                 "gRPC signer connection failed"
             );
             SigningError::RemoteSignerError(format!(
                 "failed to connect to {}: {e}",
-                redact_url(&url)
+                RedactedUrl(&url)
             ))
         })?;
 
@@ -219,7 +206,7 @@ impl GrpcRemoteSigner {
             .await
             .map_err(|e| {
                 tracing::error!(
-                    endpoint = %redact_url(&url),
+                    endpoint = %RedactedUrl(&url),
                     error = %e,
                     "gRPC signer connection failed during key listing"
                 );
@@ -236,7 +223,7 @@ impl GrpcRemoteSigner {
         let client_v2 = SignerServiceClientV2::new(channel);
 
         tracing::info!(
-            endpoint = %redact_url(&url),
+            endpoint = %RedactedUrl(&url),
             tls_enabled,
             key_count = pubkeys.len(),
             "gRPC signer connection established (v2 typed RPCs)"
@@ -425,7 +412,7 @@ impl GrpcRemoteSigner {
             "sign.grpc_remote_typed",
             signer_type = "grpc_remote_typed",
             duty_type,
-            grpc.url = %redact_url(&self.url),
+            grpc.url = %RedactedUrl(&self.url),
         );
 
         async {
@@ -1122,30 +1109,6 @@ mod tests {
         assert!(config.tls_cert.is_some());
         assert!(config.tls_key.is_some());
         assert!(config.tls_ca_cert.is_some());
-    }
-
-    #[test]
-    fn test_redact_url_hides_credentials() {
-        let url = "http://user:pass@example.com:50051";
-        let redacted = redact_url(url);
-        assert!(!redacted.contains("user"));
-        assert!(!redacted.contains("pass"));
-        assert!(redacted.contains("***"));
-        assert!(redacted.contains("example.com"));
-    }
-
-    #[test]
-    fn test_redact_url_preserves_url_without_credentials() {
-        let url = "http://example.com:50051";
-        let redacted = redact_url(url);
-        assert_eq!(redacted, "http://example.com:50051/");
-    }
-
-    #[test]
-    fn test_redact_url_handles_invalid_url() {
-        let url = "not-a-url";
-        let redacted = redact_url(url);
-        assert_eq!(redacted, "not-a-url");
     }
 
     #[test]

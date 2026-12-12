@@ -27,7 +27,7 @@ use super::{
     build_services, connect_beacon, load_signing_keys, open_slashing_db, wire_signing_enablement,
     BeaconHandles, BootstrapError, EnablementHandles, LoadedKeys, ServiceHandles,
 };
-use crate::config::{redact_url, Config};
+use crate::config::{log_url, log_urls, Config};
 use crate::deletion_denylist::DeletionDenylist;
 use crate::index_resolver::{spawn_index_resolver, IndexResolverDeps};
 use crate::key_admission::{AdmissionSource, KeyAdmissionService};
@@ -105,11 +105,9 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let startup_time = std::time::Instant::now();
     let shutdown_token = executor.token();
 
-    let redacted_nodes: Vec<String> =
-        config.effective_beacon_nodes().iter().map(|u| redact_url(u)).collect();
     info!(
-        beacon_url = %redact_url(&config.beacon_url),
-        beacon_nodes = ?redacted_nodes,
+        beacon_url = %log_url(&config.beacon_url),
+        beacon_nodes = ?log_urls(&config.effective_beacon_nodes()),
         network = %config.network,
         metrics_address = %config.metrics_address,
         metrics_port = config.metrics_port,

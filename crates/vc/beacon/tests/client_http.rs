@@ -6002,7 +6002,8 @@ async fn test_credentialed_endpoint_redacted_in_logs() {
     assert!(result.is_ok(), "credentialed request should still succeed: {result:?}");
 
     // The emitted log fields show the redacted form, never the password.
-    assert!(logs_contain("***:***@"), "credentials must be redacted (bn_url/endpoint)");
+    let shown = format!("bn_url={}/ ", server.uri());
+    assert!(logs_contain(&shown), "bn_url must show only the scheme, host and port");
     assert!(!logs_contain("secretpw"), "the password must never appear in any log line");
 }
 

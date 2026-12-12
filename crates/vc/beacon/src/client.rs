@@ -270,7 +270,7 @@ impl BeaconClient {
         if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
             return Err(BeaconError::InvalidUrl(format!(
                 "endpoint must start with http:// or https://: {}",
-                endpoint
+                RedactedUrl(endpoint)
             )));
         }
 
@@ -410,9 +410,7 @@ impl BeaconClient {
     /// being passed here.
     fn resolve_url(&self, path: &str) -> Result<String, BeaconError> {
         let endpoint = crate::request_base(&self.config.endpoint);
-        let origin = url::Url::parse(endpoint).map_err(|e| {
-            BeaconError::InvalidUrl(format!("invalid endpoint '{}': {e}", self.config.endpoint))
-        })?;
+        let origin = url::Url::parse(endpoint).map_err(invalid_endpoint)?;
 
         // Scheme-relative references (`//host/...`) rewrite authority under join.
         // Historical concat could not do that; refuse them explicitly.
@@ -425,9 +423,7 @@ impl BeaconClient {
         // Join against `endpoint/` so a leading-slash path is treated as a path
         // reference relative to the beacon origin (same host as string concat).
         let base = format!("{}/", endpoint);
-        let base_url = url::Url::parse(&base).map_err(|e| {
-            BeaconError::InvalidUrl(format!("invalid endpoint '{}': {e}", self.config.endpoint))
-        })?;
+        let base_url = url::Url::parse(&base).map_err(invalid_endpoint)?;
         let rel = path.trim_start_matches('/');
         let joined = base_url
             .join(rel)
@@ -1815,7 +1811,7 @@ impl BeaconClient {
     /// keep only the HTTP status and the error class, with no response text
     /// and no endpoint (1044-B3). Its 2 WARN events have no endpoint. The HTTP
     /// span and the retry logs show the endpoint through `RedactedUrl`, which
-    /// hides only the user name and the password (self-check F3).
+    /// shows only the scheme, the host and the port.
     pub async fn submit_beacon_committee_subscriptions_gated(
         &self,
         subscriptions: &[BeaconCommitteeSubscription],
@@ -2317,6 +2313,12 @@ impl BeaconClient {
             Err(Self::api_error_from_response(response).await)
         }
     }
+}
+
+/// The configured endpoint does not parse. The error does not quote it: the
+/// text can hold a password or a token.
+fn invalid_endpoint(err: url::ParseError) -> BeaconError {
+    BeaconError::InvalidUrl(format!("the configured endpoint is not a valid URL: {err}"))
 }
 
 /// `err` with no response text, no transport message and no endpoint. The

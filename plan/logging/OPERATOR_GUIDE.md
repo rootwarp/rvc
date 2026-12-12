@@ -169,8 +169,11 @@ event — so you grep one of them and get the whole trace.
 
 - **`pubkey` is always truncated** to `0x{first10}...{last8}` (via
   `crypto::logging::TruncatedPubkey`). The full key never appears.
-- **`bn_url` and any endpoint are always redacted** — `user:pass@` becomes `***:***@`
-  (via `crypto::logging::RedactedUrl`). Raw credentials never appear in a log line.
+- **`bn_url` and any endpoint show only `scheme://host[:port]/`** (via
+  `observability::logging::RedactedUrl`). The user name, the password, the path, the query
+  and the fragment never appear in a log line, and an endpoint that is not a URL with a host
+  shows as `<invalid endpoint>`. Search the logs by host and port. If nodes share one host,
+  use `bn_index`, the place of the node in the configured list, which starts at 0.
 - **Roots / signatures are truncated** to `0x{first10hex}...{last8hex}` (via
   `TruncatedRoot`); a full signing root or signature is never logged.
 - **Secret keys, keystore passwords, mnemonics, full signing payloads** are forbidden at
@@ -361,7 +364,7 @@ queries.
 
 **Redaction is identical in both formats.** Secrets are redacted at the **value** level
 *before* a field is recorded — a `pubkey` is the truncated `0x{first10}...{last8}` string
-(via `TruncatedPubkey`), a beacon URL is credential-stripped (`RedactedUrl`), and roots /
+(via `TruncatedPubkey`), a beacon URL shows only the scheme, host and port (`RedactedUrl`), and roots /
 signatures are truncated (`TruncatedRoot`). The JSON profile serializes those
 already-redacted values verbatim, so **JSON is not a redaction bypass**: the full 96-char
 pubkey, URL credentials, and full roots/signatures never appear in either format (proven by

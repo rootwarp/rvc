@@ -34,22 +34,36 @@ impl std::fmt::Display for TruncatedPubkey<'_> {
     }
 }
 
-/// Displays a URL with username/password replaced by `***`.
+/// Displays only `scheme://host[:port]/` of a URL.
 ///
-/// Uses `url::Url::parse` internally. If parsing fails, displays the raw string.
+/// The user name, the password, the path, the query and the fragment can each
+/// hold a secret, so none of them is shown. An input that does not parse, or
+/// that has no host, shows as `<invalid endpoint>`. Two nodes behind one host
+/// have the same text: a log site that must tell them apart adds `bn_index`.
+///
+/// ```
+/// use rvc_observability::logging::RedactedUrl;
+///
+/// let shown = RedactedUrl("https://user:pw@bn.example:5052/key?token=t#f").to_string();
+/// assert_eq!(shown, "https://bn.example:5052/");
+/// assert_eq!(RedactedUrl("http://user:pw@[::1").to_string(), "<invalid endpoint>");
+/// ```
 pub struct RedactedUrl<'a>(pub &'a str);
 
 impl std::fmt::Display for RedactedUrl<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Ok(mut parsed) = url::Url::parse(self.0) {
-            if parsed.password().is_some() || !parsed.username().is_empty() {
-                let _ = parsed.set_username("***");
-                let _ = parsed.set_password(Some("***"));
-            }
-            write!(f, "{parsed}")
-        } else {
-            write!(f, "{}", self.0)
+        let parsed = url::Url::parse(self.0).ok();
+        let Some((url, host)) = parsed.as_ref().and_then(|url| {
+            let host = url.host_str().filter(|host| !host.is_empty())?;
+            Some((url, host))
+        }) else {
+            return f.write_str("<invalid endpoint>");
+        };
+        write!(f, "{}://{host}", url.scheme())?;
+        if let Some(port) = url.port() {
+            write!(f, ":{port}")?;
         }
+        f.write_str("/")
     }
 }
 
@@ -425,34 +439,95 @@ mod tests {
 
     // --- RedactedUrl tests ---
 
+    /// Asserts the exact text, and that no secret value is in it.
+    fn assert_redacted(input: &str, expected: &str, secrets: &[&str]) {
+        let shown = RedactedUrl(input).to_string();
+        for secret in secrets {
+            assert!(input.contains(secret), "{input:?} must contain {secret:?}");
+            assert!(!shown.contains(secret), "{input:?} shows {secret:?}: {shown}");
+        }
+        assert_eq!(shown, expected, "{input:?}");
+    }
+
     #[test]
     fn test_redacted_url_with_credentials() {
-        let url = "http://user:pass@example.com/path";
-        let result = RedactedUrl(url).to_string();
-        assert!(result.contains("***:***@"));
-        assert!(result.contains("example.com/path"));
-    }
-
-    #[test]
-    fn test_redacted_url_without_credentials() {
-        let url = "http://example.com/path";
-        let result = RedactedUrl(url).to_string();
-        assert_eq!(result, "http://example.com/path");
-    }
-
-    #[test]
-    fn test_redacted_url_invalid() {
-        let url = "not a url";
-        let result = RedactedUrl(url).to_string();
-        assert_eq!(result, "not a url");
+        let input = "http://s3user:s3pass@example.com:5052/";
+        assert_redacted(input, "http://example.com:5052/", &["s3user", "s3pass"]);
     }
 
     #[test]
     fn test_redacted_url_username_only() {
-        let url = "http://user@example.com/path";
-        let result = RedactedUrl(url).to_string();
-        assert!(result.contains("***"));
-        assert!(!result.contains("user@"));
+        assert_redacted("http://s3user@example.com", "http://example.com/", &["s3user"]);
+    }
+
+    #[test]
+    fn test_redacted_url_password_only() {
+        assert_redacted("https://:s3pass@example.com", "https://example.com/", &["s3pass"]);
+    }
+
+    #[test]
+    fn test_redacted_url_without_credentials() {
+        assert_redacted("http://example.com", "http://example.com/", &[]);
+    }
+
+    #[test]
+    fn test_redacted_url_hides_a_secret_in_the_path() {
+        assert_redacted("https://bn.example/v1/s3path/", "https://bn.example/", &["v1", "s3path"]);
+    }
+
+    #[test]
+    fn test_redacted_url_hides_a_secret_in_the_query() {
+        let input = "https://bn.example/?token=s3query";
+        assert_redacted(input, "https://bn.example/", &["token", "s3query"]);
+    }
+
+    #[test]
+    fn test_redacted_url_hides_a_secret_in_the_fragment() {
+        assert_redacted("https://bn.example/#s3frag", "https://bn.example/", &["s3frag"]);
+    }
+
+    #[test]
+    fn test_redacted_url_hides_every_secret_part_together() {
+        assert_redacted(
+            "https://s3user:s3pass@bn.example:5052/s3path?token=s3query#s3frag",
+            "https://bn.example:5052/",
+            &["s3user", "s3pass", "s3path", "s3query", "s3frag"],
+        );
+    }
+
+    #[test]
+    fn test_redacted_url_keeps_the_brackets_of_an_ipv6_host() {
+        let input = "http://s3user:s3pass@[2001:db8::1]:5052/s3path";
+        assert_redacted(input, "http://[2001:db8::1]:5052/", &["s3user", "s3pass", "s3path"]);
+        assert_redacted("http://[::1]/s3path", "http://[::1]/", &["s3path"]);
+    }
+
+    #[test]
+    fn test_redacted_url_invalid() {
+        let cases: &[(&str, &[&str])] = &[
+            ("not a url", &["not a url"]),
+            ("", &[]),
+            ("http://s3user:s3pass@[::1", &["s3user", "s3pass"]),
+            ("http://s3user:s3pass@bn.example:99999/", &["s3user", "s3pass"]),
+            ("s3user:s3pass@bn.example", &["s3user", "s3pass"]),
+        ];
+        for (input, secrets) in cases {
+            assert_redacted(input, "<invalid endpoint>", secrets);
+        }
+    }
+
+    #[test]
+    fn test_redacted_url_without_a_host() {
+        let cases: &[(&str, &[&str])] = &[
+            ("file:///s3path", &["s3path"]),
+            ("mailto:s3user@host", &["s3user"]),
+            ("unix:/run/s3path.sock", &["s3path"]),
+            ("foo:///s3path", &["s3path"]),
+            ("localhost:5052", &[]),
+        ];
+        for (input, secrets) in cases {
+            assert_redacted(input, "<invalid endpoint>", secrets);
+        }
     }
 
     // --- TruncatedRoot tests ---

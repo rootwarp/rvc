@@ -13,6 +13,7 @@ workspace = true
 bn-manager.workspace = true
 crypto.workspace = true
 eth-types.workspace = true
+observability.workspace = true
 signer.workspace = true
 validator-store.workspace = true
 async-trait.workspace = true

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use observability::logging::RedactedUrl;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
@@ -764,7 +765,7 @@ impl BuilderService {
                     Err(e) => {
                         warn!(
                             pubkey = hex::encode(proposal.pubkey),
-                            url = %url,
+                            url = %RedactedUrl(url),
                             error = %e,
                             "skipping invalid builder request auth data"
                         );
@@ -814,7 +815,7 @@ impl BuilderService {
                 Err(e) => {
                     error!(
                         pubkey = hex::encode(proposal.pubkey),
-                        url = %url,
+                        url = %RedactedUrl(url),
                         error = %e,
                         "failed to sign builder request auth"
                     );
@@ -3370,6 +3371,34 @@ mod tests {
                 "With {failures} failed signatures, the retry must send only the unsigned entries."
             );
         }
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_failed_builder_auth_log_shows_only_the_host_of_the_url() {
+        let pk = gen_pubkey_bytes();
+        let gloas_epoch = 10;
+        let store = store_with_builders(pk, &["https://a.example/s3path?token=s3query"]);
+        let signer = Arc::new(MockSigner::new());
+        signer.fail_next(1);
+        let service = BuilderService::new(
+            signer,
+            Arc::new(MockBn::new()),
+            Arc::new(store),
+            GENESIS_FORK,
+            gloas_at(gloas_epoch),
+        );
+        let proposal = upcoming_for(pk, gloas_epoch, 1);
+
+        service
+            .broadcast_builder_preferences(gloas_epoch, &[proposal])
+            .await
+            .expect_err("The signature must fail.");
+
+        assert!(logs_contain("failed to sign builder request auth"));
+        assert!(logs_contain("url=https://a.example/ "));
+        assert!(!logs_contain("s3path"));
+        assert!(!logs_contain("s3query"));
     }
 
     #[tokio::test]

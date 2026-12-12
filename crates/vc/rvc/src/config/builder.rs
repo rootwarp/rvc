@@ -31,7 +31,7 @@ use timing::{DeadlineBps, DeadlineSchedule, SystemSlotClock};
 use secret_provider::SecretProvider;
 
 use super::error::{classified_error, ConfigError};
-use super::types::{redact_url, redact_urls, Config};
+use super::types::{log_url, log_urls, Config};
 use validator_store::{ValidatorStore, ValidatorStoreError};
 
 #[cfg(test)]
@@ -549,7 +549,7 @@ impl ServiceBuilder {
     }
 
     pub fn log_effective_config(&self) {
-        let redacted_bns = redact_urls(&self.config.effective_beacon_nodes());
+        let redacted_bns = log_urls(&self.config.effective_beacon_nodes());
 
         info!(
             bn_urls = ?redacted_bns,
@@ -612,7 +612,7 @@ impl ServiceBuilder {
 
         let client = BeaconClient::new(beacon_config, bn_manager::metrics::BEACON_METRICS.clone())?;
         info!(
-            url = %redact_url(&self.config.beacon_url),
+            url = %log_url(&self.config.beacon_url),
             max_body_bytes = self.config.beacon_max_body_bytes,
             "Created single-endpoint beacon client (not the keymanager exit path)"
         );
@@ -665,7 +665,7 @@ impl ServiceBuilder {
             })?
             .with_operation_timeouts(timeouts);
         info!(
-            endpoints = ?redact_urls(&endpoints),
+            endpoints = ?log_urls(&endpoints),
             broadcast_topics = ?broadcast_topics,
             max_body_bytes = self.config.beacon_max_body_bytes,
             "Created BnManager with {} beacon nodes",
@@ -698,7 +698,7 @@ impl ServiceBuilder {
             .with_metric_pool(bn_manager::METRIC_POOL_PROPOSER)
             .with_operation_timeouts(self.config.operation_timeouts());
         info!(
-            endpoints = ?redact_urls(&endpoints),
+            endpoints = ?log_urls(&endpoints),
             max_body_bytes = self.config.beacon_max_body_bytes,
             "Created proposer BnManager with {} proposer nodes",
             endpoints.len()
@@ -1579,12 +1579,13 @@ mod tests {
     #[tracing_test::traced_test]
     fn test_beacon_url_logs_are_redacted() {
         let config = Config {
-            beacon_url: "http://alice:BNSECRET@bn0:5052".to_string(),
-            beacon_nodes: vec!["http://bn1:5052/?apikey=BNSECRET".to_string()],
-            proposer_nodes: vec!["http://bn2:5052/?apikey=BNSECRET".to_string()],
+            beacon_url: "http://alice:BNSECRET@bn0:5052/BNSECRET".to_string(),
+            beacon_nodes: vec!["http://bn1:5052/BNSECRET/?apikey=BNSECRET".to_string()],
+            proposer_nodes: vec!["http://bn2:5052/BNSECRET/?apikey=BNSECRET".to_string()],
             ..create_minimal_config()
         };
         let builder = ServiceBuilder::new(config);
+        builder.log_effective_config();
         builder.build_beacon().expect("beacon client");
         builder.build_bn_manager().expect("main BnManager");
         builder.build_proposer_bn_manager().expect("proposer BnManager").expect("proposer pool");

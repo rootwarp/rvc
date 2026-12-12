@@ -1,7 +1,7 @@
 //! #1209: reqwest adds the request URL to the text of a transport error. That
 //! URL has the path of the configured endpoint and the query of the request.
-//! No log field that carries an error, and no returned `BeaconError`, may
-//! contain the URL. The endpoint userinfo must not occur in any log line.
+//! No log field, no span field and no returned `BeaconError` may contain the
+//! userinfo, the path, the query or the fragment of that URL (#1045).
 
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
@@ -18,12 +18,9 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const PATH_MARKER: &str = "path-marker-1209";
 const QUERY_MARKER: &str = "query-marker-1209";
 const USER_MARKER: &str = "user-marker-1209";
+const FRAGMENT_MARKER: &str = "fragment-marker-1045";
 const VALIDATORS_QUERY: &str = "id=0x";
 const AGGREGATE_QUERY: &str = "attestation_data_root=";
-
-/// `RedactedUrl` fields. They show the endpoint path and the request query
-/// (#669, #1045 own them) and hide only the userinfo.
-const URL_FIELDS: &[&str] = &["endpoint", "bn_url"];
 
 type Fields = Vec<(String, String)>;
 
@@ -79,8 +76,12 @@ fn client(endpoint: String) -> BeaconClient {
     let config = BeaconClientConfig::new(endpoint)
         .with_max_retries(1)
         .with_initial_backoff(Duration::from_millis(1));
+    new_client(config).expect("The client must start.")
+}
+
+fn new_client(config: BeaconClientConfig) -> Result<BeaconClient, BeaconError> {
     let metrics = BeaconMetrics::register(&Registry::new()).expect("new registry");
-    BeaconClient::new(config, metrics).expect("The client must start.")
+    BeaconClient::new(config, metrics)
 }
 
 /// A refused port, and a node that answers with a redirect loop. The
@@ -102,32 +103,22 @@ fn has_message(recorded: &Recorded, message: &str) -> bool {
         .any(|fields| fields.iter().any(|(name, value)| name == "message" && value == message))
 }
 
-/// No error text and no non-URL log field contains a marker or the request
-/// query. No field at all contains the userinfo.
+/// No error text, no log field and no span field contains a marker or the
+/// request query.
 fn assert_no_url(case: &str, recorded: &Recorded, err: &BeaconError, request_query: &str) {
     let all = [PATH_MARKER, QUERY_MARKER, USER_MARKER, request_query];
     let text = format!("{err} {err:?}");
     for marker in all {
         assert!(!text.contains(marker), "{case}: the error contains {marker}: {text}");
     }
-    for fields in &recorded.events {
+    for fields in recorded.events.iter().chain(&recorded.spans) {
         for (name, value) in fields {
-            let markers: &[&str] =
-                if URL_FIELDS.contains(&name.as_str()) { &[USER_MARKER] } else { &all };
-            for marker in markers {
+            for marker in all {
                 assert!(
                     !value.contains(marker),
-                    "{case}: the log field {name} contains {marker}: {fields:?}"
+                    "{case}: the field {name} contains {marker}: {fields:?}"
                 );
             }
-        }
-    }
-    for fields in &recorded.spans {
-        for (name, value) in fields {
-            assert!(
-                !value.contains(USER_MARKER),
-                "{case}: the span field {name} contains the userinfo: {fields:?}"
-            );
         }
     }
 }
@@ -195,4 +186,73 @@ async fn transport_error_text_keeps_only_the_error_class() {
     assert!(err.to_string().contains(PATH_MARKER), "reqwest must add the URL: {err}");
 
     assert_eq!(beacon::transport_error_text(err), "error sending request");
+}
+
+/// #1045: an endpoint with a secret in each part. The call retries and then
+/// fails. No event and no span shows a secret, and the host stays visible.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_retries_show_no_secret_part_of_the_endpoint() {
+    let server = MockServer::start().await;
+    let unavailable = ResponseTemplate::new(503);
+    let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(30));
+
+    for (case, answer) in [("503", unavailable), ("timeout", slow)] {
+        server.reset().await;
+        Mock::given(wiremock::matchers::any()).respond_with(answer).mount(&server).await;
+        let address = server.address();
+        let endpoint = format!(
+            "http://user:{USER_MARKER}@{address}/{PATH_MARKER}/?token={QUERY_MARKER}#{FRAGMENT_MARKER}"
+        );
+        let config = BeaconClientConfig::new(endpoint)
+            .with_timeout(Duration::from_millis(200))
+            .with_max_retries(1)
+            .with_initial_backoff(Duration::from_millis(1));
+        let client = new_client(config).expect("The client must start.");
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let layer = Recorder(Arc::clone(&recorded));
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+        let err = client.get_node_syncing().await.expect_err("The call must fail.");
+
+        let requests = server.received_requests().await.expect("The server must record.");
+        assert_eq!(requests.len(), 2, "{case}: the client must retry one time");
+        assert!(
+            requests.iter().all(|request| request.url.path().contains(PATH_MARKER)),
+            "{case}: the request must keep the endpoint path"
+        );
+        let recorded = recorded.lock().expect("The lock must not be poisoned.");
+        assert!(has_message(&recorded, "Retrying HTTP request"), "{case}: no DEBUG");
+        assert!(
+            has_message(&recorded, "Request failed after all retries exhausted"),
+            "{case}: no ERROR"
+        );
+        let shown = format!("http://{address}/");
+        for (fields, name) in [
+            (&recorded.spans, "http.url"),
+            (&recorded.events, "bn_url"),
+            (&recorded.events, "endpoint"),
+        ] {
+            assert!(
+                fields.iter().flatten().any(|(key, value)| key == name && *value == shown),
+                "{case}: {name} must show {shown}"
+            );
+        }
+        assert_no_url(case, &recorded, &err, FRAGMENT_MARKER);
+    }
+}
+
+/// An endpoint that does not parse can hold a password. The client does not
+/// quote it in the error, at construction or at the first request.
+#[tokio::test]
+async fn an_invalid_endpoint_error_does_not_quote_the_endpoint() {
+    let no_scheme = format!("bn.example/{PATH_MARKER}?{QUERY_MARKER}");
+    let built = new_client(BeaconClientConfig::new(no_scheme));
+    let at_construction = built.err().expect("The scheme must be refused.");
+    let unparsable = client(format!("http://user:{USER_MARKER}@[::1/{PATH_MARKER}"));
+    let at_request = unparsable.get_node_syncing().await.expect_err("The URL must be refused.");
+
+    for err in [at_construction, at_request] {
+        assert!(matches!(err, BeaconError::InvalidUrl(_)), "{err:?}");
+        assert_no_url("invalid", &Recorded::default(), &err, FRAGMENT_MARKER);
+    }
 }

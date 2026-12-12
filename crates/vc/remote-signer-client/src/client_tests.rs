@@ -5,7 +5,6 @@ use eth_types::{
     AttestationData, BuilderRequestAuth, Checkpoint, ForkInfo, ForkName, PayloadAttestationData,
     ProposerPreferences,
 };
-use observability::logging::RedactedUrl;
 use opentelemetry::trace::TracerProvider as _;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
@@ -384,7 +383,7 @@ async fn test_sign_span_records_status_code() {
 /// Gate 3: the `rvc.sign.remote` span carries the validator pubkey only in
 /// its truncated form.
 #[tokio::test(flavor = "current_thread")]
-async fn test_sign_span_url_truncates_pubkey() {
+async fn test_sign_span_truncates_pubkey() {
     let sk = SecretKey::generate();
     let pk_bytes = sk.public_key().to_bytes();
     let full_pubkey_hex = hex::encode(pk_bytes);
@@ -399,13 +398,11 @@ async fn test_sign_span_url_truncates_pubkey() {
     assert!(result.is_ok());
 
     let captured = fields.lock().unwrap();
-    let http_url = captured.iter().find(|(k, _)| k == "http.url");
-    assert!(http_url.is_some(), "Expected http.url span field, got: {:?}", *captured);
-    let (_, url_value) = http_url.unwrap();
-    assert!(url_value.contains("..."), "pubkey in URL must be truncated: {url_value}");
+    let truncated = TruncatedPubkey::new(&full_pubkey_hex).to_string();
     assert!(
-        !url_value.contains(&full_pubkey_hex),
-        "full pubkey hex must never appear in http.url: {url_value}"
+        captured.iter().any(|(k, v)| k == "pubkey" && *v == truncated),
+        "Expected pubkey={truncated} on the span, got: {:?}",
+        *captured
     );
     assert!(
         !captured.iter().any(|(_, v)| v.contains(&full_pubkey_hex)),
@@ -472,31 +469,7 @@ async fn test_sign_span_redacts_url_credentials() {
     let (_, url_value) = http_url.unwrap();
     assert!(!url_value.contains("user"), "URL should not contain username: {url_value}");
     assert!(!url_value.contains("secret"), "URL should not contain password: {url_value}");
-    assert!(url_value.contains("***"), "URL should contain redacted marker: {url_value}");
-}
-
-#[test]
-fn test_redacted_url_hides_credentials() {
-    let url = "http://user:pass@example.com:9000/api";
-    let redacted = RedactedUrl(url).to_string();
-    assert!(!redacted.contains("user"));
-    assert!(!redacted.contains("pass"));
-    assert!(redacted.contains("***"));
-    assert!(redacted.contains("example.com"));
-}
-
-#[test]
-fn test_redacted_url_preserves_url_without_credentials() {
-    let url = "http://example.com:9000/api";
-    let redacted = RedactedUrl(url).to_string();
-    assert_eq!(redacted, "http://example.com:9000/api");
-}
-
-#[test]
-fn test_redacted_url_handles_invalid_url() {
-    let url = "not-a-url";
-    let redacted = RedactedUrl(url).to_string();
-    assert_eq!(redacted, "not-a-url");
+    assert!(!url_value.contains("/api/v1"), "URL should not contain the path: {url_value}");
 }
 
 /// GA regression: `http://` without env var must be refused (ISSUE-3.13 / NFR-10).

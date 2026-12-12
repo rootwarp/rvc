@@ -61,7 +61,7 @@ rvc start [OPTIONS]
 |------|---------|-------------|
 | `-c, --config <PATH>` | none | TOML configuration file |
 | `--beacon-url <URL>` | `http://localhost:5052` | Beacon node HTTP endpoint |
-| `--beacon-nodes <URL,URL,...>` | none | Comma-separated beacon node URLs (multi-BN failover). An optional `#name` at the end of a URL names the node in metrics and logs (1 to 32 letters, digits, `-` or `_`) |
+| `--beacon-nodes <URL,URL,...>` | none | Comma-separated beacon node URLs (multi-BN failover). An optional `#name` at the end of a URL names the node in metrics (1 to 32 letters, digits, `-` or `_`) |
 | `--keystore-path <PATH>` | `./keystores` | Directory containing EIP-2335 keystore JSON files |
 | `--password-file <PATH>` | none | Password file for keystore decryption |
 | `--slashing-db-path <PATH>` | `./slashing_protection.sqlite` | Slashing protection SQLite database |

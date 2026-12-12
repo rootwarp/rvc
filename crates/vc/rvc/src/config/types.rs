@@ -9,6 +9,7 @@ use std::str::FromStr;
 
 use bn_manager::{BnRole, FeeRecipientPolicy};
 use observability::hex::{strip_prefix_strict, HexError};
+use observability::logging::RedactedUrl;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -2452,9 +2453,19 @@ fn is_plain_url_char(c: char) -> bool {
     c.is_ascii_graphic() && !matches!(c, '\\' | '%')
 }
 
-/// [`redact_url`] for each URL of a list, for example a beacon-node pool.
-pub fn redact_urls(urls: &[String]) -> Vec<String> {
-    urls.iter().map(|url| redact_url(url)).collect()
+/// A URL for a log line: only `scheme://host[:port]/`.
+///
+/// [`redact_url`] goes first. It replaces a URL with an ambiguous userinfo, for
+/// example `https://alice:12/cd@host`, where the parser reads a part of the
+/// password as the port. [`RedactedUrl`] then removes the path, which can hold
+/// an API key.
+pub fn log_url(raw: &str) -> String {
+    RedactedUrl(&redact_url(raw)).to_string()
+}
+
+/// [`log_url`] for each URL of a list, for example a beacon-node pool.
+pub fn log_urls(urls: &[String]) -> Vec<String> {
+    urls.iter().map(|url| log_url(url)).collect()
 }
 
 /// Text that replaces redacted URL credentials.
@@ -4482,6 +4493,23 @@ log_level = "info"
             }
             assert_eq!(out, expected, "{input:?}");
         }
+    }
+
+    /// The log form has no path, and it keeps the [`redact_url`] guard for an
+    /// ambiguous userinfo.
+    #[test]
+    fn test_log_url_shows_only_the_scheme_host_and_port() {
+        let cases = [
+            ("https://alice:SECRET@bn:5052/KEY?token=x#f", "https://bn:5052/"),
+            ("https://bn.example/KEY", "https://bn.example/"),
+            ("https://alice:12/cd@host", "https://***/"),
+            ("alice:SECRET@host", "<invalid endpoint>"),
+            ("not-a-url", "<invalid endpoint>"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(log_url(input), expected, "{input:?}");
+        }
+        assert_eq!(log_urls(&["http://bn1/KEY".to_string()]), ["http://bn1/"]);
     }
 
     /// The password and each part of it between reserved characters.

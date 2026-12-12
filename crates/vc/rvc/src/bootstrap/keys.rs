@@ -16,7 +16,7 @@ use secret_provider::SecretProvider;
 use tracing::{error, info, warn};
 
 use super::BootstrapError;
-use crate::config::{redact_url, Config, ConfigError, ServiceBuilder};
+use crate::config::{log_url, Config, ConfigError, ServiceBuilder};
 use crate::deletion_denylist::DeletionDenylist;
 use crate::orchestrator::PubkeyMap;
 use crate::web3signer_keys::parse_listed_pubkey;
@@ -189,7 +189,7 @@ async fn connect_grpc_remote_signer(
         return Ok(None);
     };
 
-    info!(url = %redact_url(grpc_url), "Configuring gRPC remote signer");
+    info!(url = %log_url(grpc_url), "Configuring gRPC remote signer");
 
     let mut grpc_config = GrpcRemoteSignerConfig::new(grpc_url.clone());
 
@@ -221,7 +221,7 @@ async fn connect_grpc_remote_signer(
         Ok(signer) => {
             let remote_pubkeys = signer.public_keys();
             info!(
-                url = %redact_url(grpc_url),
+                url = %log_url(grpc_url),
                 key_count = remote_pubkeys.len(),
                 "gRPC remote signer connected (v2 typed RPCs)"
             );
@@ -230,7 +230,7 @@ async fn connect_grpc_remote_signer(
         Err(e) => {
             // Terminal for this startup: nothing retries the connection.
             warn!(
-                url = %redact_url(grpc_url),
+                url = %log_url(grpc_url),
                 error = %e,
                 "Failed to connect to gRPC remote signer"
             );
@@ -316,7 +316,7 @@ async fn load_web3signer_keys(
         Ok(listed) => listed,
         Err(e) => {
             error!(
-                url = %redact_url(url),
+                url = %log_url(url),
                 error = %e,
                 "Failed to list the keys of the Web3Signer; no Web3Signer key is loaded"
             );
@@ -356,7 +356,7 @@ async fn load_web3signer_keys(
         Ok(signer) => Arc::new(signer),
         Err(e) => {
             error!(
-                url = %redact_url(url),
+                url = %log_url(url),
                 error = %e,
                 "Failed to configure the Web3Signer client; no Web3Signer key is loaded"
             );
@@ -368,7 +368,7 @@ async fn load_web3signer_keys(
         composite_signer.add_remote_key(*bytes, Arc::clone(&signer));
     }
     info!(
-        url = %redact_url(url),
+        url = %log_url(url),
         listed = listed.len(),
         loaded = loaded.len(),
         already_loaded = held_elsewhere,

@@ -18,7 +18,7 @@ use validator_store::ValidatorStore;
 
 use super::executor::{ShutdownTier, TaskExecutor};
 use super::BootstrapError;
-use crate::config::{redact_url, Config};
+use crate::config::{log_url, Config};
 use crate::orchestrator::head_events::HeadEventGate;
 use crate::orchestrator::PubkeyMap;
 
@@ -140,7 +140,7 @@ pub fn spawn_background_tasks(
         let monitoring_shutdown = executor.token();
         let store_for_monitoring = Arc::clone(&validator_store);
         info!(
-            endpoint = %redact_url(monitoring_endpoint),
+            endpoint = %log_url(monitoring_endpoint),
             interval_secs = config.monitoring.interval,
             "Starting monitoring push task"
         );
@@ -164,7 +164,7 @@ pub fn spawn_background_tasks(
         };
         let config_refresh_shutdown = executor.token();
         info!(
-            url = %redact_url(proposer_config_url),
+            url = %log_url(proposer_config_url),
             refresh_interval_secs = config.proposer_config.refresh_interval,
             "Starting proposer config URL refresh task"
         );

@@ -25,7 +25,7 @@ use remote_signer_client::{
 use reqwest::StatusCode;
 use tracing::{error, warn};
 
-use crate::config::{redact_url, Config};
+use crate::config::{log_url, Config};
 use crate::metrics::{signer_sign_type, RVC_SIGNER_CAPABILITY};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -369,7 +369,7 @@ fn record_probe_result(
         return;
     }
 
-    let redacted = redact_url(url);
+    let redacted = log_url(url);
     match result.outcome {
         ProbeOutcome::Unsupported => {
             if gloas_scheduled {
@@ -599,7 +599,7 @@ mod tests {
                 .expect("startup still succeeds when the signer rejects a Gloas type");
             assert!(loaded.grpc_signer.is_none());
 
-            let redacted = redact_url(&server.uri());
+            let redacted = log_url(&server.uri());
             assert!(logs_contain(sign_type), "error log must name {sign_type}");
             assert!(
                 logs_contain(&redacted) || logs_contain(server.uri().trim_end_matches('/')),

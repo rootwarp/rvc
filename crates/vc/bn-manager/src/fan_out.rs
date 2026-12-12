@@ -685,6 +685,7 @@ pub(crate) async fn best_of<T: Send + 'static>(
             let op_name = op_name.to_string();
             let span = tracing::info_span!(
                 "bn.attempt",
+                bn_index = attempt.index,
                 bn_url = %RedactedUrl(&attempt.endpoint),
             );
             Open {
@@ -1013,11 +1014,11 @@ fn no_eligible(op_name: &str, role: &str) -> BeaconError {
     BeaconError::NoEligibleBn { operation: op_name.to_string(), role: role.to_string() }
 }
 
-fn failure_samples<T>(finished: &[Finished<T>]) -> Vec<(String, Duration)> {
+fn failure_samples<T>(finished: &[Finished<T>]) -> Vec<(usize, String, Duration)> {
     finished
         .iter()
         .filter(|item| item.outcome.result.is_err())
-        .map(|item| (item.outcome.endpoint.clone(), item.outcome.latency))
+        .map(|item| (item.index, item.outcome.endpoint.clone(), item.outcome.latency))
         .collect()
 }
 
@@ -1153,7 +1154,7 @@ async fn drive_after_partial<T: Send>(
                 log_partial_failure_endpoints(
                     &op_name,
                     successes,
-                    &[(finished.outcome.endpoint, finished.outcome.latency)],
+                    &[(finished.index, finished.outcome.endpoint, finished.outcome.latency)],
                 );
             } else {
                 successes += 1;
@@ -1291,7 +1292,7 @@ async fn drain_pending<T: Send>(
             log_partial_failure_endpoints(
                 &op_name,
                 successes,
-                &[(finished.outcome.endpoint, finished.outcome.latency)],
+                &[(finished.index, finished.outcome.endpoint, finished.outcome.latency)],
             );
         } else {
             successes += 1;
@@ -1672,6 +1673,7 @@ async fn run_attempt<T: Send + 'static>(env: AttemptEnv, attempt: BnAttempt<T>) 
 async fn finish_accepted<T: Send>(env: AttemptEnv, attempt: BnAttempt<T>) -> Finished<T> {
     let span = tracing::info_span!(
         "bn.attempt",
+        bn_index = attempt.index,
         bn_url = %RedactedUrl(&attempt.endpoint),
     );
     let index = attempt.index;
