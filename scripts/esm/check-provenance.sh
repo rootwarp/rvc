@@ -34,7 +34,7 @@ usage() {
 
 valid_source_path() {
   local path=$1
-  [[ "$path" =~ ^(crates/[A-Za-z0-9][A-Za-z0-9._-]*|proto|testing|fuzz|ops|bench)(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]
+  [[ "$path" =~ ^(crates/[A-Za-z0-9][A-Za-z0-9._-]*|proto|testing|fuzz|ops|bench|\.github/workflows/[A-Za-z0-9][A-Za-z0-9._-]*)(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]
 }
 
 token_matches_pin() {

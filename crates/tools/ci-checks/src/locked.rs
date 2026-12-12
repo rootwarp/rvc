@@ -140,8 +140,7 @@ pub enum AllowKind {
 /// The reviewed allow-list. An entry matches only its file, its kind and its exact line. Each
 /// entry needs a reason, and a unit test fails if the line passes without the entry.
 ///
-/// The eth-swarm nightly disk-usage line stays out until ESM-6.6. RVC workflows have no
-/// reviewed exception.
+/// RVC workflows have no reviewed exception.
 pub const ALLOW: &[Allow] = &[];
 
 /// Subcommands that resolve the lockfile, built-in aliases included.

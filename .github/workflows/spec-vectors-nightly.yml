@@ -9,23 +9,32 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: spec-vectors-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   # One archive cache for spec-tests and rvc-spec-vectors.
-  # PRESETS is general, minimal, and mainnet. Optional sets stay off.
-  # The cache key ends in mainnet, so a pull-request save of general+minimal
-  # is not restored here. Archives only: no restore-keys, and the tree is
-  # always re-extracted from the digest-checked archive.
+  # Fetches every manifest source (all consensus-specs presets and optional
+  # sets: ssz-specs, general, minimal, mainnet, comptests, cryptography-specs,
+  # and bls12-381-tests). The cache key ends in all, so a pull-request save of
+  # general+minimal is not restored here. Archives only: no restore-keys, every
+  # tag -> commit pin is re-checked, and the tree is always re-extracted from
+  # the digest-checked archive.
   # mainnet.tar.gz is 967886924 bytes. timeout-minutes is 120.
   spec-vectors:
-    name: Spec vectors (mainnet)
+    name: Spec vectors (all sets)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       RVC_SPEC_VECTORS_REQUIRED: "1"
-      PRESETS: general minimal mainnet
+      INCLUDE_OPTIONAL: "1"
       PRESET: mainnet
     steps:
-      - name: Free disk space for the mainnet archive
+      - name: Free disk space for the full vector set
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h .
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,15 +64,18 @@ jobs:
           path: |
             target/spec-vectors/**/*.tar.gz
             target/spec-vectors/**/*.zip
-          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('testing/vectors.manifest.toml') }}-mainnet
+          key: ${{ runner.os }}-spec-vectors-${{ hashFiles('testing/vectors.manifest.toml') }}-all
 
       - name: Report spec-vector cache
         env:
           CACHE_HIT: ${{ steps.spec-vector-cache.outputs.cache-hit }}
         run: echo "spec-vector cache-hit=${CACHE_HIT}"
 
-      - name: Fetch spec vectors
-        run: make spec-vectors
+      - name: Fetch and verify every manifest source
+        run: bash testing/fetch-vectors.sh
+
+      - name: Disk usage
+        run: du -h -d 2 target/spec-vectors && df -h .
 
       - name: Install Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -78,8 +90,49 @@ jobs:
 
       - name: Run spec-tests vectors
         env:
-          SPEC_SETS: ssz-specs general minimal mainnet
+          # Every set is required: mainnet ssz_static, bls (bls12-381-tests,
+          # cryptography-specs, general) and kzg (cryptography-specs) run, and
+          # comptests is scanned, with the coverage guard on.
+          SPEC_SETS: ssz-specs general minimal mainnet comptests cryptography-specs bls12-381-tests
         run: cargo test -p spec-tests --release --locked --test vectors
 
       - name: Run rvc-spec-vectors
         run: cargo nextest run -p rvc-spec-vectors --locked --final-status-level pass
+
+  # Re-run the dependency policy against today's advisory database and verify
+  # the pinned sigp SSZ and rust-libp2p revisions.
+  policy:
+    name: Dependency policy (audit, deny, ssz and libp2p revs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo audit
+        run: cargo --locked audit
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo deny (advisories, bans, sources)
+        run: cargo --locked deny check advisories bans sources
+
+      - name: Check sigp SSZ revisions
+        run: bash scripts/check-ssz-revs.sh
+
+      - name: Check libp2p revisions
+        run: bash scripts/check-libp2p-revs.sh

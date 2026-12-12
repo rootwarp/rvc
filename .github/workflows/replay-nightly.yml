@@ -1,0 +1,47 @@
+# Nightly replay of the export pinned in testing/replay.manifest.toml.
+#
+# `schedule` and `workflow_dispatch` run only from the default branch (`main`). A pin change
+# on a pull request does not start this workflow. The first green run is the one on `main`
+# after the pin is merged. Until then, the same command locally is the check:
+#
+#   cargo run --locked --release -p testkit --features replay --bin replay -- \
+#     --manifest testing/replay.manifest.toml --out target/replay-out
+#
+# A change to testing/replay.manifest.toml is the only way the input changes.
+name: replay-nightly
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: replay-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  replay:
+    name: replay the pinned export
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: replay-nightly
+          cache-all-crates: "false"
+      - name: Replay testing/replay.manifest.toml
+        run: cargo run --locked --release -p testkit --features replay --bin replay -- --manifest testing/replay.manifest.toml --out target/replay-out

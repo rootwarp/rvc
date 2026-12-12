@@ -577,6 +577,22 @@ def test_bench_tree_is_an_allowed_source(tmp_path: Path) -> None:
     assert report["verbatim-files"] == ["bench/verify-ipc/Cargo.toml"]
 
 
+def test_workflow_file_is_an_allowed_source(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    files = {".github/workflows/mock-el.yml": b"name: mock-el\n"}
+    sha = commit_source(repo, files)
+    git(repo, "checkout", "-q", "-b", "pr")
+    write_files(repo, files)
+    commit(repo, "workflow\n\n" + trailer(sha, ".github/workflows/mock-el.yml") + "\n")
+    proc = run(CHECK, repo, "develop", env=pin_env(sha))
+    assert proc.returncode == 0, proc.stderr
+    report = parse_report(proc.stdout)
+    assert report["verbatim"] == 1
+    assert report["adapted-lines"] == 0
+    assert report["verbatim-files"] == [".github/workflows/mock-el.yml"]
+
+
 def test_gitlink_is_not_verbatim_adapted_or_new(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base = init_repo(repo)
