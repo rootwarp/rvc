@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# `systemd-analyze verify` on the units `cl-node units` generates (the default profile and the
-# supernode one). Run: bash crates/bn/cl-node/tests/units-verify.test.sh
+# `systemd-analyze verify` on the units `cl-node units` generates (the default profile, the
+# supernode one, and the default with rvc and rvc-signer). Run: bash crates/bn/cl-node/tests/units-verify.test.sh
 #
 # Builds cl-node (--locked), writes the units with --bin-dir pointing at stub executables in a
 # temp dir (verify refuses an ExecStart= that is not executable), and runs verify on them. verify
@@ -56,9 +56,9 @@ bad() {
 cl_node() { cargo run --quiet --locked --manifest-path "$repo/Cargo.toml" -p cl-node --bin cl-node -- "$@"; }
 
 mkdir bin
-for svc in verify engine chain store discv5 p2p sync api; do
-  printf '#!/bin/sh\nexit 0\n' > "bin/cl-$svc"
-  chmod 0755 "bin/cl-$svc"
+for name in cl-{verify,engine,chain,store,discv5,p2p,sync,api,node} rvc rvc-signer; do
+  printf '#!/bin/sh\nexit 0\n' > "bin/$name"
+  chmod 0755 "bin/$name"
 done
 
 # verify_dir <dir>: verify every unit in <dir>; exit status 0 only if verify exits 0 and prints
@@ -69,12 +69,13 @@ verify_dir() {
   ((rc == 0)) && [[ -z $out ]]
 }
 
-for profile in default supernode; do
-  flags=()
+for profile in default supernode full-node; do
+  flags=() want=9
   [[ $profile == supernode ]] && flags=(--supernode)
+  [[ $profile == full-node ]] && flags=(--with-rvc --with-rvc-signer) want=11
   cl_node units --out "$profile" --network sepolia --bin-dir "$tmp/bin" ${flags[@]+"${flags[@]}"}
   count=$(find "$profile" -type f | wc -l)
-  if ((count == 9)); then ok "$profile: nine units written"; else bad "$profile: $count units"; fi
+  if ((count == want)); then ok "$profile: $want units written"; else bad "$profile: $count units"; fi
   if verify_dir "$profile"; then
     ok "$profile: systemd-analyze verify passes, no diagnostics"
   else

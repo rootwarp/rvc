@@ -1,6 +1,7 @@
-//! The command line: `cl-node units ...` and `cl-node launch --foreground ...` ([`USAGE`]).
+//! The command line: `cl-node units ...`, `cl-node launch --foreground ...` and
+//! `cl-node wait-ready ...` ([`USAGE`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
@@ -8,12 +9,19 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::units::{Config, Unit, CREDENTIALS_DIR, DEFAULT_BIN_DIR, DEFAULT_NETWORK};
+use rustix::process::Pid;
+
+use crate::units::{
+    Config, Health, Unit, CREDENTIALS_DIR, DEFAULT_BIN_DIR, DEFAULT_NETWORK, DEFAULT_RVC_CONFIG,
+    DEFAULT_RVC_METRICS_PORT, DEFAULT_SIGNER_CONFIG, DEFAULT_SIGNER_METRICS_PORT,
+    DEFAULT_SIGNER_PORT, VC_READY_TIMEOUT_SECS,
+};
 
 pub const USAGE: &str = "\
-usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <dir>]
+usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <dir>] [<vc>]
        cl-node launch --foreground --network <name> [--bin-dir <dir>] [--credentials-dir <dir>]
-                      [--runtime-dir <dir>] [--ready-timeout <secs>] [--stop-grace <secs>]
+                      [--runtime-dir <dir>] [--ready-timeout <secs>] [--stop-grace <secs>] [<vc>]
+       cl-node wait-ready --pid <pid> --http <addr>/<path> [--tcp <addr>]
 
   units   write the eight services' systemd units and ethswarm.target into <dir>
           --network   names the network in Description= (default mainnet)
@@ -24,9 +32,22 @@ usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <di
           --credentials-dir  the jwt and nodekey sources (default /etc/ethswarm/credentials)
           --runtime-dir      the services' runtime directories (default /run/ethswarm)
           --ready-timeout    seconds for each READY=1 (default 90, the units' TimeoutStartSec=)
-          --stop-grace       seconds from SIGTERM to SIGKILL (default 30, TimeoutStopSec=)
+          --stop-grace       seconds from SIGTERM to SIGKILL (default 30, TimeoutStopSec=;
+                             rvc always gets at least 300)
+  <vc>    the validator client too (off by default; docs/single-host-full-node.md)
+          --with-rvc                 add rvc
+          --rvc-config               its config file (default /etc/rvc/config.toml)
+          --rvc-metrics-port         its metrics and health port (default 8080)
+          --with-rvc-signer          add rvc-signer; with --with-rvc, rvc signs through it
+          --rvc-signer-config        its config file (default /etc/rvc-signer/config.toml)
+          --rvc-signer-port          its gRPC port (default 50052)
+          --rvc-signer-metrics-port  its metrics port (default 9201)
+          --vc-ready-timeout         seconds for each to be ready (default 300)
+  wait-ready  wait until <addr>/<path> answers 2xx and --tcp accepts a connection; fail once
+          <pid> is gone (the ExecStartPost= of rvc-signer.service)
 
-Exit status: 0 done (launch: stopped by SIGTERM or SIGINT), 1 a failure, 2 a usage error.";
+Exit status: 0 done (launch: stopped by SIGTERM or SIGINT), 1 a failure, 2 a usage error,
+12 launch: rvc exited 12, a doppelganger was detected (do not restart; docs/running-guide.md).";
 
 /// The runtime directory unless `--runtime-dir` says otherwise (ipc's socket root).
 pub const DEFAULT_RUNTIME_DIR: &str = "/run/ethswarm";
@@ -48,6 +69,7 @@ pub enum Command {
     Help,
     Units { out: PathBuf, config: Config },
     Launch(Launch),
+    WaitReady { pid: Pid, health: Health },
 }
 
 /// The flags that take a value, by command.
@@ -61,6 +83,101 @@ const LAUNCH_FLAGS: [&str; 6] = [
     "--stop-grace",
 ];
 
+/// The validator client's flags, for both commands: the switches, and those that take a value.
+const WITH_RVC: &str = "--with-rvc";
+const WITH_SIGNER: &str = "--with-rvc-signer";
+const VC_FLAGS: [&str; 6] = [
+    "--rvc-config",
+    "--rvc-metrics-port",
+    "--rvc-signer-config",
+    "--rvc-signer-port",
+    "--rvc-signer-metrics-port",
+    "--vc-ready-timeout",
+];
+
+type Values = BTreeMap<String, OsString>;
+
+/// The whole seconds of `flag`, up to a day.
+fn seconds(values: &mut Values, flag: &str, default: u64) -> Result<u64, String> {
+    let value = values
+        .remove(flag)
+        .map(|v| v.to_string_lossy().parse::<u64>());
+    match value.unwrap_or(Ok(default)) {
+        Ok(s @ 1..=86_400) => Ok(s),
+        _ => Err(format!("{flag}: want whole seconds, 1 to 86400")),
+    }
+}
+
+/// `config` with the validator client that `switches` ask for. A flag of a program that is not
+/// asked for is an error, so a forgotten `--with-rvc` is not silent.
+fn with_vc(
+    mut config: Config,
+    switches: &BTreeSet<String>,
+    values: &mut Values,
+) -> Result<Config, String> {
+    let (rvc, signer) = (switches.contains(WITH_RVC), switches.contains(WITH_SIGNER));
+    let path = |value: Option<OsString>, default: &str| {
+        PathBuf::from(value.unwrap_or_else(|| default.into()))
+    };
+    let port = |values: &mut Values, flag: &str, default| {
+        let value = values.remove(flag).map(|v| v.to_string_lossy().parse());
+        value
+            .unwrap_or(Ok(default))
+            .map_err(|e| format!("{flag}: want a port: {e}"))
+    };
+    if signer {
+        let grpc = port(values, "--rvc-signer-port", DEFAULT_SIGNER_PORT)?;
+        let default = DEFAULT_SIGNER_METRICS_PORT;
+        let metrics = port(values, "--rvc-signer-metrics-port", default)?;
+        let file = path(values.remove("--rvc-signer-config"), DEFAULT_SIGNER_CONFIG);
+        let with = config.with_rvc_signer(&file, grpc, metrics);
+        config = with.map_err(|e| e.to_string())?;
+    }
+    if rvc {
+        let metrics = port(values, "--rvc-metrics-port", DEFAULT_RVC_METRICS_PORT)?;
+        let file = path(values.remove("--rvc-config"), DEFAULT_RVC_CONFIG);
+        let with = config.with_rvc(&file, metrics);
+        config = with.map_err(|e| e.to_string())?;
+    }
+    if rvc || signer {
+        config.vc_ready_secs = seconds(values, "--vc-ready-timeout", VC_READY_TIMEOUT_SECS)?;
+    }
+    match VC_FLAGS.iter().find(|f| values.contains_key(**f)) {
+        Some(f) if f.starts_with("--rvc-signer") => Err(format!("{f} needs {WITH_SIGNER}")),
+        Some(f) => Err(format!("{f} needs {WITH_RVC}")),
+        None => Ok(config),
+    }
+}
+
+/// The arguments of `wait-ready`.
+fn parse_wait_ready(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let (mut pid, mut http, mut tcp) = (None, None, None);
+    let mut args = args.map(|a| a.to_string_lossy().into_owned());
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or(format!("{flag} needs a value"))?;
+        let refused = |_| format!("{flag} {value}: want <ip>:<port>");
+        match flag.as_str() {
+            "--pid" => {
+                pid = value
+                    .parse()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .and_then(Pid::from_raw)
+            }
+            "--http" => {
+                let (addr, path) = value.split_once('/').ok_or("--http needs a /<path>")?;
+                http = Some((addr.parse().map_err(refused)?, format!("/{path}")));
+            }
+            "--tcp" => tcp = Some(value.parse().map_err(refused)?),
+            _ => return Err(format!("unknown argument {flag:?}")),
+        }
+    }
+    let pid = pid.ok_or("wait-ready needs --pid <pid>")?;
+    let (http, path) = http.ok_or("wait-ready needs --http <addr>/<path>")?;
+    let health = Health { http, path, tcp };
+    Ok(Command::WaitReady { pid, health })
+}
+
 /// Parses the arguments after the program name. The message is printed with [`USAGE`].
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
@@ -69,20 +186,24 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         Some("-h" | "--help") => return Ok(Command::Help),
         Some("units") => (false, &UNITS_FLAGS[..], "--supernode"),
         Some("launch") => (true, &LAUNCH_FLAGS[..], "--foreground"),
+        Some("wait-ready") => return parse_wait_ready(args),
         _ => return Err(format!("unknown command {sub:?}")),
     };
-    let (mut values, mut switched) = (BTreeMap::new(), false);
+    let (mut values, mut switches) = (Values::new(), BTreeSet::new());
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
-            Some(s) if s == switch => switched = true,
-            Some(f) if flags.contains(&f) => {
+            Some(s) if [switch, WITH_RVC, WITH_SIGNER].contains(&s) => {
+                switches.insert(s.to_owned());
+            }
+            Some(f) if flags.contains(&f) || VC_FLAGS.contains(&f) => {
                 let value = args.next().ok_or(format!("{f} needs a value"))?;
                 values.insert(f.to_owned(), value);
             }
             _ => return Err(format!("unknown argument {flag:?}")),
         }
     }
+    let switched = switches.contains(switch);
     let mut take = |f: &str| values.remove(f);
     let network = match (take("--network"), launch) {
         (Some(n), _) => n,
@@ -95,6 +216,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     let bin_dir = take("--bin-dir").unwrap_or_else(|| DEFAULT_BIN_DIR.into());
     let config = Config::new(network, switched && !launch, Path::new(&bin_dir))
         .map_err(|e| e.to_string())?;
+    let config = with_vc(config, &switches, &mut values)?;
+    let mut take = |f: &str| values.remove(f);
     if !launch {
         let out = take("--out").ok_or("units needs --out <dir>")?;
         return Ok(Command::Units {
@@ -115,13 +238,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     };
     let credentials_dir = dir("--credentials-dir", CREDENTIALS_DIR)?;
     let runtime_dir = dir("--runtime-dir", DEFAULT_RUNTIME_DIR)?;
-    let mut secs = |f: &str, default: u64| {
-        let value = take(f).map(|v| v.to_string_lossy().parse::<u64>());
-        match value.unwrap_or(Ok(default)) {
-            Ok(s @ 1..=86_400) => Ok(Duration::from_secs(s)),
-            _ => Err(format!("{f}: want whole seconds, 1 to 86400")),
-        }
-    };
+    let mut secs = |f: &str, default| seconds(&mut values, f, default).map(Duration::from_secs);
     Ok(Command::Launch(Launch {
         config,
         credentials_dir,

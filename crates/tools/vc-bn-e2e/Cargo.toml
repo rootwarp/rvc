@@ -26,6 +26,10 @@ tokio = { workspace = true }
 [dev-dependencies]
 beacon = { workspace = true }
 bn-manager = { workspace = true }
+cl-node = { workspace = true }
+clap = { workspace = true }
 consensus-types = { workspace = true }
 reqwest = { workspace = true }
+rvc = { workspace = true }
 serde_json = { workspace = true }
+signer-server = { workspace = true }

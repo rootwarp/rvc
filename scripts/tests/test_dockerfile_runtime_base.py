@@ -420,7 +420,7 @@ def test_beacon_node_image_ships_each_service_of_cl_node():
     """`cl-node launch` starts `cl-<short>` for each service in its table."""
     short = re.search(r"fn short\(self\).*?\n    }\n", CL_NODE_UNITS.read_text(encoding="utf-8"), re.DOTALL)
     assert short, f"{CL_NODE_UNITS} must define `Service::short`."
-    services = re.findall(r'=> "(\w+)"', short.group(0))
+    services = re.findall(r'\b(?!Rvc)\w+ => "(\w+)"', short.group(0))  # not the opt-in validator client
     assert len(services) == 8, services
     assert set(BN_BINARIES) == {f"cl-{name}" for name in services} | {"cl-node"}
 

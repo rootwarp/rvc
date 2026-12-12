@@ -22,6 +22,12 @@
 //!   child that exited leaves in its group is SIGKILLed before the child is reaped (its pid still
 //!   pins the group id), so nothing outlives cl-node. Exit 0 after a signal, 1 otherwise.
 //!
+//! With rvc and rvc-signer ([`Config::vc_services`]) these come last, with what their units ask
+//! for: no `NOTIFY_SOCKET`, ready when their health check passes, and for rvc a longer grace,
+//! so that its doppelganger marker is on disk before any SIGKILL. Nothing is ever restarted:
+//! when rvc exits 12 (a doppelganger), cl-node stops the rest and exits 12 too, for whatever
+//! supervises it.
+//!
 //! It holds no state: everything it creates but the runtime directories goes with it.
 
 // libc NSS lookups and the signal calls between fork and exec are the production
@@ -49,7 +55,8 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep_until, Instant};
 
 use crate::cli::Launch;
-use crate::units::Service;
+use crate::ready::ready;
+use crate::units::{Config, Health, Service, DOPPELGANGER_EXIT, RVC_STOP_TIMEOUT_SECS};
 
 /// The `PATH` of every child: systemd's default for system services.
 pub const CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -71,6 +78,15 @@ pub fn identities(
     user: impl Fn(&str) -> Option<u32>,
     group: impl Fn(&str) -> Option<u32>,
 ) -> Result<Vec<Identity>, String> {
+    resolve(&Service::START_ORDER, user, group)
+}
+
+/// [`identities`], for `services`.
+fn resolve(
+    services: &[Service],
+    user: impl Fn(&str) -> Option<u32>,
+    group: impl Fn(&str) -> Option<u32>,
+) -> Result<Vec<Identity>, String> {
     let mut refused = BTreeSet::new();
     let mut need = |id: Option<u32>, kind: &str, name: &str| match id {
         Some(id) if id != 0 => id,
@@ -80,7 +96,7 @@ pub fn identities(
             0
         }
     };
-    let ids: Vec<Identity> = Service::START_ORDER
+    let ids: Vec<Identity> = services
         .iter()
         .map(|svc| Identity {
             uid: need(user(&svc.user()), "user", &svc.user()),
@@ -196,8 +212,8 @@ fn prepare(
 ) -> Result<Vec<Prepared>, String> {
     // Every credential first: a missing one refuses the launch before anything is made.
     let mut secrets = Vec::new();
-    for svc in Service::START_ORDER {
-        for name in svc.credentials() {
+    for svc in launch.config.services() {
+        for name in launch.config.credentials(svc) {
             let path = launch.credentials_dir.join(name);
             let bytes =
                 fs::read(&path).map_err(io_err(format!("credential {}", path.display())))?;
@@ -223,7 +239,7 @@ fn prepare(
     }
     let private_fd = make_dir(&runtime_fd, PRIVATE, 0o711).map_err(io_err(private.display()))?;
     let mut out = Vec::new();
-    for (i, svc) in Service::START_ORDER.into_iter().enumerate() {
+    for (i, svc) in launch.config.services().into_iter().enumerate() {
         let identity = ids.as_ref().map(|ids| ids[i].clone());
         let owner = identity.as_ref();
         // Made and handed over if missing, else kept as it is, but never a symlink.
@@ -280,15 +296,21 @@ fn prepare(
     Ok(out)
 }
 
-fn spawn(p: &Prepared, bin_dir: &Path) -> io::Result<Child> {
-    let mut cmd = Command::new(bin_dir.join(p.svc.binary()));
+fn spawn(p: &Prepared, config: &Config) -> io::Result<Child> {
+    let mut cmd = Command::new(config.bin_dir().join(p.svc.binary()));
     cmd.env_clear()
         .env("PATH", CHILD_PATH)
-        .env("NOTIFY_SOCKET", &p.notify_path)
         .env("RUNTIME_DIRECTORY", &p.runtime)
         .current_dir("/")
         .stdin(Stdio::null())
         .process_group(0);
+    if p.svc.is_vc() {
+        let credentials = p.credentials.as_deref().and_then(Path::to_str);
+        let credentials = credentials.ok_or(io::Error::other("the runtime dir is not UTF-8"))?;
+        cmd.args(config.args(p.svc, credentials));
+    } else {
+        cmd.env("NOTIFY_SOCKET", &p.notify_path);
+    }
     if let Some(dir) = &p.credentials {
         cmd.env("CREDENTIALS_DIRECTORY", dir);
     }
@@ -375,6 +397,26 @@ struct Running {
     status: Option<ExitStatus>,
 }
 
+/// What makes a child ready.
+enum Gate<'a> {
+    /// READY=1 on the socket from this pid.
+    Notify(&'a tokio::net::UnixDatagram, Pid),
+    Health(&'a Health),
+}
+
+/// Why the launch failed, and cl-node's exit status for it.
+#[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    pub code: u8,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { message, code: 1 }
+    }
+}
+
 /// What ended a wait.
 enum Event {
     Signal,
@@ -409,12 +451,17 @@ impl Supervisor {
         first
     }
 
-    /// Waits for a signal, a child's exit, READY=1 on `notify` from its child, or `deadline`.
+    /// Waits for a signal, a child's exit, `gate`, or `deadline`.
     async fn next(
         &mut self,
-        notify: Option<(&tokio::net::UnixDatagram, Pid)>,
+        gate: Option<Gate<'_>>,
         deadline: Option<Instant>,
     ) -> Result<Event, String> {
+        let (notify, health) = match gate {
+            Some(Gate::Notify(socket, pid)) => (Some((socket, pid)), None),
+            Some(Gate::Health(health)) => (None, Some(health)),
+            None => (None, None),
+        };
         let far = Instant::now() + Duration::from_secs(1 << 30);
         loop {
             if let Some(exited) = self.reap() {
@@ -433,13 +480,16 @@ impl Supervisor {
                         Err(e) => return Err(format!("notify socket: {e}")),
                     }
                 }
+                () = async { ready(health.unwrap()).await }, if health.is_some() => {
+                    return Ok(Event::Ready);
+                }
                 _ = sleep_until(deadline.unwrap_or(far)) => return Ok(Event::Timeout),
             }
         }
     }
 
     /// Stops the running children in reverse start order: SIGTERM to the group, SIGKILL after
-    /// `grace`, and reaps each.
+    /// `grace` (rvc: at least its unit's `TimeoutStopSec=`), and reaps each.
     async fn stop(&mut self, grace: Duration) {
         for i in (0..self.running.len()).rev() {
             self.reap();
@@ -448,6 +498,12 @@ impl Supervisor {
                 continue;
             }
             let (name, pid) = (r.svc.binary(), Pid::from_child(&r.child));
+            let least = if r.svc == Service::Rvc {
+                RVC_STOP_TIMEOUT_SECS
+            } else {
+                0
+            };
+            let grace = grace.max(Duration::from_secs(least));
             eprintln!("cl-node: stopping {name}");
             let _ = kill_process_group(pid, Signal::TERM);
             let mut deadline = Some(Instant::now() + grace);
@@ -469,7 +525,7 @@ impl Supervisor {
 }
 
 /// Starts the children in order, then waits; stops them all in reverse at the end.
-async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), String> {
+async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failure> {
     let sig = |kind| signal(kind).map_err(io_err("signal handler"));
     let mut sup = Supervisor {
         term: sig(SignalKind::terminate())?,
@@ -484,7 +540,7 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Strin
         // A failure here stops the ones already started, like any other.
         let started = p.notify.try_clone().and_then(|socket| {
             let notify = tokio::net::UnixDatagram::from_std(socket)?;
-            Ok((notify, spawn(p, launch.config.bin_dir())?))
+            Ok((notify, spawn(p, &launch.config)?))
         });
         let (notify, child) = match started {
             Ok(started) => started,
@@ -500,16 +556,25 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Strin
             child,
             status: None,
         });
-        let deadline = Instant::now() + launch.ready_timeout;
-        match sup.next(Some((&notify, pid)), Some(deadline)).await {
+        let health = launch.config.health(p.svc);
+        let (gate, limit, missed) = match &health {
+            Some(health) => (
+                Gate::Health(health),
+                Duration::from_secs(launch.config.vc_ready_secs),
+                format!("did not pass http://{}{}", health.http, health.path),
+            ),
+            None => (
+                Gate::Notify(&notify, pid),
+                launch.ready_timeout,
+                "sent no READY=1".to_owned(),
+            ),
+        };
+        match sup.next(Some(gate), Some(Instant::now() + limit)).await {
             Ok(Event::Ready) => eprintln!("cl-node: {name} is ready"),
             Ok(Event::Signal) => stopped = true,
             Ok(Event::Exited(e)) => outcome = Err(e),
             Ok(Event::Timeout) => {
-                outcome = Err(format!(
-                    "{name} sent no READY=1 within {:?}",
-                    launch.ready_timeout
-                ))
+                outcome = Err(format!("{name} {missed} within {limit:?}"));
             }
             Err(e) => outcome = Err(e),
         }
@@ -518,7 +583,8 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Strin
         }
     }
     if !stopped && outcome.is_ok() {
-        eprintln!("cl-node: all eight services are ready");
+        let all = launch.config.described().replacen("the", "all", 1);
+        eprintln!("cl-node: {all} are ready");
         outcome = match sup.next(None, None).await {
             Ok(Event::Exited(e)) => Err(e),
             Err(e) => Err(e),
@@ -529,16 +595,31 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Strin
         eprintln!("cl-node: {e}; stopping the others");
     }
     sup.stop(launch.stop_grace).await;
-    outcome
+    // Whatever ended the launch, and whenever rvc exited: a restart cannot help.
+    let detected = |r: &Running| {
+        r.svc == Service::Rvc && r.status.and_then(|s| s.code()) == Some(DOPPELGANGER_EXIT)
+    };
+    if sup.running.iter().any(detected) {
+        return Err(Failure {
+            message: format!(
+                "rvc exited {DOPPELGANGER_EXIT}: it detected a doppelganger. Do not restart: \
+                 see \"rvc doppelganger clear-detection\" in docs/running-guide.md"
+            ),
+            code: DOPPELGANGER_EXIT as u8,
+        });
+    }
+    Ok(outcome?)
 }
 
 /// Launches the services and supervises them until one exits or a signal stops them all.
 /// `Ok` after SIGTERM or SIGINT; `Err` names what failed.
-pub fn run(launch: &Launch) -> Result<(), String> {
+pub fn run(launch: &Launch) -> Result<(), Failure> {
     let ids = if rustix::process::geteuid().is_root() {
         let user = |n: &str| nss_id(n, libc::getpwnam_r, |p: &libc::passwd| p.pw_uid);
         let group = |n: &str| nss_id(n, libc::getgrnam_r, |g: &libc::group| g.gr_gid);
-        Some(identities(user, group)?)
+        let mut ids = identities(user, group)?;
+        ids.extend(resolve(&launch.config.vc_services(), user, group)?);
+        Some(ids)
     } else {
         None
     };
@@ -547,7 +628,8 @@ pub fn run(launch: &Launch) -> Result<(), String> {
     // does the store env's writer (cl-chain, through store-schema) for that env.
     rustix::process::umask(Mode::from_raw_mode(0o077));
     eprintln!(
-        "cl-node: launching the eight services (network {})",
+        "cl-node: launching {} (network {})",
+        launch.config.described(),
         launch.config.network()
     );
     let private = PrivateDir(launch.runtime_dir.join(PRIVATE));

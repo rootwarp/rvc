@@ -1,15 +1,19 @@
 # cl-node
 
-The launcher of the eight services (issue #205, Part A). It holds no state and links no service
-crate (ADR-001): what it knows about a service is the table in `src/units.rs` (`Service`).
+The launcher of the eight services (issue #205, Part A) and, on request, of the validator client
+(issue #1404). It holds no state and links no service crate (ADR-001) and no validator-client
+crate: what it knows about a service is the table in `src/units.rs` (`Service`).
 
 ```bash
-cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <dir>]
+cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <dir>] [<vc>]
 cl-node launch --foreground --network <name> [--bin-dir <dir>] [--credentials-dir <dir>]
-               [--runtime-dir <dir>] [--ready-timeout <secs>] [--stop-grace <secs>]
+               [--runtime-dir <dir>] [--ready-timeout <secs>] [--stop-grace <secs>] [<vc>]
+cl-node wait-ready --pid <pid> --http <addr>/<path> [--tcp <addr>]
 ```
 
-Exit status: 0 done (launch: stopped by SIGTERM or SIGINT), 1 a failure, 2 a usage error.
+`<vc>` is `--with-rvc`, `--with-rvc-signer` and their options ("The validator client").
+Exit status: 0 done (launch: stopped by SIGTERM or SIGINT), 1 a failure, 2 a usage error, 12
+launch: rvc exited 12.
 
 ## `units`: one systemd unit per service, and `ethswarm.target`
 
@@ -149,6 +153,37 @@ command adds the other arguments. `--network` is required, so the image has no d
 - **Not runnable yet.** cl-engine, cl-store and cl-sync do not serve, and cl-verify needs
   arguments that `launch` does not pass (see below). Until those are wired, the container exits 1
   at its first service.
+
+## The validator client: `--with-rvc`, `--with-rvc-signer`
+
+Both commands take them; without them nothing changes. How to set such a host up, with its port
+table: `docs/single-host-full-node.md`. `cl-node --help` lists the options (config files, ports,
+`--vc-ready-timeout`). The `ethswarm-bn` image has neither program. `units` adds `rvc.service`
+and `rvc-signer.service` with the eight's hardening block, `launch` starts them after the eight,
+rvc-signer first. What differs:
+
+- **Type=exec, ready by a health check.** Neither program has `sd_notify`. rvc is ready when
+  `/livez` answers 2xx (not `/readyz`: that needs a validator key, which may be imported later).
+  rvc-signer is ready when `/metrics` answers 2xx and its gRPC port accepts a connection: it
+  binds that port last, and rvc connects to it only once, at its start. `launch` runs the check
+  itself; `rvc-signer.service` runs `cl-node wait-ready` as `ExecStartPost=`, so rvc's `After=`
+  waits for it.
+- **Arguments.** `rvc start --config ...` and `rvc-signer serve --config ...`, with each address
+  of the port table that a default would make collide, or that a check needs. A port in svc-runtime's
+  9100 to 9199, or one that another listener has, is a usage error.
+- **Credentials.** rvc gets the password file of its keystores, or, with rvc-signer, only its
+  mTLS client material. The command lines name them under `$CREDENTIALS_DIRECTORY`.
+- **Exit 12** (a doppelganger) is final: `RestartPreventExitStatus=12`, and `launch`, which never
+  restarts a child, stops the rest and exits 12 whenever rvc did.
+- **TimeoutStopSec=300s for rvc**, and at least that in `launch` whatever `--stop-grace` says:
+  rvc retries its doppelganger marker, up to 30 s apart, until one is on disk.
+- **No MemoryMax=.** ARCH §9 has no limit for them, and an OOM kill is a SIGKILL: it can lose
+  that marker. **Users** are `rvc` and `rvc-signer`, in no other group; state is in
+  `/var/lib/rvc` and `/var/lib/rvc-signer` (`StateDirectory=`, 0700). rvc-signer is loopback only.
+
+`tests/golden/full-node/` holds both units up to the hardening block
+(`UPDATE_GOLDEN=1 cargo test -p cl-node --test vc_units golden`). `crates/tools/vc-bn-e2e` checks
+the command lines, the exit status and the port table against the real programs.
 
 ## Deferred
 

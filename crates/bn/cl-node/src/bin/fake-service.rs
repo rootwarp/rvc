@@ -13,6 +13,12 @@
 //! keeps running); `grandchild` (ready, then a child that sleeps in its process group);
 //! `grandchild-die` (that child, then exit 3 before READY=1); `grandchild-ready` (a child of its
 //! own sends READY=1, the service itself never does).
+//!
+//! Run as `rvc` or `rvc-signer`, it stands in for that program: it also logs `args <svc> ...`,
+//! listens on its `--metrics-port`, `--metrics-address` and `--listen-address`, and is ready by
+//! answering HTTP 200 there (503 before that), never by READY=1. More modes: `no-grpc` (leaves
+//! `--listen-address` unbound), `exit-12` (exits 12 before it listens), `exit-12-after-ready`
+//! (once it answered 200), `slow-stop` (takes 2 s to stop), `exit-12-on-stop`.
 
 // libc signal calls are the production unsafe in this binary. This file is on the
 // reviewed allow-list. The binary is a test stand-in and runs on Linux only.
@@ -27,7 +33,9 @@ fn main() {
 #[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
 #[cfg(target_os = "linux")]
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+#[cfg(target_os = "linux")]
+use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
@@ -36,6 +44,8 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::exit;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -48,6 +58,31 @@ fn log(path: &Path, line: &str) {
         .expect("open the log");
     file.write_all(format!("{line}\n").as_bytes())
         .expect("write the log");
+}
+
+/// rvc or rvc-signer: serves `GET /livez` and `GET /metrics`, 200 once `ready` is set, and sets
+/// `answered` after a 200.
+#[cfg(target_os = "linux")]
+fn serve_health(addr: &str, ready: &'static AtomicBool, answered: &'static AtomicBool) {
+    let listener = TcpListener::bind(addr).expect("bind the health address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 512];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let known = request.starts_with("GET /livez ") || request.starts_with("GET /metrics ");
+            let status = match (known, ready.load(Ordering::SeqCst)) {
+                (false, _) => "404 Not Found",
+                (true, false) => "503 Service Unavailable",
+                (true, true) => "200 OK",
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            if status.starts_with("200") {
+                answered.store(true, Ordering::SeqCst);
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -114,13 +149,12 @@ fn main() {
         libc::sigaddset(&mut set, libc::SIGINT);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
-    let svc = argv0
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap()
+    let name = argv0.file_name().unwrap().to_str().unwrap();
+    let vc = matches!(name, "rvc" | "rvc-signer");
+    let svc = name
         .strip_prefix("cl-")
-        .expect("run as cl-<svc>")
+        .or(vc.then_some(name))
+        .expect("run as cl-<svc>, rvc or rvc-signer")
         .to_owned();
     let conf = fs::read_to_string(argv0.parent().unwrap().join("fake.conf")).unwrap();
     let mut log_path = None;
@@ -167,8 +201,34 @@ fn main() {
         let dir = PathBuf::from(dir);
         log(format!("runtime {svc} {} {}", dir.display(), mode_of(&dir)));
     }
+    static READY: AtomicBool = AtomicBool::new(false);
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
+    let mut grpc = None;
+    if vc {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        log(format!("args {svc} {}", args.join(" ")));
+        if mode == "exit-12" {
+            exit(12);
+        }
+        let flag = |name: &str| {
+            let at = args.iter().position(|a| a == name);
+            at.map(|at| args[at + 1].clone())
+        };
+        let mut health = flag("--metrics-address").expect("--metrics-address");
+        if let Some(port) = flag("--metrics-port") {
+            health = format!("{health}:{port}");
+        }
+        serve_health(&health, &READY, &ANSWERED);
+        if mode != "no-grpc" {
+            grpc = flag("--listen-address").map(|addr| TcpListener::bind(addr).unwrap());
+        }
+    }
     let ready = || {
         log(format!("ready {svc}"));
+        if vc {
+            READY.store(true, Ordering::SeqCst);
+            return;
+        }
         let socket = std::env::var_os("NOTIFY_SOCKET").expect("NOTIFY_SOCKET");
         UnixDatagram::unbound()
             .unwrap()
@@ -202,6 +262,7 @@ fn main() {
     if mode == "grandchild" {
         log(format!("grandchild {svc} {}", sleeper()));
     }
+    let _listening = grpc;
     let timeout = libc::timespec {
         tv_sec: 0,
         tv_nsec: 50_000_000,
@@ -212,9 +273,20 @@ fn main() {
         let sig = unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &timeout) };
         if sig == libc::SIGTERM || sig == libc::SIGINT {
             log(format!("term {svc}"));
+            if mode == "slow-stop" {
+                std::thread::sleep(Duration::from_secs(2));
+                log(format!("exit {svc}"));
+            }
+            if mode == "exit-12-on-stop" {
+                exit(12);
+            }
             if mode != "ignore-sigterm" {
                 exit(0);
             }
+        }
+        if mode == "exit-12-after-ready" && ANSWERED.load(Ordering::SeqCst) {
+            log(format!("exit {svc}"));
+            exit(12);
         }
         if mode == "die-after-ready"
             && fs::read_to_string(&log_path)

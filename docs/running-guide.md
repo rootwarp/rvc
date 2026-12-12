@@ -1,5 +1,8 @@
 # Running rvc - Rust Validator Client
 
+To run rvc and rvc-signer with the beacon node on one host, see
+[single-host-full-node.md](single-host-full-node.md).
+
 To estimate consensus-layer performance of a validator set from a beacon node (without running `rvc`), see [validator-perf.md](validator-perf.md).
 
 ## Prerequisites
