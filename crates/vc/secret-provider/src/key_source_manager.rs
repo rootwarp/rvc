@@ -124,7 +124,7 @@ pub enum KeysLoadedUpdate {
     /// Set the gauge to this call's successfully loaded count (boot full load).
     SetAbsolute,
     /// Leave the gauge untouched in the pipeline. Callers that admit new keys
-    /// (refresh) should [`prometheus::Gauge::add`] only the newly admitted count.
+    /// (refresh) should [`metrics::Gauge::add`] only the newly admitted count.
     LeaveUnchanged,
 }
 

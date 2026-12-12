@@ -21,7 +21,6 @@ observability.workspace = true
 eth-types.workspace = true
 lazy_static.workspace = true
 metrics.workspace = true
-prometheus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

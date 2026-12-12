@@ -91,7 +91,7 @@ def _artifact_msg(path: str, template: str) -> str:
     return f"{msg} (produced by {stage})"
 
 
-# ===== § 3. Prometheus text-format 0.0.4 =====
+# ===== § 3. Prometheus 0.0.4 / OpenMetrics 1.0.0 text format =====
 
 _TYPE_RE = re.compile(
     r"^#\s*TYPE\s+([a-zA-Z_:][a-zA-Z0-9_:]*)\s+(\S+)\s*$"
@@ -222,15 +222,21 @@ def unit_for(name: str) -> str:
     return "count"
 
 
-def _family_name_for(sample_name: str, type_map: dict[str, str]) -> str:
+def _family_name_and_type_for(
+    sample_name: str, type_map: dict[str, str]
+) -> tuple[str, str]:
     if sample_name in type_map:
-        return sample_name
+        return sample_name, type_map[sample_name]
+    if sample_name.endswith("_total"):
+        base = sample_name[: -len("_total")]
+        if base and type_map.get(base) == "counter":
+            return sample_name, "counter"
     for suffix in _HISTOGRAM_SUFFIXES:
         if sample_name.endswith(suffix):
             base = sample_name[: -len(suffix)]
             if type_map.get(base) in {"histogram", "summary"}:
-                return base
-    return sample_name
+                return base, type_map[base]
+    return sample_name, "untyped"
 
 
 def parse_metrics(text: str) -> dict[str, Family]:
@@ -238,10 +244,21 @@ def parse_metrics(text: str) -> dict[str, Family]:
         raise InfraError("metrics text exceeded MAX_RESPONSE_BYTES")
     lines = text.splitlines()
     type_map: dict[str, str] = {}
+    saw_eof = False
     for line in lines:
         if len(line) > _MAX_METRIC_LINE:
             raise InfraError("metrics line exceeded cap")
-        match = _TYPE_RE.match(line.strip())
+        stripped = line.strip()
+        if saw_eof:
+            if stripped:
+                raise InfraError(
+                    f"unexpected content after # EOF: {_snippet(stripped)}"
+                )
+            continue
+        if stripped == "# EOF":
+            saw_eof = True
+            continue
+        match = _TYPE_RE.match(stripped)
         if match is None:
             continue
         name, typ = match.group(1), match.group(2)
@@ -254,6 +271,8 @@ def parse_metrics(text: str) -> dict[str, Family]:
     n_samples = 0
     for line in lines:
         stripped = line.strip()
+        if stripped == "# EOF":
+            break
         if not stripped or stripped.startswith("#"):
             continue
         match = _SAMPLE_RE.match(stripped)
@@ -281,8 +300,7 @@ def parse_metrics(text: str) -> dict[str, Family]:
         n_samples += 1
         if n_samples > _MAX_METRIC_SAMPLES:
             raise InfraError("metrics sample count exceeded cap")
-        fam_name = _family_name_for(sample_name, type_map)
-        fam_type = type_map.get(fam_name, "untyped")
+        fam_name, fam_type = _family_name_and_type_for(sample_name, type_map)
         sample = Sample(labels=labels, value=value, name=sample_name)
         family = families.get(fam_name)
         if family is None:

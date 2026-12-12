@@ -168,27 +168,38 @@ def _parse_labels(raw: str) -> dict[str, str]:
 
 
 def parse_metrics(text: str) -> dict[str, Family]:
-    """Parse Prometheus text exposition 0.0.4 into families by name."""
+    """Parse Prometheus text 0.0.4 or OpenMetrics 1.0.0 into families by name."""
     if len(text) > MAX_RESPONSE_BYTES:
         raise ScorecardError("metrics text exceeded MAX_RESPONSE_BYTES")
-    families: dict[str, Family] = {}
-    n_samples = 0
-    for line in text.splitlines():
+    lines = text.splitlines()
+    type_map: dict[str, str] = {}
+    saw_eof = False
+    for line in lines:
         if len(line) > _MAX_METRIC_LINE:
             raise ScorecardError("metrics line exceeded cap")
         stripped = line.strip()
-        if not stripped:
+        if saw_eof:
+            if stripped:
+                raise ScorecardError(
+                    f"unexpected content after # EOF: {_snippet(stripped)}"
+                )
+            continue
+        if stripped == "# EOF":
+            saw_eof = True
             continue
         match = _TYPE_RE.match(stripped)
         if match is not None:
             name, typ = match.group(1), match.group(2)
-            family = families.get(name)
-            if family is None:
-                families[name] = Family(name=name, type=typ, samples=[])
-            else:
-                family.type = typ
-            continue
-        if stripped.startswith("#"):
+            type_map[name] = typ
+
+    families: dict[str, Family] = {}
+    matched_types: set[str] = set()
+    n_samples = 0
+    for line in lines:
+        stripped = line.strip()
+        if stripped == "# EOF":
+            break
+        if not stripped or stripped.startswith("#"):
             continue
         match = _SAMPLE_RE.match(stripped)
         if match is None:
@@ -213,13 +224,32 @@ def parse_metrics(text: str) -> dict[str, Family]:
         n_samples += 1
         if n_samples > _MAX_METRIC_SAMPLES:
             raise ScorecardError("metrics sample count exceeded cap")
+        if sample_name in type_map:
+            fam_type = type_map[sample_name]
+            matched_types.add(sample_name)
+        elif sample_name.endswith("_total"):
+            base = sample_name[: -len("_total")]
+            if base and type_map.get(base) == "counter":
+                fam_type = "counter"
+                matched_types.add(base)
+            else:
+                fam_type = "untyped"
+        else:
+            fam_type = "untyped"
         family = families.get(sample_name)
         if family is None:
-            family = Family(name=sample_name, type="untyped", samples=[])
+            family = Family(name=sample_name, type=fam_type, samples=[])
             families[sample_name] = family
         family.samples.append(
             Sample(labels=labels, value=value, name=sample_name)
         )
+
+    for name, typ in type_map.items():
+        if name in matched_types:
+            continue
+        key = f"{name}_total" if typ == "counter" and not name.endswith("_total") else name
+        if key not in families:
+            families[key] = Family(name=key, type=typ, samples=[])
     return families
 
 

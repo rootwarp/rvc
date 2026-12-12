@@ -1012,3 +1012,14 @@ When a beacon-node admission moves while a block duty takes its fence, for examp
 The release builds, scans and publishes a fourth image, `ethswarm-bn`, for `linux/amd64` and `linux/arm64` (#1401). It contains the eight beacon-node services and `cl-node`. The entrypoint is `cl-node launch --foreground`, and the container runs as uid 10002. The image does not run a beacon node yet: some services do not serve, and `cl-node launch` does not give cl-verify its arguments. `crates/bn/cl-node/README.md`, "Container image", describes the mounts, the volumes and the health check.
 
 The base image, the packages, the user and the entrypoint of `rvc`, `rvc-signer` and `rvc-keygen` do not change.
+
+## Metrics: validator client `/metrics` serves OpenMetrics 1.0.0
+
+The validator client (`rvc`) `/metrics` endpoint now encodes OpenMetrics 1.0.0 text instead of Prometheus text 0.0.4 (#1405):
+
+- `Content-Type` changes from `text/plain; version=0.0.4; charset=utf-8` to `application/openmetrics-text; version=1.0.0; charset=utf-8`.
+- The response ends with `# EOF`.
+- Counter `# HELP` and `# TYPE` lines use the base name without the trailing `_total` (for example `# TYPE rvc_attestations counter`), while sample lines keep the `_total` suffix (`rvc_attestations_total`). Gauge and histogram names do not change.
+- `scripts/devnet_report.py` and `scripts/devnet_scorecard.py` parse both OpenMetrics 1.0.0 and Prometheus text 0.0.4.
+
+Prometheus scrapes and alerts that match sample names keep working without changes. Custom text scrapers that check `Content-Type` or parse `# TYPE <name>_total counter` must accept OpenMetrics 1.0.0.

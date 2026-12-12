@@ -1340,3 +1340,40 @@ def test_render_table_sanitizes_controls_and_drops_secret_keys(dr):
         "rvc_tasks_running?mnemonic=abandon-secret" in line for line in lines
     )
     assert any("task=ok?SECRET_CR" in line for line in lines)
+
+
+def test_parse_openmetrics_counter_base_type_and_eof(dr):
+    start_text = (
+        "# HELP rvc_attestations Total attestations.\n"
+        "# TYPE rvc_attestations counter\n"
+        'rvc_attestations_total{status="success"} 4\n'
+        "# TYPE rvc_double_total counter\n"
+        "rvc_double_total_total 1\n"
+        "# TYPE rvc_bn_health_tier gauge\n"
+        'rvc_bn_health_tier{endpoint="http://bn:5052"} 1\n'
+        "# TYPE rvc_signing_duration_seconds histogram\n"
+        'rvc_signing_duration_seconds_bucket{le="0.1"} 1\n'
+        'rvc_signing_duration_seconds_bucket{le="+Inf"} 1\n'
+        "rvc_signing_duration_seconds_sum 0.05\n"
+        "rvc_signing_duration_seconds_count 1\n"
+        "# EOF\n"
+    )
+    end_text = start_text.replace(
+        'rvc_attestations_total{status="success"} 4',
+        'rvc_attestations_total{status="success"} 12',
+    )
+    start = dr.parse_metrics(start_text)
+    end = dr.parse_metrics(end_text)
+    assert start["rvc_attestations_total"].type == "counter"
+    assert "rvc_attestations" not in start
+    assert start["rvc_double_total_total"].type == "counter"
+    assert "rvc_double_total" not in start
+    assert start["rvc_bn_health_tier"].type == "gauge"
+    assert start["rvc_signing_duration_seconds"].type == "histogram"
+
+    deltas = dr.counter_delta(start, end, epochs=2)
+    assert deltas["rvc_attestations_total"][0]["delta"] == 8.0
+    assert deltas["rvc_attestations_total"][0]["per_epoch"] == 4.0
+
+    with pytest.raises(dr.InfraError):
+        dr.parse_metrics(start_text + "stray_metric 1\n")

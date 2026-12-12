@@ -195,7 +195,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use rvc_metrics::definitions::init_metrics;
-use rvc_metrics::REGISTRY;
+use rvc_metrics::{strip_counter_total_suffix, MetricType, OPENMETRICS_CONTENT_TYPE, REGISTRY};
 
 /// Constructor prefixes whose first string argument is a Prometheus family name.
 const NAME_CTORS: &[&str] = &[
@@ -436,6 +436,58 @@ fn metric_name_set_is_unchanged() {
         gathered_extra.is_empty(),
         "REGISTRY gathered an unpinned rvc_ family: {gathered_extra:?}"
     );
+}
+
+#[test]
+fn openmetrics_encoding_preserves_sample_names_and_base_type_names() {
+    init_metrics();
+    assert_eq!(
+        OPENMETRICS_CONTENT_TYPE,
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    );
+
+    let encoded = REGISTRY.encode().expect("encode OpenMetrics text");
+    assert!(encoded.ends_with("# EOF\n"), "OpenMetrics output must end with # EOF");
+
+    let expected = expected_set();
+    let gathered = REGISTRY.gather();
+    assert!(!gathered.is_empty(), "init_metrics must register gatherable families");
+
+    for family in &gathered {
+        let sample_name = family.name();
+        if !sample_name.starts_with("rvc_") {
+            continue;
+        }
+        assert!(
+            expected.contains(sample_name),
+            "gathered family {sample_name} is not in EXPECTED_METRIC_NAMES"
+        );
+        let (expected_base, expected_type) = match family.metric_type() {
+            MetricType::Counter => (strip_counter_total_suffix(sample_name), "counter"),
+            MetricType::Gauge => (sample_name, "gauge"),
+            MetricType::Histogram => (sample_name, "histogram"),
+        };
+        assert_eq!(family.openmetrics_name(), expected_base);
+        let type_line = format!("# TYPE {expected_base} {expected_type}\n");
+        assert!(encoded.contains(&type_line), "missing `{type_line}` in OpenMetrics output");
+
+        let sample_prefix = match family.metric_type() {
+            MetricType::Histogram => format!("{sample_name}_count"),
+            MetricType::Counter | MetricType::Gauge => sample_name.to_string(),
+        };
+        let has_sample = encoded.lines().any(|line| {
+            line.starts_with(&format!("{sample_prefix} "))
+                || line.starts_with(&format!("{sample_prefix}{{"))
+        });
+        assert!(has_sample, "missing sample line for `{sample_prefix}` in OpenMetrics output");
+    }
+
+    assert!(encoded.contains("# TYPE rvc_validators_slashed counter\n"));
+    assert!(encoded.contains("rvc_validators_slashed_total 0\n"));
+    assert!(encoded.contains("# TYPE rvc_task_exits counter\n"));
+    assert!(encoded.contains("rvc_task_exits_total{"));
+    assert!(encoded.contains("# TYPE rvc_bn_health_tier gauge\n"));
+    assert!(encoded.contains("rvc_bn_health_tier{"));
 }
 
 #[test]

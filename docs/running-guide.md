@@ -451,7 +451,7 @@ Set restrictive permissions: `chmod 600 passwords.txt`
 
 | Path | Description |
 |------|-------------|
-| `/metrics` | Prometheus metrics |
+| `/metrics` | OpenMetrics 1.0.0 metrics (`application/openmetrics-text; version=1.0.0; charset=utf-8`) |
 | `/health` | JSON diagnostic (`200` when ready, `503` otherwise). Same readiness predicate as `/readyz`. Not a Kubernetes probe. |
 | `/livez` | Kubernetes liveness (always process-up) |
 | `/readyz` | Kubernetes readiness |

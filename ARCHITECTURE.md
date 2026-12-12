@@ -54,7 +54,7 @@ graph TD
     RVC_GRPC_SIGNER["grpc-signer<br/><i>gRPC signer client</i>"]
     RVC_KEYGEN["bin/rvc-keygen<br/><i>key generation</i>"]
     RVC_KEYMANAGER_API["keymanager-api<br/><i>key mgmt REST</i>"]
-    RVC_METRICS["metrics<br/><i>prometheus</i>"]
+    RVC_METRICS["metrics<br/><i>OpenMetrics</i>"]
     RVC_OBSERVABILITY["observability<br/><i>logging helpers</i>"]
     RVC_REMOTE_SIGNER_CLIENT["remote-signer-client<br/><i>Web3Signer HTTP client</i>"]
     RVC_SECRET_PROVIDER["secret-provider<br/><i>cloud key mgmt</i>"]
@@ -222,6 +222,7 @@ graph TD
     RVC_KEYMANAGER_API --> RVC_ETH_TYPES
     RVC_KEYMANAGER_API --> RVC_METRICS
     RVC_KEYMANAGER_API --> RVC_OBSERVABILITY
+    RVC_METRICS --> COMMON_METRICS
     RVC_REMOTE_SIGNER_CLIENT --> RVC_CRYPTO
     RVC_REMOTE_SIGNER_CLIENT --> RVC_ETH_TYPES
     RVC_REMOTE_SIGNER_CLIENT --> RVC_OBSERVABILITY

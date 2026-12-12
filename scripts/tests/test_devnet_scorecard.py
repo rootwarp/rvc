@@ -427,3 +427,51 @@ def test_metrics_fifo_exits_nonzero(sc, tmp_path, capsys):
     captured = capsys.readouterr()
     _assert_not_pass(code, captured, sc)
     assert "regular file" in captured.err
+
+
+def test_openmetrics_counter_base_type_and_eof_pass(sc, tmp_path, capsys):
+    text = (
+        "# HELP rvc_ptc_duties PTC duties.\n"
+        "# TYPE rvc_ptc_duties counter\n"
+        'rvc_ptc_duties_total{outcome="scheduled"} 100\n'
+        'rvc_ptc_duties_total{outcome="skipped_no_data"} 5\n'
+        "# HELP rvc_ptc_attestations PTC attestations.\n"
+        "# TYPE rvc_ptc_attestations counter\n"
+        'rvc_ptc_attestations_total{status="success"} 100\n'
+        "# HELP rvc_validators_slashed Slashed validators.\n"
+        "# TYPE rvc_validators_slashed counter\n"
+        "rvc_validators_slashed_total 0\n"
+        "# HELP rvc_slashing_protection_checks Slashing checks.\n"
+        "# TYPE rvc_slashing_protection_checks counter\n"
+        'rvc_slashing_protection_checks_total{result="safe"} 100\n'
+        'rvc_slashing_protection_checks_total{result="blocked"} 0\n'
+        "# EOF\n"
+    )
+    families = sc.parse_metrics(text)
+    for name in sc.REQUIRED_FAMILIES:
+        assert name in families
+        assert families[name].type == "counter"
+        base = name.removesuffix("_total")
+        assert base not in families
+
+    scrape = tmp_path / "openmetrics.txt"
+    scrape.write_text(text, encoding="utf-8")
+    code = _run(sc, scrape, _FIXTURES / "scorecard_csv__pass.csv", "--json")
+    captured = capsys.readouterr()
+    assert code == sc.EXIT_OK == 0
+    payload = json.loads(captured.out)
+    assert payload["verdict"] == "pass"
+    assert payload["ptc_rate"] == 1.0
+    assert payload["slashable_events"] == 0
+    assert captured.err == ""
+
+
+def test_openmetrics_empty_counter_type_and_trailing_after_eof(sc):
+    families = sc.parse_metrics("# TYPE rvc_validators_slashed counter\n# EOF\n")
+    assert "rvc_validators_slashed_total" in families
+    assert families["rvc_validators_slashed_total"].type == "counter"
+    assert families["rvc_validators_slashed_total"].samples == []
+    assert "rvc_validators_slashed" not in families
+
+    with pytest.raises(sc.ScorecardError):
+        sc.parse_metrics("# TYPE rvc_validators_slashed counter\n# EOF\nstray 1\n")

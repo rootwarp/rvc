@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use prometheus::Histogram;
+use metrics::Histogram;
 use signer::metrics::{
     tx_hold_kind, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS, RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS,
 };

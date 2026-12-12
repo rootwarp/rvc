@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+common-metrics.workspace = true
 lazy_static.workspace = true
-prometheus.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -64,6 +64,8 @@ pub fn strip_counter_total_suffix(name: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetricsError {
     EmptyName,
+    InvalidMetricName { name: String },
+    InvalidHelp { metric: String },
     DuplicateMetric { name: String },
     LabelArityMismatch { metric: String, expected: usize, actual: usize },
     DuplicateLabelName { metric: String, label: String },
@@ -76,6 +78,12 @@ impl fmt::Display for MetricsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyName => f.write_str("metric name must not be empty"),
+            Self::InvalidMetricName { name } => {
+                write!(f, "metric name `{name}` must match [a-zA-Z_:][a-zA-Z0-9_:]*")
+            }
+            Self::InvalidHelp { metric } => {
+                write!(f, "metric `{metric}` help text must not contain newlines")
+            }
             Self::DuplicateMetric { name } => write!(f, "metric `{name}` is already registered"),
             Self::LabelArityMismatch { metric, expected, actual } => {
                 write!(f, "metric `{metric}` expects {expected} label value(s), got {actual}")
@@ -136,6 +144,12 @@ impl MetricDesc {
     ) -> Result<Self, MetricsError> {
         if name.is_empty() {
             return Err(MetricsError::EmptyName);
+        }
+        if !is_valid_metric_name(name) {
+            return Err(MetricsError::InvalidMetricName { name: name.to_string() });
+        }
+        if help.contains(['\n', '\r']) {
+            return Err(MetricsError::InvalidHelp { metric: name.to_string() });
         }
         validate_labels(name, const_labels, variable_labels, metric_type == MetricType::Histogram)?;
         let (openmetrics_name, sample_name) = match metric_type {
@@ -262,6 +276,31 @@ impl HistogramOpts {
     }
 }
 
+pub(crate) fn is_valid_metric_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+}
+
+fn is_valid_label_name(label: &str) -> bool {
+    let mut bytes = label.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if label.starts_with("__") {
+        return false;
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn validate_labels(
     metric: &str,
     const_labels: &[(String, String)],
@@ -271,7 +310,7 @@ fn validate_labels(
     let mut seen = HashSet::with_capacity(const_labels.len() + variable_labels.len());
     for label in const_labels.iter().map(|(k, _)| k.as_str()).chain(variable_labels.iter().copied())
     {
-        if label.is_empty() || (forbid_le && label == "le") {
+        if !is_valid_label_name(label) || (forbid_le && label == "le") {
             return Err(MetricsError::InvalidLabelName {
                 metric: metric.to_string(),
                 label: label.to_string(),

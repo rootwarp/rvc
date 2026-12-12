@@ -1,6 +1,5 @@
 use lazy_static::lazy_static;
-use metrics::REGISTRY;
-use prometheus::{GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts};
+use metrics::{GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts, REGISTRY};
 
 lazy_static! {
     /// Gauge for the number of keys loaded per secret provider source.
@@ -154,5 +153,36 @@ mod tests {
         RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_b"]).set(20.0);
         assert_eq!(RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_a"]).get(), 10.0);
         assert_eq!(RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_b"]).get(), 20.0);
+    }
+
+    #[test]
+    fn test_openmetrics_encoding_keeps_names_and_labels() {
+        init_secret_provider_metrics();
+        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["om_test"]).set(3.0);
+        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["om_test", "auth"]).inc();
+        RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS.with_label_values(&["om_test"]).observe(0.25);
+
+        let encoded = REGISTRY.encode().expect("encode OpenMetrics text");
+        assert!(encoded.contains("# TYPE rvc_secret_provider_keys_loaded gauge\n"), "{encoded}");
+        assert!(
+            encoded.contains("rvc_secret_provider_keys_loaded{source=\"om_test\"} 3.0\n"),
+            "{encoded}"
+        );
+        assert!(encoded.contains("# TYPE rvc_secret_provider_errors counter\n"), "{encoded}");
+        assert!(
+            encoded.contains(
+                "rvc_secret_provider_errors_total{source=\"om_test\",error_type=\"auth\"} 1\n"
+            ),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("# TYPE rvc_secret_provider_load_duration_seconds histogram\n"),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("rvc_secret_provider_load_duration_seconds_count{source=\"om_test\"}"),
+            "{encoded}"
+        );
+        assert!(encoded.ends_with("# EOF\n"), "{encoded}");
     }
 }

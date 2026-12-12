@@ -376,3 +376,129 @@ fn concurrent_updates_across_cloned_handles_and_registries() {
     let total: u64 = gathered[0].get_metric().iter().map(|s| s.get_counter().value_u64()).sum();
     assert_eq!(total, 1_000);
 }
+
+#[test]
+fn duplicate_sample_name_and_histogram_suffix_collisions_rejected() {
+    let reg = Registry::new();
+    reg.register(IntCounter::new("rvc_jobs_total", "Jobs").unwrap()).unwrap();
+    assert_eq!(
+        reg.register(IntGauge::new("rvc_jobs_total", "Colliding gauge").unwrap()).unwrap_err(),
+        MetricsError::DuplicateMetric { name: "rvc_jobs_total".to_string() }
+    );
+
+    let reg2 = Registry::new();
+    reg2.register(IntGauge::new("rvc_items_total", "Items gauge").unwrap()).unwrap();
+    assert_eq!(
+        reg2.register(IntCounter::new("rvc_items", "Colliding counter").unwrap()).unwrap_err(),
+        MetricsError::DuplicateMetric { name: "rvc_items_total".to_string() }
+    );
+    assert_eq!(
+        reg2.register(IntCounter::new("rvc_items_total", "Colliding counter").unwrap())
+            .unwrap_err(),
+        MetricsError::DuplicateMetric { name: "rvc_items_total".to_string() }
+    );
+
+    let reg3 = Registry::new();
+    reg3.register(Histogram::with_opts(HistogramOpts::new("rvc_lat", "Latency")).unwrap()).unwrap();
+    for suffix in ["rvc_lat_sum", "rvc_lat_count", "rvc_lat_bucket"] {
+        assert_eq!(
+            reg3.register(IntGauge::new(suffix, "Colliding gauge").unwrap()).unwrap_err(),
+            MetricsError::DuplicateMetric { name: suffix.to_string() },
+            "gauge {suffix} must collide with histogram rvc_lat"
+        );
+        assert_eq!(
+            reg3.register(IntCounter::new(suffix, "Colliding counter").unwrap()).unwrap_err(),
+            MetricsError::DuplicateMetric { name: suffix.to_string() },
+            "counter {suffix} must collide with histogram rvc_lat"
+        );
+    }
+
+    let reg4 = Registry::new();
+    reg4.register(IntGauge::new("rvc_dur_count", "Pre-existing count gauge").unwrap()).unwrap();
+    assert_eq!(
+        reg4.register(Histogram::with_opts(HistogramOpts::new("rvc_dur", "Duration")).unwrap())
+            .unwrap_err(),
+        MetricsError::DuplicateMetric { name: "rvc_dur_count".to_string() }
+    );
+    // Failed registration must not pollute reserved names: rvc_dur_sum stays free.
+    reg4.register(IntGauge::new("rvc_dur_sum", "Still free").unwrap()).unwrap();
+
+    let reg5 = Registry::with_prefix("svc");
+    reg5.register(Histogram::with_opts(HistogramOpts::new("rpc", "RPC")).unwrap()).unwrap();
+    assert_eq!(
+        reg5.register(IntGauge::new("rpc_bucket", "Colliding prefixed gauge").unwrap())
+            .unwrap_err(),
+        MetricsError::DuplicateMetric { name: "svc_rpc_bucket".to_string() }
+    );
+}
+
+#[test]
+fn metric_and_label_name_validation_and_help_newline_rejection() {
+    for valid_metric in ["a", "_leading", ":colon:name_0", "rvc_ok_total"] {
+        assert!(
+            IntGauge::new(valid_metric, "ok").is_ok(),
+            "metric name {valid_metric:?} should be valid"
+        );
+    }
+    for invalid_metric in ["1starts_with_digit", "has-dash", "has space", "has.dot", "a\nb", "λ_m"]
+    {
+        assert_eq!(
+            IntGauge::new(invalid_metric, "bad").unwrap_err(),
+            MetricsError::InvalidMetricName { name: invalid_metric.to_string() },
+            "metric name {invalid_metric:?} must be rejected"
+        );
+    }
+    let bad_prefix_reg = Registry::with_prefix("bad-prefix");
+    assert_eq!(
+        bad_prefix_reg.register(IntGauge::new("ok_metric", "ok").unwrap()).unwrap_err(),
+        MetricsError::InvalidMetricName { name: "bad-prefix_ok_metric".to_string() }
+    );
+
+    for valid_label in ["_single", "status_2", "le"] {
+        assert!(
+            IntCounterVec::new(Opts::new("valid_lbl_total", "ok"), &[valid_label]).is_ok(),
+            "label name {valid_label:?} should be valid on counter"
+        );
+    }
+    for invalid_label in ["", "__", "__name__", "1digit", "has:colon", "has-dash", "has space", "λ"]
+    {
+        assert_eq!(
+            IntCounterVec::new(Opts::new("bad_lbl_total", "ok"), &[invalid_label]).unwrap_err(),
+            MetricsError::InvalidLabelName {
+                metric: "bad_lbl_total".to_string(),
+                label: invalid_label.to_string(),
+            },
+            "variable label {invalid_label:?} must be rejected"
+        );
+        assert_eq!(
+            IntCounter::with_opts(
+                Opts::new("bad_clbl_total", "ok").const_label(invalid_label, "v")
+            )
+            .unwrap_err(),
+            MetricsError::InvalidLabelName {
+                metric: "bad_clbl_total".to_string(),
+                label: invalid_label.to_string(),
+            },
+            "const label {invalid_label:?} must be rejected"
+        );
+    }
+
+    // HELP text must never allow raw newlines (\n or \r) to inject OpenMetrics lines.
+    for bad_help in ["line1\n# TYPE spoof gauge", "line1\r# TYPE spoof gauge", "a\r\nb"] {
+        assert_eq!(
+            IntCounter::new("help_newline_total", bad_help).unwrap_err(),
+            MetricsError::InvalidHelp { metric: "help_newline_total".to_string() },
+            "HELP {bad_help:?} must be rejected"
+        );
+        assert_eq!(
+            IntGauge::new("help_newline_gauge", bad_help).unwrap_err(),
+            MetricsError::InvalidHelp { metric: "help_newline_gauge".to_string() },
+            "HELP {bad_help:?} must be rejected"
+        );
+        assert_eq!(
+            Histogram::with_opts(HistogramOpts::new("help_newline_hist", bad_help)).unwrap_err(),
+            MetricsError::InvalidHelp { metric: "help_newline_hist".to_string() },
+            "HELP {bad_help:?} must be rejected"
+        );
+    }
+}

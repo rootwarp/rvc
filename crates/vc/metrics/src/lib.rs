@@ -1,4 +1,4 @@
-//! Prometheus metrics for the validator client.
+//! OpenMetrics metrics for the validator client.
 //!
 //! [`REGISTRY`] is the global registry. An owner crate declares a family with a
 //! `define_*` function, or with [`register_metric`]. [`serve_metrics_on`] serves
@@ -13,15 +13,15 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use lazy_static::lazy_static;
-use prometheus::core::{Collector, Desc};
-pub use prometheus::{
-    Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts, Registry,
+pub use common_metrics::{
+    strip_counter_total_suffix, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec,
+    IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Metric, MetricType, Opts, Registry,
+    OPENMETRICS_CONTENT_TYPE,
 };
+use lazy_static::lazy_static;
 
 lazy_static! {
-    /// Global prometheus metrics registry.
+    /// Global OpenMetrics registry.
     pub static ref REGISTRY: Registry = Registry::new();
     static ref HANDLES: Mutex<HashMap<String, Box<dyn Any + Send + Sync>>> =
         Mutex::new(HashMap::new());
@@ -41,7 +41,7 @@ fn handles() -> std::sync::MutexGuard<'static, HashMap<String, Box<dyn Any + Sen
 /// constant labels. The check does not compare histogram buckets.
 pub fn register_metric<M>(name: &str, metric: M) -> M
 where
-    M: Clone + Collector + Any + Send + Sync + 'static,
+    M: Clone + Metric + Any + Send + Sync + 'static,
 {
     let mut map = handles();
     if let Some(existing) = map.get(name) {
@@ -55,7 +55,7 @@ where
         );
         return stored.clone();
     }
-    if let Err(e) = REGISTRY.register(Box::new(metric.clone())) {
+    if let Err(e) = REGISTRY.register(metric.clone()) {
         panic!("Failed to register {name}: {e}");
     }
     map.insert(name.to_string(), Box::new(metric.clone()));
@@ -63,13 +63,11 @@ where
 }
 
 /// The help text, the label names and the constant labels of `metric`.
-fn describe(metric: &impl Collector) -> String {
-    let render = |desc: &Desc| {
-        let consts: Vec<_> =
-            desc.const_label_pairs.iter().map(|pair| (pair.name(), pair.value())).collect();
-        format!("(help {:?}, labels {:?}, constants {consts:?})", desc.help, desc.variable_labels)
-    };
-    metric.desc().into_iter().map(render).collect()
+fn describe(metric: &impl Metric) -> String {
+    let desc = metric.desc();
+    let consts: Vec<_> =
+        desc.const_labels().iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    format!("(help {:?}, labels {:?}, constants {consts:?})", desc.help(), desc.variable_labels())
 }
 
 fn opts_with_consts(name: &str, help: &str, const_labels: &[(&str, &str)]) -> Opts {

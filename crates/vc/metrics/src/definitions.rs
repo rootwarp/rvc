@@ -5,11 +5,11 @@
 //! so `crates/vc/signer/tests/tx_hold_metric.rs` stays byte-unmodified.
 
 use lazy_static::lazy_static;
-use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec, IntGauge};
 
 use crate::{
     define_gauge, define_histogram_vec, define_int_counter, define_int_counter_vec,
-    define_int_counter_with_const_labels, define_int_gauge, define_int_gauge_vec,
+    define_int_counter_with_const_labels, define_int_gauge, define_int_gauge_vec, Gauge,
+    HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 };
 
 /// Buckets (ms) shared by the deprecated phase-0 histogram and `rvc_slot_phase_offset_ms`.
@@ -77,7 +77,7 @@ lazy_static! {
 
     /// Gauge for per-BN health tier (1=Synced, 2=SmallLag, 3=LargeLag, 4=Unsynced).
     /// Labels: endpoint, pool (`main` or `proposer`)
-    pub static ref RVC_BN_HEALTH_TIER: prometheus::IntGaugeVec = {
+    pub static ref RVC_BN_HEALTH_TIER: IntGaugeVec = {
         define_int_gauge_vec(
             "rvc_bn_health_tier",
             "Health tier of each beacon node (1=synced, 2=small-lag, 3=large-lag, 4=unsynced)",
@@ -87,7 +87,7 @@ lazy_static! {
 
     /// 1 when the beacon node is admitted for duties, 0 when it is not.
     /// Labels: endpoint, pool (`main` or `proposer`)
-    pub static ref RVC_BN_ADMITTED: prometheus::IntGaugeVec = {
+    pub static ref RVC_BN_ADMITTED: IntGaugeVec = {
         define_int_gauge_vec(
             "rvc_bn_admitted",
             "1 when the beacon node is admitted for duties, 0 when admission is revoked or not yet granted",
@@ -154,7 +154,7 @@ lazy_static! {
     };
 
     /// Gauge for currently running registered tasks (TaskExecutor).
-    pub static ref RVC_TASKS_RUNNING: prometheus::IntGaugeVec = {
+    pub static ref RVC_TASKS_RUNNING: IntGaugeVec = {
         define_int_gauge_vec(
             "rvc_tasks_running",
             "Number of currently running registered tasks",

@@ -38,6 +38,20 @@ pub trait Metric: SealedMetric {
 
 impl<T: SealedMetric> Metric for T {}
 
+fn reserved_names(desc: &MetricDesc, prefix: Option<&str>) -> Vec<String> {
+    let (openmetrics_name, sample_name) = desc.prefixed_names(prefix);
+    match desc.metric_type() {
+        MetricType::Counter => vec![openmetrics_name, sample_name],
+        MetricType::Gauge => vec![openmetrics_name],
+        MetricType::Histogram => vec![
+            openmetrics_name.clone(),
+            format!("{openmetrics_name}_sum"),
+            format!("{openmetrics_name}_count"),
+            format!("{openmetrics_name}_bucket"),
+        ],
+    }
+}
+
 struct RegistryState {
     prefix: Option<String>,
     inner: PcRegistry,
@@ -94,9 +108,13 @@ impl Registry {
     pub fn register<M: Metric>(&self, metric: M) -> Result<(), MetricsError> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let desc = SealedMetric::desc(&metric);
-        let (openmetrics_name, _) = desc.prefixed_names(state.prefix.as_deref());
-        if state.registered_names.contains(&openmetrics_name) {
-            return Err(MetricsError::DuplicateMetric { name: openmetrics_name });
+        let reserved = reserved_names(desc, state.prefix.as_deref());
+        if !crate::is_valid_metric_name(&reserved[0]) {
+            return Err(MetricsError::InvalidMetricName { name: reserved[0].clone() });
+        }
+        if let Some(collision) = reserved.iter().find(|name| state.registered_names.contains(*name))
+        {
+            return Err(MetricsError::DuplicateMetric { name: collision.clone() });
         }
         let const_labels = desc.const_labels();
         if const_labels.is_empty() {
@@ -106,7 +124,7 @@ impl Registry {
                 const_labels.iter().map(|(k, v)| (Cow::Owned(k.clone()), Cow::Owned(v.clone())));
             metric.register_on(state.inner.sub_registry_with_labels(pairs));
         }
-        state.registered_names.insert(openmetrics_name);
+        state.registered_names.extend(reserved);
         state.handles.push(Box::new(metric));
         Ok(())
     }

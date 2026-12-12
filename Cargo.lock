@@ -6396,8 +6396,8 @@ name = "rvc-metrics"
 version = "0.9.0"
 dependencies = [
  "axum",
+ "common-metrics",
  "lazy_static",
- "prometheus",
  "repo-root",
  "serde",
  "tokio",
@@ -6453,7 +6453,6 @@ dependencies = [
  "hex",
  "lazy_static",
  "parking_lot",
- "prometheus",
  "rvc-crypto",
  "rvc-eth-types",
  "rvc-metrics",

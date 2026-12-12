@@ -1,7 +1,7 @@
-//! HTTP server for exposing Prometheus metrics and health checks.
+//! HTTP server for exposing OpenMetrics metrics and health checks.
 //!
 //! Provides:
-//! - `/metrics` endpoint that returns metrics in Prometheus text format
+//! - `/metrics` endpoint that returns metrics in OpenMetrics 1.0.0 text format
 //! - `/health` and `/readyz` endpoints that ask a [`HealthSource`] on each request
 //! - `/livez` endpoint that always returns 200
 
@@ -15,11 +15,10 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use prometheus::Encoder;
 use serde::Serialize;
 use tokio::net::TcpListener;
 
-use crate::REGISTRY;
+use crate::{OPENMETRICS_CONTENT_TYPE, REGISTRY};
 
 /// Health status of the validator client.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -90,16 +89,10 @@ pub async fn serve_metrics_on(
 }
 
 async fn metrics_handler() -> impl IntoResponse {
-    let encoder = prometheus::TextEncoder::new();
-    let metric_families = REGISTRY.gather();
-    let mut buffer = Vec::new();
-
-    match encoder.encode(&metric_families, &mut buffer) {
-        Ok(()) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
-            buffer,
-        ),
+    match REGISTRY.encode() {
+        Ok(body) => {
+            (StatusCode::OK, [(header::CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)], body.into_bytes())
+        }
         Err(e) => {
             tracing::error!("Failed to encode metrics: {}", e);
             (
@@ -171,7 +164,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_metrics_endpoint_returns_prometheus_format() {
+    async fn test_metrics_endpoint_returns_openmetrics_format() {
         let router = create_metrics_router_with_health(StubHealth::default());
 
         let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
@@ -183,26 +176,36 @@ mod tests {
             .get(header::CONTENT_TYPE)
             .expect("Content-Type header should be present");
 
-        assert!(
-            content_type.to_str().unwrap().starts_with("text/plain"),
-            "Content-Type should be text/plain for Prometheus format"
+        assert_eq!(
+            content_type.to_str().unwrap(),
+            OPENMETRICS_CONTENT_TYPE,
+            "Content-Type should be OpenMetrics 1.0.0"
         );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_str = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body_str.ends_with("# EOF\n"), "OpenMetrics body must end with # EOF: {body_str}");
     }
 
     #[tokio::test]
     async fn test_registered_metrics_appear_in_output() {
-        let counter =
-            crate::define_int_counter("test_server_counter", "A test counter for server tests");
+        let counter = crate::define_int_counter(
+            "test_server_counter_total",
+            "A test counter for server tests",
+        );
         counter.inc();
 
         let router = create_metrics_router_with_health(StubHealth::default());
         let (_, body_str) = get_text(&router, "/metrics").await;
 
         assert!(
-            body_str.contains("test_server_counter"),
-            "Response should contain registered metric. Body: {}",
-            body_str
+            body_str.contains("# TYPE test_server_counter counter\n"),
+            "OpenMetrics # TYPE must use base name without _total. Body: {body_str}"
         );
+        assert!(
+            body_str.contains("test_server_counter_total 1\n"),
+            "Response should contain registered counter sample with _total. Body: {body_str}"
+        );
+        assert!(body_str.ends_with("# EOF\n"), "Response must end with # EOF. Body: {body_str}");
     }
 
     #[test]
@@ -336,9 +339,10 @@ mod tests {
             .unwrap_or_else(|| panic!("HTTP status line missing: {body}"));
         assert_eq!(status, 200, "GET /metrics on {addr} must succeed; body: {body}");
         assert!(
-            body.to_ascii_lowercase().contains("text/plain; version=0.0.4"),
-            "scrape must be Prometheus text; body: {body}"
+            body.to_ascii_lowercase().contains(OPENMETRICS_CONTENT_TYPE),
+            "scrape must be OpenMetrics 1.0.0; body: {body}"
         );
+        assert!(body.ends_with("# EOF\n"), "scrape must end with # EOF; body: {body}");
 
         server.abort();
         let _ = server.await;
