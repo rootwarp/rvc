@@ -1,0 +1,194 @@
+# The peer-input decoder fuzz targets (cargo-fuzz, libFuzzer): req/resp, gossip and ENR.
+#
+# Its own workspace (the empty [workspace] below) with its own committed Cargo.lock, built with
+# the nightly in rust-toolchain.toml here. A [patch.crates-io] applies only in the workspace
+# that declares it, so the block below is a verbatim copy of the root Cargo.toml's: without it
+# the SSZ crates and libp2p would resolve from crates.io, not from the pinned git revisions.
+# scripts/check-fuzz-lock.sh fails CI unless the two blocks are identical and every package in
+# fuzz/Cargo.lock that the root Cargo.lock also has resolves to the same version and source, so
+# the fuzzed decoder links exactly the dependencies the session binary links.
+#
+# Build: fuzz/build-m2a.sh. Gates: fuzz/run-m2a-gate.sh (the m2a-session decoders),
+# fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
+# column sidecar and the two column requests) and fuzz/run-gate2b.sh (cl-chain's column
+# handlers). Seeds: fuzz/gen-seeds.sh.
+# Lock: fuzz/regen-lock.sh.
+[package]
+name = "ethswarm-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+# The crate calls ssz::Encode.
+ignored = ["ethereum_ssz"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+p2p-wire = { path = "../crates/bn/p2p-wire", features = ["testkit"] }
+cl-p2p = { path = "../crates/bn/cl-p2p" }
+# parse_enr_fields, the ENR target's entry point.
+cl-discv5 = { path = "../crates/bn/cl-discv5" }
+consensus-types = { path = "../crates/common/consensus-types" }
+# The pinned Sepolia config: the fork schedule the ENR seeds at BPO digest boundaries are built
+# from, and the blob schedule the gossip and column caps come from (each computed once; no
+# network-config code runs on fuzz input).
+network-config = { path = "../crates/common/network-config" }
+ethereum_ssz = "0.10"
+ssz_types = "0.14"
+futures = "0.3"
+# The timed req/resp codec runs under tokio's timer; the versions and features cl-p2p uses.
+# `test-util`: column_contract runs the column store on a paused clock (its root waits and
+# retries take no wall time), as cl-chain's own tests do.
+tokio = { version = "1", features = ["rt", "time", "test-util"] }
+# column_contract: cl-chain's storage contract and column store (probe::ColumnIngest), the
+# column env behind it (MDBX through cl-chain-columns, one temp env per input) and its column
+# RPCs (reqresp::ReqRespServer, called in process with the chain.v1 messages and link cl-p2p
+# uses). The request targets also run cl-chain's request bounds. tonic and tempfile are the
+# versions cl-chain and its tests link.
+cl-chain = { path = "../crates/bn/cl-chain" }
+cl-chain-columns = { path = "../crates/bn/cl-chain-columns" }
+ethswarm-proto = { path = "../crates/bn/ethswarm-proto" }
+ipc = { path = "../crates/bn/ipc" }
+tonic = "0.14.6"
+tempfile = "3"
+# The fixed blocks' roots, as the reference view checks them; the version consensus-types links.
+tree_hash = "0.12"
+# request_response::Codec (the timed codec's trait) and gossipsub's DataTransform; the root
+# workspace's libp2p, which cl-p2p already links with these features.
+libp2p = { version = "0.58.0", default-features = false, features = ["gossipsub", "request-response"] }
+# Node records: the builder, a fixed key that signs deterministically (RFC 6979 over Keccak-256,
+# as enr's own k256 key does with a random nonce), and RLP. The versions cl-discv5 links.
+enr = "0.14"
+sha3 = "0.12"
+alloy-rlp = "0.3"
+# The message-id oracle and the gossip seeds; the versions p2p-wire links.
+sha2 = "0.10"
+snap = "1"
+
+[workspace]
+
+[patch.crates-io]
+ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
+ethereum_ssz_derive = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
+ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "8955d22edc7633f26fe3b5ac933facb5121d717a" }
+tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
+tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
+milhouse = { git = "https://github.com/sigp/milhouse", rev = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38" }
+
+# rust-libp2p: every libp2p* crate in the graph from one commit of libp2p/rust-libp2p, enforced by
+# scripts/check-libp2p-revs.sh. 6c5a10b is master at the gossipsub PRUNE backoff fix (PR 6707,
+# 2026-10-20; RUSTSEC-2026-0534: a PRUNE for a topic not in the mesh is ignored, so it no longer
+# records backoff state), the first master commit with it. It descends from the gossipsub
+# StrictNoSign `key` rejection (PR 6621, ba75f82), which is not in any crates.io libp2p-gossipsub
+# (0.50.1 has the PRUNE fix only). The crates carry unreleased versions here (libp2p 0.58.0,
+# gossipsub 0.51.0, swarm 0.49.0). Move back to crates.io once gossipsub 0.51 ships.
+libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-allow-block-list = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-connection-limits = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-core = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-dns = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-gossipsub = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-identify = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-identity = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-mdns = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-metrics = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-mplex = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-noise = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-quic = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-request-response = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-swarm = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-swarm-derive = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-tcp = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-tls = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-upnp = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+libp2p-yamux = { git = "https://github.com/libp2p/rust-libp2p", rev = "6c5a10b4102a7a04f56d6cf65ea58eeff929cefa" }
+
+[[bin]]
+name = "status_v2"
+path = "fuzz_targets/status_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metadata_v3"
+path = "fuzz_targets/metadata_v3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ping_goodbye"
+path = "fuzz_targets/ping_goodbye.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blocks_by_range_resp"
+path = "fuzz_targets/blocks_by_range_resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_chunk"
+path = "fuzz_targets/rpc_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gossip_transform"
+path = "fuzz_targets/gossip_transform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message_id"
+path = "fuzz_targets/message_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enr_fields"
+path = "fuzz_targets/enr_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "data_column_sidecar"
+path = "fuzz_targets/data_column_sidecar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "columns_by_range_req"
+path = "fuzz_targets/columns_by_range_req.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "columns_by_root_req"
+path = "fuzz_targets/columns_by_root_req.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "column_contract"
+path = "fuzz_targets/column_contract.rs"
+test = false
+doc = false
+bench = false

@@ -34,7 +34,11 @@ PROTOC_JOBS = {
     ("ci.yml", "trace-e2e"),
     ("ci.yml", "root-tests"),
     ("ci.yml", "vc-bn-e2e"),
+    ("ci.yml", "fuzz-build"),
     ("devnet-nightly.yml", "build"),
+    ("fuzz-nightly.yml", "fuzz-gate1"),
+    ("fuzz-nightly.yml", "fuzz-gate2a"),
+    ("fuzz-nightly.yml", "fuzz-gate2b"),
 }
 
 _VERSION_RE = re.compile(r"^PROTOC_VERSION=(\d+\.\d+(?:\.\d+)?)$", re.MULTILINE)

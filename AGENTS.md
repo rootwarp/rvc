@@ -97,7 +97,17 @@ An `ssz_static` handler runs after its container is added in `crates/common/cons
 
 ### CI checks (`crates/tools/ci-checks`)
 
-`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests stay ignored until ESM-6.3. The Kurtosis pin tests stay ignored until ESM-6.5. Run `bash scripts/check-workflows.sh`, `bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh`, and `cargo test -p ci-checks`.
+`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests stay ignored until ESM-6.5. Run `bash scripts/check-workflows.sh`, `bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh`, and `cargo test -p ci-checks`.
+
+### Decoder fuzz (`fuzz/`)
+
+`fuzz/` is a standalone workspace. The root workspace does not list it. `fuzz/rust-toolchain.toml` pins `nightly-2026-10-17` (rustc `5d8fec0669a64607db9ccbf663e7c23125bf4748`). cargo-fuzz is 0.13.2. `fuzz/regen-lock.sh` rebuilds `fuzz/Cargo.lock` from the root `Cargo.lock`. `scripts/check-fuzz-lock.sh` fails when the two disagree. The `fuzz-build` job builds the targets and runs the gate scripts. `ci.yml` sets `CARGO_PROFILE_DEV_DEBUG` on every job. `scripts/fuzz-ci-build.sh` drops that variable and then runs `fuzz/build-m2a.sh`. A local `fuzz/build-m2a.sh` still rejects the variable. `.github/workflows/fuzz-nightly.yml` runs gate 1, gate 2a, and gate 2b. The root `.cargo/config.toml` is the reviewed developer config and is in the decoder key (`fuzz/m2a-common.sh`). cargo-fuzz 0.13.2 builds its own `RUSTFLAGS` and does not apply that file. `crates/tools/ci-checks/tests/fuzz_keys.rs` checks the key. The job installs protoc with `./.github/actions/install-protoc`.
+
+```bash
+bash fuzz/regen-lock.sh
+bash scripts/check-fuzz-lock.sh
+bash fuzz/build-m2a.sh
+```
 
 ### IPC benchmark (`bench/verify-ipc`)
 

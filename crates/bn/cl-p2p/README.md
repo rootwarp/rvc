@@ -592,7 +592,7 @@ Pre-flight first, before any dial:
   it with the same decoder key (the script checks the same with git), so the file names a
   commit that was fuzzed. The key holds, whole, each workspace crate that the fuzz harness
   depends on, transitively (this crate too, its binaries included), from `cargo metadata`
-  (`crates/ci-checks/tests/fuzz_keys.rs` checks this). So a change to any of them, or a
+  (`crates/tools/ci-checks/tests/fuzz_keys.rs` checks this). So a change to any of them, or a
   gate file written before they were keyed, makes the gate stale, and it must run again. A dirty
   keyed path, or a tree without the fuzz harness, embeds no expectations, and every gate file is
   refused. So does a build outside its git checkout

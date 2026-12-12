@@ -814,6 +814,9 @@ jobs:
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
           shellcheck scripts/check-locked.sh scripts/check-workflows.sh
           shellcheck scripts/tests/check-locked.test.sh
+          shellcheck scripts/check-fuzz-lock.sh scripts/fuzz-ci-build.sh
+          shellcheck scripts/tests/check-fuzz-lock.test.sh
+          shellcheck scripts/tests/fuzz-gate-fixture.sh
           shellcheck scripts/check-libp2p-revs.sh scripts/check-m2a-deps.sh scripts/check-contract-tests.sh
           shellcheck scripts/tests/check-libp2p-revs.test.sh scripts/tests/check-contract-tests.test.sh
           shellcheck -x scripts/tests/check-m2a-deps.test.sh
@@ -1101,6 +1104,56 @@ jobs:
 
       - name: cl-store's read-only tests as ethswarm-store against an env ethswarm-chain wrote (sudo -u)
         run: bash scripts/tests/store-two-users.test.sh && bash scripts/store-two-users.sh ethswarm-chain ethswarm-store
+
+  fuzz-build:
+    # Decoder fuzz targets (fuzz/, its own workspace and Cargo.lock) build as the
+    # gates run them, on the nightly pinned in fuzz/rust-toolchain.toml. cargo-fuzz
+    # has no --locked: fuzz/build-m2a.sh runs `cargo metadata --locked` first and
+    # fails if the build changes fuzz/Cargo.lock. The hour-long fuzz runs stay in
+    # fuzz-nightly.yml. This job is not area-filtered: a root lock bump must fail
+    # here. ./.github/actions/install-protoc puts protoc on PATH and does not export
+    # PROTOC. ci.yml sets a profile variable the clean-env check rejects.
+    # scripts/fuzz-ci-build.sh drops that variable. A local build-m2a.sh does not.
+    name: fuzz targets build, seed corpus, gate scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned nightly (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup toolchain install && rustc --version
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Install cargo-fuzz (pinned)
+        working-directory: fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: fuzz/Cargo.lock resolves every shared crate exactly as Cargo.lock does
+        run: bash scripts/tests/check-fuzz-lock.test.sh && bash scripts/check-fuzz-lock.sh
+
+      - name: Build every target as the gates run them
+        run: bash scripts/fuzz-ci-build.sh
+
+      - name: Seed corpus is what the fuzz package tests build and run
+        working-directory: fuzz
+        run: cargo test --locked
+
+      - name: Gate runners and gate file checkers
+        run: |
+          bash scripts/tests/run-m2a-gate.test.sh && bash scripts/tests/check-m2a-gate.test.sh
+          bash scripts/tests/run-gate1.test.sh && bash scripts/tests/check-gate1.test.sh
+          bash scripts/tests/run-gate2a.test.sh && bash scripts/tests/check-gate2a.test.sh
+          bash scripts/tests/run-gate2b.test.sh && bash scripts/tests/check-gate2b.test.sh
 
   check-result:
     name: Check

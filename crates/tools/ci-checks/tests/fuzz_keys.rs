@@ -25,14 +25,14 @@ const SCRIPT: &str = "fuzz/m2a-common.sh";
 /// and why the list is complete. A crate with a build script and no entry fails the test.
 const BUILD_INPUTS: &[BuildInputs<'static>] = &[
     BuildInputs {
-        dir: "crates/ethswarm-proto",
+        dir: "crates/bn/ethswarm-proto",
         paths: &["proto/ethswarm"],
         reason: "build.rs compiles the .proto files under proto/ethswarm (its include root is \
             proto/, and every import there is under proto/ethswarm) into the bindings that the \
             crate includes from OUT_DIR",
     },
     BuildInputs {
-        dir: "crates/cl-p2p",
+        dir: "crates/bn/cl-p2p",
         paths: &[],
         reason: "build.rs runs the fuzz gate scripts and git only for the m2a-session binary: \
             it writes the gate expectations and the build state that src/bin/m2a-session \
@@ -142,7 +142,6 @@ fn names(closure: &BTreeMap<PathBuf, PathBuf>) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "enabled by ESM-6.3"]
 fn every_key_holds_the_workspace_crate_closure_of_the_crates_it_keys() {
     let root = workspace_root();
     let keys = keys(&root);
@@ -198,7 +197,6 @@ fn every_key_holds_the_workspace_crate_closure_of_the_crates_it_keys() {
 /// The closure is the same for every gate: the fuzz targets are the binaries of one package,
 /// so each target links the harness library and every crate that it depends on.
 #[test]
-#[ignore = "enabled by ESM-6.3"]
 fn every_gate_keys_the_same_closure_from_the_harness() {
     let root = workspace_root();
     let all = workspace_packages(&root);
@@ -211,7 +209,6 @@ fn every_gate_keys_the_same_closure_from_the_harness() {
 
 /// Each crate directory of the m2a key is needed: without it the key has a gap.
 #[test]
-#[ignore = "enabled by ESM-6.3"]
 fn a_key_without_any_one_crate_of_its_closure_has_a_gap() {
     let root = workspace_root();
     let all = workspace_packages(&root);
@@ -231,20 +228,21 @@ fn a_key_without_any_one_crate_of_its_closure_has_a_gap() {
 /// A dev-dependency is not in a closure: cl-p2p's dev-dependency cl-chain-columns, for one, is
 /// reached only through the harness.
 #[test]
-#[ignore = "enabled by ESM-6.3"]
 fn dev_dependencies_stay_out_of_a_closure() {
     let root = workspace_root();
     let all = workspace_packages(&root);
-    let p2p = closure(&["crates/cl-p2p".to_owned()], &all).expect("the closure");
-    assert!(p2p.contains_key(Path::new("crates/ethswarm-proto")));
-    assert!(!p2p.contains_key(Path::new("crates/cl-chain")), "{p2p:?}");
-    assert!(!p2p.contains_key(Path::new("crates/cl-chain-columns")));
+    let p2p = closure(&["crates/bn/cl-p2p".to_owned()], &all).expect("the closure");
+    assert!(p2p.contains_key(Path::new("crates/bn/ethswarm-proto")));
+    assert!(
+        !p2p.contains_key(Path::new("crates/bn/cl-chain")),
+        "{p2p:?}"
+    );
+    assert!(!p2p.contains_key(Path::new("crates/bn/cl-chain-columns")));
 }
 
 /// A `#[path]` attribute or an `include!` macro in the harness could read a file of the harness
 /// directory that no key holds (`fuzz/tests`, `fuzz/examples`): the harness has none.
 #[test]
-#[ignore = "enabled by ESM-6.3"]
 fn the_harness_reads_no_file_through_a_path_or_an_include() {
     let root = workspace_root();
     let all = workspace_packages(&root);
@@ -255,7 +253,6 @@ fn the_harness_reads_no_file_through_a_path_or_an_include() {
 /// Each import of the protos that ethswarm-proto compiles resolves under its include root,
 /// `proto/`, to a file that every key holds.
 #[test]
-#[ignore = "enabled by ESM-6.3"]
 fn every_proto_import_is_keyed() {
     let root = workspace_root();
     let keys = keys(&root);

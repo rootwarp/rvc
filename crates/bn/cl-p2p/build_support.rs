@@ -1437,10 +1437,8 @@ mod tests {
     /// `.cargo` config and an ignored file in a build crate make it unclean, and a file in a
     /// crate that the binaries do not compile does not.
     ///
-    /// RVC has no `fuzz/` until ESM-6.3 (#1397). The harness copy is
-    /// `../../../fuzz/m2a-common.sh`.
+    /// The harness copy is `../../../fuzz/m2a-common.sh`.
     #[test]
-    #[ignore = "enabled by ESM-6.3"]
     fn the_build_tree_check_sees_cargo_config_and_ignored_files() {
         let env = real_env();
         let dir = tempfile::tempdir().unwrap();

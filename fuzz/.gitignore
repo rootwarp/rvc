@@ -1,0 +1,13 @@
+target
+coverage
+# Crash, OOM and timeout inputs land in artifacts/<target>/. The gate's own files are kept.
+artifacts/*
+!artifacts/m2a-gate.json
+!artifacts/m2a-gate.log
+!artifacts/m2a-coverage.txt
+!artifacts/gate1.json
+!artifacts/gate1.log
+!artifacts/gate2a.json
+!artifacts/gate2a.log
+!artifacts/gate2b.json
+!artifacts/gate2b.log
