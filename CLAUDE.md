@@ -81,7 +81,7 @@ Trial names are `ssz_generic::<handler>::<case>`, `<fork>_<runner>_<preset>::<ha
 
 `crates/tools/spec-tests/src/coverage.rs` records each vector file a runner opens through `Reads`. After an unfiltered run, a file under a scanned root that no runner read fails the run and is listed. A skipped case is exempt. A skip entry with a `file` field excuses that file, and the case still runs.
 
-The run fails when a case is neither runnable nor skipped, when a skip entry is past its `expires` date (current entries expire on 2027-01-01), or when a skip entry matches no case in a set that was scanned. Every entry needs `reason`, `owner`, `issue`, and `expires`. `source` and `preset` must be known values. A matching skip entry takes the case ahead of a handler. Delete that entry when you add the type, or the type stays skipped.
+The run fails when a case is neither runnable nor skipped, when a skip entry is past its `expires` date (current entries expire on 2027-07-01), or when a skip entry matches no case in a set that was scanned. Every entry needs `reason`, `owner`, `issue`, and `expires`. `source` and `preset` must be known values. A matching skip entry takes the case ahead of a handler. Delete that entry when you add the type, or the type stays skipped.
 
 To make an `ssz_static` handler runnable:
 
