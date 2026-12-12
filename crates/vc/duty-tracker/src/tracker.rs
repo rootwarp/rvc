@@ -5,20 +5,22 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::{debug, info, trace, warn};
 
-use crate::metrics::{
-    RVC_DUTIES_FETCHED_TOTAL, RVC_DUTY_REJECTED_TOTAL, RVC_PTC_DUTIES_FETCHED_TOTAL,
-};
 use bn_manager::{AttesterDuty, DutiesProvider, ProposerDuty, PtcDuty};
 use eth_types::{ForkSchedule, SyncCommitteeDuty, SLOTS_PER_EPOCH};
 
 use crate::duty::{DutyParseError, TypedAttesterDuty, TypedProposerDuty, TypedPtcDuty};
 use crate::error::DutyTrackerError;
+use crate::metrics::DutyTrackerMetrics;
 
 /// Epochs per sync committee period (256 epochs ~ 27 hours).
 const EPOCHS_PER_SYNC_COMMITTEE_PERIOD: u64 = 256;
 
-fn record_rejection(err: DutyParseError, rejected: &mut Vec<DutyParseError>) {
-    RVC_DUTY_REJECTED_TOTAL.with_label_values(&[err.field]).inc();
+fn record_rejection(
+    metrics: &DutyTrackerMetrics,
+    err: DutyParseError,
+    rejected: &mut Vec<DutyParseError>,
+) {
+    metrics.duty_rejected.with_label_values(&[err.field]).inc();
     match err.validator_index {
         Some(validator_index) => {
             warn!(
@@ -61,6 +63,7 @@ impl EpochDutyCache {
     /// [`DutyParseError`] (counted and warned); that duty is skipped and the
     /// rest of the response is cached. Per-duty cache inserts are traced.
     fn from_response(
+        metrics: &DutyTrackerMetrics,
         dependent_root: String,
         duties: &[AttesterDuty],
         epoch: u64,
@@ -84,7 +87,7 @@ impl EpochDutyCache {
                     );
                     epoch_cache.insert(key, typed);
                 }
-                Err(err) => record_rejection(err, &mut rejected),
+                Err(err) => record_rejection(metrics, err, &mut rejected),
             }
         }
         (epoch_cache, rejected)
@@ -118,6 +121,7 @@ impl ProposerEpochDutyCache {
     /// [`DutyParseError`] (counted and warned); that duty is skipped and the
     /// rest of the response is cached.
     fn from_response(
+        metrics: &DutyTrackerMetrics,
         dependent_root: String,
         duties: &[ProposerDuty],
     ) -> (Self, Vec<DutyParseError>) {
@@ -126,7 +130,7 @@ impl ProposerEpochDutyCache {
         for duty in duties {
             match TypedProposerDuty::try_from(duty) {
                 Ok(typed) => epoch_cache.insert(typed.slot, typed),
-                Err(err) => record_rejection(err, &mut rejected),
+                Err(err) => record_rejection(metrics, err, &mut rejected),
             }
         }
         (epoch_cache, rejected)
@@ -162,13 +166,17 @@ impl PtcEpochDutyCache {
     /// `slot` and `validator_index` are parsed per duty. A malformed field is a
     /// [`DutyParseError`] (counted and warned); that duty is skipped and the
     /// rest of the response is cached.
-    fn from_response(dependent_root: String, duties: &[PtcDuty]) -> (Self, Vec<DutyParseError>) {
+    fn from_response(
+        metrics: &DutyTrackerMetrics,
+        dependent_root: String,
+        duties: &[PtcDuty],
+    ) -> (Self, Vec<DutyParseError>) {
         let mut epoch_cache = Self::new(dependent_root);
         let mut rejected = Vec::new();
         for duty in duties {
             match TypedPtcDuty::try_from(duty) {
                 Ok(typed) => epoch_cache.insert(typed.slot, typed),
-                Err(err) => record_rejection(err, &mut rejected),
+                Err(err) => record_rejection(metrics, err, &mut rejected),
             }
         }
         (epoch_cache, rejected)
@@ -306,6 +314,7 @@ fn servable<E: Stamped>(cache: &HashMap<u64, E>, key: u64, now: Option<u64>) -> 
 /// Returns `true` when a visible entry for `epoch` had another
 /// `dependent_root`: the signal to re-broadcast preferences.
 fn insert_proposer(
+    metrics: &DutyTrackerMetrics,
     cache: &mut RwLockWriteGuard<'_, HashMap<u64, ProposerEpochDutyCache>>,
     epoch: u64,
     dependent_root: String,
@@ -314,7 +323,8 @@ fn insert_proposer(
 ) -> bool {
     let root_changed = servable(cache, epoch, stamp.generation())
         .is_some_and(|c| c.dependent_root != dependent_root);
-    let (mut entry, _rejected) = ProposerEpochDutyCache::from_response(dependent_root, duties);
+    let (mut entry, _rejected) =
+        ProposerEpochDutyCache::from_response(metrics, dependent_root, duties);
     entry.fetched_gen = stamp.generation();
     cache.insert(epoch, entry);
     root_changed
@@ -379,6 +389,7 @@ pub struct DutyTracker {
     fork_schedule: ForkSchedule,
     /// [`DutiesProvider::revocation_generation`], read once at construction.
     revocation: Option<Arc<AtomicU64>>,
+    metrics: DutyTrackerMetrics,
 }
 
 impl DutyTracker {
@@ -386,8 +397,23 @@ impl DutyTracker {
     ///
     /// Convenience wrapper around [`Self::new_with_source`]: the set does not
     /// change between fetches.
-    pub fn new(beacon: Arc<dyn DutiesProvider>, validator_indices: Vec<String>) -> Self {
-        Self::new_with_source(beacon, Arc::new(StaticIndexSource(validator_indices)))
+    pub fn new(
+        beacon: Arc<dyn DutiesProvider>,
+        validator_indices: Vec<String>,
+        metrics: DutyTrackerMetrics,
+    ) -> Self {
+        Self::new_with_source(beacon, Arc::new(StaticIndexSource(validator_indices)), metrics)
+    }
+
+    /// [`Self::new`] on a registry of its own, for a test that reads no metric.
+    ///
+    /// No scrape reaches that registry, so a library build does not have this
+    /// constructor.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(beacon: Arc<dyn DutiesProvider>, validator_indices: Vec<String>) -> Self {
+        let metrics = DutyTrackerMetrics::register(&common_metrics::Registry::new())
+            .expect("a new registry holds no family");
+        Self::new(beacon, validator_indices, metrics)
     }
 
     /// Track duties for an index set that may change between fetches.
@@ -400,9 +426,12 @@ impl DutyTracker {
     /// cached attester, proposer, PTC or sync-committee entry is served only
     /// while that generation equals the one captured before the request that
     /// produced it.
+    ///
+    /// The tracker reports on `metrics` only.
     pub fn new_with_source(
         beacon: Arc<dyn DutiesProvider>,
         index_source: Arc<dyn ValidatorIndexSource>,
+        metrics: DutyTrackerMetrics,
     ) -> Self {
         let revocation = beacon.revocation_generation();
         Self {
@@ -415,6 +444,7 @@ impl DutyTracker {
             slot_duty_lookups: AtomicU64::new(0),
             fork_schedule: ForkSchedule::unscheduled_gloas(),
             revocation,
+            metrics,
         }
     }
 
@@ -512,7 +542,7 @@ impl DutyTracker {
         }
         #[cfg(test)]
         hooks::fire(&hooks::BEFORE_INSERT);
-        Ok(insert_proposer(&mut cache, epoch, dependent_root, duties, stamp))
+        Ok(insert_proposer(&self.metrics, &mut cache, epoch, dependent_root, duties, stamp))
     }
 
     /// Insert `entry` stamped with `stamp`, the only PTC insert path.
@@ -575,7 +605,7 @@ impl DutyTracker {
             .await
             .map_err(DutyTrackerError::BeaconError)?;
 
-        RVC_DUTIES_FETCHED_TOTAL.with_label_values(&[] as &[&str]).inc();
+        self.metrics.duties_fetched.with_label_values(&[] as &[&str]).inc();
 
         let mut cache = self.cache.write().await;
 
@@ -590,8 +620,12 @@ impl DutyTracker {
             }
         }
 
-        let (mut epoch_cache, _rejected) =
-            EpochDutyCache::from_response(response.dependent_root.clone(), &response.data, epoch);
+        let (mut epoch_cache, _rejected) = EpochDutyCache::from_response(
+            &self.metrics,
+            response.dependent_root.clone(),
+            &response.data,
+            epoch,
+        );
         epoch_cache.indices = indices;
 
         self.admit_attester(&mut cache, epoch, epoch_cache, stamp)?;
@@ -677,8 +711,12 @@ impl DutyTracker {
             debug!(epoch, "Index snapshot changed, replacing cached attester duties");
         }
 
-        let (mut epoch_cache, _rejected) =
-            EpochDutyCache::from_response(response.dependent_root.clone(), &response.data, epoch);
+        let (mut epoch_cache, _rejected) = EpochDutyCache::from_response(
+            &self.metrics,
+            response.dependent_root.clone(),
+            &response.data,
+            epoch,
+        );
         epoch_cache.indices = indices;
 
         self.admit_attester(&mut cache, epoch, epoch_cache, stamp)?;
@@ -801,7 +839,7 @@ impl DutyTracker {
     ) -> bool {
         let mut cache = self.proposer_cache.write().await;
         let stamp = self.fetch_stamp();
-        insert_proposer(&mut cache, epoch, dependent_root, duties, stamp)
+        insert_proposer(&self.metrics, &mut cache, epoch, dependent_root, duties, stamp)
     }
 
     /// Test-only: runs `hold` while this thread holds the proposer cache's
@@ -953,10 +991,13 @@ impl DutyTracker {
             .await
             .map_err(DutyTrackerError::BeaconError)?;
 
-        RVC_PTC_DUTIES_FETCHED_TOTAL.with_label_values(&[] as &[&str]).inc();
+        self.metrics.ptc_duties_fetched.with_label_values(&[] as &[&str]).inc();
 
-        let (mut epoch_cache, _rejected) =
-            PtcEpochDutyCache::from_response(response.dependent_root.clone(), &response.data);
+        let (mut epoch_cache, _rejected) = PtcEpochDutyCache::from_response(
+            &self.metrics,
+            response.dependent_root.clone(),
+            &response.data,
+        );
         epoch_cache.indices = validator_indices.to_vec();
 
         let mut cache = self.ptc_cache.write().await;
@@ -1048,8 +1089,11 @@ impl DutyTracker {
             debug!(epoch, "Index snapshot changed, replacing cached PTC duties");
         }
 
-        let (mut epoch_cache, _rejected) =
-            PtcEpochDutyCache::from_response(response.dependent_root.clone(), &response.data);
+        let (mut epoch_cache, _rejected) = PtcEpochDutyCache::from_response(
+            &self.metrics,
+            response.dependent_root.clone(),
+            &response.data,
+        );
         epoch_cache.indices = indices;
 
         self.admit_ptc(&mut cache, epoch, epoch_cache, stamp)?;
@@ -1184,6 +1228,13 @@ impl DutyTracker {
     }
 }
 
+/// Handles on a new registry, for a test that reads its own counts.
+#[cfg(test)]
+fn isolated_metrics() -> DutyTrackerMetrics {
+    DutyTrackerMetrics::register(&common_metrics::Registry::new())
+        .expect("a new registry holds no family")
+}
+
 #[cfg(test)]
 struct Flipping(std::sync::Mutex<Vec<Vec<String>>>);
 
@@ -1206,7 +1257,7 @@ async fn a_changed_source_is_reflected_in_the_next_duty_request() {
         MockBeaconNodeClient::new()
             .with_get_attester_duties(|_epoch, _indices| Ok(empty_attester_response())),
     );
-    let tracker = DutyTracker::new_with_source(mock.clone(), source);
+    let tracker = DutyTracker::new_with_source(mock.clone(), source, isolated_metrics());
 
     tracker.fetch_duties_for_epoch(1).await.unwrap();
     tracker.fetch_duties_for_epoch(2).await.unwrap();
@@ -1276,7 +1327,7 @@ async fn one_fetch_call_sees_one_snapshot() {
             .with_post_ptc_duties(|_epoch, _indices| Ok(empty_ptc_response())),
     );
     let index_source: Arc<dyn ValidatorIndexSource> = source.clone();
-    let tracker = DutyTracker::new_with_source(mock.clone(), index_source);
+    let tracker = DutyTracker::new_with_source(mock.clone(), index_source, isolated_metrics());
 
     tracker.fetch_duties_for_epoch(10).await.unwrap();
     tracker.fetch_sync_committee_duties(10).await.unwrap();
@@ -1315,7 +1366,7 @@ async fn vec_string_wrapper_preserves_existing_behaviour() {
             })
             .with_post_ptc_duties(|_epoch, _indices| Ok(empty_ptc_response())),
     );
-    let tracker = DutyTracker::new(mock.clone(), indices.clone());
+    let tracker = DutyTracker::for_test(mock.clone(), indices.clone());
 
     tracker.fetch_duties_for_epoch(10).await.unwrap();
     tracker.fetch_sync_committee_duties(10).await.unwrap();
@@ -1405,7 +1456,7 @@ async fn changed_source_replaces_cached_duties_for_the_same_head() {
             }),
     );
     let index_source: Arc<dyn ValidatorIndexSource> = source.clone();
-    let tracker = DutyTracker::new_with_source(mock, index_source);
+    let tracker = DutyTracker::new_with_source(mock, index_source, isolated_metrics());
 
     tracker.fetch_duties_for_epoch(10).await.unwrap();
     tracker.fetch_ptc_duties_for_epoch(10).await.unwrap();
@@ -1630,7 +1681,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string(), "5678".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         assert!(!tracker.is_epoch_cached(0).await);
     }
@@ -1643,7 +1694,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(mock.clone(), validator_indices);
+        let tracker = DutyTracker::for_test(mock.clone(), validator_indices);
         let duties = tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         assert_eq!(duties.len(), 2);
@@ -1663,7 +1714,7 @@ mod tests {
             as_beacon(mock_attester(attester_response(vec![(320, 1, "1234")], "0xdeproot_abc123")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         let duty = tracker.get_duty(320, 1, 1234).await.unwrap();
@@ -1682,7 +1733,7 @@ mod tests {
             as_beacon(mock_attester(attester_response(vec![(320, 1, "1234")], "0xdeproot_abc123")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
         let _ = tracker.get_duty(320, 1, 1234).await.unwrap();
 
@@ -1741,7 +1792,7 @@ mod tests {
                 move |_epoch, _indices| Ok(sync.clone())
             });
         let indices = vec!["1234".to_string()];
-        let tracker = DutyTracker::new(Arc::new(mock), indices.clone());
+        let tracker = DutyTracker::for_test(Arc::new(mock), indices.clone());
 
         let capture = EpochSpanCapture::default();
         let subscriber = tracing_subscriber::registry()
@@ -1851,7 +1902,7 @@ mod tests {
     /// and the existing "Cache miss for slot" event.
     #[tokio::test(flavor = "current_thread")]
     async fn test_lookup_miss_span_carries_fields_and_cache_miss_event() {
-        let tracker = DutyTracker::new(empty_beacon(), vec!["1234".to_string()]);
+        let tracker = DutyTracker::for_test(empty_beacon(), vec!["1234".to_string()]);
         let capture = EpochSpanCapture::default();
         let subscriber = tracing_subscriber::registry()
             .with(capture.clone().with_filter(tracing_subscriber::filter::LevelFilter::DEBUG));
@@ -1904,7 +1955,7 @@ mod tests {
     /// subscriber is live, so an empty capture is not a vacuous pass.
     #[tokio::test(flavor = "current_thread")]
     async fn test_info_level_constructs_no_duty_tracker_get_spans() {
-        let tracker = DutyTracker::new(empty_beacon(), vec!["1234".to_string()]);
+        let tracker = DutyTracker::for_test(empty_beacon(), vec!["1234".to_string()]);
         let capture = EpochSpanCapture::default();
         let subscriber = tracing_subscriber::registry()
             .with(capture.clone().with_filter(tracing_subscriber::filter::LevelFilter::INFO));
@@ -1937,7 +1988,7 @@ mod tests {
             as_beacon(mock_attester(attester_response(vec![(320, 1, "1234")], "0xdeproot_abc123")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         let result = tracker.get_duty(320, 99, 1234).await;
@@ -1949,7 +2000,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let result = tracker.get_duty(320, 1, 1234).await;
         assert!(matches!(result, Err(DutyTrackerError::DutyNotFound { .. })));
@@ -1963,7 +2014,7 @@ mod tests {
         ]));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         tracker.fetch_duties_for_epoch(10).await.unwrap();
         let root1 = tracker.get_cached_dependent_root(10).await;
@@ -1982,7 +2033,7 @@ mod tests {
             as_beacon(mock_attester(attester_response(vec![(320, 1, "1234")], "0xroot_same")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
@@ -1996,7 +2047,7 @@ mod tests {
             as_beacon(mock_attester(attester_response(vec![(320, 1, "1234")], "0xdeproot")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         assert!(tracker.is_epoch_cached(10).await);
@@ -2035,7 +2086,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string(), "5678".to_string()];
 
-        let tracker = DutyTracker::new(mock.clone(), validator_indices);
+        let tracker = DutyTracker::for_test(mock.clone(), validator_indices);
         let duties = tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         assert_eq!(duties.len(), 2);
@@ -2059,7 +2110,7 @@ mod tests {
             }));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         let result = tracker.fetch_duties_for_epoch(10).await;
 
         assert!(matches!(result, Err(DutyTrackerError::BeaconError(_))));
@@ -2073,7 +2124,7 @@ mod tests {
         let beacon = as_beacon(mock_attester_by_epoch(map));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         tracker.fetch_duties_for_epoch(10).await.unwrap();
         tracker.fetch_duties_for_epoch(11).await.unwrap();
@@ -2115,7 +2166,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         let duties = tracker.fetch_proposer_duties(10).await.unwrap();
 
         assert_eq!(duties.len(), 2);
@@ -2130,7 +2181,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_proposer_duties(10).await.unwrap();
 
         let duty = tracker.get_proposer_duty(320).await;
@@ -2146,7 +2197,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_proposer_duties(10).await.unwrap();
 
         let duty = tracker.get_proposer_duty(321).await;
@@ -2158,7 +2209,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let duty = tracker.get_proposer_duty(320).await;
         assert!(duty.is_none());
@@ -2172,7 +2223,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_proposer_duties(10).await.unwrap();
 
         let root = tracker.get_cached_proposer_dependent_root(10).await;
@@ -2184,7 +2235,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let root = tracker.get_cached_proposer_dependent_root(10).await;
         assert_eq!(root, None);
@@ -2198,7 +2249,7 @@ mod tests {
         ]));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         tracker.fetch_proposer_duties(10).await.unwrap();
         let root1 = tracker.get_cached_proposer_dependent_root(10).await;
@@ -2217,7 +2268,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let changed = tracker.check_and_refetch_proposer_if_root_changed(10).await.unwrap();
         assert_eq!(changed.as_deref(), Some("0xdeproot"));
@@ -2232,7 +2283,7 @@ mod tests {
         ]));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         tracker.fetch_proposer_duties(10).await.unwrap();
         let root1 = tracker.get_cached_proposer_dependent_root(10).await;
@@ -2253,7 +2304,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         tracker.fetch_proposer_duties(10).await.unwrap();
 
@@ -2263,7 +2314,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_proposer_duties_signals_root_change_without_bn() {
-        let tracker = DutyTracker::new(empty_beacon(), vec!["1234".to_string()]);
+        let tracker = DutyTracker::for_test(empty_beacon(), vec!["1234".to_string()]);
         let duties = vec![proposer_duty(320, "1234", "0xpubkey_1234")];
 
         assert!(!tracker.cache_proposer_duties(10, "0xroot_a".into(), &duties).await);
@@ -2290,7 +2341,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string(), "5678".to_string()];
 
-        let tracker = DutyTracker::new(mock.clone(), validator_indices.clone());
+        let tracker = DutyTracker::for_test(mock.clone(), validator_indices.clone());
         let duties = tracker.fetch_ptc_duties(10, &validator_indices).await.unwrap();
 
         assert_eq!(duties.len(), 2);
@@ -2314,7 +2365,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string(), "5678".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
         tracker.fetch_ptc_duties(10, &validator_indices).await.unwrap();
 
         let duties_320 = tracker.get_ptc_duties_for_slot(320).await;
@@ -2332,7 +2383,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let duties = tracker.get_ptc_duties_for_slot(320).await;
         assert!(duties.is_empty());
@@ -2344,7 +2395,7 @@ mod tests {
             as_beacon(mock_ptc(ptc_response(vec![(320, "1234", "0xpubkey_1234")], "0xdeproot")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
         tracker.fetch_ptc_duties(10, &validator_indices).await.unwrap();
 
         let root = tracker.get_cached_ptc_dependent_root(10).await;
@@ -2356,7 +2407,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let root = tracker.get_cached_ptc_dependent_root(10).await;
         assert_eq!(root, None);
@@ -2370,7 +2421,7 @@ mod tests {
         ]));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(mock.clone(), validator_indices.clone());
+        let tracker = DutyTracker::for_test(mock.clone(), validator_indices.clone());
 
         tracker.fetch_ptc_duties(10, &validator_indices).await.unwrap();
         let root1 = tracker.get_cached_ptc_dependent_root(10).await;
@@ -2403,7 +2454,7 @@ mod tests {
         ]));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(mock.clone(), validator_indices.clone());
+        let tracker = DutyTracker::for_test(mock.clone(), validator_indices.clone());
         tracker.fetch_ptc_duties(10, &validator_indices).await.unwrap();
 
         let bn_calls = mock.post_ptc_duties_calls().len();
@@ -2425,7 +2476,7 @@ mod tests {
             Some("0xsame_root".to_string())
         );
         // Comparison still hits duties/ptc (proposer-mirror) but must not cache-write
-        // (`RVC_PTC_DUTIES_FETCHED_TOTAL` is incremented only in `fetch_ptc_duties`).
+        // (`rvc_ptc_duties_fetched_total` is incremented only in `fetch_ptc_duties`).
         assert_eq!(mock.post_ptc_duties_calls().len(), bn_calls + 1);
     }
 
@@ -2435,7 +2486,7 @@ mod tests {
             as_beacon(mock_ptc(ptc_response(vec![(320, "1234", "0xpubkey_1234")], "0xdeproot")));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let changed = tracker.check_and_refetch_ptc_if_root_changed(10).await.unwrap();
         assert!(changed);
@@ -2456,7 +2507,7 @@ mod tests {
         let beacon = as_beacon(mock_ptc_by_epoch(map));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
 
         for epoch in 5..=9 {
             tracker.fetch_ptc_duties(epoch, &validator_indices).await.unwrap();
@@ -2496,7 +2547,7 @@ mod tests {
         );
         let validator_indices = vec!["1234".to_string(), "5678".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
         tracker.fetch_duties_for_epoch(10).await.unwrap();
         tracker.fetch_proposer_duties(10).await.unwrap();
         tracker.fetch_sync_committee_duties(10).await.unwrap();
@@ -2527,7 +2578,7 @@ mod tests {
         let beacon = as_beacon(mock_ptc(resp));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
         let duties = tracker.fetch_ptc_duties(10, &validator_indices).await.unwrap();
         assert_eq!(duties.len(), 2);
         assert_eq!(tracker.get_ptc_duties_for_slot(320).await.len(), 1);
@@ -2542,7 +2593,7 @@ mod tests {
             as_beacon(mock_sync(sync_response(vec![(1234, mock_sync_pubkey(), vec![10, 20])])));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         let duties = tracker.fetch_sync_committee_duties(10).await.unwrap();
 
         assert_eq!(duties.len(), 1);
@@ -2556,7 +2607,7 @@ mod tests {
             as_beacon(mock_sync(sync_response(vec![(1234, mock_sync_pubkey(), vec![10, 20])])));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_sync_committee_duties(10).await.unwrap();
 
         let duties = tracker.get_sync_committee_duties(320).await; // slot 320 = epoch 10
@@ -2569,7 +2620,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let duties = tracker.get_sync_committee_duties(320).await;
         assert!(duties.is_empty());
@@ -2611,7 +2662,7 @@ mod tests {
     #[tokio::test]
     async fn test_sync_duties_at_slot_8191_come_from_next_period() {
         let indices = vec!["111".to_string(), "222".to_string()];
-        let tracker = DutyTracker::new(as_beacon(mock_sync_by_period()), indices);
+        let tracker = DutyTracker::for_test(as_beacon(mock_sync_by_period()), indices);
         tracker.fetch_sync_committee_duties(0).await.expect("The test must cache period 0.");
         let period_1 = tracker.fetch_sync_committee_duties(EPOCHS_PER_SYNC_COMMITTEE_PERIOD);
         period_1.await.expect("The test must cache period 1.");
@@ -2630,7 +2681,8 @@ mod tests {
 
     #[tokio::test]
     async fn get_sync_committee_duties_for_period_is_none_when_uncached() {
-        let tracker = DutyTracker::new(as_beacon(mock_sync_by_period()), vec!["111".to_string()]);
+        let tracker =
+            DutyTracker::for_test(as_beacon(mock_sync_by_period()), vec!["111".to_string()]);
         tracker.fetch_sync_committee_duties(0).await.expect("The test must cache period 0.");
 
         assert_eq!(
@@ -2648,7 +2700,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_sync_committee_duties_for_period_is_some_when_cached_even_if_empty() {
-        let tracker = DutyTracker::new(as_beacon(mock_sync(sync_response(vec![]))), vec![]);
+        let tracker = DutyTracker::for_test(as_beacon(mock_sync(sync_response(vec![]))), vec![]);
         tracker.fetch_sync_committee_duties(0).await.expect("The test must cache period 0.");
 
         assert_eq!(
@@ -2660,7 +2712,8 @@ mod tests {
 
     #[tokio::test]
     async fn sync_lookup_saturates_at_u64_max() {
-        let tracker = DutyTracker::new(as_beacon(mock_sync_by_period()), vec!["222".to_string()]);
+        let tracker =
+            DutyTracker::for_test(as_beacon(mock_sync_by_period()), vec!["222".to_string()]);
         let last_epoch = u64::MAX / SLOTS_PER_EPOCH;
         let last = tracker.fetch_sync_committee_duties(last_epoch);
         last.await.expect("The test must cache the period of slot u64::MAX.");
@@ -2698,7 +2751,7 @@ mod tests {
         )));
         let validator_indices = vec!["1234".to_string(), "5678".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         let duties_320 = tracker.get_duties_for_slot(320).await;
@@ -2716,7 +2769,7 @@ mod tests {
         let beacon = empty_beacon();
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         let duties = tracker.get_duties_for_slot(320).await;
         assert!(duties.is_empty());
@@ -2735,7 +2788,7 @@ mod tests {
         let beacon = as_beacon(mock_attester_by_epoch(map));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         for epoch in 5..=9 {
             tracker.fetch_duties_for_epoch(epoch).await.unwrap();
@@ -2767,7 +2820,7 @@ mod tests {
         let beacon = as_beacon(mock_proposer_by_epoch(map));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
 
         for epoch in 5..=9 {
             tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -2799,7 +2852,7 @@ mod tests {
         let beacon = as_beacon(mock_attester(resp));
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         let duties = tracker.fetch_duties_for_epoch(10).await.unwrap();
         // Both returned from API
         assert_eq!(duties.len(), 2);
@@ -2821,7 +2874,7 @@ mod tests {
         )));
         let validator_indices = vec!["100".to_string(), "200".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         let duties = tracker.get_duties_for_slot(320).await;
@@ -2836,7 +2889,7 @@ mod tests {
         )));
         let validator_indices = vec!["100".to_string(), "200".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(10).await.unwrap();
 
         let duty = tracker.get_duty(320, 1, 100).await.unwrap();
@@ -2858,7 +2911,7 @@ mod tests {
         ]));
         let validator_indices = vec!["100".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         let changed = tracker.check_and_refetch_if_root_changed(0).await.unwrap();
         assert!(changed, "first fetch should report changed");
 
@@ -2874,7 +2927,7 @@ mod tests {
         let beacon = as_beacon(mock_attester(attester_response(vec![(0, 0, "100")], "0xroot_a")));
         let validator_indices = vec!["100".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices);
+        let tracker = DutyTracker::for_test(beacon, validator_indices);
         tracker.fetch_duties_for_epoch(0).await.unwrap();
         assert!(tracker.is_epoch_cached(0).await);
 
@@ -2904,7 +2957,7 @@ mod tests {
         );
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
         tracker.fetch_duties_for_epoch(10).await.unwrap();
         tracker.fetch_proposer_duties(10).await.unwrap();
         tracker.fetch_sync_committee_duties(10).await.unwrap();
@@ -2933,8 +2986,8 @@ mod tests {
         );
     }
 
-    fn rejection_count(field: &str) -> u64 {
-        crate::metrics::RVC_DUTY_REJECTED_TOTAL.with_label_values(&[field]).get()
+    fn rejection_count(metrics: &DutyTrackerMetrics, field: &str) -> u64 {
+        metrics.duty_rejected.with_label_values(&[field]).get()
     }
 
     macro_rules! assert_rejection_warned {
@@ -2956,6 +3009,50 @@ mod tests {
         };
     }
 
+    /// Two trackers on two registries share no count, and each fetch path
+    /// reports on the registry its tracker was given.
+    #[tokio::test]
+    async fn fetches_count_only_on_the_registry_of_their_tracker() {
+        let beacon = || {
+            let mut malformed = attester_duty(321, 2, "200");
+            malformed.slot = "not-a-slot".to_string();
+            let duties = vec![attester_duty(320, 1, "100"), malformed];
+            Arc::new(
+                MockBeaconNodeClient::new()
+                    .with_get_attester_duties(move |_, _| {
+                        Ok(AttesterDutiesResponse {
+                            dependent_root: "0xroot".to_string(),
+                            execution_optimistic: false,
+                            data: duties.clone(),
+                        })
+                    })
+                    .with_post_ptc_duties(|_, _| {
+                        Ok(PtcDutiesResponse {
+                            dependent_root: "0xtroot".to_string(),
+                            execution_optimistic: false,
+                            data: vec![],
+                        })
+                    }),
+            )
+        };
+        let (metrics, idle_metrics) = (isolated_metrics(), isolated_metrics());
+        let tracker = DutyTracker::new(beacon(), vec!["100".to_string()], metrics.clone());
+        let _idle = DutyTracker::new(beacon(), vec!["100".to_string()], idle_metrics.clone());
+
+        tracker.fetch_duties_for_epoch(10).await.expect("attester fetch");
+        tracker.fetch_ptc_duties_for_epoch(10).await.expect("ptc fetch");
+
+        let counts = |metrics: &DutyTrackerMetrics| {
+            (
+                metrics.duties_fetched.with_label_values(&[] as &[&str]).get(),
+                metrics.ptc_duties_fetched.with_label_values(&[] as &[&str]).get(),
+                rejection_count(metrics, "slot"),
+            )
+        };
+        assert_eq!(counts(&metrics), (1, 1, 1));
+        assert_eq!(counts(&idle_metrics), (0, 0, 0));
+    }
+
     /// One malformed numeric field is a named per-duty rejection. The epoch's
     /// other duties stay in the cache.
     #[test]
@@ -2965,8 +3062,8 @@ mod tests {
         bad.committee_length = "not-a-length".to_string();
         let duties = vec![attester_duty(320, 1, "100"), attester_duty(321, 2, "200"), bad];
 
-        let before = rejection_count("committee_length");
-        let (cache, errors) = EpochDutyCache::from_response("0xroot".into(), &duties, 10);
+        let metrics = isolated_metrics();
+        let (cache, errors) = EpochDutyCache::from_response(&metrics, "0xroot".into(), &duties, 10);
 
         assert_eq!(
             errors,
@@ -2976,9 +3073,10 @@ mod tests {
                 validator_index: Some(300),
             }]
         );
-        assert!(
-            rejection_count("committee_length") > before,
-            "rvc_duty_rejected_total{{field=committee_length}} must increment"
+        assert_eq!(
+            rejection_count(&metrics, "committee_length"),
+            1,
+            "rvc_duty_rejected_total{{field=committee_length}} counts one duty"
         );
         assert_rejection_warned!("committee_length", "not-a-length");
 
@@ -3057,13 +3155,14 @@ mod tests {
         corrupt(&mut bad);
         let duties = vec![attester_duty(320, 1, "100"), attester_duty(321, 2, "200"), bad];
 
-        let before = rejection_count(field);
-        let (cache, errors) = EpochDutyCache::from_response("0xroot".into(), &duties, 10);
+        let metrics = isolated_metrics();
+        let (cache, errors) = EpochDutyCache::from_response(&metrics, "0xroot".into(), &duties, 10);
 
         assert_eq!(errors, vec![DutyParseError { field, raw: raw.to_string(), validator_index }]);
-        assert!(
-            rejection_count(field) > before,
-            "rvc_duty_rejected_total{{field={field}}} must increment"
+        assert_eq!(
+            rejection_count(&metrics, field),
+            1,
+            "rvc_duty_rejected_total{{field={field}}} counts one duty"
         );
         assert_eq!(cache.duties.len(), 2, "the rest of the epoch stays cached");
         assert!(cache
@@ -3082,8 +3181,9 @@ mod tests {
             proposer_duty(321, "not-an-index", "0xpk-bad"),
             proposer_duty(322, "200", "0xpk200"),
         ];
-        let before = rejection_count("validator_index");
-        let (cache, errors) = ProposerEpochDutyCache::from_response("0xproot".into(), &duties);
+        let metrics = isolated_metrics();
+        let (cache, errors) =
+            ProposerEpochDutyCache::from_response(&metrics, "0xproot".into(), &duties);
         assert_eq!(
             errors,
             vec![DutyParseError {
@@ -3092,7 +3192,7 @@ mod tests {
                 validator_index: None,
             }]
         );
-        assert!(rejection_count("validator_index") > before);
+        assert_eq!(rejection_count(&metrics, "validator_index"), 1);
         assert_rejection_warned!("validator_index", "not-an-index");
         assert_eq!(cache.duties.len(), 2);
         assert!(cache.get(&320).is_some());
@@ -3112,8 +3212,9 @@ mod tests {
                 slot: "not-a-slot".into(),
             },
         ];
-        let before = rejection_count("slot");
-        let (cache, errors) = ProposerEpochDutyCache::from_response("0xproot".into(), &duties);
+        let metrics = isolated_metrics();
+        let (cache, errors) =
+            ProposerEpochDutyCache::from_response(&metrics, "0xproot".into(), &duties);
         assert_eq!(
             errors,
             vec![DutyParseError {
@@ -3122,7 +3223,7 @@ mod tests {
                 validator_index: Some(300),
             }]
         );
-        assert!(rejection_count("slot") > before);
+        assert_eq!(rejection_count(&metrics, "slot"), 1);
         assert_rejection_warned!("slot", "not-a-slot");
         assert_eq!(cache.duties.len(), 1);
         assert!(cache.get(&320).is_some());
@@ -3136,8 +3237,8 @@ mod tests {
             ptc_duty(320, "not-an-index", "0xpk-bad"),
             ptc_duty(321, "200", "0xpk200"),
         ];
-        let before = rejection_count("validator_index");
-        let (cache, errors) = PtcEpochDutyCache::from_response("0xtroot".into(), &duties);
+        let metrics = isolated_metrics();
+        let (cache, errors) = PtcEpochDutyCache::from_response(&metrics, "0xtroot".into(), &duties);
         assert_eq!(
             errors,
             vec![DutyParseError {
@@ -3146,7 +3247,7 @@ mod tests {
                 validator_index: None,
             }]
         );
-        assert!(rejection_count("validator_index") > before);
+        assert_eq!(rejection_count(&metrics, "validator_index"), 1);
         assert_rejection_warned!("validator_index", "not-an-index");
         assert_eq!(cache.duty_count(), 2);
         assert_eq!(cache.get(&320).map(|d| d.len()), Some(1));
@@ -3165,8 +3266,8 @@ mod tests {
                 slot: "not-a-slot".into(),
             },
         ];
-        let before = rejection_count("slot");
-        let (cache, errors) = PtcEpochDutyCache::from_response("0xtroot".into(), &duties);
+        let metrics = isolated_metrics();
+        let (cache, errors) = PtcEpochDutyCache::from_response(&metrics, "0xtroot".into(), &duties);
         assert_eq!(
             errors,
             vec![DutyParseError {
@@ -3175,7 +3276,7 @@ mod tests {
                 validator_index: Some(300),
             }]
         );
-        assert!(rejection_count("slot") > before);
+        assert_eq!(rejection_count(&metrics, "slot"), 1);
         assert_rejection_warned!("slot", "not-a-slot");
         assert_eq!(cache.duty_count(), 1);
         assert_eq!(cache.get(&320).map(|d| d.len()), Some(1));
@@ -3185,6 +3286,7 @@ mod tests {
     /// as the previous inline parse loops (keyed by parsed fields, skip bad rows).
     #[test]
     fn test_from_response_constructors_produce_identical_caches() {
+        let metrics = isolated_metrics();
         let attester_duties = vec![
             AttesterDuty {
                 pubkey: "0xpk1".into(),
@@ -3225,7 +3327,7 @@ mod tests {
         ];
 
         let (attester_cache, _) =
-            EpochDutyCache::from_response("0xroot".into(), &attester_duties, 10);
+            EpochDutyCache::from_response(&metrics, "0xroot".into(), &attester_duties, 10);
         assert_eq!(attester_cache.dependent_root, "0xroot");
         assert_eq!(attester_cache.duties.len(), 1);
         let key = DutyCacheKey { slot: 320, committee_index: 2, validator_index: 10 };
@@ -3249,7 +3351,7 @@ mod tests {
             },
         ];
         let (proposer_cache, _) =
-            ProposerEpochDutyCache::from_response("0xproot".into(), &proposer_duties);
+            ProposerEpochDutyCache::from_response(&metrics, "0xproot".into(), &proposer_duties);
         assert_eq!(proposer_cache.dependent_root, "0xproot");
         assert_eq!(proposer_cache.duties.len(), 2);
         assert!(proposer_cache.get(&320).is_some());
@@ -3265,7 +3367,8 @@ mod tests {
             },
             PtcDuty { pubkey: "0xpk3".into(), validator_index: "12".into(), slot: "320".into() },
         ];
-        let (ptc_cache, _) = PtcEpochDutyCache::from_response("0xtroot".into(), &ptc_duties);
+        let (ptc_cache, _) =
+            PtcEpochDutyCache::from_response(&metrics, "0xtroot".into(), &ptc_duties);
         assert_eq!(ptc_cache.dependent_root, "0xtroot");
         assert_eq!(ptc_cache.duty_count(), 2);
         assert_eq!(ptc_cache.get(&320).map(|d| d.len()), Some(2));
@@ -3310,7 +3413,7 @@ mod tests {
         );
         let validator_indices = vec!["1234".to_string()];
 
-        let tracker = DutyTracker::new(beacon, validator_indices.clone());
+        let tracker = DutyTracker::for_test(beacon, validator_indices.clone());
         tracker.fetch_duties_for_epoch(10).await.unwrap();
         tracker.fetch_duties_for_epoch(11).await.unwrap();
         tracker.fetch_proposer_duties(10).await.unwrap();
@@ -3346,7 +3449,7 @@ mod tests {
     ) -> (Arc<MockBeaconNodeClient>, Arc<DutyTracker>, Arc<AtomicU64>) {
         let generation = mock.track_admission();
         let mock = Arc::new(mock);
-        let tracker = Arc::new(DutyTracker::new(mock.clone(), vec!["1234".to_string()]));
+        let tracker = Arc::new(DutyTracker::for_test(mock.clone(), vec!["1234".to_string()]));
         (mock, tracker, generation)
     }
 
@@ -3678,7 +3781,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_generation_caches_are_never_dropped() {
         let mock = Arc::new(mock_attester(stamp_response(1, "0xroot_a")));
-        let tracker = DutyTracker::new(mock, vec!["1234".to_string()]);
+        let tracker = DutyTracker::for_test(mock, vec!["1234".to_string()]);
         tracker.fetch_duties_for_epoch(STAMP_EPOCH).await.expect("fetch");
 
         for round in 0..2 {

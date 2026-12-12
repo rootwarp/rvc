@@ -1152,7 +1152,7 @@ mod tests {
         let beacon =
             Arc::new(BeaconClient::new(beacon_config).unwrap()) as Arc<dyn BeaconNodeClient>;
         // Upcast: wide object only.
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let signer =
@@ -1265,7 +1265,8 @@ mod tests {
         let beacon_client =
             Arc::new(BeaconClient::new(beacon_config).unwrap()) as Arc<dyn BeaconNodeClient>;
         // Upcast: wide object only.
-        let duty_tracker = Arc::new(DutyTracker::new(beacon_client.clone(), vec!["1".to_string()]));
+        let duty_tracker =
+            Arc::new(DutyTracker::for_test(beacon_client.clone(), vec!["1".to_string()]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let signer =
@@ -1523,7 +1524,7 @@ mod tests {
 
         let indices = vec!["1".to_string(), "2".to_string()];
         // Upcast: wide object only.
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), indices));
         duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
         duty_tracker.fetch_sync_committee_duties(epoch).await.unwrap();
@@ -1616,7 +1617,7 @@ mod tests {
         config: OrchestratorConfig,
     ) -> DutyManagementService {
         let beacon = mock.clone() as Arc<dyn BeaconNodeClient>;
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let signer =
@@ -2057,7 +2058,7 @@ mod tests {
         );
         mock.track_admission();
         let beacon = mock.clone() as Arc<dyn BeaconNodeClient>;
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(1).await.expect("seed attester duties");
         let mut key_manager = KeyManager::new();
         key_manager.insert(local);
@@ -2353,7 +2354,7 @@ mod tests {
             let admission = mock.track_admission();
             let beacon = Arc::clone(&mock) as Arc<dyn BeaconNodeClient>;
             let indices = (0..count).map(|i| i.to_string()).collect();
-            let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices));
+            let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), indices));
             duty_tracker
                 .fetch_duties_for_epoch(SUBSCRIBED_EPOCH)
                 .await

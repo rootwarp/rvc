@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bn_manager::{BeaconNodeClient, BnManager, BnManagerConfig, DutiesProvider};
 use crypto::{PublicKey, SecretKey};
-use duty_tracker::DutyTracker;
+use duty_tracker::{DutyTracker, DutyTrackerMetrics};
 use eth_types::ForkSchedule;
 use parking_lot::RwLock;
 use rvc::orchestrator::PubkeyMap;
@@ -61,8 +61,12 @@ fn production_tracker(bn_manager: &Arc<BnManager>, pubkey: PublicKey) -> DutyTra
     let pubkey_map: PubkeyMap = Arc::new(RwLock::new(HashMap::from([(pubkey_bytes, pubkey)])));
     let index_source =
         Arc::new(PubkeyIndexSource { registry: Arc::new(RwLock::new(registry)), pubkey_map });
-    DutyTracker::new_with_source(Arc::clone(bn_manager) as Arc<dyn DutiesProvider>, index_source)
-        .with_fork_schedule(ForkSchedule::unscheduled_gloas())
+    DutyTracker::new_with_source(
+        Arc::clone(bn_manager) as Arc<dyn DutiesProvider>,
+        index_source,
+        DutyTrackerMetrics::register(&metrics::Registry::new()).expect("new registry"),
+    )
+    .with_fork_schedule(ForkSchedule::unscheduled_gloas())
 }
 
 async fn attester_hits(server: &MockServer) -> usize {

@@ -822,7 +822,7 @@ mod tests {
             signer = signer.with_sign_backend(backend);
         }
         let signer = Arc::new(signer);
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices.clone()));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), indices.clone()));
         if warm_ptc_cache {
             duty_tracker.fetch_ptc_duties(0, &indices).await.unwrap();
         }
@@ -1914,7 +1914,8 @@ mod tests {
                 )
                 .with_enablement(always_enabled()),
             );
-            let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["10".to_string()]));
+            let duty_tracker =
+                Arc::new(DutyTracker::for_test(beacon.clone(), vec!["10".to_string()]));
             duty_tracker.fetch_ptc_duties(0, &["10".to_string()]).await.unwrap();
             let mut map = HashMap::new();
             map.insert(key.pk.to_bytes(), key.pk);

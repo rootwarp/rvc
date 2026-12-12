@@ -72,7 +72,7 @@ fn replay_orchestrator(
                 })
             }),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =

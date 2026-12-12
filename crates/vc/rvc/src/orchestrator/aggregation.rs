@@ -1602,7 +1602,7 @@ mod tests {
             env.aggregate,
         ));
 
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
 
         let mut map = HashMap::new();
@@ -2006,7 +2006,7 @@ mod tests {
             VersionedAggregateAttestation::Fulu(electra_attestation(slot)),
         ));
         beacon.revoke_after_aggregate();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(fulu_epoch).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk_bytes, pk);
@@ -2049,7 +2049,7 @@ mod tests {
             VersionedAggregateAttestation::PreElectra(pre_electra_attestation(slot)),
         ));
         beacon.revoke_after_aggregate();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(0).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk_bytes, pk);
@@ -2086,7 +2086,7 @@ mod tests {
         );
         let _generation = beacon.track_admission();
         let beacon = Arc::new(beacon);
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(0).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk_bytes, pk.clone());
@@ -2259,7 +2259,7 @@ mod tests {
             fetched.clone(),
             submitted.clone(),
         ));
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk.to_bytes(), pk);
@@ -2411,7 +2411,7 @@ mod tests {
             map.insert(bytes, pubkey.clone());
         }
         let tracked: Vec<String> = indices.iter().map(|index| (*index).to_string()).collect();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), tracked));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), tracked));
         duty_tracker.fetch_duties_for_epoch(0).await.unwrap();
 
         let signer = Arc::new(DelayingSigner { inner: StubValidatorSigner::new(), delays });
@@ -2494,7 +2494,7 @@ mod tests {
             )
             .with_method_delay(MockMethod::SubmitAggregateAndProofs, Duration::from_secs(2)),
         );
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(0).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk.to_bytes(), pk.clone());
@@ -2607,7 +2607,7 @@ mod tests {
     fn attestation_only_mock_satisfies_aggregation_service() {
         let beacon = Arc::new(AttestationOnlyMock);
         let duty_tracker =
-            Arc::new(DutyTracker::new(Arc::new(MockBeaconNodeClient::new()), Vec::new()));
+            Arc::new(DutyTracker::for_test(Arc::new(MockBeaconNodeClient::new()), Vec::new()));
         let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let store = Arc::new(ValidatorStore::new([0u8; 20], 0));
         let service = AggregationService::for_test(
@@ -2774,7 +2774,7 @@ mod tests {
                     Ok(())
                 }),
         );
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk_bytes, pk);
@@ -2926,7 +2926,7 @@ mod tests {
         let service = AggregationService::for_test(
             rec.clone(),
             beacon.clone(),
-            Arc::new(DutyTracker::new(beacon, vec!["1".to_string()])),
+            Arc::new(DutyTracker::for_test(beacon, vec!["1".to_string()])),
             Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk.clone())]))),
             fork.config(),
             enabled_store(pk_bytes),
@@ -3346,7 +3346,7 @@ mod tests {
                     Ok(())
                 }),
         );
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(50).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk_bytes, pk);
@@ -3537,7 +3537,7 @@ mod tests {
         let pk_bytes = pk.to_bytes();
         let rec = Arc::new(RecordingSigner::new());
         let beacon = Arc::new(MockBeaconNodeClient::new());
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         let mut map = HashMap::new();
         map.insert(pk_bytes, pk.clone());
         let service = AggregationService::for_test(
@@ -3725,7 +3725,8 @@ mod tests {
                         Ok(())
                     }),
             );
-            let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+            let duty_tracker =
+                Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
             duty_tracker.fetch_duties_for_epoch(GUARD_EPOCH).await.unwrap();
             let pubkey_map = HashMap::from([(self.pk.to_bytes(), self.pk.clone())]);
             let service = Arc::new(AggregationService::new(
@@ -4509,7 +4510,7 @@ mod tests {
             tracking_beacon(pk_hex, Arc::clone(&submits), slot, fork.aggregate())
                 .with_method_delay(MockMethod::GetAggregateAttestation, AGGREGATE_FETCH_HOLD),
         );
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
         let store = enabled_store(pk_bytes);
         let rec = Arc::new(RecordingSigner::new());
@@ -4679,7 +4680,7 @@ mod tests {
         let service = AggregationService::for_test(
             rec.clone(),
             beacon.clone(),
-            Arc::new(DutyTracker::new(beacon, vec!["1".to_string()])),
+            Arc::new(DutyTracker::for_test(beacon, vec!["1".to_string()])),
             Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk.clone())]))),
             fork.config(),
             Arc::clone(&store),
@@ -4737,7 +4738,7 @@ mod tests {
         let service = AggregationService::for_test(
             rec.clone(),
             beacon.clone(),
-            Arc::new(DutyTracker::new(beacon, vec!["1".to_string()])),
+            Arc::new(DutyTracker::for_test(beacon, vec!["1".to_string()])),
             Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pk.clone())]))),
             fork.config(),
             enabled_store(pk_bytes),

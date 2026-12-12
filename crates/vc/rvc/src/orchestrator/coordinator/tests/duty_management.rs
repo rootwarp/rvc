@@ -49,7 +49,7 @@ async fn test_prepare_proposers_sends_preparations() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["42".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["42".to_string()]));
 
     // Fetch duties to populate the cache
     duty_tracker.fetch_duties_for_epoch(3).await.unwrap();
@@ -118,7 +118,7 @@ async fn test_prepare_proposers_no_validators_no_call() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -187,7 +187,7 @@ async fn test_prepare_proposers_failure_is_non_fatal() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["99".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["99".to_string()]));
 
     duty_tracker.fetch_duties_for_epoch(3).await.unwrap();
 
@@ -293,7 +293,7 @@ async fn test_submit_committee_subscriptions_sends_subscriptions() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["10".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["10".to_string()]));
     duty_tracker.fetch_duties_for_epoch(3).await.unwrap();
 
     let secret_key = SecretKey::generate();
@@ -365,7 +365,7 @@ async fn test_submit_committee_subscriptions_no_duties_no_call() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -489,7 +489,7 @@ async fn subscription_orchestrator(
 ) -> DutyOrchestrator<MockSlotClock, MockSubmitter, MockBlockBeacon> {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 96));
     clock.set_slot(96);
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["55".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["55".to_string()]));
     duty_tracker.fetch_duties_for_epoch(3).await.unwrap();
 
     let secret_key = SecretKey::generate();
@@ -572,7 +572,7 @@ async fn test_check_reorg_at_epoch_boundary_no_change() {
         .with_max_retries(1);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     // Pre-populate caches
     duty_tracker.fetch_duties_for_epoch(10).await.unwrap();
@@ -651,7 +651,7 @@ async fn test_check_reorg_at_epoch_boundary_uncached_fetches() {
         .with_max_retries(1);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(320);
@@ -732,7 +732,7 @@ async fn test_check_reorg_at_epoch_boundary_uncached_fetches_ptc_when_gloas_acti
         .with_max_retries(1);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     // create_test_config schedules Gloas at epoch 70.
     let gloas_epoch = 70u64;
@@ -794,7 +794,7 @@ async fn assert_reorg_check_cuts_each_call_at_duty_fetch(
             .with_method_delay(MockMethod::GetProposerDuties, held)
             .with_method_delay(MockMethod::PostPtcDuties, held),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(epoch * ::timing::SLOTS_PER_EPOCH);
@@ -866,7 +866,7 @@ async fn test_check_reorg_at_epoch_boundary_survives_error() {
         .with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(320);
@@ -905,7 +905,7 @@ async fn test_check_reorg_at_epoch_boundary_survives_error_when_gloas_active() {
         .with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let gloas_epoch = 70u64;
     let slot = gloas_epoch * ::timing::SLOTS_PER_EPOCH;
@@ -993,7 +993,7 @@ async fn test_prepare_proposers_index_lookups_are_linear_in_validators() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(
+    let duty_tracker = Arc::new(DutyTracker::for_test(
         beacon.clone(),
         (0..N).map(|i| format!("{}", 1000 + i)).collect(),
     ));
@@ -1235,7 +1235,7 @@ fn retirement_deps(
     )));
 
     let duty_tracker = Arc::new(
-        DutyTracker::new(mock.clone(), vec!["42".to_string(), "43".to_string()])
+        DutyTracker::for_test(mock.clone(), vec!["42".to_string(), "43".to_string()])
             .with_fork_schedule((*schedule).clone()),
     );
 
@@ -1505,7 +1505,7 @@ async fn test_proposer_root_change_rebroadcasts_preferences() {
         schedule.clone(),
     )));
     let duty_tracker = Arc::new(
-        DutyTracker::new(mock.clone(), vec!["42".to_string()])
+        DutyTracker::for_test(mock.clone(), vec!["42".to_string()])
             .with_fork_schedule((*schedule).clone()),
     );
     let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
@@ -2137,7 +2137,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
         schedule.clone(),
     )));
 
-    let duty_tracker = Arc::new(DutyTracker::new(mock.clone(), vec!["7".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(mock.clone(), vec!["7".to_string()]));
     if let Some(epoch) = duty_epoch {
         duty_tracker.fetch_proposer_duties(epoch).await.expect("seed proposer duty");
     }
@@ -3494,7 +3494,8 @@ async fn drive_boundary_opts(
         .with_enablement(always_enabled()),
     );
 
-    let duty_tracker = Arc::new(DutyTracker::new(mock.clone(), vec![BOUNDARY_INDEX.to_string()]));
+    let duty_tracker =
+        Arc::new(DutyTracker::for_test(mock.clone(), vec![BOUNDARY_INDEX.to_string()]));
     let epoch = from_slot / ::timing::SLOTS_PER_EPOCH;
     for epoch in [epoch, epoch + 1] {
         duty_tracker.fetch_duties_for_epoch(epoch).await.expect("seed attester duties");

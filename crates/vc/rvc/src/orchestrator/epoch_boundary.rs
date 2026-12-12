@@ -1493,8 +1493,12 @@ mod tests {
             registry: Arc::clone(&pubkey_index),
             pubkey_map: Arc::clone(&pubkey_map),
         });
-        let duty_tracker =
-            Arc::new(DutyTracker::new_with_source(beacon.clone(), index_source.clone()));
+        let duty_tracker = Arc::new(DutyTracker::new_with_source(
+            beacon.clone(),
+            index_source.clone(),
+            duty_tracker::DutyTrackerMetrics::register(&metrics::Registry::new())
+                .expect("new registry"),
+        ));
         for &epoch in seed {
             duty_tracker.fetch_duties_for_epoch(epoch).await.expect("seed attester duties");
         }
@@ -2620,7 +2624,7 @@ mod tests {
     ) -> (TestOrchestrator, OrchestratorHandle) {
         let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
         let beacon = Arc::new(beacon);
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
         let signer =
@@ -6760,7 +6764,7 @@ mod tests {
         mock.track_admission();
         let beacon: Arc<dyn BeaconNodeClient> = mock;
         let indices = (0..count).map(|i| i.to_string()).collect();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), indices));
         let remote = Arc::new(CountingRemote {
             proof: signer::mock_sig(b"random selection proof"),
             signs: AtomicUsize::new(0),

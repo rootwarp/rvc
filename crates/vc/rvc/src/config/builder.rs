@@ -1064,7 +1064,8 @@ impl ServiceBuilder {
         validator_indices: Vec<String>,
         fork_schedule: ForkSchedule,
     ) -> Arc<DutyTracker> {
-        let tracker = DutyTracker::new(beacon, validator_indices).with_fork_schedule(fork_schedule);
+        let tracker =
+            DutyTracker::for_test(beacon, validator_indices).with_fork_schedule(fork_schedule);
         info!("Created duty tracker");
         Arc::new(tracker)
     }

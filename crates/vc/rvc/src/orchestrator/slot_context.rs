@@ -688,7 +688,7 @@ mod tests {
             .with_enablement(always_enabled()),
         );
         // Upcast: wide object only.
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
         assert!(
             !duty_tracker.get_sync_committee_duties(slot).await.is_empty(),

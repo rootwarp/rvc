@@ -234,6 +234,7 @@ pub async fn build_services(
         DutyTracker::new_with_source(
             Arc::clone(&beacon.bn_manager) as Arc<dyn DutiesProvider>,
             index_source,
+            crate::metrics::DUTY_TRACKER_METRICS.clone(),
         )
         .with_fork_schedule(fork_schedule.as_ref().clone()),
     );
@@ -578,6 +579,38 @@ mod tests {
                 handles.validator_store.has_validator(&pk.to_bytes()),
                 "loaded key must be tracked in the store"
             );
+        }
+    }
+
+    /// The scrape serves `metrics::REGISTRY`, so the tracker must report there.
+    /// Each boot in one process shares the one registration.
+    #[tokio::test]
+    async fn test_build_services_duty_tracker_reports_on_the_served_registry() {
+        let dir = TempDir::new().unwrap();
+        let server = mock_bn_server("0x05000000").await;
+        Mock::given(method("POST"))
+            .and(path("/eth/v1/validator/duties/attester/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dependent_root": "0xroot",
+                "execution_optimistic": false,
+                "data": []
+            })))
+            .mount(&server)
+            .await;
+        let config = base_config(&dir, &server.uri());
+        let beacon = agreed_beacon_handles(&server).await;
+        let keys = loaded_keys(pubkey_map_with(&[]));
+
+        for boot in 1..=2 {
+            let handles = run_phase(&config, &keys, &beacon).await.expect("phase succeeds");
+            handles.duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
+
+            let families = metrics::REGISTRY.gather();
+            let fetched = families
+                .iter()
+                .find(|family| family.name() == "rvc_duties_fetched_total")
+                .map(|family| family.get_metric()[0].get_counter().value_u64());
+            assert!(fetched >= Some(boot), "boot {boot}: served count {fetched:?}");
         }
     }
 

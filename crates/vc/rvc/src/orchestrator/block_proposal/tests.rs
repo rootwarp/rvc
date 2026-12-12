@@ -74,7 +74,7 @@ async fn test_maybe_propose_block_bad_proposer_index_drops_duty() {
         .mount(&mock_server)
         .await;
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     // Pre-populate the proposer duty cache before calling maybe_propose_block.
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
@@ -181,7 +181,7 @@ async fn test_block_proposal_skipped_when_validator_disabled() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     // BadProposerBlockBeacon returns a block with configurable proposer_index.
@@ -468,7 +468,7 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
             }),
     );
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     let publish_called = Arc::new(AtomicBool::new(false));
@@ -730,7 +730,7 @@ async fn test_successful_proposal_increments_success_outcome() {
         let beacon_config = BeaconClientConfig::new(mock_server.uri());
         let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
         beacon.hold_admission();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
         let published = Arc::new(AtomicBool::new(false));
@@ -828,7 +828,7 @@ async fn test_failed_proposal_increments_failed_outcome() {
         let beacon_config = BeaconClientConfig::new(mock_server.uri());
         let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
         beacon.hold_admission();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
         let mut key_manager = KeyManager::new();
@@ -1146,7 +1146,7 @@ async fn proposal_rig(limit: u32, steps: Vec<PublishStep>, slots: &[u64]) -> Pro
         .await;
 
     let beacon = Arc::new(BeaconClient::new(BeaconClientConfig::new(server.uri())).unwrap());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     let mut keys = KeyManager::new();

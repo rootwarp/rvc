@@ -326,7 +326,7 @@ async fn run_capped_phase(slot: Slot, epoch: u64, shape: AggregateShape) {
             .with_submit_contribution_and_proofs(|_proofs| Ok(())),
     );
     let indices: Vec<String> = (0..AGG).map(|index| index.to_string()).collect();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), indices));
     duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
     duty_tracker.fetch_sync_committee_duties(epoch).await.unwrap();
 

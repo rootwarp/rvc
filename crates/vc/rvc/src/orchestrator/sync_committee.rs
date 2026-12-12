@@ -1064,7 +1064,7 @@ mod tests {
             Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
         // Upcast: wide object only.
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         // Pre-populate sync committee duties for period 0 (epoch 0 / 256 = 0)
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
 
@@ -1455,7 +1455,7 @@ mod tests {
             Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
         // Upcast: wide object only.
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
 
         let mut map = HashMap::new();
@@ -1563,8 +1563,10 @@ mod tests {
             Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
         // Upcast: wide object only.
-        let duty_tracker =
-            Arc::new(DutyTracker::new(beacon.clone(), vec!["10".into(), "11".into(), "12".into()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(
+            beacon.clone(),
+            vec!["10".into(), "11".into(), "12".into()],
+        ));
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
 
         let mut map = HashMap::new();
@@ -1664,8 +1666,10 @@ mod tests {
             Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
         // Upcast: wide object only.
-        let duty_tracker =
-            Arc::new(DutyTracker::new(beacon.clone(), vec!["10".into(), "11".into(), "12".into()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(
+            beacon.clone(),
+            vec!["10".into(), "11".into(), "12".into()],
+        ));
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
 
         let mut map = HashMap::new();
@@ -1934,7 +1938,8 @@ mod tests {
                 .with_enablement(always_enabled()),
             );
             // Upcast: wide object only.
-            let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+            let duty_tracker =
+                Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
             duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
             let mut map = HashMap::new();
             map.insert(pk.to_bytes(), pk);
@@ -2075,7 +2080,7 @@ mod tests {
             )
             .with_enablement(always_enabled()),
         );
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk.to_bytes(), pk);
@@ -2810,7 +2815,7 @@ mod tests {
     ) -> SyncCommitteeService {
         let store = Arc::new(ValidatorStore::new([0u8; 20], 0));
         store.add_validator(ValidatorConfig::new(pk.to_bytes())).unwrap();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
         let mut map = HashMap::new();
         map.insert(pk.to_bytes(), pk);
@@ -3375,7 +3380,7 @@ mod tests {
             Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
         // Upcast: wide object only.
         let duty_tracker =
-            Arc::new(DutyTracker::new(beacon.clone(), vec!["10".into(), "11".into()]));
+            Arc::new(DutyTracker::for_test(beacon.clone(), vec!["10".into(), "11".into()]));
         duty_tracker.fetch_sync_committee_duties(0).await.expect("The test must cache period 0.");
         let period_1 = duty_tracker.fetch_sync_committee_duties(256);
         period_1.await.expect("The test must cache period 1.");

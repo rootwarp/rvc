@@ -303,7 +303,7 @@ async fn build_proposal_first(opts: ProposalFirstOpts) -> ProposalFirstParts {
             .with_submit_sync_committee_messages(|_m| Ok(()))
             .with_submit_contribution_and_proofs(|_p| Ok(())),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
 
     if opts.seed_proposer {
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -596,7 +596,7 @@ async fn test_proposal_still_happens_when_duty_fetches_stall() {
         .with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     let mut key_manager = KeyManager::new();

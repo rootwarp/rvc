@@ -15,7 +15,7 @@ fn wait_window_orchestrator(
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -150,7 +150,7 @@ fn observe_orchestrator(
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(slot);
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -377,7 +377,7 @@ async fn test_pre_gloas_epoch_does_not_call_ptc_endpoint() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
-    let duty_tracker = Arc::new(DutyTracker::new(mock.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(mock.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_ptc_duties(0, &["1".to_string()]).await.unwrap();
     let mut map = HashMap::new();
     map.insert(pk.to_bytes(), pk.clone());
@@ -574,7 +574,7 @@ async fn run_zero_window(start_slot: Slot, run_for: Duration) -> ZeroWindowRun {
     pubkey_index.write().insert(pk_bytes, LOCAL_INDEX.to_string());
     let deps = OrchestratorDeps::for_test(
         Arc::new(PausedSlotClock { origin: boot, start_slot }),
-        Arc::new(DutyTracker::new(mock.clone(), vec![LOCAL_INDEX.to_string()])),
+        Arc::new(DutyTracker::for_test(mock.clone(), vec![LOCAL_INDEX.to_string()])),
         signer,
         Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
         mock.clone(),

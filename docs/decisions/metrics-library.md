@@ -399,6 +399,11 @@ Follow-up 6 says `Part of #1658`.
    Split a crate whose diff reaches 1,800 lines.
    `crates/vc/rvc` and `crates/vc/bn-manager` are the crates that may need that split.
    #1658 tracks this work.
+   `crates/vc/duty-tracker` is done and sets the pattern.
+   The crate has a `<Crate>Metrics` struct of handles, and `register(&Registry)` builds it.
+   The constructors of the crate take that struct.
+   Until `crates/vc/rvc` owns its registry, one static in `crates/vc/rvc/src/metrics.rs` registers the struct on `REGISTRY`, and `init` forces it.
+   A unit test registers on a `Registry::new()` of its own.
 
 A later pull request may point a beacon-node crate at the shared encoder.
 That pull request is optional.

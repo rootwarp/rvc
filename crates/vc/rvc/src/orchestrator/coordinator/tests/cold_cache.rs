@@ -264,7 +264,7 @@ async fn build_mock_parts(opts: MockBuildOpts) -> ColdParts {
             .with_prepare_beacon_proposer(|_p| Ok(()))
             .with_submit_beacon_committee_subscriptions(|_s| Ok(())),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     if opts.seed_proposer {
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
     }
@@ -410,7 +410,7 @@ async fn build_http_parts(
         .with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     let log: CallLog = Arc::new(ParkingMutex::new(Vec::new()));
     finish_parts(slot, secret_key, pubkey, log, beacon, duty_tracker).await
 }

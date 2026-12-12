@@ -780,7 +780,7 @@ async fn build_aggregation_orchestrator_with_signer(
     let secret_key = SecretKey::generate();
     let pubkey_hex = format!("0x{}", hex::encode(secret_key.public_key().to_bytes()));
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
 
     let pubkey = secret_key.public_key();
     let mut key_manager = KeyManager::new();
@@ -892,7 +892,7 @@ async fn arm_operation_deadline_is_the_time_left_in_the_slot() {
     let beacon = Arc::new(
         BeaconClient::new(BeaconClientConfig::new("http://127.0.0.1:1".to_string())).unwrap(),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let signer = Arc::new(
         SignerService::new(composite, Arc::new(SlashingDb::open_in_memory().unwrap()))

@@ -189,7 +189,7 @@ async fn hung_head_submits_before_slot_end(equal_sync: bool) {
             })
             .with_get_attestation_data(|slot, _| Ok(DataResponse { data: attestation_data(slot) })),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_duties_for_epoch(1).await.expect("epoch 1 duties");
 
     let mut key_manager = KeyManager::new();
@@ -291,7 +291,7 @@ async fn snapshot_ctx_returns_while_the_head_fetch_is_pending() {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
-        Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()])),
+        Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()])),
         Arc::new(SignerService::new(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
@@ -410,7 +410,7 @@ async fn equal_deadlines_run_contributions_with_aggregation(sync_enabled: bool) 
                 }
             }),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
     duty_tracker.fetch_sync_committee_duties(1).await.expect("sync duties");
 
@@ -600,7 +600,7 @@ async fn head_delay_publishes(head_delay: Duration, expect: [u8; 32], submit_ms:
                 }
             }),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
     duty_tracker.fetch_sync_committee_duties(1).await.expect("sync duties");
 
@@ -779,7 +779,7 @@ async fn run_hung_contribution_head(
                 }
             }),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
     duty_tracker.fetch_sync_committee_duties(1).await.expect("sync duties");
     let mut key_manager = KeyManager::new();
@@ -853,7 +853,7 @@ async fn shared_contribution_head_fetch_stops_at_slot_end() {
     clock.set_slot(slot);
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock.clone(),
-        Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()])),
+        Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()])),
         Arc::new(SignerService::new(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
@@ -1053,7 +1053,7 @@ async fn slot_end_already_passed_does_not_fetch_a_contribution_head() {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
-        Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()])),
+        Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()])),
         Arc::new(SignerService::new(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
@@ -1202,7 +1202,7 @@ async fn run_with_head_events(
                 }
             }),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
     duty_tracker.fetch_sync_committee_duties(1).await.expect("sync duties");
 

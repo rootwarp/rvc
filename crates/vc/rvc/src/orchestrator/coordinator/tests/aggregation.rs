@@ -985,7 +985,7 @@ pub(super) async fn orchestrator_with_counting_remote_key(
     validator_store
         .add_validator(validator_store::ValidatorConfig::new(pubkey.to_bytes()))
         .expect("register the remote key");
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
     duty_tracker.fetch_duties_for_epoch(epoch).await.expect("fetch the attester duties");
     let pubkey_map =
         Arc::new(parking_lot::RwLock::new(HashMap::from([(pubkey.to_bytes(), pubkey.clone())])));
@@ -1724,7 +1724,7 @@ impl TwoKeys {
             pubkeys.insert(pubkey.to_bytes(), pubkey);
         }
         let duty_tracker =
-            Arc::new(DutyTracker::new(beacon.clone(), vec![failing_hex, healthy_hex]));
+            Arc::new(DutyTracker::for_test(beacon.clone(), vec![failing_hex, healthy_hex]));
         duty_tracker.fetch_duties_for_epoch(SUBSCRIBED_EPOCH).await.expect("fetch the duties");
         let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
         let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(

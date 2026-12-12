@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use duty_tracker::DutyTrackerMetrics;
 use metrics::{
     define_gauge, define_histogram_vec, define_int_counter, define_int_counter_vec,
     define_int_gauge, define_int_gauge_vec, Gauge, Histogram, HistogramOpts, HistogramVec,
@@ -9,12 +10,21 @@ use metrics::{
 };
 
 pub use bn_manager::metrics::RVC_ATTESTATIONS_TOTAL;
-pub use duty_tracker::metrics::RVC_DUTIES_FETCHED_TOTAL;
 pub use metrics::definitions::{
     attestation_status, attestation_trigger_source, orchestrator_result,
     payload_attestation_skip_reason, pre_proposal_cold_fetch, slot_context_parent_fallback,
     slot_phase_cache, sync_committee_skip_phase, sync_committee_skip_reason, task_exit_outcome,
 };
+
+/// Duty-tracker handles on the process-global registry.
+///
+/// A registry accepts the families once, and one process can build more than
+/// one tracker, thus the trackers share these handles. #1658 removes this
+/// static when rvc gets a registry of its own.
+pub(crate) static DUTY_TRACKER_METRICS: LazyLock<DutyTrackerMetrics> = LazyLock::new(|| {
+    DutyTrackerMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the duty-tracker metrics: {e}"))
+});
 
 /// Counter for slots processed by the orchestrator.
 pub static RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -271,7 +281,7 @@ pub fn init() {
     metrics::definitions::init_metrics();
     slashing::metrics::init();
     signer::metrics::init();
-    duty_tracker::metrics::init();
+    LazyLock::force(&DUTY_TRACKER_METRICS);
     bn_manager::metrics::init();
     block_service::metrics::init();
     LazyLock::force(&RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL);

@@ -102,7 +102,7 @@ async fn build_fork_transition_orchestrator_with(
 
     let duty_tracker = {
         // Upcast: wide object only.
-        let tracker = DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]);
+        let tracker = DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]);
         // Production pins the reconciled schedule (v1 pre-Gloas, v2 at Gloas).
         Arc::new(if attach_builder {
             tracker.with_fork_schedule((*schedule).clone())
@@ -2204,7 +2204,7 @@ async fn build_proposal_boundary_orchestrator(
     let pubkey = secret_key.public_key();
     let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
 
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret_key);

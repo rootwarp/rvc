@@ -27,7 +27,7 @@ async fn build_slashing_integration_orchestrator(
     let secret_key = SecretKey::generate();
     let pubkey_hex = format!("0x{}", hex::encode(secret_key.public_key().to_bytes()));
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
 
     let pubkey = secret_key.public_key();
     let mut key_manager = KeyManager::new();

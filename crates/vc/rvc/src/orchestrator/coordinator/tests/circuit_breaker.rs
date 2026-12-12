@@ -31,7 +31,7 @@ async fn test_non_builder_timeout_does_not_trip_breaker() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     let mut key_manager = KeyManager::new();
@@ -118,7 +118,7 @@ async fn test_builder_timeout_trips_breaker() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     let mut key_manager = KeyManager::new();
@@ -210,7 +210,7 @@ async fn test_signer_error_does_not_trip_breaker() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![pubkey_hex.clone()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
     // Empty KeyManager → sign_randao_reveal will return SignerError.

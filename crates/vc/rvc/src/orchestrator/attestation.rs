@@ -1353,7 +1353,7 @@ mod dispatch_pipeline {
             }
         }
         let indices: Vec<String> = keys.iter().map(|key| key.index.clone()).collect();
-        let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), indices));
+        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), indices));
         let clock = Arc::new(MockSlotClock::new(GENESIS, Duration::from_secs(12), 32));
         clock.set_slot(SLOT);
         let limits = DispatchLimits::validated(opts.concurrency, opts.publish_concurrency)

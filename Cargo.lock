@@ -6258,9 +6258,9 @@ name = "rvc-duty-tracker"
 version = "0.9.0"
 dependencies = [
  "beacon",
+ "common-metrics",
  "rvc-bn-manager",
  "rvc-eth-types",
- "rvc-metrics",
  "rvc-observability",
  "serde_json",
  "thiserror 2.0.21",

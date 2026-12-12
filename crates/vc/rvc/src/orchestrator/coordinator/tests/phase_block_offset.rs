@@ -16,7 +16,7 @@ fn mock_beacon_deps(
     clock: Arc<MockSlotClock>,
 ) -> OrchestratorDeps<MockSlotClock, MockSubmitter, MockBlockBeacon> {
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -129,7 +129,7 @@ async fn test_offset_reflects_pre_proposal_work() {
             .with_method_delay(MockMethod::GetBlockHeader, delay)
             .with_method_delay(MockMethod::GetBlockRoot, delay),
     );
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -241,7 +241,7 @@ async fn phase_block_start_offset_reports_the_true_offset() {
     clock.advance_ms(600);
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -330,7 +330,7 @@ async fn block_phase_still_records_deprecated_and_labelled_offset_families() {
     clock.advance_ms(600);
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -386,7 +386,7 @@ async fn slot_phase_offset_ms_records_every_phase_label() {
     clock.advance_ms(600);
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =

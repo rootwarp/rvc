@@ -540,7 +540,7 @@ mod tests {
             SyncCommitteeDutiesResponse,
         };
         use bn_manager::MockBeaconNodeClient;
-        use duty_tracker::DutyTracker;
+        use duty_tracker::{DutyTracker, DutyTrackerMetrics};
         use eth_types::SyncCommitteeDuty;
 
         let pk = crypto::SecretKey::generate().public_key();
@@ -600,7 +600,11 @@ mod tests {
             revoke,
             copies: std::sync::atomic::AtomicUsize::new(0),
         });
-        let tracker = DutyTracker::new_with_source(mock, source);
+        let tracker = DutyTracker::new_with_source(
+            mock,
+            source,
+            DutyTrackerMetrics::register(&metrics::Registry::new()).expect("new registry"),
+        );
 
         let fetched = match path {
             DutyPath::Attester => tracker.fetch_duties_for_epoch(EPOCH).await.map(drop),

@@ -109,7 +109,7 @@ async fn test_slot_processing_creates_root_and_phase_spans() {
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -185,7 +185,7 @@ async fn test_epoch_boundary_creates_epoch_span() {
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -428,7 +428,7 @@ async fn test_phase_spans_are_children_of_slot_process() {
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -515,7 +515,7 @@ async fn test_epoch_boundary_span_is_a_root_span() {
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -703,7 +703,7 @@ fn t15_orchestrator(
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(slot);
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
@@ -965,7 +965,7 @@ async fn attestation_span_time_into_slot_includes_a_late_wake() {
     clock.advance_ms(OFFSET_MS);
 
     let beacon = Arc::new(bn_manager::MockBeaconNodeClient::new());
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), Vec::new()));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =

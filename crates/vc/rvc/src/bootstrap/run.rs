@@ -1542,7 +1542,7 @@ mod tests {
         );
         let deps = OrchestratorDeps::for_test(
             clock,
-            Arc::new(duty_tracker::DutyTracker::new(mock.clone(), vec!["7".to_string()])),
+            Arc::new(duty_tracker::DutyTracker::for_test(mock.clone(), vec!["7".to_string()])),
             signer,
             Arc::new(Propagator::new(Arc::clone(&mock))),
             Arc::clone(&beacon),

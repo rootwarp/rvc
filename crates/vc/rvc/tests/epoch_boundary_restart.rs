@@ -1213,7 +1213,7 @@ async fn orchestrator_at_slot(slot: u64, opts: OrchestratorOpts) -> Orchestrated
     let clock = Arc::new(PausedSlotClock { origin: Instant::now(), start_slot: slot });
     let deps = OrchestratorDeps::for_test(
         Arc::clone(&clock),
-        Arc::new(DutyTracker::new(mock.clone(), indices.clone())),
+        Arc::new(DutyTracker::for_test(mock.clone(), indices.clone())),
         service,
         Arc::new(Propagator::new(Arc::clone(&mock))),
         beacon,

@@ -274,7 +274,7 @@ async fn build_integration_orchestrator(
         Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
     // Upcast: wide object only.
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     // Pre-seed the sync-committee duty cache so the orchestrator doesn't need
     // to reach the BN for it inside run().
     duty_tracker.fetch_sync_committee_duties(0).await.unwrap();
@@ -614,7 +614,7 @@ async fn build_span_race_orchestrator(
     let signer =
         Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     let epoch = slot / 32;
     duty_tracker.fetch_duties_for_epoch(epoch).await.unwrap();
     duty_tracker.fetch_sync_committee_duties(epoch).await.unwrap();

@@ -230,7 +230,7 @@ async fn run_round_trip(fork: ForkName, bn_index: &str) -> RoundTrip {
 
     // Upcast: wide object only.
     let duty_tracker =
-        Arc::new(DutyTracker::new(beacon.clone(), vec![VALIDATOR_INDEX.to_string()]));
+        Arc::new(DutyTracker::for_test(beacon.clone(), vec![VALIDATOR_INDEX.to_string()]));
 
     let mut map = HashMap::new();
     map.insert(pubkey.to_bytes(), pubkey.clone());

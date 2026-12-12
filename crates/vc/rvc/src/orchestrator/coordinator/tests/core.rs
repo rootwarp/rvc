@@ -16,7 +16,7 @@ fn test_duty_orchestrator_run_future_is_send() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -112,7 +112,7 @@ async fn test_orchestrator_handle_shutdown() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -220,7 +220,7 @@ async fn test_key_gen_notification_clears_duty_cache() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
 
     // Populate a far-future epoch that run() will not re-fetch (slot 100 → epoch 3).
     duty_tracker.fetch_duties_for_epoch(far_epoch).await.unwrap();
@@ -307,7 +307,7 @@ async fn test_key_gen_notification_clears_only_once_until_next_notify() {
     let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
 
     duty_tracker.fetch_duties_for_epoch(far_epoch).await.unwrap();
     assert!(duty_tracker.is_epoch_cached(far_epoch).await);
@@ -404,7 +404,7 @@ async fn test_orchestrator_no_duties_for_slot() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -444,7 +444,7 @@ async fn test_orchestrator_slot_missed() {
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -585,7 +585,7 @@ async fn test_orchestrator_with_validator_keys() {
     let pubkey = secret_key.public_key();
     let _pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
 
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret_key);
@@ -627,7 +627,7 @@ async fn test_find_pubkey_exact_match() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -670,7 +670,7 @@ async fn test_find_pubkey_case_insensitive() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -712,7 +712,7 @@ async fn test_find_pubkey_not_found() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec![]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -749,7 +749,7 @@ fn orchestrator_with_slot(
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
     let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
     beacon.hold_admission();
-    let duty_tracker = Arc::new(DutyTracker::new(beacon.clone(), vec!["1234".to_string()]));
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =

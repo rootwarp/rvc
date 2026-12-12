@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use beacon::{BeaconClient, BeaconClientConfig};
 use bn_manager::DutiesProvider;
-use rvc_duty_tracker::DutyTracker;
+use common_metrics::Registry;
+use rvc_duty_tracker::{DutyTracker, DutyTrackerMetrics};
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -62,7 +63,11 @@ async fn attester_duties_http_roundtrip() {
         .mount(&mock_server)
         .await;
 
-    let tracker = DutyTracker::new(beacon, validator_indices);
+    let tracker = DutyTracker::new(
+        beacon,
+        validator_indices,
+        DutyTrackerMetrics::register(&Registry::new()).expect("new registry"),
+    );
     let duties = tracker.fetch_duties_for_epoch(10).await.unwrap();
 
     assert_eq!(duties.len(), 2);
@@ -115,7 +120,11 @@ async fn proposer_and_sync_duties_http_roundtrip() {
         .mount(&mock_server)
         .await;
 
-    let tracker = DutyTracker::new(beacon, validator_indices);
+    let tracker = DutyTracker::new(
+        beacon,
+        validator_indices,
+        DutyTrackerMetrics::register(&Registry::new()).expect("new registry"),
+    );
 
     let proposers = tracker.fetch_proposer_duties(10).await.unwrap();
     assert_eq!(proposers.len(), 1);

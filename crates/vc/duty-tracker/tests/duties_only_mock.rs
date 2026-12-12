@@ -11,8 +11,9 @@ use bn_manager::{
     AttesterDutiesResponse, BeaconError, DutiesProvider, ProposerDutiesResponse, PtcDutiesResponse,
     SyncCommitteeDutiesResponse,
 };
+use common_metrics::Registry;
 use eth_types::ForkSchedule;
-use rvc_duty_tracker::DutyTracker;
+use rvc_duty_tracker::{DutyTracker, DutyTrackerMetrics};
 
 /// Beacon stand-in that implements [`DutiesProvider`] and nothing else.
 struct DutiesOnlyMock;
@@ -96,7 +97,11 @@ impl DutiesProvider for DutiesOnlyMock {
 /// Constructing [`DutyTracker`] from a duties-only client must compile and serve duties.
 #[tokio::test]
 async fn duties_only_mock_satisfies_duty_tracker() {
-    let tracker = DutyTracker::new(Arc::new(DutiesOnlyMock), vec!["1".to_string()]);
+    let tracker = DutyTracker::new(
+        Arc::new(DutiesOnlyMock),
+        vec!["1".to_string()],
+        DutyTrackerMetrics::register(&Registry::new()).expect("new registry"),
+    );
     let duties = tracker.fetch_duties_for_epoch(0).await.expect("empty duties");
     assert!(duties.is_empty());
 }
