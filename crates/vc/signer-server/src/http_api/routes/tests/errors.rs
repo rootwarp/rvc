@@ -272,6 +272,13 @@ async fn unknown_version_returns_400_naming_value_and_skips_backend() {
     );
     let scrape = String::from_utf8(metrics.encode().unwrap()).unwrap();
     assert!(!scrape.contains("NOT_A_FORK"), "version label must not be the raw request token");
+    assert!(scrape.contains("# TYPE rvc_signer_rejections counter\n"), "scrape: {scrape}");
+    assert!(
+        scrape.contains(
+            r#"rvc_signer_rejections_total{reason="unsupported_version",sign_type="beacon_block",version="unknown"} 1"#
+        ),
+        "scrape: {scrape}"
+    );
 }
 
 /// Empty `version` is a generic 400 — never serde `at line N column M`.

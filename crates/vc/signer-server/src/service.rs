@@ -2484,9 +2484,13 @@ mod tests {
         );
         // Encode scrape text after a real gRPC sign (RF1-09 scrape AC / L1).
         let scrape = String::from_utf8(metrics.encode().unwrap()).unwrap();
-        assert!(scrape.contains("rvc_signer_sign_total"), "scrape: {scrape}");
-        assert!(scrape.contains("beacon_block"), "scrape: {scrape}");
-        assert!(scrape.contains("success"), "scrape: {scrape}");
+        assert!(scrape.contains("# TYPE rvc_signer_sign counter\n"), "scrape: {scrape}");
+        assert!(
+            scrape.contains(
+                r#"rvc_signer_sign_total{backend="basic",type="beacon_block",result="success"} 1"#
+            ),
+            "scrape: {scrape}"
+        );
     }
 
     #[tokio::test]
@@ -2524,8 +2528,13 @@ mod tests {
         );
         // Encode scrape text after a failing gRPC sign (RF1-09 scrape AC / L1).
         let scrape = String::from_utf8(metrics.encode().unwrap()).unwrap();
-        assert!(scrape.contains("rvc_signer_sign_errors_total"), "scrape: {scrape}");
-        assert!(scrape.contains("key_not_found"), "scrape: {scrape}");
+        assert!(scrape.contains("# TYPE rvc_signer_sign_errors counter\n"), "scrape: {scrape}");
+        assert!(
+            scrape.contains(
+                r#"rvc_signer_sign_errors_total{backend="basic",error_type="key_not_found"} 1"#
+            ),
+            "scrape: {scrape}"
+        );
     }
 
     #[tokio::test]

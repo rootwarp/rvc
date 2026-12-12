@@ -1007,6 +1007,17 @@ v0.9.0 added the `pool` label (`main` or `proposer`) to `rvc_bn_health_tier` and
 
 When a beacon-node admission moves while a block duty takes its fence, for example a proposer node revoked at that time, the duty logs the WARN `beacon node admission revoked at duty start; block duty dropped` (#767). Before this change, it logged `no admitted beacon node; duties halted`, also while the main pool had an admitted node. The duty still stops before the RANDAO signature. `no admitted beacon node; duties halted` now means only that the main pool has no admitted node.
 
+## Metrics: `rvc-signer` `/metrics` serves OpenMetrics 1.0.0
+
+The `rvc-signer` metrics listener (default `127.0.0.1:9101`) now encodes OpenMetrics 1.0.0 text instead of Prometheus text 0.0.4 (#1405):
+
+- `Content-Type` changes from `text/plain; version=0.0.4; charset=utf-8` to `application/openmetrics-text; version=1.0.0; charset=utf-8`.
+- The response ends with `# EOF`.
+- Counter `# HELP` and `# TYPE` lines use the base name without `_total` (for example `# TYPE rvc_signer_sign counter`). The sample lines keep their names (`rvc_signer_sign_total`).
+- Whole-number gauge values and bucket bounds have a decimal point (`rvc_signer_keys_loaded{backend="basic"} 5.0`, `le="1.0"`). `rvc_dvt_peer_ready` stays an integer.
+
+The sample names, the labels and the bucket bounds do not change, and this includes the DVT families. A text scraper that checks `Content-Type` or reads `# TYPE <name>_total counter` must accept OpenMetrics 1.0.0. A query that selects a whole-number bucket by its text, for example `le="1"`, must use `le="1.0"`, unless the Prometheus server already normalizes `le` (Prometheus 3).
+
 ## Docker: the `ethswarm-bn` image
 
 The release builds, scans and publishes a fourth image, `ethswarm-bn`, for `linux/amd64` and `linux/arm64` (#1401). It contains the eight beacon-node services and `cl-node`. The entrypoint is `cl-node launch --foreground`, and the container runs as uid 10002. The image does not run a beacon node yet: some services do not serve, and `cl-node launch` does not give cl-verify its arguments. `crates/bn/cl-node/README.md`, "Container image", describes the mounts, the volumes and the health check.

@@ -1244,7 +1244,7 @@ rvc-signer serve [OPTIONS]
 | `--tls-key <PATH>` | none | Server TLS private key (PEM) |
 | `--tls-ca-cert <PATH>` | none | CA certificate for client authentication (PEM) |
 | `--backend <TYPE>` | `basic` | Signing backend: `basic` or `dvt` (requires `dvt` feature) |
-| `--metrics-address <ADDR>` | `127.0.0.1:9101` | Prometheus metrics listen address (`GET /metrics`. Other paths get `404`.) |
+| `--metrics-address <ADDR>` | `127.0.0.1:9101` | OpenMetrics 1.0.0 listen address (`GET /metrics`. Other paths get `404`.) |
 | `--reload-interval <SECS>` | `30` | Keystore hot-reload interval (0 to disable) |
 | `--dry-run` | false | Validate configuration and exit |
 | `--insecure` | false | Allow starting without TLS (NOT recommended for production) |

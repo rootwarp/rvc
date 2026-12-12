@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use prometheus::{IntGaugeVec, Opts};
+use common_metrics::{IntGaugeVec, Opts};
 
 /// 0 until the first successful RPC to that configured peer, then 1.
 pub static RVC_DVT_PEER_READY: LazyLock<IntGaugeVec> = LazyLock::new(|| {

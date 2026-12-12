@@ -183,9 +183,14 @@ async fn single_scrape_spans_grpc_and_http_series() {
     );
 
     let scrape = String::from_utf8(metrics.encode().unwrap()).unwrap();
-    assert!(scrape.contains("rvc_signer_sign_total"), "A7 series present");
-    assert!(scrape.contains("rvc_signer_http_sign_total"), "HTTP series present");
-    assert!(scrape.contains("attestation_data"), "A7 type label from HTTP dispatch");
+    for line in [
+        "# TYPE rvc_signer_sign counter",
+        r#"rvc_signer_sign_total{backend="basic",type="attestation_data",result="success"} 1"#,
+        "# TYPE rvc_signer_http_sign counter",
+        r#"rvc_signer_http_sign_total{type="ATTESTATION",result="success"} 1"#,
+    ] {
+        assert!(scrape.lines().any(|l| l == line), "missing `{line}`: {scrape}");
+    }
 }
 
 /// The P2 arms inherit Phase-4 audit + metrics automatically: each emits an

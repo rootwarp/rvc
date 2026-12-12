@@ -230,7 +230,7 @@ async fn test_hot_reload_multiple_keys_added_incrementally() {
 // --- 4. Metrics endpoint ---
 
 #[tokio::test]
-async fn test_metrics_endpoint_serves_prometheus_text() {
+async fn test_metrics_endpoint_serves_openmetrics_text() {
     let metrics = Arc::new(SignerMetrics::new());
     metrics.sign_total.with_label_values(&["basic", "beacon_block", "success"]).inc();
     metrics.sign_total.with_label_values(&["basic", "beacon_block", "success"]).inc();
@@ -240,31 +240,23 @@ async fn test_metrics_endpoint_serves_prometheus_text() {
     let (handle, bound_addr) =
         signer_server::metrics::serve_metrics(addr, Arc::clone(&metrics)).await.unwrap();
 
-    let mut stream = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
-
-    let mut buf = vec![0u8; 16384];
-    // Read with a short timeout-ish loop until we see a body.
-    let mut n = 0;
-    for _ in 0..20 {
-        n = stream.read(&mut buf).await.unwrap();
-        if n > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let response =
+        reqwest::get(format!("http://{bound_addr}/metrics")).await.expect("GET /metrics");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.headers()[reqwest::header::CONTENT_TYPE],
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    );
+    let body = response.text().await.expect("body");
+    for line in [
+        "# TYPE rvc_signer_sign counter",
+        r#"rvc_signer_sign_total{backend="basic",type="beacon_block",result="success"} 2"#,
+        "# TYPE rvc_signer_keys_loaded gauge",
+        r#"rvc_signer_keys_loaded{backend="basic"} 3.0"#,
+    ] {
+        assert!(body.lines().any(|l| l == line), "missing `{line}`: {body}");
     }
-    let response = String::from_utf8_lossy(&buf[..n]);
-
-    assert!(response.contains("200 OK") || response.contains("HTTP/1.1"), "got: {response}");
-    assert!(
-        response.contains("rvc_signer_sign_total") || response.contains("rvc_signer_keys_loaded"),
-        "metrics body missing expected series; response: {response}"
-    );
-    assert!(
-        response.contains("rvc_signer_keys_loaded"),
-        "metrics should include keys_loaded gauge"
-    );
+    assert!(body.ends_with("# EOF\n"), "body: {body}");
 
     handle.abort();
 }
@@ -381,7 +373,9 @@ async fn test_metrics_keys_loaded_and_encode_intact() {
 
     let encoded = metrics.encode().unwrap();
     let text = String::from_utf8(encoded).unwrap();
-    assert!(text.contains("rvc_signer_keys_loaded"));
+    assert!(text.contains("# TYPE rvc_signer_keys_loaded gauge\n"), "{text}");
+    assert!(text.contains("rvc_signer_keys_loaded{backend=\"basic\"} 1.0\n"), "{text}");
+    assert!(text.ends_with("# EOF\n"), "{text}");
 }
 
 // --- Config.toml with dry_run + reload_interval together ---

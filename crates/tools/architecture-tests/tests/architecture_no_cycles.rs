@@ -98,7 +98,8 @@ const EXPECTED_EDGE_SERVER: (&str, &str) = ("rvc-signer-server", "rvc-telemetry"
 /// cannot observe the chain. `rvc-config` is the FU-33 / 4.14 shared
 /// `[fork_schedule]` parse — do not revert it.
 const SIGNER_SERVER_ALLOWED_EDGES: &[&str] = &[
-    "rvc-config", // shared `[fork_schedule]` parse with the VC (FU-33 / 4.14)
+    "common-metrics", // shared OpenMetrics registry for `:9101` (#1405)
+    "rvc-config",     // shared `[fork_schedule]` parse with the VC (FU-33 / 4.14)
     "rvc-crypto",
     "rvc-eth-types",
     "rvc-observability",

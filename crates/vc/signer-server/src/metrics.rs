@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use prometheus::{
-    Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder,
+use common_metrics::{
+    GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, MetricsError, Opts, Registry,
+    OPENMETRICS_CONTENT_TYPE,
 };
 use tokio::task::JoinHandle;
 use tracing::info;
@@ -105,9 +106,7 @@ impl SignerMetrics {
             &["backend", "type", "result"],
         )
         .expect("failed to create rvc_signer_sign_total");
-        registry
-            .register(Box::new(sign_total.clone()))
-            .expect("failed to register rvc_signer_sign_total");
+        registry.register(sign_total.clone()).expect("failed to register rvc_signer_sign_total");
 
         let sign_duration_seconds = HistogramVec::new(
             HistogramOpts::new(
@@ -119,7 +118,7 @@ impl SignerMetrics {
         )
         .expect("failed to create rvc_signer_sign_duration_seconds");
         registry
-            .register(Box::new(sign_duration_seconds.clone()))
+            .register(sign_duration_seconds.clone())
             .expect("failed to register rvc_signer_sign_duration_seconds");
 
         let sign_errors_total = IntCounterVec::new(
@@ -128,7 +127,7 @@ impl SignerMetrics {
         )
         .expect("failed to create rvc_signer_sign_errors_total");
         registry
-            .register(Box::new(sign_errors_total.clone()))
+            .register(sign_errors_total.clone())
             .expect("failed to register rvc_signer_sign_errors_total");
 
         let keys_loaded = GaugeVec::new(
@@ -136,9 +135,7 @@ impl SignerMetrics {
             &["backend"],
         )
         .expect("failed to create rvc_signer_keys_loaded");
-        registry
-            .register(Box::new(keys_loaded.clone()))
-            .expect("failed to register rvc_signer_keys_loaded");
+        registry.register(keys_loaded.clone()).expect("failed to register rvc_signer_keys_loaded");
 
         // HTTP (Web3Signer) path series (Issue 4.5) — DISTINCT names from the
         // gRPC vecs above so a single `:9101` scrape spans both transports.
@@ -148,7 +145,7 @@ impl SignerMetrics {
         )
         .expect("failed to create rvc_signer_http_sign_total");
         registry
-            .register(Box::new(http_sign_total.clone()))
+            .register(http_sign_total.clone())
             .expect("failed to register rvc_signer_http_sign_total");
 
         let http_sign_duration_seconds = HistogramVec::new(
@@ -161,7 +158,7 @@ impl SignerMetrics {
         )
         .expect("failed to create rvc_signer_http_sign_duration_seconds");
         registry
-            .register(Box::new(http_sign_duration_seconds.clone()))
+            .register(http_sign_duration_seconds.clone())
             .expect("failed to register rvc_signer_http_sign_duration_seconds");
 
         let rejections_total = IntCounterVec::new(
@@ -173,7 +170,7 @@ impl SignerMetrics {
         )
         .expect("failed to create rvc_signer_rejections_total");
         registry
-            .register(Box::new(rejections_total.clone()))
+            .register(rejections_total.clone())
             .expect("failed to register rvc_signer_rejections_total");
 
         #[cfg(feature = "dvt")]
@@ -188,7 +185,7 @@ impl SignerMetrics {
             )
             .expect("failed to create rvc_signer_dvt_coordination_duration_seconds");
             registry
-                .register(Box::new(coordination_duration_seconds.clone()))
+                .register(coordination_duration_seconds.clone())
                 .expect("failed to register rvc_signer_dvt_coordination_duration_seconds");
 
             let peers_responded = HistogramVec::new(
@@ -201,7 +198,7 @@ impl SignerMetrics {
             )
             .expect("failed to create rvc_signer_dvt_peers_responded");
             registry
-                .register(Box::new(peers_responded.clone()))
+                .register(peers_responded.clone())
                 .expect("failed to register rvc_signer_dvt_peers_responded");
 
             let threshold_failures_total = IntCounterVec::new(
@@ -213,7 +210,7 @@ impl SignerMetrics {
             )
             .expect("failed to create rvc_signer_dvt_threshold_failures_total");
             registry
-                .register(Box::new(threshold_failures_total.clone()))
+                .register(threshold_failures_total.clone())
                 .expect("failed to register rvc_signer_dvt_threshold_failures_total");
 
             let partial_sign_duration_seconds = HistogramVec::new(
@@ -226,12 +223,12 @@ impl SignerMetrics {
             )
             .expect("failed to create rvc_signer_dvt_partial_sign_duration_seconds");
             registry
-                .register(Box::new(partial_sign_duration_seconds.clone()))
+                .register(partial_sign_duration_seconds.clone())
                 .expect("failed to register rvc_signer_dvt_partial_sign_duration_seconds");
 
             crate::dvt::peer_ready::init();
             registry
-                .register(Box::new(crate::dvt::peer_ready::RVC_DVT_PEER_READY.clone()))
+                .register(crate::dvt::peer_ready::RVC_DVT_PEER_READY.clone())
                 .expect("failed to register rvc_dvt_peer_ready");
 
             DvtMetrics {
@@ -261,12 +258,9 @@ impl SignerMetrics {
         self.rejections_total.with_label_values(&[reason, sign_type, version]).inc();
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, prometheus::Error> {
-        let encoder = TextEncoder::new();
-        let metric_families = self.registry.gather();
-        let mut buffer = Vec::new();
-        encoder.encode(&metric_families, &mut buffer)?;
-        Ok(buffer)
+    /// Encodes the registry as OpenMetrics 1.0.0 text that ends with `# EOF\n`.
+    pub fn encode(&self) -> Result<Vec<u8>, MetricsError> {
+        self.registry.encode().map(String::into_bytes)
     }
 }
 
@@ -336,7 +330,7 @@ pub fn record_sign(
     }
 }
 
-/// Binds `addr` and serves the Prometheus text on `GET /metrics`.
+/// Binds `addr` and serves the OpenMetrics text on `GET /metrics`.
 ///
 /// `HEAD /metrics` gets the headers only. Another path gets `404`, another
 /// method on `/metrics` gets `405` with `Allow: GET, HEAD`, and a malformed or
@@ -538,7 +532,7 @@ async fn serve_connection(
         route @ (MetricsRoute::Metrics | MetricsRoute::MetricsHead) => match metrics.encode() {
             Ok(body) => {
                 let mut response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {OPENMETRICS_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )
                 .into_bytes();
@@ -633,6 +627,41 @@ fn empty_response(status: &str, extra_headers: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+    fn encoded(m: &SignerMetrics) -> String {
+        String::from_utf8(m.encode().expect("encode")).expect("utf8")
+    }
+
+    fn assert_line(text: &str, line: &str) {
+        assert!(text.lines().any(|l| l == line), "missing line `{line}` in:\n{text}");
+    }
+
+    /// Pins the type line, the series labels, and the exact `le` bounds, in order.
+    fn assert_histogram(text: &str, name: &str, labels: &str, bounds: &[&str]) {
+        assert_line(text, &format!("# TYPE {name} histogram"));
+        let series = if labels.is_empty() { String::new() } else { format!("{{{labels}}}") };
+        assert_line(text, &format!("{name}_count{series} 1"));
+        let prefix = format!("{name}_bucket{{");
+        let buckets: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(&prefix)?.split_once('}').map(|(labels, _)| labels))
+            .collect();
+        let want: Vec<String> = bounds
+            .iter()
+            .chain(&["+Inf"])
+            .map(|le| {
+                let le = format!("le=\"{le}\"");
+                if labels.is_empty() {
+                    le
+                } else {
+                    format!("{le},{labels}")
+                }
+            })
+            .collect();
+        assert_eq!(buckets, want, "{name}");
+    }
+
     #[test]
     fn test_metrics_new_creates_all_metrics() {
         let m = SignerMetrics::new();
@@ -643,7 +672,7 @@ mod tests {
         m.keys_loaded.with_label_values(&["basic"]).set(0.0);
         // HTTP-path series (Issue 4.5) — registered in the same registry.
         m.http_sign_total.with_label_values(&["ATTESTATION", "success"]).inc();
-        m.http_sign_duration_seconds.with_label_values(&[] as &[&str]).observe(0.0);
+        m.http_sign_duration_seconds.with_label_values(&[]).observe(0.0);
         m.record_rejection("unsupported_version", "beacon_block", "unknown");
 
         let gathered = m.registry.gather();
@@ -699,15 +728,58 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_returns_prometheus_text() {
+    fn test_encode_returns_openmetrics_text() {
         let m = SignerMetrics::new();
         m.sign_total.with_label_values(&["basic", "beacon_block", "success"]).inc();
-        let output = m.encode().unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("rvc_signer_sign_total"));
-        assert!(text.contains("basic"));
-        assert!(text.contains("success"));
-        assert!(text.contains("beacon_block"));
+        m.sign_errors_total.with_label_values(&["basic", "internal"]).inc();
+        m.keys_loaded.with_label_values(&["basic"]).set(5.0);
+        m.http_sign_total.with_label_values(&["ATTESTATION", "success"]).inc();
+        m.record_rejection("unsupported_version", "beacon_block", "unknown");
+        let text = encoded(&m);
+
+        for (base, sample) in [
+            (
+                "rvc_signer_sign",
+                r#"rvc_signer_sign_total{backend="basic",type="beacon_block",result="success"} 1"#,
+            ),
+            (
+                "rvc_signer_sign_errors",
+                r#"rvc_signer_sign_errors_total{backend="basic",error_type="internal"} 1"#,
+            ),
+            (
+                "rvc_signer_http_sign",
+                r#"rvc_signer_http_sign_total{type="ATTESTATION",result="success"} 1"#,
+            ),
+            (
+                "rvc_signer_rejections",
+                r#"rvc_signer_rejections_total{reason="unsupported_version",sign_type="beacon_block",version="unknown"} 1"#,
+            ),
+        ] {
+            assert_line(&text, &format!("# TYPE {base} counter"));
+            assert_line(&text, sample);
+        }
+        assert_line(&text, "# TYPE rvc_signer_keys_loaded gauge");
+        assert_line(&text, r#"rvc_signer_keys_loaded{backend="basic"} 5.0"#);
+        assert!(!text.contains("_total_total"), "{text}");
+        assert!(!text.contains("_total counter"), "{text}");
+        assert_eq!(text.matches("# EOF").count(), 1, "{text}");
+        assert!(text.ends_with("# EOF\n"), "{text}");
+    }
+
+    #[test]
+    fn test_encode_keeps_the_histogram_names_labels_and_buckets() {
+        let m = SignerMetrics::new();
+        m.sign_duration_seconds.with_label_values(&["basic", "beacon_block"]).observe(0.05);
+        m.http_sign_duration_seconds.with_label_values(&[]).observe(0.05);
+        let text = encoded(&m);
+        let bounds = ["0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0"];
+        assert_histogram(
+            &text,
+            "rvc_signer_sign_duration_seconds",
+            r#"backend="basic",type="beacon_block""#,
+            &bounds,
+        );
+        assert_histogram(&text, "rvc_signer_http_sign_duration_seconds", "", &bounds);
     }
 
     #[test]
@@ -878,8 +950,14 @@ mod tests {
             let response =
                 reqwest::get(format!("http://{addr}/metrics")).await.expect("GET /metrics");
             assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.headers()[reqwest::header::CONTENT_TYPE], OPENMETRICS);
             let body = response.text().await.expect("body");
-            assert!(body.contains("rvc_signer_sign_total"), "body: {body}");
+            assert_line(&body, "# TYPE rvc_signer_sign counter");
+            assert_line(
+                &body,
+                r#"rvc_signer_sign_total{backend="basic",type="beacon_block",result="success"} 1"#,
+            );
+            assert!(body.ends_with("# EOF\n"), "body: {body}");
         }
         handle.abort();
     }
@@ -1280,6 +1358,7 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "response: {response}");
         let head_end = response.find("\r\n\r\n").expect("head end") + 4;
         assert_eq!(head_end, response.len(), "HEAD must not send a body: {response}");
+        assert!(response.contains(&format!("\r\nContent-Type: {OPENMETRICS}\r\n")), "{response}");
         let length: usize = response
             .lines()
             .find_map(|line| line.strip_prefix("Content-Length: "))
@@ -1297,9 +1376,9 @@ mod tests {
         #[test]
         fn test_dvt_metrics_registered_in_signer_metrics() {
             let m = SignerMetrics::new();
-            m.dvt.coordination_duration_seconds.with_label_values(&[] as &[&str]).observe(0.1);
-            m.dvt.peers_responded.with_label_values(&[] as &[&str]).observe(2.0);
-            m.dvt.threshold_failures_total.with_label_values(&[] as &[&str]).inc();
+            m.dvt.coordination_duration_seconds.with_label_values(&[]).observe(0.1);
+            m.dvt.peers_responded.with_label_values(&[]).observe(2.0);
+            m.dvt.threshold_failures_total.with_label_values(&[]).inc();
             m.dvt.partial_sign_duration_seconds.with_label_values(&["peer1:5000"]).observe(0.05);
 
             let gathered = m.registry.gather();
@@ -1316,9 +1395,9 @@ mod tests {
         fn test_signer_server_dvt_metric_families_unchanged() {
             let m = SignerMetrics::new();
             // Touch each existing family so gather() emits them.
-            m.dvt.coordination_duration_seconds.with_label_values(&[] as &[&str]).observe(0.0);
-            m.dvt.peers_responded.with_label_values(&[] as &[&str]).observe(0.0);
-            m.dvt.threshold_failures_total.with_label_values(&[] as &[&str]).inc();
+            m.dvt.coordination_duration_seconds.with_label_values(&[]).observe(0.0);
+            m.dvt.peers_responded.with_label_values(&[]).observe(0.0);
+            m.dvt.threshold_failures_total.with_label_values(&[]).inc();
             m.dvt.partial_sign_duration_seconds.with_label_values(&["peer"]).observe(0.0);
 
             let gathered = m.registry.gather();
@@ -1344,12 +1423,9 @@ mod tests {
         #[test]
         fn test_dvt_coordination_duration_records() {
             let m = SignerMetrics::new();
-            m.dvt.coordination_duration_seconds.with_label_values(&[] as &[&str]).observe(0.25);
+            m.dvt.coordination_duration_seconds.with_label_values(&[]).observe(0.25);
             assert_eq!(
-                m.dvt
-                    .coordination_duration_seconds
-                    .with_label_values(&[] as &[&str])
-                    .get_sample_count(),
+                m.dvt.coordination_duration_seconds.with_label_values(&[]).get_sample_count(),
                 1
             );
         }
@@ -1357,24 +1433,19 @@ mod tests {
         #[test]
         fn test_dvt_peers_responded_records() {
             let m = SignerMetrics::new();
-            m.dvt.peers_responded.with_label_values(&[] as &[&str]).observe(3.0);
-            assert_eq!(
-                m.dvt.peers_responded.with_label_values(&[] as &[&str]).get_sample_count(),
-                1
-            );
+            m.dvt.peers_responded.with_label_values(&[]).observe(3.0);
+            assert_eq!(m.dvt.peers_responded.with_label_values(&[]).get_sample_count(), 1);
             assert!(
-                (m.dvt.peers_responded.with_label_values(&[] as &[&str]).get_sample_sum() - 3.0)
-                    .abs()
-                    < 1e-9
+                (m.dvt.peers_responded.with_label_values(&[]).get_sample_sum() - 3.0).abs() < 1e-9
             );
         }
 
         #[test]
         fn test_dvt_threshold_failures_increments() {
             let m = SignerMetrics::new();
-            m.dvt.threshold_failures_total.with_label_values(&[] as &[&str]).inc();
-            m.dvt.threshold_failures_total.with_label_values(&[] as &[&str]).inc();
-            assert_eq!(m.dvt.threshold_failures_total.with_label_values(&[] as &[&str]).get(), 2);
+            m.dvt.threshold_failures_total.with_label_values(&[]).inc();
+            m.dvt.threshold_failures_total.with_label_values(&[]).inc();
+            assert_eq!(m.dvt.threshold_failures_total.with_label_values(&[]).get(), 2);
         }
 
         #[test]
@@ -1401,13 +1472,36 @@ mod tests {
         #[test]
         fn test_dvt_metrics_in_encode_output() {
             let m = SignerMetrics::new();
-            m.dvt.coordination_duration_seconds.with_label_values(&[] as &[&str]).observe(0.1);
-            m.dvt.threshold_failures_total.with_label_values(&[] as &[&str]).inc();
+            m.dvt.coordination_duration_seconds.with_label_values(&[]).observe(0.1);
+            m.dvt.peers_responded.with_label_values(&[]).observe(2.0);
+            m.dvt.threshold_failures_total.with_label_values(&[]).inc();
+            m.dvt.partial_sign_duration_seconds.with_label_values(&["peer1:5000"]).observe(0.05);
+            crate::dvt::peer_ready::record_ready("peer1:5000");
+            let text = encoded(&m);
 
-            let output = m.encode().unwrap();
-            let text = String::from_utf8(output).unwrap();
-            assert!(text.contains("rvc_signer_dvt_coordination_duration_seconds"));
-            assert!(text.contains("rvc_signer_dvt_threshold_failures_total"));
+            assert_line(&text, "# TYPE rvc_signer_dvt_threshold_failures counter");
+            assert_line(&text, "rvc_signer_dvt_threshold_failures_total 1");
+            assert_line(&text, "# TYPE rvc_dvt_peer_ready gauge");
+            assert_line(&text, r#"rvc_dvt_peer_ready{peer="peer1:5000"} 1"#);
+            assert_histogram(
+                &text,
+                "rvc_signer_dvt_coordination_duration_seconds",
+                "",
+                &["0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5", "5.0"],
+            );
+            assert_histogram(
+                &text,
+                "rvc_signer_dvt_peers_responded",
+                "",
+                &["0.0", "1.0", "2.0", "3.0", "4.0", "5.0", "10.0", "20.0"],
+            );
+            assert_histogram(
+                &text,
+                "rvc_signer_dvt_partial_sign_duration_seconds",
+                r#"peer="peer1:5000""#,
+                &["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5"],
+            );
+            assert!(text.ends_with("# EOF\n"), "{text}");
         }
     }
 }

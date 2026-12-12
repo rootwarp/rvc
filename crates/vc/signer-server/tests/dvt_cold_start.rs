@@ -43,14 +43,13 @@ fn allow_insecure() {
 
 fn peer_ready_sample(metrics: &SignerMetrics, peer: &str) -> Option<i64> {
     let text = String::from_utf8(metrics.encode().expect("encode metrics")).expect("utf8");
-    let key = format!("peer=\"{peer}\"");
-    text.lines().find_map(|line| {
-        if line.starts_with("rvc_dvt_peer_ready{") && line.contains(&key) {
-            line.split_whitespace().last()?.parse().ok()
-        } else {
-            None
-        }
-    })
+    assert!(text.ends_with("# EOF\n"), "{text}");
+    let series = format!("rvc_dvt_peer_ready{{peer=\"{peer}\"}} ");
+    let sample = text.lines().find_map(|line| line.strip_prefix(&series)?.parse().ok());
+    if sample.is_some() {
+        assert!(text.contains("# TYPE rvc_dvt_peer_ready gauge\n"), "{text}");
+    }
+    sample
 }
 
 struct Running {

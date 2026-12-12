@@ -81,7 +81,7 @@ axum.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { workspace = true, features = ["util"] }
-prometheus.workspace = true
+common-metrics.workspace = true
 rvc-config.workspace = true
 telemetry = { workspace = true, features = ["grpc"] }
 # release_max_level_debug: trace! (and below-cap spans) compile to nothing in
