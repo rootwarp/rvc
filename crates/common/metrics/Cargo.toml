@@ -1,0 +1,15 @@
+[package]
+name = "common-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared OpenMetrics registry, encoder, and typed metric handles over prometheus-client."
+
+[lints]
+workspace = true
+
+[dependencies]
+prometheus-client = { workspace = true }

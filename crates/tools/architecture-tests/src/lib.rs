@@ -424,6 +424,17 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "beacon-api-types",
         class(Layer::Base, Group::Common, Product::Shared, "beacon-api-types", "Beacon API JSON"),
     ),
+    // Shared OpenMetrics registry, encoder, and handles over prometheus-client. No workspace edges.
+    (
+        "common-metrics",
+        class(
+            Layer::Base,
+            Group::Common,
+            Product::Shared,
+            "common-metrics",
+            "shared OpenMetrics primitives",
+        ),
+    ),
     // Dev-only PKI/mTLS harness; already zero-out-edge pinned. Lives in crates/vc.
     ("rvc-test-support", vc(Layer::Meta, "test-support", "PKI + mTLS harness")),
     // Integration-only spec vectors + KAT codegen; zero workspace out-edges.
