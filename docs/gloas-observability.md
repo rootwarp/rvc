@@ -39,7 +39,7 @@ zero and pages on the wrong condition.
 
 ## Scrape
 
-rvc exposes Prometheus text on `GET /metrics` (`crates/vc/metrics/src/server.rs`).
+rvc exposes OpenMetrics 1.0.0 text on `GET /metrics` (`crates/vc/metrics/src/server.rs`).
 Default bind is loopback `metrics_port = 8080` ([running-guide.md](running-guide.md)).
 `rvc-signer` exposes the same `rvc_signer_rejections_total` family on its own
 registry (default `127.0.0.1:9101`).

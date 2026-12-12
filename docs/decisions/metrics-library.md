@@ -8,8 +8,14 @@
 - Rechecked at: `84a81c3864c674cc0be8daf9c3c3ca8f73b51a4c`
 
 The lead approved option (b) on 2026-12-12.
-Both libraries stay until the follow-up pull requests land, as `docs/decisions/eth-swarm-monorepo.md` says.
-This record does not move a call site and does not close #1405.
+This record does not move a call site.
+
+Library convergence is complete.
+Follow-ups 1 to 5 are done, and no manifest and no `Cargo.lock` entry names `prometheus`.
+`prometheus-client` is the only metrics library.
+`crates/tools/architecture-tests/tests/metrics_library.rs` fails if `prometheus` returns.
+Follow-up 6, the registry of each validator-client process, is in #1658.
+The text below describes the tree at the measured commits, before the convergence.
 
 `crates/bn/cl-node` arrived in `d7f58fc8`.
 It names neither `prometheus` nor `prometheus-client`.
@@ -363,8 +369,8 @@ Each follow-up stays at or under 1,800 gross lines.
 The migration exception does not apply.
 These pull requests are a refactor, and they do not use a `Migrated-From` trailer.
 The lead accepted this record on 2026-12-12.
-Each one says `Part of #1405`.
-The last one may close #1405.
+Follow-ups 1 to 4 say `Part of #1405`, and follow-up 5 closes it.
+Follow-up 6 says `Part of #1658`.
 
 1. Add the crate under `crates/common/`.
    It owns the registry newtype, the OpenMetrics encoder, the content type, the `with_label_values` handles, and the counter-name strip of one trailing `_total`.
@@ -387,10 +393,12 @@ The last one may close #1405.
 
 5. Delete the `prometheus` workspace dependency and its `Cargo.lock` entries.
    This waits until no crate names it.
+   This pull request closes #1405.
 
 6. Replace the process-global registry with a registry argument, one validator crate per pull request, in the order listed under option (b).
    Split a crate whose diff reaches 1,800 lines.
    `crates/vc/rvc` and `crates/vc/bn-manager` are the crates that may need that split.
+   #1658 tracks this work.
 
 A later pull request may point a beacon-node crate at the shared encoder.
 That pull request is optional.
@@ -406,9 +414,9 @@ Dashboards are not in this repository.
 The eight alerts keep their sample names.
 Operator documents that quote a `# TYPE` line or the content type change with the encoder pull request.
 
-`prometheus` leaves the workspace after follow-up 5.
+`prometheus` left the workspace with follow-up 5.
 `prometheus-client` stays.
-The process-global validator registry stays until the per-crate pull requests in follow-up 6 replace it.
+The process-global validator registry stays until the per-crate pull requests in follow-up 6 (#1658) replace it.
 
 What a metric measures does not change.
 A family that is defined and not scraped today stays unscraped.

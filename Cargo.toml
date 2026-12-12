@@ -150,8 +150,7 @@ opentelemetry_sdk = { version = "0.31", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 
 # Metrics
-prometheus = { version = "0.14", default-features = false }
-# Soak gauges in testkit. The version matches eth-swarm a0b8f25. ESM-7.4 removes this crate.
+# The only metrics library (docs/decisions/metrics-library.md). libp2p-gossipsub needs it.
 prometheus-client = "0.25.1"
 lazy_static = "1.5"
 
