@@ -829,9 +829,68 @@ jobs:
           shellcheck scripts/check-deny-negative.sh scripts/tests/check-deny-negative.test.sh
           shellcheck -x scripts/tests/check-m2a-deps.test.sh
           shellcheck testing/fetch-vectors.sh testing/generated-vectors.sh
+          shellcheck scripts/check-kurtosis-pins.sh
+          shellcheck -x ops/ref-node/preflight.sh ops/ref-node/setup.sh ops/ref-node/collect-run-log.sh ops/ref-node/lib/common.sh
+          shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh ops/probe/tests/probe-units.test.sh
+          shellcheck -x ops/tests/early-exit-guard.sh ops/tests/early-exit-guard.test.sh
+          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/run-units.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/lib/jobs.sh
+          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/run-units.test.sh
+
+      - name: Reference node (Sepolia, Hoodi) scripts and compose file (offline, stub commands)
+        run: bash ops/ref-node/tests/ref-node.test.sh
+
+      - name: Arrival collector systemd template and per-network env examples (offline)
+        run: bash ops/collector/tests/collector-unit.test.sh
+
+      - name: Probe systemd units (own user, nodekey credential, anchor check, hardening)
+        run: bash ops/probe/tests/probe-units.test.sh
+
+      - name: Early-exit pipe guard the ops suites run on themselves (flagged and clean snippets)
+        run: bash ops/tests/early-exit-guard.test.sh
+
+      - name: Kurtosis devnet checker (offline, stub kurtosis and curl)
+        run: bash testing/kurtosis/tests/check-devnet.test.sh
+
+      - name: Kurtosis devnet pair runner (offline, stub kurtosis, docker and clock)
+        run: bash testing/kurtosis/tests/run-pair.test.sh
 
       - name: Pytest (scripts)
         run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pyyaml==6.0.3 pytest scripts/tests/ -q
+
+  # ubuntu-24.04 boots systemd, so systemd-analyze verify runs on the host.
+  # run-units stubs kurtosis, docker, curl, and the clock. The pin check and
+  # cl-node's units-verify script need the stable toolchain. A host without
+  # systemd-analyze skips units-verify unless ETHSWARM_REQUIRE_SYSTEMD_ANALYZE=1.
+  kurtosis-units:
+    name: Kurtosis devnet probe units under systemd (offline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The units runner (offline, stub kurtosis, docker, curl and clock)
+        run: bash testing/kurtosis/tests/run-units.test.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: kurtosis-units
+          cache-all-crates: "false"
+
+      - name: Kurtosis devnet images pinned by tag and digest
+        run: bash scripts/check-kurtosis-pins.sh
+
+      - name: cl-node's generated units pass systemd-analyze verify (default and supernode)
+        env:
+          ETHSWARM_REQUIRE_SYSTEMD_ANALYZE: "1"
+        run: bash crates/bn/cl-node/tests/units-verify.test.sh
 
   # TRC-5d / #435. First docker compose job on the PR lane. Not a required check.
   # 30 minutes covers a cold debug build of bin/rvc and bin/rvc-signer plus the

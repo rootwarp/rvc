@@ -17,7 +17,6 @@ fn run(args: &[&Path]) -> Output {
 }
 
 #[test]
-#[ignore = "enabled by ESM-6.5"]
 fn repository_args_files_pass() {
     let out = run(&[]);
     assert!(out.status.success(), "{}", describe(&out));
@@ -29,7 +28,6 @@ fn repository_args_files_pass() {
 }
 
 #[test]
-#[ignore = "enabled by ESM-6.5"]
 fn a_floating_image_fails_with_its_path() {
     let dir = TempDir::new().expect("tempdir");
     let repo_file = workspace_root().join("testing/kurtosis/gloas-genesis.yaml");
@@ -53,7 +51,6 @@ fn a_floating_image_fails_with_its_path() {
 }
 
 #[test]
-#[ignore = "enabled by ESM-6.5"]
 fn an_empty_or_missing_dir_fails() {
     let dir = TempDir::new().expect("tempdir");
     let out = run(&[dir.path()]);
@@ -69,7 +66,6 @@ fn an_empty_or_missing_dir_fails() {
 }
 
 #[test]
-#[ignore = "enabled by ESM-6.5"]
 fn extra_arguments_are_a_usage_error() {
     let out = run(&[Path::new("a"), Path::new("b")]);
     assert_eq!(out.status.code(), Some(2), "{}", describe(&out));

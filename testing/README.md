@@ -9,6 +9,7 @@
 | `fetch-vectors.sh` | Checks every tag -> commit pin, downloads, verifies sha256, then extracts to `target/spec-vectors/<source>/<tag>/<asset>/`. Fails closed. One downloader for spec-tests and rvc-spec-vectors |
 | `generated.lock` | Checked-in pyspec artifacts (`[[generated]]`). `SPEC_TAG` matches the consensus-specs tag in `vectors.manifest.toml` |
 | `generated-vectors.sh` | `verify` and `regen` for `generated.lock`. Archive download stays in `fetch-vectors.sh` |
+| `kurtosis/` | Beacon-node Gloas devnet. Outside this spec-vector cache. See `kurtosis/README.md` and `docs/devnet-testbed.md` |
 
 The consensus-specs and ssz-specs sha256 values were verified on 2026-10-15 by download plus `sha256sum`. They matched GitHub's asset digests, and for ssz-specs they also matched the upstream `.sha256` file. The tag commits and the cryptography-specs and bls12-381-tests pins were verified the same way on 2026-10-17.
 

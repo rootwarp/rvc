@@ -1119,7 +1119,7 @@ before tearing the stack down.
 
 > **Warning:** Compose binds the Jaeger UI to `127.0.0.1:16686` only. Do not
 > republish `16686` on all interfaces. Remote access needs an SSH tunnel
-> (e.g. `ssh -L 16686:127.0.0.1:16686 …`) or an authenticated reverse proxy.
+> (e.g. `ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:16686:127.0.0.1:16686 …`) or an authenticated reverse proxy.
 
 **4317 by design:** OTLP/gRPC port `4317` is **not** published. Use
 OTLP/HTTP on `4318` only. Do not set `COLLECTOR_OTLP_ENABLED` — that is a

@@ -4,6 +4,10 @@
 
 The scripts never compile RVC, never prompt on the default path (`< /dev/null`), and never write under `plan/`. Chain-side numbers come from [`validator-perf.md`](validator-perf.md) (`scripts/validator_perf.py`), consumed verbatim.
 
+## Beacon-node devnet
+
+`ops/` and [`testing/kurtosis/`](../testing/kurtosis/README.md) are the beacon-node operator units and the Kurtosis Gloas devnet. This document is the validator-client Electra testbed (`scripts/devnet/`, geth and Lighthouse, chain id 1337). Both harnesses pin container images and attach a local client to a devnet. They stay separate. A later change can merge the shared pin, launch, and report steps.
+
 ## Prerequisites
 
 From the repo root. All of these are required; preflight exits `2` on the first miss.

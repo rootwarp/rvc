@@ -97,7 +97,7 @@ An `ssz_static` handler runs after its container is added in `crates/common/cons
 
 ### CI checks (`crates/tools/ci-checks`)
 
-`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. `deny.toml` fails on a second version of a crate, dev-dependencies included. Unify the split, or add the exact older version to `[bans] skip` with a reason, and never a `libp2p*` crate. `scripts/check-deny-negative.sh` proves that the rule fails. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests stay ignored until ESM-6.5. Run `bash scripts/check-workflows.sh`, `bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh`, and `cargo test -p ci-checks`.
+`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. `deny.toml` fails on a second version of a crate, dev-dependencies included. Unify the split, or add the exact older version to `[bans] skip` with a reason, and never a `libp2p*` crate. `scripts/check-deny-negative.sh` proves that the rule fails. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests run against `testing/kurtosis/gloas-genesis.yaml`. Run `bash scripts/check-workflows.sh`, `bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh`, and `cargo test -p ci-checks`.
 
 ### Decoder fuzz (`fuzz/`)
 
@@ -108,6 +108,10 @@ bash fuzz/regen-lock.sh
 bash scripts/check-fuzz-lock.sh
 bash fuzz/build-m2a.sh
 ```
+
+### Ops and the Kurtosis devnet
+
+`ops/` holds the probe, collector, and reference-node units. `testing/kurtosis/` holds the pinned Gloas devnet. `scripts/check-kurtosis-pins.sh` checks that every image in `testing/kurtosis/*.yaml` is `repo:tag@sha256:<64 hex>`. The scripts job runs the six offline suites: `ops/ref-node/tests/ref-node.test.sh`, `ops/collector/tests/collector-unit.test.sh`, `ops/probe/tests/probe-units.test.sh`, `ops/tests/early-exit-guard.test.sh`, `testing/kurtosis/tests/check-devnet.test.sh`, and `testing/kurtosis/tests/run-pair.test.sh`. The `kurtosis-units` job runs `testing/kurtosis/tests/run-units.test.sh`, `scripts/check-kurtosis-pins.sh`, and `crates/bn/cl-node/tests/units-verify.test.sh` with `ETHSWARM_REQUIRE_SYSTEMD_ANALYZE=1`. On a host without `systemd-analyze`, that script skips unless the variable is `1`. `docs/devnet-testbed.md` is the validator-client Electra testbed (`scripts/devnet/`). The two harnesses stay separate.
 
 ### IPC benchmark (`bench/verify-ipc`)
 
