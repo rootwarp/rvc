@@ -126,3 +126,21 @@ def test_no_duplicate_nightly_vector_or_fuzz_jobs() -> None:
 
     assert nightly_vector_workflows == ["spec-vectors-nightly.yml"]
     assert nightly_fuzz_workflows == ["fuzz-nightly.yml"]
+
+
+def test_bn_check_runs_the_standalone_cl_chain_check() -> None:
+    """A workspace build unifies features and hides one that cl-chain does not declare."""
+    _, doc = _load("ci.yml")
+    job = doc["jobs"]["bn-check"]
+    steps = job["steps"]
+    command = "cargo check --locked -p cl-chain --all-targets"
+    matches = [i for i, step in enumerate(steps) if str(step.get("run", "")).strip() == command]
+    assert len(matches) == 1, f"bn-check must run `{command}` in one step of its own"
+    check = steps[matches[0]]
+    assert "if" not in check
+    assert "continue-on-error" not in check
+
+    # The build scripts of ethswarm-proto need protoc, so it comes first.
+    before = [action_name(step["uses"]) for step in steps[: matches[0]] if "uses" in step]
+    assert "dtolnay/rust-toolchain" in before
+    assert "./.github/actions/install-protoc" in before

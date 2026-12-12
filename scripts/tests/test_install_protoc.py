@@ -34,6 +34,7 @@ PROTOC_JOBS = {
     ("ci.yml", "trace-e2e"),
     ("ci.yml", "root-tests"),
     ("ci.yml", "vc-bn-e2e"),
+    ("ci.yml", "bn-check"),
     ("ci.yml", "fuzz-build"),
     ("devnet-nightly.yml", "build"),
     ("fuzz-nightly.yml", "fuzz-gate1"),

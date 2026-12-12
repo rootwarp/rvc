@@ -1090,11 +1090,26 @@ jobs:
           toolchain: stable
           components: rustfmt
 
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bn-check
+          cache-all-crates: "false"
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Check dependency cycles in beacon-node and common crates
         run: bash scripts/check-dep-cycles.sh
+
+      # A workspace build unifies features, so another crate can turn on a
+      # feature that cl-chain uses but does not declare. Select cl-chain alone:
+      # do not add --workspace or a second -p.
+      - name: cl-chain compiles with only the features it declares
+        run: cargo check --locked -p cl-chain --all-targets
 
   # Snapshot owner checks need a second UID. Peer-credential checks need
   # three: chain (the allowed caller), api (in the socket group), and other
