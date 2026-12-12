@@ -8,6 +8,7 @@ use metrics::{
     define_int_gauge, define_int_gauge_vec, Gauge, Histogram, HistogramOpts, HistogramVec,
     IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 };
+use secret_provider::SecretProviderMetrics;
 
 pub use bn_manager::metrics::RVC_ATTESTATIONS_TOTAL;
 pub use metrics::definitions::{
@@ -24,6 +25,16 @@ pub use metrics::definitions::{
 pub(crate) static DUTY_TRACKER_METRICS: LazyLock<DutyTrackerMetrics> = LazyLock::new(|| {
     DutyTrackerMetrics::register(&metrics::REGISTRY)
         .unwrap_or_else(|e| panic!("Failed to register the duty-tracker metrics: {e}"))
+});
+
+/// Secret-provider handles on the process-global registry.
+///
+/// The boot load and the refresh share these handles, because a refresh adds to
+/// the total that its boot set. #1658 removes this static when rvc gets a
+/// registry of its own.
+pub(crate) static SECRET_PROVIDER_METRICS: LazyLock<SecretProviderMetrics> = LazyLock::new(|| {
+    SecretProviderMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the secret-provider metrics: {e}"))
 });
 
 /// Counter for slots processed by the orchestrator.
@@ -282,6 +293,7 @@ pub fn init() {
     slashing::metrics::init();
     signer::metrics::init();
     LazyLock::force(&DUTY_TRACKER_METRICS);
+    LazyLock::force(&SECRET_PROVIDER_METRICS);
     bn_manager::metrics::init();
     block_service::metrics::init();
     LazyLock::force(&RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL);
@@ -335,7 +347,6 @@ mod tests {
     #[tokio::test]
     async fn every_crate_registers_its_metrics_in_one_process() {
         super::init();
-        secret_provider::metrics::init_secret_provider_metrics();
 
         let node = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())

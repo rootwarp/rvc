@@ -404,6 +404,8 @@ Follow-up 6 says `Part of #1658`.
    The constructors of the crate take that struct.
    Until `crates/vc/rvc` owns its registry, one static in `crates/vc/rvc/src/metrics.rs` registers the struct on `REGISTRY`, and `init` forces it.
    A unit test registers on a `Registry::new()` of its own.
+   `crates/vc/secret-provider` is done.
+   `KeySourceManager` and `RefreshService` each take the struct, and `crates/vc/rvc` gives the two the same handles.
 
 A later pull request may point a beacon-node crate at the shared encoder.
 That pull request is optional.
