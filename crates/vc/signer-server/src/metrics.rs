@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::time::Instant;
 
+#[cfg(feature = "dvt")]
+use common_metrics::IntGaugeVec;
 use common_metrics::{
     GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, MetricsError, Opts, Registry,
     OPENMETRICS_CONTENT_TYPE,
@@ -55,15 +57,14 @@ pub mod grpc_sign_type {
 }
 
 #[cfg(feature = "dvt")]
-pub use crate::dvt::peer_ready::RVC_DVT_PEER_READY;
-
-#[cfg(feature = "dvt")]
 #[derive(Clone)]
 pub struct DvtMetrics {
     pub coordination_duration_seconds: HistogramVec,
     pub peers_responded: HistogramVec,
     pub threshold_failures_total: IntCounterVec,
     pub partial_sign_duration_seconds: HistogramVec,
+    /// 0 until the first successful RPC to that configured peer, then 1.
+    pub peer_ready: IntGaugeVec,
 }
 
 pub struct SignerMetrics {
@@ -226,9 +227,7 @@ impl SignerMetrics {
                 .register(partial_sign_duration_seconds.clone())
                 .expect("failed to register rvc_signer_dvt_partial_sign_duration_seconds");
 
-            crate::dvt::peer_ready::init();
-            registry
-                .register(crate::dvt::peer_ready::RVC_DVT_PEER_READY.clone())
+            let peer_ready = crate::dvt::peer_ready::register(&registry)
                 .expect("failed to register rvc_dvt_peer_ready");
 
             DvtMetrics {
@@ -236,6 +235,7 @@ impl SignerMetrics {
                 peers_responded,
                 threshold_failures_total,
                 partial_sign_duration_seconds,
+                peer_ready,
             }
         };
 
@@ -1476,7 +1476,7 @@ mod tests {
             m.dvt.peers_responded.with_label_values(&[]).observe(2.0);
             m.dvt.threshold_failures_total.with_label_values(&[]).inc();
             m.dvt.partial_sign_duration_seconds.with_label_values(&["peer1:5000"]).observe(0.05);
-            crate::dvt::peer_ready::record_ready("peer1:5000");
+            crate::dvt::peer_ready::record_ready(&m.dvt.peer_ready, "peer1:5000");
             let text = encoded(&m);
 
             assert_line(&text, "# TYPE rvc_signer_dvt_threshold_failures counter");

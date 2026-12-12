@@ -177,12 +177,15 @@ pub(crate) async fn build_dvt_backend(
         .map_err(|e| ServerError::config(format!("DVT peer SNI configuration error: {e}")))?;
 
     let peer_requester = if !peer_infos.is_empty() {
-        let requester =
-            dvt::peer_client::GrpcPeerRequester::connect(&peer_infos, tls_config, timeout, timeout)
-                .await
-                .map_err(|e| {
-                    ServerError::backend(format!("failed to connect to DVT peers: {e}"))
-                })?;
+        let requester = dvt::peer_client::GrpcPeerRequester::connect(
+            &peer_infos,
+            tls_config,
+            timeout,
+            timeout,
+            Arc::clone(&dvt_metrics),
+        )
+        .await
+        .map_err(|e| ServerError::backend(format!("failed to connect to DVT peers: {e}")))?;
 
         for addr in requester.peer_addrs() {
             tracing::warn!(peer = %addr, "DVT peer configured, not yet reachable");
@@ -422,5 +425,35 @@ share_index = 1
         assert!(Arc::ptr_eq(&allow_list, built.dvt_allow_list.as_ref().unwrap()));
         // Peer service is usable (smoke: type constructed).
         let _ = peer_svc;
+    }
+
+    /// Each DVT backend reports peer readiness on the `SignerMetrics` that
+    /// `build_backend` got, and not on the one of another backend.
+    #[cfg(feature = "dvt")]
+    #[tokio::test]
+    async fn test_build_backend_reports_peer_ready_only_on_its_own_metrics() {
+        let tmp = TempDir::new().unwrap();
+        let (mut resolved, password) = base_resolved(&tmp);
+        std::fs::remove_dir_all(&resolved.keystore_dir).unwrap();
+        std::fs::create_dir(&resolved.keystore_dir).unwrap();
+        let sk = crypto::SecretKey::generate();
+        create_share_keystore(&resolved.keystore_dir, &sk, password.as_str(), 1, 2, 3);
+        resolved.backend = Backend::Dvt;
+        resolved.dvt_index = Some(1);
+
+        let first = SignerMetrics::new();
+        let second = SignerMetrics::new();
+        // The connect is lazy, so neither address is dialled.
+        resolved.dvt_peers = vec!["192.0.2.1:5000".to_string()];
+        build_backend(&resolved, &first, &password, None).await.expect("first backend");
+        resolved.dvt_peers = vec!["192.0.2.2:5000".to_string()];
+        build_backend(&resolved, &second, &password, None).await.expect("second backend");
+
+        let peer_ready_samples = |metrics: &SignerMetrics| -> Vec<String> {
+            let text = metrics.registry.encode().expect("encode");
+            text.lines().filter(|l| l.starts_with("rvc_dvt_peer_ready{")).map(Into::into).collect()
+        };
+        assert_eq!(peer_ready_samples(&first), [r#"rvc_dvt_peer_ready{peer="192.0.2.1:5000"} 0"#]);
+        assert_eq!(peer_ready_samples(&second), [r#"rvc_dvt_peer_ready{peer="192.0.2.2:5000"} 0"#]);
     }
 }
