@@ -102,7 +102,7 @@ ignore = [
     { id = "RUSTSEC-2026-0582", reason = "heapless 0.8.0 is unsound (IndexMap::insert at u16::MAX elements). Lock-resident only through vsss-rs -> elliptic-curve-tools 0.2, not compiled. The fix is >=0.9.4." },
 
     # chrono: unmaintained (RUSTSEC-2026-0543, 2026-09-14). All versions are
-    # affected. Path in Cargo.lock: serde_with 3.17 (google-cloud-* crates,
+    # affected. Path in Cargo.lock: serde_with 3.21 (google-cloud-* crates,
     # ark-serialize) -> chrono 0.4.44, through the optional `chrono_0_4`
     # dependency. No crate enables the serde_with `chrono` feature, so chrono
     # is not compiled (`cargo tree -i chrono@0.4.44 --workspace --all-features
@@ -119,16 +119,79 @@ ignore = [
 # and a path dev-dependency, may use `*`. A public crate may not.
 # The workspace path dependencies name the workspace version for that reason.
 # openssl and openssl-sys fail. Use rustls.
-# A second version of one crate warns. A dev-dependency counts.
-# Issue #1381 sets multiple-versions to deny. Do not set deny here.
+# A second version of one crate fails. A dev-dependency counts.
+# scripts/check-deny-negative.sh proves that both rules fail the check.
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 multiple-versions-include-dev = true
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
     { crate = "openssl", reason = "use rustls" },
     { crate = "openssl-sys", reason = "use rustls" },
+]
+# Splits that this workspace cannot remove today. Each entry is one exact
+# version, the older side, so another version still fails. Remove the entry when
+# its dependents move. cargo-deny warns when an entry matches no crate.
+# No libp2p* crate belongs here (scripts/check-libp2p-revs.sh fails on one).
+skip = [
+    # RustCrypto digest 0.10 generation. ethereum_hashing 0.8, scrypt 0.11,
+    # bls12_381_plus 0.8 and vsss-rs 5.3 need it. libp2p, discv5 and enr need
+    # digest 0.11.
+    { crate = "digest@0.10.7", reason = "sha2 0.10 and sha3 0.10 need digest 0.10; libp2p, discv5 and enr need digest 0.11" },
+    { crate = "sha2@0.10.9", reason = "ethereum_hashing 0.8 (latest), scrypt 0.11 and bls12_381_plus 0.8 need sha2 0.10; libp2p and snow need sha2 0.11" },
+    { crate = "block-buffer@0.10.4", reason = "digest 0.10 needs it; digest 0.11 needs block-buffer 0.12" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10 and cipher 0.4 need it; digest 0.11 needs crypto-common 0.2" },
+    { crate = "cpufeatures@0.2.17", reason = "ethereum_hashing 0.8 (latest), sha2 0.10 and keccak 0.1 need it; sha2 0.11 needs cpufeatures 0.3" },
+    { crate = "generic-array@0.14.7", reason = "crypto-common 0.1 pins =0.14.7; vsss-rs 5.3 needs generic-array 1.3" },
+    { crate = "sha3@0.10.8", reason = "alloy-primitives 1.5 and vsss-rs 5.3 need sha3 0.10; enr 0.14 needs sha3 0.12; alloy-primitives 1.6 would add sha3 0.11" },
+    { crate = "keccak@0.1.6", reason = "sha3 0.10 needs it; sha3 0.12 needs keccak 0.2" },
+    # EIP-2335 keystore KDFs. scrypt 0.12 and pbkdf2 0.13 move to sha2 0.11 and
+    # change scrypt::Params. That is a change to key decryption, not an alignment.
+    { crate = "cipher@0.4.4", reason = "salsa20 0.10 under scrypt 0.11 (keystore KDF) needs it; aes 0.9 and discv5 need cipher 0.5" },
+    { crate = "inout@0.1.4", reason = "cipher 0.4 under scrypt 0.11 needs it; cipher 0.5 needs inout 0.2" },
+    { crate = "hmac@0.12.1", reason = "pbkdf2 0.12 (keystore KDF) and hkdf 0.12 need it; hkdf 0.13 under libp2p-identity needs hmac 0.13" },
+    { crate = "hkdf@0.12.4", reason = "elliptic-curve 0.13 under bls12_381_plus 0.8 needs it; discv5 and libp2p-identity need hkdf 0.13" },
+    # Elliptic-curve 0.13 generation, through the `dvt` feature. bls12_381_plus
+    # and vsss-rs must move together, in a new major version of each.
+    { crate = "elliptic-curve@0.13.8", reason = "bls12_381_plus 0.8 and vsss-rs 5.3 (dvt) need it; k256 0.14 under enr and libp2p-identity needs 0.14" },
+    { crate = "crypto-bigint@0.5.5", reason = "elliptic-curve 0.13 (dvt) needs it; elliptic-curve 0.14 needs crypto-bigint 0.7" },
+    { crate = "ff@0.13.1", reason = "bls12_381_plus 0.8 and elliptic-curve 0.13 (dvt) need it; elliptic-curve 0.14 needs ff 0.14" },
+    { crate = "group@0.13.0", reason = "bls12_381_plus 0.8 and elliptic-curve 0.13 (dvt) need it; elliptic-curve 0.14 needs group 0.14" },
+    { crate = "base16ct@0.2.0", reason = "elliptic-curve 0.13 (dvt) needs it; elliptic-curve 0.14 needs base16ct 1" },
+    # rand has three generations. libp2p and discv5 are on 0.10.
+    { crate = "rand@0.8.6", reason = "bip39 2.2 needs rand below 0.9, and num-bigint 0.4 needs rand 0.8; libp2p and discv5 need rand 0.10" },
+    { crate = "rand@0.9.3", reason = "alloy-primitives 1 and opentelemetry_sdk 0.31 need rand 0.9; libp2p and discv5 need rand 0.10" },
+    { crate = "rand_chacha@0.3.1", reason = "rand 0.8 needs it; rand 0.9 needs rand_chacha 0.9" },
+    { crate = "rand_core@0.6.4", reason = "rand 0.8, bip39 2.2 and elliptic-curve 0.13 need it; rand 0.10 needs rand_core 0.10" },
+    { crate = "rand_core@0.9.5", reason = "rand 0.9 needs it; rand 0.10 needs rand_core 0.10" },
+    { crate = "getrandom@0.2.17", reason = "ring 0.17 (latest) and rand_core 0.6 need it; rand 0.10 needs getrandom 0.4" },
+    { crate = "getrandom@0.3.4", reason = "libp2p-noise and rand_core 0.9 need it; rand 0.10 and libp2p-swarm need getrandom 0.4" },
+    { crate = "r-efi@5.3.0", reason = "getrandom 0.3 needs it (UEFI only); getrandom 0.4 needs r-efi 6" },
+    # HTTP and encoding.
+    { crate = "reqwest@0.12.28", reason = "opentelemetry-http and opentelemetry-otlp 0.31 need reqwest 0.12; google-cloud-auth (gcp features) needs reqwest 0.13" },
+    { crate = "base64@0.22.1", reason = "tonic 0.14, hyper-util, reqwest 0.12 and google-cloud-auth need it; libp2p-gossipsub and enr need base64 0.23" },
+    # toml 1 has new parser messages. The config error classifier
+    # (observability::toml_error) reads the 0.8 messages to keep values out of
+    # the errors, and the config_fail_closed tests fail on toml 1.
+    { crate = "toml@0.8.23", reason = "the config error classifier needs the toml 0.8 messages; trybuild (dev) needs toml 1" },
+    { crate = "toml_datetime@0.6.11", reason = "toml 0.8 needs it; toml 1 under trybuild (dev) needs toml_datetime 1" },
+    { crate = "serde_spanned@0.6.9", reason = "toml 0.8 needs it; toml 1 under trybuild (dev) needs serde_spanned 1" },
+    { crate = "winnow@0.7.15", reason = "toml_edit 0.22 under toml 0.8 needs it; toml 1 under trybuild (dev) needs winnow 1" },
+    # Collections and iterators.
+    { crate = "hashbrown@0.15.5", reason = "petgraph 0.8 (latest) under prost-build needs it; hashlink needs hashbrown 0.17" },
+    { crate = "hashbrown@0.16.1", reason = "alloy-primitives 1.5 needs it; hashlink needs hashbrown 0.17; alloy-primitives 1.6 would add sha3 0.11" },
+    { crate = "foldhash@0.1.5", reason = "hashbrown 0.15 under petgraph needs it; hashbrown 0.16 needs foldhash 0.2" },
+    { crate = "itertools@0.13.0", reason = "milhouse 0.9 (sigp pin), bindgen 0.72 and criterion need it; ethereum_ssz and ssz_types need itertools 0.14" },
+    # Proc macros and errors.
+    { crate = "syn@2.0.117", reason = "serde_derive, prost-derive, clap_derive and other macros need syn 2; tokio-macros, async-trait and thiserror-impl 2 need syn 3" },
+    { crate = "thiserror@1.0.69", reason = "rtnetlink 0.20 under if-watch 3.2 (latest, libp2p-tcp on Linux) needs it; all other crates need thiserror 2" },
+    { crate = "thiserror-impl@1.0.69", reason = "thiserror 1 under rtnetlink 0.20 needs it" },
+    # Platform crates. They do not compile on Linux.
+    { crate = "core-foundation@0.9.4", reason = "if-watch 3.2 (latest) and system-configuration 0.7 need it (macOS only); security-framework needs core-foundation 0.10" },
+    { crate = "windows-sys@0.52.0", reason = "ring 0.17 (latest) needs windows-sys 0.52 (Windows only); tokio and mio need 0.61" },
+    { crate = "windows-sys@0.61.2", reason = "tokio, mio and rustix need windows-sys below 0.62 (Windows only); polling 3.12 needs 0.101" },
+    { crate = "windows-link@0.2.1", reason = "windows-sys 0.61 needs it (Windows only); windows-sys 0.101 needs windows-link 0.101" },
 ]
 
 [sources]

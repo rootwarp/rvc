@@ -192,8 +192,8 @@ base64 = "0.22"
 url = "2"
 scrypt = "0.11"
 pbkdf2 = "0.12"
-aes = "0.8"
-ctr = "0.9"
+aes = "0.9"
+ctr = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 secrecy = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
@@ -248,7 +248,7 @@ flate2 = "1"
 snap = "1"
 
 # X.509 parsing (pinned; used by rvc-signer audit/cn.rs — M-4 fix)
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 # Dev dependencies
 tempfile = "3"
@@ -262,7 +262,7 @@ proptest = "1"
 tracing-test = "0.2"
 # Bench harness (Phase-2 issue 2.13); cargo_bench_support only — no plotters/rayon
 # report deps, keeping the added surface minimal. Not run under nextest/CI.
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Exact pin. Refresh the `.stderr` files when stable rustc changes a diagnostic.
 trybuild = "=1.0.122"
 

@@ -119,7 +119,7 @@ def test_issue_1029_ignores_are_in_both_files_with_the_review_date():
 # The path and the reachability of each #1029 ignore. The first heapless entry has the text for all.
 ISSUE_1029_RATIONALE = {
     "RUSTSEC-2026-0543": (
-        "serde_with 3.17 (google-cloud-* crates, ark-serialize) -> chrono 0.4.44",
+        "serde_with 3.21 (google-cloud-* crates, ark-serialize) -> chrono 0.4.44",
         "No crate enables the serde_with `chrono` feature, so chrono is not compiled",
         "Lock-resident only.",
     ),
@@ -192,10 +192,51 @@ def test_deny_bans_openssl_and_openssl_sys():
     assert denied.get("openssl-sys") == "use rustls"
 
 
-def test_deny_warns_when_one_crate_has_two_versions():
+def test_deny_fails_when_one_crate_has_two_versions():
     bans = _deny_config().get("bans", {})
-    assert bans.get("multiple-versions") == "warn"
+    assert bans.get("multiple-versions") == "deny"
     assert bans.get("multiple-versions-include-dev") is True
+    assert "skip-tree" not in bans, "skip-tree hides versions that no entry names"
+
+
+def test_deny_skips_only_exact_locked_versions_with_a_reason():
+    """A skip names one version of a split, so a new version of that crate still fails."""
+    locked: dict[str, set[str]] = {}
+    for package in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]:
+        locked.setdefault(package["name"], set()).add(package["version"])
+    skipped: dict[str, set[str]] = {}
+    for entry in _deny_config()["bans"]["skip"]:
+        name, _, version = entry["crate"].partition("@")
+        assert version in locked.get(name, set()), f"{entry['crate']} is not in Cargo.lock"
+        assert entry.get("reason", "").strip(), f"{entry['crate']} has no reason"
+        assert version not in skipped.get(name, set()), f"{entry['crate']} is skipped twice"
+        skipped.setdefault(name, set()).add(version)
+    covered = [name for name, versions in skipped.items() if versions >= locked[name]]
+    assert not covered, f"every version is skipped: {covered}"
+    libp2p = [name for name in skipped if name.startswith("libp2p")]
+    assert not libp2p, f"a libp2p* crate is skipped: {libp2p}"
+
+
+NEGATIVE_RUN = (
+    "bash scripts/tests/check-deny-negative.test.sh && bash scripts/check-deny-negative.sh"
+)
+
+
+def test_ci_proves_that_cargo_deny_fails_on_a_duplicate():
+    workflow = yaml.safe_load(CI_YML.read_text())
+    steps, negative = _job_with_run(workflow, NEGATIVE_RUN)
+    deny_steps, deny = _job_with_run(workflow, DENY_RUN)
+    assert steps is deny_steps, "cargo-deny is installed in a different job"
+    assert deny < negative
+    assert steps[negative].get("if") == steps[deny].get("if")
+    assert "continue-on-error" not in steps[negative]
+
+
+def test_negative_check_copies_bin_and_injects_into_the_grouped_crate():
+    script = (ROOT / "scripts" / "check-deny-negative.sh").read_text()
+    assert "Cargo.toml Cargo.lock deny.toml crates bin)" in script
+    assert '"$ws/crates/bn/cl-p2p/Cargo.toml"' in script
+    assert "rust-toolchain" not in script
 
 
 def test_deny_does_not_set_a_licenses_policy():

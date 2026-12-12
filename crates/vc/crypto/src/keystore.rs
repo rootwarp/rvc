@@ -500,16 +500,10 @@ impl Keystore {
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, KeystoreError> {
         let iv = hex::decode(&self.crypto.cipher.params.iv)?;
-        // SEC-5 / H-5: `Aes128Ctr::new` panics via `GenericArray::from_slice`
-        // when the IV is not exactly 16 bytes. Validate before conversion so a
-        // correctly-passworded but IV-corrupted keystore returns a typed error
-        // (startup load + keymanager import) instead of panicking.
-        if iv.len() != IV_LEN {
-            return Err(KeystoreError::InvalidIvLength { expected: IV_LEN, actual: iv.len() });
-        }
-        let aes_key = &derived_key[..AES_KEY_LEN];
-
-        let mut cipher = Aes128Ctr::new(aes_key.into(), iv.as_slice().into());
+        // SEC-5 / H-5: an IV that is not 16 bytes returns a typed error, so a
+        // correctly-passworded but IV-corrupted keystore does not panic.
+        let mut cipher = Aes128Ctr::new_from_slices(&derived_key[..AES_KEY_LEN], &iv)
+            .map_err(|_| KeystoreError::InvalidIvLength { expected: IV_LEN, actual: iv.len() })?;
         let mut plaintext = ciphertext.to_vec();
         cipher.apply_keystream(&mut plaintext);
 
@@ -614,8 +608,8 @@ impl Keystore {
         // Gate 1: keystore encryption needs the raw SK bytes (kept in Zeroizing, never logged).
         #[allow(clippy::disallowed_methods)]
         let plaintext = Zeroizing::new(secret_key.to_bytes());
-        let aes_key = &derived_key[..AES_KEY_LEN];
-        let mut cipher = Aes128Ctr::new(aes_key.into(), iv.as_slice().into());
+        let mut cipher = Aes128Ctr::new_from_slices(&derived_key[..AES_KEY_LEN], &iv)
+            .expect("the AES key and the IV are 16 bytes");
         let mut ciphertext = plaintext.to_vec();
         cipher.apply_keystream(&mut ciphertext);
 

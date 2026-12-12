@@ -98,7 +98,7 @@ bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh
 cargo test -p ci-checks
 ```
 
-`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests stay ignored until ESM-6.5.
+`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. `deny.toml` fails on a second version of a crate, dev-dependencies included. Unify the split, or add the exact older version to `[bans] skip` with a reason, and never a `libp2p*` crate. `scripts/check-deny-negative.sh` proves that the rule fails. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests stay ignored until ESM-6.5.
 
 ### Decoder fuzz (`fuzz/`)
 

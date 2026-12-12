@@ -86,7 +86,7 @@ ignore = [
     "RUSTSEC-2026-0582",
 
     # chrono: unmaintained (RUSTSEC-2026-0543, 2026-09-14). All versions are
-    # affected. Path in Cargo.lock: serde_with 3.17 (google-cloud-* crates,
+    # affected. Path in Cargo.lock: serde_with 3.21 (google-cloud-* crates,
     # ark-serialize) -> chrono 0.4.44, through the optional `chrono_0_4`
     # dependency. No crate enables the serde_with `chrono` feature, so chrono
     # is not compiled (`cargo tree -i chrono@0.4.44 --workspace --all-features
