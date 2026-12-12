@@ -107,9 +107,11 @@ That step has no pull request in this repository.
 ### Metrics
 
 The goal is one metrics library.
-`prometheus` is the preference until the later decision.
 libp2p-gossipsub needs `prometheus-client`.
 ESM-7.4 (#1405) makes that decision from evidence.
+The lead accepted that choice in `docs/decisions/metrics-library.md`.
+The accepted library is `prometheus-client`.
+`prometheus` stays until the follow-up pull requests remove it.
 Until #1405, both libraries stay.
 
 ### Commands from eth-swarm
