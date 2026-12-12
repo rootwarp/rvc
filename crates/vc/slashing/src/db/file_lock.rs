@@ -2,7 +2,8 @@
 //!
 //! `reconcile_unsigned` deletes a reserved row by value. Two signer processes
 //! on one database can depend on the same row, and one can delete the
-//! protection of the other. Thus [`SlashingDb::open`](super::SlashingDb::open)
+//! protection of the other. Thus
+//! [`SlashingDb::open_with_create_info`](super::SlashingDb::open_with_create_info)
 //! takes an exclusive OS lock on `<db file>.lock`, and a second process cannot
 //! open the database.
 //!

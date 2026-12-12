@@ -30,7 +30,8 @@ serde_json.workspace = true
 # `always_enabled` and `require_beacon_admission_scope` for admission tests.
 # Production dependency lines do not enable this feature.
 signer = { workspace = true, features = ["test-utils"] }
-slashing.workspace = true
+# test-utils: `SlashingDb::open` and `SlashingDb::open_in_memory`.
+slashing = { workspace = true, features = ["test-utils"] }
 # `test-util` is not part of tokio's `full` feature.
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 tracing-test.workspace = true

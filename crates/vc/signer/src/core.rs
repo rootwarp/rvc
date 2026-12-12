@@ -2392,8 +2392,8 @@ mod tests {
         }
     }
 
-    fn reconcile_count(kind: &str, outcome: &str) -> u64 {
-        slashing::metrics::RVC_SLASHING_RECONCILE_TOTAL.with_label_values(&[kind, outcome]).get()
+    fn reconcile_count(db: &SlashingDb, kind: &str, outcome: &str) -> u64 {
+        db.metrics().reconcile.with_label_values(&[kind, outcome]).get()
     }
 
     fn slashing_rows(db: &SlashingDb, pubkey_hex: &str, kind: SlashableKind) -> usize {
@@ -2516,13 +2516,13 @@ mod tests {
         for (case, policy, bump) in cases {
             let generation = Arc::new(AtomicU64::new(0));
             let moved = Arc::clone(&generation);
-            let deleted_before = reconcile_count(tx_hold_kind::BLOCK, reconcile_outcome::DELETED);
+            let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
             let run = sign_with_after_reserve_hook(
                 SlashableKind::Block { slot: 51 },
                 policy,
                 crate::BeaconAdmission::new(0, generation),
                 Arc::new(AlwaysEnabled),
-                Arc::new(SlashingDb::open_in_memory().expect("db")),
+                Arc::clone(&db),
                 move || {
                     if bump {
                         std::thread::sleep(HOOK_HOLD);
@@ -2542,10 +2542,10 @@ mod tests {
             }
             assert_eq!(run.bls_calls, 0, "{case}: BLS must not be reached");
             assert_eq!(run.rows, 0, "{case}: the reserved block row must be deleted");
-            // Lower bound: the counter is process-global (`cargo test` shares it).
-            assert!(
-                reconcile_count(tx_hold_kind::BLOCK, reconcile_outcome::DELETED) > deleted_before,
-                "{case}: rvc_slashing_reconcile_total{{kind=block,outcome=deleted}} must move"
+            assert_eq!(
+                reconcile_count(&db, tx_hold_kind::BLOCK, reconcile_outcome::DELETED),
+                1,
+                "{case}: rvc_slashing_reconcile_total{{kind=block,outcome=deleted}}"
             );
             assert!(
                 matches!(run.result, Err(SigningGateError::BeaconAdmissionRevoked)),
@@ -2568,13 +2568,12 @@ mod tests {
         let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
         let generation = Arc::new(AtomicU64::new(0));
         let (moved, faulty) = (Arc::clone(&generation), Arc::clone(&db));
-        let failed_before = reconcile_count(tx_hold_kind::BLOCK, reconcile_outcome::FAILED);
         let run = sign_with_after_reserve_hook(
             SlashableKind::Block { slot: 53 },
             TimeoutPolicy::DiscardStagedRow,
             crate::BeaconAdmission::new(0, generation),
             Arc::new(AlwaysEnabled),
-            db,
+            Arc::clone(&db),
             move || {
                 moved.fetch_add(1, Ordering::Release);
                 faulty.fail_next_commits(1);
@@ -2584,9 +2583,10 @@ mod tests {
 
         assert_eq!(run.bls_calls, 0, "BLS must not be reached");
         assert_eq!(run.rows, 1, "a failed delete keeps the reserved row");
-        assert!(
-            reconcile_count(tx_hold_kind::BLOCK, reconcile_outcome::FAILED) > failed_before,
-            "rvc_slashing_reconcile_total{{kind=block,outcome=failed}} must move"
+        assert_eq!(
+            reconcile_count(&db, tx_hold_kind::BLOCK, reconcile_outcome::FAILED),
+            1,
+            "rvc_slashing_reconcile_total{{kind=block,outcome=failed}}"
         );
         assert!(
             matches!(run.result, Err(SigningGateError::BeaconAdmissionRevoked)),
@@ -2603,14 +2603,13 @@ mod tests {
             let primary = Arc::new(AtomicU64::new(0));
             let proposer = Arc::new(AtomicU64::new(7));
             let moved = Arc::clone(&proposer);
-            let deleted_before =
-                reconcile_count(tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED);
+            let db = Arc::new(SlashingDb::open_in_memory().expect("db"));
             let run = sign_with_after_reserve_hook(
                 SlashableKind::Attestation { source_epoch: 8, target_epoch: 9 },
                 policy,
                 crate::BeaconAdmission::new(0, primary).and_generation(7, proposer),
                 Arc::new(AlwaysEnabled),
-                Arc::new(SlashingDb::open_in_memory().expect("db")),
+                Arc::clone(&db),
                 move || {
                     moved.fetch_add(1, Ordering::Release);
                 },
@@ -2619,10 +2618,10 @@ mod tests {
 
             assert_eq!(run.bls_calls, 0, "{policy:?}: BLS must not be reached");
             assert_eq!(run.rows, 0, "{policy:?}: the reserved attestation row must be deleted");
-            assert!(
-                reconcile_count(tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED)
-                    > deleted_before,
-                "{policy:?}: rvc_slashing_reconcile_total{{kind=attestation,outcome=deleted}} must move"
+            assert_eq!(
+                reconcile_count(&db, tx_hold_kind::ATTESTATION, reconcile_outcome::DELETED),
+                1,
+                "{policy:?}: rvc_slashing_reconcile_total{{kind=attestation,outcome=deleted}}"
             );
             assert!(
                 matches!(run.result, Err(SigningGateError::BeaconAdmissionRevoked)),
@@ -3018,7 +3017,6 @@ mod tests {
             session.duty = kind.signing_duty();
             let resign_inserted = Arc::new(AtomicBool::new(true));
             let seen = Arc::clone(&resign_inserted);
-            let not_applicable_before = reconcile_count(label, reconcile_outcome::NOT_APPLICABLE);
             let result = session.reserve_then_sign(move || {
                 let reservation = reserve()?;
                 seen.store(reservation.inserted, Ordering::SeqCst);
@@ -3039,10 +3037,10 @@ mod tests {
                 1,
                 "{kind:?}: the earlier identical row must stay"
             );
-            // Lower bound: the counter is process-global (`cargo test` shares it).
-            assert!(
-                reconcile_count(label, reconcile_outcome::NOT_APPLICABLE) > not_applicable_before,
-                "{kind:?}: rvc_slashing_reconcile_total{{kind={label},outcome=not_applicable}} must move"
+            assert_eq!(
+                reconcile_count(&db, label, reconcile_outcome::NOT_APPLICABLE),
+                1,
+                "{kind:?}: rvc_slashing_reconcile_total{{kind={label},outcome=not_applicable}}"
             );
         }
     }

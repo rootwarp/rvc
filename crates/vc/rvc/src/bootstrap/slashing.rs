@@ -313,6 +313,33 @@ mod tests {
         assert!(handles.keystore_lock.is_none());
     }
 
+    /// The scrape serves `metrics::REGISTRY`, so the database must report there.
+    /// Each boot in one process shares the one registration.
+    #[test]
+    fn test_open_slashing_db_reports_on_the_served_registry() {
+        let dir = rvc_test_support::real_tempdir().unwrap();
+        let keystore = dir.path().join("keys");
+        std::fs::create_dir_all(&keystore).unwrap();
+        let db_path = dir.path().join("slashing.db");
+        seed_valid_db(&db_path);
+        let config = config_with_paths(&keystore, &db_path);
+        let served = || {
+            let families = metrics::REGISTRY.gather();
+            let batches = families
+                .iter()
+                .find(|family| family.name() == "rvc_slashing_group_commit_batch_size");
+            batches.map_or(0, |f| f.get_metric()[0].get_histogram().get_sample_count())
+        };
+
+        for boot in 1..=2 {
+            let before = served();
+            let handles = open_slashing_db(&config, false, false).expect("open");
+            let pubkey = format!("0x{}", "ab".repeat(48));
+            handles.db.reserve_block(&pubkey, boot, None, &[0x22; 32]).expect("reserve");
+            assert!(served() > before, "boot {boot}: the reserve must reach the served registry");
+        }
+    }
+
     #[test]
     fn test_open_slashing_db_applies_strict_slashing_semantics() {
         let dir = rvc_test_support::real_tempdir().unwrap();

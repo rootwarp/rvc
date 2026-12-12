@@ -86,14 +86,17 @@ pub(crate) fn open_slashing_db(
                 );
             }
 
-            let (db, created_fresh) = ::slashing::SlashingDb::open_with_create_info(db_path)
-                .map_err(|e| {
-                    ServerError::slashing_db(format!(
-                        "failed to open slashing DB at {}: {}",
-                        db_path.display(),
-                        e
-                    ))
-                })?;
+            let (db, created_fresh) = ::slashing::SlashingDb::open_with_create_info(
+                db_path,
+                signer::metrics::SLASHING_METRICS.clone(),
+            )
+            .map_err(|e| {
+                ServerError::slashing_db(format!(
+                    "failed to open slashing DB at {}: {}",
+                    db_path.display(),
+                    e
+                ))
+            })?;
             // TOCTOU close: refuse accidental create if path vanished mid-startup.
             if created_fresh && !resolved.init_slashing_db {
                 drop(db);
@@ -359,8 +362,14 @@ mod tests {
         let mut resolved = base_resolved(&tmp);
         resolved.init_slashing_db = true;
 
-        let db = open_slashing_db(&resolved).expect("init should create fresh DB");
-        assert!(db.is_some());
+        let db = open_slashing_db(&resolved)
+            .expect("init should create fresh DB")
+            .expect("protection required");
+        // The registry refuses a second registration, so the handles are shared.
+        let batches = &signer::metrics::SLASHING_METRICS.group_commit_batch_size;
+        let before = batches.get_sample_count();
+        db.reserve_block(&"ab".repeat(48), 1, None, &[0x22; 32]).expect("reserve");
+        assert!(batches.get_sample_count() > before);
         assert!(resolved.data_dir.as_ref().unwrap().join("signer-slashing.db").exists());
 
         match prev {

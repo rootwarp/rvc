@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::{normalize_pubkey, to_sql_i64, SlashingDb};
 use crate::error::SlashingError;
-use crate::metrics;
+use crate::metrics::prune_type;
 use crate::types::PruneStats;
 use eth_types::{Epoch, Slot};
 
@@ -357,15 +357,14 @@ impl SlashingDb {
         tx.commit()?;
 
         if source_bounds_raised > 0 {
-            metrics::RVC_SLASHING_PRUNE_SOURCE_BOUND_RAISED_TOTAL.inc_by(source_bounds_raised);
+            self.metrics.prune_source_bound_raised.inc_by(source_bounds_raised);
         }
 
         // Increment prune metrics
-        metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[metrics::prune_type::BLOCK])
-            .inc_by(blocks_deleted as u64);
-        metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[metrics::prune_type::ATTESTATION])
+        self.metrics.db_prune.with_label_values(&[prune_type::BLOCK]).inc_by(blocks_deleted as u64);
+        self.metrics
+            .db_prune
+            .with_label_values(&[prune_type::ATTESTATION])
             .inc_by(attestations_deleted as u64);
 
         let pruned_count = blocks_deleted + attestations_deleted;
@@ -427,14 +426,6 @@ impl SlashingDb {
         })
     }
 }
-
-/// `RVC_SLASHING_PRUNE_SOURCE_BOUND_RAISED_TOTAL` is process-global, and
-/// `cargo test` runs these unit tests as threads of one process. Each test
-/// that prunes holds this lock, so the delta assertions of
-/// `prune_source_bound_counter_increments_only_when_raised` see only their own
-/// prunes. `tests/metric_lock_gate.rs` enforces the rule.
-#[cfg(test)]
-pub(crate) static PRUNE_SOURCE_METRIC_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -590,7 +581,6 @@ mod tests {
     /// `T*` before the DELETE would remove that row.
     #[test]
     fn prune_keeps_the_source_watermark_at_or_below_the_target() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let gvr = [0u8; 32];
@@ -621,7 +611,6 @@ mod tests {
     /// The attestation DELETE still sees no target row, so the history row stays.
     #[test]
     fn prune_raises_a_missing_target_watermark_to_the_source() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let gvr = [0u8; 32];
@@ -647,7 +636,6 @@ mod tests {
     /// prune transaction, so the block DELETE rolls back.
     #[test]
     fn prune_rolls_back_deletes_when_the_target_raise_is_out_of_range() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0xabc";
         let gvr = [0u8; 32];
@@ -723,7 +711,6 @@ mod tests {
     /// raise `S*`. A signed `MAX` would write `S* = 5` and let the prune commit.
     #[test]
     fn prune_keeps_a_wrapped_source_over_a_pruneable_row() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let gvr = [0u8; 32];
@@ -756,7 +743,6 @@ mod tests {
     /// Wrapped rows do not change the source watermark that prune writes.
     #[test]
     fn prune_keeps_wrapped_rows() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = open();
         let pk = "0x1234";
         let only_wrapped = "0x5678";
@@ -824,7 +810,6 @@ mod tests {
     /// delete the row, and the reserve would be accepted.
     #[test]
     fn prune_keeps_a_wrapped_target_and_still_refuses_a_surround() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let wrapped = 1_u64 << 63;
         let gvr = [0u8; 32];
         let gvr_hex = SlashingDb::root_to_hex(&gvr);
@@ -1105,7 +1090,6 @@ mod db_api_tests {
     /// floor of 11, so only a raised source floor refuses it.
     #[test]
     fn prune_raises_the_source_bound_over_deleted_rows() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
         let pk = "0x1234";
         db.seed_attestation(pk, 5, 10, None, &TEST_GVR).expect("seed");
@@ -1126,7 +1110,6 @@ mod db_api_tests {
     /// NFR-2: a second prune must not move any watermark backwards.
     #[test]
     fn prune_twice_never_lowers_watermarks() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         db.seed_attestation("0x1111", 5, 10, None, &TEST_GVR).expect("seed");
@@ -1163,17 +1146,15 @@ mod db_api_tests {
 
     #[test]
     fn prune_source_bound_counter_increments_only_when_raised() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
-        let counter = || metrics::RVC_SLASHING_PRUNE_SOURCE_BOUND_RAISED_TOTAL.get();
+        let counter = |db: &SlashingDb| db.metrics().prune_source_bound_raised.get();
 
         // Equal to the deleted max: not a raise.
         {
             let db = SlashingDb::open_in_memory().expect("open");
             db.seed_attestation("0x1234", 5, 10, None, &TEST_GVR).unwrap();
             db.set_attestation_watermark("0x1234", 5, 11).unwrap();
-            let before = counter();
             db.prune_below_watermarks().unwrap();
-            assert_eq!(counter(), before, "equal bound must not increment");
+            assert_eq!(counter(&db), 0, "equal bound must not increment");
             assert_eq!(db.get_attestation_watermark("0x1234").unwrap(), Some((5, 11)));
         }
 
@@ -1182,9 +1163,8 @@ mod db_api_tests {
             let db = SlashingDb::open_in_memory().expect("open");
             db.seed_attestation("0x1234", 4, 10, None, &TEST_GVR).unwrap();
             db.set_attestation_watermark("0x1234", 8, 11).unwrap();
-            let before = counter();
             db.prune_below_watermarks().unwrap();
-            assert_eq!(counter(), before, "lower deleted max must not increment");
+            assert_eq!(counter(&db), 0, "lower deleted max must not increment");
             assert_eq!(db.get_attestation_watermark("0x1234").unwrap(), Some((8, 11)));
         }
 
@@ -1193,9 +1173,8 @@ mod db_api_tests {
             let db = SlashingDb::open_in_memory().expect("open");
             db.seed_attestation("0x1234", 12, 20, None, &TEST_GVR).unwrap();
             db.set_attestation_watermark("0x1234", 1, 11).unwrap();
-            let before = counter();
             db.prune_below_watermarks().unwrap();
-            assert_eq!(counter(), before, "no deleted row must not increment");
+            assert_eq!(counter(&db), 0, "no deleted row must not increment");
             assert_eq!(db.get_attestation_watermark("0x1234").unwrap(), Some((1, 11)));
         }
 
@@ -1209,15 +1188,13 @@ mod db_api_tests {
                 raise_watermark(&conn, "0x1111", WatermarkKind::AttestationTarget, 11).unwrap();
                 raise_watermark(&conn, "0x2222", WatermarkKind::AttestationTarget, 11).unwrap();
             }
-            let before = counter();
             db.prune_below_watermarks().unwrap();
-            assert_eq!(counter(), before + 2, "one increment per pubkey whose bound rose");
+            assert_eq!(counter(&db), 2, "one increment per pubkey whose bound rose");
             assert_eq!(db.get_attestation_watermark("0x1111").unwrap(), Some((5, 11)));
             assert_eq!(db.get_attestation_watermark("0x2222").unwrap(), Some((7, 11)));
 
-            let mid = counter();
             db.prune_below_watermarks().unwrap();
-            assert_eq!(counter(), mid, "second prune must not increment");
+            assert_eq!(counter(&db), 2, "second prune must not increment");
         }
     }
 
@@ -1239,7 +1216,6 @@ mod db_api_tests {
             wm2 in prop::option::of((0u64..36, 0u64..36)),
             raw_cands in prop::collection::vec((0usize..3, 0u64..40, 0u64..48), 0..6),
         ) {
-            let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
             let db = SlashingDb::open_in_memory().unwrap();
             let wms = [Some(wm0), wm1, wm2];
 
@@ -1320,7 +1296,6 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_below_watermarks_deletes_correct_records() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // Insert blocks: 100, 200, 300, 400, 500
@@ -1357,7 +1332,6 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_without_watermarks_fails() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // Insert some records but no watermarks
@@ -1378,7 +1352,6 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_multiple_validators() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // Validator 1: blocks at 100, 200; watermark at 200
@@ -1402,7 +1375,6 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_nothing_to_prune() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         // All records are at or above watermark
@@ -1419,7 +1391,6 @@ mod db_api_tests {
 
     #[test]
     fn test_count_below_watermarks_matches_prune_without_deleting() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
 
         for slot in [100u64, 200, 300, 400, 500] {
@@ -1443,23 +1414,14 @@ mod db_api_tests {
 
     #[test]
     fn test_prune_below_watermarks_increments_metric() {
-        let _metric = PRUNE_SOURCE_METRIC_LOCK.lock();
         let db = SlashingDb::open_in_memory().expect("failed to open db");
         db.seed_block("0x1234", 100, None, &TEST_GVR).expect("record");
         db.seed_block("0x1234", 200, None, &TEST_GVR).expect("record");
         db.set_block_watermark("0x1234", 150).expect("set");
 
-        let before = metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[metrics::prune_type::BLOCK])
-            .get();
         let stats = db.prune_below_watermarks().expect("prune");
         assert_eq!(stats.blocks_deleted, 1);
-        let after = metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[metrics::prune_type::BLOCK])
-            .get();
-        assert!(
-            after > before,
-            "rvc_slashing_db_prune_total{{type=block}} must increase: before={before} after={after}"
-        );
+        let pruned = |kind| db.metrics().db_prune.with_label_values(&[kind]).get();
+        assert_eq!((pruned(prune_type::BLOCK), pruned(prune_type::ATTESTATION)), (1, 0));
     }
 }

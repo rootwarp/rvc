@@ -3,34 +3,15 @@
 
 mod support;
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use proptest::prelude::*;
-use rvc_slashing::metrics::{
-    RVC_SLASHING_EXPORT_SYNTHETIC_RECORDS_TOTAL, RVC_SLASHING_IMPORT_CONFLICTS_TOTAL,
-    RVC_SLASHING_IMPORT_CONN_HOLD_MS, RVC_SLASHING_IMPORT_DURATION_MS,
-};
 use rvc_slashing::{
     raise_watermark, AttestationSlashingViolation, BlockSlashingViolation, InterchangeAttestation,
     InterchangeBlock, InterchangeFormat, InterchangeMetadata, SlashingDb, SlashingError,
     StagedAttestation, ValidatorRecord, WatermarkKind,
 };
 use support::{refuses, same_slot_is_double_proposal, slashable_attestation_pair, Candidate};
-
-/// The import conflict counter, both import histograms and the synthetic
-/// export counter are process-global. `cargo test` runs the tests of this file
-/// as threads of one process. Thus each test that imports or exports holds
-/// this lock for its full body, and a delta assertion sees only its own calls.
-/// One lock for all of them: an import in a conflict test also moves the
-/// histograms. `tests/metric_lock_gate.rs` enforces the rule.
-static METRICS: Mutex<()> = Mutex::new(());
-
-/// A failed test poisons the lock. The next test still gets it, so one
-/// failure does not fail every other metric test.
-fn metrics_lock() -> std::sync::MutexGuard<'static, ()> {
-    METRICS.lock().unwrap_or_else(|poison| poison.into_inner())
-}
 
 const OTHER_PUBKEY: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// Row and watermark domain of the setter export proptest, its candidate grid,
@@ -75,41 +56,40 @@ fn interchange(
     }
 }
 
-fn conflicts() -> u64 {
-    RVC_SLASHING_IMPORT_CONFLICTS_TOTAL.get()
+fn conflicts(db: &SlashingDb) -> u64 {
+    db.metrics().import_conflicts.get()
 }
 
-fn hold_samples() -> u64 {
-    RVC_SLASHING_IMPORT_CONN_HOLD_MS.get_sample_count()
+fn hold_samples(db: &SlashingDb) -> u64 {
+    db.metrics().import_conn_hold_ms.get_sample_count()
 }
 
-fn duration_samples() -> u64 {
-    RVC_SLASHING_IMPORT_DURATION_MS.get_sample_count()
+fn duration_samples(db: &SlashingDb) -> u64 {
+    db.metrics().import_duration_ms.get_sample_count()
 }
 
-fn hold_sum_ms() -> f64 {
-    RVC_SLASHING_IMPORT_CONN_HOLD_MS.get_sample_sum()
+fn hold_sum_ms(db: &SlashingDb) -> f64 {
+    db.metrics().import_conn_hold_ms.get_sample_sum()
 }
 
-fn duration_sum_ms() -> f64 {
-    RVC_SLASHING_IMPORT_DURATION_MS.get_sample_sum()
+fn duration_sum_ms(db: &SlashingDb) -> f64 {
+    db.metrics().import_duration_ms.get_sample_sum()
 }
 
 #[tracing_test::traced_test]
 #[test]
 fn a_dropped_conflicting_attestation_is_logged_and_counted() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
-    let before = conflicts();
+    let before = conflicts(&db);
 
     db.import(&interchange(vec![att("1", "10", Some(canonical("e1")))], vec![]), &gvr)
         .expect("first import lands");
-    assert_eq!(conflicts(), before, "a landed attestation is not a conflict");
+    assert_eq!(conflicts(&db), before, "a landed attestation is not a conflict");
 
     db.import(&interchange(vec![att("5", "10", Some(canonical("e2")))], vec![]), &gvr)
         .expect("conflicting import");
-    assert_eq!(conflicts(), before + 1, "one dropped attestation increments once");
+    assert_eq!(conflicts(&db), before + 1, "one dropped attestation increments once");
 
     let rows = db.get_attestations(PUBKEY).expect("rows");
     assert_eq!(rows.len(), 1, "the conflicting row must not land");
@@ -127,10 +107,9 @@ fn a_dropped_conflicting_attestation_is_logged_and_counted() {
 #[tracing_test::traced_test]
 #[test]
 fn a_dropped_conflicting_block_is_logged_and_counted() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
-    let before = conflicts();
+    let before = conflicts(&db);
 
     db.import(
         &interchange(
@@ -140,7 +119,7 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
         &gvr,
     )
     .expect("first block import lands");
-    assert_eq!(conflicts(), before, "a landed block is not a conflict");
+    assert_eq!(conflicts(&db), before, "a landed block is not a conflict");
 
     db.import(
         &interchange(
@@ -150,7 +129,7 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
         &gvr,
     )
     .expect("conflicting block import");
-    assert_eq!(conflicts(), before + 1, "one dropped block increments once");
+    assert_eq!(conflicts(&db), before + 1, "one dropped block increments once");
 
     let blocks = db.get_blocks(PUBKEY).expect("blocks");
     assert_eq!(blocks.len(), 1);
@@ -168,7 +147,6 @@ fn a_dropped_conflicting_block_is_logged_and_counted() {
 /// R01/R02: import raises the source watermark above rows already in the DB.
 #[test]
 fn import_raises_the_source_watermark_above_existing_rows() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     db.seed_attestation(PUBKEY, 1, 2, Some("0xstart".into()), &gvr).expect("seed (1, 2)");
@@ -194,7 +172,6 @@ fn import_raises_the_source_watermark_above_existing_rows() {
 /// R02 / PB-A1 path 2: a row `WHERE NOT EXISTS` drops still raises the watermark.
 #[test]
 fn a_dropped_conflicting_row_still_raises_the_watermark() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
     db.seed_attestation(PUBKEY, 1, 10, Some("0xrow".into()), &gvr).expect("seed (1, 10)");
@@ -235,7 +212,6 @@ fn a_dropped_conflicting_row_still_raises_the_watermark() {
 /// before `(None, None) if !strict => is_duplicate`.
 #[test]
 fn a_reimported_null_signing_root_synthetic_does_not_mask_a_double_vote() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let json = format!(
         r#"{{
@@ -299,8 +275,8 @@ fn a_reimported_null_signing_root_synthetic_does_not_mask_a_double_vote() {
     drop(masked);
 }
 
-fn synthetic_count() -> u64 {
-    RVC_SLASHING_EXPORT_SYNTHETIC_RECORDS_TOTAL.get()
+fn synthetic_count(db: &SlashingDb) -> u64 {
+    db.metrics().export_synthetic_records.get()
 }
 
 fn only_validator<'a>(file: &'a InterchangeFormat, pubkey: &str) -> &'a ValidatorRecord {
@@ -747,7 +723,6 @@ proptest! {
         left in val_strategy(),
         right in val_strategy(),
     ) {
-        let _guard = metrics_lock();
         let gvr = chain_gvr();
         let db = SlashingDb::open_in_memory().expect("open");
         let specs = [left, right];
@@ -942,7 +917,6 @@ proptest! {
         left in raw_strategy(),
         right in raw_strategy(),
     ) {
-        let _guard = metrics_lock();
         let gvr = chain_gvr();
         let other = pubkey_of(0xaa);
         let pubkeys = [PUBKEY, other.as_str()];
@@ -974,7 +948,7 @@ proptest! {
                     + u64::from(spec.block_wm.is_some())
             })
             .sum::<u64>();
-        let before = synthetic_count();
+        let before = synthetic_count(&db);
         match db.export(&gvr) {
             Err(SlashingError::UnrepresentableFloor { pubkey, source_bound, target_bound }) => {
                 assert!(
@@ -982,12 +956,12 @@ proptest! {
                     "UnrepresentableFloor {pubkey} ({source_bound}, {target_bound}) \
                      is not a one-sided key of {one_sided:?}"
                 );
-                assert_eq!(synthetic_count(), before, "a refused export counts no synthetic");
+                assert_eq!(synthetic_count(&db), before, "a refused export counts no synthetic");
             }
             Err(other) => panic!("unexpected export error: {other:?}"),
             Ok(file) => {
                 assert!(one_sided.is_empty(), "a one-sided key must fail the export: {one_sided:?}");
-                assert_eq!(synthetic_count(), before + floors, "one count per synthetic floor");
+                assert_eq!(synthetic_count(&db), before + floors, "one count per synthetic floor");
                 for (pubkey, spec) in pubkeys.iter().zip(specs.iter()) {
                     assert_wide_values_exported_exactly(&file, pubkey, spec);
                     if let RawAttWm::Both(source_wm, target_wm) = spec.att_wm {
@@ -1016,15 +990,13 @@ proptest! {
 
 #[test]
 fn export_fixture_rows_5_10_wm_1_11_is_exactly_synthetic_5_11() {
-    let _guard = metrics_lock();
-    let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
     db.set_attestation_watermark(PUBKEY, 1, 11).expect("watermark");
 
     let file = db.export(&gvr).expect("export");
-    assert_eq!(synthetic_count(), before + 1, "one synthetic attestation");
+    assert_eq!(synthetic_count(&db), 1, "one synthetic attestation");
     let record = only_validator(&file, PUBKEY);
     // min(source) = 5, not S_wm = 1. That is the fixed point, not a miss.
     assert_eq!(attestation_triples(record), vec![(5, 11, None)]);
@@ -1034,15 +1006,13 @@ fn export_fixture_rows_5_10_wm_1_11_is_exactly_synthetic_5_11() {
 
 #[test]
 fn export_fixture_rows_2_30_wm_7_20_is_exactly_synthetic_7_30() {
-    let _guard = metrics_lock();
-    let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 2, 30, Some("0xrow".into()), &gvr).expect("seed");
     db.set_attestation_watermark(PUBKEY, 7, 20).expect("watermark");
 
     let file = db.export(&gvr).expect("export");
-    assert_eq!(synthetic_count(), before + 1);
+    assert_eq!(synthetic_count(&db), 1);
     let triples = attestation_triples(only_validator(&file, PUBKEY));
     let surrounded = vec![(2, 30, Some("0xrow".into())), (7, 20, None)];
     assert_ne!(triples, surrounded, "keeping (2, 30) beside (7, 20) is a surround pair");
@@ -1052,8 +1022,6 @@ fn export_fixture_rows_2_30_wm_7_20_is_exactly_synthetic_7_30() {
 
 #[test]
 fn a_watermark_only_validator_exports_a_floor_not_an_empty_record() {
-    let _guard = metrics_lock();
-    let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
@@ -1067,7 +1035,7 @@ fn a_watermark_only_validator_exports_a_floor_not_an_empty_record() {
         "prune raises S_wm to the deleted row's source"
     );
     let file = db.export(&gvr).expect("export");
-    assert_eq!(synthetic_count(), before + 1);
+    assert_eq!(synthetic_count(&db), 1);
     let record = only_validator(&file, PUBKEY);
     assert_eq!(attestation_triples(record), vec![(5, 11, None)]);
     assert!(record.signed_blocks.is_empty());
@@ -1078,7 +1046,6 @@ fn a_pruned_key_delete_exports_a_floor_not_an_empty_record() {
     // The keymanager DELETE path keeps whatever `SlashingDb::export` emitted
     // for the pubkey and only invents an empty record for a pubkey the export
     // omitted. After prune the pubkey must already be present, with a floor.
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
@@ -1096,7 +1063,6 @@ fn a_pruned_key_delete_exports_a_floor_not_an_empty_record() {
 
 #[test]
 fn a_destination_refuses_2_12_after_importing_the_synthetic() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xrow".into()), &gvr).expect("seed");
@@ -1138,8 +1104,6 @@ fn open_after_second_connection(
 
 #[test]
 fn export_fails_closed_when_the_floor_cannot_be_represented() {
-    let _guard = metrics_lock();
-    let before = synthetic_count();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 20)
@@ -1150,7 +1114,7 @@ fn export_fails_closed_when_the_floor_cannot_be_represented() {
     db.set_attestation_watermark(OTHER_PUBKEY, 1, 3).expect("other watermark");
 
     let err = db.export(&gvr).expect_err("whole export fails");
-    assert_eq!(synthetic_count(), before, "no synthetic is counted when no file is produced");
+    assert_eq!(synthetic_count(&db), 0, "no synthetic is counted when no file is produced");
     match err {
         SlashingError::UnrepresentableFloor { pubkey, source_bound, target_bound } => {
             assert_eq!(pubkey, PUBKEY);
@@ -1167,7 +1131,6 @@ fn export_fails_closed_when_the_floor_cannot_be_represented() {
 
 #[test]
 fn a_source_greater_than_target_import_still_exports() {
-    let _guard = metrics_lock();
     let path = format!(
         "{}/tests/conformance/single_validator_source_greater_than_target.json",
         env!("CARGO_MANIFEST_DIR")
@@ -1197,7 +1160,6 @@ fn a_source_greater_than_target_import_still_exports() {
 
 #[test]
 fn import_raises_the_stored_source_above_both_incoming_maxima() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 8).expect("source");
@@ -1215,7 +1177,6 @@ fn import_raises_the_stored_source_above_both_incoming_maxima() {
 
 #[test]
 fn import_raises_the_target_when_the_incoming_target_is_below_the_stored_source() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 20).expect("source");
@@ -1232,7 +1193,6 @@ fn import_raises_the_target_when_the_incoming_target_is_below_the_stored_source(
 /// closed. A signed `MAX` would write `S* = 4` and let the import commit.
 #[test]
 fn import_keeps_a_wrapped_source_watermark_and_inserts_nothing() {
-    let _guard = metrics_lock();
     let (_dir, db) = open_after_second_connection(|conn| {
         insert_legacy_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, i64::MIN);
         insert_legacy_watermark(conn, PUBKEY, WatermarkKind::AttestationTarget, 12);
@@ -1257,7 +1217,6 @@ fn import_keeps_a_wrapped_source_watermark_and_inserts_nothing() {
 
 #[test]
 fn inverted_watermarks_export_with_the_target_clamped() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let (_dir, db) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, 8).expect("source");
@@ -1281,10 +1240,8 @@ fn inverted_watermarks_export_with_the_target_clamped() {
 
 #[test]
 fn one_sided_watermark_at_i64_max_still_refuses() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let limit = i64::MAX as u64;
-    let before = synthetic_count();
 
     let (_dir, source_only) = open_after_second_connection(|conn| {
         raise_watermark(conn, PUBKEY, WatermarkKind::AttestationSource, limit)
@@ -1309,7 +1266,9 @@ fn one_sided_watermark_at_i64_max_still_refuses() {
         }
         other => panic!("expected UnrepresentableFloor, got {other:?}"),
     }
-    assert_eq!(synthetic_count(), before, "a refused export counts no synthetic");
+    for db in [&source_only, &target_only] {
+        assert_eq!(synthetic_count(db), 0, "a refused export counts no synthetic");
+    }
 }
 
 /// RSA NIT 5 on #900. A row stored as `(i64::MIN, 101)` reads back as source
@@ -1318,7 +1277,6 @@ fn one_sided_watermark_at_i64_max_still_refuses() {
 /// Signing `(99, 102)` is refused, because it surrounds the row.
 #[test]
 fn legacy_source_wrapped_row_clamps_the_export_floor_and_refuses_a_surround() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let wrapped = 1_u64 << 63;
     let (_dir, db) = open_after_second_connection(|conn| {
@@ -1515,7 +1473,6 @@ fn insert_legacy_watermark(
 /// The range scan without a lock gives the error that `import` gives.
 #[test]
 fn validate_interchange_ranges_refuses_what_import_refuses() {
-    let _guard = metrics_lock();
     let big = (1_u64 << 63).to_string();
     let block = |slot: &str| InterchangeBlock { slot: slot.to_string(), signing_root: None };
     let mut second_record = interchange(vec![att("1", "2", None)], vec![]);
@@ -1543,7 +1500,6 @@ fn validate_interchange_ranges_refuses_what_import_refuses() {
 
 #[test]
 fn export_pubkeys_returns_only_the_requested_key() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     let other = pubkey_of(0x22);
@@ -1580,7 +1536,6 @@ fn export_pubkeys_returns_only_the_requested_key() {
 
 #[test]
 fn export_pubkeys_skips_an_unrequested_unrepresentable_key() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let healthy = pubkey_of(0x11);
     let (_dir, db) = open_after_second_connection(|conn| {
@@ -1622,7 +1577,6 @@ fn export_pubkeys_skips_an_unrequested_unrepresentable_key() {
 #[test]
 fn export_pubkeys_gives_an_empty_record_for_an_unknown_key_and_counts_a_watermark_only_key_as_history(
 ) {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     let pruned = pubkey_of(0x31);
@@ -1669,7 +1623,6 @@ fn export_pubkeys_gives_an_empty_record_for_an_unknown_key_and_counts_a_watermar
 
 #[test]
 fn export_pubkeys_reads_wrapped_legacy_rows_in_the_u64_domain() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let source_row = pubkey_of(0x41);
     let target_row = pubkey_of(0x42);
@@ -1800,7 +1753,6 @@ fn export_pubkeys_reads_wrapped_legacy_rows_in_the_u64_domain() {
 
 #[test]
 fn export_pubkeys_reads_wrapped_legacy_blocks_in_the_u64_domain() {
-    let _guard = metrics_lock();
     let (_dir, db) = open_after_second_connection(|conn| {
         insert_legacy_block(conn, PUBKEY, -2);
         insert_legacy_block(conn, PUBKEY, i64::MIN);
@@ -1814,7 +1766,6 @@ fn export_pubkeys_reads_wrapped_legacy_blocks_in_the_u64_domain() {
 
 #[test]
 fn a_request_for_text_that_is_not_a_pubkey_is_refused() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     for text in ["0xzz", "", "0x12", &PUBKEY[..96], &format!("{PUBKEY}00")] {
         let requested = [PUBKEY.to_string(), text.to_string()];
@@ -1827,8 +1778,6 @@ fn a_request_for_text_that_is_not_a_pubkey_is_refused() {
 
 #[test]
 fn exports_get_smaller() {
-    let _guard = metrics_lock();
-    let before_metric = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 1, 2, Some("0xa".into()), &gvr).expect("seed");
@@ -1843,13 +1792,11 @@ fn exports_get_smaller() {
     let triples = attestation_triples(only_validator(&file, PUBKEY));
     assert!(triples.len() < before_rows, "pruned export must be smaller than the pre-prune rows");
     assert_eq!(triples, vec![(5, 10, None)]);
-    assert_eq!(synthetic_count(), before_metric + 1);
+    assert_eq!(synthetic_count(&db), 1);
 }
 
 #[test]
 fn export_import_export_is_non_weakening_and_bounded_by_the_surviving_maxima() {
-    let _guard = metrics_lock();
-    let before = synthetic_count();
     let gvr = chain_gvr();
     let db = SlashingDb::open_in_memory().expect("open");
     db.seed_attestation(PUBKEY, 5, 10, Some("0xlow".into()), &gvr).expect("seed");
@@ -1872,7 +1819,8 @@ fn export_import_export_is_non_weakening_and_bounded_by_the_surviving_maxima() {
     destination.import(&first, &gvr).expect("import");
     let second = destination.export(&gvr).expect("second export");
     // Each export writes one attestation floor and one block floor.
-    assert_eq!(synthetic_count(), before + 4, "one increment per synthesised record");
+    assert_eq!(synthetic_count(&db), 2, "one increment per synthesised record");
+    assert_eq!(synthetic_count(&destination), 2, "one increment per synthesised record");
 
     model_refuses_grid(&first, &second, PUBKEY, 24);
     floors_bounded_by_surviving_maxima(&first, &second, PUBKEY);
@@ -1895,16 +1843,19 @@ fn export_import_export_is_non_weakening_and_bounded_by_the_surviving_maxima() {
 /// duration sample.
 #[test]
 fn import_records_one_conn_hold_sample() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
-    let hold_before = hold_samples();
-    let duration_before = duration_samples();
+    let hold_before = hold_samples(&db);
+    let duration_before = duration_samples(&db);
 
     db.import(&interchange(vec![att("1", "2", None)], vec![]), &gvr).expect("small import");
 
-    assert_eq!(hold_samples(), hold_before + 1, "one import records one conn-hold sample");
-    assert_eq!(duration_samples(), duration_before + 1, "one import records one duration sample");
+    assert_eq!(hold_samples(&db), hold_before + 1, "one import records one conn-hold sample");
+    assert_eq!(
+        duration_samples(&db),
+        duration_before + 1,
+        "one import records one duration sample"
+    );
 }
 
 /// RR2-12: `conn_hold_ms` is `conn.lock()` → `COMMIT` only.
@@ -1917,12 +1868,11 @@ fn import_records_one_conn_hold_sample() {
 /// the lock (RR2-13).
 #[test]
 fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
 
-    let hold_before = hold_samples();
-    let duration_before = duration_samples();
+    let hold_before = hold_samples(&db);
+    let duration_before = duration_samples(&db);
     let bad_version = InterchangeFormat {
         metadata: InterchangeMetadata {
             interchange_format_version: "4".to_string(),
@@ -1932,11 +1882,11 @@ fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
     };
     let err = db.import(&bad_version, &gvr).expect_err("unsupported version");
     assert!(matches!(err, SlashingError::InvalidInterchangeFormat(_)));
-    assert_eq!(hold_samples(), hold_before, "format-version check must not take conn");
-    assert_eq!(duration_samples(), duration_before + 1, "the whole call is still timed");
+    assert_eq!(hold_samples(&db), hold_before, "format-version check must not take conn");
+    assert_eq!(duration_samples(&db), duration_before + 1, "the whole call is still timed");
 
-    let hold_before = hold_samples();
-    let duration_before = duration_samples();
+    let hold_before = hold_samples(&db);
+    let duration_before = duration_samples(&db);
     let bad_gvr = InterchangeFormat {
         metadata: InterchangeMetadata {
             interchange_format_version: "5".to_string(),
@@ -1946,8 +1896,8 @@ fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
     };
     let err = db.import(&bad_gvr, &gvr).expect_err("gvr mismatch");
     assert!(matches!(err, SlashingError::GenesisValidatorsRootMismatch { .. }));
-    assert_eq!(hold_samples(), hold_before, "GVR check must not take conn");
-    assert_eq!(duration_samples(), duration_before + 1);
+    assert_eq!(hold_samples(&db), hold_before, "GVR check must not take conn");
+    assert_eq!(duration_samples(&db), duration_before + 1);
 
     let pause = Duration::from_millis(80);
     SlashingDb::set_import_pre_lock_pause_for_test(Some(pause));
@@ -1959,16 +1909,16 @@ fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
     }
     let _clear = ClearPause;
 
-    let hold_before = hold_samples();
-    let duration_before = duration_samples();
-    let hold_sum_before = hold_sum_ms();
-    let duration_sum_before = duration_sum_ms();
+    let hold_before = hold_samples(&db);
+    let duration_before = duration_samples(&db);
+    let hold_sum_before = hold_sum_ms(&db);
+    let duration_sum_before = duration_sum_ms(&db);
     db.import(&interchange(vec![att("3", "4", None)], vec![]), &gvr)
         .expect("slow parse, quick commit");
-    assert_eq!(hold_samples(), hold_before + 1);
-    assert_eq!(duration_samples(), duration_before + 1);
-    let hold_ms = hold_sum_ms() - hold_sum_before;
-    let duration_ms = duration_sum_ms() - duration_sum_before;
+    assert_eq!(hold_samples(&db), hold_before + 1);
+    assert_eq!(duration_samples(&db), duration_before + 1);
+    let hold_ms = hold_sum_ms(&db) - hold_sum_before;
+    let duration_ms = duration_sum_ms(&db) - duration_sum_before;
     let pause_ms = pause.as_secs_f64() * 1000.0;
     assert!(
         duration_ms + 5.0 >= pause_ms,
@@ -1985,11 +1935,10 @@ fn import_conn_hold_covers_lock_to_commit_not_pre_lock_parse() {
 /// hold sample and the valid prefix does not land (SC-02).
 #[test]
 fn malformed_epoch_after_a_valid_row_does_not_take_conn() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
-    let hold_before = hold_samples();
-    let duration_before = duration_samples();
+    let hold_before = hold_samples(&db);
+    let duration_before = duration_samples(&db);
 
     let file = InterchangeFormat {
         metadata: InterchangeMetadata {
@@ -2011,8 +1960,8 @@ fn malformed_epoch_after_a_valid_row_does_not_take_conn() {
     };
     let err = db.import(&file, &gvr).expect_err("malformed epoch is rejected before the lock");
     assert!(matches!(err, SlashingError::InvalidInterchangeFormat(_)));
-    assert_eq!(hold_samples(), hold_before, "a malformed numeric field must not take conn");
-    assert_eq!(duration_samples(), duration_before + 1, "the whole call is still timed");
+    assert_eq!(hold_samples(&db), hold_before, "a malformed numeric field must not take conn");
+    assert_eq!(duration_samples(&db), duration_before + 1, "the whole call is still timed");
     assert!(
         db.get_attestations(PUBKEY).expect("rows").is_empty(),
         "a malformed numeric field must not keep the valid prefix"
@@ -2028,7 +1977,6 @@ fn malformed_epoch_after_a_valid_row_does_not_take_conn() {
 /// must not land.
 #[test]
 fn malformed_numeric_field_errors_without_taking_the_conn_mutex() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let gvr = chain_gvr();
 
@@ -2045,24 +1993,28 @@ fn malformed_numeric_field_errors_without_taking_the_conn_mutex() {
     ];
 
     for (field, file) in cases {
-        let hold_before = hold_samples();
-        let duration_before = duration_samples();
+        let hold_before = hold_samples(&db);
+        let duration_before = duration_samples(&db);
         let err = db.import(&file, &gvr).unwrap_err();
         assert!(
             matches!(err, SlashingError::InvalidInterchangeFormat(ref msg) if msg.contains(field)),
             "{field} must be InvalidInterchangeFormat naming the field, got {err:?}"
         );
         assert_eq!(
-            hold_samples(),
+            hold_samples(&db),
             hold_before,
             "{field} must not take the conn mutex (conn_hold_ms sample count unchanged)"
         );
-        assert_eq!(duration_samples(), duration_before + 1, "{field} still times the whole call");
+        assert_eq!(
+            duration_samples(&db),
+            duration_before + 1,
+            "{field} still times the whole call"
+        );
         assert!(db.get_attestations(PUBKEY).expect("rows").is_empty());
         assert!(db.get_blocks(PUBKEY).expect("blocks").is_empty());
     }
 
-    let hold_before = hold_samples();
+    let hold_before = hold_samples(&db);
     let prefixed = InterchangeFormat {
         metadata: InterchangeMetadata {
             interchange_format_version: "5".to_string(),
@@ -2083,7 +2035,11 @@ fn malformed_numeric_field_errors_without_taking_the_conn_mutex() {
     };
     let err = db.import(&prefixed, &gvr).expect_err("malformed target_epoch");
     assert!(matches!(err, SlashingError::InvalidInterchangeFormat(_)));
-    assert_eq!(hold_samples(), hold_before, "prefixed malformed numeric field must not take conn");
+    assert_eq!(
+        hold_samples(&db),
+        hold_before,
+        "prefixed malformed numeric field must not take conn"
+    );
     assert!(
         db.get_attestations(PUBKEY).expect("rows").is_empty(),
         "a malformed numeric field must not keep the valid prefix"
@@ -2173,9 +2129,6 @@ fn ten_mb_validator(index: u32, signing_root: &str) -> ValidatorRecord {
 #[test]
 #[ignore]
 fn conn_hold_for_10mb_import_stays_within_budget() {
-    let _guard = metrics_lock();
-    rvc_slashing::metrics::init();
-
     let payload = ten_mb_interchange();
     let history_rows = payload.validators * 2;
     assert_eq!(
@@ -2190,15 +2143,19 @@ fn conn_hold_for_10mb_import_stays_within_budget() {
     let db = SlashingDb::open(&path).expect("open on-disk db");
     let gvr = chain_gvr();
 
-    let hold_before = hold_sum_ms();
-    let hold_n_before = hold_samples();
+    let hold_before = hold_sum_ms(&db);
+    let hold_n_before = hold_samples(&db);
     db.import(&payload.file, &gvr).expect("10 MB import");
-    let hold_ms = hold_sum_ms() - hold_before;
+    let hold_ms = hold_sum_ms(&db) - hold_before;
     eprintln!(
         "RV15_BUDGET json_bytes={} validators={} history_rows={history_rows} hold_ms={hold_ms:.3} budget_ms={CONN_HOLD_10MB_BUDGET_MS:.3}",
         payload.json_bytes, payload.validators,
     );
-    assert_eq!(hold_samples(), hold_n_before + 1, "one 10 MB import records one conn-hold sample");
+    assert_eq!(
+        hold_samples(&db),
+        hold_n_before + 1,
+        "one 10 MB import records one conn-hold sample"
+    );
     assert!(
         hold_ms <= CONN_HOLD_10MB_BUDGET_MS,
         "10 MB import conn_hold {hold_ms:.3} ms exceeds the recorded budget {CONN_HOLD_10MB_BUDGET_MS} ms \
@@ -2212,7 +2169,6 @@ fn conn_hold_for_10mb_import_stays_within_budget() {
 /// when a valid record precedes the bad one in the same file.
 #[test]
 fn import_rejects_an_epoch_above_i64_max_before_begin() {
-    let _guard = metrics_lock();
     let above = (1_u64 << 63).to_string();
     let cases = [
         ("target_epoch", interchange(vec![att("1", &above, None)], vec![])),
@@ -2225,7 +2181,7 @@ fn import_rejects_an_epoch_above_i64_max_before_begin() {
 
     for (field, file) in cases {
         let db = seeded_import_db();
-        let hold_before = hold_samples();
+        let hold_before = hold_samples(&db);
         let err = db.import(&file, &chain_gvr()).expect_err(field);
         match err {
             SlashingError::InvalidInterchangeFormat(msg) => {
@@ -2235,7 +2191,7 @@ fn import_rejects_an_epoch_above_i64_max_before_begin() {
             other => panic!("{field}: expected InvalidInterchangeFormat, got {other:?}"),
         }
         assert_eq!(
-            hold_samples(),
+            hold_samples(&db),
             hold_before,
             "{field} must return before conn.lock() (conn_hold_ms sample count unchanged)"
         );
@@ -2243,7 +2199,7 @@ fn import_rejects_an_epoch_above_i64_max_before_begin() {
     }
 
     let db = seeded_import_db();
-    let hold_before = hold_samples();
+    let hold_before = hold_samples(&db);
     let prefixed = InterchangeFormat {
         metadata: InterchangeMetadata {
             interchange_format_version: "5".to_string(),
@@ -2273,7 +2229,7 @@ fn import_rejects_an_epoch_above_i64_max_before_begin() {
         }
         other => panic!("expected InvalidInterchangeFormat, got {other:?}"),
     }
-    assert_eq!(hold_samples(), hold_before, "a later bad record must return before conn.lock()");
+    assert_eq!(hold_samples(&db), hold_before, "a later bad record must return before conn.lock()");
     assert_seed_unchanged(&db);
     assert!(
         db.get_attestations(OTHER_PUBKEY).expect("other").is_empty(),
@@ -2311,7 +2267,6 @@ fn canonical(byte: &str) -> String {
 
 #[test]
 fn import_stores_uppercase_and_bare_hex_signing_roots_in_the_canonical_form() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let file = interchange(
         vec![
@@ -2371,11 +2326,16 @@ fn assert_nothing_imported(db: &SlashingDb, pubkey: &str) {
     assert_eq!(db.get_block_watermark(pubkey).expect("block wm"), None);
 }
 
-/// The message of a refused import. `hold_before` is [`hold_samples`] before the import.
-fn refusal_message(imported: Result<(), SlashingError>, root: &str, hold_before: u64) -> String {
-    match imported {
+/// The message of a refused import of `file`.
+fn refusal_message(db: &SlashingDb, file: &InterchangeFormat, root: &str) -> String {
+    let hold_before = hold_samples(db);
+    match db.import(file, &chain_gvr()) {
         Err(SlashingError::InvalidInterchangeFormat(msg)) => {
-            assert_eq!(hold_samples(), hold_before, "root {root:?} is refused before conn.lock()");
+            assert_eq!(
+                hold_samples(db),
+                hold_before,
+                "root {root:?} is refused before conn.lock()"
+            );
             msg
         }
         other => panic!("root {root:?}: expected InvalidInterchangeFormat, got {other:?}"),
@@ -2384,7 +2344,6 @@ fn refusal_message(imported: Result<(), SlashingError>, root: &str, hold_before:
 
 #[test]
 fn import_refuses_an_attestation_signing_root_that_is_not_32_bytes_and_names_the_record() {
-    let _guard = metrics_lock();
     for root in malformed_roots() {
         let db = SlashingDb::open_in_memory().expect("open");
         let file = interchange(
@@ -2392,8 +2351,7 @@ fn import_refuses_an_attestation_signing_root_that_is_not_32_bytes_and_names_the
             vec![blk("5", Some(canonical("cd")))],
         );
 
-        let hold_before = hold_samples();
-        let msg = refusal_message(db.import(&file, &chain_gvr()), &root, hold_before);
+        let msg = refusal_message(&db, &file, &root);
 
         for part in [
             "data[0]",
@@ -2413,7 +2371,6 @@ fn import_refuses_an_attestation_signing_root_that_is_not_32_bytes_and_names_the
 
 #[test]
 fn import_refuses_a_block_signing_root_that_is_not_32_bytes_and_names_the_record() {
-    let _guard = metrics_lock();
     for root in malformed_roots() {
         let db = SlashingDb::open_in_memory().expect("open");
         let file = interchange(
@@ -2421,8 +2378,7 @@ fn import_refuses_a_block_signing_root_that_is_not_32_bytes_and_names_the_record
             vec![blk("5", Some(canonical("cd"))), blk("6", Some(root.clone()))],
         );
 
-        let hold_before = hold_samples();
-        let msg = refusal_message(db.import(&file, &chain_gvr()), &root, hold_before);
+        let msg = refusal_message(&db, &file, &root);
 
         for part in [
             "data[0]",
@@ -2441,7 +2397,6 @@ fn import_refuses_a_block_signing_root_that_is_not_32_bytes_and_names_the_record
 
 #[test]
 fn a_malformed_root_of_a_later_validator_refuses_the_whole_file() {
-    let _guard = metrics_lock();
     let db = SlashingDb::open_in_memory().expect("open");
     let mut file = interchange(vec![att("1", "2", Some(canonical("ab")))], vec![]);
     let other = pubkey_of(0x5c);
@@ -2451,8 +2406,7 @@ fn a_malformed_root_of_a_later_validator_refuses_the_whole_file() {
         signed_attestations: vec![],
     });
 
-    let hold_before = hold_samples();
-    let msg = refusal_message(db.import(&file, &chain_gvr()), "0xABCD", hold_before);
+    let msg = refusal_message(&db, &file, "0xABCD");
 
     assert!(msg.contains("data[1]") && msg.contains("signed_blocks[0]"), "{msg}");
     assert!(
@@ -2465,14 +2419,12 @@ fn a_malformed_root_of_a_later_validator_refuses_the_whole_file() {
 
 #[test]
 fn the_error_gives_the_length_of_a_malformed_root_and_none_of_its_characters() {
-    let _guard = metrics_lock();
     let near_root = format!("0x{}zz", "5e".repeat(31));
     for (root, length) in [(near_root, "66 characters"), ("f".repeat(4096), "4096 characters")] {
         let db = SlashingDb::open_in_memory().expect("open");
         let file = interchange(vec![att("1", "2", Some(root.clone()))], vec![]);
 
-        let hold_before = hold_samples();
-        let msg = refusal_message(db.import(&file, &chain_gvr()), "secret-like root", hold_before);
+        let msg = refusal_message(&db, &file, "secret-like root");
 
         assert!(msg.contains(length), "{msg}");
         for run in ["5e5e", "zz", "ffff"] {
@@ -2483,7 +2435,6 @@ fn the_error_gives_the_length_of_a_malformed_root_and_none_of_its_characters() {
 
 #[test]
 fn an_imported_file_with_legacy_root_forms_round_trips_through_export() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let legacy = interchange(
         vec![att("1", "2", Some(format!("0X{}", "AB".repeat(32)))), att("4", "9", None)],
@@ -2528,7 +2479,6 @@ fn malformed_pubkeys() -> Vec<String> {
 
 #[test]
 fn import_refuses_a_pubkey_that_is_not_48_bytes_and_names_the_record() {
-    let _guard = metrics_lock();
     for pubkey in malformed_pubkeys() {
         let db = SlashingDb::open_in_memory().expect("open");
         let mut file = interchange(vec![att("1", "2", Some(canonical("ab")))], vec![]);
@@ -2538,8 +2488,7 @@ fn import_refuses_a_pubkey_that_is_not_48_bytes_and_names_the_record() {
             signed_attestations: vec![att("1", "2", None)],
         });
 
-        let hold_before = hold_samples();
-        let msg = refusal_message(db.import(&file, &chain_gvr()), &pubkey, hold_before);
+        let msg = refusal_message(&db, &file, &pubkey);
 
         for part in [
             "data[1]",
@@ -2561,7 +2510,6 @@ fn import_refuses_a_pubkey_that_is_not_48_bytes_and_names_the_record() {
 /// An import of legacy forms writes only canonical pubkeys, roots and GVRs.
 #[test]
 fn an_import_of_legacy_pubkey_gvr_and_root_forms_stores_only_canonical_forms() {
-    let _guard = metrics_lock();
     let gvr = chain_gvr();
     let upper_key = format!("0X{}", PUBKEY[2..].to_uppercase());
     let bare_key = pubkey_of(0x6d)[2..].to_uppercase();
@@ -2639,7 +2587,6 @@ fn an_import_of_legacy_pubkey_gvr_and_root_forms_stores_only_canonical_forms() {
 /// record, the field and the reason, and holds no character of the text.
 #[test]
 fn a_malformed_number_names_the_record_and_holds_no_character_of_it() {
-    let _guard = metrics_lock();
     let above = (1_u64 << 63).to_string();
     let token = "s3cr3t-T0KEN-value".to_string();
     let long = "7x".repeat(100_000);
@@ -2667,8 +2614,7 @@ fn a_malformed_number_names_the_record_and_holds_no_character_of_it() {
     ];
     for (file, reason, raw) in cases {
         let db = SlashingDb::open_in_memory().expect("open");
-        let hold_before = hold_samples();
-        let msg = refusal_message(db.import(&file, &chain_gvr()), reason, hold_before);
+        let msg = refusal_message(&db, &file, reason);
 
         assert!(msg.starts_with(&format!("data[0] {PUBKEY_TRUNCATED} ")), "{msg}");
         assert!(msg.ends_with(reason), "{reason:?}: {msg}");

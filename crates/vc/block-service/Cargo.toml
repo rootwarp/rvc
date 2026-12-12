@@ -39,7 +39,8 @@ rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 # `always_enabled` and `require_beacon_admission_scope` for admission tests.
 # Production dependency lines do not enable this feature.
 signer = { workspace = true, features = ["test-utils"] }
-slashing.workspace = true
+# test-utils: `SlashingDb::open` and `SlashingDb::open_in_memory`.
+slashing = { workspace = true, features = ["test-utils"] }
 # `test-util` is not part of tokio's `full` feature. The deadline-forwarding
 # tests use `start_paused` so Instant values come from the paused clock.
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

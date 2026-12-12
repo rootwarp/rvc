@@ -24,6 +24,7 @@ pub use db::watermarks::{raise_watermark, read_watermark, WatermarkKind};
 pub use db::SlashingDb;
 pub use error::{AttestationSlashingViolation, BlockSlashingViolation, SlashingError};
 pub use group_commit::{GroupCommitConfig, GroupCommitConfigError};
+pub use metrics::SlashingMetrics;
 pub use reader::{SlashingDbReader, TargetEpoch};
 pub use scoped::{PendingAudit, PubkeyScopedDb};
 pub use stage::{

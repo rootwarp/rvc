@@ -455,7 +455,7 @@ impl SlashingDb {
         let n = q.len().min(batch_size);
         let drained: Vec<QueuedReserve> = q.drain(..n).collect();
         if !drained.is_empty() {
-            crate::metrics::RVC_SLASHING_GROUP_COMMIT_BATCH_SIZE.observe(drained.len() as f64);
+            self.metrics.group_commit_batch_size.observe(drained.len() as f64);
         }
         drained
     }

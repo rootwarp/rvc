@@ -11,15 +11,16 @@ workspace = true
 
 [features]
 default = []
-# Test-only injects (e.g. fail-next-commit). Never enable on production
-# dependency lines — only via consuming crates' [dev-dependencies].
+# Test-only injects (e.g. fail-next-commit), and the constructors with a metric
+# registry of their own (`open`, `open_in_memory`). Never enable on
+# production dependency lines — only via consuming crates' [dev-dependencies].
 test-utils = []
 
 [dependencies]
+common-metrics.workspace = true
 observability.workspace = true
 eth-types.workspace = true
 hex.workspace = true
-metrics.workspace = true
 parking_lot.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 serde.workspace = true
@@ -39,7 +40,6 @@ proc-macro2 = { version = "=1.0.106", features = ["span-locations"] }
 rusqlite = { workspace = true, features = ["bundled"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
-metrics.workspace = true
 # Feature-unify `test-utils` onto the crate-under-test so integration tests
 # (`tests/reserve.rs`) can arm `fail_next_commits`. Production dependents
 # do not get this line.

@@ -814,16 +814,18 @@ impl ServiceBuilder {
             );
         }
 
-        let (db, created_fresh) = SlashingDb::open_with_create_info(path).map_err(|e| {
-            // Surface corrupt/empty as the dedicated config error for clearer
-            // operator guidance; other slashing errors pass through unchanged.
-            match e {
-                slashing::SlashingError::CorruptOrEmpty { .. } => {
-                    ConfigError::SlashingDbCorrupt(path.clone())
-                }
-                other => ConfigError::SlashingDbError(other),
-            }
-        })?;
+        let (db, created_fresh) =
+            SlashingDb::open_with_create_info(path, signer::metrics::SLASHING_METRICS.clone())
+                .map_err(|e| {
+                    // Surface corrupt/empty as the dedicated config error for clearer
+                    // operator guidance; other slashing errors pass through unchanged.
+                    match e {
+                        slashing::SlashingError::CorruptOrEmpty { .. } => {
+                            ConfigError::SlashingDbCorrupt(path.clone())
+                        }
+                        other => ConfigError::SlashingDbError(other),
+                    }
+                })?;
 
         // SEC-3 TOCTOU close: pre-open `path.exists()` can race with a disappearing
         // volume / concurrent delete. `open_with_create_info` reports whether it
@@ -1740,7 +1742,9 @@ mod tests {
 
         // Simulate the library outcome of a disappear-between-check race:
         // open reports created_fresh without the builder opt-in flag.
-        let (db, created_fresh) = SlashingDb::open_with_create_info(&db_path).unwrap();
+        let (db, created_fresh) =
+            SlashingDb::open_with_create_info(&db_path, slashing::SlashingMetrics::for_test())
+                .unwrap();
         assert!(created_fresh);
         drop(db);
 

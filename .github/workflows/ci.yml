@@ -136,7 +136,7 @@ jobs:
               echo "T19: ${NAME} byte-identical to A-12 pin blob ${PIN_BLOB}"
             fi
           done <<'PINS'
-          stage.rs eed6f22a64736315a0816f341dba8819848795f6
+          stage.rs 669e248a00451deaa456bf9006b348bacea6c42d
           evaluate.rs 63c81d2ffa64fb9fc025126c9a8806c16a31e7de
           PINS
           if [ "$status" -ne 0 ]; then

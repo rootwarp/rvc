@@ -53,7 +53,8 @@ use metrics::Histogram;
 use signer::metrics::{
     tx_hold_kind, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS, RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS,
 };
-use slashing::metrics::{reconcile_outcome, RVC_SLASHING_RECONCILE_TOTAL};
+use slashing::metrics::reconcile_outcome;
+use slashing::SlashingDb;
 use tonic::Request;
 
 use signer_server::proto::signer_v2 as sv2;
@@ -233,8 +234,8 @@ impl HistCursor {
     }
 }
 
-fn reconcile_count(kind: &str, outcome: &str) -> u64 {
-    RVC_SLASHING_RECONCILE_TOTAL.with_label_values(&[kind, outcome]).get()
+fn reconcile_count(db: &SlashingDb, kind: &str, outcome: &str) -> u64 {
+    db.metrics().reconcile.with_label_values(&[kind, outcome]).get()
 }
 
 fn output_path_from_cli() -> Option<PathBuf> {
@@ -301,6 +302,7 @@ fn p99_meets_serialized_floor(
 
 async fn drive_concurrent_attestations(
     service: signer_server::service::SignerServiceImpl,
+    db: &SlashingDb,
     pubkeys: &[[u8; 48]],
     injected_latency_ms: f64,
     slow: &helpers::SlowSigner,
@@ -311,9 +313,9 @@ async fn drive_concurrent_attestations(
         RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS.with_label_values(&[tx_hold_kind::ATTESTATION]);
 
     let kind = tx_hold_kind::ATTESTATION;
-    let rec_deleted_start = reconcile_count(kind, reconcile_outcome::DELETED);
-    let rec_na_start = reconcile_count(kind, reconcile_outcome::NOT_APPLICABLE);
-    let rec_failed_start = reconcile_count(kind, reconcile_outcome::FAILED);
+    let rec_deleted_start = reconcile_count(db, kind, reconcile_outcome::DELETED);
+    let rec_na_start = reconcile_count(db, kind, reconcile_outcome::NOT_APPLICABLE);
+    let rec_failed_start = reconcile_count(db, kind, reconcile_outcome::FAILED);
 
     // Reserve observations fire at reserve-return, before the RPC completes.
     // Poll both series so concurrent sign completions still yield per-sample
@@ -412,11 +414,11 @@ async fn drive_concurrent_attestations(
         reserve_tx_hold,
         reserve_tx_hold_count,
         reserve_tx_hold_sum_ms,
-        reconcile_deleted: reconcile_count(kind, reconcile_outcome::DELETED)
+        reconcile_deleted: reconcile_count(db, kind, reconcile_outcome::DELETED)
             .saturating_sub(rec_deleted_start),
-        reconcile_not_applicable: reconcile_count(kind, reconcile_outcome::NOT_APPLICABLE)
+        reconcile_not_applicable: reconcile_count(db, kind, reconcile_outcome::NOT_APPLICABLE)
             .saturating_sub(rec_na_start),
-        reconcile_failed: reconcile_count(kind, reconcile_outcome::FAILED)
+        reconcile_failed: reconcile_count(db, kind, reconcile_outcome::FAILED)
             .saturating_sub(rec_failed_start),
     }
 }
@@ -532,7 +534,8 @@ async fn test_load_profile_reports_p99_above_serialized_floor() {
     let service = fixture.service;
     let pubkeys = fixture.pubkeys;
     let summary =
-        drive_concurrent_attestations(service, &pubkeys, injected_ms, slow.as_ref()).await;
+        drive_concurrent_attestations(service, &fixture.db, &pubkeys, injected_ms, slow.as_ref())
+            .await;
     emit_summary(&summary);
 
     assert_eq!(

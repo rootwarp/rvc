@@ -265,12 +265,6 @@ pub mod orchestrator_result {
     pub const NO_DUTIES: &str = "no_duties";
 }
 
-/// Slashing DB prune type label values.
-pub mod prune_type {
-    pub const ATTESTATION: &str = "attestation";
-    pub const BLOCK: &str = "block";
-}
-
 /// `kind` label values for `rvc_signer_slashing_tx_hold_duration_ms`.
 pub mod tx_hold_kind {
     pub const ATTESTATION: &str = "attestation";
@@ -402,13 +396,6 @@ pub mod pre_proposal_cold_fetch {
 pub mod attestation_trigger_source {
     pub const TIMER: &str = "timer";
     pub const HEAD_EVENT: &str = "head_event";
-}
-
-/// `outcome` label values for `rvc_slashing_reconcile_total`.
-pub mod reconcile_outcome {
-    pub const DELETED: &str = "deleted";
-    pub const NOT_APPLICABLE: &str = "not_applicable";
-    pub const FAILED: &str = "failed";
 }
 
 #[cfg(test)]

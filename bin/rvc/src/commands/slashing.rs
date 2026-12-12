@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
+use signer::metrics::SLASHING_METRICS;
 use slashing::{PruneStats, SlashingDb, SlashingError};
 
 /// Arguments for `rvc slashing prune`.
@@ -20,9 +21,10 @@ pub struct PruneArgs {
 /// silently creates an empty DB on a typo'd path is a slashing footgun of the
 /// same class as `--init-slashing-db` without opt-in.
 fn open_existing_slashing_db(path: &Path) -> anyhow::Result<SlashingDb> {
-    let (db, created_fresh) = SlashingDb::open_with_create_info(path).with_context(|| {
-        format!("failed to open slashing protection database at {}", path.display())
-    })?;
+    let (db, created_fresh) = SlashingDb::open_with_create_info(path, SLASHING_METRICS.clone())
+        .with_context(|| {
+            format!("failed to open slashing protection database at {}", path.display())
+        })?;
 
     if created_fresh {
         // Drop the connection so the accidental file can be unlinked (builder SEC-3).
@@ -107,6 +109,7 @@ pub fn execute_prune(args: PruneArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use eth_types::Root;
+    use slashing::metrics::prune_type;
     use tempfile::TempDir;
 
     const TEST_GVR: Root = [0u8; 32];
@@ -185,12 +188,9 @@ mod tests {
         let path = dir.path().join("slashing.db");
         seeded_db_with_prunable_rows(&path);
 
-        let before_blocks = slashing::metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[slashing::metrics::prune_type::BLOCK])
-            .get();
-        let before_atts = slashing::metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[slashing::metrics::prune_type::ATTESTATION])
-            .get();
+        let pruned = |kind| SLASHING_METRICS.db_prune.with_label_values(&[kind]).get();
+        let before_blocks = pruned(prune_type::BLOCK);
+        let before_atts = pruned(prune_type::ATTESTATION);
 
         execute_prune(PruneArgs { slashing_db_path: path.clone(), dry_run: false, yes: true })
             .expect("prune");
@@ -199,12 +199,8 @@ mod tests {
         assert_eq!(db.get_blocks("0x1234").unwrap().len(), 3);
         assert_eq!(db.get_attestations("0x1234").unwrap().len(), 3);
 
-        let after_blocks = slashing::metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[slashing::metrics::prune_type::BLOCK])
-            .get();
-        let after_atts = slashing::metrics::RVC_SLASHING_DB_PRUNE_TOTAL
-            .with_label_values(&[slashing::metrics::prune_type::ATTESTATION])
-            .get();
+        let after_blocks = pruned(prune_type::BLOCK);
+        let after_atts = pruned(prune_type::ATTESTATION);
         assert!(
             after_blocks >= before_blocks.saturating_add(2),
             "block prune metric should increase: before={before_blocks} after={after_blocks}"

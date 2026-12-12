@@ -218,6 +218,7 @@ impl SigningEnablement for LoadEnablement {
 pub struct LoadFixture {
     pub service: SignerServiceImpl,
     pub db_path: PathBuf,
+    pub db: Arc<SlashingDb>,
     pub pubkeys: Vec<[u8; 48]>,
     pub slow: Arc<SlowSigner>,
     pub injected_latency: Duration,
@@ -267,7 +268,7 @@ pub fn make_load_fixture_with(key_count: usize, injected_latency: Duration) -> L
         "load-harness".to_string(),
         Arc::new(gate),
     );
-    LoadFixture { service, db_path, pubkeys, slow, injected_latency, key_count, _dir: dir }
+    LoadFixture { service, db_path, db, pubkeys, slow, injected_latency, key_count, _dir: dir }
 }
 
 // ── SSZ helpers ───────────────────────────────────────────────────────────────

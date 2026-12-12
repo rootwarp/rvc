@@ -396,9 +396,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Commands::Slashing { command } => match command {
             SlashingCommands::Prune { slashing_db_path, dry_run, yes, log_level } => {
                 init_logging(&log_level, telemetry::LogFormat::resolve(None), None, None);
-                // Ensure prune metrics are registered before the handler increments them.
                 metrics::definitions::init_metrics();
-                slashing::metrics::init();
                 commands::slashing::execute_prune(commands::slashing::PruneArgs {
                     slashing_db_path,
                     dry_run,

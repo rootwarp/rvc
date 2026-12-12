@@ -127,7 +127,8 @@ tracing-test.workspace = true
 grpc-signer.workspace = true
 crypto = { workspace = true, features = ["test-utils"] }
 eth-types = { workspace = true, features = ["test-fixtures"] }
-slashing.workspace = true
+# test-utils: `SlashingDb::open` and `SlashingDb::open_in_memory`.
+slashing = { workspace = true, features = ["test-utils"] }
 zeroize.workspace = true
 # Drives the axum Router in-memory (oneshot) for socket-free http_api tests.
 tower = { workspace = true, features = ["util"] }

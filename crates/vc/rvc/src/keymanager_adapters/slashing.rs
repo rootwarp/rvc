@@ -289,7 +289,7 @@ impl SlashingProtection for SlashingProtectionAdapter {
             let window_ms = millis(admission.window);
             let estimated_hold_ms = millis(admission.estimated_hold);
             let observe = || {
-                slashing::metrics::RVC_SLASHING_IMPORT_DEFERRED_MS.observe(wait_ms as f64);
+                self.slashing_db.metrics().import_deferred_ms.observe(wait_ms as f64);
             };
             observe();
             #[cfg(any(test, feature = "test-utils"))]

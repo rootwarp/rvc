@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use common_metrics::Histogram;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use observability::logging::TruncatedPubkey;
@@ -16,7 +17,6 @@ use super::{
     canonical_root_from_digits, normalize_pubkey, root_hex_digits, to_sql_i64, SlashingDb,
 };
 use crate::error::SlashingError;
-use crate::metrics;
 use crate::types::{
     InterchangeAttestation, InterchangeBlock, InterchangeFormat, InterchangeMetadata,
     SignedAttestation, SignedBlock, ValidatorRecord,
@@ -41,14 +41,14 @@ fn wire_block(block: SignedBlock) -> InterchangeBlock {
 /// Records elapsed milliseconds into `histogram` on drop, unless disarmed.
 ///
 /// `observe_now` samples immediately so a later drop does not sample twice.
-struct ImportElapsedMs {
+struct ImportElapsedMs<'a> {
     start: std::time::Instant,
-    histogram: &'static ::metrics::Histogram,
+    histogram: &'a Histogram,
     armed: bool,
 }
 
-impl ImportElapsedMs {
-    fn start(histogram: &'static ::metrics::Histogram) -> Self {
+impl<'a> ImportElapsedMs<'a> {
+    fn start(histogram: &'a Histogram) -> Self {
         Self { start: std::time::Instant::now(), histogram, armed: true }
     }
 
@@ -62,7 +62,7 @@ impl ImportElapsedMs {
     }
 }
 
-impl Drop for ImportElapsedMs {
+impl Drop for ImportElapsedMs<'_> {
     fn drop(&mut self) {
         self.observe_now();
     }
@@ -648,7 +648,7 @@ impl SlashingDb {
         synthetic_records: u64,
     ) -> InterchangeFormat {
         if synthetic_records > 0 {
-            metrics::RVC_SLASHING_EXPORT_SYNTHETIC_RECORDS_TOTAL.inc_by(synthetic_records);
+            self.metrics.export_synthetic_records.inc_by(synthetic_records);
         }
 
         let record_count = data.len();
@@ -775,7 +775,7 @@ impl SlashingDb {
         interchange: &InterchangeFormat,
         expected_genesis_validators_root: &Root,
     ) -> Result<(), SlashingError> {
-        let _duration = ImportElapsedMs::start(&metrics::RVC_SLASHING_IMPORT_DURATION_MS);
+        let _duration = ImportElapsedMs::start(&self.metrics.import_duration_ms);
         Self::validate_interchange_metadata(interchange, expected_genesis_validators_root)?;
 
         // Canonical 0x+lowercase for every imported row so the v3 unique index
@@ -790,7 +790,7 @@ impl SlashingDb {
             std::thread::sleep(pause);
         }
 
-        let mut hold = ImportElapsedMs::start(&metrics::RVC_SLASHING_IMPORT_CONN_HOLD_MS);
+        let mut hold = ImportElapsedMs::start(&self.metrics.import_conn_hold_ms);
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -819,7 +819,7 @@ impl SlashingDb {
                             attestation.source_epoch,
                             attestation.target_epoch
                         );
-                        metrics::RVC_SLASHING_IMPORT_CONFLICTS_TOTAL.inc();
+                        self.metrics.import_conflicts.inc();
                     }
                 }
 
@@ -837,7 +837,7 @@ impl SlashingDb {
                             "dropped conflicting interchange block slot={}",
                             block.slot
                         );
-                        metrics::RVC_SLASHING_IMPORT_CONFLICTS_TOTAL.inc();
+                        self.metrics.import_conflicts.inc();
                     }
                 }
 

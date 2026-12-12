@@ -590,7 +590,11 @@ mod tests {
         std::fs::write(&password_file, format!("*={password}\n")).expect("password file");
         let db_dir = tempfile::tempdir().expect("slashing dir");
         let db_path = db_dir.path().join("slashing.sqlite");
-        slashing::SlashingDb::open_with_create_info(&db_path).expect("create slashing db");
+        slashing::SlashingDb::open_with_create_info(
+            &db_path,
+            slashing::SlashingMetrics::for_test(),
+        )
+        .expect("create slashing db");
         ExitFixture { pubkey, pubkey_hex, keystore_dir, password_file, _db_dir: db_dir, db_path }
     }
 
@@ -656,8 +660,11 @@ mod tests {
         let db_dir = tempfile::tempdir().expect("slashing dir");
         let db_path = db_dir.path().join("slashing.sqlite");
         {
-            let (_db, created) =
-                slashing::SlashingDb::open_with_create_info(&db_path).expect("create slashing db");
+            let (_db, created) = slashing::SlashingDb::open_with_create_info(
+                &db_path,
+                slashing::SlashingMetrics::for_test(),
+            )
+            .expect("create slashing db");
             assert!(created, "tempfile slashing DB must be a fresh file");
         }
 
@@ -733,7 +740,11 @@ mod tests {
         let db_dir = tempfile::tempdir().expect("slashing dir");
         let db_path = db_dir.path().join("slashing.sqlite");
         {
-            slashing::SlashingDb::open_with_create_info(&db_path).expect("create slashing db");
+            slashing::SlashingDb::open_with_create_info(
+                &db_path,
+                slashing::SlashingMetrics::for_test(),
+            )
+            .expect("create slashing db");
         }
 
         let bn = super::mock_bn::MockBn::start().await;

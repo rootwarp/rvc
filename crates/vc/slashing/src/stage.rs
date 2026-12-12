@@ -186,8 +186,8 @@ pub enum ReservationKind {
 impl ReservationKind {
     fn metric_kind(self) -> &'static str {
         match self {
-            Self::Block { .. } => metrics::tx_hold_kind::BLOCK,
-            Self::Attestation { .. } => metrics::tx_hold_kind::ATTESTATION,
+            Self::Block { .. } => metrics::reconcile_kind::BLOCK,
+            Self::Attestation { .. } => metrics::reconcile_kind::ATTESTATION,
         }
     }
 }
@@ -646,7 +646,7 @@ impl SlashingDb {
     pub fn reconcile_unsigned(&self, reservation: &CommittedReservation) -> ReconcileOutcome {
         let kind = reservation.kind;
         if !reservation.inserted {
-            record_reconcile(kind, metrics::reconcile_outcome::NOT_APPLICABLE);
+            self.record_reconcile(kind, metrics::reconcile_outcome::NOT_APPLICABLE);
             return ReconcileOutcome::NotApplicable;
         }
 
@@ -657,15 +657,15 @@ impl SlashingDb {
 
         match result {
             Ok(true) => {
-                record_reconcile(kind, metrics::reconcile_outcome::DELETED);
+                self.record_reconcile(kind, metrics::reconcile_outcome::DELETED);
                 ReconcileOutcome::Deleted
             }
             Ok(false) => {
-                record_reconcile(kind, metrics::reconcile_outcome::NOT_APPLICABLE);
+                self.record_reconcile(kind, metrics::reconcile_outcome::NOT_APPLICABLE);
                 ReconcileOutcome::NotApplicable
             }
             Err(err) => {
-                record_reconcile(kind, metrics::reconcile_outcome::FAILED);
+                self.record_reconcile(kind, metrics::reconcile_outcome::FAILED);
                 tracing::error!(
                     pubkey = %TruncatedPubkey::new(&reservation.pubkey_hex),
                     ?kind,
@@ -676,6 +676,10 @@ impl SlashingDb {
                 ReconcileOutcome::Failed(err)
             }
         }
+    }
+
+    fn record_reconcile(&self, kind: ReservationKind, outcome: &str) {
+        self.metrics.reconcile.with_label_values(&[kind.metric_kind(), outcome]).inc();
     }
 }
 
@@ -757,10 +761,6 @@ fn snapshot_watermarks(conn: &Connection) -> Result<Vec<(String, String, i64)>, 
         rows.push(row?);
     }
     Ok(rows)
-}
-
-fn record_reconcile(kind: ReservationKind, outcome: &str) {
-    metrics::RVC_SLASHING_RECONCILE_TOTAL.with_label_values(&[kind.metric_kind(), outcome]).inc();
 }
 
 /// `BEGIN IMMEDIATE` then `body`. Any `Err` from `body` is followed by exactly

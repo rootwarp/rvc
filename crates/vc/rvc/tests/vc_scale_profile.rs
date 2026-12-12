@@ -45,7 +45,6 @@ use common::pipeline_fixture::{
     make_beacon_attestation_data, pipeline_fixture, PipelineFixture, PipelineFixtureOpts,
     SLOTS_PER_EPOCH,
 };
-use slashing::metrics::RVC_SLASHING_GROUP_COMMIT_BATCH_SIZE;
 use timing::{due_ms, DeadlineBps, SlotClock};
 
 /// 12 s mainnet slot. [`DeadlineBps::default`] is 3999 ms / 8000 ms.
@@ -379,7 +378,7 @@ async fn run_profile(mode: ClockMode, n: usize, slot_count: usize) -> serde_json
     assert_eq!(attestation_deadline_ms, 3999);
     assert_eq!(aggregate_deadline_ms, 8000);
 
-    let hist = &*RVC_SLASHING_GROUP_COMMIT_BATCH_SIZE;
+    let hist = fixture.slashing_db.metrics().group_commit_batch_size.clone();
     let batches_before = hist.get_sample_count();
     let sum_before = hist.get_sample_sum();
 

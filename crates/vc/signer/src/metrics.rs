@@ -6,8 +6,19 @@ use crypto::SigningError;
 use doppelganger::SigningDuty;
 use eth_types::ForkName;
 use metrics::{define_histogram_vec, define_int_counter_vec, HistogramVec, IntCounterVec};
+use slashing::SlashingMetrics;
 
 pub use metrics::definitions::{slashing_result, tx_hold_kind};
+
+/// Slashing-protection handles on the process-global registry.
+///
+/// A registry accepts the families once, and one process can open more than one
+/// database, thus each production database shares these handles. #1658 removes
+/// this static when the callers get a registry of their own.
+pub static SLASHING_METRICS: LazyLock<SlashingMetrics> = LazyLock::new(|| {
+    SlashingMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the slashing metrics: {e}"))
+});
 
 /// `status` label values for [`RVC_SIGNER_ATTESTATION_SIGNS_TOTAL`].
 pub mod attestation_sign_status {
@@ -172,6 +183,7 @@ pub static RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS: LazyLock<HistogramVec> = La
 });
 
 pub fn init() {
+    LazyLock::force(&SLASHING_METRICS);
     LazyLock::force(&RVC_SIGNER_ATTESTATION_SIGNS_TOTAL);
     LazyLock::force(&RVC_SIGNING_DURATION_SECONDS);
     LazyLock::force(&RVC_SLASHING_PROTECTION_CHECKS_TOTAL);

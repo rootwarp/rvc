@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvc_slashing::metrics::{reconcile_outcome, tx_hold_kind, RVC_SLASHING_RECONCILE_TOTAL};
+use rvc_slashing::metrics::{reconcile_kind, reconcile_outcome};
 use rvc_slashing::{
     AttestationSlashingViolation, BlockSlashingViolation, CommittedReservation, GroupCommitConfig,
     InterchangeAttestation, InterchangeBlock, InterchangeFormat, InterchangeMetadata,
@@ -407,6 +407,12 @@ fn test_reconcile_after_a_minified_import_cannot_reopen_a_closed_slot() {
     );
 }
 
+/// `rvc_slashing_reconcile_total{kind="block",outcome="failed"}` of `db`.
+fn failed_block_reconciles(db: &SlashingDb) -> u64 {
+    let labels = [reconcile_kind::BLOCK, reconcile_outcome::FAILED];
+    db.metrics().reconcile.with_label_values(&labels).get()
+}
+
 /// 48-byte compressed BLS key so `TruncatedPubkey` actually truncates.
 /// A raw-pubkey log regression would fail `!logs_contain(FULL_PUBKEY)`.
 const FULL_PUBKEY: &str = "0x93247f2209abcacf57b75a51dafae777f9dd38bc7053d1af526f220a7489a6d3a2753e5f3e8b1cfe39b56f43611df74a";
@@ -419,10 +425,6 @@ fn test_reconcile_failure_reports_failed_and_retains_the_row() {
     let reservation =
         db.reserve_block(FULL_PUBKEY, 3, Some("0xphantom".into()), GVR).expect("reserve");
     assert!(reservation.inserted);
-
-    let failed_before = RVC_SLASHING_RECONCILE_TOTAL
-        .with_label_values(&[tx_hold_kind::BLOCK, reconcile_outcome::FAILED])
-        .get();
 
     // Consumed by reconcile, not reserve — armed after the INSERT committed.
     db.fail_next_commits(1);
@@ -438,13 +440,7 @@ fn test_reconcile_failure_reports_failed_and_retains_the_row() {
     assert_eq!(remaining.len(), 1, "failed delete must retain the row (C1)");
     assert_eq!(remaining[0].signing_root.as_deref(), Some("0xphantom"));
 
-    let failed_after = RVC_SLASHING_RECONCILE_TOTAL
-        .with_label_values(&[tx_hold_kind::BLOCK, reconcile_outcome::FAILED])
-        .get();
-    assert!(
-        failed_after > failed_before,
-        "rvc_slashing_reconcile_total{{outcome=failed}} must increment: before={failed_before} after={failed_after}"
-    );
+    assert_eq!(failed_block_reconciles(&db), 1, "outcome=failed must count the failed delete");
     assert!(logs_contain("reconcile_unsigned failed"));
     assert!(logs_contain("retaining reserved slashing row"));
     assert!(
@@ -481,10 +477,6 @@ fn test_reconcile_refuses_a_delete_that_matches_two_rows_and_keeps_both() {
         other.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get(0)).expect("count")
     };
     assert_eq!(rows(), 2);
-    let failed_before = RVC_SLASHING_RECONCILE_TOTAL
-        .with_label_values(&[tx_hold_kind::BLOCK, reconcile_outcome::FAILED])
-        .get();
-
     match db.reconcile_unsigned(&reservation) {
         ReconcileOutcome::Failed(SlashingError::ReconcileFailed(msg)) => {
             assert!(msg.contains("affected 2 rows (cap is 1)"), "got: {msg}");
@@ -492,13 +484,7 @@ fn test_reconcile_refuses_a_delete_that_matches_two_rows_and_keeps_both() {
         other => panic!("expected Failed(ReconcileFailed) over the cap, got: {other:?}"),
     }
     assert_eq!(rows(), 2, "a delete over the cap must roll back and keep both rows");
-    assert!(
-        RVC_SLASHING_RECONCILE_TOTAL
-            .with_label_values(&[tx_hold_kind::BLOCK, reconcile_outcome::FAILED])
-            .get()
-            > failed_before,
-        "rvc_slashing_reconcile_total{{kind=block,outcome=failed}} must move"
-    );
+    assert_eq!(failed_block_reconciles(&db), 1, "outcome=failed must count the refused delete");
     db.reserve_block(PUBKEY, 8, Some("0xnext".into()), GVR)
         .expect("the rollback leaves the connection ready for the next write");
 }

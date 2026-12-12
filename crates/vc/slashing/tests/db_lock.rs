@@ -206,7 +206,8 @@ fn test_handles_in_one_process_share_the_lock_until_the_last_drops() {
     let first = SlashingDb::open(&db_path).expect("first handle");
     reserve_one_block(&first);
     let (second, created_fresh) =
-        SlashingDb::open_with_create_info(&db_path).expect("second handle in this process");
+        SlashingDb::open_with_create_info(&db_path, first.metrics().clone())
+            .expect("second handle in this process");
     assert!(!created_fresh);
     assert_eq!(second.get_blocks(PUBKEY).expect("rows").len(), 1);
 

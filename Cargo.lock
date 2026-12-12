@@ -6587,6 +6587,7 @@ dependencies = [
 name = "rvc-slashing"
 version = "0.9.0"
 dependencies = [
+ "common-metrics",
  "hex",
  "libc",
  "parking_lot",
@@ -6594,7 +6595,6 @@ dependencies = [
  "proptest",
  "rusqlite",
  "rvc-eth-types",
- "rvc-metrics",
  "rvc-observability",
  "rvc-slashing",
  "serde",

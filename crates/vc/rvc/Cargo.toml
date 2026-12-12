@@ -86,6 +86,8 @@ serde_json.workspace = true
 secret-provider = { workspace = true, features = ["test-utils"] }
 # test-utils: AlwaysEnabled for orchestrator unit/integration tests (SEC-2a).
 signer = { workspace = true, features = ["test-utils"] }
+# test-utils: `SlashingDb::open` and `SlashingDb::open_in_memory`.
+slashing = { workspace = true, features = ["test-utils"] }
 # test-utils: detection-latch rendezvous hooks (FU-A2a). Not a production feature.
 doppelganger = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

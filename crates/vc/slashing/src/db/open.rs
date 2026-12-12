@@ -10,6 +10,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::file_lock::DbFileLock;
 use super::SlashingDb;
 use crate::error::SlashingError;
+use crate::metrics::SlashingMetrics;
 
 #[cfg(any(test, feature = "test-utils"))]
 thread_local! {
@@ -26,7 +27,7 @@ thread_local! {
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 impl SlashingDb {
-    /// Open a database at the specified path.
+    /// Open a database at the specified path, and report whether a new file was created.
     ///
     /// Creates the file and runs schema migrations if it doesn't exist or is at v1.
     /// Schema v2 migration runs **eagerly** and is idempotent (re-opening a v2 DB is a no-op).
@@ -39,24 +40,24 @@ impl SlashingDb {
     /// A **0-byte** or **non-SQLite-header** file is always rejected as
     /// [`SlashingError::CorruptOrEmpty`] — SQLite would otherwise treat a
     /// truncated file as a brand-new empty DB and `migrate()` would populate
-    /// schema with zero history. Missing paths are still created here (library
-    /// / test convenience); production startup gates fresh create behind an
+    /// schema with zero history. Missing paths are still created here;
+    /// production startup gates fresh create behind an
     /// operator opt-in in `ServiceBuilder::build_slashing_db`.
     ///
     /// # Errors
     /// Returns `SlashingError::MigrationFailed` if the backup or migration fails.
     /// Returns `SlashingError::CorruptOrEmpty` for 0-byte / bad-header files.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, SlashingError> {
-        let (db, _created_fresh) = Self::open_with_create_info(path)?;
-        Ok(db)
-    }
-
-    /// Like [`Self::open`], but reports whether a new file was created.
     ///
+    /// # Result
     /// `created_fresh == true` means the path did not exist and a new empty DB
     /// was initialized (zero history). Callers that care about fail-closed
     /// startup (the VC builder) must gate that path on an explicit opt-in.
-    pub fn open_with_create_info<P: AsRef<Path>>(path: P) -> Result<(Self, bool), SlashingError> {
+    ///
+    /// The database reports on `metrics` only.
+    pub fn open_with_create_info<P: AsRef<Path>>(
+        path: P,
+        metrics: SlashingMetrics,
+    ) -> Result<(Self, bool), SlashingError> {
         let path = path.as_ref();
         // SQLite can read a `file:` name as a URI and open a different file
         // than the one that the lock covers (#1235).
@@ -97,7 +98,7 @@ impl SlashingDb {
         #[cfg(unix)]
         Self::chmod_main_file(&db_file)?;
 
-        let db = Self::from_connection(conn, Some(path.to_path_buf()), Some(file_lock));
+        let db = Self::from_connection(conn, Some(path.to_path_buf()), Some(file_lock), metrics);
 
         // `migrate()` creates tables if they don't exist (v2-native CREATE TABLE).
         // Then `migrate_to_v2` checks if the existing schema is v1 and upgrades.
@@ -284,6 +285,16 @@ impl SlashingDb {
         Ok(())
     }
 
+    /// [`Self::open_with_create_info`] for a test, on a metric registry of its own.
+    ///
+    /// No scrape reaches that registry, so a library build does not have this
+    /// constructor. A test reads the counts of the database with [`Self::metrics`].
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, SlashingError> {
+        Self::open_with_create_info(path, SlashingMetrics::for_test())
+            .map(|(db, _created_fresh)| db)
+    }
+
     /// Open a database with a pre-configured connection.
     ///
     /// # Purpose
@@ -306,7 +317,7 @@ impl SlashingDb {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn open_with_conn_for_testing(conn: Connection) -> Result<Self, SlashingError> {
         Self::configure_pragmas(&conn)?;
-        let db = Self::from_connection(conn, None, None);
+        let db = Self::from_connection(conn, None, None, SlashingMetrics::for_test());
         db.migrate()?;
         {
             let mut conn = db.conn.lock();
@@ -323,12 +334,15 @@ impl SlashingDb {
         Ok(db)
     }
 
-    /// Open an in-memory database for testing.
+    /// Open an in-memory database for testing, on a metric registry of its own.
     ///
     /// Creates the full v4 schema directly (no backup needed — there is no file).
+    /// A library build does not have this constructor, for the reason that
+    /// [`Self::open`] gives.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn open_in_memory() -> Result<Self, SlashingError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self::from_connection(conn, None, None);
+        let db = Self::from_connection(conn, None, None, SlashingMetrics::for_test());
         // Create tables (v2-native layout).
         db.migrate()?;
         // Set schema_version = 2 (CN-keyed indices are created transiently here
@@ -443,6 +457,7 @@ impl SlashingDb {
 mod tests {
     use super::SlashingDb;
     use crate::error::SlashingError;
+    use crate::metrics::SlashingMetrics;
     use eth_types::Root;
     use tempfile::tempdir;
 
@@ -503,11 +518,14 @@ mod tests {
         let dir = tempdir().expect("failed to create temp dir");
         let path = dir.path().join("fresh.db");
 
-        let (_db, created_fresh) = SlashingDb::open_with_create_info(&path).expect("create fresh");
+        let (_db, created_fresh) =
+            SlashingDb::open_with_create_info(&path, SlashingMetrics::for_test())
+                .expect("create fresh");
         assert!(created_fresh);
 
         let (_db2, created_again) =
-            SlashingDb::open_with_create_info(&path).expect("re-open existing");
+            SlashingDb::open_with_create_info(&path, SlashingMetrics::for_test())
+                .expect("re-open existing");
         assert!(!created_again);
     }
 

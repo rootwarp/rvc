@@ -1018,6 +1018,7 @@ where
 mod tests {
     use super::SlashingDb;
     use super::{migrate_to_v3, read_schema_version};
+    use crate::metrics::SlashingMetrics;
     use tempfile::tempdir;
 
     #[test]
@@ -1127,6 +1128,6 @@ mod tests {
     }
 
     fn getashing_open(path: &std::path::Path) -> (SlashingDb, bool) {
-        SlashingDb::open_with_create_info(path).expect("create")
+        SlashingDb::open_with_create_info(path, SlashingMetrics::for_test()).expect("create")
     }
 }

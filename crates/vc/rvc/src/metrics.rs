@@ -279,7 +279,6 @@ pub static RVC_FORK_NEXT_ACTIVATION_EPOCH: LazyLock<IntGaugeVec> = LazyLock::new
 /// Force-register orchestrator families and the other owners rvc composes.
 pub fn init() {
     metrics::definitions::init_metrics();
-    slashing::metrics::init();
     signer::metrics::init();
     LazyLock::force(&DUTY_TRACKER_METRICS);
     bn_manager::metrics::init();

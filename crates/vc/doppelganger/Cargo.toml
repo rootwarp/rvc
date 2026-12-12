@@ -31,7 +31,8 @@ tracing = { workspace = true }
 # Integration tests call `observe_liveness`, which is test-utils only.
 rvc-doppelganger = { path = ".", features = ["test-utils"] }
 crypto = { workspace = true }
-slashing = { workspace = true }
+# test-utils: `SlashingDb::open` and `SlashingDb::open_in_memory`.
+slashing = { workspace = true, features = ["test-utils"] }
 hex = { workspace = true }
 proptest.workspace = true
 tokio = { workspace = true }

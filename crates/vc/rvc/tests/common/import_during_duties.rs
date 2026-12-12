@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 use bn_manager::{MockBeaconNodeClient, MockMethod, VersionedAttestation};
 use keymanager_api::traits::SlashingProtection;
-use slashing::metrics::{RVC_SLASHING_IMPORT_CONN_HOLD_MS, RVC_SLASHING_IMPORT_DEFERRED_MS};
 use slashing::{
     InterchangeAttestation, InterchangeBlock, InterchangeFormat, InterchangeMetadata, SlashingDb,
     ValidatorRecord,
@@ -871,7 +870,6 @@ pub async fn run_import_during_duties(
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|err| format!("installing the import-during-duties subscriber failed: {err}"))?;
-    slashing::metrics::init();
 
     let payload = ten_mb_payload()?;
     let attestation_deadline_ms = due_ms(DeadlineBps::default().attestation, SLOT_DURATION_MS);
@@ -940,10 +938,11 @@ pub async fn run_import_during_duties(
     let db = Arc::clone(&fixture.slashing_db);
     let client = Arc::clone(&fixture.beacon_client);
 
-    let hold_sum_before = RVC_SLASHING_IMPORT_CONN_HOLD_MS.get_sample_sum();
-    let hold_n_before = RVC_SLASHING_IMPORT_CONN_HOLD_MS.get_sample_count();
-    let deferred_sum_before = RVC_SLASHING_IMPORT_DEFERRED_MS.get_sample_sum();
-    let deferred_n_before = RVC_SLASHING_IMPORT_DEFERRED_MS.get_sample_count();
+    let metrics = db.metrics().clone();
+    let hold_sum_before = metrics.import_conn_hold_ms.get_sample_sum();
+    let hold_n_before = metrics.import_conn_hold_ms.get_sample_count();
+    let deferred_sum_before = metrics.import_deferred_ms.get_sample_sum();
+    let deferred_n_before = metrics.import_deferred_ms.get_sample_count();
     let admission_label = admission.label();
     let history_rows = payload.history_rows;
     let gvr = payload.gvr;
@@ -1046,12 +1045,12 @@ pub async fn run_import_during_duties(
     let import_result = import_done.ok_or("orchestrator stopped before the import finished")?;
     import_result.map_err(|err| format!("import_interchange: {err}"))?;
 
-    let conn_hold_ms = RVC_SLASHING_IMPORT_CONN_HOLD_MS.get_sample_sum() - hold_sum_before;
+    let conn_hold_ms = metrics.import_conn_hold_ms.get_sample_sum() - hold_sum_before;
     let conn_hold_samples =
-        RVC_SLASHING_IMPORT_CONN_HOLD_MS.get_sample_count().saturating_sub(hold_n_before);
-    let import_deferred_ms = RVC_SLASHING_IMPORT_DEFERRED_MS.get_sample_sum() - deferred_sum_before;
+        metrics.import_conn_hold_ms.get_sample_count().saturating_sub(hold_n_before);
+    let import_deferred_ms = metrics.import_deferred_ms.get_sample_sum() - deferred_sum_before;
     let import_deferred_samples =
-        RVC_SLASHING_IMPORT_DEFERRED_MS.get_sample_count().saturating_sub(deferred_n_before);
+        metrics.import_deferred_ms.get_sample_count().saturating_sub(deferred_n_before);
     if conn_hold_samples != 1 {
         return Err(format!(
             "expected one rvc_slashing_import_conn_hold_ms sample, got {conn_hold_samples}"

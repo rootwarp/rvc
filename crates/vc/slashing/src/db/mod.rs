@@ -60,6 +60,7 @@ use std::sync::OnceLock;
 use rusqlite::Connection;
 
 use crate::error::SlashingError;
+use crate::metrics::SlashingMetrics;
 use eth_types::{Epoch, Root, Slot};
 
 /// Normalize a pubkey to lowercase with 0x prefix for consistent DB storage/lookup.
@@ -110,6 +111,8 @@ pub(crate) fn to_sql_i64(value: u64, field: &'static str) -> Result<i64, Slashin
 pub struct SlashingDb {
     pub(crate) conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    /// Every metric of this database goes to these handles and nowhere else.
+    pub(crate) metrics: SlashingMetrics,
     pub(crate) strict_semantics: AtomicBool,
     /// Epoch at which FU-33 `None==None` leniency is disabled.
     ///
@@ -171,10 +174,12 @@ impl SlashingDb {
         conn: Connection,
         path: Option<PathBuf>,
         file_lock: Option<file_lock::DbFileLock>,
+        metrics: SlashingMetrics,
     ) -> Self {
         Self {
             conn: Mutex::new(conn),
             path,
+            metrics,
             strict_semantics: AtomicBool::new(false),
             gloas_fork_epoch: AtomicU64::new(u64::MAX),
             gvr_cache: OnceLock::new(),
@@ -191,6 +196,11 @@ impl SlashingDb {
             eval_skip: AtomicU32::new(0),
             _file_lock: file_lock,
         }
+    }
+
+    /// The metric handles that this database reports on.
+    pub fn metrics(&self) -> &SlashingMetrics {
+        &self.metrics
     }
 }
 
