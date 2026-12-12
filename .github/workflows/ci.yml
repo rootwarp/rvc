@@ -781,7 +781,7 @@ jobs:
       - name: Shellcheck
         run: |
           shellcheck scripts/devnet/00-preflight.sh scripts/devnet/01-genesis.sh scripts/devnet/02-keys.sh scripts/devnet/03-chain.sh scripts/devnet/attach-rvc.sh scripts/devnet/down.sh scripts/devnet/report.sh scripts/devnet/run.sh scripts/devnet/signer.sh scripts/devnet/soak.sh scripts/devnet/up.sh scripts/devnet/lib/common.sh
-          shellcheck scripts/coverage-summary.sh scripts/publish-trivy-findings.sh scripts/push-images.sh
+          shellcheck scripts/coverage-summary.sh scripts/docker-rustc-wrapper.sh scripts/publish-trivy-findings.sh scripts/push-images.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
           shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-area-result.sh
           shellcheck scripts/check-kzg-loaders.sh

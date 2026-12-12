@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [rvc, rvc-signer, rvc-keygen]
+        target: [rvc, rvc-signer, rvc-keygen, ethswarm-bn]
         arch: [amd64, arm64]
 
     steps:
@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [rvc, rvc-signer, rvc-keygen]
+        target: [rvc, rvc-signer, rvc-keygen, ethswarm-bn]
         arch: [amd64, arm64]
 
     steps:
@@ -161,6 +161,7 @@ jobs:
             ${{ env.IMAGE_PREFIX }}/rvc
             ${{ env.IMAGE_PREFIX }}/rvc-signer
             ${{ env.IMAGE_PREFIX }}/rvc-keygen
+            ${{ env.IMAGE_PREFIX }}/ethswarm-bn
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

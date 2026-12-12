@@ -7,6 +7,7 @@ with a portable CPU baseline and a position-independent executable.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -20,9 +21,31 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "Dockerfile"
 CARGO_CONFIG = ROOT / ".cargo" / "config.toml"
+CL_NODE_UNITS = ROOT / "crates" / "bn" / "cl-node" / "src" / "units.rs"
+RUSTC_WRAPPER = ROOT / "scripts" / "docker-rustc-wrapper.sh"
 
-# Each runtime stage has the same name as the binary that it ships.
-RUNTIME_STAGES = ("rvc", "rvc-signer", "rvc-keygen")
+# The beacon-node image contains the eight services and their launcher.
+BN_STAGE = "ethswarm-bn"
+BN_BINARIES = (
+    "cl-engine",
+    "cl-verify",
+    "cl-store",
+    "cl-chain",
+    "cl-p2p",
+    "cl-discv5",
+    "cl-sync",
+    "cl-api",
+    "cl-node",
+)
+
+# This map gives the binaries of each runtime stage.
+STAGE_BINARIES = {
+    "rvc": ("rvc",),
+    "rvc-signer": ("rvc-signer",),
+    "rvc-keygen": ("rvc-keygen",),
+    BN_STAGE: BN_BINARIES,
+}
+RUNTIME_STAGES = tuple(STAGE_BINARIES)
 
 # The reviewed runtime base uses Alpine 3.24.4 and the digest of its image index.
 # The index has linux/amd64 and linux/arm64/v8 manifests. If you change this
@@ -85,7 +108,11 @@ def target_rustflags_variable(triple: str) -> str:
 # The builder copies the binaries to this directory. The runtime stages copy them from it.
 DIST_DIR = "/app/dist"
 DIST_MKDIR = f"mkdir -p {DIST_DIR}"
-DIST_COPY = "cp " + " ".join(f'"target/$rust_target/release/{name}"' for name in RUNTIME_STAGES) + f" {DIST_DIR}/"
+DIST_COPY = (
+    "cp "
+    + " ".join(f'"target/$rust_target/release/{name}"' for names in STAGE_BINARIES.values() for name in names)
+    + f" {DIST_DIR}/"
+)
 
 # The runtime images install only these packages. The arm64 binaries also
 # need libgcc_s, because they link musl dynamically.
@@ -94,12 +121,20 @@ RUNTIME_PACKAGES = {
     "aarch64": {"ca-certificates", "libgcc"},
 }
 
-# Each runtime image runs as this non-root user. The uid and the gid are the
-# same as in the earlier images, thus the owner of an existing volume does not change.
-USER_SETUP = (
-    "RUN addgroup -g 10001 rvc && "
-    "adduser -u 10001 -G rvc -s /sbin/nologin -D rvc"
-)
+# Each runtime image runs as a non-root user. This map gives its name, and its uid and gid.
+# The ids of the rvc images are the same as in the earlier images, thus the owner of an
+# existing volume does not change. The beacon node has a different id, thus it cannot read
+# the signing keys in a volume of an rvc image.
+STAGE_USERS = {
+    "rvc": ("rvc", 10001),
+    "rvc-signer": ("rvc", 10001),
+    "rvc-keygen": ("rvc", 10001),
+    BN_STAGE: ("ethswarm", 10002),
+}
+
+# This map gives the ENTRYPOINT of each runtime image.
+STAGE_ENTRYPOINTS = {name: [f"/usr/local/bin/{name}"] for name in RUNTIME_STAGES}
+STAGE_ENTRYPOINTS[BN_STAGE] = ["/usr/local/bin/cl-node", "launch", "--foreground"]
 
 
 @dataclass
@@ -371,28 +406,92 @@ def test_each_cargo_build_uses_the_mapped_target(stages):
                 f"The `{s.name}` stage must set rust_target before the first cargo command: {instruction}"
             )
             builds.extend((s.name, commands[i]) for i in cargo)
-    assert [name for name, _ in builds] == ["cook", "builder", "builder", "builder"], builds
+    assert [name for name, _ in builds] == ["cook"] * 2 + ["builder"] * 4, builds
     for name, command in builds:
         assert TARGET_OPTION in command, f"The cargo command in the `{name}` stage must set {TARGET_OPTION}: {command}"
 
 
-def test_builder_copies_the_three_binaries_to_the_dist_directory(stages):
+def _option_values(command: str, option: str) -> list[str]:
+    words = shlex.split(command)
+    return [value for word, value in zip(words, words[1:]) if word == option]
+
+
+def test_beacon_node_image_ships_each_service_of_cl_node():
+    """`cl-node launch` starts `cl-<short>` for each service in its table."""
+    short = re.search(r"fn short\(self\).*?\n    }\n", CL_NODE_UNITS.read_text(encoding="utf-8"), re.DOTALL)
+    assert short, f"{CL_NODE_UNITS} must define `Service::short`."
+    services = re.findall(r'=> "(\w+)"', short.group(0))
+    assert len(services) == 8, services
+    assert set(BN_BINARIES) == {f"cl-{name}" for name in services} | {"cl-node"}
+
+
+def test_beacon_node_packages_are_cooked_and_built_with_the_same_list(stages):
+    """A different package list selects different features, and the builder compiles the dependencies again."""
+    (cook,) = [c for i in runs(stage(stages, "cook")) for c in shell_commands(i) if "cargo chef cook" in c and " -p " in c]
+    (build,) = [c for c in shell_commands(runs(stage(stages, "builder"))[0]) if "-p cl-node" in c]
+    for command in (cook, build):
+        assert _option_values(command, "-p") == list(BN_BINARIES), command
+        assert "--features" not in command, f"The beacon node is built without extra features: {command}"
+    assert _option_values(build, "--bin") == list(BN_BINARIES), build
+
+
+def test_builder_copies_each_binary_to_the_dist_directory(stages):
     builder = runs(stage(stages, "builder"))
     assert len(builder) == 1, f"The builder must have one RUN instruction: {builder}"
     commands = shell_commands(builder[0])
     last_build = max(i for i, c in enumerate(commands) if c.startswith("cargo build"))
     assert commands[last_build + 1 :] == [DIST_MKDIR, DIST_COPY], (
         f"After the last cargo build, the builder must make {DIST_DIR} and then copy the "
-        f"three binaries into it: {commands[last_build + 1 :]}"
+        f"binaries into it: {commands[last_build + 1 :]}"
     )
 
 
 def test_runtime_stages_copy_the_musl_build_output(stages):
-    for name in RUNTIME_STAGES:
-        copies = [i for i in stage(stages, name).instructions if i.startswith("COPY ")]
-        assert copies == [f"COPY --from=builder {DIST_DIR}/{name} /usr/local/bin/{name}"], (
-            f"The `{name}` stage must copy only its binary from {DIST_DIR}: {copies}"
+    for name, binaries in STAGE_BINARIES.items():
+        copies = [i.split() for i in stage(stages, name).instructions if i.startswith("COPY ")]
+        sources = [f"{DIST_DIR}/{binary}" for binary in binaries]
+        destination = "/usr/local/bin/" if len(binaries) > 1 else f"/usr/local/bin/{name}"
+        assert copies == [["COPY", "--from=builder", *sources, destination]], (
+            f"The `{name}` stage must copy only its binaries from {DIST_DIR}: {copies}"
         )
+
+
+def test_cook_stage_installs_the_build_tools(stages):
+    """protoc compiles the protobuf files. bindgen (mdbx-sys) loads libclang from clang-dev."""
+    (install,) = [i for i in runs(stage(stages, "cook")) if "apk add" in i]
+    assert install.split() == ["RUN", "apk", "add", "--no-cache", "clang-dev", "protoc"]
+
+
+def test_cook_stage_sets_the_rustc_wrapper_before_the_first_cook(stages):
+    instructions = stage(stages, "cook").instructions
+    path = "/usr/local/bin/docker-rustc-wrapper"
+    copy = instructions.index(f"COPY scripts/{RUSTC_WRAPPER.name} {path}")
+    env = instructions.index(f"ENV RUSTC_WRAPPER={path}")
+    cook = next(i for i, text in enumerate(instructions) if "cargo chef cook" in text)
+    assert copy < env < cook
+    assert stage_env(stages, "builder")["RUSTC_WRAPPER"] == path
+    assert os.access(RUSTC_WRAPPER, os.X_OK), f"{RUSTC_WRAPPER} must be executable."
+
+
+@pytest.mark.parametrize(
+    ("args", "added"),
+    [
+        pytest.param(["--crate-name", "build_script_build"], ["-C", "target-feature=-crt-static"], id="host"),
+        pytest.param(["-vV"], ["-C", "target-feature=-crt-static"], id="probe"),
+        pytest.param(["--crate-name", "a b", "--target", "x86_64-unknown-linux-musl"], [], id="target"),
+        pytest.param(["--target=aarch64-unknown-linux-musl"], [], id="target-equals"),
+    ],
+)
+def test_rustc_wrapper_changes_only_the_host_code(tmp_path, args, added):
+    """The image binaries keep the crt-static value of CARGO_TARGET_<TRIPLE>_RUSTFLAGS."""
+    rustc = tmp_path / "rustc"
+    rustc.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 7\n')
+    rustc.chmod(0o755)
+    proc = subprocess.run(
+        ["sh", str(RUSTC_WRAPPER), str(rustc), *args], capture_output=True, text=True, timeout=10, check=False
+    )
+    assert proc.stdout.splitlines() == args + added, proc.stderr
+    assert proc.returncode == 7, "The wrapper must return the exit code of rustc."
 
 
 def test_only_the_chef_stage_sets_rust_flags(stages):
@@ -467,7 +566,22 @@ def test_runtime_stages_install_only_the_required_packages(stages, tmp_path, nam
 def test_runtime_stages_keep_the_non_root_user_and_entrypoint(stages):
     for name in RUNTIME_STAGES:
         instructions = stage(stages, name).instructions
-        assert USER_SETUP in instructions, f"The `{name}` stage must make the user rvc with uid 10001 and gid 10001."
-        assert instructions[-2:] == ["USER rvc", f'ENTRYPOINT ["/usr/local/bin/{name}"]'], (
-            f"The `{name}` stage must end with USER rvc and the {name} ENTRYPOINT."
-        )
+        user, uid = STAGE_USERS[name]
+        setup = f"RUN addgroup -g {uid} {user} && adduser -u {uid} -G {user} -s /sbin/nologin -D {user}"
+        assert setup in instructions, f"The `{name}` stage must make the user {user} with uid and gid {uid}."
+        assert instructions[-2] == f"USER {user}", f"The `{name}` stage must run as {user}: {instructions[-2]}"
+        keyword, _, command = instructions[-1].partition(" ")
+        assert keyword == "ENTRYPOINT", f"The `{name}` stage must end with ENTRYPOINT: {instructions[-1]}"
+        assert json.loads(command) == STAGE_ENTRYPOINTS[name]
+
+
+def test_beacon_node_user_owns_the_state_but_not_the_config(stages):
+    """svc-runtime refuses a config file that the service user can change."""
+    s = stage(stages, BN_STAGE)
+    (setup,) = [i for i in runs(s) if "/etc/ethswarm" in i]
+    config, runtime, state = shell_commands(setup)
+    assert config == "mkdir -p /etc/ethswarm/credentials"
+    assert runtime == "install -d -o ethswarm -g ethswarm -m 0755 /run/ethswarm"
+    assert state.startswith("install -d -o ethswarm -g ethswarm -m 0700 ")
+    (volumes,) = [i for i in s.instructions if i.startswith("VOLUME ")]
+    assert json.loads(volumes[len("VOLUME ") :]) == state.split()[8:]

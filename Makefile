@@ -1,5 +1,5 @@
 .PHONY: build build-release check fmt clippy test test-fast coverage clean \
-       docker-rvc docker-signer docker-keygen docker-all architecture-doc \
+       docker-rvc docker-signer docker-keygen docker-bn docker-all architecture-doc \
        spec-vectors spec-vectors-verify spec-vectors-regen spec-kat \
        test-fork-transition
 
@@ -20,7 +20,10 @@ docker-signer:
 docker-keygen:
 	docker build --target rvc-keygen -t rvc-keygen:latest .
 
-docker-all: docker-rvc docker-signer docker-keygen
+docker-bn:
+	docker build --target ethswarm-bn -t ethswarm-bn:latest .
+
+docker-all: docker-rvc docker-signer docker-keygen docker-bn
 
 # Check and lint
 check:

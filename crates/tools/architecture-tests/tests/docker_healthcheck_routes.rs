@@ -7,6 +7,9 @@
 //! not serve `/healthz`, so the probe got a 404 and the container was always
 //! unhealthy. The probes now run the `health` subcommand of each binary, and
 //! the runtime images do not install `curl`.
+//!
+//! The `ethswarm-bn` image has no `health` subcommand. Its probe runs the
+//! BusyBox `wget` of the Alpine base against the health route of cl-api.
 
 use rvc_architecture_tests::workspace_root;
 
@@ -41,7 +44,13 @@ const PROBES: [Probe; 2] = [
     },
 ];
 
-const RUNTIME_STAGES: [&str; 3] = ["rvc", "rvc-signer", "rvc-keygen"];
+const BN_STAGE: &str = "ethswarm-bn";
+
+const RUNTIME_STAGES: [&str; 4] = ["rvc", "rvc-signer", "rvc-keygen", BN_STAGE];
+
+/// The health route of cl-api on its default address. `syncing_status=200`
+/// replaces the 206 of a node that syncs: BusyBox `wget` fails on a 206.
+const BN_HEALTH_URL: &str = "http://127.0.0.1:5052/eth/v1/node/health?syncing_status=200";
 
 fn read(rel: &str) -> String {
     let path = workspace_root().join(rel);
@@ -191,6 +200,41 @@ fn test_healthchecks_give_a_slow_start_enough_grace() {
             probe.stage
         );
     }
+}
+
+#[test]
+fn test_beacon_node_healthcheck_probes_the_cl_api_health_route() {
+    let stages = dockerfile_stages(&read("Dockerfile"));
+    let (options, argv) = healthcheck(stage(&stages, BN_STAGE), BN_STAGE);
+    assert_eq!(
+        argv,
+        ["wget", "-q", "-Y", "off", "-T", "3", "-O", "/dev/null", BN_HEALTH_URL],
+        "Dockerfile stage `{BN_STAGE}` HEALTHCHECK"
+    );
+    let expected = format!("--start-period={START_PERIOD}");
+    assert!(options.contains(&expected), "{BN_STAGE} needs {expected}: {options:?}");
+
+    let (address, path_and_query) =
+        BN_HEALTH_URL.strip_prefix("http://").and_then(|rest| rest.split_once('/')).expect("URL");
+    let (path, query) = path_and_query.split_once('?').expect("query");
+    assert_eq!(query, "syncing_status=200");
+
+    let routes = read("crates/bn/cl-api/src/routes/node.rs");
+    assert!(
+        routes.contains(&format!(".route(\"/{path}\", get(health))")),
+        "cl-api must serve /{path}"
+    );
+    assert!(routes.contains("key == \"syncing_status\""), "cl-api must read syncing_status");
+
+    let port = address.strip_prefix("127.0.0.1:").expect("loopback address");
+    let default = format!("SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, {port}))");
+    let server = read("crates/bn/cl-api/src/server.rs");
+    let (_, definition) =
+        server.split_once("pub const DEFAULT_HTTP_ADDR: SocketAddr =").expect("DEFAULT_HTTP_ADDR");
+    assert!(
+        definition.trim_start().starts_with(&default),
+        "cl-api must listen on {address} by default"
+    );
 }
 
 #[test]

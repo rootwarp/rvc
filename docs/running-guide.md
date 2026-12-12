@@ -490,7 +490,7 @@ gives the reasons.
 
 ### Container health check
 
-The images do not install `curl`. Each `HEALTHCHECK` runs the `health`
+The images do not install `curl`. Each rvc `HEALTHCHECK` runs the `health`
 subcommand of its binary. The subcommand sends one `GET` and stops after 3 s.
 It exits 0 on a 2xx status and 1 on any other result. It does not follow a
 redirect and it does not use a proxy.
@@ -518,6 +518,9 @@ If you change the metrics address or port, give the same address to `--url`.
 The probe trusts the process that answers on that address inside the
 container's network namespace. In a Kubernetes pod with a sidecar, or with
 `network_mode: host`, another process in the same namespace can own the port.
+
+The `ethswarm-bn` image has a different health check. See
+`crates/bn/cl-node/README.md`, "Container image".
 
 ### Keymanager API (default port 5062, when enabled)
 

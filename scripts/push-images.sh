@@ -3,7 +3,7 @@
 # succeeds. The loops stay out of the workflow run line: check-locked refuses
 # a `$` after `(` and a `*` on a line that can spell cargo.
 
-targets=(rvc rvc-signer rvc-keygen)
+targets=(rvc rvc-signer rvc-keygen ethswarm-bn)
 digest() {
   jq -er '.manifests | if length == 1 then .[0].digest else error("not one image") end' "image-$1/index.json"
 }

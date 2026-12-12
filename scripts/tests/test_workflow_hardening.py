@@ -40,7 +40,7 @@ IMAGE_ARTIFACT = "image-${{ matrix.arch }}-${{ matrix.target }}"
 IMAGE_LAYOUT = "image"
 
 # The Dockerfile targets that a release publishes.
-TARGETS = ["rvc", "rvc-signer", "rvc-keygen"]
+TARGETS = ["rvc", "rvc-signer", "rvc-keygen", "ethswarm-bn"]
 
 # This constant names the only Trivy ignore file. Both Trivy workflows pass it as `trivyignores`.
 IGNORE_FILE = ".trivyignore.yaml"
@@ -1448,6 +1448,7 @@ def test_trivy_uses_line_is_identical_and_gate_holds():
         )
 
     assert scan["jobs"]["scan"]["name"] == "pr-scan (${{ matrix.target }})"
+    assert scan["jobs"]["scan"]["strategy"]["matrix"] == {"target": TARGETS}
     scan_uses = [normalize_uses(step["uses"]) for step in iter_use_steps(scan)]
     assert not any("upload-sarif" in item for item in scan_uses)
     assert not any(item.startswith("docker/login-action") for item in scan_uses)

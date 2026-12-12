@@ -129,6 +129,27 @@ For a container without systemd. Each child gets what its unit asks of systemd:
   is handed over last, through descriptors: nothing of the service's can make root chmod or
   chown through a symlink.
 
+### Container image
+
+The `ethswarm-bn` target of the root `Dockerfile` (`make docker-bn`) holds the eight services and
+cl-node in `/usr/local/bin`. Its entrypoint is `cl-node launch --foreground`, and the container
+command adds the other arguments. `--network` is required, so the image has no default command.
+
+- **User.** `ethswarm`, uid and gid 10002. cl-node is not root, so every service runs as that
+  user: the `[callers]` UIDs and the `[socket] group` in each config are 10002.
+- **Mounts.** `/etc/ethswarm/cl-<svc>.toml`, owned by root and readable by uid 10002 (a service
+  refuses a file it can change); `/etc/ethswarm/credentials/{jwt,nodekey}`, readable by uid 10002.
+- **State.** One volume for each `StateDirectory=` of the units (`/var/lib/ethswarm-chain` and so
+  on), 0700. `/run/ethswarm` is the runtime directory and needs no volume.
+- **Health check.** BusyBox `wget` on cl-api's `/eth/v1/node/health?syncing_status=200` at its
+  default address, 127.0.0.1:5052: healthy while the node syncs, unhealthy before the first chain
+  status. Override `HEALTHCHECK` if `http_listen` has another port.
+- **Stopping.** `docker stop` sends SIGKILL after 10 s by default. cl-node gives each service
+  `--stop-grace` (30 s), so use a longer `docker stop --time`.
+- **Not runnable yet.** cl-engine, cl-store and cl-sync do not serve, and cl-verify needs
+  arguments that `launch` does not pass (see below). Until those are wired, the container exits 1
+  at its first service.
+
 ## Deferred
 
 - #281 (blocked on the service mains): `starts_all_eight` against the real binaries, with the
