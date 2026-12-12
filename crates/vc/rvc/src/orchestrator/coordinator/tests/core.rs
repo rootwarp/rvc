@@ -13,7 +13,7 @@ fn test_duty_orchestrator_run_future_is_send() {
     clock.set_slot(100);
 
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
@@ -109,7 +109,7 @@ async fn test_orchestrator_handle_shutdown() {
     clock.set_slot(100);
 
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
@@ -218,7 +218,7 @@ async fn test_key_gen_notification_clears_duty_cache() {
         .await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
 
@@ -305,7 +305,7 @@ async fn test_key_gen_notification_clears_only_once_until_next_notify() {
         .await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
 
@@ -401,7 +401,7 @@ async fn test_orchestrator_no_duties_for_slot() {
     clock.set_slot(100);
 
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
@@ -441,7 +441,7 @@ async fn test_orchestrator_slot_missed() {
     clock.set_slot(105);
 
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
@@ -578,7 +578,7 @@ async fn test_orchestrator_with_validator_keys() {
     clock.set_slot(100);
 
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let secret_key = SecretKey::generate();
@@ -625,7 +625,7 @@ async fn test_orchestrator_with_validator_keys() {
 async fn test_find_pubkey_exact_match() {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
@@ -668,7 +668,7 @@ async fn test_find_pubkey_exact_match() {
 async fn test_find_pubkey_case_insensitive() {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
@@ -710,7 +710,7 @@ async fn test_find_pubkey_case_insensitive() {
 async fn test_find_pubkey_not_found() {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
@@ -747,7 +747,7 @@ fn orchestrator_with_slot(
 ) -> DutyOrchestrator<MockSlotClock, MockSubmitter, MockBlockBeacon> {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, slot, 32));
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));

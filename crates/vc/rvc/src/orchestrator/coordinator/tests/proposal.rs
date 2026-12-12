@@ -50,7 +50,7 @@ async fn test_orchestrator_skips_duty_during_doppelganger_window() {
     clock.set_slot(64);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["42".to_string()]));
 

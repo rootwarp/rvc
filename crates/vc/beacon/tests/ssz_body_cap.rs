@@ -6,7 +6,8 @@
 /// `MAX_SSZ_BLOCK_BYTES` (16 MiB).
 use std::time::Duration;
 
-use beacon::{BeaconClient, BeaconClientConfig, BeaconError};
+use beacon::{BeaconClient, BeaconClientConfig, BeaconError, BeaconMetrics};
+use common_metrics::Registry;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
@@ -64,7 +65,8 @@ async fn start_ssz_server(body: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
 
 fn client_with_retries_0(endpoint: &str) -> BeaconClient {
     let config = BeaconClientConfig::new(endpoint).with_max_retries(0);
-    BeaconClient::new(config).expect("client creation should succeed")
+    let metrics = BeaconMetrics::register(&Registry::new()).expect("new registry");
+    BeaconClient::new(config, metrics).expect("client creation should succeed")
 }
 
 /// The SSZ path must reject bodies > 16 MiB with `BeaconError` (not OOM).

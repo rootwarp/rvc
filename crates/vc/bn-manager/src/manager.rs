@@ -883,7 +883,7 @@ impl BnManager {
                 .with_timeout(config.timeout)
                 .with_max_retries(0)
                 .with_max_body_bytes(config.max_body_bytes);
-            let client = BeaconClient::new(client_config)?;
+            let client = BeaconClient::new(client_config, crate::metrics::BEACON_METRICS.clone())?;
             clients.push(client);
         }
 
@@ -7128,7 +7128,7 @@ mod tests {
     #[test]
     fn test_beacon_client_as_arc_dyn() {
         let config = beacon::BeaconClientConfig::new("http://localhost:5052");
-        let client = BeaconClient::new(config).unwrap();
+        let client = BeaconClient::for_test(config).unwrap();
         let _dyn_client: Arc<dyn BeaconNodeClient> = Arc::new(client);
     }
 
@@ -10823,6 +10823,49 @@ mod tests {
         }
     }
 
+    /// The scrape serves `metrics::REGISTRY`, so the clients of a pool must
+    /// report there, on the family that the manager writes. Each pool in one
+    /// process shares the one registration.
+    #[tokio::test]
+    async fn pool_clients_report_capability_on_the_served_family() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let root = format!("0x{}", "ab".repeat(32));
+        for _pool in 0..2 {
+            let node = MockServer::start().await;
+            Mock::given(any()).respond_with(ResponseTemplate::new(405)).mount(&node).await;
+            let manager = BnManager::new(BnManagerConfig::new(vec![node.uri()])).expect("manager");
+            let refused = manager.clients[0]
+                .get_aggregate_attestation(100, &root, Some(0), ForkName::Electra)
+                .await;
+            assert!(refused.is_err(), "v2 and v1 both answer 405");
+
+            let families = metrics::REGISTRY.gather();
+            let served: Vec<_> =
+                families.iter().filter(|f| f.name() == "rvc_bn_capability_state").collect();
+            assert_eq!(served.len(), 1, "one family for the manager and its clients");
+            let label = crate::metrics::endpoint_label(&node.uri());
+            let mut states: Vec<(&str, f64)> = served[0]
+                .get_metric()
+                .iter()
+                .filter(|m| m.get_label().iter().any(|l| l.value() == label))
+                .map(|m| {
+                    let capability = m.get_label().iter().find(|l| l.name() == "capability");
+                    (capability.expect("capability label").value(), m.get_gauge().get_value())
+                })
+                .collect();
+            states.sort_by_key(|(capability, _)| *capability);
+            assert_eq!(
+                states,
+                [
+                    ("aggregate_attestation_v2", 0.0),
+                    (bn_capability::FORK_RECOGNISED, 1.0),
+                    (bn_capability::PRODUCE_BLOCK_V4, 1.0),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn test_endpoint_label_carries_no_credentials() {
         let raw = "http://user:s3cretpw@cap-redact.example:5052/eth/v4/validator/blocks?token=abc";
@@ -13660,7 +13703,7 @@ mod tests {
         let node = MockServer::start().await;
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&node).await;
         let client =
-            BeaconClient::new(beacon::BeaconClientConfig::new(node.uri())).expect("client");
+            BeaconClient::for_test(beacon::BeaconClientConfig::new(node.uri())).expect("client");
 
         assert!(matches!(BeaconNodeClient::duty_fence(&client), Err(BeaconError::NoAdmittedNode)));
         assert!(matches!(client.admission_duty_fence(), Err(BeaconError::NoAdmittedNode)));

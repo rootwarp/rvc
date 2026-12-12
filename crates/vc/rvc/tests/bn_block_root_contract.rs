@@ -83,7 +83,7 @@ async fn test_bn_returns_404_for_slot_qualified_id_with_no_block() {
 
     let slot_id = CURRENT_SLOT.to_string();
 
-    let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+    let client = BeaconClient::for_test(BeaconClientConfig::new(server.uri()).with_max_retries(0))
         .expect("BeaconClient");
 
     assert_missing_slot_is_api_404(
@@ -116,7 +116,7 @@ async fn test_bn_returns_404_for_slot_qualified_id_with_no_block() {
         .expect(1)
         .mount(&retry_server)
         .await;
-    let default_client = BeaconClient::new(BeaconClientConfig::new(retry_server.uri()))
+    let default_client = BeaconClient::for_test(BeaconClientConfig::new(retry_server.uri()))
         .expect("default-retry client");
     assert_missing_slot_is_api_404(
         default_client

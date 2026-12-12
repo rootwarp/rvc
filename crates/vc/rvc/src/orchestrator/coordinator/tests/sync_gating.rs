@@ -69,7 +69,7 @@ async fn build_sync_test_orchestrator(
 #[test]
 fn test_sync_enabled_defaults_to_true() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
@@ -108,7 +108,7 @@ fn test_sync_enabled_defaults_to_true() {
 #[test]
 fn test_set_sync_enabled_toggles_flag() {
     let beacon_config = BeaconClientConfig::new("http://localhost:5052");
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));

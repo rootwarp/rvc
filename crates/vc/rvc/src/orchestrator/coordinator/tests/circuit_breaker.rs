@@ -29,7 +29,7 @@ async fn test_non_builder_timeout_does_not_trip_breaker() {
     setup_proposer_duty(&mock_server, epoch, slot, &pubkey_hex, validator_index).await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -116,7 +116,7 @@ async fn test_builder_timeout_trips_breaker() {
     setup_proposer_duty(&mock_server, epoch, slot, &pubkey_hex, validator_index).await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -208,7 +208,7 @@ async fn test_signer_error_does_not_trip_breaker() {
     setup_proposer_duty(&mock_server, epoch, slot, &pubkey_hex, validator_index).await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();

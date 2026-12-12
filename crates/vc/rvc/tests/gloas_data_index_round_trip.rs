@@ -197,7 +197,7 @@ async fn run_round_trip(fork: ForkName, bn_index: &str) -> RoundTrip {
         .await;
 
     let submit_client =
-        BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
+        BeaconClient::for_test(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
             .expect("BeaconClient");
 
     let duty = make_attester_duty(&pubkey_hex, slot);

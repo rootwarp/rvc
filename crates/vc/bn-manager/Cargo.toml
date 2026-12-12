@@ -40,6 +40,8 @@ url = { workspace = true }
 [dev-dependencies]
 # Feature-unify `test-utils` so integration tests see SSE drop notifications.
 rvc-bn-manager = { path = ".", features = ["test-utils"] }
+# test-utils: `BeaconClient::for_test`. The production dependency line above does not enable it.
+beacon = { workspace = true, features = ["test-utils"] }
 eth-types = { workspace = true, features = ["test-fixtures"] }
 rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 hex = { workspace = true }

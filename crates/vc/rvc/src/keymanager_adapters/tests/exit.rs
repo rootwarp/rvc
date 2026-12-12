@@ -73,7 +73,7 @@ fn schedule_with_capella(capella_fork_epoch: u64) -> ForkSchedule {
 fn create_exit_adapter(beacon_url: &str, secret_key: SecretKey) -> VoluntaryExitManagerAdapter {
     let beacon_config = beacon::BeaconClientConfig::new(beacon_url);
     let beacon_client: Arc<dyn bn_manager::BeaconNodeClient> =
-        Arc::new(BeaconClient::new(beacon_config).expect("test beacon client"));
+        Arc::new(BeaconClient::for_test(beacon_config).expect("test beacon client"));
 
     let key_manager = crypto::KeyManager::new();
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
@@ -215,7 +215,7 @@ async fn test_exit_adapter_refuses_a_pending_forward_window_key() {
 
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri());
     let beacon_client: Arc<dyn bn_manager::BeaconNodeClient> =
-        Arc::new(BeaconClient::new(beacon_config).expect("test beacon client"));
+        Arc::new(BeaconClient::for_test(beacon_config).expect("test beacon client"));
 
     let key_manager = crypto::KeyManager::new();
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
@@ -302,7 +302,7 @@ async fn test_exit_adapter_refuses_a_detected_forward_window_key() {
 
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri());
     let beacon_client: Arc<dyn bn_manager::BeaconNodeClient> =
-        Arc::new(BeaconClient::new(beacon_config).expect("test beacon client"));
+        Arc::new(BeaconClient::for_test(beacon_config).expect("test beacon client"));
 
     let key_manager = crypto::KeyManager::new();
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
@@ -386,7 +386,7 @@ fn counting_adapter(
 ) -> (VoluntaryExitManagerAdapter, Arc<AtomicUsize>) {
     let beacon_config = beacon::BeaconClientConfig::new(server.uri());
     let beacon_client: Arc<dyn bn_manager::BeaconNodeClient> =
-        Arc::new(BeaconClient::new(beacon_config).expect("test beacon client"));
+        Arc::new(BeaconClient::for_test(beacon_config).expect("test beacon client"));
     let key_manager = crypto::KeyManager::new();
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     composite.add_local_key(secret_key);

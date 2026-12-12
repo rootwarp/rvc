@@ -2545,10 +2545,10 @@ mod tests {
             .await;
 
         let fast_client =
-            BeaconClient::new(BeaconClientConfig::new(fast.uri()).with_max_retries(0))
+            BeaconClient::for_test(BeaconClientConfig::new(fast.uri()).with_max_retries(0))
                 .expect("fast client");
         let slow_client =
-            BeaconClient::new(BeaconClientConfig::new(slow.uri()).with_max_retries(0))
+            BeaconClient::for_test(BeaconClientConfig::new(slow.uri()).with_max_retries(0))
                 .expect("slow client");
         let delivered = Arc::new(AtomicBool::new(false));
         let delivered_flag = Arc::clone(&delivered);
@@ -3036,7 +3036,7 @@ mod tests {
             .await;
 
         let slow_client =
-            BeaconClient::new(BeaconClientConfig::new(slow.uri()).with_max_retries(0))
+            BeaconClient::for_test(BeaconClientConfig::new(slow.uri()).with_max_retries(0))
                 .expect("slow client");
         let seen = Arc::new(AtomicBool::new(false));
         let seen_flag = Arc::clone(&seen);

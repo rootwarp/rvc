@@ -61,8 +61,8 @@ pub async fn execute(args: SubmitExitArgs) -> anyhow::Result<()> {
     );
 
     let beacon_config = BeaconClientConfig::new(&args.beacon_url);
-    let beacon_client =
-        BeaconClient::new(beacon_config).context("Failed to create beacon client")?;
+    let beacon_client = BeaconClient::new(beacon_config, rvc::metrics::BEACON_METRICS.clone())
+        .context("Failed to create beacon client")?;
 
     beacon_client
         .submit_voluntary_exit(&signed_exit)

@@ -408,7 +408,7 @@ async fn build_http_parts(
     let beacon_config = BeaconClientConfig::new(mock_server.uri())
         .with_timeout(Duration::from_secs(30))
         .with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
     let log: CallLog = Arc::new(ParkingMutex::new(Vec::new()));

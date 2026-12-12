@@ -9,7 +9,7 @@ use metrics::{
     IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 };
 
-pub use bn_manager::metrics::RVC_ATTESTATIONS_TOTAL;
+pub use bn_manager::metrics::{BEACON_METRICS, RVC_ATTESTATIONS_TOTAL};
 pub use metrics::definitions::{
     attestation_status, attestation_trigger_source, orchestrator_result,
     payload_attestation_skip_reason, pre_proposal_cold_fetch, slot_context_parent_fallback,
@@ -329,8 +329,9 @@ mod tests {
     }
 
     /// Each crate that writes to the global registry registers its families in
-    /// this process. A conflict panics in `register_metric`. `beacon` has no
-    /// `init`: it registers its family when a node refuses the v2 aggregate call.
+    /// this process. A conflict panics in `register_metric` or in a static that
+    /// registers handles. `beacon` writes a sample when a node refuses the v2
+    /// aggregate call.
     /// `signer-server` is not here, because it has its own registry.
     #[tokio::test]
     async fn every_crate_registers_its_metrics_in_one_process() {
@@ -342,8 +343,11 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(405))
             .mount(&node)
             .await;
-        let client = beacon::BeaconClient::new(beacon::BeaconClientConfig::new(node.uri()))
-            .expect("beacon client");
+        let client = beacon::BeaconClient::new(
+            beacon::BeaconClientConfig::new(node.uri()),
+            super::BEACON_METRICS.clone(),
+        )
+        .expect("beacon client");
         let root = format!("0x{}", "ab".repeat(32));
         let _ = client
             .get_aggregate_attestation(100, &root, Some(0), eth_types::ForkName::Electra)

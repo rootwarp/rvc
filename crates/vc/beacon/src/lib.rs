@@ -7,6 +7,7 @@ mod block_json;
 mod client;
 mod endpoint_label;
 mod error;
+mod metrics;
 pub mod prepare_check;
 mod shape;
 
@@ -24,6 +25,7 @@ pub use client::{ensure_genesis_validators_root, hex_ids_equal, BeaconClient, Be
 pub use endpoint_label::{endpoint_label, has_valid_node_name, request_base};
 pub use error::{bn_text, transport_error_text, BeaconError, ProduceError, MAX_BN_TEXT};
 pub use http_caps::ResponseCaps;
+pub use metrics::BeaconMetrics;
 pub use prepare_check::{
     check_preparable, CandidateMemo, GloasEnvelope, GloasPrepared, PrepareReject, Prepared,
     PreparedKind,

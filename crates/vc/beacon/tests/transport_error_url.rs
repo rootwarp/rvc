@@ -7,7 +7,8 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beacon::{BeaconClient, BeaconClientConfig, BeaconError};
+use beacon::{BeaconClient, BeaconClientConfig, BeaconError, BeaconMetrics};
+use common_metrics::Registry;
 use eth_types::ForkName;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -78,7 +79,8 @@ fn client(endpoint: String) -> BeaconClient {
     let config = BeaconClientConfig::new(endpoint)
         .with_max_retries(1)
         .with_initial_backoff(Duration::from_millis(1));
-    BeaconClient::new(config).expect("The client must start.")
+    let metrics = BeaconMetrics::register(&Registry::new()).expect("new registry");
+    BeaconClient::new(config, metrics).expect("The client must start.")
 }
 
 /// A refused port, and a node that answers with a redirect loop. The

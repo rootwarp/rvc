@@ -14,16 +14,16 @@ workspace = true
 
 [features]
 default = []
-# Exposes `BeaconClient::hold_admission` for cross-crate tests. Do not enable
-# on production dependency lines.
+# Exposes `BeaconClient::for_test` and `BeaconClient::hold_admission` for
+# cross-crate tests. Do not enable on production dependency lines.
 test-utils = []
 
 [dependencies]
 beacon-api-types = { workspace = true }
 bytes = { workspace = true }
+common-metrics = { workspace = true }
 observability = { workspace = true }
 eth-types = { workspace = true }
-metrics = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -45,7 +45,6 @@ ignored = ["ethereum_serde_utils"]
 # The rvc binary links axum, which turns on `raw_value`; the BN tests parse JSON the same way.
 serde_json = { workspace = true, features = ["raw_value"] }
 crypto = { workspace = true }
-metrics = { workspace = true }
 eth-types = { workspace = true, features = ["test-fixtures"] }
 rvc-spec-vectors = { workspace = true, features = ["test-fixtures"] }
 timing = { workspace = true }

@@ -490,7 +490,7 @@ async fn test_beacon_client_get_genesis_via_trait() {
         .await;
 
     let config = beacon::BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = BeaconClient::for_test(config).unwrap();
     let dyn_client: &dyn BeaconNodeClient = &client;
     let result = dyn_client.get_genesis().await;
     assert!(result.is_ok());
@@ -509,7 +509,7 @@ async fn test_beacon_client_get_block_root_via_trait() {
         .await;
 
     let config = beacon::BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = BeaconClient::for_test(config).unwrap();
     let dyn_client: &dyn BeaconNodeClient = &client;
     let result = dyn_client.get_block_root("head").await;
     assert!(result.is_ok());
@@ -962,7 +962,7 @@ async fn test_single_bn_client_merged_liveness_delegates_to_itself() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = BeaconClient::for_test(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let beacon: Arc<dyn BeaconNodeClient> = Arc::new(client);
     let indices = vec!["1".to_string()];
     let result = beacon.post_validator_liveness_merged(7, &indices).await;
@@ -4210,7 +4210,7 @@ async fn test_get_node_version_via_trait() {
         .await;
 
     let config = beacon::BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = BeaconClient::for_test(config).unwrap();
     let dyn_client: &dyn BeaconNodeClient = &client;
     let version = dyn_client.get_node_version().await.unwrap();
     assert_eq!(version, "Lighthouse/v7.1.0-a1b2c3d/x86_64-linux");

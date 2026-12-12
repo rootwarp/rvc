@@ -411,7 +411,7 @@ async fn ledger_freezes_virtual_time_until_the_client_has_the_answer() {
         })
         .mount(&server)
         .await;
-    let client = BeaconClient::new(
+    let client = BeaconClient::for_test(
         BeaconClientConfig::new(server.uri())
             .with_timeout(Duration::from_secs(1))
             .with_max_retries(0),

@@ -56,7 +56,7 @@ async fn test_maybe_propose_block_bad_proposer_index_drops_duty() {
 
     // Beacon client for duty fetching (backed by wiremock).
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     // Serve proposer duties for the epoch.
@@ -178,7 +178,7 @@ async fn test_block_proposal_skipped_when_validator_disabled() {
         .await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex.clone()]));
@@ -728,7 +728,7 @@ async fn test_successful_proposal_increments_success_outcome() {
             .await;
 
         let beacon_config = BeaconClientConfig::new(mock_server.uri());
-        let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+        let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
         beacon.hold_admission();
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -826,7 +826,7 @@ async fn test_failed_proposal_increments_failed_outcome() {
             .await;
 
         let beacon_config = BeaconClientConfig::new(mock_server.uri());
-        let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+        let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
         beacon.hold_admission();
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
         duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
@@ -1145,7 +1145,7 @@ async fn proposal_rig(limit: u32, steps: Vec<PublishStep>, slots: &[u64]) -> Pro
         .mount(&server)
         .await;
 
-    let beacon = Arc::new(BeaconClient::new(BeaconClientConfig::new(server.uri())).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(BeaconClientConfig::new(server.uri())).unwrap());
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
     duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 

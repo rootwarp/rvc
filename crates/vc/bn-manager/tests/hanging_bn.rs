@@ -182,7 +182,7 @@ impl HangingFleet {
 
     /// Wall time until the delayed BN actually responds.
     async fn probe_hang(&self) -> Duration {
-        let client = BeaconClient::new(
+        let client = BeaconClient::for_test(
             BeaconClientConfig::new(self.servers[0].uri())
                 .with_timeout(self.hang + Duration::from_secs(2)),
         )

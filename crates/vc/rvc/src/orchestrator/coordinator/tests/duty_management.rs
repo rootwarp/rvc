@@ -46,7 +46,7 @@ async fn test_prepare_proposers_sends_preparations() {
     clock.set_slot(96);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["42".to_string()]));
@@ -116,7 +116,7 @@ async fn test_prepare_proposers_no_validators_no_call() {
     clock.set_slot(0);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
@@ -185,7 +185,7 @@ async fn test_prepare_proposers_failure_is_non_fatal() {
     clock.set_slot(96);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["99".to_string()]));
 
@@ -290,7 +290,7 @@ async fn test_submit_committee_subscriptions_sends_subscriptions() {
     clock.set_slot(96);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["10".to_string()]));
@@ -363,7 +363,7 @@ async fn test_submit_committee_subscriptions_no_duties_no_call() {
     clock.set_slot(0);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
 
@@ -435,7 +435,7 @@ async fn test_submit_committee_subscriptions_failure_is_non_fatal() {
         .await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let orchestrator = subscription_orchestrator(beacon).await;
 
@@ -570,7 +570,7 @@ async fn test_check_reorg_at_epoch_boundary_no_change() {
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri())
         .with_timeout(Duration::from_secs(5))
         .with_max_retries(1);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
@@ -649,7 +649,7 @@ async fn test_check_reorg_at_epoch_boundary_uncached_fetches() {
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri())
         .with_timeout(Duration::from_secs(5))
         .with_max_retries(1);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
@@ -730,7 +730,7 @@ async fn test_check_reorg_at_epoch_boundary_uncached_fetches_ptc_when_gloas_acti
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri())
         .with_timeout(Duration::from_secs(5))
         .with_max_retries(1);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
@@ -864,7 +864,7 @@ async fn test_check_reorg_at_epoch_boundary_survives_error() {
     let beacon_config = beacon::BeaconClientConfig::new("http://127.0.0.1:1")
         .with_timeout(Duration::from_millis(100))
         .with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
@@ -903,7 +903,7 @@ async fn test_check_reorg_at_epoch_boundary_survives_error_when_gloas_active() {
     let beacon_config = beacon::BeaconClientConfig::new("http://127.0.0.1:1")
         .with_timeout(Duration::from_millis(100))
         .with_max_retries(0);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
@@ -991,7 +991,7 @@ async fn test_prepare_proposers_index_lookups_are_linear_in_validators() {
     clock.set_slot(96);
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(
         beacon.clone(),

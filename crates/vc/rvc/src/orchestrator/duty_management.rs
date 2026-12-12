@@ -1150,7 +1150,7 @@ mod tests {
             .with_timeout(Duration::from_secs(5))
             .with_max_retries(1);
         let beacon =
-            Arc::new(BeaconClient::new(beacon_config).unwrap()) as Arc<dyn BeaconNodeClient>;
+            Arc::new(BeaconClient::for_test(beacon_config).unwrap()) as Arc<dyn BeaconNodeClient>;
         // Upcast: wide object only.
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
@@ -1263,7 +1263,7 @@ mod tests {
             .with_timeout(Duration::from_secs(5))
             .with_max_retries(0);
         let beacon_client =
-            Arc::new(BeaconClient::new(beacon_config).unwrap()) as Arc<dyn BeaconNodeClient>;
+            Arc::new(BeaconClient::for_test(beacon_config).unwrap()) as Arc<dyn BeaconNodeClient>;
         // Upcast: wide object only.
         let duty_tracker =
             Arc::new(DutyTracker::for_test(beacon_client.clone(), vec!["1".to_string()]));

@@ -774,7 +774,7 @@ async fn build_aggregation_orchestrator_with_signer(
     clock.set_slot(100);
 
     let beacon_config = BeaconClientConfig::new(mock_server_uri);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let secret_key = SecretKey::generate();
@@ -890,7 +890,7 @@ pub(super) async fn setup_proposer_duty(
 #[tokio::test]
 async fn arm_operation_deadline_is_the_time_left_in_the_slot() {
     let beacon = Arc::new(
-        BeaconClient::new(BeaconClientConfig::new("http://127.0.0.1:1".to_string())).unwrap(),
+        BeaconClient::for_test(BeaconClientConfig::new("http://127.0.0.1:1".to_string())).unwrap(),
     );
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));

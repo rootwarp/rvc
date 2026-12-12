@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use beacon::BeaconMetrics;
 use metrics::{
     define_gauge_vec, define_histogram_vec, define_int_counter, define_int_counter_vec,
     define_int_gauge_vec, GaugeVec, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec,
@@ -87,17 +88,22 @@ pub(crate) fn observe_proposer_bn_latency(endpoint: &str, latency: std::time::Du
     RVC_PROPOSER_BN_LATENCY_MS.with_label_values(&[endpoint_label.as_str()]).observe(ms);
 }
 
+/// Beacon-client handles on the process-global registry.
+///
+/// A registry accepts the families once, and one process builds a client for
+/// each beacon node, thus the clients share these handles. #1658 removes this
+/// static when the owner of the manager passes a registry.
+pub static BEACON_METRICS: LazyLock<BeaconMetrics> = LazyLock::new(|| {
+    BeaconMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the beacon-client metrics: {e}"))
+});
+
 /// Per-BN per-capability serving state (1=capable, 0=incapable).
 ///
-/// Labels: endpoint, capability. Owned by issue 6.7; issue 8.3 consumes this
-/// family and must not re-declare it.
-pub static RVC_BN_CAPABILITY_STATE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    define_int_gauge_vec(
-        "rvc_bn_capability_state",
-        "Whether a beacon node can serve a capability (1=capable, 0=incapable)",
-        &["endpoint", "capability"],
-    )
-});
+/// Labels: endpoint, capability. `beacon` declares the family, and this is the
+/// handle of [`BEACON_METRICS`]: the manager and its clients write one family.
+pub static RVC_BN_CAPABILITY_STATE: LazyLock<IntGaugeVec> =
+    LazyLock::new(|| BEACON_METRICS.bn_capability_state().clone());
 
 /// Doppelganger liveness answers whose not-live entries did not count.
 ///
@@ -287,6 +293,7 @@ pub fn init() {
     LazyLock::force(&RVC_ATTESTATIONS_TOTAL);
     LazyLock::force(&RVC_PROPOSER_BN_HEALTH_SCORE);
     LazyLock::force(&RVC_PROPOSER_BN_LATENCY_MS);
+    LazyLock::force(&BEACON_METRICS);
     LazyLock::force(&RVC_BN_CAPABILITY_STATE);
     LazyLock::force(&RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL);
     LazyLock::force(&RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL);

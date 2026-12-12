@@ -5,7 +5,8 @@
 /// headers that real HTTP frameworks would reject.
 use std::time::Duration;
 
-use beacon::{BeaconClient, BeaconClientConfig, BeaconError};
+use beacon::{BeaconClient, BeaconClientConfig, BeaconError, BeaconMetrics};
+use common_metrics::Registry;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
@@ -82,7 +83,8 @@ async fn start_chunked_http_server(body: Vec<u8>) -> (u16, tokio::task::JoinHand
 
 fn client_with_cap(endpoint: &str, cap: usize) -> BeaconClient {
     let config = BeaconClientConfig::new(endpoint).with_max_retries(0).with_max_body_bytes(cap);
-    BeaconClient::new(config).expect("client creation should succeed")
+    let metrics = BeaconMetrics::register(&Registry::new()).expect("new registry");
+    BeaconClient::new(config, metrics).expect("client creation should succeed")
 }
 
 const DEFAULT_CAP: usize = 32 * 1024 * 1024; // 32 MiB

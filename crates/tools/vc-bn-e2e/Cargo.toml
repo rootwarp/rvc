@@ -24,7 +24,8 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-beacon = { workspace = true }
+# test-utils: `BeaconClient::for_test`.
+beacon = { workspace = true, features = ["test-utils"] }
 bn-manager = { workspace = true }
 cl-node = { workspace = true }
 clap = { workspace = true }

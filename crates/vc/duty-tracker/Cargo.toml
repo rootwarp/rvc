@@ -26,7 +26,7 @@ tracing.workspace = true
 # test-utils: shared MockBeaconNodeClient for unit tests (RF6-17).
 bn-manager = { workspace = true, features = ["test-utils"] }
 # beacon + wiremock: deliberate HTTP round-trips in tests/beacon_roundtrip.rs only.
-beacon.workspace = true
+beacon = { workspace = true, features = ["test-utils"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

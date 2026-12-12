@@ -39,7 +39,7 @@ fn spawn_test_deps(
     );
     let beacon_config = beacon::BeaconClientConfig::new("http://127.0.0.1:9");
     let beacon_client: Arc<dyn bn_manager::BeaconNodeClient> =
-        Arc::new(BeaconClient::new(beacon_config).expect("test beacon client"));
+        Arc::new(BeaconClient::for_test(beacon_config).expect("test beacon client"));
     let (key_gen_tx, _rx) = watch::channel(0u64);
     let pubkey_map = create_pubkey_map();
     let validator_store = Arc::new(ValidatorStore::new([0u8; 20], 100));

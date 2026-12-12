@@ -20,7 +20,7 @@ async fn setup_http_beacon() -> (MockServer, Arc<dyn DutiesProvider>) {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_timeout(Duration::from_secs(5))
         .with_max_retries(1);
-    let client = BeaconClient::new(config).unwrap();
+    let client = BeaconClient::for_test(config).unwrap();
     (mock_server, Arc::new(client) as Arc<dyn DutiesProvider>)
 }
 

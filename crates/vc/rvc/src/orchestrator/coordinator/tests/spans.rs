@@ -650,7 +650,7 @@ async fn test_beacon_http_span_created() {
         .await;
 
     let beacon_config = BeaconClientConfig::new(mock_server.uri());
-    let beacon = BeaconClient::new(beacon_config).unwrap();
+    let beacon = BeaconClient::for_test(beacon_config).unwrap();
 
     let captured = Arc::new(Mutex::new(Vec::new()));
     let layer = SpanCapture { names: captured.clone() };

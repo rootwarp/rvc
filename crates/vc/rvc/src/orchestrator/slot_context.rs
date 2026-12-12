@@ -641,7 +641,7 @@ mod tests {
 
         // Real HTTP client (not MockBeaconNodeClient): t=0 queries slot-1.
         let client =
-            BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
+            BeaconClient::for_test(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
                 .unwrap();
         let ctx = SlotContext::capture_parent(&client, slot, epoch).await;
         assert!(
@@ -1377,7 +1377,7 @@ mod tests {
             assert_eq!(ctx.head_root, Some(expected), "flag {flag:?}");
 
             let config = beacon::BeaconClientConfig::new(server.uri()).with_max_retries(0);
-            let client = beacon::BeaconClient::new(config).unwrap();
+            let client = beacon::BeaconClient::for_test(config).unwrap();
             let mut ctx = ctx_with_parent(slot);
             ctx.apply_phase2_head(&client).await;
             assert_eq!(ctx.head_root, Some(expected), "one client, flag {flag:?}");

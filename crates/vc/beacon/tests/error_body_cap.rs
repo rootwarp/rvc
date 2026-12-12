@@ -5,7 +5,8 @@
 /// `read_body_capped_lossy(..., 16 KiB)`.
 use std::time::Duration;
 
-use beacon::{BeaconClient, BeaconClientConfig, BeaconError};
+use beacon::{BeaconClient, BeaconClientConfig, BeaconError, BeaconMetrics};
+use common_metrics::Registry;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
@@ -60,7 +61,8 @@ async fn start_error_server(status: u16, body: Vec<u8>) -> (u16, tokio::task::Jo
 fn client_with_retries_0(endpoint: &str) -> BeaconClient {
     let config =
         BeaconClientConfig::new(endpoint).with_max_retries(0).with_max_body_bytes(32 * 1024 * 1024); // 32 MiB default
-    BeaconClient::new(config).expect("client creation should succeed")
+    let metrics = BeaconMetrics::register(&Registry::new()).expect("new registry");
+    BeaconClient::new(config, metrics).expect("client creation should succeed")
 }
 
 /// A 503 response with a body larger than 16 KiB must NOT buffer the whole body.

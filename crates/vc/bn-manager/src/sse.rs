@@ -2118,7 +2118,7 @@ mod tests {
     }
 
     fn beacon_client(url: &str) -> beacon::BeaconClient {
-        beacon::BeaconClient::new(beacon::BeaconClientConfig::new(url)).unwrap()
+        beacon::BeaconClient::for_test(beacon::BeaconClientConfig::new(url)).unwrap()
     }
 
     /// A stream that breaks with a transport error is a link loss of its

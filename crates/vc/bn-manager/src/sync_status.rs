@@ -676,7 +676,7 @@ mod tests {
     fn make_client(endpoint: &str) -> BeaconClient {
         // max_retries=0 under multi-BN: see BnManager type docs (retries-under-failover).
         let config = BeaconClientConfig::new(endpoint).with_max_retries(0);
-        BeaconClient::new(config).unwrap()
+        BeaconClient::for_test(config).unwrap()
     }
 
     #[tokio::test]

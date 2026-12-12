@@ -610,7 +610,7 @@ impl ServiceBuilder {
             .with_max_retries(3)
             .with_max_body_bytes(self.config.beacon_max_body_bytes);
 
-        let client = BeaconClient::new(beacon_config)?;
+        let client = BeaconClient::new(beacon_config, bn_manager::metrics::BEACON_METRICS.clone())?;
         info!(
             url = %redact_url(&self.config.beacon_url),
             max_body_bytes = self.config.beacon_max_body_bytes,

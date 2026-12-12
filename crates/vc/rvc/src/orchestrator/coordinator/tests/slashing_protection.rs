@@ -21,7 +21,7 @@ async fn build_slashing_integration_orchestrator(
     clock.set_slot(initial_slot);
 
     let beacon_config = BeaconClientConfig::new(mock_server_uri);
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let secret_key = SecretKey::generate();

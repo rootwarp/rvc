@@ -1137,7 +1137,7 @@ mod tests {
     }
 
     fn raw_client(uri: &str) -> beacon::BeaconClient {
-        beacon::BeaconClient::new(beacon::BeaconClientConfig::new(uri).with_max_retries(0))
+        beacon::BeaconClient::for_test(beacon::BeaconClientConfig::new(uri).with_max_retries(0))
             .expect("client")
     }
 

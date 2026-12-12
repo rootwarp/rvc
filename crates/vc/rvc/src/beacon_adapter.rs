@@ -445,7 +445,7 @@ mod tests {
         let _main_generation = main.track_admission();
         let raw_server = MockServer::start().await;
         let raw = Arc::new(
-            beacon::BeaconClient::new(beacon::BeaconClientConfig::new(raw_server.uri()))
+            beacon::BeaconClient::for_test(beacon::BeaconClientConfig::new(raw_server.uri()))
                 .expect("raw client"),
         );
         assert!(

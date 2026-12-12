@@ -78,8 +78,8 @@ graph TD
     VC_BN_E2E["vc-bn-e2e<br/><i>VC against the beacon node</i>"]
 
     BEACON --> BEACON_API_TYPES
+    BEACON --> COMMON_METRICS
     BEACON --> RVC_ETH_TYPES
-    BEACON --> RVC_METRICS
     BEACON --> RVC_OBSERVABILITY
     BEACON --> RVC_TELEMETRY
     CL_API --> BEACON_API_TYPES

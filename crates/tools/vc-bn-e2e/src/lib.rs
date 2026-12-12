@@ -290,7 +290,7 @@ mod tests {
         let up = wait_status(&http, &health, WITHIN).await;
         assert_eq!(up, 503, "health stays 503 until ImportService reports a head");
 
-        let client = BeaconClient::new(BeaconClientConfig::new(node.base())).expect("client");
+        let client = BeaconClient::for_test(BeaconClientConfig::new(node.base())).expect("client");
         let version = client.get_node_version().await.expect("version");
         assert!(version.starts_with("ethswarm/"), "{version}");
         let syncing = client.get_node_syncing().await.expect("syncing");

@@ -1,9 +1,8 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use metrics::{define_int_gauge_vec, IntGaugeVec};
 use reqwest::Client;
 use serde::de::{
     DeserializeOwned, DeserializeSeed, Deserializer, Error as DeError, IgnoredAny, MapAccess,
@@ -26,6 +25,7 @@ use crate::block_json::{
 };
 use crate::error::{api_error, bn_text, body_preview, capped_text, MAX_API_ERROR_TEXT};
 use crate::http_caps::{read_body_capped, read_body_capped_lossy, ResponseCaps};
+use crate::metrics::BeaconMetrics;
 use crate::retry::RetryPolicy;
 use crate::ssz_deser;
 use crate::types::{
@@ -254,11 +254,14 @@ pub struct BeaconClient {
     /// Set only by the test-only [`Self::hold_admission`]. A release build
     /// has no setter, so this stays `None` there.
     admission_generation: Arc<Mutex<Option<Arc<AtomicU64>>>>,
+    metrics: BeaconMetrics,
 }
 
 impl BeaconClient {
     /// Creates a new BeaconClient with the given configuration.
-    pub fn new(config: BeaconClientConfig) -> Result<Self, BeaconError> {
+    ///
+    /// The client reports on `metrics` only.
+    pub fn new(config: BeaconClientConfig, metrics: BeaconMetrics) -> Result<Self, BeaconError> {
         let endpoint = crate::request_base(&config.endpoint);
         if endpoint.is_empty() {
             return Err(BeaconError::InvalidUrl("endpoint URL cannot be empty".to_string()));
@@ -287,7 +290,19 @@ impl BeaconClient {
             node_version_v1_fallback_logged: Arc::new(AtomicBool::new(false)),
             link_losses: Arc::new(AtomicU64::new(0)),
             admission_generation: Arc::new(Mutex::new(None)),
+            metrics,
         })
+    }
+
+    /// [`Self::new`] on a registry of its own, for a test that reads no metric.
+    ///
+    /// No scrape reaches that registry, so a library build does not have this
+    /// constructor.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(config: BeaconClientConfig) -> Result<Self, BeaconError> {
+        let metrics = BeaconMetrics::register(&common_metrics::Registry::new())
+            .expect("a new registry holds no family");
+        Self::new(config, metrics)
     }
 
     /// Count of link losses of this node: each request attempt that failed to
@@ -1598,7 +1613,8 @@ impl BeaconClient {
 
     fn record_aggregate_v2_capability(&self, capable: bool) {
         let endpoint = crate::endpoint_label(self.endpoint());
-        RVC_BN_CAPABILITY_STATE
+        self.metrics
+            .bn_capability_state()
             .with_label_values(&[endpoint.as_str(), CAPABILITY_AGGREGATE_ATTESTATION_V2])
             .set(i64::from(capable));
     }
@@ -2332,18 +2348,8 @@ fn prior_failure_hidden_by_not_found(last_error: &Option<BeaconError>) -> bool {
     }
 }
 
-/// `capability` label on the existing `rvc_bn_capability_state` family.
+/// `capability` label on the `rvc_bn_capability_state` family.
 const CAPABILITY_AGGREGATE_ATTESTATION_V2: &str = "aggregate_attestation_v2";
-
-/// Same family bn-manager owns. `register_metric` returns the existing handle
-/// when that crate registered first, so this is not a second Prometheus family.
-static RVC_BN_CAPABILITY_STATE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    define_int_gauge_vec(
-        "rvc_bn_capability_state",
-        "Whether a beacon node can serve a capability (1=capable, 0=incapable)",
-        &["endpoint", "capability"],
-    )
-});
 
 #[derive(Debug, Deserialize)]
 struct AggregateAttestationV2Response {
@@ -2681,7 +2687,7 @@ mod tests {
     /// A held client follows its generation.
     #[test]
     fn raw_duty_fence_is_closed_until_a_test_holds_admission() {
-        let client = BeaconClient::new(BeaconClientConfig::new("http://127.0.0.1:9")).unwrap();
+        let client = BeaconClient::for_test(BeaconClientConfig::new("http://127.0.0.1:9")).unwrap();
         let fence = client.raw_duty_fence();
         assert!(fence.generation().is_some() && !fence.holds(), "a raw client fence is closed");
         assert!(matches!(client.raw_admitted_fence(), Err(BeaconError::NoAdmittedNode)));
@@ -2702,7 +2708,8 @@ mod tests {
     }
 
     fn one_attempt(endpoint: &str) -> BeaconClient {
-        BeaconClient::new(BeaconClientConfig::new(endpoint).with_max_retries(0)).expect("client")
+        BeaconClient::for_test(BeaconClientConfig::new(endpoint).with_max_retries(0))
+            .expect("client")
     }
 
     #[tokio::test]
@@ -2864,42 +2871,42 @@ mod tests {
     #[test]
     fn test_client_creation_with_valid_url() {
         let config = BeaconClientConfig::new("http://localhost:5052");
-        let client = BeaconClient::new(config).unwrap();
+        let client = BeaconClient::for_test(config).unwrap();
         assert_eq!(client.endpoint(), "http://localhost:5052");
     }
 
     #[test]
     fn test_client_creation_strips_trailing_slash() {
         let config = BeaconClientConfig::new("http://localhost:5052/");
-        let client = BeaconClient::new(config).unwrap();
+        let client = BeaconClient::for_test(config).unwrap();
         assert_eq!(client.endpoint(), "http://localhost:5052");
     }
 
     #[test]
     fn test_client_creation_with_https() {
         let config = BeaconClientConfig::new("https://beacon.example.com");
-        let client = BeaconClient::new(config).unwrap();
+        let client = BeaconClient::for_test(config).unwrap();
         assert_eq!(client.endpoint(), "https://beacon.example.com");
     }
 
     #[test]
     fn test_client_creation_with_empty_url() {
         let config = BeaconClientConfig::new("");
-        let result = BeaconClient::new(config);
+        let result = BeaconClient::for_test(config);
         assert!(matches!(result, Err(BeaconError::InvalidUrl(_))));
     }
 
     #[test]
     fn test_client_creation_with_invalid_scheme() {
         let config = BeaconClientConfig::new("ftp://localhost:5052");
-        let result = BeaconClient::new(config);
+        let result = BeaconClient::for_test(config);
         assert!(matches!(result, Err(BeaconError::InvalidUrl(_))));
     }
 
     #[test]
     fn test_client_creation_without_scheme() {
         let config = BeaconClientConfig::new("localhost:5052");
-        let result = BeaconClient::new(config);
+        let result = BeaconClient::for_test(config);
         assert!(matches!(result, Err(BeaconError::InvalidUrl(_))));
     }
 
@@ -2917,7 +2924,7 @@ mod tests {
     fn test_timeout_accessor() {
         let config =
             BeaconClientConfig::new("http://localhost:5052").with_timeout(Duration::from_secs(60));
-        let client = BeaconClient::new(config).unwrap();
+        let client = BeaconClient::for_test(config).unwrap();
         assert_eq!(client.timeout(), Duration::from_secs(60));
     }
 
@@ -3208,7 +3215,7 @@ mod tests {
         }
 
         let config = BeaconClientConfig::new("http://localhost:5052");
-        let client = BeaconClient::new(config).unwrap();
+        let client = BeaconClient::for_test(config).unwrap();
         let abs = client.resolve_url("/eth/v1/config/spec").unwrap();
         assert_eq!(abs, "http://localhost:5052/eth/v1/config/spec");
     }
@@ -3239,7 +3246,8 @@ mod tests {
     /// the configured beacon origin (`Url::join` absolute-URL takeover).
     #[test]
     fn test_resolve_url_rejects_absolute_url_host_takeover() {
-        let client = BeaconClient::new(BeaconClientConfig::new("http://localhost:5052")).unwrap();
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new("http://localhost:5052")).unwrap();
 
         let evil_paths = [
             "http://evil.com/x",
@@ -3338,8 +3346,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
-            .expect("client");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+                .expect("client");
         client.get_block_header(block_id).await
     }
 
@@ -3505,8 +3514,9 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
-            .expect("client");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+                .expect("client");
         let err = client.get_genesis().await.expect_err("a string is not genesis data");
         let BeaconError::ParseError(message) = err else { panic!("expected parse error: {err:?}") };
         let prefix = "error decoding response body: ";
@@ -3613,8 +3623,9 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
-            .expect("client");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+                .expect("client");
         for _ in 0..2 {
             let err = client
                 .submit_attestation(&VersionedAttestation::Electra(vec![]))
@@ -3666,8 +3677,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
-            .expect("The client must start.");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+                .expect("The client must start.");
         let generation = Arc::new(AtomicU64::new(0));
         let watch = DutyFence::at(0, Arc::clone(&generation));
         let subscriptions = [committee_subscription()];
@@ -3734,7 +3746,7 @@ mod tests {
             let config = BeaconClientConfig::new(server.uri())
                 .with_max_retries(2)
                 .with_initial_backoff(Duration::from_millis(500));
-            let client = BeaconClient::new(config).expect("The client must start.");
+            let client = BeaconClient::for_test(config).expect("The client must start.");
             let generation = Arc::new(AtomicU64::new(0));
             let watch = DutyFence::at(0, Arc::clone(&generation));
             let retry = Arc::new(tokio::sync::Notify::new());
@@ -3775,8 +3787,9 @@ mod tests {
             .respond_with(MoveThen(Arc::clone(&generation), ResponseTemplate::new(503)))
             .mount(&server)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(server.uri()).with_max_retries(0))
-            .expect("The client must start.");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(server.uri()).with_max_retries(0))
+                .expect("The client must start.");
         let watch = DutyFence::at(0, Arc::clone(&generation));
 
         let outcome = client
@@ -3796,8 +3809,9 @@ mod tests {
             .respond_with(MoveThen(Arc::clone(&generation), ResponseTemplate::new(200)))
             .mount(&accepted)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(accepted.uri()).with_max_retries(0))
-            .expect("The client must start.");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(accepted.uri()).with_max_retries(0))
+                .expect("The client must start.");
         let watch = DutyFence::at(1, Arc::clone(&generation));
         let sent = client
             .submit_beacon_committee_subscriptions_fenced(&[committee_subscription()], &watch)
@@ -3832,8 +3846,9 @@ mod tests {
             .respond_with(MoveThen(Arc::clone(&generation), redirect))
             .mount(&node_a)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(node_a.uri()).with_max_retries(0))
-            .expect("The client must start.");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(node_a.uri()).with_max_retries(0))
+                .expect("The client must start.");
         let watch = DutyFence::at(0, Arc::clone(&generation));
         let other_watch = DutyFence::at(0, Arc::new(AtomicU64::new(0)));
         let subscriptions = [committee_subscription()];
@@ -3867,8 +3882,9 @@ mod tests {
             .respond_with(permanent)
             .mount(&node_c)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(node_c.uri()).with_max_retries(0))
-            .expect("The client must start.");
+        let client =
+            BeaconClient::for_test(BeaconClientConfig::new(node_c.uri()).with_max_retries(0))
+                .expect("The client must start.");
         let stopped =
             client.submit_beacon_committee_subscriptions_fenced(&subscriptions, &other_watch).await;
         let to_b = node_b.received_requests().await.expect("Node B must record its requests.");
@@ -3887,7 +3903,7 @@ mod tests {
     /// config (self-check F8, E21).
     #[tokio::test]
     async fn the_subscription_client_differs_from_the_shared_client_only_in_redirects() {
-        let client = BeaconClient::new(BeaconClientConfig::new("http://127.0.0.1:9"))
+        let client = BeaconClient::for_test(BeaconClientConfig::new("http://127.0.0.1:9"))
             .expect("The client must start.");
         let settings = |http: &Client| {
             let shown = format!("{http:?}");
@@ -3960,7 +3976,7 @@ mod tests {
         let fenced = |endpoint: String, watch: DutyFence| async move {
             let retry = BeaconClientConfig::new(endpoint).with_max_retries(1);
             let config = retry.with_initial_backoff(Duration::from_millis(1));
-            let client = BeaconClient::new(config).expect("The client must start.");
+            let client = BeaconClient::for_test(config).expect("The client must start.");
             client.submit_beacon_committee_subscriptions_fenced(payload, &watch).await
         };
 
@@ -4019,8 +4035,8 @@ mod tests {
                 .mount(&long)
                 .await;
         }
-        let shared =
-            BeaconClient::new(BeaconClientConfig::new(long.uri())).expect("The client must start.");
+        let shared = BeaconClient::for_test(BeaconClientConfig::new(long.uri()))
+            .expect("The client must start.");
         for kept in [crate::error::MAX_API_ERROR_TEXT + 3, 0] {
             let sent = shared.submit_beacon_committee_subscriptions(payload).await;
             assert!(
@@ -4056,7 +4072,7 @@ mod tests {
         let layer = ConnectionFields(Arc::clone(&events));
         let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
         let config = BeaconClientConfig::new("http://127.0.0.1:9").with_max_retries(0);
-        let client = BeaconClient::new(config).expect("The client must start.");
+        let client = BeaconClient::for_test(config).expect("The client must start.");
         let (subscriptions, watch) = ([committee_subscription()], DutyFence::open());
         let shared = client.submit_beacon_committee_subscriptions(&subscriptions).await;
         let _ = client.submit_beacon_committee_subscriptions_fenced(&subscriptions, &watch).await;

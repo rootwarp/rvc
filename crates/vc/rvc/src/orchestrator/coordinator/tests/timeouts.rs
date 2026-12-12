@@ -53,7 +53,7 @@ async fn test_duty_fetch_timeout() {
         .await;
 
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1234".to_string()]));
 
@@ -83,7 +83,7 @@ async fn test_sync_message_submit_timeout() {
         .await;
 
     let beacon_config = beacon::BeaconClientConfig::new(mock_server.uri());
-    let beacon = Arc::new(BeaconClient::new(beacon_config).unwrap());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
     beacon.hold_admission();
 
     let messages = vec![beacon::SyncCommitteeMessage {

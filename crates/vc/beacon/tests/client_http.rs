@@ -14,16 +14,18 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use beacon::{
     parse_slot_duration_ms, ssz_deser, AttestationData, BeaconClient, BeaconClientConfig,
-    BeaconCommitteeSubscription, BeaconError, BuilderConfig, BuilderPreferencesEntry, Checkpoint,
-    LegacyAttestation, ProduceBlockV4Body, ProposerPreparation, SignedBuilderRequestAuth,
-    SingleAttestation, SubmitBuilderPreferencesResult, SyncCommitteeSubscription,
-    VersionedAggregateAttestation, VersionedAttestation, VersionedSignedAggregateAndProof,
-    WireBody, BUILDER_PREFERENCES_PATH, HEADER_ETH_BLOB_DATA_INCLUDED, HEADER_ETH_BUILDER_URL,
-    HEADER_ETH_CONSENSUS_BLOCK_VALUE, HEADER_ETH_CONSENSUS_VERSION,
-    HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED, PRODUCE_BLOCK_V4_PATH_PREFIX,
-    PUBLISH_EXECUTION_PAYLOAD_ENVELOPES_PATH, QUERY_BROADCAST_VALIDATION, QUERY_GRAFFITI,
-    QUERY_INCLUDE_PAYLOAD, QUERY_RANDAO_REVEAL, QUERY_SKIP_RANDAO_VERIFICATION,
+    BeaconCommitteeSubscription, BeaconError, BeaconMetrics, BuilderConfig,
+    BuilderPreferencesEntry, Checkpoint, LegacyAttestation, ProduceBlockV4Body,
+    ProposerPreparation, SignedBuilderRequestAuth, SingleAttestation,
+    SubmitBuilderPreferencesResult, SyncCommitteeSubscription, VersionedAggregateAttestation,
+    VersionedAttestation, VersionedSignedAggregateAndProof, WireBody, BUILDER_PREFERENCES_PATH,
+    HEADER_ETH_BLOB_DATA_INCLUDED, HEADER_ETH_BUILDER_URL, HEADER_ETH_CONSENSUS_BLOCK_VALUE,
+    HEADER_ETH_CONSENSUS_VERSION, HEADER_ETH_EXECUTION_PAYLOAD_INCLUDED,
+    PRODUCE_BLOCK_V4_PATH_PREFIX, PUBLISH_EXECUTION_PAYLOAD_ENVELOPES_PATH,
+    QUERY_BROADCAST_VALIDATION, QUERY_GRAFFITI, QUERY_INCLUDE_PAYLOAD, QUERY_RANDAO_REVEAL,
+    QUERY_SKIP_RANDAO_VERIFICATION,
 };
+use common_metrics::Registry;
 use eth_types::{
     BodyForkLayout, ForkName, ForkSchedule, SignedBlindedBeaconBlock, SignedBlindedBeaconBlockJson,
     EXTERNAL_BEACON_BLOCK_HEADER_BODY_ROOT_HEX, EXTERNAL_BEACON_BLOCK_HEADER_PARENT_ROOT_HEX,
@@ -31,6 +33,18 @@ use eth_types::{
     EXTERNAL_BEACON_BLOCK_HEADER_SLOT, EXTERNAL_BEACON_BLOCK_HEADER_STATE_ROOT_HEX,
 };
 use timing::{SlotClock, SystemSlotClock};
+
+/// A client on `registry`, for a test that reads its metrics.
+fn client_on(registry: &Registry, config: BeaconClientConfig) -> BeaconClient {
+    let metrics = BeaconMetrics::register(registry).expect("one client for each registry");
+    BeaconClient::new(config, metrics).expect("client")
+}
+
+/// A client on a registry of its own, for a test that reads no metric.
+fn new_beacon_client(config: BeaconClientConfig) -> Result<BeaconClient, BeaconError> {
+    let metrics = BeaconMetrics::register(&Registry::new()).expect("new registry");
+    BeaconClient::new(config, metrics)
+}
 
 const DENEB_BLINDED_BODY_JSON: &str =
     include_str!("../../eth-types/tests/fixtures/beacon_api/deneb_blinded_block_body.json");
@@ -101,7 +115,7 @@ async fn test_get_fork_encodes_reserved_state_id_on_wire() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let result = client.get_fork("foo/bar").await;
     assert!(result.is_ok(), "get_fork failed: {result:?}");
 }
@@ -146,7 +160,7 @@ async fn test_every_request_carries_trace_headers() {
         .await;
 
     let client_config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(client_config).unwrap();
+    let client = new_beacon_client(client_config).unwrap();
 
     let span = tracing::info_span!("rf4_22_trace_test");
     let _enter = span.enter();
@@ -173,7 +187,7 @@ async fn test_get_request_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: TestData = client.get("/eth/v1/test").await.unwrap();
     assert_eq!(result.value, "success");
@@ -195,7 +209,7 @@ async fn test_post_request_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: TestData = client.post("/eth/v1/test", &request_body).await.unwrap();
     assert_eq!(result.value, "response");
@@ -213,7 +227,7 @@ async fn test_client_error_no_retry() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(3);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: Result<TestData, _> = client.get("/eth/v1/test").await;
 
@@ -240,7 +254,7 @@ async fn test_server_error_triggers_retry() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: Result<TestData, _> = client.get("/eth/v1/test").await;
 
@@ -276,7 +290,7 @@ async fn test_retry_success_after_failures() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: TestData = client.get("/eth/v1/test").await.unwrap();
     assert_eq!(result.value, "recovered");
@@ -294,7 +308,7 @@ async fn test_parse_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: Result<TestData, _> = client.get("/eth/v1/test").await;
 
@@ -316,7 +330,7 @@ async fn test_timeout_error_triggers_retry() {
         .with_timeout(Duration::from_millis(50))
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: Result<TestData, _> = client.get("/eth/v1/test").await;
 
@@ -368,7 +382,7 @@ async fn test_all_request_paths_share_one_retry_loop() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(max_retries)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let get_err: Result<TestData, _> = client.get("/eth/v1/rf4-21/get").await;
     assert!(
@@ -422,7 +436,7 @@ async fn test_400_partial_failure_still_parsed_per_index_and_not_retried() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(3);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let versioned = VersionedAttestation::Electra(vec![]);
     let result = client.submit_attestation(&versioned).await.unwrap();
@@ -463,7 +477,7 @@ async fn test_max_body_bytes_enforced_on_every_path() {
 
     let config =
         BeaconClientConfig::new(mock_server.uri()).with_max_retries(0).with_max_body_bytes(cap);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let get_result: Result<TestData, _> = client.get("/eth/v1/rf4-21/body-cap-get").await;
     assert!(
@@ -517,7 +531,7 @@ async fn test_get_attester_duties_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let validator_indices = vec!["1234".to_string(), "5678".to_string()];
     let result = client.get_attester_duties(100, &validator_indices).await.unwrap();
@@ -553,7 +567,7 @@ async fn test_get_attester_duties_empty_indices() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let validator_indices: Vec<String> = vec![];
     let result = client.get_attester_duties(100, &validator_indices).await.unwrap();
@@ -593,7 +607,7 @@ async fn test_get_attester_duties_with_execution_optimistic() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let validator_indices = vec!["1234".to_string()];
     let result = client.get_attester_duties(200, &validator_indices).await.unwrap();
@@ -613,7 +627,7 @@ async fn test_get_attester_duties_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let validator_indices = vec!["1234".to_string()];
     let result = client.get_attester_duties(999, &validator_indices).await;
@@ -655,7 +669,7 @@ async fn test_get_attester_duties_server_error_with_retry() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let validator_indices: Vec<String> = vec![];
     let result = client.get_attester_duties(100, &validator_indices).await.unwrap();
@@ -714,7 +728,7 @@ async fn test_get_attester_duties_dependent_root_changes() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let validator_indices = vec!["1234".to_string()];
 
@@ -762,7 +776,7 @@ async fn test_get_attestation_data_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(1000, 1).await.unwrap();
 
@@ -806,7 +820,7 @@ async fn test_get_attestation_data_different_committee_index() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(2000, 5).await.unwrap();
 
@@ -826,7 +840,7 @@ async fn test_get_attestation_data_slot_too_early() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(999999999, 0).await;
 
@@ -851,7 +865,7 @@ async fn test_get_attestation_data_slot_in_past() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(1, 0).await;
 
@@ -879,7 +893,7 @@ async fn test_get_attestation_data_not_found() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(500, 0).await;
 
@@ -930,7 +944,7 @@ async fn test_get_attestation_data_server_error_with_retry() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(1000, 0).await.unwrap();
 
@@ -951,7 +965,7 @@ async fn test_get_attestation_data_beacon_syncing() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_attestation_data(1000, 0).await;
 
@@ -977,7 +991,7 @@ async fn test_submit_attestation_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         attester_index: 0,
@@ -1020,7 +1034,7 @@ async fn single_attestation_submission_body_has_quoted_integers() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         committee_index: 3,
@@ -1064,7 +1078,7 @@ async fn test_submit_attestation_invalid_attestation() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         attester_index: 0,
@@ -1102,7 +1116,7 @@ async fn test_submit_attestation_server_error() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         attester_index: 0,
@@ -1141,7 +1155,7 @@ async fn test_submit_attestation_multiple_attestations() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation1 = SingleAttestation {
         attester_index: 0,
@@ -1196,7 +1210,7 @@ fn client_trims_the_url_and_not_the_node_name() {
         ("http://proxy:5052/bn-a#geth/", "http://proxy:5052/bn-a#geth/"),
         ("http://proxy:5052/bn-a//", "http://proxy:5052/bn-a"),
     ] {
-        let client = BeaconClient::new(BeaconClientConfig::new(url)).unwrap();
+        let client = new_beacon_client(BeaconClientConfig::new(url)).unwrap();
         assert_eq!(client.endpoint(), expected);
         assert_eq!(beacon::endpoint_label(client.endpoint()), beacon::endpoint_label(url));
     }
@@ -1215,7 +1229,7 @@ async fn node_name_in_the_url_is_not_a_part_of_the_request() {
         .mount(&server)
         .await;
     let endpoint = format!("{}/bn-a#geth", server.uri());
-    let client = BeaconClient::new(BeaconClientConfig::new(endpoint)).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(endpoint)).unwrap();
     client.get_node_syncing().await.unwrap();
 }
 
@@ -1231,7 +1245,7 @@ async fn error_text_of_a_beacon_node_cannot_forge_a_log_line() {
         .respond_with(ResponseTemplate::new(400).set_body_string(body))
         .mount(&server)
         .await;
-    let client = BeaconClient::new(BeaconClientConfig::new(server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(server.uri())).unwrap();
 
     let buf = LogBuf::default();
     let writer = buf.clone();
@@ -1271,7 +1285,7 @@ async fn test_submit_attestation_partial_failure() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation1 = SingleAttestation {
         attester_index: 0,
@@ -1325,7 +1339,7 @@ async fn test_submit_attestation_400_with_empty_failures() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         attester_index: 0,
@@ -1363,7 +1377,7 @@ async fn test_submit_attestation_empty_array() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let versioned = VersionedAttestation::Electra(vec![]);
     let result = client.submit_attestation(&versioned).await.unwrap();
@@ -1398,7 +1412,7 @@ async fn test_get_config_spec_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_config_spec().await.unwrap();
     assert_eq!(result.data.get("GENESIS_FORK_VERSION").unwrap(), &json!("0x00000000"));
@@ -1446,7 +1460,7 @@ async fn test_get_config_spec_slot_duration_master_keyset() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let spec = client.get_config_spec().await.unwrap();
     assert!(!spec.data.contains_key("SECONDS_PER_SLOT"));
@@ -1484,7 +1498,7 @@ async fn test_get_config_spec_slot_duration_legacy_keyset() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let spec = client.get_config_spec().await.unwrap();
     assert!(!spec.data.contains_key("SLOT_DURATION_MS"));
@@ -1506,7 +1520,7 @@ async fn test_get_config_spec_api_error() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_config_spec().await;
     match result {
@@ -1543,7 +1557,7 @@ async fn test_get_config_spec_rejects_nested_raw_value_token() {
             .mount(&mock_server)
             .await;
         let client =
-            BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
+            new_beacon_client(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
                 .unwrap();
 
         match client.get_config_spec().await {
@@ -1578,7 +1592,7 @@ async fn test_get_genesis_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_genesis().await.unwrap();
     assert_eq!(result.data.genesis_time, "1606824023");
@@ -1603,7 +1617,7 @@ async fn test_get_genesis_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_genesis().await;
     match result {
@@ -1645,7 +1659,7 @@ async fn test_get_genesis_server_error_with_retry() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_genesis().await.unwrap();
     assert_eq!(result.data.genesis_time, "1606824023");
@@ -1673,7 +1687,7 @@ async fn test_get_fork_head_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_fork("head").await.unwrap();
     assert!(!result.execution_optimistic);
@@ -1705,7 +1719,7 @@ async fn test_get_fork_finalized_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_fork("finalized").await.unwrap();
     assert!(!result.execution_optimistic);
@@ -1735,7 +1749,7 @@ async fn test_get_fork_by_slot() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_fork("2375680").await.unwrap();
     assert_eq!(result.data.previous_version, "0x00000000");
@@ -1755,7 +1769,7 @@ async fn test_get_fork_not_found() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_fork("99999999999").await;
     match result {
@@ -1789,7 +1803,7 @@ async fn test_get_fork_execution_optimistic() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_fork("head").await.unwrap();
     assert!(result.execution_optimistic);
@@ -1832,7 +1846,7 @@ async fn test_get_fork_schedule_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let schedule = client.get_fork_schedule().await.unwrap();
     assert_eq!(schedule.genesis_fork_version, [0, 0, 0, 0]);
@@ -1870,7 +1884,7 @@ async fn test_get_fork_schedule_missing_field() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_fork_schedule().await;
     assert!(result.is_err());
@@ -1905,7 +1919,7 @@ async fn test_get_proposer_duties_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result =
         client.get_proposer_duties(10000, &ForkSchedule::unscheduled_gloas()).await.unwrap();
@@ -1934,7 +1948,7 @@ async fn test_get_proposer_duties_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_proposer_duties(999, &ForkSchedule::unscheduled_gloas()).await;
 
@@ -1979,7 +1993,7 @@ async fn test_produce_block_v3_full_block() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(100, "0xrandao", None, None).await.unwrap();
 
@@ -2014,7 +2028,7 @@ async fn produce_block_v3_json_with_a_duplicate_key_is_a_parse_error() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     match client.produce_block_v3(1, "0xrandao", None, None).await {
         Err(BeaconError::ParseError(msg)) => {
             assert!(msg.contains("duplicate JSON key"), "{msg}");
@@ -2049,7 +2063,7 @@ async fn produce_block_v3_full_json_with_a_0x_prefix_is_a_parse_error() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let result = client.produce_block_v3(100, "0xrandao", None, None).await.expect("JSON value");
     match result.parse_full_block() {
         Err(BeaconError::ParseError(msg)) => {
@@ -2087,7 +2101,7 @@ async fn test_produce_block_missing_consensus_version_is_rejected() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(100, "0xrandao", None, None).await;
     match result {
@@ -2131,7 +2145,7 @@ async fn test_produce_block_unknown_consensus_version_is_rejected() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(100, "0xrandao", None, None).await;
     match result {
@@ -2210,7 +2224,7 @@ async fn produce_block_v3_emits_debug_span_with_slot() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let cap = Cap::default();
     let subscriber = tracing_subscriber::registry().with(cap.clone());
@@ -2260,7 +2274,7 @@ async fn test_produce_block_v3_blinded_block() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(200, "0xrandao", None, None).await.unwrap();
 
@@ -2301,7 +2315,7 @@ async fn test_produce_block_v3_with_graffiti_and_boost() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(300, "0xrandao", Some("0xgraf"), Some(50)).await.unwrap();
 
@@ -2321,7 +2335,7 @@ async fn test_produce_block_v3_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(999, "0xrandao", None, None).await;
 
@@ -2355,7 +2369,7 @@ async fn test_produce_block_v3_ssz_response() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(500, "0xrandao", None, None).await.unwrap();
 
@@ -2387,7 +2401,7 @@ async fn test_produce_block_v3_ssz_blinded_response() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(600, "0xrandao", None, None).await.unwrap();
 
@@ -2415,7 +2429,7 @@ async fn test_produce_block_v3_sends_accept_header() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let _ = client.produce_block_v3(700, "0xrandao", None, None).await.unwrap();
 
@@ -2462,7 +2476,7 @@ async fn test_produce_block_v3_json_fallback_with_charset() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(800, "0xrandao", None, None).await.unwrap();
 
@@ -2523,7 +2537,7 @@ async fn test_produce_block_v3_ssz_empty_body_falls_back_to_json() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(900, "0xrandao", None, None).await.unwrap();
 
@@ -2569,7 +2583,7 @@ async fn test_produce_block_v3_ssz_fallback_json_gets_correct_headers() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(950, "0xrandao", None, None).await.unwrap();
 
@@ -2603,7 +2617,7 @@ async fn test_produce_block_v3_valid_ssz_no_fallback() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(960, "0xrandao", None, None).await.unwrap();
 
@@ -2633,7 +2647,7 @@ async fn test_produce_block_v3_ssz_fallback_network_error_propagated() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(970, "0xrandao", None, None).await;
     // The JSON fallback request gets a 500 server error, which propagates
@@ -2707,7 +2721,7 @@ async fn test_produce_block_v4_posts_path_body_and_declared_query_names() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result =
         client.produce_block_v4(slot, "0xrandao", Some("0xgraf"), &builder_config).await.unwrap();
@@ -2775,7 +2789,7 @@ async fn test_produce_block_v4_request_matches_lighthouse_v8_3_route() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let response = client
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
@@ -2808,7 +2822,7 @@ async fn test_produce_block_v4_include_payload_true_without_graffiti() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v4(slot, "0xrandao", None, &builder_config).await.unwrap();
     assert_eq!(result.consensus_version, "gloas");
@@ -2836,7 +2850,7 @@ async fn test_produce_block_v4_400_is_typed_and_not_retried() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await;
     match result {
@@ -2874,7 +2888,7 @@ async fn test_produce_block_v4_ssz_response() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result =
         client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
@@ -2909,7 +2923,7 @@ async fn test_produce_block_v4_ssz_empty_body_is_parse_error_not_retried() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await;
     match result {
@@ -2961,7 +2975,7 @@ async fn test_produce_block_v4_payload_included_true_and_false() {
             .mount(&mock_server)
             .await;
 
-        let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+        let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
         let result = client
             .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
             .await
@@ -2990,7 +3004,7 @@ async fn test_produce_block_v4_missing_payload_included_is_rejected() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let result = client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await;
     match result {
         Err(BeaconError::ParseError(msg)) => {
@@ -3019,7 +3033,7 @@ async fn test_produce_block_v4_unparseable_payload_included_is_rejected() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let result = client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await;
     match result {
         Err(BeaconError::ParseError(msg)) => {
@@ -3049,7 +3063,7 @@ async fn test_produce_block_v4_builder_url_and_consensus_block_value() {
         .expect(1)
         .mount(&mock_present)
         .await;
-    let present = BeaconClient::new(BeaconClientConfig::new(mock_present.uri()))
+    let present = new_beacon_client(BeaconClientConfig::new(mock_present.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3064,7 +3078,7 @@ async fn test_produce_block_v4_builder_url_and_consensus_block_value() {
         .expect(1)
         .mount(&mock_absent)
         .await;
-    let absent = BeaconClient::new(BeaconClientConfig::new(mock_absent.uri()))
+    let absent = new_beacon_client(BeaconClientConfig::new(mock_absent.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3095,7 +3109,7 @@ async fn test_produce_block_v4_ssz_payload_included_and_optional_headers() {
         .mount(&mock_server)
         .await;
 
-    let result = BeaconClient::new(BeaconClientConfig::new(mock_server.uri()))
+    let result = new_beacon_client(BeaconClientConfig::new(mock_server.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3123,7 +3137,7 @@ async fn test_produce_block_v4_ssz_missing_payload_included_is_rejected() {
         .mount(&mock_server)
         .await;
 
-    let result = BeaconClient::new(BeaconClientConfig::new(mock_server.uri()))
+    let result = new_beacon_client(BeaconClientConfig::new(mock_server.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await;
@@ -3203,7 +3217,7 @@ async fn test_produce_block_v4_json_decodes_beacon_block_and_block_contents() {
         .expect(1)
         .mount(&mock_block)
         .await;
-    let block_resp = BeaconClient::new(BeaconClientConfig::new(mock_block.uri()))
+    let block_resp = new_beacon_client(BeaconClientConfig::new(mock_block.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3225,7 +3239,7 @@ async fn test_produce_block_v4_json_decodes_beacon_block_and_block_contents() {
         .expect(1)
         .mount(&mock_contents)
         .await;
-    let contents_resp = BeaconClient::new(BeaconClientConfig::new(mock_contents.uri()))
+    let contents_resp = new_beacon_client(BeaconClientConfig::new(mock_contents.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3250,7 +3264,7 @@ async fn test_produce_block_v4_json_payload_included_mismatch_is_typed_error() {
         .expect(1)
         .mount(&mock_server)
         .await;
-    let resp = BeaconClient::new(BeaconClientConfig::new(mock_server.uri()))
+    let resp = new_beacon_client(BeaconClientConfig::new(mock_server.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3285,7 +3299,7 @@ async fn test_produce_block_v4_ssz_decodes_beacon_block_and_block_contents() {
         .expect(1)
         .mount(&mock_contents)
         .await;
-    let contents_resp = BeaconClient::new(BeaconClientConfig::new(mock_contents.uri()))
+    let contents_resp = new_beacon_client(BeaconClientConfig::new(mock_contents.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3313,7 +3327,7 @@ async fn test_produce_block_v4_ssz_decodes_beacon_block_and_block_contents() {
         .expect(1)
         .mount(&mock_block)
         .await;
-    let block_resp = BeaconClient::new(BeaconClientConfig::new(mock_block.uri()))
+    let block_resp = new_beacon_client(BeaconClientConfig::new(mock_block.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3344,7 +3358,7 @@ async fn test_produce_block_v4_ssz_payload_included_mismatch_is_typed_error() {
         .expect(1)
         .mount(&mock_server)
         .await;
-    let resp = BeaconClient::new(BeaconClientConfig::new(mock_server.uri()))
+    let resp = new_beacon_client(BeaconClientConfig::new(mock_server.uri()))
         .unwrap()
         .produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default())
         .await
@@ -3386,7 +3400,7 @@ async fn test_publish_execution_payload_envelope_sends_blob_data_included() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let produced =
         client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
     let ProduceBlockV4Body::BlockContents(contents) = produced.decode_v4_body().unwrap() else {
@@ -3452,7 +3466,7 @@ async fn test_publish_execution_payload_envelope_200_and_202() {
         .expect(1)
         .mount(&mock_200)
         .await;
-    BeaconClient::new(BeaconClientConfig::new(mock_200.uri()))
+    new_beacon_client(BeaconClientConfig::new(mock_200.uri()))
         .unwrap()
         .publish_execution_payload_envelope(&envelope, &blobs, &proofs, "gloas", None)
         .await
@@ -3465,7 +3479,7 @@ async fn test_publish_execution_payload_envelope_200_and_202() {
         .expect(1)
         .mount(&mock_202)
         .await;
-    BeaconClient::new(BeaconClientConfig::new(mock_202.uri()))
+    new_beacon_client(BeaconClientConfig::new(mock_202.uri()))
         .unwrap()
         .publish_execution_payload_envelope(&envelope, &blobs, &proofs, "gloas", None)
         .await
@@ -3489,7 +3503,7 @@ async fn test_publish_execution_payload_envelope_400_and_503_typed() {
         .expect(1)
         .mount(&mock_400)
         .await;
-    let client_400 = BeaconClient::new(
+    let client_400 = new_beacon_client(
         BeaconClientConfig::new(mock_400.uri())
             .with_max_retries(3)
             .with_initial_backoff(Duration::from_millis(1)),
@@ -3516,7 +3530,7 @@ async fn test_publish_execution_payload_envelope_400_and_503_typed() {
         .await;
     // Default BeaconClient retries 5xx (same as publish_block_ssz). Production
     // BnManager uses max_retries=0, so 503 is typed and not retried there.
-    let client_503 = BeaconClient::new(
+    let client_503 = new_beacon_client(
         BeaconClientConfig::new(mock_503.uri())
             .with_max_retries(0)
             .with_initial_backoff(Duration::from_millis(1)),
@@ -3555,7 +3569,7 @@ async fn publish_block_posts_the_object_body_that_was_signed() {
             .expect(1)
             .mount(&mock_server)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+        let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
         let signed = eth_types::SignedBeaconBlock { message, signature: vec![0xaa; 96] };
 
         client.publish_block(&signed, version, None).await.unwrap();
@@ -3615,7 +3629,7 @@ async fn publish_block_contents_posts_the_three_field_container() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     client.publish_block_contents(&contents, "electra", Some(builder)).await.unwrap();
 
     let requests = mock_server.received_requests().await.unwrap();
@@ -3654,7 +3668,7 @@ async fn test_publish_block_echoes_builder_url_from_produce_response() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let produced =
         client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
     assert_eq!(produced.builder_url.as_deref(), Some(builder));
@@ -3687,7 +3701,7 @@ async fn test_publish_block_omits_builder_url_header_when_produce_omitted_it() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let produced =
         client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
     assert_eq!(produced.builder_url, None);
@@ -3716,7 +3730,7 @@ async fn test_publish_block_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let signed_block = signed_deneb_block();
     let result = client.publish_block(&signed_block, "deneb", None).await;
@@ -3755,7 +3769,7 @@ async fn test_publish_blinded_block() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     client.publish_blinded_block(&signed, "deneb").await.unwrap();
 }
@@ -3772,7 +3786,7 @@ async fn test_publish_blinded_block_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let signed_block = SignedBlindedBeaconBlock {
         message: eth_types::external_vector_deneb_blinded_block(),
@@ -3813,7 +3827,7 @@ async fn test_get_proposer_duties_with_dependent_root() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result =
         client.get_proposer_duties(2000, &ForkSchedule::unscheduled_gloas()).await.unwrap();
@@ -3844,7 +3858,7 @@ async fn test_get_proposer_duties_v1_at_fulu_epoch() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let result = client.get_proposer_duties(550_000, &fulu_gloas_schedule()).await.unwrap();
     assert_eq!(result.dependent_root, "0xabc123");
     assert_eq!(result.data[0].validator_index, "100");
@@ -3870,7 +3884,7 @@ async fn test_get_proposer_duties_v2_at_gloas_epoch() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let result = client.get_proposer_duties(600_000, &fulu_gloas_schedule()).await.unwrap();
     assert_eq!(result.dependent_root, "0xabc123");
     assert!(result.execution_optimistic);
@@ -3898,7 +3912,7 @@ async fn test_get_proposer_duties_v2_404_is_error_not_downgrade() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let result = client.get_proposer_duties(600_000, &fulu_gloas_schedule()).await;
     match result {
         Err(BeaconError::ApiError { status, .. }) => assert_eq!(status, 404),
@@ -3928,7 +3942,7 @@ async fn test_publish_block_server_error_with_retry() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let signed_block = signed_deneb_block();
     client.publish_block(&signed_block, "deneb", None).await.unwrap();
@@ -3958,7 +3972,7 @@ async fn test_post_sync_committee_duties_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let indices = vec!["1234".to_string()];
     let result = client.post_sync_committee_duties(100, &indices).await.unwrap();
@@ -3981,7 +3995,7 @@ async fn test_post_sync_committee_duties_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let indices = vec!["1234".to_string()];
     let result = client.post_sync_committee_duties(999, &indices).await;
@@ -4007,7 +4021,7 @@ async fn test_submit_sync_committee_messages_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let messages = vec![eth_types::SyncCommitteeMessage {
         slot: 100,
@@ -4032,7 +4046,7 @@ async fn test_submit_sync_committee_messages_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let messages = vec![eth_types::SyncCommitteeMessage {
         slot: 100,
@@ -4078,7 +4092,7 @@ async fn test_get_sync_committee_contribution_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_sync_committee_contribution(100, 2, "0xbeefbeef").await.unwrap();
 
@@ -4098,7 +4112,7 @@ async fn test_get_sync_committee_contribution_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_sync_committee_contribution(100, 2, "0xbeefbeef").await;
 
@@ -4123,7 +4137,7 @@ async fn test_submit_contribution_and_proofs_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs = vec![eth_types::SignedContributionAndProof {
         message: eth_types::ContributionAndProof {
@@ -4156,7 +4170,7 @@ async fn test_submit_contribution_and_proofs_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs = vec![eth_types::SignedContributionAndProof {
         message: eth_types::ContributionAndProof {
@@ -4229,7 +4243,7 @@ async fn test_get_aggregate_attestation_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client
         .get_aggregate_attestation(100, &att_data_root, None, ForkName::Phase0)
@@ -4261,7 +4275,7 @@ async fn test_get_aggregate_attestation_not_found() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result =
         client.get_aggregate_attestation(100, &att_data_root, None, ForkName::Phase0).await;
@@ -4287,7 +4301,7 @@ async fn test_submit_aggregate_and_proofs_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs =
         VersionedSignedAggregateAndProof::PreElectra(vec![eth_types::SignedAggregateAndProof {
@@ -4325,7 +4339,7 @@ async fn test_submit_aggregate_and_proofs_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs =
         VersionedSignedAggregateAndProof::PreElectra(vec![eth_types::SignedAggregateAndProof {
@@ -4371,7 +4385,7 @@ async fn test_submit_attestation_pre_electra_body() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let legacy = LegacyAttestation {
         aggregation_bits: "0xff03".to_string(),
@@ -4435,7 +4449,7 @@ async fn test_get_aggregate_attestation_with_committee_index() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), ForkName::Electra)
@@ -4461,7 +4475,7 @@ async fn test_submit_aggregate_and_proofs_electra() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs = VersionedSignedAggregateAndProof::Electra(vec![
         eth_types::SignedElectraAggregateAndProof {
@@ -4513,7 +4527,7 @@ async fn test_prepare_beacon_proposer_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.prepare_beacon_proposer(&preparations).await;
     assert!(result.is_ok());
@@ -4531,7 +4545,7 @@ async fn test_prepare_beacon_proposer_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let preparations = vec![ProposerPreparation {
         validator_index: "1234".to_string(),
@@ -4594,7 +4608,7 @@ async fn test_submit_beacon_committee_subscriptions_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.submit_beacon_committee_subscriptions(&subscriptions).await;
     assert!(result.is_ok());
@@ -4612,7 +4626,7 @@ async fn test_submit_beacon_committee_subscriptions_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let subscriptions = vec![BeaconCommitteeSubscription {
         validator_index: "1234".to_string(),
@@ -4660,7 +4674,7 @@ async fn test_submit_sync_committee_subscriptions_path_and_body() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.submit_sync_committee_subscriptions(&[sync_committee_subscription()]).await;
     assert!(matches!(result, Ok(())), "{result:?}");
@@ -4678,7 +4692,7 @@ async fn test_submit_sync_committee_subscriptions_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.submit_sync_committee_subscriptions(&[sync_committee_subscription()]).await;
     match result {
@@ -4714,7 +4728,7 @@ async fn test_post_validator_liveness_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let indices = vec!["1234".to_string(), "5678".to_string()];
     let result = client.post_validator_liveness(100, &indices).await.unwrap();
@@ -4750,7 +4764,7 @@ async fn test_post_validator_liveness_lighthouse_compat() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let indices = vec!["1234".to_string()];
     let result = client.post_validator_liveness(100, &indices).await.unwrap();
@@ -4777,7 +4791,7 @@ async fn test_post_validator_liveness_empty_indices() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let indices: Vec<String> = vec![];
     let result = client.post_validator_liveness(100, &indices).await.unwrap();
@@ -4797,7 +4811,7 @@ async fn test_post_validator_liveness_api_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let indices = vec!["1234".to_string()];
     let result = client.post_validator_liveness(999, &indices).await;
@@ -4825,7 +4839,7 @@ async fn test_submit_voluntary_exit_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let signed_exit = eth_types::SignedVoluntaryExit {
         message: eth_types::VoluntaryExit { epoch: 100, validator_index: 42 },
@@ -4848,7 +4862,7 @@ async fn test_submit_voluntary_exit_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let signed_exit = eth_types::SignedVoluntaryExit {
         message: eth_types::VoluntaryExit { epoch: 100, validator_index: 42 },
@@ -4882,7 +4896,7 @@ async fn test_get_node_syncing_synced() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_node_syncing().await.unwrap();
     assert_eq!(result.data.head_slot.get(), 1000);
@@ -4906,7 +4920,7 @@ async fn test_get_node_syncing_still_syncing() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_node_syncing().await.unwrap();
     assert_eq!(result.data.head_slot.get(), 500);
@@ -4926,7 +4940,7 @@ async fn test_get_node_syncing_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_node_syncing().await;
     assert!(result.is_err());
@@ -4974,7 +4988,7 @@ async fn test_get_node_version_v2() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let version = client.get_node_version().await.unwrap();
     assert_eq!(version, "Lighthouse/v8.0.1");
 }
@@ -4991,7 +5005,7 @@ async fn test_get_node_version_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let version = client.get_node_version().await.unwrap();
     assert_eq!(version, "Lighthouse/v8.0.1");
 }
@@ -5020,7 +5034,7 @@ async fn test_get_node_version_falls_back_to_v1_on_404() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let first = client.get_node_version().await.unwrap();
     let second = client.get_node_version().await.unwrap();
     assert_eq!(first, "Lighthouse/v7.1.0-a1b2c3d/x86_64-linux");
@@ -5057,7 +5071,7 @@ async fn test_get_node_version_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
     let result = client.get_node_version().await;
     assert!(result.is_err());
 }
@@ -5091,7 +5105,7 @@ async fn test_builder_register_validators_success() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.register_validators(&registrations).await;
     assert!(result.is_ok());
@@ -5116,7 +5130,7 @@ async fn test_builder_register_validators_multiple() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.register_validators(&registrations).await;
     assert!(result.is_ok());
@@ -5134,7 +5148,7 @@ async fn test_builder_register_validators_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let registrations = vec![sample_signed_registration()];
     let result = client.register_validators(&registrations).await;
@@ -5162,7 +5176,7 @@ async fn test_parse_error_includes_body_preview() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: Result<TestData, _> = client.get("/eth/v1/test").await;
 
@@ -5194,7 +5208,7 @@ async fn test_parse_error_truncates_large_body() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result: Result<TestData, _> = client.get("/eth/v1/test").await;
 
@@ -5244,7 +5258,7 @@ async fn test_get_aggregate_attestation_pre_electra() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result =
         client.get_aggregate_attestation(100, &att_data_root, None, ForkName::Deneb).await.unwrap();
@@ -5303,7 +5317,7 @@ async fn test_get_aggregate_attestation_electra() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), ForkName::Electra)
@@ -5334,7 +5348,7 @@ async fn test_submit_aggregate_and_proofs_electra_has_version_header() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs = VersionedSignedAggregateAndProof::Electra(vec![
         eth_types::SignedElectraAggregateAndProof {
@@ -5375,7 +5389,7 @@ async fn test_submit_aggregate_and_proofs_fulu_has_version_header() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs =
         VersionedSignedAggregateAndProof::Fulu(vec![eth_types::SignedElectraAggregateAndProof {
@@ -5415,7 +5429,7 @@ async fn test_submit_attestation_fulu_has_version_header() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         attester_index: 0,
@@ -5456,7 +5470,7 @@ async fn test_submit_attestation_gloas_has_version_header() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let attestation = SingleAttestation {
         attester_index: 0,
@@ -5497,7 +5511,7 @@ async fn test_submit_aggregate_and_proofs_gloas_has_version_header() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let proofs =
         VersionedSignedAggregateAndProof::Gloas(vec![eth_types::SignedElectraAggregateAndProof {
@@ -5551,7 +5565,7 @@ async fn test_produce_block_v3_encodes_graffiti_special_chars() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(100, "0xrandao", Some("hello&world=bad"), None).await;
     assert!(result.is_ok());
@@ -5581,7 +5595,7 @@ async fn test_produce_block_v3_encodes_graffiti_spaces_and_unicode() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(101, "0xrandao", Some("hello world 🚀"), None).await;
     assert!(result.is_ok());
@@ -5610,7 +5624,7 @@ async fn test_produce_block_v3_no_graffiti_no_param() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.produce_block_v3(102, "0xrandao", None, None).await;
     assert!(result.is_ok());
@@ -5640,7 +5654,7 @@ async fn test_publish_block_ssz_retries_on_503() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let ssz_bytes = vec![0x01, 0x02, 0x03];
     let result = client.publish_block_ssz(&ssz_bytes, "deneb", false, None).await;
@@ -5661,7 +5675,7 @@ async fn test_publish_block_ssz_fails_on_400_no_retry() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let ssz_bytes = vec![0x01, 0x02, 0x03];
     let result = client.publish_block_ssz(&ssz_bytes, "deneb", false, None).await;
@@ -5689,7 +5703,7 @@ async fn test_publish_block_ssz_exhausts_retries() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let ssz_bytes = vec![0x01, 0x02, 0x03];
     let result = client.publish_block_ssz(&ssz_bytes, "deneb", false, None).await;
@@ -5724,7 +5738,7 @@ async fn test_publish_block_ssz_echoes_builder_url_from_produce_response() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let produced =
         client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
     assert_eq!(produced.builder_url.as_deref(), Some(builder));
@@ -5760,7 +5774,7 @@ async fn test_publish_block_ssz_omits_builder_url_header_when_produce_omitted_it
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     let produced =
         client.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
     assert_eq!(produced.builder_url, None);
@@ -5804,7 +5818,7 @@ async fn test_429_retried_with_retry_after_header() {
     let config = BeaconClientConfig::new(server.uri())
         .with_max_retries(2)
         .with_initial_backoff(Duration::from_millis(10));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_genesis().await;
     assert!(result.is_ok(), "Should succeed after 429 retry: {:?}", result);
@@ -5823,7 +5837,7 @@ async fn test_429_exhausts_retries() {
     let config = BeaconClientConfig::new(server.uri())
         .with_max_retries(1)
         .with_initial_backoff(Duration::from_millis(10));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_genesis().await;
     assert!(result.is_err());
@@ -5847,7 +5861,7 @@ async fn test_429_max_retries_zero_does_not_sleep_retry_after() {
     let config = BeaconClientConfig::new(server.uri())
         .with_max_retries(0)
         .with_initial_backoff(Duration::from_millis(10));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let start = tokio::time::Instant::now();
     let result = client.get_genesis().await;
@@ -5882,7 +5896,7 @@ async fn test_429_post_retried() {
     let config = BeaconClientConfig::new(server.uri())
         .with_max_retries(2)
         .with_initial_backoff(Duration::from_millis(10));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let preparations = vec![ProposerPreparation {
         validator_index: "1".to_string(),
@@ -5915,7 +5929,7 @@ async fn test_429_with_retry_after_header_respected() {
     let config = BeaconClientConfig::new(server.uri())
         .with_max_retries(2)
         .with_initial_backoff(Duration::from_millis(10));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let start = tokio::time::Instant::now();
     let result = client.get_genesis().await;
@@ -5958,7 +5972,7 @@ async fn test_get_validators_small_set_uses_get() {
         .await;
 
     let config = BeaconClientConfig::new(server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let pubkeys: Vec<String> = (0..3).map(|i| format!("0x{:096x}", i)).collect();
     let result = client.get_validators(&pubkeys).await;
@@ -5981,7 +5995,7 @@ async fn test_credentialed_endpoint_redacted_in_logs() {
     // Embed basic-auth credentials in the configured endpoint URL.
     let credentialed = server.uri().replace("http://", "http://user:secretpw@");
     let config = BeaconClientConfig::new(credentialed).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let pubkeys = vec![format!("0x{:096x}", 1)];
     let result = client.get_validators(&pubkeys).await;
@@ -6005,7 +6019,7 @@ async fn test_get_validators_large_set_uses_post() {
         .await;
 
     let config = BeaconClientConfig::new(server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let pubkeys: Vec<String> = (0..51).map(|i| format!("0x{:096x}", i)).collect();
     let result = client.get_validators(&pubkeys).await;
@@ -6026,7 +6040,7 @@ async fn test_get_validators_threshold_boundary_uses_get() {
         .await;
 
     let config = BeaconClientConfig::new(server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let pubkeys: Vec<String> = (0..50).map(|i| format!("0x{:096x}", i)).collect();
     let result = client.get_validators(&pubkeys).await;
@@ -6056,7 +6070,7 @@ async fn test_429_without_retry_after_uses_exponential_backoff() {
     let config = BeaconClientConfig::new(server.uri())
         .with_max_retries(2)
         .with_initial_backoff(Duration::from_millis(50));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_genesis().await;
     assert!(result.is_ok(), "Should succeed after 429 retry with fallback backoff");
@@ -6087,7 +6101,7 @@ async fn test_post_ptc_duties_parses_dependent_root_field() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.post_ptc_duties(100, &["1234".to_string()]).await.unwrap();
 
@@ -6113,7 +6127,7 @@ async fn test_post_ptc_duties_500_is_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.post_ptc_duties(100, &["1234".to_string()]).await;
     match result {
@@ -6138,7 +6152,7 @@ async fn test_get_payload_attestation_data_204_returns_none() {
     let config = BeaconClientConfig::new(mock_server.uri())
         .with_max_retries(3)
         .with_initial_backoff(Duration::from_millis(1));
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_payload_attestation_data(42).await.unwrap();
     assert!(result.is_none());
@@ -6168,7 +6182,7 @@ async fn test_get_payload_attestation_data_200_parses_data() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_payload_attestation_data(42).await.unwrap().unwrap();
     assert_eq!(result.data.slot, 42);
@@ -6209,7 +6223,7 @@ async fn test_get_payload_attestation_data_uses_query_form_not_path_form() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client
         .get_payload_attestation_data(slot)
@@ -6238,7 +6252,7 @@ async fn test_get_payload_attestation_data_500_is_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     let result = client.get_payload_attestation_data(42).await;
     match result {
@@ -6268,7 +6282,7 @@ async fn test_submit_payload_attestations_sends_consensus_version() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     client.submit_payload_attestations(&[]).await.expect("header must be sent");
 
@@ -6293,7 +6307,7 @@ async fn test_submit_payload_attestations_500_is_error() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri()).with_max_retries(0);
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     match client.submit_payload_attestations(&[]).await {
         Err(BeaconError::ApiError { status, .. }) => assert_eq!(status, 500),
@@ -6335,7 +6349,7 @@ async fn test_submit_proposer_preferences_sends_consensus_version() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     client.submit_proposer_preferences(&[]).await.expect("header must be sent");
 
@@ -6357,7 +6371,7 @@ async fn test_submit_proposer_preferences_sends_consensus_version() {
         .await;
 
     let reject_client =
-        BeaconClient::new(BeaconClientConfig::new(reject_server.uri()).with_max_retries(0))
+        new_beacon_client(BeaconClientConfig::new(reject_server.uri()).with_max_retries(0))
             .unwrap();
     match reject_client.submit_proposer_preferences(&[]).await {
         Err(BeaconError::ApiError { status, .. }) => assert_eq!(status, 400),
@@ -6379,7 +6393,7 @@ async fn test_submit_proposer_preferences_round_trips_signed_bytes() {
         .await;
 
     let config = BeaconClientConfig::new(mock_server.uri());
-    let client = BeaconClient::new(config).unwrap();
+    let client = new_beacon_client(config).unwrap();
 
     client.submit_proposer_preferences(std::slice::from_ref(&signed)).await.expect("submit");
 
@@ -6443,7 +6457,7 @@ async fn test_submit_builder_preferences_sends_signed_request_auth() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
     client.submit_builder_preferences(std::slice::from_ref(&entry)).await.expect("submit");
 
     let requests = mock_server.received_requests().await.unwrap();
@@ -6492,7 +6506,7 @@ async fn test_submit_builder_preferences_400_indexed_is_not_retried() {
         .await;
 
     let client =
-        BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(3)).unwrap();
+        new_beacon_client(BeaconClientConfig::new(mock_server.uri()).with_max_retries(3)).unwrap();
     match client.submit_builder_preferences(&[]).await {
         Ok(SubmitBuilderPreferencesResult::PartialFailure { failures }) => {
             assert_eq!(failures.len(), 1);
@@ -6539,8 +6553,8 @@ fn aggregate_attestation_json(
     }
 }
 
-fn bn_capability_state(endpoint: &str, capability: &str) -> Option<f64> {
-    let gathered = metrics::REGISTRY.gather();
+fn bn_capability_state(registry: &Registry, endpoint: &str, capability: &str) -> Option<f64> {
+    let gathered = registry.gather();
     let family = gathered.iter().find(|metric| metric.name() == "rvc_bn_capability_state")?;
     for metric in family.get_metric() {
         let mut got_endpoint = None;
@@ -6563,6 +6577,7 @@ struct AggregateV2Fetch {
     result: VersionedAggregateAttestation,
     requests: Vec<wiremock::Request>,
     endpoint: String,
+    registry: Registry,
 }
 
 async fn fetch_aggregate_v2(fork: ForkName, version: &str) -> AggregateV2Fetch {
@@ -6586,13 +6601,14 @@ async fn fetch_aggregate_v2(fork: ForkName, version: &str) -> AggregateV2Fetch {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+    let registry = Registry::new();
+    let client = client_on(&registry, BeaconClientConfig::new(mock_server.uri()));
     let result = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), fork)
         .await
         .unwrap_or_else(|e| panic!("{version} aggregate fetch failed: {e}"));
     let requests = mock_server.received_requests().await.unwrap();
-    AggregateV2Fetch { result, requests, endpoint: client.endpoint().to_string() }
+    AggregateV2Fetch { result, requests, endpoint: client.endpoint().to_string(), registry }
 }
 
 fn assert_v2_wire(fetch: &AggregateV2Fetch, header: &str) {
@@ -6607,7 +6623,7 @@ fn assert_v2_wire(fetch: &AggregateV2Fetch, header: &str) {
         .unwrap();
     assert_eq!(got, header);
     assert_eq!(
-        bn_capability_state(&fetch.endpoint, "aggregate_attestation_v2"),
+        bn_capability_state(&fetch.registry, &fetch.endpoint, "aggregate_attestation_v2"),
         Some(1.0),
         "successful v2 must mark the capability capable"
     );
@@ -6674,8 +6690,9 @@ async fn aggregate_fetch_falls_back_to_v1_once_on_405() {
         .mount(&mock_server)
         .await;
 
+    let registry = Registry::new();
     let client =
-        BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(3)).unwrap();
+        client_on(&registry, BeaconClientConfig::new(mock_server.uri()).with_max_retries(3));
     let result = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), ForkName::Electra)
         .await
@@ -6699,10 +6716,28 @@ async fn aggregate_fetch_falls_back_to_v1_once_on_405() {
     assert_eq!(v2[0].headers.get("Eth-Consensus-Version").unwrap().to_str().unwrap(), "electra");
     assert!(logs_contain("falling back to v1 once"), "405 fallback must be logged at warn");
     assert_eq!(
-        bn_capability_state(client.endpoint(), "aggregate_attestation_v2"),
+        bn_capability_state(&registry, client.endpoint(), "aggregate_attestation_v2"),
         Some(0.0),
         "405 must mark aggregate_attestation_v2 incapable"
     );
+}
+
+#[tokio::test]
+async fn capability_is_reported_only_on_the_registry_of_the_client() {
+    let node = MockServer::start().await;
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(405)).mount(&node).await;
+    let (first, second) = (Registry::new(), Registry::new());
+    let probed = client_on(&first, BeaconClientConfig::new(node.uri()));
+    let _idle = client_on(&second, BeaconClientConfig::new(node.uri()));
+
+    let refused = probed
+        .get_aggregate_attestation(100, &sample_attestation_data_root(), Some(5), ForkName::Electra)
+        .await;
+    assert!(refused.is_err(), "v2 and v1 both answer 405");
+
+    let state =
+        |registry| bn_capability_state(registry, probed.endpoint(), "aggregate_attestation_v2");
+    assert_eq!((state(&first), state(&second)), (Some(0.0), None));
 }
 
 #[tokio::test]
@@ -6727,8 +6762,8 @@ async fn aggregate_fetch_stays_v1_pre_electra() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
-    let before = bn_capability_state(client.endpoint(), "aggregate_attestation_v2");
+    let registry = Registry::new();
+    let client = client_on(&registry, BeaconClientConfig::new(mock_server.uri()));
     let result = client
         .get_aggregate_attestation(100, &att_data_root, None, ForkName::Deneb)
         .await
@@ -6746,8 +6781,8 @@ async fn aggregate_fetch_stays_v1_pre_electra() {
     assert_eq!(requests[0].url.path(), "/eth/v1/validator/aggregate_attestation");
     assert!(requests[0].headers.get("Eth-Consensus-Version").is_none());
     assert_eq!(
-        bn_capability_state(client.endpoint(), "aggregate_attestation_v2"),
-        before,
+        bn_capability_state(&registry, client.endpoint(), "aggregate_attestation_v2"),
+        None,
         "pre-Electra must not probe v2 or mark capability"
     );
 }
@@ -6797,8 +6832,9 @@ async fn fallback_once(
         .mount(&mock_server)
         .await;
 
+    let registry = Registry::new();
     let client =
-        BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(3)).unwrap();
+        client_on(&registry, BeaconClientConfig::new(mock_server.uri()).with_max_retries(3));
     let result = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), fork)
         .await
@@ -6820,7 +6856,7 @@ async fn fallback_once(
         request_header
     );
     assert_eq!(
-        bn_capability_state(client.endpoint(), "aggregate_attestation_v2"),
+        bn_capability_state(&registry, client.endpoint(), "aggregate_attestation_v2"),
         Some(0.0),
         "{status} must mark aggregate_attestation_v2 incapable"
     );
@@ -6836,7 +6872,7 @@ async fn aggregate_fetch_requires_committee_index_before_get() {
             .expect(0)
             .mount(&mock_server)
             .await;
-        let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
+        let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri())).unwrap();
         let err = client
             .get_aggregate_attestation(100, &sample_attestation_data_root(), None, fork)
             .await
@@ -6886,15 +6922,15 @@ async fn v2_disagreement(body_version: Option<&str>, response_header: Option<&st
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
-    let before = bn_capability_state(client.endpoint(), "aggregate_attestation_v2");
+    let registry = Registry::new();
+    let client = client_on(&registry, BeaconClientConfig::new(mock_server.uri()));
     let err = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), ForkName::Gloas)
         .await
         .expect_err("disagreeing v2 response must be ParseError");
     assert_eq!(
-        bn_capability_state(client.endpoint(), "aggregate_attestation_v2"),
-        before,
+        bn_capability_state(&registry, client.endpoint(), "aggregate_attestation_v2"),
+        None,
         "a rejected v2 body must not change the capability gauge"
     );
     let requests = mock_server.received_requests().await.unwrap();
@@ -6921,8 +6957,8 @@ async fn aggregate_fetch_rejects_committee_bits_without_index() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri())).unwrap();
-    let before = bn_capability_state(client.endpoint(), "aggregate_attestation_v2");
+    let registry = Registry::new();
+    let client = client_on(&registry, BeaconClientConfig::new(mock_server.uri()));
     let err = client
         .get_aggregate_attestation(100, &att_data_root, Some(5), ForkName::Electra)
         .await
@@ -6932,8 +6968,8 @@ async fn aggregate_fetch_rejects_committee_bits_without_index() {
         "{err:?}"
     );
     assert_eq!(
-        bn_capability_state(client.endpoint(), "aggregate_attestation_v2"),
-        before,
+        bn_capability_state(&registry, client.endpoint(), "aggregate_attestation_v2"),
+        None,
         "rejected committee_bits must not change the capability gauge"
     );
 }
@@ -6963,7 +6999,7 @@ async fn aggregate_fetch_retries_503_then_succeeds() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(
+    let client = new_beacon_client(
         BeaconClientConfig::new(mock_server.uri())
             .with_max_retries(1)
             .with_initial_backoff(Duration::from_millis(0)),
@@ -7052,7 +7088,7 @@ async fn test_get_block_header_parses_root_slot_proposer_and_parent() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
+    let client = new_beacon_client(BeaconClientConfig::new(mock_server.uri()).with_max_retries(0))
         .expect("client");
 
     let header = client.get_block_header(&slot).await.expect("header");
@@ -7091,7 +7127,7 @@ async fn test_later_404_does_not_hide_an_earlier_server_error() {
         .mount(&mock_server)
         .await;
 
-    let client = BeaconClient::new(
+    let client = new_beacon_client(
         BeaconClientConfig::new(mock_server.uri())
             .with_max_retries(1)
             .with_initial_backoff(Duration::from_millis(1)),

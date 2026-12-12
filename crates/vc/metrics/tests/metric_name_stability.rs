@@ -219,6 +219,7 @@ const NAME_CTORS: &[&str] = &[
 /// Files that declare the pinned families. Owner crates are added as metrics move.
 const DEFINITION_FILES: &[&str] = &[
     "crates/vc/metrics/src/definitions.rs",
+    "crates/vc/beacon/src/metrics.rs",
     "crates/vc/block-service/src/metrics.rs",
     "crates/vc/bn-manager/src/metrics.rs",
     "crates/vc/duty-tracker/src/metrics.rs",
