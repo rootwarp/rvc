@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use cl_chain_columns::{claim_from, BlockLink, ColumnReader, RangeBudget, Snapshot};
+use cl_chain_columns::{claim_from, BlockLink, RangeBudget, Snapshot};
 
 use crate::reader::{Block, Deadline, ReadError, Reader, Root, Stamped};
 
@@ -139,13 +139,13 @@ impl Reader {
 /// unavailable. Slots with no stored column are skipped. Nothing above the watermark is
 /// served: that half stays with cl-chain.
 ///
-/// The column env holds the rows. This is one read transaction of that env. No queue.
+/// The column env holds the rows. `snap` is one read transaction of that env. No queue.
 ///
 /// # Errors
 ///
 /// [`ReadError`].
 pub(crate) fn columns(
-    reader: &ColumnReader,
+    snap: &Snapshot<'_>,
     start: u64,
     count: u64,
     indices: &[u64],
@@ -155,7 +155,6 @@ pub(crate) fn columns(
     if count == 0 || indices.is_empty() {
         return Ok(Vec::new());
     }
-    let snap = reader.snapshot().map_err(store_err)?;
     let Some(finalized) = snap.finalized_slot().map_err(store_err)? else {
         return Ok(Vec::new());
     };
@@ -163,7 +162,7 @@ pub(crate) fn columns(
     if start >= end {
         return Ok(Vec::new());
     }
-    let Some(floor) = serve_floor(&snap)? else {
+    let Some(floor) = serve_floor(snap)? else {
         return Err(ReadError::Unavailable);
     };
     if start < floor {
@@ -198,7 +197,7 @@ pub(crate) fn columns(
             }
         }
         let short = cut || got.len() != wanted.len();
-        if short || (served.is_empty() && gap_before(block, start, &snap)?) {
+        if short || (served.is_empty() && gap_before(block, start, snap)?) {
             if served.is_empty() {
                 return Err(ReadError::Unavailable);
             }
@@ -246,11 +245,11 @@ fn gap_before(
     })
 }
 
-fn store_err(err: cl_chain_columns::Error) -> ReadError {
-    if matches!(err, cl_chain_columns::Error::Deadline) {
-        ReadError::DeadlineExceeded
-    } else {
-        ReadError::Internal
+pub(crate) fn store_err(err: cl_chain_columns::Error) -> ReadError {
+    match err {
+        cl_chain_columns::Error::Deadline => ReadError::DeadlineExceeded,
+        cl_chain_columns::Error::Mdbx(err) => err.into(),
+        _ => ReadError::Internal,
     }
 }
 
