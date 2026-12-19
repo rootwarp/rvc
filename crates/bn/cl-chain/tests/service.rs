@@ -17,7 +17,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use cl_chain::probe::service::{chain_link, ProbeNetwork, CHAIN_METHODS};
+use cl_chain::probe::service::{chain_link, ProbeNetwork, BLOCKS_BY_ROOT, CHAIN_METHODS};
 use cl_chain::ChainStub;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
@@ -194,6 +194,11 @@ impl Host {
 
     /// [`Self::with_verify_dir`], the reference API at `reference`.
     fn with_reference(verify_dir: &str, reference: &str, extra: &str) -> Self {
+        Self::edited(verify_dir, reference, |text| text + extra)
+    }
+
+    /// [`Self::with_reference`], its config changed by `edit`.
+    fn edited(verify_dir: &str, reference: &str, edit: impl FnOnce(String) -> String) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
@@ -222,7 +227,7 @@ impl Host {
             root.join(verify_dir).join("cl-verify.sock").display(),
             root.join("state/columns").display()
         ));
-        text.push_str(extra);
+        let text = edit(text);
         let config = root.join("cl-chain.toml");
         write_read_only(&config, &text);
         let sealed = Sealed::new(root);
@@ -405,6 +410,46 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
     // A restart opens the same store, with the same custody.
     let again = one_run(&host).await;
     assert_eq!(first, again);
+}
+
+/// The ACL of the deployed probe configs (`tests/deployed_config.rs`), from before the
+/// `BlocksByRoot` grant: the same service starts, serves and stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_config_without_the_by_root_grant_serves() {
+    let reference = anchor_reference().await;
+    let host = Host::edited("verify", &reference.addr.to_string(), |text| {
+        let grant = format!("\"{BLOCKS_BY_ROOT}\" = [\"cl-p2p\"]\n");
+        assert!(text.contains(&grant), "{text}");
+        text.replace(&grant, "")
+    });
+    let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
+    let link = chain_link::<Minimal>(&network(), cl_chain::probe::service::system_ms()).unwrap();
+    tokio::spawn(ipc::stub::serve_uds(
+        listener,
+        ChainStub::new(link).routes(),
+        std::future::pending(),
+    ));
+    one_run(&host).await;
+}
+
+/// Node mode with a good config ends at once with 2, which the unit does not restart. It does not
+/// wait for cl-verify, and it makes no socket and no store.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_is_refused_with_2() {
+    let host = Host::edited("verify", "127.0.0.1:1", |text| {
+        let data_dir = |line: &str| line.replace("columns_dir", "data_dir");
+        let lines = text.lines().filter(|l| !l.starts_with("reference_api_url"));
+        let text: Vec<String> = lines.map(data_dir).collect();
+        text.join("\n") + "\nmode = \"node\"\nverify_wait_ms = 500\n\n[chain.engine]\nuid = 994\n"
+    });
+    let mut child = host.start();
+    let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
+        .await
+        .unwrap();
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("this build cannot run node mode yet"), "{log}");
+    assert!(!log.contains("cl-verify"), "{log}");
+    assert!(!host.socket.exists() && !host.columns.exists(), "{log}");
 }
 
 /// Without cl-verify the start ends with 69 (a restart may find it), after the bounded wait
