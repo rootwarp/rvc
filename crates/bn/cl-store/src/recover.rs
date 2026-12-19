@@ -1,7 +1,8 @@
-//! Crash-recovery reopen: the store env as cl-store holds it, reopened read-only when it cannot
-//! be read.
+//! Crash-recovery reopen: an env as cl-store holds it, reopened read-only when it cannot be read.
+//! cl-store holds two, each on its own backoff: the store env ([`Reader`]) and the column env
+//! ([`crate::Columns`]).
 //!
-//! [`Recovering`] holds the open [`Reader`], if there is one. A read takes it
+//! [`Recovering`] holds the open reader ([`Handle`]), if there is one. A read takes it
 //! ([`Recovering::reader`]) under a lock held only to copy or swap that handle, never across an
 //! open or a read, so no read waits on a reopen, on another read, or on the follower (which
 //! only sets a flag, [`Recovering::hint`]).
@@ -16,7 +17,7 @@
 //!   [`REOPEN_CAP`], jittered: [`Backoff`]) tries one read-only open ([`Reader::open`]) on its
 //!   own (blocking) thread. Reads that come meanwhile do not wait for it: they are
 //!   `Unavailable`. Every attempt is counted ([`Recovering::reopen_attempts`], the
-//!   `store_reopen_attempts` counter). An open resets the backoff. A hint (the follower's: a
+//!   [`Handle::ATTEMPTS`] counter). An open resets the backoff. A hint (the follower's: a
 //!   subscription to cl-chain opened, so cl-chain is up, maybe after a restart) makes the next
 //!   read try at once.
 //! - **Never recovery, never write.** cl-store opens the env with `MDBX_RDONLY` only, so it
@@ -27,7 +28,8 @@
 //!   it is found broken ([`crate::server`]), whether or not its client reads.
 
 use std::{
-    path::PathBuf,
+    fmt::Display,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, PoisonError, RwLock, RwLockWriteGuard,
@@ -48,21 +50,55 @@ pub const REOPEN_BASE: Duration = Duration::from_millis(250);
 /// The longest reopen delay: [`REOPEN_BASE`] doubled five times.
 pub const REOPEN_CAP: Duration = Duration::from_secs(8);
 
-/// How [`Recovering`] opens the env: [`Reader::open`] of its path, or a test's.
-pub type Opener = Box<dyn Fn() -> store_schema::Result<Reader> + Send + Sync>;
+/// A read-only reader of one env, as [`Recovering`] holds it.
+pub trait Handle: Sized + Send + Sync + 'static {
+    /// The env's name in the log.
+    const ENV: &'static str;
+    /// The name of its counter of opens.
+    const ATTEMPTS: &'static str;
+    /// Why it did not open.
+    type Error: Display;
 
-/// The store env as cl-store holds it (see the module docs).
-pub struct Recovering {
+    /// Opens the env at `path` read-only (`MDBX_RDONLY`), never creating it.
+    ///
+    /// # Errors
+    ///
+    /// The env does not open, or has a layout this build does not read.
+    fn open_env(path: &Path) -> Result<Self, Self::Error>;
+
+    /// Whether this handle is of no further use, so that the env must be opened again.
+    fn is_broken(&self) -> bool;
+}
+
+impl Handle for Reader {
+    const ENV: &'static str = "store env";
+    const ATTEMPTS: &'static str = "store_reopen_attempts";
+    type Error = store_schema::Error;
+
+    fn open_env(path: &Path) -> store_schema::Result<Self> {
+        Self::open(path)
+    }
+
+    fn is_broken(&self) -> bool {
+        Self::is_broken(self)
+    }
+}
+
+/// How [`Recovering`] opens the env: [`Handle::open_env`] of its path, or a test's.
+pub type Opener<H = Reader> = Box<dyn Fn() -> Result<H, <H as Handle>::Error> + Send + Sync>;
+
+/// An env as cl-store holds it (see the module docs): the store env, unless `H` says otherwise.
+pub struct Recovering<H: Handle = Reader> {
     /// `None`: a reader this process opened already, never reopened.
-    open: Option<Opener>,
+    open: Option<Opener<H>>,
     clock: Clock,
-    state: RwLock<State>,
+    state: RwLock<State<H>>,
     attempts: Counter,
     hinted: AtomicBool,
 }
 
-struct State {
-    live: Option<Arc<Reader>>,
+struct State<H> {
+    live: Option<Arc<H>>,
     backoff: Backoff,
     /// When the next reopen is due; `None`: at once.
     at: Option<Instant>,
@@ -70,27 +106,27 @@ struct State {
     opening: bool,
 }
 
-impl Recovering {
+impl<H: Handle> Recovering<H> {
     /// The env at `path`, opened read-only by the first read.
     #[must_use]
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        Self::with_opener(Box::new(move || Reader::open(&path)), system_clock())
+        Self::with_opener(Box::new(move || H::open_env(&path)), system_clock())
     }
 
     /// The env `open` opens, its backoff timed on `clock` (tests inject both).
     #[must_use]
-    pub fn with_opener(open: Opener, clock: Clock) -> Self {
+    pub fn with_opener(open: Opener<H>, clock: Clock) -> Self {
         Self::new(Some(open), None, clock)
     }
 
     /// A reader this process opened already, never reopened.
     #[must_use]
-    pub fn fixed(reader: Arc<Reader>) -> Self {
+    pub fn fixed(reader: Arc<H>) -> Self {
         Self::new(None, Some(reader), system_clock())
     }
 
-    fn new(open: Option<Opener>, live: Option<Arc<Reader>>, clock: Clock) -> Self {
+    fn new(open: Option<Opener<H>>, live: Option<Arc<H>>, clock: Clock) -> Self {
         Self {
             open,
             clock,
@@ -105,11 +141,11 @@ impl Recovering {
         }
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, State> {
+    fn write(&self) -> RwLockWriteGuard<'_, State<H>> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn live(&self) -> Option<Arc<Reader>> {
+    fn live(&self) -> Option<Arc<H>> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         state.live.clone()
     }
@@ -119,7 +155,7 @@ impl Recovering {
     /// # Errors
     ///
     /// [`ReadError::Unavailable`] while the env is down.
-    pub fn reader(&self) -> Result<Arc<Reader>, ReadError> {
+    pub fn reader(&self) -> Result<Arc<H>, ReadError> {
         let live = self.live();
         let Some(open) = &self.open else {
             return live.ok_or(ReadError::Unavailable);
@@ -143,7 +179,8 @@ impl Recovering {
                 broken = Some(reader);
                 state.at = Some(now + state.backoff.next_delay());
                 tracing::warn!(
-                    "a read txn of the store env failed (wants recovery or panicked): \
+                    env = H::ENV,
+                    "a read txn of the env failed (wants recovery or panicked): \
                      reads answer UNAVAILABLE until it reopens read-only"
                 );
             }
@@ -158,7 +195,7 @@ impl Recovering {
     }
 
     /// One reopen attempt, with `opening` set.
-    fn reopen(&self, open: &Opener) -> Result<Arc<Reader>, ReadError> {
+    fn reopen(&self, open: &Opener<H>) -> Result<Arc<H>, ReadError> {
         self.attempts.inc();
         let opened = open();
         let mut state = self.write();
@@ -171,8 +208,9 @@ impl Recovering {
                 state.backoff.reset();
                 self.hinted.store(false, Ordering::SeqCst);
                 tracing::info!(
+                    env = H::ENV,
                     attempts = self.attempts.get(),
-                    "the store env is open (read-only)"
+                    "the env is open (read-only)"
                 );
                 Ok(reader)
             }
@@ -180,10 +218,11 @@ impl Recovering {
                 let delay = state.backoff.next_delay();
                 state.at = Some((self.clock)() + delay);
                 tracing::warn!(
+                    env = H::ENV,
                     error = %err,
                     attempts = self.attempts.get(),
                     retry_in = ?delay,
-                    "the store env did not open read-only: reads answer UNAVAILABLE"
+                    "the env did not open read-only: reads answer UNAVAILABLE"
                 );
                 Err(ReadError::Unavailable)
             }
@@ -195,7 +234,7 @@ impl Recovering {
     /// # Errors
     ///
     /// `f`'s, or [`ReadError::Unavailable`] while the env is down.
-    pub fn read<T>(&self, f: impl FnOnce(&Reader) -> Result<T, ReadError>) -> Result<T, ReadError> {
+    pub fn read<T>(&self, f: impl FnOnce(&H) -> Result<T, ReadError>) -> Result<T, ReadError> {
         f(&*self.reader()?)
     }
 
@@ -219,11 +258,14 @@ impl Recovering {
         self.live().is_some_and(|reader| !reader.is_broken())
     }
 
-    /// Registers `store_reopen_attempts` (a counter: `_total`).
+    /// Registers [`Handle::ATTEMPTS`] (a counter: `_total`).
     pub fn register(&self, registry: &mut Registry) {
         registry.register(
-            "store_reopen_attempts",
-            "Read-only opens of the store env tried, the first included",
+            H::ATTEMPTS,
+            format!(
+                "Read-only opens of the {} tried, the first included",
+                H::ENV
+            ),
             self.attempts.clone(),
         );
     }
@@ -276,7 +318,7 @@ pub(crate) mod tests {
     }
 
     /// The delay until the next reopen attempt.
-    pub(crate) fn wait(store: &Recovering, clock: &Manual) -> Duration {
+    pub(crate) fn wait<H: Handle>(store: &Recovering<H>, clock: &Manual) -> Duration {
         let at = store.next_attempt().expect("the env is down, a reopen due");
         at.saturating_duration_since(clock.now())
     }

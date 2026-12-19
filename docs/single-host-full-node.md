@@ -4,7 +4,7 @@
 units, or as its child processes in a container. rvc and rvc-signer are opt-in. Their units and
 the reasons for them are in `crates/bn/cl-node/README.md`.
 
-Today this does not bring a whole node up: the cl-engine, cl-store and cl-sync binaries do not
+Today this does not bring a whole node up: the cl-engine and cl-sync binaries do not
 serve yet, and `cl-node` passes the eight services no configuration ("Deferred" in that README).
 
 ## Ports
