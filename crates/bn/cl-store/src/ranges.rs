@@ -84,7 +84,7 @@ impl Reader {
                 .min(stamp.finalized_slot.saturating_add(1));
             let mut rows = Vec::new();
             if start < end {
-                if !snap.indexed(start)? {
+                if !snap.covers_range_start(start)? {
                     return Err(ReadError::BelowFloor);
                 }
                 snap.finalized_range(start, end, |slot, root, _| {
@@ -199,7 +199,7 @@ pub(crate) fn columns(
     let Some(floor) = serve_floor(snap)? else {
         return Err(ReadError::Unavailable.into());
     };
-    if start < floor {
+    if start < floor && !(start == 0 && floor == 1) {
         return Err(ReadError::Unavailable.into());
     }
     let wanted: BTreeSet<u64> = indices.iter().copied().collect();
@@ -276,7 +276,8 @@ fn gap_before(
     Ok(match block.link {
         BlockLink::Parent(parent) => snap.slot_of(&parent)?.is_some_and(|slot| slot >= start),
         BlockLink::Pending(_, target) => target >= start,
-        BlockLink::Gap => block.slot > start,
+        // Slot 0 is unsigned genesis. Backfill stores slot 1 with `Gap`.
+        BlockLink::Gap => block.slot > start && !(start == 0 && block.slot == 1),
         BlockLink::Start => false,
     })
 }

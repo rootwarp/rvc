@@ -516,6 +516,7 @@ pub async fn serve<E: Preset>(
         served: Arc::clone(&served),
         chain,
         views: views.clone(),
+        blocks: Arc::clone(&env),
     };
     let status = ViewStatus::new(net, views.clone(), steady(), Arc::new(claim));
     let req_resp = ReqRespServer::new(link.clone(), served)

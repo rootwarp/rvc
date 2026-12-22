@@ -79,6 +79,26 @@ fn a_range_serves_the_full_blocks_below_the_finalized_one() {
     assert_eq!(range(&store, 13, 128), Ok((vec![13], 15)));
 }
 
+/// Slot 0 is the unsigned genesis block. A floor of 1 serves an envelope range that starts at 0
+/// from slot 1, and `count` still bounds the range. A floor of 2 still refuses a start of 0.
+#[test]
+fn an_envelope_range_from_slot_0_is_served_when_the_floor_is_1() {
+    let store = Store::new();
+    gloas_chain(&store, 1, &[(0, true), (1, true), (2, true)]);
+    let range = |start, count| {
+        store
+            .reader()
+            .finalized_envelopes(start, count, 1, &deadline())
+            .map(|read| read.value.served.iter().map(|e| e.slot).collect::<Vec<_>>())
+    };
+    assert_eq!(range(0, 1), Ok(vec![]), "count 1 covers only slot 0");
+    assert_eq!(range(0, 3), range(1, 2), "slots 1 and 2, never slot 0");
+    let floor = 2u64.to_be_bytes();
+    let row = (&b"finalized_index_from"[..], &floor[..]);
+    txn::seed_unstamped(store.writer(), META, &[row]).unwrap();
+    assert_eq!(range(0, 3), Err(ReadError::BelowFloor), "floor 2");
+}
+
 /// The slots below the anchor are not stored, so nothing there is decided. A chain from genesis has no
 /// such slots: those before its first blocks are skipped.
 #[test]

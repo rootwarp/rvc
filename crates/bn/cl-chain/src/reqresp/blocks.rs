@@ -162,13 +162,14 @@ pub(super) fn canonical_within(
     if start >= end {
         return Ok(answer.0);
     }
-    let (mut chain, mut covered) = (Vec::new(), false);
+    let (mut chain, mut covered, mut lowest) = (Vec::new(), false, None);
     store_schema::blocks::walk(&txn, stamp.head_root, 0, |slot, root, _| {
         in_time(deadline)?;
         visit(&mut visits)?;
         if (start..end).contains(&slot) {
             chain.push(root);
         }
+        lowest = Some(slot);
         covered = slot <= start;
         Ok::<_, Refusal>(if covered {
             ControlFlow::Break(())
@@ -176,6 +177,12 @@ pub(super) fn canonical_within(
             ControlFlow::Continue(())
         })
     })?;
+    // Slot 0 is the unsigned genesis block, which backfill never stores. A chain that
+    // starts at slot 1 comes down far enough for a range that starts at 0. A stored
+    // genesis block is still served: the walk reaches slot 0 when that block is held.
+    if !covered && start == 0 && lowest == Some(1) {
+        covered = true;
+    }
     if !covered {
         let why = format!("the stored chain does not come down to slot {start}");
         return Err(Refusal::Unavailable(why));

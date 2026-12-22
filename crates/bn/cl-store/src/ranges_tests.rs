@@ -95,6 +95,25 @@ fn deep_range_unavailable() {
     );
 }
 
+/// Slot 0 is the unsigned genesis block, which backfill never stores. A floor of 1 means the
+/// store holds the history from slot 1, so a range that starts at 0 is served from slot 1 and
+/// still respects `count`. A floor of 2 or more still refuses a start of 0.
+#[test]
+fn a_range_from_slot_0_is_served_when_the_floor_is_1() {
+    let store = Store::new();
+    import(&store, &chain([0; 32], &[1, 2, 3], 0));
+    let reader = store.reader();
+    assert_eq!(
+        slots(&reader, 0, 1),
+        Ok(vec![]),
+        "count 1 covers only slot 0"
+    );
+    assert_eq!(slots(&reader, 0, 3), Ok(vec![1, 2]));
+    assert_eq!(slots(&reader, 0, 4), Ok(vec![1, 2, 3]));
+    index_from(&store, 2);
+    assert_eq!(slots(&reader, 0, 3), Err(ReadError::BelowFloor), "floor 2");
+}
+
 /// The slots below the lowest stored block (an anchor) are not empty ones, also in a store whose writer
 /// did not say how far down its blocks go. A chain from genesis has no such slots.
 #[test]
@@ -460,6 +479,71 @@ fn a_finalized_range_with_no_columns_stored_is_unavailable() {
         column_ids(&writer, 5, 1, &[1]),
         Err(ReadError::Unavailable),
         "nothing stored"
+    );
+}
+
+/// Slot 0 is the unsigned genesis block. Backfill stores slot 1 with `BlockLink::Gap`.
+/// A column floor of 1 serves a range that starts at 0 from slot 1, and `count` still
+/// bounds the range. A floor of 2 still refuses a start of 0. A gap above slot 1 ends
+/// the answer before that slot.
+#[test]
+fn a_column_range_from_slot_0_is_served_when_the_floor_is_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
+    let first = [0x11; 32];
+    let second = [0x12; 32];
+    let third = [0x13; 32];
+    writer
+        .store_linked(1, &first, BlockLink::Gap, &[1], b"x")
+        .unwrap();
+    writer
+        .store_linked(2, &second, BlockLink::Parent(first), &[1], b"x")
+        .unwrap();
+    writer
+        .store_linked(3, &third, BlockLink::Parent(second), &[1], b"x")
+        .unwrap();
+    writer.finalize(3, &[first, second, third], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 0, 1, &[1]).unwrap(),
+        Vec::<(u64, u64)>::new(),
+        "count 1 covers only slot 0"
+    );
+    assert_eq!(
+        column_ids(&writer, 0, 3, &[1]).unwrap(),
+        vec![(1, 1), (2, 1)]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
+    writer
+        .store_linked(2, &second, BlockLink::Gap, &[1], b"x")
+        .unwrap();
+    writer
+        .store_linked(3, &third, BlockLink::Parent(second), &[1], b"x")
+        .unwrap();
+    writer.finalize(3, &[second, third], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 0, 3, &[1]),
+        Err(ReadError::Unavailable),
+        "floor 2"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
+    writer
+        .store_linked(1, &first, BlockLink::Gap, &[1], b"x")
+        .unwrap();
+    writer
+        .store_linked(3, &third, BlockLink::Gap, &[1], b"x")
+        .unwrap();
+    writer.finalize(3, &[first, third], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 0, 4, &[1]),
+        Err(ReadError::Unavailable),
+        "a gap above slot 1"
     );
 }
 

@@ -473,11 +473,12 @@ async fn node_mode_raises_its_custody_and_keeps_it() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Until the columns follow the head, the Status claims no slot.
+        // After that the column floor and the block floor are 1, and Status reports 0.
         while node::p2p_status(&channel)
             .await
             .unwrap()
             .earliest_available_slot
-            != 1
+            != 0
         {
             assert!(Instant::now() < by, "{groups}:\n{}", child.log());
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -587,7 +588,10 @@ async fn node_mode_tells_its_head_to_its_callers() {
     assert_eq!((status.head_slot, status.head_root), (1, root.to_vec()));
     let by = Instant::now() + WAIT;
     // Until the columns follow the head, the Status claims no slot up to the head.
-    while node::p2p_status(&channel).await.unwrap() != want(1, root) {
+    // After that the column floor and the block floor are 1, and Status reports 0.
+    let mut followed = want(1, root);
+    followed.earliest_available_slot = 0;
+    while node::p2p_status(&channel).await.unwrap() != followed {
         assert!(Instant::now() < by, "another Status:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
