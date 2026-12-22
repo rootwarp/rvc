@@ -53,8 +53,9 @@ use std::time::{Duration, Instant, SystemTime};
 pub type ProbeGossipsub =
     gossipsub::Behaviour<super::WireTransform, super::config::ProbeSubscriptionFilter>;
 
-/// What [`IgnoreAll`] needs from gossipsub: the validation report, and nothing that publishes.
-pub trait ValidationSink {
+/// What [`IgnoreAll`] needs from gossipsub: the validation report, the bound on the ids of an IHAVE,
+/// and nothing that publishes.
+pub trait ValidationSink: NetworkBehaviour {
     /// Reports `acceptance` for message `id` received from `source`; `false` if the message
     /// was no longer in the cache.
     fn report_validation(
@@ -63,6 +64,10 @@ pub trait ValidationSink {
         source: &PeerId,
         acceptance: MessageAcceptance,
     ) -> bool;
+
+    /// Removes from `event` each IHAVE with an id that is not a message-id of 20 bytes. Returns how
+    /// many it removed.
+    fn drop_foreign_ihaves(event: &mut THandlerOutEvent<Self>) -> usize;
 }
 
 impl<D, F> ValidationSink for gossipsub::Behaviour<D, F>
@@ -77,6 +82,10 @@ where
         acceptance: MessageAcceptance,
     ) -> bool {
         self.report_message_validation_result(id, source, acceptance)
+    }
+
+    fn drop_foreign_ihaves(event: &mut THandlerOutEvent<Self>) -> usize {
+        super::ihave::drop_foreign(event)
     }
 }
 
@@ -596,8 +605,12 @@ where
         &mut self,
         peer_id: PeerId,
         connection_id: ConnectionId,
-        event: THandlerOutEvent<Self>,
+        mut event: THandlerOutEvent<Self>,
     ) {
+        let dropped = G::drop_foreign_ihaves(&mut event);
+        if dropped > 0 {
+            tracing::debug!(peer = %peer_id, dropped, "IHAVE with an id that is not 20 bytes long");
+        }
         self.inner
             .on_connection_handler_event(peer_id, connection_id, event);
     }
@@ -648,6 +661,10 @@ mod tests {
         ) -> bool {
             self.reports.push((id.clone(), *source, acceptance));
             self.cached
+        }
+
+        fn drop_foreign_ihaves(event: &mut THandlerOutEvent<Self>) -> usize {
+            match *event {}
         }
     }
 

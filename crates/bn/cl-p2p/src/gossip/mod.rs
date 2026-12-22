@@ -20,6 +20,7 @@
 pub mod bridge;
 pub mod config;
 pub mod ignore_all;
+mod ihave;
 pub mod limiter;
 pub mod publish;
 pub mod topics;

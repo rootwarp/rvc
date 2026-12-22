@@ -524,8 +524,28 @@ What this crate bounds in gossipsub:
   of topics and peers.
 - **Payloads**: compressed data at most `max_compressed_len(MAX_PAYLOAD_SIZE)`, decompressed
   data at most the topic's SSZ cap at its fork digest, RPCs at most `max_message_size()`.
-- **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0), so a node gets only what its mesh pushes. #1955
-  decides on lazy pull for the service.
+- **IHAVE and IWANT**: the service accepts 10 IHAVE messages from one peer in one heartbeat.
+  It lists at most 14 ids in one outbound IHAVE, and it requests at most 14 ids from one peer
+  in one heartbeat. It waits 3 s for a message that it requested with IWANT. A message that a
+  peer then sends follows the gossip caps of this node: `max_message_size()`, the rate caps, and
+  the gossip lanes. `devnet-probe` still ignores IHAVE (`max_ihave_messages_heartbeat` 0).
+  - **Id length**: gossipsub does not check the length of an id. `IgnoreAll` drops an IHAVE that has
+    an id of another length than 20 bytes, before gossipsub reads it (`gossip::ihave`). No such id
+    gets into a promise or into an IWANT, and the dropped IHAVE does not count in the 10.
+  - **Memory**: the live promises of 160 connected peers take at most 10 MiB, a row of the memory
+    table (`rpc::by_root::MAX_COLUMN_BYTES`). `tests/iwant_promises.rs` measures about 8.7 MB
+    for 13,440 ids: 14 ids of each peer in each of six heartbeats. gossipsub keeps the promises of
+    a peer that disconnects for up to 3.7 s. These are not in the row. They use the 54 MiB that the
+    table leaves for the rest of the process.
+  - **Inbound bandwidth**: an RPC has at most `MAX_CONTROL_MESSAGE_SIZE` (46,898 bytes) of control
+    data, so the 10 IHAVE messages of one heartbeat are at most 468,980 bytes. That is 670 kB/s from
+    one peer and 107 MB/s from 160 peers. Ten such messages of one peer fit the muxer budget of that
+    connection (32 MiB). The node ignores more IHAVE messages, but it still reads them: this crate
+    does not cap the rate of the control bytes that a peer sends.
+  - **Outbound bandwidth**: the IWANT messages to one peer are at most 358 bytes in one heartbeat:
+    511 B/s, and 82 kB/s to 160 peers. One outbound IHAVE is at most 381 bytes. Each heartbeat sends
+    one for each topic to at most 40 peers (a quarter of those outside the mesh, at least
+    `D_lazy` 6): at most 22 kB/s for each topic.
 
 - **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
   `retain_score`) if it is 0 or less. The application scores are of at most 1,024 peers. The
@@ -718,7 +738,8 @@ rejects the message as `ValidationError::TransformFailed` and returns. What foll
   or announced. It counts in `invalid_messages_per_topic`.
 
 No peer sees the difference on the wire, because we send no id of such a message: an honest client
-does not forward it, and we do not ask for messages (IHAVE is ignored). An id of the
+does not forward it. The service can ask for a message that a peer offers with IHAVE.
+`devnet-probe` does not ask. An id of the
 `MESSAGE_DOMAIN_INVALID_SNAPPY` domain in an IHAVE or IDONTWANT is an unknown id to us.
 `p2p_wire::gossip::message_id::compute_message_id` has the full rule; the node does not
 call it for gossip. `peers::scoring::tests::invalid_snappy_penalised` and
