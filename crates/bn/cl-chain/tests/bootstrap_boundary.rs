@@ -251,6 +251,10 @@ impl ServedColumns for NoColumns {
     fn status_floor(&self) -> Result<u64, String> {
         Ok(0)
     }
+
+    fn block_floor(&self) -> Result<u64, String> {
+        Ok(0)
+    }
 }
 
 /// Imports a block at slot 17 on `core`, a core on `anchor`: its first block.

@@ -14,7 +14,9 @@
 //!   The slot of the columns is [`ServedColumns::status_floor`]. It is
 //!   `head_slot + 1` at most, which claims no slot up to the head: the head lacks a custody column, the
 //!   column store cannot be read, or it does not know the chain of the head. After a custody-column
-//!   backfill the claim may start below the checkpoint anchor.
+//!   backfill the claim may start below the checkpoint anchor. When the column floor and the
+//!   block floor are both at most 1, the Status reports 0: slot 0 is unsigned genesis, and a
+//!   peer that starts there waits for that claim.
 //!
 //! While the chain has no anchor, or before genesis, there is no Status: `UNAVAILABLE`.
 
@@ -31,13 +33,20 @@ use tonic::Status;
 
 /// The slot the node serves its custody columns from, for the Status.
 pub trait ServedColumns: Send + Sync {
-    /// The Status `earliest_available_slot`: never below the slot a range request is served
-    /// from ([`crate::reqresp::ColumnServer::status_floor`]).
+    /// The column slot of Status `earliest_available_slot`. ViewStatus may report 0 when
+    /// this slot and [`Self::block_floor`] are both at most 1.
     ///
     /// # Errors
     ///
     /// The store cannot say: the Status then claims no slot up to its head, never a lower one.
     fn status_floor(&self) -> Result<u64, String>;
+
+    /// The lowest finalized block slot this node holds.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot say.
+    fn block_floor(&self) -> Result<u64, String>;
 }
 
 /// Our Status from the view of the chain core (see the module docs).
@@ -70,7 +79,12 @@ impl ViewStatus {
         // Read before the claim of the columns, which is of this head or of a later one.
         let view = last_view(&self.views)?;
         let columns = Arc::clone(&self.columns);
-        let floor = tokio::task::spawn_blocking(move || columns.status_floor()).await;
+        let floor = tokio::task::spawn_blocking(move || {
+            let column = columns.status_floor()?;
+            let block = columns.block_floor()?;
+            Ok::<_, String>(status_eas(column, block))
+        })
+        .await;
         let floor = floor.unwrap_or_else(|e| Err(e.to_string()));
         let floor = floor.unwrap_or_else(|error| {
             tracing::warn!(%error, "the column store gives no slot: our Status claims none up to the head");
@@ -99,6 +113,20 @@ impl ViewStatus {
     }
 }
 
+/// Status v2 `earliest_available_slot` from the column floor and the block floor.
+///
+/// Slot 0 is unsigned genesis. After a full backfill both floors are 1, and a peer that
+/// starts at genesis waits for a Status slot of 0. A floor of 2 or more stays at 2 or more.
+fn status_eas(column: Slot, block: Slot) -> Slot {
+    if column == 1 && block <= 1 {
+        0
+    } else if column == 1 && block >= 2 {
+        block
+    } else {
+        column
+    }
+}
+
 impl ChainStatus for ViewStatus {
     fn status(&self) -> StatusLookup<'_> {
         Box::pin(self.now())
@@ -123,11 +151,27 @@ pub(super) mod tests {
     pub(in crate::reqresp) const HEAD: u64 = 21;
 
     /// The slot that the column store gives, or `None` if it cannot be read.
-    struct Floor(Mutex<Option<u64>>);
+    struct Floor {
+        column: Mutex<Option<u64>>,
+        block: Mutex<u64>,
+    }
+
+    impl Floor {
+        fn new(column: Option<u64>) -> Self {
+            Self {
+                column: Mutex::new(column),
+                block: Mutex::new(0),
+            }
+        }
+    }
 
     impl ServedColumns for Floor {
         fn status_floor(&self) -> Result<u64, String> {
-            self.0.lock().unwrap().ok_or_else(|| "no store".into())
+            self.column.lock().unwrap().ok_or_else(|| "no store".into())
+        }
+
+        fn block_floor(&self) -> Result<u64, String> {
+            Ok(*self.block.lock().unwrap())
         }
     }
 
@@ -173,7 +217,7 @@ pub(super) mod tests {
         let (tell, views) = watch::channel(None);
         let now = Arc::new(Mutex::new(net.epoch_start_ms(1)));
         let clock = Arc::clone(&now);
-        let floor = Arc::new(Floor(Mutex::new(Some(HEAD))));
+        let floor = Arc::new(Floor::new(Some(HEAD)));
         let columns = Arc::clone(&floor) as Arc<dyn ServedColumns>;
         let clock = Arc::new(move || *clock.lock().unwrap());
         let source = ViewStatus::new(&net, views, clock, columns);
@@ -216,7 +260,7 @@ pub(super) mod tests {
             (Some(30), HEAD + 1),
             (None, HEAD + 1),
         ] {
-            *floor.0.lock().unwrap() = held_from;
+            *floor.column.lock().unwrap() = held_from;
             let got = source.status().await.unwrap();
             assert_eq!(got.earliest_available_slot, earliest, "{held_from:?}");
         }
@@ -224,5 +268,27 @@ pub(super) mod tests {
         *now.lock().unwrap() = net.epoch_start_ms(0) - 1;
         let none = source.status().await.unwrap_err();
         assert_eq!(none.code(), Code::Unavailable, "before genesis: {none}");
+    }
+
+    /// After backfill the column floor and the block floor are 1. Status v2 then reports
+    /// `earliest_available_slot` 0, so a peer that starts at genesis can ask from slot 0.
+    /// A column floor of 2 or more, or a block floor of 2 or more, still reports 2 or more.
+    #[tokio::test]
+    async fn status_v2_reports_slot_0_when_the_column_floor_is_1() {
+        let yaml = format!("{DEVNET_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n");
+        let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
+        let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
+        let (_tell, views) = watch::channel(Some(view(0, 0)));
+        let floor = Arc::new(Floor::new(Some(1)));
+        let now = net.epoch_start_ms(1);
+        let clock = Arc::new(move || now);
+        let source = ViewStatus::new(&net, views, clock, Arc::clone(&floor) as _);
+
+        for (column, block, want) in [(1, 0, 0), (1, 1, 0), (1, 2, 2), (2, 1, 2), (3, 1, 3)] {
+            *floor.column.lock().unwrap() = Some(column);
+            *floor.block.lock().unwrap() = block;
+            let got = source.status().await.unwrap().earliest_available_slot;
+            assert_eq!(got, want, "column {column} block {block}");
+        }
     }
 }

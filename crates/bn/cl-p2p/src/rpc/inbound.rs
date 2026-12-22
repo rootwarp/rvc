@@ -7517,6 +7517,25 @@ mod tests {
         assert_eq!(metrics.block_lookup_failures("store", "floor"), 2);
     }
 
+    /// Slot 0 is the unsigned genesis block. A block floor of 1 serves a range that starts at 0
+    /// from slot 1, and `count` still bounds the range. A floor of 2 still refuses a start of 0.
+    #[tokio::test(start_paused = true)]
+    async fn byrange_from_slot_0_is_served_when_the_block_floor_is_1() {
+        let (mut control, metrics, peers) = serving(1, |_| {});
+        let peer = peers[0];
+        let fake = Fake::new();
+        fake.floor_at(1);
+        let (responder, _) = by_range(&fake, 16, &metrics);
+        let (chunks, _) = serve_blocks(&mut control, peer, range(0, 1), &responder).await;
+        assert!(chunks.is_empty(), "count 1 covers only slot 0: {chunks:?}");
+        let (chunks, _) = serve_blocks(&mut control, peer, range(0, 3), &responder).await;
+        assert_eq!(block_slots(&chunks), fixture::canonical(1, 3));
+        fake.floor_at(2);
+        let (chunks, _) = serve_blocks(&mut control, peer, range(0, 3), &responder).await;
+        assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+        assert_eq!(metrics.block_lookup_failures("store", "floor"), 1);
+    }
+
     /// #1643: the store changes between the head read and the range read, so that its floor is above
     /// a start that the head read allowed. The peer gets the `3` of cl-store, counted as
     /// `{store, status}` and not as `{store, floor}`. (Finality that only advances there refuses

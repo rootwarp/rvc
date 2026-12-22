@@ -56,12 +56,13 @@ fn full_within(
     }
     let end = start.saturating_add(count);
     let txn = store.read_txn().map_err(Refusal::Store)?;
-    let (mut full, mut covered, low) = (Vec::new(), false, start.max(gloas_from));
+    let (mut full, mut covered, mut lowest, low) = (Vec::new(), false, None, start.max(gloas_from));
     // `parent_block_hash` of the bid of the next block.
     let mut builds_on = None;
     blocks::walk(&txn, head, 0, |slot, root, ssz| {
         in_time(deadline)?;
         visit(&mut visits)?;
+        lowest = Some(slot);
         if slot < low {
             covered = true;
             return Ok(ControlFlow::Break(()));
@@ -79,6 +80,12 @@ fn full_within(
             ControlFlow::Continue(())
         })
     })?;
+    // Slot 0 is the unsigned genesis block, which backfill never stores. A Gloas chain
+    // that starts at slot 1 comes down far enough for a range that starts at 0. A stored
+    // genesis block is still served: the walk reaches slot 0 when that block is held.
+    if !covered && start == 0 && low == 0 && lowest == Some(1) {
+        covered = true;
+    }
     if !covered {
         let why = format!("the stored chain does not come down to slot {start}");
         return Err(Refusal::Unavailable(why));

@@ -58,7 +58,7 @@ use crate::da::reconstruct::{Reconstruct, ReconstructBounds};
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
 use crate::persist::durable::PayloadStatus;
-use crate::reqresp::{ColumnServer, ServeClock, ServedColumns, WallClock};
+use crate::reqresp::{BlockStore, ColumnServer, ServeClock, ServedColumns, WallClock};
 use crate::store_dir::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor};
 use crate::verify::client::{KzgClient, UnixClock};
 use cl_chain_columns::{BlockRoot, ColumnWriter, WriterOptions};
@@ -71,7 +71,7 @@ use std::path::Path;
 use std::sync::Arc;
 use store_schema::env::WriterEnv;
 use store_schema::txn::ReadTxn;
-use store_schema::{blocks, stamp};
+use store_schema::{blocks, finalized, stamp};
 use tokio::sync::watch;
 use tonic::transport::Channel;
 
@@ -453,6 +453,7 @@ pub(super) struct Claim {
     pub served: Arc<ColumnServer>,
     pub chain: Arc<CanonicalChain>,
     pub views: ChainViews,
+    pub blocks: Arc<dyn BlockStore>,
 }
 
 impl ServedColumns for Claim {
@@ -472,6 +473,17 @@ impl ServedColumns for Claim {
             // The Status takes the slot after its head.
             Ok(Slot::MAX)
         }
+    }
+
+    fn block_floor(&self) -> Result<Slot, String> {
+        let txn = self.blocks.read_txn()?;
+        let none = stamp::read(&txn)
+            .map_err(|e| e.to_string())?
+            .map(|stamp| stamp.finalized_slot.saturating_add(1))
+            .unwrap_or(0);
+        Ok(finalized::indexed_from(&txn)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(none))
     }
 }
 

@@ -341,7 +341,7 @@ impl ServeView {
         };
         if slot > last {
             Servable::Future
-        } else if slot < earliest {
+        } else if slot < earliest && !(slot == 0 && earliest == 1) {
             Servable::No(format!(
                 "{what} {slot} is below earliest_available_slot {earliest}"
             ))
@@ -610,7 +610,10 @@ pub fn columns_by_range(
     let unservable_start = match blocks[first].link {
         BlockLink::Parent(parent) => snapshot.slot_of(&parent)?.is_some_and(|s| s >= start_slot),
         BlockLink::Pending(_, target) => target >= start_slot,
-        BlockLink::Gap => blocks[first].slot > start_slot,
+        // Slot 0 is unsigned genesis. Backfill stores slot 1 with `Gap`.
+        BlockLink::Gap => {
+            blocks[first].slot > start_slot && !(start_slot == 0 && blocks[first].slot == 1)
+        }
         BlockLink::Start => false,
     };
     if blobs.is_none() && unservable_start {
@@ -1103,6 +1106,10 @@ impl ColumnServer {
 impl ServedColumns for ColumnServer {
     fn status_floor(&self) -> Result<Slot, String> {
         ColumnServer::status_floor(self)
+    }
+
+    fn block_floor(&self) -> Result<Slot, String> {
+        Ok(0)
     }
 }
 

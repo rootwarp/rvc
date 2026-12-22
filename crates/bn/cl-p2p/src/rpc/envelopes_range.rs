@@ -242,7 +242,7 @@ impl EnvelopeRangeResponder {
             .await
             .ok_or_else(|| Failed::server_error("status", "no Status of ours"))?
             .earliest_available_slot;
-        if start < floor {
+        if start < floor && !(start == 0 && floor == 1) {
             let why = format!("start_slot {start} below earliest_available_slot {floor}");
             return Err(unavailable("floor", why));
         }

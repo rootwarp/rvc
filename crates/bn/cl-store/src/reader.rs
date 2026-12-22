@@ -439,8 +439,18 @@ impl Snapshot<'_> {
         Ok(self.indexed_from()?.is_some_and(|from| slot >= from))
     }
 
+    /// Whether a range may start at `slot`. Slot 0 is the unsigned genesis block, which
+    /// backfill never stores. A floor of 1 means the history from slot 1 is held, so a start
+    /// of 0 is covered. A floor of 2 or more still refuses a start of 0.
+    pub(crate) fn covers_range_start(&self, slot: u64) -> Result<bool, ReadError> {
+        if self.indexed(slot)? {
+            return Ok(true);
+        }
+        Ok(slot == 0 && self.indexed_from()? == Some(1))
+    }
+
     /// The floor of the finalized slot index ([`finalized::indexed_from`]).
-    fn indexed_from(&self) -> Result<Option<u64>, ReadError> {
+    pub(crate) fn indexed_from(&self) -> Result<Option<u64>, ReadError> {
         Ok(finalized::indexed_from(&self.txn)?)
     }
 

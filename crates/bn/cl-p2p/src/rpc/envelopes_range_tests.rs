@@ -238,6 +238,21 @@ async fn envelopes_byrange_window() {
     assert_eq!(serve(&floored, 38, 1).await, (vec![38], None));
 }
 
+/// Slot 0 is the unsigned genesis block. An `earliest_available_slot` of 1 serves an envelope
+/// range that starts at 0 from slot 1, and `count` still bounds the range. A floor of 2 still
+/// refuses a start of 0. The fixture chain starts at slot 32, a Gloas slot of `serving_table`.
+#[tokio::test(start_paused = true)]
+async fn envelopes_byrange_from_slot_0_is_served_when_the_floor_is_1() {
+    let source = Arc::new(Source::new());
+    let floored = responder(&source, 1, 0);
+    assert_eq!(serve(&floored, 0, 1).await, (vec![], None), "count 1");
+    let (slots, code) = serve(&floored, 0, 33).await;
+    assert_eq!(code, None);
+    assert_eq!(slots, serve(&floored, 32, 1).await.0);
+    let refused = responder(&source, 2, 0);
+    assert_eq!(serve(&refused, 0, 33).await, UNAVAILABLE);
+}
+
 /// A Status source whose last stored Status is older than a later read.
 struct StoredThenRead {
     stored: StatusV2,

@@ -1951,6 +1951,37 @@ pub(super) mod by_range {
         }
     }
 
+    /// Slot 0 is the unsigned genesis block. A chain that starts at slot 1 serves a range
+    /// that starts at 0 from slot 1, and `count` still bounds the range. A chain that starts
+    /// at slot 10 still refuses a start of 0.
+    #[test]
+    fn a_block_range_from_slot_0_is_served_when_the_chain_starts_at_1() {
+        let (_dir, store, ..) = seeded();
+        let read = |start, count| canonical_blocks(store.as_ref(), start, count, soon());
+        assert_eq!(
+            slots(read(0, 1)),
+            Vec::<u64>::new(),
+            "count 1 covers only slot 0"
+        );
+        assert_eq!(slots(read(0, 3)), vec![1, 2]);
+        let chain = big(&[10, 12], 1);
+        let head = chain.last().unwrap();
+        let stamp = Stamp {
+            head_seq: 1,
+            head_root: head.1,
+            head_slot: head.0,
+            finalized_root: chain[0].1,
+            finalized_slot: chain[0].0,
+        };
+        let all: Vec<&Stored> = chain.iter().collect();
+        let (_dir, anchored) = env(&all, Some(stamp));
+        let refused = canonical_blocks(anchored.as_ref(), 0, 3, soon());
+        assert!(
+            matches!(refused, Err(Refusal::Unavailable(_))),
+            "{refused:?}"
+        );
+    }
+
     /// The walk from the head down to the start of a range has a budget of visits, whatever the
     /// count. One visit short of it, the answer is an overload: cl-p2p makes `2: ServerError` of it
     /// (its `chain_error_codes_map`). `ResourceUnavailable` would be `3`, for blocks that we hold.
@@ -2583,5 +2614,41 @@ fn a_fulu_range_is_served_from_a_fulu_start_slot() {
     assert!(
         refused.is_err(),
         "a range below the Fulu serving floor is refused: {refused:?}"
+    );
+}
+
+/// Slot 0 is the unsigned genesis block. Backfill stores slot 1 with `BlockLink::Gap`.
+/// A column floor of 1 serves a range that starts at 0 from slot 1, and `count` still
+/// bounds the range. A floor of 2 still refuses a start of 0. A gap above slot 1 ends
+/// the answer before that slot.
+#[test]
+fn a_column_range_from_slot_0_is_served_when_the_floor_is_1() {
+    let (_dir, writer) = store();
+    put_root(&writer, 1, root(1), BlockLink::Gap, &[1]);
+    put_root(&writer, 2, root(2), BlockLink::Parent(root(1)), &[1]);
+    put_root(&writer, 3, root(3), BlockLink::Parent(root(2)), &[1]);
+    let snapshot = snap(&writer);
+    let held = on_chain(Some(1), &[1, 2, 3]);
+    let served = columns_by_range(&snapshot, 0, 1, &[1], &held).unwrap();
+    assert!(served.is_empty(), "count 1 covers only slot 0");
+    let served = columns_by_range(&snapshot, 0, 3, &[1], &held).unwrap();
+    assert_eq!(keys(&served), [(1, 1), (2, 1)]);
+    let why = unavailable(columns_by_range(
+        &snapshot,
+        0,
+        3,
+        &[1],
+        &on_chain(Some(2), &[2, 3]),
+    ));
+    assert!(why.contains("below earliest_available_slot 2"), "{why}");
+
+    let (_dir, writer) = store();
+    put_root(&writer, 1, root(1), BlockLink::Gap, &[1]);
+    put_root(&writer, 3, root(3), BlockLink::Gap, &[1]);
+    let snapshot = snap(&writer);
+    let refused = columns_by_range(&snapshot, 0, 4, &[1], &on_chain(Some(1), &[1, 3]));
+    assert!(
+        refused.is_err(),
+        "a gap above slot 1 refuses a start of 0: {refused:?}"
     );
 }

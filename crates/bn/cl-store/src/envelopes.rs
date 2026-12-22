@@ -73,17 +73,22 @@ impl Reader {
             if start >= end.min(stamp.finalized_slot) {
                 return Ok(answer);
             }
-            if !snap.indexed(start)? {
+            if !snap.covers_range_start(start)? {
                 return Err(ReadError::BelowFloor);
             }
             // The Gloas block before, with the `block_hash` of its bid.
             let mut before: Option<(u64, Root, Root)> = None;
             let top = stamp.finalized_slot.saturating_add(1);
             let mut first = true;
+            let covered = if start == 0 && snap.indexed_from()? == Some(1) {
+                1
+            } else {
+                start
+            };
             snap.finalized_range(start, top, |slot, root, ssz| {
                 // The bottom of the stored chain (the anchor) is above the start: the blocks below it
                 // are not stored, and that is not the same as skipped slots.
-                if std::mem::take(&mut first) && slot > start.max(gloas_from) {
+                if std::mem::take(&mut first) && slot > covered.max(gloas_from) {
                     let parent = snap.stored(&root)?.ok_or(ReadError::Internal)?.parent;
                     if snap.stored(&parent)?.is_none() {
                         return Err(ReadError::BelowFloor);

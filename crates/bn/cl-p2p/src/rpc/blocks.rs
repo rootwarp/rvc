@@ -558,7 +558,7 @@ impl ByRangeResponder {
             if let Some(window) = below {
                 return Err(self.expired(start, window, finalized));
             }
-            if start < head.block_floor {
+            if start < head.block_floor && !(start == 0 && head.block_floor == 1) {
                 return Err(self.below_floor(start, head.block_floor));
             }
         }

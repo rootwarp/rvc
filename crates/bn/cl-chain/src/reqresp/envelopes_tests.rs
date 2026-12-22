@@ -15,6 +15,7 @@ use ethswarm_proto::chain::req_resp_service_client::ReqRespServiceClient;
 use ethswarm_proto::chain::req_resp_service_server::ReqRespService;
 use ethswarm_proto::common::{ErrorCode, PayloadType};
 use ipc::stub::StubStream;
+use network_config::{ForkSchedule, ScheduledFork};
 use p2p_wire::testkit::{fulu_block, gloas_block};
 use ssz::Encode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,6 +180,63 @@ fn a_range_below_the_stored_chain_is_unavailable() {
         assert_eq!(below.is_ok(), slot == GLOAS, "{below:?}");
     }
     let refused = range([0xee; 32], HEAD);
+    assert!(
+        matches!(refused, Err(Refusal::Unavailable(_))),
+        "{refused:?}"
+    );
+}
+
+/// Slot 0 is the unsigned genesis block. A Gloas chain that starts at slot 1 serves an
+/// envelope range that starts at 0 from slot 1, and `count` still bounds the range. A chain
+/// that starts at slot 2 still refuses a start of 0.
+#[test]
+fn an_envelope_range_from_slot_0_is_served_when_the_chain_starts_at_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_writer(dir.path()).unwrap();
+    let at = |version, epoch| ScheduledFork { version, epoch };
+    let schedule = ForkSchedule::new(at([6, 0, 0, 1], 0), at([7, 0, 0, 1], 0)).unwrap();
+    let put = |slots: &[u64], seq: u64| {
+        let txn = txn::begin(&env).unwrap();
+        let mut parent = [0xee; 32];
+        let mut roots = Vec::new();
+        for &slot in slots {
+            let mut block = gloas_block::<Minimal>(slot);
+            block.message.parent_root = parent.into();
+            let bid = &mut block.message.body.signed_execution_payload_bid.message;
+            bid.block_hash = payload(slot).into();
+            bid.parent_block_hash = payload(slot.saturating_sub(1)).into();
+            let ssz = block.as_ssz_bytes();
+            let (_, root) = blocks::put::<Minimal>(&txn, &schedule, &ssz).unwrap();
+            let env_ssz = envelope_of(&block.message, root.into(), 0).as_ssz_bytes();
+            envelopes::put(&txn, &env_ssz).unwrap();
+            roots.push((slot, root));
+            parent = root;
+        }
+        let last = *roots.last().unwrap();
+        let stamp = Stamp {
+            head_seq: seq,
+            head_root: last.1,
+            head_slot: last.0,
+            finalized_root: last.1,
+            finalized_slot: last.0,
+        };
+        txn::commit(txn, Update::New(stamp)).unwrap();
+        last.1
+    };
+    let head = put(&[1, 2, 3], 1);
+    let range = |start, count| {
+        let (rows, next) = full_envelopes(&env, (head, true), 0, (start, count), soon())?;
+        let slots: Vec<u64> = rows.iter().map(|row| row.slot).collect();
+        Ok::<_, Refusal>((slots, next))
+    };
+    assert_eq!(
+        range(0, 1).unwrap(),
+        (vec![], 1),
+        "count 1 covers only slot 0"
+    );
+    assert_eq!(range(0, 3).unwrap().0, vec![1, 2]);
+    let head = put(&[2, 3], 2);
+    let refused = full_envelopes(&env, (head, true), 0, (0, 3), soon());
     assert!(
         matches!(refused, Err(Refusal::Unavailable(_))),
         "{refused:?}"
