@@ -18,6 +18,7 @@ typenum.workspace = true
 serde = { workspace = true }
 # sha256 of `kzg_commitment_to_versioned_hash`: the version consensus-types already uses.
 sha2 = { workspace = true }
+alloy-rlp = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

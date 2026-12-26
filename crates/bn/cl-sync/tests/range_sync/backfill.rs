@@ -72,6 +72,17 @@ impl Sync {
         let wanted = |p: &GetSyncProgressResponse| p.reason.starts_with(why);
         self.wait(SyncState::Synced, wanted).await;
     }
+
+    async fn until(&self, ready: impl Fn(&State) -> bool, why: &str) {
+        let done = async {
+            while !ready(&self.state()) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect(why);
+    }
 }
 
 /// The blocks come down to the window, the newest first. A restart goes on at the lowest block of cl-chain.
@@ -279,6 +290,226 @@ async fn slots_that_one_peer_calls_empty_are_asked_again() {
     assert_eq!(state.below.batches[2..], [batch(64..100), Vec::new()]);
     let report = ("a".to_owned(), i32::MIN, "wrong_parent".to_owned());
     assert_eq!(state.reports, [report]);
+}
+
+fn first_envelopes(sync: &Sync) -> Vec<u64> {
+    let state = sync.state();
+    state.below.envelopes.first().cloned().unwrap_or_default()
+}
+
+fn first_batch(sync: &Sync) -> Vec<u64> {
+    let state = sync.state();
+    state.below.batches.first().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_backfill_batch_carries_the_envelopes_of_its_gloas_slots() {
+    let sync = start(&[peer("a", 2)], 2, QUICK, &[]).await;
+    sync.batches(2).await;
+    assert_eq!(first_batch(&sync), batch(32..64));
+    assert_eq!(first_envelopes(&sync), batch(32..64));
+}
+
+#[tokio::test]
+async fn a_mixed_batch_asks_for_envelopes_from_the_first_gloas_slot() {
+    let gloas_slot = START + SLOTS_PER_EPOCH;
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        let mut state = script.state();
+        state.gloas_epoch = Some(EPOCH + 1);
+        state.gloas_slot = gloas_slot;
+        state.below.window = START;
+        state.wide_window = true;
+        state.reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.batches(2).await;
+    let got = first_batch(&sync);
+    assert!(got.iter().any(|s| *s < gloas_slot) && got.iter().any(|s| *s >= gloas_slot));
+    let gloas: Vec<u64> = got.into_iter().filter(|slot| *slot >= gloas_slot).collect();
+    assert_eq!(first_envelopes(&sync), gloas);
+    let asked = sync.state().envelope_asked.clone();
+    assert!(asked.iter().all(|(_, start, _)| *start >= gloas_slot));
+}
+
+#[tokio::test]
+async fn a_failed_envelope_answer_is_asked_again() {
+    for (fail, partial) in [
+        (Some(ErrorCode::ResourceUnavailable), false),
+        (Some(ErrorCode::Invalid), false),
+        (None, true),
+    ] {
+        let setup = |script: &Script| {
+            anchored(script, 2, 64);
+            let mut state = script.state();
+            state.envelope_fail = fail;
+            state.envelope_partial = partial;
+            state.reported_stay = true;
+        };
+        let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+        for n in [1, 2] {
+            sync.until(|state| state.envelope_asked.len() >= n, "asks again")
+                .await;
+        }
+        assert!(sync.state().below.batches.is_empty());
+        {
+            let mut state = sync.state();
+            state.envelope_fail = None;
+            state.envelope_partial = false;
+        }
+        sync.batches(2).await;
+        assert_eq!(first_envelopes(&sync), batch(32..64));
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_fails_envelopes_is_not_the_only_source() {
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        script.state().envelope_fail = Some(ErrorCode::ResourceUnavailable);
+        script.state().envelope_fail_peer = Some("a".into());
+        script.state().reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2), peer("b", 2)], &[], QUICK, setup).await;
+    sync.batches(2).await;
+    let asked = sync.state().envelope_asked.clone();
+    assert!(asked.iter().any(|(id, _, _)| id == "b"));
+    assert_eq!(first_envelopes(&sync), batch(32..64));
+}
+
+#[tokio::test]
+async fn a_mismatched_envelope_is_a_fault_of_the_peer() {
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        script.state().bad_envelope = true;
+        script.state().reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.until(|state| !state.reports.is_empty(), "mismatch reported")
+        .await;
+    let state = sync.state();
+    assert!(state.below.batches.is_empty());
+    let report = ("a".to_owned(), i32::MIN, "invalid_block".to_owned());
+    assert!(state.reports.iter().all(|got| got == &report));
+}
+
+#[tokio::test]
+async fn a_clean_close_without_a_full_envelope_is_asked_again() {
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        let mut state = script.state();
+        state.full_payloads = true;
+        state.envelope_closed = true;
+        state.reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.until(|s| s.envelope_asked.len() >= 2, "clean close drops FULL")
+        .await;
+    assert!(sync.state().below.batches.is_empty());
+
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        script.state().envelope_omit = Some(START + 40);
+        script.state().reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.batches(2).await;
+    let envelopes = first_envelopes(&sync);
+    assert!(!envelopes.contains(&(START + 40)));
+    assert!(envelopes.contains(&(START + 41)));
+
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        let mut state = script.state();
+        state.full_payloads = true;
+        state.envelope_omit = Some(START + 63);
+        state.reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.until(|s| s.envelope_asked.len() >= 2, "FULL with no envelope")
+        .await;
+    assert_eq!(sync.state().below.oldest, START + 64);
+
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        let mut state = script.state();
+        state.envelope_omit = Some(START + 63);
+        state.lose_once = true;
+        state.reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.until(|s| s.below.oldest <= START + 32, "stored EMPTY retries")
+        .await;
+}
+
+#[tokio::test]
+async fn a_partial_part_retry_still_fetches_the_lower_envelopes() {
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        let mut state = script.state();
+        state.full_payloads = true;
+        state.store_half_once = true;
+        state.reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.until(|s| s.below.oldest == START + 48, "upper half stored")
+        .await;
+    let asked = sync.state().envelope_asked.len();
+    sync.state().envelope_omit = Some(START + 47);
+    sync.until(
+        |s| s.envelope_asked.len() > asked,
+        "retry asks lower envelopes",
+    )
+    .await;
+    assert_eq!(sync.state().below.oldest, START + 48);
+    sync.state().envelope_omit = None;
+    sync.until(|s| s.below.oldest <= START + 32, "lower FULL stores")
+        .await;
+    let state = sync.state();
+    let want = batch(32..48);
+    let mut envelopes = state.below.batches.iter().zip(&state.below.envelopes).rev();
+    let envelopes = envelopes
+        .find(|(slots, _)| *slots == &want)
+        .map(|(_, e)| e.clone());
+    assert_eq!(envelopes.unwrap_or_default(), want);
+}
+
+#[tokio::test]
+async fn a_range_that_does_not_fit_is_split() {
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        script.state().envelope_noroom = true;
+        script.state().reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2)], &[], QUICK, setup).await;
+    sync.batches(2).await;
+    let asked = sync.state().envelope_asked.clone();
+    assert!(asked.iter().any(|(_, _, count)| *count == 1));
+    assert_eq!(first_envelopes(&sync), batch(32..64));
+}
+
+#[tokio::test]
+async fn a_bad_envelope_from_a_fallback_peer_is_not_blamed_on_the_block_peer() {
+    let peers = [peer("a", 2), peer("b", 2), peer("c", 2)];
+    for bad_sig in [false, true] {
+        let setup = |script: &Script| {
+            anchored(script, 2, 64);
+            let mut state = script.state();
+            state.envelope_fail = Some(ErrorCode::ResourceUnavailable);
+            state.envelope_fail_peer = Some("a".into());
+            state.bad_envelope = !bad_sig;
+            state.bad_sig = bad_sig;
+            state.reported_stay = true;
+            state.bad_envelope_peer = (!bad_sig).then(|| "b".into());
+        };
+        let sync = Sync::start_with(&peers, &[], QUICK, setup).await;
+        sync.batches(2).await;
+        assert_eq!(
+            sync.state().reports,
+            [("b".into(), i32::MIN, "invalid_block".into())]
+        );
+        assert_eq!(first_envelopes(&sync), batch(32..64));
+    }
 }
 
 /// The last slots of the window are empty. The window moves up, and a batch with no blocks completes it.

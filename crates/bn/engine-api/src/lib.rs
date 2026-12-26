@@ -13,11 +13,13 @@
 //!   uses, `kzg_commitment_to_versioned_hash` and `get_execution_requests_list`.
 //! - [`methods`]: the Engine API methods of each fork.
 
+pub mod block_hash;
 pub mod encoding;
 pub mod methods;
 pub mod new_payload;
 pub mod payload;
 
+pub use block_hash::{compute_execution_block_hash, payload_block_hash_holds};
 pub use encoding::{BoundedData, Data, DataRef, FixedData, Quantity, Quantity256};
 pub use methods::{engine_methods, EngineMethods};
 pub use new_payload::{

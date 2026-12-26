@@ -482,7 +482,6 @@ impl NetworkService for OnePeer {
     type RequestPayloadEnvelopesByRootStream = StubStream<p2p::RequestPayloadEnvelopesByRootResponse>;
     not_here! {
         request_data_columns_by_range(RequestDataColumnsByRangeRequest) -> Self::RequestDataColumnsByRangeStream;
-        request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest) -> Self::RequestPayloadEnvelopesByRangeStream;
         report_peer(ReportPeerRequest) -> p2p::ReportPeerResponse;
         disconnect_peer(DisconnectPeerRequest) -> p2p::DisconnectPeerResponse;
         get_node_identity(GetNodeIdentityRequest) -> p2p::GetNodeIdentityResponse;
@@ -525,6 +524,16 @@ impl NetworkService for OnePeer {
         let found = self.blocks.iter().filter(|block| request.roots.contains(&el::root(block).to_vec()));
         let found = found.map(|block| (block.message.slot, el::root(block), block.as_ssz_bytes()));
         answer_with!(self, request, RequestBlocksByRootResponse, RequestBlocksByRootResponseBody, SignedBeaconBlock, found)
+    }
+
+    async fn request_payload_envelopes_by_range(
+        &self,
+        request: Request<p2p::RequestPayloadEnvelopesByRangeRequest>,
+    ) -> Result<Response<Self::RequestPayloadEnvelopesByRangeStream>, Status> {
+        let request = request.into_inner();
+        let slots = request.start_slot..request.start_slot + request.count;
+        let found = self.envelopes.iter().filter(|e| slots.contains(&e.message.payload.slot_number)).map(|e| (e.message.payload.slot_number, e.message.beacon_block_root, e.as_ssz_bytes()));
+        answer_with!(self, request, RequestPayloadEnvelopesByRangeResponse, RequestPayloadEnvelopesByRangeResponseBody, SignedExecutionPayloadEnvelope, found)
     }
 
     async fn request_payload_envelopes_by_root(

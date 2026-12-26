@@ -1,8 +1,9 @@
 //! The backfill of the service: the blocks below the anchor, from the peers to cl-chain.
 //!
 //! [`Backfill`] gets the blocks, and each answer that links goes to cl-chain in `ImportBatch` requests
-//! with `backfill` set, the newest blocks first and one request at a time. When the block window is
-//! complete and `[sync] node_id` is set, the same round fills the custody columns of that window.
+//! with `backfill` set, the newest blocks first and one request at a time. A Gloas block also gets
+//! its payload envelope. When the block window is complete and `[sync] node_id` is set, the same
+//! round fills the custody columns of that window.
 //!
 //! # Where it starts
 //!
@@ -54,14 +55,17 @@ use crate::range::validate::RangeFault;
 use crate::sync_loop::{chain_status, Report, SyncLoop, Waits};
 use consensus_types::caps::NetworkCaps;
 use consensus_types::forked::SignedBeaconBlock;
-use consensus_types::primitives::Slot;
+use consensus_types::primitives::{Root, Slot};
 use consensus_types::{EthSpec, ForkName};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::chain::import_service_client::ImportServiceClient;
 use ethswarm_proto::common::{Envelope, ErrorCode};
 use ethswarm_proto::sync::SyncState;
+use ipc::frame::OutFrame;
 use ipc::ContractError;
 use pb::import_failed_item::Item;
+use prost::Message;
+use ssz::Decode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -77,6 +81,9 @@ use tree_hash::TreeHash;
 
 /// The time for one `ImportBatch` request \[est\]. A busy cl-chain can need long for it.
 const IMPORT_TIME: Duration = Duration::from_secs(300);
+
+/// The largest encoded `ImportBatch` request that cl-chain decodes.
+const IMPORT_CAP: usize = 64 << 20;
 
 /// The backfill beside the loop (see the module docs).
 pub(crate) struct Fill<'a, T> {
@@ -104,6 +111,7 @@ enum Refused {
     Again(String),
     /// A block or a signature of the batch breaks a rule of the spec.
     Fault(String),
+    Envelope(String),
     /// The batch is not the next one, or the answer is none.
     Restart(String),
     /// It never takes this batch, and no peer is at fault.
@@ -115,9 +123,11 @@ impl Refused {
     fn of(why: &ContractError, item: Option<&Item>) -> Self {
         use ErrorCode::{ForkDigestMismatch, Invalid, ResourceUnavailable, SszDecode};
         let is_block = matches!(item, Some(Item::Block(_)));
+        let is_envelope = matches!(item, Some(Item::PayloadEnvelope(_)));
         let text = of_chain(why.clone());
         match why.code() {
             Invalid if item.is_none() => Self::Fault(text),
+            Invalid | SszDecode if is_envelope => Self::Envelope(text),
             SszDecode if is_block => Self::Fault(text),
             ResourceUnavailable | ForkDigestMismatch if is_block => Self::Never(text),
             _ if is_transient(why) => Self::Again(text),
@@ -246,10 +256,15 @@ where
         self.give::<E>(from, load, out, backoff).await?;
         self.room(load).await;
         // The last slots can be empty: cl-chain looks at its window again.
-        self.send(&[]).await.map_err(|refused| match refused {
-            Refused::Never(why) => End::Stop(why),
-            Refused::Again(why) | Refused::Fault(why) | Refused::Restart(why) => End::Later(why),
-        })?;
+        self.send::<E>(&PeerId::new(""), &[])
+            .await
+            .map_err(|refused| match refused {
+                Refused::Never(why) => End::Stop(why),
+                Refused::Again(why)
+                | Refused::Fault(why)
+                | Refused::Envelope(why)
+                | Refused::Restart(why) => End::Later(why),
+            })?;
         let (lowest, is_complete) = self.lowest().await?;
         tracing::info!(
             slot = lowest.slot,
@@ -325,7 +340,7 @@ where
         let import = async {
             while let Some(linked) = answers.recv().await {
                 let slot = linked.lowest.slot;
-                self.import(linked, load, backoff).await?;
+                self.import::<E>(linked, load, backoff).await?;
                 lowest.store(slot, Relaxed);
             }
             Ok::<(), End>(())
@@ -355,7 +370,7 @@ where
     }
 
     /// Returns when cl-chain has each block of `linked`.
-    async fn import(
+    async fn import<E: EthSpec>(
         &self,
         linked: Linked,
         load: &watch::Receiver<Load>,
@@ -366,7 +381,7 @@ where
         while !left.is_empty() {
             let (rest, part) = split(left);
             self.room(load).await;
-            match self.send(part).await {
+            match self.send::<E>(&peer, part).await {
                 Ok(()) => {
                     left = rest;
                     backoff.reset();
@@ -380,35 +395,158 @@ where
                     reported.map_err(|why| End::Later(why.to_string()))?;
                     return Err(End::Fault(peer, why));
                 }
-                Err(Refused::Restart(why)) => return Err(End::Later(why)),
+                Err(Refused::Envelope(why) | Refused::Restart(why)) => return Err(End::Later(why)),
                 Err(Refused::Never(why)) => return Err(End::Stop(why)),
             }
         }
         Ok(())
     }
 
-    /// One `ImportBatch` request with `blocks`, on a stream of its own.
-    async fn send(&self, blocks: &[Envelope]) -> Result<(), Refused> {
-        let batch = pb::ImportBatchRequestBody {
-            blocks: blocks.to_vec(),
-            backfill: true,
-            ..Default::default()
+    /// `ImportBatch` requests with `blocks` and the envelopes of its Gloas slots.
+    async fn send<E: EthSpec>(&self, peer: &PeerId, blocks: &[Envelope]) -> Result<(), Refused> {
+        let mut skip = BTreeSet::new();
+        loop {
+            let at = if blocks.is_empty() {
+                pb::BackfillProgress::default()
+            } else {
+                self.progress().await?
+            };
+            let left = &blocks[..blocks.partition_point(|b| b.slot < at.oldest_slot)];
+            if !blocks.is_empty() && left.is_empty() {
+                return Ok(());
+            }
+            let (payload_envelopes, from) = self.envelopes_of::<E>(peer, left, &at, &skip).await?;
+            let mut refused = None;
+            for (part, payload_envelopes) in frames(left, &payload_envelopes) {
+                let batch = pb::ImportBatchRequestBody {
+                    blocks: part.to_vec(),
+                    payload_envelopes,
+                    backfill: true,
+                    ..Default::default()
+                };
+                let answer = async {
+                    let chain = self.sync.chain.clone();
+                    let mut imports = ImportStream::open(chain, self.p2p.link()).await?;
+                    imports.send(batch).await
+                };
+                let why = match timeout(IMPORT_TIME, answer).await {
+                    Ok(Ok(answer)) => judge(&answer, part.len()).err(),
+                    Ok(Err(why)) if is_transient(&why) => Some(Refused::Again(of_chain(why))),
+                    Ok(Err(why)) => Some(Refused::Restart(of_chain(why))),
+                    Err(_) => Some(Refused::Again(format!(
+                        "cl-chain: no answer to a batch in {IMPORT_TIME:?}"
+                    ))),
+                };
+                if why.is_some() {
+                    refused = why;
+                    break;
+                }
+            }
+            let Some(why) = refused else {
+                return Ok(());
+            };
+            let Refused::Envelope(_) = why else {
+                return Err(why);
+            };
+            let blamed = from.unwrap_or_else(|| peer.clone());
+            report(self.p2p, &blamed, RangeFault::InvalidBlock)
+                .await
+                .map_err(|why| Refused::Again(why.to_string()))?;
+            skip.insert(blamed);
+        }
+    }
+
+    async fn progress(&self) -> Result<pb::BackfillProgress, Refused> {
+        let mut client = ImportServiceClient::new(self.sync.chain.clone());
+        let status = chain_status(&mut client)
+            .await
+            .map_err(|why| Refused::Again(of_chain(why)))?
+            .ok_or_else(|| Refused::Again("cl-chain has no anchor".into()))?;
+        status
+            .backfill
+            .ok_or_else(|| Refused::Again("cl-chain has no backfill progress".into()))
+    }
+
+    /// The envelopes of the Gloas blocks of `blocks`. A FULL block needs its envelope.
+    async fn envelopes_of<E: EthSpec>(
+        &self,
+        peer: &PeerId,
+        blocks: &[Envelope],
+        at: &pb::BackfillProgress,
+        skip: &BTreeSet<PeerId>,
+    ) -> Result<(Vec<Envelope>, Option<PeerId>), Refused> {
+        let Some((start_slot, last)) = gloas_span::<E>(blocks) else {
+            return Ok((Vec::new(), None));
         };
-        let answer = async {
-            let chain = self.sync.chain.clone();
-            let mut imports = ImportStream::open(chain, self.p2p.link()).await?;
-            imports.send(batch).await
-        };
-        match timeout(IMPORT_TIME, answer).await {
-            Ok(Ok(answer)) => judge(&answer, blocks.len()),
-            // It is about the call, and not about the batch.
-            Ok(Err(why)) if is_transient(&why) => Err(Refused::Again(of_chain(why))),
-            Ok(Err(why)) => Err(Refused::Restart(of_chain(why))),
-            Err(_) => {
-                let why = format!("cl-chain: no answer to a batch in {IMPORT_TIME:?}");
-                Err(Refused::Again(why))
+        if blocks.first().is_some_and(|b| at.oldest_slot <= b.slot) {
+            return Ok((Vec::new(), None));
+        }
+        let child = at.oldest_parent_block_hash.as_slice().try_into().ok();
+        let mut order = vec![peer.clone()];
+        if let Ok(view) = peers(self.p2p).await {
+            for (id, _) in view.into_peers() {
+                if id != *peer {
+                    order.push(id);
+                }
             }
         }
+        let mut last_err = Refused::Again("no peer gave the envelopes".into());
+        for candidate in order {
+            if skip.contains(&candidate) {
+                continue;
+            }
+            match self
+                .envelopes_from::<E>(&candidate, blocks, start_slot, last)
+                .await
+            {
+                Ok(kept) if !full_gap::<E>(blocks, &kept, child) => {
+                    return Ok((kept, Some(candidate)));
+                }
+                Ok(_) => last_err = Refused::Again("a FULL block has no envelope".into()),
+                Err(Refused::Fault(why)) => {
+                    report(self.p2p, &candidate, RangeFault::InvalidBlock)
+                        .await
+                        .map_err(|why| Refused::Again(why.to_string()))?;
+                    last_err = Refused::Again(why);
+                }
+                Err(why) => last_err = why,
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn envelopes_from<E: EthSpec>(
+        &self,
+        peer: &PeerId,
+        blocks: &[Envelope],
+        start_slot: u64,
+        last: u64,
+    ) -> Result<Vec<Envelope>, Refused> {
+        let mut kept = Vec::new();
+        let mut start = start_slot;
+        while start <= last {
+            let mut count = (last - start + 1).min(p2p_wire::rpc::protocols::MAX_REQUEST_PAYLOADS);
+            let raw = loop {
+                match self.p2p.envelopes_by_range(peer, start, count).await {
+                    Ok(raw) => break raw,
+                    Err(why) if count > 1 && why.detail().contains("does not fit a share") => {
+                        count /= 2;
+                    }
+                    Err(why) => return Err(Refused::Again(why.to_string())),
+                }
+            };
+            for envelope in raw {
+                if envelope_matches::<E>(&envelope, blocks) {
+                    kept.push(envelope);
+                } else {
+                    return Err(Refused::Fault(
+                        "an envelope of the backfill batch does not match its block".into(),
+                    ));
+                }
+            }
+            start = start.saturating_add(count);
+        }
+        Ok(kept)
     }
 
     /// Waits until nothing goes before the backfill. Each report of the loop is a new look at the clock.
@@ -710,6 +848,59 @@ struct ColumnHold {
     leading: Option<LeadingGap>,
 }
 
+fn gloas_span<E: EthSpec>(blocks: &[Envelope]) -> Option<(u64, u64)> {
+    let slots: Vec<_> = blocks
+        .iter()
+        .filter(|b| gloas_of::<E>(b).is_some())
+        .map(|b| b.slot)
+        .collect();
+    Some((*slots.first()?, *slots.last()?))
+}
+
+fn gloas_of<E: EthSpec>(block: &Envelope) -> Option<consensus_types::gloas::SignedBeaconBlock<E>> {
+    match SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&block.ssz, ForkName::Gloas).ok()? {
+        SignedBeaconBlock::Gloas(block) => Some(block),
+        SignedBeaconBlock::Fulu(_) => None,
+    }
+}
+
+fn bid_hashes<E: EthSpec>(block: &Envelope) -> Option<(Root, Root)> {
+    let bid = &gloas_of::<E>(block)?
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message;
+    Some((bid.block_hash, bid.parent_block_hash))
+}
+
+fn envelope_matches<E: EthSpec>(envelope: &Envelope, blocks: &[Envelope]) -> bool {
+    let Ok(signed) =
+        consensus_types::gloas::SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&envelope.ssz)
+    else {
+        return false;
+    };
+    let Some(block) = blocks.iter().find_map(|block| {
+        gloas_of::<E>(block).filter(|signed_block| {
+            signed_block.message.tree_hash_root() == signed.message.beacon_block_root
+        })
+    }) else {
+        return false;
+    };
+    let bid = &block.message.body.signed_execution_payload_bid.message;
+    let message = &signed.message;
+    let payload = &message.payload;
+    envelope.slot == block.message.slot
+        && payload.slot_number == block.message.slot
+        && message.parent_beacon_block_root == block.message.parent_root
+        && message.builder_index == bid.builder_index
+        && payload.prev_randao == bid.prev_randao
+        && payload.gas_limit == bid.gas_limit
+        && payload.block_hash == bid.block_hash
+        && engine_api::payload_block_hash_holds(message)
+        && payload.parent_hash == bid.parent_block_hash
+        && message.execution_requests.tree_hash_root() == bid.execution_requests_root
+}
+
 /// The root and the blob commitments of one Fulu or Gloas block.
 fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
     let copy = |commitment: &[u8]| {
@@ -774,6 +965,83 @@ fn load_of(report: &Report) -> Load {
     }
 }
 
+fn full_gap<E: EthSpec>(blocks: &[Envelope], kept: &[Envelope], child: Option<Root>) -> bool {
+    let gloas: Vec<_> = blocks
+        .iter()
+        .filter(|b| gloas_of::<E>(b).is_some())
+        .collect();
+    gloas.iter().enumerate().any(|(at, block)| {
+        if kept.iter().any(|envelope| envelope.slot == block.slot) {
+            return false;
+        }
+        let parent = gloas
+            .get(at + 1)
+            .and_then(|next| bid_hashes::<E>(next).map(|(_, p)| p))
+            .or(child);
+        parent
+            .zip(bid_hashes::<E>(block))
+            .map(|(parent, (hash, _))| parent == hash)
+            != Some(false)
+    })
+}
+
+fn kept_of(part: &[Envelope], envelopes: &[Envelope]) -> Vec<Envelope> {
+    envelopes
+        .iter()
+        .filter(|e| part.iter().any(|b| b.slot == e.slot))
+        .cloned()
+        .collect()
+}
+
+/// Encoded length of the `ImportBatch` that `ImportStream` sends, with the ids it stamps.
+fn import_len(blocks: &[Envelope], envelopes: &[Envelope]) -> usize {
+    let stamp = |items: &[Envelope]| {
+        items
+            .iter()
+            .map(|i| Envelope {
+                seq: u64::MAX,
+                ..i.clone()
+            })
+            .collect()
+    };
+    let body = pb::ImportBatchRequestBody {
+        batch_id: vec![0; 8],
+        blocks: stamp(blocks),
+        payload_envelopes: stamp(envelopes),
+        backfill: true,
+        request_id: u64::MAX,
+        generation: u64::MAX,
+        ..Default::default()
+    };
+    pb::ImportBatchRequest::body(body).encoded_len()
+}
+
+fn frames<'a>(
+    blocks: &'a [Envelope],
+    envelopes: &[Envelope],
+) -> Vec<(&'a [Envelope], Vec<Envelope>)> {
+    if blocks.is_empty() {
+        return vec![(&[], Vec::new())];
+    }
+    let mut parts = Vec::new();
+    let mut end = blocks.len();
+    while end > 0 {
+        let mut start = end;
+        while start > 0 {
+            let next = start - 1;
+            let part = &blocks[next..end];
+            if start < end && import_len(part, &kept_of(part, envelopes)) > IMPORT_CAP {
+                break;
+            }
+            start = next;
+        }
+        let part = &blocks[start..end];
+        parts.push((part, kept_of(part, envelopes)));
+        end = start;
+    }
+    parts
+}
+
 /// The last of `blocks` that go in one request, after the rest: at least one, then up to [`IMPORT_BYTES`].
 fn split(blocks: &[Envelope]) -> (&[Envelope], &[Envelope]) {
     let mut bytes = 0;
@@ -813,8 +1081,10 @@ fn judge(answer: &pb::ImportBatchResponseBody, sent: usize) -> Result<(), Refuse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus_types::gloas::{SignedBeaconBlock as GloasBlock, SignedExecutionPayloadEnvelope};
+    use consensus_types::Minimal;
     use ethswarm_proto::common;
-    use ssz::Encode;
+    use ssz::{Decode, Encode};
     use tree_hash::TreeHash;
 
     fn blocks(sizes: &[usize]) -> Vec<Envelope> {
@@ -1184,6 +1454,51 @@ mod tests {
         );
     }
 
+    fn fits(part: &[Envelope], kept: &[Envelope]) -> bool {
+        import_len(part, kept) <= IMPORT_CAP
+            && part.iter().all(|b| kept.iter().any(|e| e.slot == b.slot))
+    }
+
+    #[test]
+    fn a_batch_over_the_import_cap_is_split() {
+        let item = |slot, n| Envelope {
+            slot,
+            ssz: vec![0; n],
+            ..Default::default()
+        };
+        let blocks: Vec<_> = (0..3).map(|slot| item(slot, 8 << 20)).collect();
+        let envelopes: Vec<_> = (0..3).map(|slot| item(slot, 16 << 20)).collect();
+        let parts = frames(&blocks, &envelopes);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|(p, k)| fits(p, k)));
+        let slots: Vec<_> = parts
+            .iter()
+            .flat_map(|(p, _)| p.iter().map(|b| b.slot))
+            .collect();
+        assert_eq!(slots, [1, 2, 0]);
+    }
+
+    #[test]
+    fn protobuf_framing_splits_a_batch_that_ssz_fits() {
+        let item = |slot, n| Envelope {
+            slot,
+            ssz: vec![0; n],
+            fork_digest: vec![0; 4],
+            root: vec![0; 32],
+            payload_type: 1,
+            seq: u64::MAX,
+            ..Default::default()
+        };
+        let blocks: Vec<_> = (0..2).map(|slot| item(slot, 16 << 20)).collect();
+        let envelopes: Vec<_> = (0..2).map(|slot| item(slot, 16 << 20)).collect();
+        let ssz: usize = blocks.iter().chain(&envelopes).map(|e| e.ssz.len()).sum();
+        assert!(ssz <= IMPORT_CAP);
+        assert!(import_len(&blocks, &envelopes) > IMPORT_CAP);
+        let parts = frames(&blocks, &envelopes);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|(p, k)| fits(p, k)));
+    }
+
     #[test]
     fn a_request_has_the_newest_blocks_within_the_byte_limit() {
         let half = IMPORT_BYTES / 2;
@@ -1304,47 +1619,106 @@ mod tests {
     /// A stored Fulu block yields its body commitments, and a Gloas block those of its bid.
     #[test]
     fn known_of_reads_fulu_and_gloas_blob_commitments() {
-        let mut fulu = p2p_wire::testkit::fulu_block::<consensus_types::Minimal>(12);
+        let mut fulu = p2p_wire::testkit::fulu_block::<Minimal>(12);
         fulu.message.body.blob_kzg_commitments = vec![[0xab; 48]].try_into().unwrap();
-        let known = known_of::<consensus_types::Minimal>(&block_envelope(12, fulu.as_ssz_bytes()))
-            .expect("a Fulu block is a known block");
-        assert_eq!(
-            known.commitments,
-            vec![[0xab; 48]],
-            "Fulu commitments come from the block body"
-        );
+        let known = known_of::<Minimal>(&block_envelope(12, fulu.as_ssz_bytes())).unwrap();
+        assert_eq!(known.commitments, vec![[0xab; 48]]);
         assert_eq!(known.root, fulu.message.tree_hash_root().0);
         assert_eq!(known.parent, fulu.message.parent_root.0);
-        assert_eq!(
-            known.signature, fulu.signature,
-            "a Fulu known block keeps the signature of the stored block"
-        );
+        assert_eq!(known.signature, fulu.signature);
 
-        let mut gloas = p2p_wire::testkit::gloas_block::<consensus_types::Minimal>(32);
-        gloas
+        let mut gloas = p2p_wire::testkit::gloas_block::<Minimal>(32);
+        let bid = &mut gloas.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![[0xcd; 48]].try_into().unwrap();
+        let known = known_of::<Minimal>(&block_envelope(32, gloas.as_ssz_bytes())).unwrap();
+        assert_eq!(known.commitments, vec![[0xcd; 48]]);
+
+        let empty = p2p_wire::testkit::fulu_block::<Minimal>(13);
+        let known = known_of::<Minimal>(&block_envelope(13, empty.as_ssz_bytes())).unwrap();
+        assert!(known.commitments.is_empty());
+        assert!(known_of::<Minimal>(&block_envelope(12, vec![0; 8])).is_none());
+    }
+
+    fn matching_envelope(block: &GloasBlock<Minimal>) -> Envelope {
+        let bid = &block.message.body.signed_execution_payload_bid.message;
+        let mut signed = p2p_wire::testkit::gloas_envelope::<Minimal>(block.message.slot, vec![]);
+        signed.message.beacon_block_root = block.message.tree_hash_root();
+        signed.message.parent_beacon_block_root = block.message.parent_root;
+        signed.message.builder_index = bid.builder_index;
+        signed.message.payload.slot_number = block.message.slot;
+        signed.message.payload.prev_randao = bid.prev_randao;
+        signed.message.payload.gas_limit = bid.gas_limit;
+        signed.message.payload.parent_hash = bid.parent_block_hash;
+        signed.message.execution_requests = block.message.body.parent_execution_requests.clone();
+        signed.message.payload.block_hash =
+            engine_api::compute_execution_block_hash(&signed.message);
+        block_envelope(block.message.slot, signed.as_ssz_bytes())
+    }
+
+    fn edit_envelope(
+        envelope: &Envelope,
+        edit: impl FnOnce(&mut SignedExecutionPayloadEnvelope<Minimal>),
+    ) -> Envelope {
+        let mut signed =
+            SignedExecutionPayloadEnvelope::<Minimal>::from_ssz_bytes(&envelope.ssz).unwrap();
+        edit(&mut signed);
+        block_envelope(envelope.slot, signed.as_ssz_bytes())
+    }
+
+    fn sealed() -> GloasBlock<Minimal> {
+        let mut block = p2p_wire::testkit::gloas_block::<Minimal>(32);
+        let root = block
+            .message
+            .body
+            .parent_execution_requests
+            .tree_hash_root();
+        block
             .message
             .body
             .signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = vec![[0xcd; 48]].try_into().unwrap();
-        let known = known_of::<consensus_types::Minimal>(&block_envelope(32, gloas.as_ssz_bytes()))
-            .expect("a Gloas block is a known block");
-        assert_eq!(
-            known.commitments,
-            vec![[0xcd; 48]],
-            "Gloas commitments come from the bid"
-        );
+            .execution_requests_root = root;
+        let ssz = matching_envelope(&block).ssz;
+        let hash = SignedExecutionPayloadEnvelope::<Minimal>::from_ssz_bytes(&ssz).unwrap();
+        block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash = hash.message.payload.block_hash;
+        block
+    }
 
-        let empty = p2p_wire::testkit::fulu_block::<consensus_types::Minimal>(13);
-        let known = known_of::<consensus_types::Minimal>(&block_envelope(13, empty.as_ssz_bytes()))
-            .expect("a Fulu block with no blobs is still known");
-        assert!(
-            known.commitments.is_empty(),
-            "a Fulu block with no commitments schedules no column"
-        );
-        assert!(
-            known_of::<consensus_types::Minimal>(&block_envelope(12, vec![0; 8])).is_none(),
-            "bytes that are not a block are refused"
-        );
+    #[test]
+    fn envelope_matches_the_gloas_block_and_bid() {
+        let block = sealed();
+        let blocks = [block_envelope(32, block.as_ssz_bytes())];
+        let good = matching_envelope(&block);
+        assert!(envelope_matches::<Minimal>(&good, &blocks));
+        let bad_root = edit_envelope(&good, |s| {
+            s.message.beacon_block_root = Root::repeat_byte(0xee)
+        });
+        assert!(!envelope_matches::<Minimal>(&bad_root, &blocks));
+        let bad_hash = edit_envelope(&good, |s| {
+            s.message.payload.block_hash = Root::repeat_byte(0xee)
+        });
+        assert!(!envelope_matches::<Minimal>(&bad_hash, &blocks));
+        let mut builder = block.clone();
+        builder
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .builder_index = 1;
+        let tampered = edit_envelope(&matching_envelope(&builder), |s| {
+            s.message.payload.gas_used ^= 1
+        });
+        let named = [block_envelope(32, builder.as_ssz_bytes())];
+        assert!(!envelope_matches::<Minimal>(&tampered, &named));
+        let fulu = [block_envelope(
+            12,
+            p2p_wire::testkit::fulu_block::<Minimal>(12).as_ssz_bytes(),
+        )];
+        assert!(!envelope_matches::<Minimal>(&good, &fulu));
     }
 }

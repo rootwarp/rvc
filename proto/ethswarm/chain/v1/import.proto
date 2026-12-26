@@ -243,6 +243,8 @@ message BackfillProgress {
   // below it proves that. While the last slots of the window are only said to be empty, it is false. It
   // is of the window at the time it was set, and it stays true, because the window only moves up.
   bool window_complete = 3;
+  // parent_block_hash of the lowest stored Gloas block, else empty.
+  bytes oldest_parent_block_hash = 4;
 }
 
 service ImportService {

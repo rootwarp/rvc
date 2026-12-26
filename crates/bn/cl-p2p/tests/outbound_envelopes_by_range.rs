@@ -27,7 +27,7 @@ use ipc::Link;
 use libp2p::identity::Keypair;
 use libp2p::swarm::SwarmEvent;
 use network_config::{ForkName, ForkSchedule, ScheduledFork};
-use p2p_wire::rpc::codec::ContextTable;
+use p2p_wire::rpc::codec::{encode_success_chunk, ContextTable};
 use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, ForkDigest};
 use p2p_wire::testkit::{status, FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST};
 use pb::network_service_client::NetworkServiceClient;
@@ -134,6 +134,20 @@ async fn peer(has: Vec<(u64, Vec<u8>)>) -> StatusPeer {
         Some(Box::new(|_, _| PingReply::Ping(1))),
         EnvelopeRangeSpawn {
             answer: Some(Box::new(reply)),
+        },
+    )
+    .await
+}
+
+async fn peer_wire(wire: Vec<u8>) -> StatusPeer {
+    StatusPeer::spawn_with_envelope_range(
+        Box::new(|ours, _| StatusReply::Status(ours.clone())),
+        Some(Box::new(|_| MetaDataReply::MetaData(local_metadata(1, 4)))),
+        Some(Box::new(|_, _| PingReply::Ping(1))),
+        EnvelopeRangeSpawn {
+            answer: Some(Box::new(move |_, _| {
+                Some(cl_p2p::testkit::BlocksReply::Wire(wire.clone()))
+            })),
         },
     )
     .await
@@ -297,5 +311,26 @@ async fn roundtrip() {
     assert!(
         peer.envelope_requests().is_empty(),
         "the request does not go out as envelopes by root"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_answer_that_ends_inside_a_chunk_is_an_error() {
+    let first = signed(Root::repeat_byte(9), PAYLOAD_SLOT).as_ssz_bytes();
+    let next = signed(Root::repeat_byte(8), PAYLOAD_SLOT + 1).as_ssz_bytes();
+    let mut wire = encode_success_chunk(Some(GLOAS_DIGEST), &first).unwrap();
+    let second = encode_success_chunk(Some(GLOAS_DIGEST), &next).unwrap();
+    wire.extend_from_slice(&second[..second.len() / 2]);
+    let peer = peer_wire(wire).await;
+    let node = Node::with(&peer).await;
+    let (got, error) = read(node.ask(&peer, PAYLOAD_SLOT, 2).await).await;
+    assert_eq!(
+        got.len(),
+        1,
+        "the first envelope of the truncated answer comes"
+    );
+    assert!(
+        error.is_some(),
+        "a range answer that ends inside a chunk is an error"
     );
 }

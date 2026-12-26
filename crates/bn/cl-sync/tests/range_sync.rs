@@ -9,30 +9,33 @@ mod support;
 #[path = "range_sync/backfill.rs"]
 mod backfill;
 
-use chain_blocks::{Chain as Blocks, ANCHOR};
+use chain_blocks::{empty_requests, seal_bid, Chain as Blocks, ANCHOR};
 use cl_chain::import::service::{MAX_BATCH_BLOCKS, MAX_IMPORT_REQUEST_BYTES, MAX_IMPORT_STREAMS};
 use cl_sync::sync_loop::{
     not_started, Report, SyncLoop, Waits, BEFORE_GENESIS, HEAD_STAYS, NO_PEER,
 };
 use consensus_types::forked::SignedBeaconBlock;
 use consensus_types::primitives::Root;
-use consensus_types::Mainnet;
+use consensus_types::{ForkName, Mainnet};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Checkpoint, Envelope, ErrorCode, PayloadType, PeerId};
 use ethswarm_proto::p2p;
 use ethswarm_proto::sync::{GetSyncProgressResponse, SyncState};
+use ipc::envelope::DigestTable;
 use ipc::error::{wire_error, ANSWER_OVER_CAP};
 use ipc::fence::{check_request, FencedRequest as _, FencedResult as _};
 use ipc::frame::{Inbound, OutFrame};
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
-use ipc::testkit::fixture::{v1_link, SLOTS_PER_EPOCH};
+use ipc::testkit::fixture::{digest_epochs, hello, sepolia_schedule, v1_link, SLOTS_PER_EPOCH};
 use ipc::testkit::{Connection, Mode, Server};
-use ipc::ContractError;
-use network_config::{ChainConfig, Genesis};
+use ipc::{ContractError, Link};
+use network_config::{ChainConfig, ForkSchedule, Genesis, ScheduledFork};
 use p2p::network_service_server::{NetworkService, NetworkServiceServer};
 use p2p::response_chunk::Result as Item;
+use p2p_wire::testkit::{fulu_block, gloas_block, gloas_envelope};
 use pb::import_service_server::{ImportService, ImportServiceServer};
+use ssz::{Decode, Encode};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -48,6 +51,7 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::tokio_stream::{iter, pending, StreamExt};
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
+use tree_hash::TreeHash;
 
 /// The finalized epoch of cl-chain. Its checkpoint is the block [`ANCHOR`] at slot [`START`].
 const EPOCH: u64 = 353_024;
@@ -60,22 +64,61 @@ thread_local! {
     static TIME: Cell<u64> = const { Cell::new(CLOCK) };
 }
 
-/// The config of the export with the values of the serve window, which is then 69 epochs:
-/// `3 * 16 * 32 // (2 * 32 + 3 * 16) // 2` is 6.
-fn config() -> ChainConfig {
+/// The replay config. Delay 63 makes the serve window 69 epochs. Delay 64 makes it 70.
+fn config_with_delay(delay: u64) -> ChainConfig {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../testing/replay/config.yaml"
     );
     let yaml = std::fs::read_to_string(path).unwrap()
-        + "MIN_VALIDATOR_WITHDRAWABILITY_DELAY: 63\n\
-           CHURN_LIMIT_QUOTIENT_GLOAS: 16\n\
-           CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32\n";
+        + &format!(
+            "MIN_VALIDATOR_WITHDRAWABILITY_DELAY: {delay}\n\
+             CHURN_LIMIT_QUOTIENT_GLOAS: 16\n\
+             CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32\n"
+        );
     ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap()
 }
 
 fn clock() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(TIME.get())
+}
+
+fn link_at_gloas(epoch: u64) -> Link {
+    let base = sepolia_schedule();
+    let schedule = ForkSchedule::new(
+        ScheduledFork {
+            version: base.fork_version(ForkName::Fulu),
+            epoch: base.fork_epoch(ForkName::Fulu).expect("Fulu is scheduled"),
+        },
+        ScheduledFork {
+            version: base.fork_version(ForkName::Gloas),
+            epoch,
+        },
+    )
+    .expect("Gloas is not before Fulu");
+    let mut local = hello(1, 1);
+    for entry in &mut local.fork_schedule {
+        if entry.fork == ethswarm_proto::common::ForkName::Gloas as i32 {
+            entry.epoch = epoch;
+        }
+    }
+    let entries = digest_epochs()
+        .into_iter()
+        .map(|item| {
+            let at = if item.fork == ForkName::Gloas {
+                epoch
+            } else {
+                item.epoch
+            };
+            (at, item.fork, item.digest)
+        })
+        .collect();
+    Link::new::<Mainnet>(
+        local,
+        1,
+        schedule,
+        DigestTable::new(entries).expect("digest epochs stay ordered"),
+    )
 }
 
 /// What a peer claims, and what it gives.
@@ -135,8 +178,8 @@ struct Below {
     /// The first slot of the window.
     window: u64,
     complete: bool,
-    /// The slots of each `backfill` batch.
     batches: Vec<Vec<u64>>,
+    envelopes: Vec<Vec<u64>>,
     /// It takes this many batches before `refusals`.
     takes: usize,
     /// The next answers to one: the code, and the block that cl-chain names.
@@ -166,6 +209,22 @@ struct State {
     taken: Vec<u64>,
     /// The first slot of each `ImportBatch` request.
     imports: Vec<u64>,
+    bad_envelope: bool,
+    gloas_slot: u64,
+    gloas_epoch: Option<u64>,
+    wide_window: bool,
+    envelope_asked: Vec<(String, u64, u64)>,
+    envelope_fail: Option<ErrorCode>,
+    envelope_fail_peer: Option<String>,
+    envelope_partial: bool,
+    envelope_closed: bool,
+    envelope_noroom: bool,
+    full_payloads: bool,
+    envelope_omit: Option<u64>,
+    bad_envelope_peer: Option<String>,
+    bad_sig: bool,
+    lose_once: bool,
+    store_half_once: bool,
     /// The peer, the first slot and the number of slots of each `RequestBlocksByRange`.
     asked: Vec<(String, u64, u64)>,
     /// How many requests there were at each `GetChainStatus`.
@@ -187,6 +246,7 @@ struct Script {
     branches: Arc<Mutex<BTreeMap<u64, Blocks>>>,
     /// A place for each open `ImportBatch` stream.
     streams: Arc<Semaphore>,
+    link: Link,
 }
 
 impl Script {
@@ -196,10 +256,78 @@ impl Script {
 
     /// The block at `slot` of the branch `empty`, if there is one.
     fn block(&self, empty: u64, slot: u64) -> Option<Envelope> {
-        let mut branches = self.branches.lock().unwrap();
         let first = START + empty;
+        if slot <= first {
+            return None;
+        }
+        let (gloas_slot, full) = {
+            let state = self.state();
+            (state.gloas_slot, state.full_payloads)
+        };
+        if gloas_slot > START {
+            return Some(self.mixed_at(first, slot, gloas_slot).0);
+        }
+        if full {
+            return Some(self.full_at(first, slot));
+        }
+        let mut branches = self.branches.lock().unwrap();
         let branch = branches.entry(empty).or_insert_with(|| Blocks::new(first));
-        (slot > first).then(|| branch.stable(slot, false))
+        Some(branch.stable(slot, false))
+    }
+
+    fn full_at(&self, first: u64, slot: u64) -> Envelope {
+        let (parent, parent_hash) = if slot == first + 1 {
+            (ANCHOR, Root::repeat_byte(0x30))
+        } else {
+            let before = self.full_at(first, slot - 1);
+            let signed =
+                consensus_types::gloas::SignedBeaconBlock::<Mainnet>::from_ssz_bytes(&before.ssz)
+                    .unwrap();
+            let bid = &signed.message.body.signed_execution_payload_bid.message;
+            (signed.message.tree_hash_root(), bid.block_hash)
+        };
+        let mut block = gloas_block::<Mainnet>(slot);
+        block.message.parent_root = parent;
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = parent_hash;
+        bid.execution_requests_root = empty_requests().tree_hash_root();
+        seal_bid(&mut block);
+        self.wire(slot, block.as_ssz_bytes())
+    }
+
+    fn wire(&self, slot: u64, ssz: Vec<u8>) -> Envelope {
+        Envelope {
+            fork_digest: self
+                .link
+                .fork_digest_at_slot(slot)
+                .expect("scheduled")
+                .to_vec(),
+            slot,
+            payload_type: PayloadType::SignedBeaconBlock as i32,
+            ssz,
+            ..Default::default()
+        }
+    }
+
+    fn mixed_at(&self, first: u64, slot: u64, gloas_slot: u64) -> (Envelope, Root) {
+        let parent = if slot == first + 1 {
+            ANCHOR
+        } else {
+            self.mixed_at(first, slot - 1, gloas_slot).1
+        };
+        let (ssz, root) = if slot < gloas_slot {
+            let mut block = fulu_block::<Mainnet>(slot);
+            block.message.parent_root = parent;
+            (block.as_ssz_bytes(), block.message.tree_hash_root())
+        } else {
+            let mut block = gloas_block::<Mainnet>(slot);
+            block.message.parent_root = parent;
+            let bid = &mut block.message.body.signed_execution_payload_bid.message;
+            bid.execution_requests_root = empty_requests().tree_hash_root();
+            seal_bid(&mut block);
+            (block.as_ssz_bytes(), block.message.tree_hash_root())
+        };
+        (self.wire(slot, ssz), root)
     }
 
     /// The root of the block at `slot` on `parent`, which came from [`Self::block`].
@@ -273,16 +401,36 @@ impl Script {
     fn fill(&self, batch: &pb::ImportBatchRequestBody) -> pb::ImportBatchResponseBody {
         let slots: Vec<u64> = batch.blocks.iter().map(|block| block.slot).collect();
         let mut state = self.state();
-        let below = &mut state.below;
-        let refusal = if below.refusals.is_empty() || below.batches.len() < below.takes {
-            let next = below.oldest - 1;
-            let links = slots.last().is_none_or(|last| *last == next);
+        let fresh: Vec<u64> = slots
+            .iter()
+            .copied()
+            .filter(|slot| *slot < state.below.oldest)
+            .collect();
+        let stored = fresh.is_empty();
+        let mut refusal = if stored {
+            None
+        } else if state.below.refusals.is_empty() || state.below.batches.len() < state.below.takes {
+            let next = state.below.oldest - 1;
+            let links = fresh.last().is_none_or(|last| *last == next);
             let last = u32::try_from(slots.len()).unwrap().checked_sub(1);
             (!links).then_some((ErrorCode::NotFound, last))
         } else {
-            Some(below.refusals.remove(0))
+            Some(state.below.refusals.remove(0))
         };
-        below.batches.push(slots.clone());
+        let envelope_fault =
+            refusal.is_none() && state.bad_sig && !batch.payload_envelopes.is_empty();
+        if envelope_fault {
+            state.bad_sig = false;
+            refusal = Some((ErrorCode::Invalid, None));
+        }
+        state.below.batches.push(slots.clone());
+        state.below.envelopes.push(
+            batch
+                .payload_envelopes
+                .iter()
+                .map(|item| item.slot)
+                .collect(),
+        );
         let mut answer = pb::ImportBatchResponseBody {
             batch_id: batch.batch_id.clone(),
             request_id: batch.request_id,
@@ -291,13 +439,29 @@ impl Script {
         };
         if let Some((code, item)) = refusal {
             answer.error = Some(wire_error(code, "scripted"));
-            let item = item.map(pb::import_failed_item::Item::Block);
+            let item = if envelope_fault {
+                Some(pb::import_failed_item::Item::PayloadEnvelope(0))
+            } else {
+                item.map(pb::import_failed_item::Item::Block)
+            };
             answer.failed_item = item.map(|item| pb::ImportFailedItem { item: Some(item) });
             return answer;
         }
         answer.imported = slots.len() as u64;
-        below.oldest = slots.first().copied().unwrap_or(below.oldest);
-        below.complete |= below.oldest <= below.window;
+        if state.store_half_once && fresh.len() >= 2 {
+            state.store_half_once = false;
+            state.below.oldest = fresh[fresh.len() / 2];
+            answer.error = Some(wire_error(ErrorCode::ResourceUnavailable, "half"));
+            answer.imported = 0;
+            return answer;
+        }
+        state.below.oldest = fresh.first().copied().unwrap_or(state.below.oldest);
+        state.below.complete |= state.below.oldest <= state.below.window;
+        if state.lose_once {
+            state.lose_once = false;
+            answer.error = Some(wire_error(ErrorCode::ResourceUnavailable, "lost"));
+            answer.imported = 0;
+        }
         answer
     }
 
@@ -307,7 +471,7 @@ impl Script {
         requests: Streaming<pb::ImportBatchRequest>,
         answers: &mpsc::Sender<Result<pb::ImportBatchResponse, Status>>,
     ) -> Result<(), ContractError> {
-        let link = v1_link();
+        let link = self.link.clone();
         let mut requests = link.open(Inbound::new(requests)).await?;
         let (generation, hello) = stream_hello(&link.local())?;
         let mut last_id = 0;
@@ -338,6 +502,51 @@ impl Script {
 /// `parent_root` in the SSZ bytes of a signed Gloas block (`chain_blocks` asserts the place).
 fn parent_of(block: &Envelope) -> Root {
     Root::from_slice(&block.ssz[116..148])
+}
+
+fn parent_hash(block: &Envelope) -> Option<Vec<u8>> {
+    let block =
+        consensus_types::gloas::SignedBeaconBlock::<Mainnet>::from_ssz_bytes(&block.ssz).ok()?;
+    Some(
+        block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_hash
+            .to_vec(),
+    )
+}
+
+fn envelope_of(block: &Envelope, bad: bool) -> Option<Envelope> {
+    let signed =
+        consensus_types::gloas::SignedBeaconBlock::<Mainnet>::from_ssz_bytes(&block.ssz).ok()?;
+    let bid = &signed.message.body.signed_execution_payload_bid.message;
+    let mut envelope = gloas_envelope::<Mainnet>(signed.message.slot, vec![]);
+    envelope.message.beacon_block_root = if bad {
+        Root::repeat_byte(0xee)
+    } else {
+        signed.message.tree_hash_root()
+    };
+    envelope.message.parent_beacon_block_root = signed.message.parent_root;
+    envelope.message.builder_index = bid.builder_index;
+    envelope.message.payload.slot_number = signed.message.slot;
+    envelope.message.payload.prev_randao = bid.prev_randao;
+    envelope.message.payload.gas_limit = bid.gas_limit;
+    envelope.message.payload.parent_hash = bid.parent_block_hash;
+    envelope.message.payload.block_hash =
+        engine_api::compute_execution_block_hash(&envelope.message);
+    envelope.message.execution_requests = empty_requests();
+    let digest = v1_link()
+        .fork_digest_at_slot(signed.message.slot)
+        .expect("scheduled");
+    Some(Envelope {
+        fork_digest: digest.to_vec(),
+        slot: signed.message.slot,
+        payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+        ssz: envelope.as_ssz_bytes(),
+        ..Default::default()
+    })
 }
 
 /// `check_batch` of `cl_chain::import::service`, which is private, and its checks of each block.
@@ -372,7 +581,8 @@ impl ImportService for Script {
             (state.below.oldest, state.below.complete)
         };
         let oldest = self.block(0, oldest_slot);
-        let parent = oldest.map_or(ANCHOR, |block| parent_of(&block));
+        let parent = oldest.as_ref().map_or(ANCHOR, parent_of);
+        let child = oldest.as_ref().and_then(parent_hash).unwrap_or_default();
         let mut state = self.state();
         let asked = state.asked.len();
         state.rounds.push(asked);
@@ -392,6 +602,7 @@ impl ImportService for Script {
                 oldest_slot,
                 oldest_parent_root: parent.to_vec(),
                 window_complete,
+                oldest_parent_block_hash: child,
             }),
         }))
     }
@@ -510,7 +721,7 @@ impl NetworkService for Script {
             Gives::Two(empty, _, to) if start <= to => self.blocks(empty, start, count),
             Gives::Two(_, empty, _) => self.blocks(empty, start, count),
         };
-        let (_, hello) = stream_hello(&v1_link().local()).unwrap();
+        let (_, hello) = stream_hello(&self.link.local()).unwrap();
         let mut frames = vec![Ok(p2p::RequestBlocksByRangeResponse::hello(hello))];
         for item in items {
             let item = p2p::ResponseChunk {
@@ -525,6 +736,93 @@ impl NetworkService for Script {
             Gives::Silence => Ok(Response::new(Box::pin(frames.chain(pending())))),
             _ => Ok(Response::new(Box::pin(frames))),
         }
+    }
+
+    async fn request_payload_envelopes_by_range(
+        &self,
+        request: Request<p2p::RequestPayloadEnvelopesByRangeRequest>,
+    ) -> Result<Response<Self::RequestPayloadEnvelopesByRangeStream>, Status> {
+        let request = request.into_inner();
+        let peer = request.target.unwrap().peer.unwrap();
+        let (start, count) = (request.start_slot, request.count);
+        let asked = {
+            let state = self.state();
+            let asked = state.peers.iter().find(|p| p.id == peer.id);
+            asked.expect("a peer of the list").clone()
+        };
+        let until = asked.last.min(start + count - 1);
+        let start = start.max(asked.first);
+        let count = (until + 1).saturating_sub(start);
+        let (bad, gloas_slot, fail, fail_peer, partial, closed, noroom, omit, bad_peer) = {
+            let mut state = self.state();
+            state
+                .envelope_asked
+                .push((peer.id.clone(), request.start_slot, request.count));
+            (
+                state.bad_envelope,
+                state.gloas_slot,
+                state.envelope_fail,
+                state.envelope_fail_peer.clone(),
+                state.envelope_partial,
+                state.envelope_closed,
+                state.envelope_noroom,
+                state.envelope_omit,
+                state.bad_envelope_peer.clone(),
+            )
+        };
+        let refused = start < gloas_slot;
+        let fail = fail.filter(|_| fail_peer.as_ref().is_none_or(|id| id == &peer.id));
+        let bad = bad && bad_peer.as_ref().is_none_or(|id| id == &peer.id);
+        let err = |code, why| vec![Item::Error(wire_error(code, why))];
+        let items: Vec<Item> = if refused {
+            err(
+                ErrorCode::ResourceUnavailable,
+                "3: start is below the Gloas window",
+            )
+        } else if noroom && request.count > 1 {
+            err(
+                ErrorCode::ResourceUnavailable,
+                "the next envelope does not fit a share",
+            )
+        } else if let Some(code) = fail {
+            err(code, "scripted envelope answer")
+        } else {
+            let mut items: Vec<Item> = (start..start + count)
+                .filter_map(|slot| self.block(0, slot))
+                .filter(|block| omit != Some(block.slot))
+                .enumerate()
+                .filter_map(|(i, block)| envelope_of(&block, bad).map(|item| (i, item)))
+                .map(|(i, envelope)| {
+                    Item::Chunk(Envelope {
+                        seq: i as u64 + 1,
+                        ..envelope
+                    })
+                })
+                .collect();
+            if partial || closed {
+                items.truncate(1);
+            }
+            if partial {
+                items.push(Item::Error(wire_error(
+                    ErrorCode::ResourceUnavailable,
+                    "ended early",
+                )));
+            }
+            items
+        };
+        let (_, hello) = stream_hello(&self.link.local()).unwrap();
+        let mut frames = vec![Ok(p2p::RequestPayloadEnvelopesByRangeResponse::hello(
+            hello,
+        ))];
+        for item in items {
+            let chunk = p2p::ResponseChunk {
+                peer: Some(peer.clone()),
+                result: Some(item),
+            };
+            let body = p2p::RequestPayloadEnvelopesByRangeResponseBody { item: Some(chunk) };
+            frames.push(Ok(p2p::RequestPayloadEnvelopesByRangeResponse::body(body)));
+        }
+        Ok(Response::new(Box::pin(iter(frames))))
     }
 
     /// As cl-p2p does, a peer with a fault that ends the connection is gone.
@@ -548,8 +846,6 @@ impl NetworkService for Script {
             -> Self::RequestDataColumnsByRangeStream;
         request_data_columns_by_root(RequestDataColumnsByRootRequest)
             -> Self::RequestDataColumnsByRootStream;
-        request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest)
-            -> Self::RequestPayloadEnvelopesByRangeStream;
         request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest)
             -> Self::RequestPayloadEnvelopesByRootStream;
         confirm_data_columns(ConfirmDataColumnsRequest) -> p2p::ConfirmDataColumnsResponse;
@@ -610,14 +906,23 @@ impl Sync {
             },
             known: BTreeSet::from([ANCHOR]),
             head: START,
+            gloas_slot: START,
             ..Default::default()
         }));
         let script = Script {
             state: Arc::clone(&state),
             branches: Arc::default(),
             streams: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
+            link: v1_link(),
         };
         setup(&script);
+        let mut script = script;
+        let gloas_epoch = script.state().gloas_epoch;
+        if let Some(epoch) = gloas_epoch {
+            script.link = link_at_gloas(epoch);
+        }
+        let link = script.link.clone();
+        let delay = if script.state().wide_window { 64 } else { 63 };
         let chain = ImportServiceServer::new(script.clone());
         let chain = chain.max_decoding_message_size(MAX_IMPORT_REQUEST_BYTES);
         let routes = Routes::new(chain).add_service(NetworkServiceServer::new(script));
@@ -629,8 +934,8 @@ impl Sync {
         let sync = SyncLoop {
             chain: server.transport.clone(),
             p2p: server.transport.clone(),
-            link: v1_link(),
-            config: config(),
+            link,
+            config: config_with_delay(delay),
             genesis: Genesis {
                 genesis_time: CLOCK - age,
                 ..support::GENESIS
