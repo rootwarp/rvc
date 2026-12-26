@@ -52,7 +52,7 @@ pub struct KnownBlock {
     pub root: [u8; 32],
     /// `parent_root` of the block. A later block continues the chain only when it names the previous root.
     pub parent: [u8; 32],
-    /// `blob_kzg_commitments` of the block's bid, one per cell.
+    /// `blob_kzg_commitments` of a Fulu body or a Gloas bid, one per cell.
     pub commitments: Vec<[u8; 48]>,
 }
 
