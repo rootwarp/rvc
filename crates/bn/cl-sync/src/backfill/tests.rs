@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, Notify};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
+use tree_hash::TreeHash;
 
 /// Gloas on the fixture schedule, then 64 mainnet epochs.
 const CHECKPOINT: u64 = 353_024 * SLOTS_PER_EPOCH;
@@ -133,13 +134,41 @@ fn sidecar(slot: u64, index: u64) -> Vec<u8> {
     bytes
 }
 
+fn fulu_sidecar(slot: u64, index: u64, root: Root) -> (Vec<u8>, [u8; 32]) {
+    let mut sidecar = consensus_types::fulu::DataColumnSidecar::<Mainnet> {
+        index,
+        column: vec![FixedVector::default(); 1].try_into().unwrap(),
+        kzg_commitments: vec![[0x11; 48]; 1].try_into().unwrap(),
+        kzg_proofs: vec![[0u8; 48]; 1].try_into().unwrap(),
+        signed_block_header: consensus_types::common::SignedBeaconBlockHeader {
+            message: consensus_types::common::BeaconBlockHeader {
+                slot,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body_root: Root::ZERO,
+            },
+            signature: [0; 96],
+        },
+        kzg_commitments_inclusion_proof: Default::default(),
+    };
+    sidecar.signed_block_header.message.body_root = root;
+    let header = sidecar.signed_block_header.message.tree_hash_root().0;
+    (sidecar.as_ssz_bytes(), header)
+}
+
 fn envelope(link: &Link, slot: u64, index: u64, seq: u64) -> Envelope {
+    let ssz = if slot < CHECKPOINT {
+        fulu_sidecar(slot, index, Root::ZERO).0
+    } else {
+        sidecar(slot, index)
+    };
     Envelope {
         fork_digest: link.fork_digest_at_slot(slot).unwrap().to_vec(),
         slot,
         payload_type: PayloadType::DataColumnSidecar as i32,
         seq,
-        ssz: sidecar(slot, index),
+        ssz,
         ..Default::default()
     }
 }
@@ -1083,4 +1112,56 @@ fn an_import_over_the_frame_cap_is_split() {
     let second = super::import_chunk(&mut ready);
     assert_eq!(second.len(), 1);
     assert!(ready.is_empty());
+}
+
+/// A backfill round fills the last Fulu slot and the first Gloas slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backfill_round_crosses_the_fulu_gloas_boundary() {
+    let fulu_slot = CHECKPOINT - 1;
+    let (_, fulu_root) = fulu_sidecar(fulu_slot, COLUMNS[0], Root::ZERO);
+    let commitment = [0x11u8; 48];
+    let blocks = BTreeMap::from([
+        (
+            fulu_slot,
+            KnownBlock {
+                root: fulu_root,
+                parent: [0; 32],
+                commitments: vec![commitment],
+            },
+        ),
+        (
+            CHECKPOINT,
+            KnownBlock {
+                root: [0; 32],
+                parent: fulu_root,
+                commitments: vec![commitment],
+            },
+        ),
+    ]);
+    let job = Job::new(fulu_slot, COLUMNS, blocks).unwrap();
+    let link = v1_link();
+    let state = Arc::new(State::new(link.clone(), HashSet::new()));
+    let conn = serve(Arc::clone(&state)).await;
+    let progress = run::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &NetworkCaps::PRESET_BOUND,
+        conn.transport,
+        "a",
+    )
+    .await
+    .expect("the round across the fork completes");
+    assert_eq!(
+        progress.earliest_available_slot, fulu_slot,
+        "the claim drops into the Fulu slot"
+    );
+    for slot in [fulu_slot, CHECKPOINT] {
+        for index in COLUMNS {
+            assert!(
+                progress.imported.contains(&(slot, index)),
+                "slot {slot} column {index} is imported"
+            );
+        }
+    }
 }
