@@ -1430,6 +1430,7 @@ dependencies = [
  "cl-chain",
  "cl-sync",
  "consensus-types",
+ "engine-api",
  "ethereum_ssz",
  "ethswarm-proto",
  "getrandom 0.3.4",
@@ -1442,6 +1443,7 @@ dependencies = [
  "network-config",
  "p2p-wire",
  "proptest",
+ "prost",
  "rustix",
  "rustls",
  "serde",
@@ -2382,6 +2384,7 @@ name = "engine-api"
 version = "0.9.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-rlp",
  "consensus-types",
  "ethereum_ssz",
  "proptest",

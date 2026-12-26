@@ -43,6 +43,7 @@ network-config = { workspace = true }
 state-transition = { workspace = true }
 # Range sync (`range`): the request limits of the p2p spec. No libp2p.
 p2p-wire = { workspace = true }
+engine-api = { workspace = true }
 # `SignedExecutionPayloadEnvelope::from_ssz_bytes` on an envelope of a range answer.
 # The package name is ethereum_ssz. The Rust library name is ssz.
 ethereum_ssz = { workspace = true }
@@ -72,6 +73,7 @@ tracing = { workspace = true }
 # The workspace rustix entry already enables `fs` and `process`.
 rustix = { workspace = true }
 getrandom = { workspace = true }
+prost = { workspace = true }
 
 [dev-dependencies]
 # test-config: tests/service.rs runs the test binary cl-sync-test, and tests/contract.rs serves

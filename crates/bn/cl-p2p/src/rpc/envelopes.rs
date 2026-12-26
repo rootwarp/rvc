@@ -141,9 +141,11 @@ pub struct FetchedEnvelopes {
 /// Why an answer has no more envelopes.
 #[derive(Debug, Default)]
 pub enum AnswerEnd {
-    /// The stream ended or failed.
+    /// The stream ended between chunks.
     #[default]
     Closed,
+    /// The stream ended inside a chunk.
+    Cut,
     /// The peer sent an error chunk with this code.
     Refused(ResultCode),
     /// The next one did not fit in what was left of [`MAX_ENVELOPE_BYTES`].
@@ -518,7 +520,7 @@ pub(crate) fn finish(
         Err(error) if out.envelopes.is_empty() => return Err(error),
         Err(ReadError::EnvelopeShare { .. }) => AnswerEnd::NoRoom,
         Err(ReadError::Deadline(which)) => AnswerEnd::Late(which),
-        Err(ReadError::Io(_)) => AnswerEnd::Closed,
+        Err(ReadError::Io(_)) => AnswerEnd::Cut,
         Err(error) => AnswerEnd::Fault(error),
     };
     Ok(out)
@@ -755,7 +757,7 @@ mod tests {
         assert_eq!(answer.envelopes[0].ssz, ssz);
         // With one byte more the body is read, and the stream ends before it.
         let answer = read_within(free, roots, wire).await.unwrap();
-        assert!(matches!(answer.end, AnswerEnd::Closed), "{:?}", answer.end);
+        assert!(matches!(answer.end, AnswerEnd::Cut), "{:?}", answer.end);
     }
 
     /// The first chunk does not fit: our limit, and no fault of the peer.
@@ -930,7 +932,7 @@ mod tests {
     }
 
     /// The stream ends inside a chunk: the peer left, or it ended an exchange that took too long. That
-    /// is no proof of a fault, at no place of the chunk.
+    /// is no proof of a fault, at no place of the chunk. A cut is not a clean close.
     #[tokio::test]
     async fn a_stream_that_ends_inside_a_chunk_is_no_fault() {
         let roots = vec![Root::repeat_byte(1), Root::repeat_byte(2)];
@@ -941,7 +943,7 @@ mod tests {
                 .await
                 .expect("the first one is good");
             assert_eq!(answer.envelopes.len(), 1);
-            assert!(matches!(answer.end, AnswerEnd::Closed), "{:?}", answer.end);
+            assert!(matches!(answer.end, AnswerEnd::Cut), "{:?}", answer.end);
 
             let err = read(roots.clone(), cut.to_vec()).await.unwrap_err();
             let failure = outbound_failure(OutboundFailure::Io(err));

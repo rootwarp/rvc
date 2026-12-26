@@ -170,6 +170,43 @@ fn with_deposits(slot: u64, parent: Root, n: usize) -> gloas::SignedBeaconBlock<
     block.message.body.parent_execution_requests.deposits =
         ProgressiveVariableList::new(vec![deposit(); n]).expect("deposits are unbounded");
     block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .execution_requests_root = empty_requests().tree_hash_root();
+    seal_bid(&mut block);
+    block
+}
+
+/// The bid names the execution block hash of the matching envelope of this slot.
+pub fn seal_bid(block: &mut gloas::SignedBeaconBlock<Mainnet>) {
+    let bid = &block.message.body.signed_execution_payload_bid.message;
+    let mut envelope = p2p_wire::testkit::gloas_envelope::<Mainnet>(block.message.slot, vec![]);
+    envelope.message.beacon_block_root = block.message.tree_hash_root();
+    envelope.message.parent_beacon_block_root = block.message.parent_root;
+    envelope.message.builder_index = bid.builder_index;
+    envelope.message.payload.slot_number = block.message.slot;
+    envelope.message.payload.prev_randao = bid.prev_randao;
+    envelope.message.payload.gas_limit = bid.gas_limit;
+    envelope.message.payload.parent_hash = bid.parent_block_hash;
+    envelope.message.execution_requests = empty_requests();
+    let hash = engine_api::compute_execution_block_hash(&envelope.message);
+    block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .block_hash = hash;
+}
+pub fn empty_requests() -> gloas::ExecutionRequests<Mainnet> {
+    gloas::ExecutionRequests {
+        deposits: Default::default(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
+    }
 }
 fn deposit() -> DepositRequest {
     DepositRequest {

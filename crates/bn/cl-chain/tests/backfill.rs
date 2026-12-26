@@ -18,9 +18,11 @@ use cl_chain::persist::budget::{Floor, FloorWatcher, FsSpace, FsStats, GIB, MIB}
 use cl_chain::persist::durable::FileSet;
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, MAX_BLS_SETS};
 use consensus_types::fulu::Transaction;
-use consensus_types::gloas::SignedBeaconBlock;
+use consensus_types::gloas::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 use consensus_types::primitives::Root;
-use consensus_types::signing::{compute_domain, compute_signing_root, DOMAIN_BEACON_PROPOSER};
+use consensus_types::signing::{
+    compute_domain, compute_signing_root, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
+};
 use consensus_types::{EthSpec, Minimal};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::verify::BlsSet;
@@ -35,7 +37,7 @@ use store_schema::keys::{BACKFILL_COMPLETE_KEY, OLDEST_SLOT_KEY};
 use store_schema::stamp::Stamp;
 use store_schema::tables::META;
 use store_schema::txn::{self, Update};
-use store_schema::{backfill, finalized};
+use store_schema::{backfill, envelopes, finalized};
 use support::{export_block, fixture, orphan, Answer, FakeVerify, SetClock, QUEUE, VERIFY_TIMEOUT};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -540,6 +542,13 @@ async fn only_new_blocks_are_checked_and_stored() {
         oldest_slot: 3,
         oldest_parent_root: root(&low[1]).to_vec(),
         window_complete: false,
+        oldest_parent_block_hash: high[0]
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_hash
+            .to_vec(),
     };
     assert_eq!(stored, want);
 
@@ -754,4 +763,205 @@ async fn an_import_goes_before_the_next_part() {
     let served = served.lock().unwrap();
     assert_eq!(*served, [Some(true)], "the import before part 2");
     assert_eq!(node.progress(), (1, true));
+}
+
+fn empty_requests() -> consensus_types::gloas::ExecutionRequests<Minimal> {
+    consensus_types::gloas::ExecutionRequests {
+        deposits: Default::default(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
+    }
+}
+
+fn sealed_chain(slots: impl IntoIterator<Item = u64>) -> Vec<Block> {
+    let template = export_block(1);
+    let requests_root = empty_requests().tree_hash_root();
+    let mut parent = Root::repeat_byte(0x77);
+    let mut parent_payload = Root::repeat_byte(0x30);
+    slots
+        .into_iter()
+        .map(|slot| {
+            let mut block = template.clone();
+            block.message.slot = slot;
+            block.message.parent_root = parent;
+            block.message.proposer_index = slot % 64;
+            let bid = &mut block.message.body.signed_execution_payload_bid.message;
+            (
+                bid.slot,
+                bid.builder_index,
+                bid.execution_requests_root,
+                bid.parent_block_hash,
+            ) = (
+                slot,
+                BUILDER_INDEX_SELF_BUILD,
+                requests_root,
+                parent_payload,
+            );
+            let hash = engine_api::compute_execution_block_hash(&envelope_of(&block).message);
+            block
+                .message
+                .body
+                .signed_execution_payload_bid
+                .message
+                .block_hash = hash;
+            parent_payload = hash;
+            parent = root(&block);
+            block
+        })
+        .collect()
+}
+
+fn reseal(block: &mut Block) {
+    let hash = envelope_of(block).message.payload.block_hash;
+    block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .block_hash = hash;
+}
+
+fn envelope_of(block: &Block) -> SignedExecutionPayloadEnvelope<Minimal> {
+    let bid = &block.message.body.signed_execution_payload_bid.message;
+    let mut envelope = p2p_wire::testkit::gloas_envelope::<Minimal>(block.message.slot, vec![]);
+    envelope.message.beacon_block_root = root(block);
+    envelope.message.parent_beacon_block_root = block.message.parent_root;
+    envelope.message.builder_index = bid.builder_index;
+    envelope.message.payload.slot_number = block.message.slot;
+    envelope.message.payload.prev_randao = bid.prev_randao;
+    envelope.message.payload.gas_limit = bid.gas_limit;
+    envelope.message.payload.parent_hash = bid.parent_block_hash;
+    envelope.message.payload.block_hash =
+        engine_api::compute_execution_block_hash(&envelope.message);
+    envelope.message.execution_requests = empty_requests();
+    envelope
+}
+
+fn has_envelope(node: &Node, block: &Block) -> bool {
+    let txn = node.env.begin_ro_txn().unwrap();
+    envelopes::stored(&txn, &root(block).0).unwrap().is_some()
+}
+
+fn ssz_env(items: &[SignedExecutionPayloadEnvelope<Minimal>]) -> Vec<Vec<u8>> {
+    items.iter().map(Encode::as_ssz_bytes).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_stores_the_envelope_of_each_gloas_block() {
+    let chain = sealed_chain(1..=4);
+    let (anchor, below) = chain.split_last().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::new(dir.path(), anchor, FakeVerify::new(Answer::Valid));
+    let envelopes: Vec<_> = below.iter().map(envelope_of).collect();
+    node.backfill
+        .import_with_envelopes(ssz(below), ssz_env(&envelopes))
+        .await
+        .expect("a batch of Gloas blocks and matching envelopes is stored");
+    for block in below {
+        assert!(node.holds(block) && has_envelope(&node, block));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_envelope_stores_nothing() {
+    let gloas_slot = Minimal::slots_per_epoch();
+    let mut fulu = p2p_wire::testkit::fulu_block::<Minimal>(gloas_slot - 1);
+    fulu.message.parent_root = Root::repeat_byte(0x77);
+    let mut anchor = sealed_chain(gloas_slot..=gloas_slot).pop().unwrap();
+    anchor.message.parent_root = fulu.message.tree_hash_root();
+    let mut envelope = envelope_of(&anchor);
+    envelope.message.beacon_block_root = fulu.message.tree_hash_root();
+    envelope.message.payload.slot_number = fulu.message.slot;
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::with(
+        dir.path(),
+        &anchor.as_ssz_bytes(),
+        FakeVerify::new(Answer::Valid),
+        Setup {
+            config: gloas_from(1),
+            ..Setup::default()
+        },
+    );
+    let error = node
+        .backfill
+        .import_with_envelopes(vec![fulu.as_ssz_bytes()], vec![envelope.as_ssz_bytes()])
+        .await
+        .expect_err("an envelope on a Fulu block");
+    assert!(matches!(error, BackfillError::BadEnvelope { .. }));
+    let txn = node.env.begin_ro_txn().unwrap();
+    assert!(
+        store_schema::blocks::stored(&txn, &fulu.message.tree_hash_root().0)
+            .unwrap()
+            .is_none()
+    );
+
+    let chain = sealed_chain(1..=3);
+    let (anchor, below) = chain.split_last().unwrap();
+    type Edit = fn(&mut SignedExecutionPayloadEnvelope<Minimal>);
+    let cases: [(&str, Edit); 4] = [
+        ("another block root", |e| {
+            e.message.beacon_block_root = Root::repeat_byte(0xee)
+        }),
+        ("another slot", |e| e.message.payload.slot_number ^= 1),
+        ("another block hash", |e| {
+            e.message.payload.block_hash = Root::repeat_byte(0xee)
+        }),
+        ("another builder index", |e| e.message.builder_index = 1),
+    ];
+    for (why, edit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(dir.path(), anchor, FakeVerify::new(Answer::Valid));
+        let mut envelopes: Vec<_> = below.iter().map(envelope_of).collect();
+        edit(&mut envelopes[0]);
+        let error = node
+            .backfill
+            .import_with_envelopes(ssz(below), ssz_env(&envelopes))
+            .await
+            .expect_err(why);
+        assert!(matches!(error, BackfillError::BadEnvelope { .. }));
+        node.assert_only(anchor, below);
+    }
+
+    let mut chain = sealed_chain(1..=3);
+    let mut parent = Root::repeat_byte(0x77);
+    for block in &mut chain {
+        block.message.parent_root = parent;
+        block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .builder_index = 1;
+        reseal(block);
+        parent = root(block);
+    }
+    let (anchor, below) = chain.split_last().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::new(dir.path(), anchor, FakeVerify::new(Answer::Valid));
+    let mut envelopes: Vec<_> = below.iter().map(envelope_of).collect();
+    envelopes[0].message.builder_index = 1;
+    envelopes[0].message.payload.gas_used ^= 1;
+    let error = node
+        .backfill
+        .import_with_envelopes(ssz(below), ssz_env(&envelopes))
+        .await
+        .expect_err("a builder payload whose bytes do not hash to the bid");
+    assert!(matches!(error, BackfillError::BadEnvelope { .. }));
+    node.assert_only(anchor, below);
+
+    let chain = sealed_chain(1..=3);
+    let (anchor, below) = chain.split_last().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let verify = FakeVerify::answers(vec![Answer::Valid, Answer::Invalid]);
+    let node = Node::new(dir.path(), anchor, verify);
+    let envelopes: Vec<_> = below.iter().map(envelope_of).collect();
+    let error = node
+        .backfill
+        .import_with_envelopes(ssz(below), ssz_env(&envelopes))
+        .await
+        .expect_err("a bad envelope signature");
+    assert!(matches!(error, BackfillError::BadEnvelopeSignature));
+    node.assert_only(anchor, below);
 }

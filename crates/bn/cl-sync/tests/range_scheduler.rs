@@ -381,7 +381,7 @@ async fn no_eligible_peer_parks() {
         sync.update(peers).await;
         sync.idle().await;
         assert!(sync.calls.try_recv().is_err(), "no request goes out");
-        assert_eq!(sync.clock.sleeps(), [], "and no timer runs");
+        assert!(sync.clock.sleeps().is_empty(), "and no timer runs");
         assert!(!sync.run.is_finished());
     }
 
@@ -813,7 +813,7 @@ async fn peers_that_all_fail_are_asked_once_for_each_update() {
         }
         sync.idle().await;
         assert!(sync.calls.try_recv().is_err(), "update {update}");
-        assert_eq!(sync.clock.sleeps(), [], "update {update}");
+        assert!(sync.clock.sleeps().is_empty(), "update {update}");
     }
 }
 

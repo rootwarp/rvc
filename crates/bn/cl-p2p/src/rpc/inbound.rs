@@ -3755,7 +3755,10 @@ impl<E: EthSpec> Control<E> {
                 match &response.end {
                     AnswerEnd::Late(which) => self.metrics.timed_out(*which),
                     AnswerEnd::Fault(_) => self.metrics.invalid_data(Direction::Outbound),
-                    AnswerEnd::Closed | AnswerEnd::Refused(_) | AnswerEnd::NoRoom => {}
+                    AnswerEnd::Closed
+                    | AnswerEnd::Cut
+                    | AnswerEnd::Refused(_)
+                    | AnswerEnd::NoRoom => {}
                 }
                 if range {
                     self.envelopes_range_done(request_id, Ok(response));

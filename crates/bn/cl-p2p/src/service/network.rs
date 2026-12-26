@@ -650,7 +650,7 @@ impl<E: EthSpec> NetworkServer<E> {
         if came < asked_n || matches!(end, AnswerEnd::Fault(_)) {
             let mut why = format!("{came} of {asked_n} envelopes came");
             let code = match end {
-                AnswerEnd::Closed => ErrorCode::ResourceUnavailable,
+                AnswerEnd::Closed | AnswerEnd::Cut => ErrorCode::ResourceUnavailable,
                 AnswerEnd::Refused(code) => {
                     why.push_str(&format!(", and the peer sent error {}", code.as_byte()));
                     ErrorCode::ResourceUnavailable
@@ -675,8 +675,8 @@ impl<E: EthSpec> NetworkServer<E> {
     }
 }
 
-/// The envelopes of one range answer. A missing envelope is legal: a short or empty answer is
-/// kept, and only a fault, a refusal, our memory limit or the time adds an error.
+/// The envelopes of one range answer. A missing envelope is legal: a short or empty answer that
+/// ends between chunks is kept. A cut, a fault, a refusal, our memory limit or the time adds an error.
 async fn envelopes_range_answer<E: EthSpec>(
     calls: &mpsc::Sender<OutboundCall<E>>,
     ask: EnvelopesRangeAsk,
@@ -738,6 +738,11 @@ async fn envelopes_range_answer<E: EthSpec>(
     let mut items = envelope_items(Some(peer), envelopes);
     match end {
         AnswerEnd::Closed => {}
+        AnswerEnd::Cut => items.push(error(
+            Some(peer),
+            ErrorCode::ResourceUnavailable,
+            "the stream ended inside a chunk",
+        )),
         AnswerEnd::Refused(code) => items.push(error(
             Some(peer),
             ErrorCode::ResourceUnavailable,
