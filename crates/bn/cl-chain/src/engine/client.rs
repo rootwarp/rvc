@@ -87,7 +87,7 @@
 use super::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use super::reach::{ElReach, Heard, ReachCall};
 use super::verdict::{self, ElVerdict, Reason};
-use consensus_types::gloas::{ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope};
+use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests};
 use consensus_types::EthSpec;
 use engine_api::new_payload_v5_params_ref;
 use ethswarm_proto::engine as pb;
@@ -1131,23 +1131,22 @@ pub const MAX_NEW_PAYLOAD_JSON_BYTES: usize = 33_554_432;
 
 /// The `engine_newPayloadV5` params of `envelope`, whose committed bid is `bid`, as JSON (the
 /// `data` of a `NewPayloadRequest`), or `None` if they would be larger than
-/// [`MAX_NEW_PAYLOAD_JSON_BYTES`]. A payload whose transactions, block access list and
-/// `extra_data` are past the cap as hex alone is refused before the params are built. Otherwise
-/// the encoder stops at the first byte past the cap, so the body never grows past it. The encoder
-/// reads the payload in place, and the body takes one buffer of at most 2 times the SSZ: a request
-/// has no other copy of the payload.
+/// [`MAX_NEW_PAYLOAD_JSON_BYTES`]. Params whose transactions, block access list, `extra_data`,
+/// withdrawal addresses and execution requests are past the cap as hex alone are refused before
+/// the params are built. Otherwise the encoder stops at the first byte past the cap, so the body
+/// never grows past it. The encoder reads the payload in place, and the body takes one buffer of
+/// at most 2 times the SSZ: a request has no other copy of the payload.
 #[must_use]
 pub fn new_payload_json<E: EthSpec>(
     envelope: &ExecutionPayloadEnvelope<E>,
     bid: &ExecutionPayloadBid<E>,
 ) -> Option<Vec<u8>> {
-    let floor = hex_floor(&envelope.payload);
+    let floor = hex_floor(envelope);
     if floor > MAX_NEW_PAYLOAD_JSON_BYTES {
         return None;
     }
-    let requests = envelope.execution_requests.ssz_bytes_len();
     // Each transaction has `"0x",` too, and the other fields have their names.
-    let size = floor + 5 * envelope.payload.transactions.len() + 2 * requests + JSON_OF_FIELDS;
+    let size = floor + 5 * envelope.payload.transactions.len() + JSON_OF_FIELDS;
     json_within(
         &new_payload_v5_params_ref(envelope, bid),
         size,
@@ -1159,16 +1158,66 @@ pub fn new_payload_json<E: EthSpec>(
 /// its execution requests: with 21 versioned hashes and 16 withdrawals they take less.
 const JSON_OF_FIELDS: usize = 8 * 1024;
 
-/// A lower bound on the JSON size of `payload`'s params: every byte of a transaction, of the
-/// block access list and of `extra_data` is two hex digits.
-fn hex_floor<E: EthSpec>(payload: &ExecutionPayload<E>) -> usize {
+/// Bytes of one `Withdrawal.address`. The Engine API writes it as `DATA`: two hex digits each.
+const WITHDRAWAL_ADDRESS_BYTES: usize = 20;
+
+/// A lower bound on the JSON size of `envelope`'s params: every byte of a transaction, of the
+/// block access list, of `extra_data`, of each withdrawal address and of each execution-request
+/// blob is two hex digits.
+fn hex_floor<E: EthSpec>(envelope: &ExecutionPayloadEnvelope<E>) -> usize {
+    let payload = &envelope.payload;
     payload
         .transactions
         .iter()
         .map(|transaction| transaction.len())
-        .chain([payload.block_access_list.len(), payload.extra_data.len()])
+        .chain([
+            payload.block_access_list.len(),
+            payload.extra_data.len(),
+            payload
+                .withdrawals
+                .len()
+                .saturating_mul(WITHDRAWAL_ADDRESS_BYTES),
+            execution_request_bytes(&envelope.execution_requests),
+        ])
         .fold(0, usize::saturating_add)
         .saturating_mul(2)
+}
+
+/// The bytes of `get_execution_requests_list`: a type byte and the SSZ of each non-empty group.
+fn execution_request_bytes<E: EthSpec>(requests: &ExecutionRequests<E>) -> usize {
+    [
+        nonempty_request_bytes(
+            requests.deposits.is_empty(),
+            requests.deposits.ssz_bytes_len(),
+        ),
+        nonempty_request_bytes(
+            requests.withdrawals.is_empty(),
+            requests.withdrawals.ssz_bytes_len(),
+        ),
+        nonempty_request_bytes(
+            requests.consolidations.is_empty(),
+            requests.consolidations.ssz_bytes_len(),
+        ),
+        nonempty_request_bytes(
+            requests.builder_deposits.is_empty(),
+            requests.builder_deposits.ssz_bytes_len(),
+        ),
+        nonempty_request_bytes(
+            requests.builder_exits.is_empty(),
+            requests.builder_exits.ssz_bytes_len(),
+        ),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
+}
+
+/// `1 + ssz_len` when the group is present, else 0.
+fn nonempty_request_bytes(is_empty: bool, ssz_len: usize) -> usize {
+    if is_empty {
+        0
+    } else {
+        1usize.saturating_add(ssz_len)
+    }
 }
 
 /// `value` as JSON if it takes at most `cap` bytes; `None` if it takes more or does not encode. The
@@ -1591,7 +1640,192 @@ fn lost_in_transport(code: Code) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use consensus_types::primitives::Hash32;
+    use consensus_types::gloas::{
+        DepositRequest, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
+        ExecutionRequests, Transaction, Withdrawal, WithdrawalRequest,
+    };
+    use consensus_types::primitives::{Address, Hash32, B256, U256};
+    use consensus_types::Minimal;
+    use ssz_types::typenum::Unsigned;
+    use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+
+    fn list<T, N: Unsigned>(items: Vec<T>) -> ProgressiveVariableList<T, N> {
+        ProgressiveVariableList::new(items).expect("within the list bound")
+    }
+
+    /// A `Minimal` envelope with the given payload DATA, withdrawals and requests.
+    fn envelope(
+        extra_data: &[u8],
+        transactions: Vec<Vec<u8>>,
+        withdrawals: Vec<Withdrawal>,
+        requests: ExecutionRequests<Minimal>,
+    ) -> ExecutionPayloadEnvelope<Minimal> {
+        ExecutionPayloadEnvelope {
+            payload: ExecutionPayload {
+                parent_hash: Hash32::repeat_byte(0x11),
+                fee_recipient: Address::repeat_byte(0xab),
+                state_root: B256::repeat_byte(0x33),
+                receipts_root: B256::repeat_byte(0x44),
+                logs_bloom: FixedVector::from_elem(0x55),
+                prev_randao: B256::repeat_byte(0x66),
+                block_number: 1,
+                gas_limit: 30_000_000,
+                gas_used: 0,
+                timestamp: 1,
+                extra_data: VariableList::new(extra_data.to_vec()).expect("extra_data bound"),
+                base_fee_per_gas: U256::from(7u64),
+                block_hash: Hash32::repeat_byte(0x77),
+                transactions: list(
+                    transactions
+                        .into_iter()
+                        .map(|bytes| Transaction::new(bytes).expect("transaction"))
+                        .collect(),
+                ),
+                withdrawals: list(withdrawals),
+                blob_gas_used: 0,
+                excess_blob_gas: 0,
+                block_access_list: list(vec![0xc0]),
+                slot_number: 1,
+            },
+            execution_requests: requests,
+            builder_index: 3,
+            beacon_block_root: B256::repeat_byte(0xbb),
+            parent_beacon_block_root: B256::repeat_byte(0xaa),
+        }
+    }
+
+    fn no_requests() -> ExecutionRequests<Minimal> {
+        ExecutionRequests {
+            deposits: list(vec![]),
+            withdrawals: list(vec![]),
+            consolidations: list(vec![]),
+            builder_deposits: list(vec![]),
+            builder_exits: list(vec![]),
+        }
+    }
+
+    fn withdrawal() -> Withdrawal {
+        Withdrawal {
+            index: 1,
+            validator_index: 2,
+            address: Address::repeat_byte(0x88),
+            amount: 3,
+        }
+    }
+
+    fn withdrawal_request() -> WithdrawalRequest {
+        WithdrawalRequest {
+            source_address: Address::repeat_byte(0x22),
+            validator_pubkey: [0x33; 48],
+            amount: 4,
+        }
+    }
+
+    fn bid(envelope: &ExecutionPayloadEnvelope<Minimal>) -> ExecutionPayloadBid<Minimal> {
+        ExecutionPayloadBid {
+            parent_block_hash: envelope.payload.parent_hash,
+            parent_block_root: B256::repeat_byte(0xcc),
+            block_hash: envelope.payload.block_hash,
+            prev_randao: envelope.payload.prev_randao,
+            fee_recipient: envelope.payload.fee_recipient,
+            gas_limit: envelope.payload.gas_limit,
+            builder_index: envelope.builder_index,
+            slot: envelope.payload.slot_number,
+            value: 0,
+            execution_payment: 0,
+            blob_kzg_commitments: list(vec![]),
+            execution_requests_root: B256::ZERO,
+        }
+    }
+
+    /// The floor of a payload with `extra_data` `ethswarm` (8 bytes) and a one-byte access list
+    /// is 18: two hex digits for each of those nine bytes.
+    #[test]
+    fn hex_floor_counts_the_payload_data_fields() {
+        let envelope = envelope(b"ethswarm", vec![], vec![], no_requests());
+        assert_eq!(
+            hex_floor(&envelope),
+            18,
+            "the floor must count extra_data and the block access list"
+        );
+    }
+
+    /// One withdrawal adds the 40 hex digits of its 20-byte address. A floor that ignores
+    /// withdrawals stays 18.
+    #[test]
+    fn hex_floor_counts_each_withdrawal_address() {
+        let envelope = envelope(b"ethswarm", vec![], vec![withdrawal()], no_requests());
+        assert_eq!(
+            hex_floor(&envelope),
+            58,
+            "the floor must count the hex of each withdrawal address"
+        );
+    }
+
+    /// One withdrawal request is a type byte and 76 SSZ bytes, 154 hex digits. A floor that
+    /// ignores requests stays 18.
+    #[test]
+    fn hex_floor_counts_each_execution_request_byte() {
+        let mut requests = no_requests();
+        requests.withdrawals = list(vec![withdrawal_request()]);
+        let envelope = envelope(b"ethswarm", vec![], vec![], requests);
+        assert_eq!(
+            hex_floor(&envelope),
+            172,
+            "the floor must count the hex of each execution-request blob"
+        );
+    }
+
+    /// Requests and withdrawals add together, and the floor stays at most the JSON length.
+    #[test]
+    fn hex_floor_counts_requests_and_withdrawals_together() {
+        let mut requests = no_requests();
+        requests.withdrawals = list(vec![withdrawal_request()]);
+        let envelope = envelope(
+            b"ethswarm",
+            vec![vec![0x02, 0xf8]],
+            vec![withdrawal()],
+            requests,
+        );
+        // 8 extra_data + 1 access list + 2 transaction + 20 address + 77 request bytes.
+        assert_eq!(
+            hex_floor(&envelope),
+            216,
+            "the floor must count requests and withdrawals with the payload DATA"
+        );
+        let json = new_payload_json(&envelope, &bid(&envelope)).expect("under the JSON cap");
+        assert!(
+            hex_floor(&envelope) <= json.len(),
+            "the floor must not exceed the JSON length"
+        );
+    }
+
+    /// A request-heavy envelope must keep the reserved JSON capacity at most 2 times the SSZ
+    /// plus 64 KiB. A second count of the execution requests reserves about 4 times the SSZ.
+    #[test]
+    fn a_request_heavy_envelope_keeps_the_json_capacity_within_two_times_the_ssz() {
+        let mut requests = no_requests();
+        requests.deposits = list(
+            (0..40_000)
+                .map(|index| DepositRequest {
+                    pubkey: [0x11; 48],
+                    withdrawal_credentials: B256::repeat_byte(0x22),
+                    amount: 32_000_000_000,
+                    signature: [0x33; 96],
+                    index,
+                })
+                .collect(),
+        );
+        let envelope = envelope(b"ethswarm", vec![], vec![], requests);
+        let ssz = envelope.ssz_bytes_len();
+        let json = new_payload_json(&envelope, &bid(&envelope)).expect("under the JSON cap");
+        let bound = 2 * ssz + 64 * 1024;
+        assert!(
+            json.capacity() <= bound,
+            "the JSON capacity must stay within 2 times the SSZ plus 64 KiB: capacity {}, bound {bound}",
+            json.capacity()
+        );
+    }
 
     /// Two calls find one session stale. The first opens another. The second then retires only
     /// the session of its own call, so the new one stays.
