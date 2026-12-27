@@ -52,7 +52,7 @@
 //!   in place) and writes the version row. It does not fill the finalized slot index of an
 //!   upgraded env ([`finalized`]). It owns the env's layout on disk:
 //!   the directory 0750 (a setgid bit kept), `mdbx.dat` 0640, `mdbx.lck` 0660, whatever the
-//!   umask, on every open; the files take the directory's group (the store group).
+//!   umask, on every open; the deployment gives the directory its group ([`mod@env`]).
 //! - [`env::open_reader`]: `MDBX_RDONLY` with the same options; it never opens or creates the
 //!   writer guard, and refuses a version or a table name it does not know, as the writer does,
 //!   and a version-1 or -2 env the writer has not upgraded yet.

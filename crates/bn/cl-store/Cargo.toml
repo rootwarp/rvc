@@ -87,6 +87,8 @@ store-schema = { workspace = true, features = ["test-hooks"] }
 # Same crate libmdbx links; `cannot_write` tries writes straight through the C API.
 mdbx-sys = { workspace = true }
 tempfile = { workspace = true }
+# The follower's log test reads this thread's log. Already in Cargo.lock.
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 # test-util: a stalled GetBlocksByHead stream's tests run on a paused clock.
 # The workspace tokio entry already enables `full`. `test-util` is not in that set.
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,7 +1,7 @@
 //! The env layout the writer owns: the env directory 0750 (a setgid bit there kept), `mdbx.dat`
 //! 0640 and `mdbx.lck` 0660 (group-writable: a reader registers its read slots there), whatever
 //! the umask. The writer sets it when it creates the env and again on every open; it never
-//! changes a group, so the files take the directory's (setgid, as cl-node provisions it).
+//! changes a group: in a directory provisioned setgid the files take the directory's.
 //!
 //! Only mode bits are asserted, never a refused open, so these hold as any user, root included;
 //! scripts/store-two-users.sh checks the same layout across two users.

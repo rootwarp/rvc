@@ -6,9 +6,25 @@
 //! The env's layout on disk is the writer's ([`open_writer`]): the directory [`DIR_MODE`] (a
 //! setgid bit there kept), `mdbx.dat` [`DATA_MODE`] and `mdbx.lck` [`LOCK_MODE`], whatever
 //! the umask (the units run `UMask=0077`), set when the writer creates the env and again on
-//! every writer open. The writer never changes a group. cl-chain's unit (cl-node) gives the
-//! directory to the store group. The files are in the writer's group, or in the directory's if
-//! that is setgid (`2750`). A reader is in both.
+//! every writer open. The writer never changes a group: the files are in its own, or in the
+//! directory's if that is setgid.
+//!
+//! The deployment provisions the directory before the first open: owned by the writer, in the
+//! store group, and with a path that a reader can pass. There are two ways:
+//!
+//! - Not setgid (`0750`), as cl-node's unit of cl-chain does it: the files are in the writer's
+//!   group, and the reader (cl-store) is in both groups.
+//! - Setgid, for a reader in the store group only (`scripts/store-two-users.sh`). Make it exactly
+//!   `2750`, outside the writer's unit: the writer then needs no chmod of it. From any other mode
+//!   it does a chmod with the setgid bit, which `RestrictSUIDSGID=yes` refuses, and whose bit the
+//!   kernel clears if the writer is not in the store group. The open then fails
+//!   ([`Error::EnvMode`]).
+//!
+//! What the modes do not protect: a process that can pass the directory and is in the group of
+//! `mdbx.lck` can write or cut that file. So it can break the reader table and the writer's lock,
+//! and with them the writer. It cannot write `mdbx.dat` or replace a file. Only processes trusted
+//! like the writer belong there. The modes are also set by path, through a symlink, with no look at
+//! the owner, the link count or the inode: the directories above must be closed to other users.
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -111,8 +127,8 @@ pub const DIR_MODE: u32 = 0o750;
 /// `mdbx.dat`'s mode: the writer's, read by the store group.
 pub const DATA_MODE: u32 = 0o640;
 
-/// `mdbx.lck`'s mode: written by the store group too, whose readers register their read
-/// transactions there.
+/// `mdbx.lck`'s mode: written by its group too, whose readers register their read transactions
+/// there. That group can also corrupt the file (see the module docs).
 pub const LOCK_MODE: u32 = 0o660;
 
 /// The setgid bit, kept on the env directory.
@@ -250,7 +266,7 @@ pub fn open_writer(path: &Path, opts: WriterOptions) -> Result<WriterEnv> {
 /// MDBX creates `mdbx.dat` and `mdbx.lck` no wider than [`DATA_MODE`] and [`LOCK_MODE`],
 /// and once the env is open the directory and both files are given exactly those modes, the
 /// directory's setgid bit kept: an env created under any umask, or left wider or narrower, is
-/// laid out again. Only the modes; the files take the directory's group, never changed here.
+/// laid out again. Only the modes: no group is changed here (see the module docs).
 /// A mode that cannot be set (not the writer's file) fails the open ([`Error::EnvMode`]).
 ///
 /// Blocking: an `EAGAIN` is retried for about a second on the guard, and then for about a second
@@ -467,21 +483,35 @@ fn make_dir(path: &Path) -> Result<()> {
 /// differs: no new descriptor of a file MDBX holds, whose close would drop this process's
 /// POSIX locks on it were MDBX on them rather than OFD locks.
 fn lay_out(path: &Path) -> Result<()> {
+    lay_out_with(path, |path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    })
+}
+
+/// [`lay_out`] with the chmod given (tests).
+fn lay_out_with(
+    path: &Path,
+    mut chmod: impl FnMut(&Path, u32) -> std::io::Result<()>,
+) -> Result<()> {
     let dir = std::fs::metadata(path)?.mode();
-    set_mode(path, DIR_MODE | (dir & SETGID))?;
-    set_mode(&path.join("mdbx.dat"), DATA_MODE)?;
-    set_mode(&path.join("mdbx.lck"), LOCK_MODE)
+    set_mode(path, DIR_MODE | (dir & SETGID), &mut chmod)?;
+    set_mode(&path.join("mdbx.dat"), DATA_MODE, &mut chmod)?;
+    set_mode(&path.join("mdbx.lck"), LOCK_MODE, &mut chmod)
 }
 
 /// Sets `path`'s mode (special bits included) to `want` unless it is that already, and checks
 /// that it held: the kernel clears a setgid bit an owner outside the file's group asks for.
-fn set_mode(path: &Path, want: u32) -> Result<()> {
+fn set_mode(
+    path: &Path,
+    want: u32,
+    chmod: &mut impl FnMut(&Path, u32) -> std::io::Result<()>,
+) -> Result<()> {
     let failed = |source| Error::EnvMode { path: path.to_path_buf(), want, source };
     let found = std::fs::metadata(path).map_err(failed)?.mode() & 0o7777;
     if found == want {
         return Ok(());
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(want)).map_err(failed)?;
+    chmod(path, want).map_err(failed)?;
     let found = std::fs::metadata(path).map_err(failed)?.mode() & 0o7777;
     if found != want {
         return Err(failed(std::io::Error::other(format!("mode {found:o} after the chmod"))));
@@ -653,6 +683,66 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::WriterHeld { .. }), "{err}");
         assert_eq!(calls, WRITER_LOCK_ATTEMPTS);
+    }
+
+    fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+
+    /// An env laid out in a setgid directory, closed: 2750, 640 and 660.
+    fn laid_out() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        chmod(dir.path(), 0o2750).unwrap();
+        drop(open_writer(dir.path(), WriterOptions { max_size: MIN_MAX_SIZE }).unwrap());
+        dir
+    }
+
+    /// The path, the wanted mode and the source of an [`Error::EnvMode`].
+    fn env_mode(result: Result<()>) -> (std::path::PathBuf, u32, std::io::Error) {
+        match result {
+            Err(Error::EnvMode { path, want, source }) => (path, want, source),
+            other => panic!("not an EnvMode error: {other:?}"),
+        }
+    }
+
+    /// A chmod that is refused (a file of another user, or the setgid bit under
+    /// `RestrictSUIDSGID=yes`) is an [`Error::EnvMode`] that names the file and its mode.
+    #[test]
+    fn a_denied_chmod_is_an_env_mode_error() {
+        for (name, found, want) in
+            [("", 0o2700, 0o2750), ("mdbx.dat", 0o600, 0o640), ("mdbx.lck", 0o600, 0o660)]
+        {
+            let dir = laid_out();
+            // Not `join("")`, which adds a slash.
+            let file =
+                if name.is_empty() { dir.path().to_path_buf() } else { dir.path().join(name) };
+            chmod(&file, found).unwrap();
+            let denied = |_: &Path, _| Err(std::io::ErrorKind::PermissionDenied.into());
+            let (path, mode, source) = env_mode(lay_out_with(dir.path(), denied));
+            assert_eq!((path, mode), (file, want));
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    /// A chmod that succeeds without the setgid bit, as the kernel does it for an owner outside
+    /// the directory's group, is an [`Error::EnvMode`] too.
+    #[test]
+    fn a_mode_that_does_not_stick_is_an_env_mode_error() {
+        let dir = laid_out();
+        chmod(dir.path(), 0o2700).unwrap();
+        let clears = |path: &Path, mode| chmod(path, mode & !SETGID);
+        let (path, mode, source) = env_mode(lay_out_with(dir.path(), clears));
+        assert_eq!((path.as_path(), mode), (dir.path(), 0o2750));
+        assert_eq!(source.to_string(), "mode 750 after the chmod");
+    }
+
+    /// An env that has the exact layout needs no chmod, so a sandbox that refuses them all does
+    /// not stop the writer.
+    #[test]
+    fn an_exact_layout_needs_no_chmod() {
+        let dir = laid_out();
+        let denied = |_: &Path, _| Err(std::io::ErrorKind::PermissionDenied.into());
+        lay_out_with(dir.path(), denied).unwrap();
     }
 
     #[test]

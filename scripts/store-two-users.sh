@@ -4,9 +4,12 @@
 #
 # Run as root (the root-tests CI job). It builds cl-store's lib test binary and cl-chain-columns'
 # fill_env example (the production writer paths, as scripts/mdbx-chk-envs.sh uses it), copies
-# both into a fresh 0755 temp directory, and makes the env directory there as cl-node
-# provisions it: owned WRITER:GROUP, setgid, mode 2750 (GROUP: READER's primary group, the
-# store group), so the files the writer creates are in GROUP. Nothing else: fill_env fills it
+# both into a fresh 0755 temp directory, and makes the env directory there. It shows what a
+# deployment whose reader is in the store group only must provision: a directory that the reader
+# can reach, owned WRITER:GROUP, mode exactly 2750 (GROUP: READER's primary group, the store
+# group), so the files the writer creates are in GROUP. cl-node's units do it another way: no
+# setgid bit, and cl-store is also in the writer's group (crates/bn/cl-node/README.md). The
+# script provisions nothing else: fill_env fills it
 # as WRITER (`sudo -u`) under umask 0077, the units' UMask=, and the writer sets every mode
 # of the [5.43] layout itself (store-schema's env: mdbx.dat 0640, mdbx.lck 0660, the
 # directory 0750, its setgid bit kept). The two tests run as READER (`sudo -u`), with
@@ -78,7 +81,7 @@ cp "$fill" "$base/fill_env"
 chmod 0755 "$base/cl-store-tests" "$base/fill_env"
 env_dir="$base/env"
 mkdir "$env_dir"
-# cl-node's provisioning: the directory and its group only. The writer sets every mode.
+# The deployment's part: the directory, its owner, group and exact mode. The writer sets the rest.
 chown "$writer:$group" "$env_dir"
 chmod 2750 "$env_dir"
 cd "$base"
