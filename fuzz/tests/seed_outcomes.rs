@@ -223,6 +223,27 @@ fn request_seeds() {
     check_requests(Protocol::BlocksByHeadV1, "rpc_chunk", head, |n| {
         body("rpc_chunk", &format!("blocks-head-request-{n}"))
     });
+    for (name, count) in [
+        ("count-0", 0u64),
+        ("count-128", 128),
+        ("count-129", 129),
+        ("count-u64-max", u64::MAX),
+    ] {
+        let decoded = decode_request(
+            Protocol::BlocksByHeadV1,
+            &body("rpc_chunk", &format!("blocks-head-request-{name}")),
+        );
+        assert_eq!(
+            decoded,
+            Ok(Request::BlocksByHead(
+                p2p_wire::rpc::messages::BlocksByHeadV1Request {
+                    beacon_root: [0x11; 32].into(),
+                    count,
+                }
+            )),
+            "{name}"
+        );
+    }
     let range = Request::EnvelopesByRange(p2p_wire::rpc::messages::EnvelopesByRangeV1Request {
         start_slot: 64,
         count: 32,

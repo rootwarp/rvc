@@ -173,13 +173,17 @@ impl Held {
     }
 }
 
-/// `block`'s bytes are the block at its root, in the fork of its slot.
+/// `block`'s bytes are the block at its root, in the fork of its slot. A root that
+/// `decode` refuses is `contract`: a half that names another block adds nothing.
 fn check<E: EthSpec>(block: &ServedBlock) -> Result<(), Failed> {
-    if decode::<E>(block)?.0.message_root().0 != block.root {
-        let why = format!("slot {}: a block of another root", block.slot);
-        return Err(Failed::server_error("contract", why));
+    match decode::<E>(block) {
+        Ok(_) => Ok(()),
+        Err(failed) if failed.why == "a block of another root" => {
+            let why = format!("slot {}: a block of another root", block.slot);
+            Err(Failed::server_error("contract", why))
+        }
+        Err(failed) => Err(failed),
     }
-    Ok(())
 }
 
 /// Serves BeaconBlocksByRoot v2 from a [`BlockSource`] (see the module docs).

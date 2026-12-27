@@ -37,7 +37,8 @@
 //!    zero chunks (L832: "zero or more"; the ≥ 1 block of L840–841 is for a root we hold).
 //! 5. **The walk's shape**: the first block is the one at `beacon_root`, each next one the
 //!    parent of the block before, at a lower slot (L819–820), each decoded by the fork of its
-//!    slot to a block of that slot. A break is `2` before the first chunk, a clean end after it.
+//!    slot to a block of that slot whose `hash_tree_root` is the envelope root. A break is `2`
+//!    before the first chunk, a clean end after it.
 //! 6. **The window again**: a finalized block at `beacon_root` below the window's start is
 //!    `3: ResourceUnavailable` (L836–838; ruling; counted as a failure of kind `window`), and a
 //!    later finalized ancestor below it ends the answer with success before it. The window does not
@@ -795,7 +796,6 @@ mod tests {
         };
         for (case, n, block, sent) in [
             ("a broken parent link", 1, sibling, 1),
-            ("a slot that does not descend", 2, fixture::at(39), 2),
             ("a block of another slot", 2, not_lower, 2),
         ] {
             let fake = Fake::new();
@@ -805,6 +805,52 @@ mod tests {
             assert_eq!(walked(&chunks), ancestry(40, sent), "{case}: a clean end");
             closed(&fake).await;
         }
+    }
+
+    /// #1646 Cole NIT 2: a store envelope whose SSZ is a valid block at the same slot, and
+    /// whose `hash_tree_root` is not the envelope root, is `2` before any chunk. Range answers
+    /// use the same `decode`.
+    #[tokio::test(start_paused = true)]
+    async fn byhead_refuses_same_slot_root_mismatch() {
+        let honest = fixture::at(40);
+        let other = fixture::block(40, fixture::parent_of(&honest), 99);
+        assert_ne!(other.root, honest.root, "the two blocks differ");
+        let substituted = ServedBlock {
+            slot: honest.slot,
+            root: honest.root,
+            fork: other.fork,
+            ssz: other.ssz,
+        };
+        let fake = Fake::new();
+        fake.replace_in_walk(0, substituted);
+        let (responder, _) = responders(&fake, None, &metrics());
+        let (chunks, _) = serve(&responder, head(honest.root, 8)).await;
+        assert_eq!(
+            only_error(&chunks),
+            Some(ResultCode::ServerError),
+            "a same-slot substitution is 2"
+        );
+        closed(&fake).await;
+    }
+
+    /// #1646 Cole NIT 4: a root-linked, SSZ-valid block whose slot does not descend ends the
+    /// answer cleanly before it. The envelope root is the `hash_tree_root` of that block, so
+    /// the parent-root check and the decode both pass: only the slot guard stops it.
+    #[tokio::test(start_paused = true)]
+    async fn byhead_stops_before_a_slot_that_does_not_descend() {
+        let fake = Fake::new();
+        let parent = fixture::block(41, [0xaa; 32], 9);
+        let head_block = fixture::block(41, parent.root, 8);
+        fake.add(parent.clone());
+        fake.add(head_block.clone());
+        let (responder, _) = responders(&fake, None, &metrics());
+        let (chunks, _) = serve(&responder, head(head_block.root, 8)).await;
+        assert_eq!(
+            walked(&chunks),
+            [(41, head_block.root)],
+            "a clean end before the slot that does not descend"
+        );
+        closed(&fake).await;
     }
 
     /// #230 (Vera): the walk stops at `min(count, 128)` blocks whatever the store sends: no
