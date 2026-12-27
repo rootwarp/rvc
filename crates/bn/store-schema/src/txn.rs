@@ -45,9 +45,8 @@
 //!
 //! ```compile_fail,E0624
 //! # use store_schema::env::WriterEnv;
-//! fn raw(writer: &WriterEnv) -> store_schema::Result<()> {
-//!     writer.begin_rw_txn()?.commit()?;
-//!     Ok(())
+//! fn raw(writer: &WriterEnv) {
+//!     let _ = writer.begin_rw_txn();
 //! }
 //! ```
 //!
