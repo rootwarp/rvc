@@ -509,6 +509,26 @@ fn rpc_chunk(seeds: &mut Vec<Seed>, status: &[u8], metadata: &[u8], ping: &[u8])
         requests(seeds, target, i | REQUEST_SELECTOR, prefix, Some(request));
         block_chunks(seeds, target, i, protocol, prefix);
     }
+    // #1645 N4 / #1646: BlocksByHead `count` at the edges the codec and the responder clamp.
+    let head_index = index(Protocol::BlocksByHeadV1) | REQUEST_SELECTOR;
+    for (name, count) in [
+        ("count-0", 0u64),
+        ("count-128", 128),
+        ("count-129", 129),
+        ("count-u64-max", u64::MAX),
+    ] {
+        let ssz = BlocksByHeadV1Request {
+            beacon_root: [0x11; 32].into(),
+            count,
+        }
+        .as_ssz_bytes();
+        seeds.push(Seed {
+            target,
+            slow: false,
+            name: format!("blocks-head-request-{name}"),
+            bytes: cat(&[&[head_index], &encode_chunk(&ssz).expect("valid request")]),
+        });
+    }
     let (protocol, prefix) = (Protocol::BlocksByRootV2, "blocks-root-");
     let i = index(protocol);
     root_requests(seeds, target, i | REQUEST_SELECTOR, protocol, prefix);

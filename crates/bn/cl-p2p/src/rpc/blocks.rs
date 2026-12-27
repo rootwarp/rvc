@@ -47,8 +47,9 @@
 //!    the answer at the last whole chunk (L1574–1575: the view changed), counted, never an
 //!    error chunk mid-stream; before the first chunk such a block breaks the contract: `2`.
 //! 8. **Bytes as stored**: each block is decoded by the fork of its slot (the envelope's, checked
-//!    by the source) and handed to the sink, which re-encodes it and picks its context bytes,
-//!    the digest of its own epoch ([`super::responder`]): codec only, no state transition.
+//!    by the source), held to its slot and to `hash_tree_root` equal to the envelope root, and
+//!    handed to the sink, which re-encodes it and picks its context bytes, the digest of its own
+//!    epoch ([`super::responder`]): codec only, no state transition.
 //!
 //! `step` above 1 is deprecated, and one block is enough of an answer (L1514–1515): the first block
 //! that exists at `start_slot`, `start_slot + step`, … up to `count` slots, looked up one slot at a
@@ -282,7 +283,8 @@ pub type RootItems = Pin<Box<dyn Stream<Item = Result<RootItem, Failed>> + Send>
 pub type WindowStart = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// `block` decoded by the fork of its slot, and its `parent_root`; one that does not decode,
-/// or decodes to a block of another slot, is `2` (`decode`).
+/// or decodes to a block of another slot, or whose `hash_tree_root` is not the envelope root,
+/// is `2` (`decode`). The envelope root is not trusted.
 pub(super) fn decode<E: EthSpec>(
     block: &ServedBlock,
 ) -> Result<(forked::SignedBeaconBlock<E>, [u8; 32]), Failed> {
@@ -291,6 +293,9 @@ pub(super) fn decode<E: EthSpec>(
             .map_err(|e| Failed::server_error("decode", format!("slot {}: {e:?}", block.slot)))?;
     if decoded.slot() != block.slot {
         return Err(Failed::server_error("decode", "a block of another slot"));
+    }
+    if decoded.message_root().0 != block.root {
+        return Err(Failed::server_error("decode", "a block of another root"));
     }
     let parent = match &decoded {
         forked::SignedBeaconBlock::Fulu(b) => b.message.parent_root.0,
@@ -1181,5 +1186,33 @@ pub(crate) mod testing {
             kind,
             why: format!("scripted {kind}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode;
+    use super::testing::{self as fixture};
+    use super::ServedBlock;
+    use consensus_types::Minimal;
+    use p2p_wire::rpc::protocols::ResultCode;
+
+    /// A stored block whose SSZ is valid at its slot, and whose `hash_tree_root` is not the
+    /// envelope root, is `2` (`decode`). The envelope root is not trusted.
+    #[test]
+    fn decode_refuses_same_slot_root_mismatch() {
+        let honest = fixture::at(40);
+        let other = fixture::block(40, fixture::parent_of(&honest), 99);
+        assert_ne!(other.root, honest.root, "the two blocks differ");
+        let substituted = ServedBlock {
+            slot: honest.slot,
+            root: honest.root,
+            fork: other.fork,
+            ssz: other.ssz,
+        };
+        let failed = decode::<Minimal>(&substituted).unwrap_err();
+        assert_eq!(failed.code, ResultCode::ServerError);
+        assert_eq!(failed.kind, "decode");
+        assert!(decode::<Minimal>(&honest).is_ok(), "the honest block");
     }
 }

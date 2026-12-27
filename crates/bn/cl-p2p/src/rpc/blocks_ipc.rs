@@ -13,10 +13,12 @@
 //!   `2: ServerError`, never decoded.
 //! - **The read stamp.** cl-p2p links no cl-store (`scripts/check-m2a-deps.sh`), so it checks
 //!   cl-store's `ReadMeta` itself, as `cl_store::stamp::check_read_meta` does: a store answer or
-//!   body without its full stamp breaks the contract. A `GetBlocksByRoot` answer is one read
-//!   transaction, so a body with another stamp than the first breaks it too, and so does one with
-//!   both a block and an `unfinalized_root`. That the bodies are of the roots asked for, once each
-//!   and in order, [`super::blocks_root`] checks of both halves.
+//!   body without its full stamp breaks the contract. A store stream (`GetBlocksByRange`,
+//!   `GetBlocksByHead`, `GetBlocksByRoot`) carries the first read's stamp on every body, so a
+//!   body with another `(as_of_seq, as_of_root, as_of_slot)` breaks the contract too. A
+//!   `GetBlocksByRoot` body with both a block and an `unfinalized_root` breaks it as well.
+//!   That the bodies are of the roots asked for, once each and in order, [`super::blocks_root`]
+//!   checks of both halves.
 //! - **Codes.** A range that cl-store refuses `OUT_OF_RANGE` (below what it has) is
 //!   `3: ResourceUnavailable`, any other failed store call `2`, one with nothing stamped or with an
 //!   env that cannot be read included ([`super::store_status`]). cl-chain's
@@ -381,7 +383,7 @@ fn root_item(
 ) -> Result<RootItem, Failed> {
     let body = &accepted.body;
     if body.error.is_some() {
-        return served(link, accepted).map(RootItem::Block);
+        return served(link, accepted, stamp).map(RootItem::Block);
     }
     check_read_meta(body.meta.as_ref())?;
     let read = body
@@ -398,7 +400,7 @@ fn root_item(
                 "a store body with a block and an unfinalized root",
             ));
         }
-        return served(link, accepted).map(RootItem::Block);
+        return served(link, accepted, stamp).map(RootItem::Block);
     }
     let root = <[u8; 32]>::try_from(body.unfinalized_root.as_slice())
         .map_err(|_| contract("a store body with neither a block nor a 32-byte root"))?;
@@ -425,9 +427,40 @@ pub(super) fn check_read_meta(meta: Option<&store::ReadMeta>) -> Result<(), Fail
     }
 }
 
+/// The stamp of a full `ReadMeta`: `as_of_seq`, `as_of_root` and `as_of_slot`.
+fn stamp_of(meta: Option<&store::ReadMeta>) -> Result<Stamp, Failed> {
+    check_read_meta(meta)?;
+    match meta {
+        Some(m) => Ok((m.as_of_seq, m.as_of_root.clone(), m.as_of_slot)),
+        None => Err(contract("a store answer without its full ReadMeta")),
+    }
+}
+
+/// Holds `first` to the stamp of this body: the first stamp is kept, a later change is
+/// `contract`. `finalized` is of the body, not of the stamp.
+fn hold_first_stamp(
+    first: &mut Option<Stamp>,
+    meta: Option<&store::ReadMeta>,
+) -> Result<(), Failed> {
+    let read = stamp_of(meta)?;
+    match first {
+        Some(held) if *held != read => Err(contract("store bodies of one answer with two stamps")),
+        Some(_) => Ok(()),
+        None => {
+            *first = Some(read);
+            Ok(())
+        }
+    }
+}
+
 /// The body of one block of a range answer: its envelope, or why there is none.
 pub(crate) trait BlockBody {
     fn envelope(self) -> Result<Envelope, Failed>;
+
+    /// The store stamp of this body, if it has one. Chain bodies have none.
+    fn meta(&self) -> Option<&store::ReadMeta> {
+        None
+    }
 }
 
 /// An error cl-store sent in the stream, after it accepted the call: a failure of the store, `2`.
@@ -458,6 +491,10 @@ impl BlockBody for store::GetBlocksByRangeResponseBody {
         self.item
             .ok_or_else(|| contract("a store body without its block"))
     }
+
+    fn meta(&self) -> Option<&store::ReadMeta> {
+        self.meta.as_ref()
+    }
 }
 
 impl BlockBody for store::GetBlocksByHeadResponseBody {
@@ -469,6 +506,10 @@ impl BlockBody for store::GetBlocksByHeadResponseBody {
         self.block
             .ok_or_else(|| contract("a store body without its block"))
     }
+
+    fn meta(&self) -> Option<&store::ReadMeta> {
+        self.meta.as_ref()
+    }
 }
 
 impl BlockBody for store::GetBlocksByRootResponseBody {
@@ -479,6 +520,10 @@ impl BlockBody for store::GetBlocksByRootResponseBody {
         }
         self.block
             .ok_or_else(|| contract("a store body without its block"))
+    }
+
+    fn meta(&self) -> Option<&store::ReadMeta> {
+        self.meta.as_ref()
     }
 }
 
@@ -528,10 +573,18 @@ pub(crate) fn call_failed(half: Half, status: &Status) -> Failed {
     }
 }
 
-/// One accepted body as a block.
-fn served<B: BlockBody>(link: &Link, accepted: Accepted<B>) -> Result<ServedBlock, Failed> {
+/// One accepted body as a block. A store body whose stamp is not `stamp`'s first is
+/// `contract`.
+fn served<B: BlockBody>(
+    link: &Link,
+    accepted: Accepted<B>,
+    stamp: &mut Option<Stamp>,
+) -> Result<ServedBlock, Failed> {
     if let Some((_, reason)) = accepted.dropped.first() {
         return Err(contract(format!("an envelope dropped: {reason}")));
+    }
+    if accepted.body.meta().is_some() {
+        hold_first_stamp(stamp, accepted.body.meta())?;
     }
     let envelope = accepted.body.envelope()?;
     if envelope.payload_type != PayloadType::SignedBeaconBlock as i32 {
@@ -567,7 +620,10 @@ where
     T: InFrame + Send + 'static,
     T::Body: Envelopes + BlockBody + Send,
 {
-    read_items(link, stream, half, step, served)
+    let mut stamp = None;
+    read_items(link, stream, half, step, move |link, accepted| {
+        served(link, accepted, &mut stamp)
+    })
 }
 
 /// What `item` makes of each body of `half`'s response `stream`, one at a time as it is read,
@@ -1144,6 +1200,102 @@ mod tests {
             ),
         ] {
             assert_eq!(call_failed(Half::Store, &status).code, code, "{status:?}");
+        }
+    }
+
+    /// #1646 Cole NIT 3: `store.proto` requires the first read's stamp on every body of a
+    /// `GetBlocksByRange` or `GetBlocksByHead` stream. A later body with another
+    /// `(as_of_seq, as_of_root, as_of_slot)` is `2` (`contract`), not a block. `finalized` is
+    /// of the body, not of the stamp: it may differ.
+    #[tokio::test]
+    async fn store_stream_holds_the_first_stamp() {
+        use crate::rpc::blocks::testing::at;
+        let link = link();
+        let (b40, b39) = (at(40), at(39));
+        let other_seq = meta().map(|m| ReadMeta { as_of_seq: 4, ..m });
+        let other_root = meta().map(|m| ReadMeta {
+            as_of_root: vec![8; 32],
+            ..m
+        });
+        let other_slot = meta().map(|m| ReadMeta {
+            as_of_slot: 41,
+            ..m
+        });
+        let not_final = meta().map(|m| ReadMeta {
+            finalized: false,
+            ..m
+        });
+
+        let range_hello = || store::GetBlocksByRangeResponse::hello(server_hello(&link));
+        let served = read(
+            vec![
+                range_hello(),
+                store_body(envelope(&b40, 1), meta()),
+                store_body(envelope(&b39, 2), not_final.clone()),
+            ],
+            Half::Store,
+        )
+        .await;
+        assert_eq!(
+            served,
+            [Ok(b40.clone()), Ok(b39.clone())],
+            "finalized may differ"
+        );
+
+        for other in [other_seq.clone(), other_root.clone(), other_slot.clone()] {
+            let refused = read(
+                vec![
+                    range_hello(),
+                    store_body(envelope(&b40, 1), meta()),
+                    store_body(envelope(&b39, 2), other.clone()),
+                ],
+                Half::Store,
+            )
+            .await;
+            assert_eq!(refused[0], Ok(b40.clone()), "{other:?}");
+            let failed = refused[1].clone().unwrap_err();
+            assert_eq!(
+                (failed.code, failed.kind),
+                (ResultCode::ServerError, "contract"),
+                "{other:?}"
+            );
+            assert_eq!(refused.len(), 2, "nothing after it");
+        }
+
+        let head_hello = || store::GetBlocksByHeadResponse::hello(server_hello(&link));
+        let served = read(
+            vec![
+                head_hello(),
+                head_body(Some(envelope(&b40, 1)), meta(), None),
+                head_body(Some(envelope(&b39, 2)), not_final, None),
+            ],
+            Half::Store,
+        )
+        .await;
+        assert_eq!(
+            served,
+            [Ok(b40.clone()), Ok(b39.clone())],
+            "finalized may differ"
+        );
+
+        for other in [other_seq, other_root, other_slot] {
+            let refused = read(
+                vec![
+                    head_hello(),
+                    head_body(Some(envelope(&b40, 1)), meta(), None),
+                    head_body(Some(envelope(&b39, 2)), other.clone(), None),
+                ],
+                Half::Store,
+            )
+            .await;
+            assert_eq!(refused[0], Ok(b40.clone()), "{other:?}");
+            let failed = refused[1].clone().unwrap_err();
+            assert_eq!(
+                (failed.code, failed.kind),
+                (ResultCode::ServerError, "contract"),
+                "{other:?}"
+            );
+            assert_eq!(refused.len(), 2, "nothing after it");
         }
     }
 
