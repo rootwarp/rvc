@@ -3022,10 +3022,18 @@ check 1 "compose pattern: a variable .env.example sets (NETWORK) does not match"
   compose_unset 'required variable NETWORK is missing a value: set NETWORK in .env'
 check 1 "compose pattern: an id with CHECKPOINT_SYNC_URL's hint does not match" \
   compose_unset 'required variable RETH_UID is missing a value: set CHECKPOINT_SYNC_URL in .env'
-# Every variable the pattern names is in .env.example and empty there, so the two cannot drift.
+# Each variable the pattern names is empty in .env.example.
 for key in $compose_ids CHECKPOINT_SYNC_URL; do
   check 0 "compose pattern: .env.example leaves $key empty" grep -qxF -- "$key=" "$ref/.env.example"
 done
+# Each hint the pattern names is the hint compose.yaml puts next to that variable
+# (${VAR:?hint}). A changed hint in compose.yaml fails these checks.
+for key in $compose_ids; do
+  check 0 "compose pattern: compose.yaml requires $key with the hint run setup.sh" \
+    grep -Fq -- "\${${key}:?run setup.sh}" "$ref/compose.yaml"
+done
+check 0 "compose pattern: compose.yaml requires CHECKPOINT_SYNC_URL with the hint set CHECKPOINT_SYNC_URL in .env" \
+  grep -Fq -- '${CHECKPOINT_SYNC_URL:?set CHECKPOINT_SYNC_URL in .env}' "$ref/compose.yaml"
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
   echo "# skip - compose.yaml checks: docker compose is not installed"
 else
@@ -3037,6 +3045,14 @@ else
   check_out 1 "compose: .env.example alone is refused until CHECKPOINT_SYNC_URL is set" \
     'CHECKPOINT_SYNC_URL is missing a value' \
     docker compose --env-file "$tmp/compose-no-checkpoint.env" -f "$ref/compose.yaml" config --quiet
+  # With CHECKPOINT_SYNC_URL set and the four ids empty, compose names one of the
+  # ids and the hint "run setup.sh". This case runs even when compose reports
+  # CHECKPOINT_SYNC_URL first for .env.example alone.
+  cp "$ref/.env.example" "$tmp/compose-no-ids.env"
+  set_env "$tmp/compose-no-ids.env" CHECKPOINT_SYNC_URL 'https://cp.example.org/v1'
+  check_out 1 "compose: empty service ids are refused with the run setup.sh hint" \
+    "required variable (${compose_ids// /|}) is missing a value: run setup\\.sh" \
+    docker compose --env-file "$tmp/compose-no-ids.env" -f "$ref/compose.yaml" config --quiet
   check_out 1 "compose: .env.example alone is refused, naming a variable it leaves unset (an id setup.sh writes, or CHECKPOINT_SYNC_URL)" \
     "$compose_unset_pattern" \
     docker compose --env-file "$ref/.env.example" -f "$ref/compose.yaml" config --quiet
