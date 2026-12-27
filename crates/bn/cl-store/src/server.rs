@@ -3162,6 +3162,22 @@ mod tests {
         "GetEnvelopesByRoot",
     ];
 
+    /// The code of a stream that the call opened, or `None` if every frame is served.
+    /// The open place of an envelope answer stays taken until the last frame is on its way, so
+    /// the test reads the stream to its end.
+    async fn stream_code<T>(answer: Result<Response<StubStream<T>>, Status>) -> Option<Code> {
+        let mut stream = match answer {
+            Err(status) => return Some(status.code()),
+            Ok(response) => response.into_inner(),
+        };
+        while let Some(frame) = stream.next().await {
+            if let Err(status) = frame {
+                return Some(status.code());
+            }
+        }
+        None
+    }
+
     /// The code `call` of [`OPENING`] fails with for `block`, or `None` if it is served.
     async fn opening_code(
         rpc: &Rpc,
@@ -3171,26 +3187,30 @@ mod tests {
     ) -> Option<Code> {
         let hello = Some(fixture::v1_link().local());
         let roots = vec![block.root.to_vec()];
-        let refused = match call {
+        match call {
             "GetBlock" => rpc
                 .get_block(timed(block_at(&block.root), wait))
                 .await
-                .err(),
+                .err()
+                .map(|status| status.code()),
             "GetChainHead" => {
                 let request = timed(pb::GetChainHeadRequest {}, wait);
-                rpc.get_chain_head(request).await.err()
+                rpc.get_chain_head(request)
+                    .await
+                    .err()
+                    .map(|status| status.code())
             }
             "GetBlocksByRange" => {
                 let request = timed(range_of(block, 1), wait);
-                rpc.get_blocks_by_range(request).await.err()
+                stream_code(rpc.get_blocks_by_range(request).await).await
             }
             "GetBlocksByRoot" => {
                 let request = pb::GetBlocksByRootRequest { roots, hello };
-                rpc.get_blocks_by_root(timed(request, wait)).await.err()
+                stream_code(rpc.get_blocks_by_root(timed(request, wait)).await).await
             }
             "GetBlocksByHead" => {
                 let request = head_request(&block.root, 1).into_inner();
-                rpc.get_blocks_by_head(timed(request, wait)).await.err()
+                stream_code(rpc.get_blocks_by_head(timed(request, wait)).await).await
             }
             "GetEnvelopesByRange" => {
                 let request = pb::GetEnvelopesByRangeRequest {
@@ -3198,15 +3218,14 @@ mod tests {
                     count: 1,
                     hello,
                 };
-                rpc.get_envelopes_by_range(timed(request, wait)).await.err()
+                stream_code(rpc.get_envelopes_by_range(timed(request, wait)).await).await
             }
             "GetEnvelopesByRoot" => {
                 let request = pb::GetEnvelopesByRootRequest { roots, hello };
-                rpc.get_envelopes_by_root(timed(request, wait)).await.err()
+                stream_code(rpc.get_envelopes_by_root(timed(request, wait)).await).await
             }
             _ => panic!("{call}"),
-        };
-        refused.map(|status| status.code())
+        }
     }
 
     /// #1636: a read stops at the earlier of the server's timeout and the caller's `grpc-timeout`.

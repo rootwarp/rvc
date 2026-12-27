@@ -1068,6 +1068,9 @@ pub struct CoreSender<E: Preset> {
     backfill: mpsc::Sender<BackfillItem>,
     /// Queue depth, deadline drops and import latency.
     metrics: GossipMetrics,
+    /// A test holds the gossip queues so they fill before the core serves them.
+    #[cfg(test)]
+    hold_gossip: watch::Sender<bool>,
 }
 
 impl<E: Preset> CoreSender<E> {
@@ -1075,6 +1078,13 @@ impl<E: Preset> CoreSender<E> {
     #[must_use]
     pub fn metrics(&self) -> GossipMetrics {
         self.metrics.clone()
+    }
+
+    /// Holds the gossip queues, or releases them. A held queue keeps its items, and the core
+    /// does not serve them. The core also leaves a queued import until the hold ends.
+    #[cfg(test)]
+    fn hold_gossip(&self, hold: bool) {
+        let _ = self.hold_gossip.send(hold);
     }
 }
 
@@ -1088,6 +1098,9 @@ pub struct CoreQueue<E: Preset> {
     data_ready: mpsc::Receiver<()>,
     backfill: mpsc::Receiver<BackfillItem>,
     metrics: GossipMetrics,
+    /// The matching side of [`CoreSender::hold_gossip`].
+    #[cfg(test)]
+    hold_gossip: watch::Receiver<bool>,
 }
 
 impl<E: Preset> CoreQueue<E> {
@@ -1133,6 +1146,8 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
     let (data_ready, data_ready_rx) = mpsc::channel(1);
     let (backfill, backfill_rx) = mpsc::channel(1);
     let metrics = GossipMetrics::default();
+    #[cfg(test)]
+    let (hold_gossip, hold_gossip_rx) = watch::channel(false);
     (
         CoreSender {
             import,
@@ -1143,6 +1158,8 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             data_ready,
             backfill,
             metrics: metrics.clone(),
+            #[cfg(test)]
+            hold_gossip,
         },
         CoreQueue {
             import: import_rx,
@@ -1152,6 +1169,8 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             data_ready: data_ready_rx,
             backfill: backfill_rx,
             metrics,
+            #[cfg(test)]
+            hold_gossip: hold_gossip_rx,
         },
     )
 }
@@ -5954,22 +5973,98 @@ async fn queued<E: Preset>(
     imports: bool,
     confirm: bool,
 ) -> Option<Event<E>> {
-    tokio::select! {
-        biased;
-        Some(()) = queue.data_ready.recv() => Some(Event::DataReady),
-        Some(item) = queue.import.recv(), if imports => Some(Event::Item(Item::Import(item))),
-        Some(item) = queue.envelope.recv(), if imports => Some(Event::Item(Item::Envelope(item))),
-        Some(item) = queue.block.recv() => {
-            queue.metrics.dequeued();
-            Some(Event::Item(Item::Gossip(item)))
+    loop {
+        let gossip_held = queue.gossip_held();
+        let mut hold = queue.hold_watch();
+        tokio::select! {
+            biased;
+            Some(()) = queue.data_ready.recv() => return Some(Event::DataReady),
+            // A test hold keeps the import queued until the hold ends. The release after the
+            // import is queued then lets the core choose the import or the gossip.
+            Some(item) = queue.import.recv(), if imports && !gossip_held => {
+                return Some(Event::Item(Item::Import(item)));
+            }
+            Some(item) = queue.envelope.recv(), if imports && !gossip_held => {
+                return Some(Event::Item(Item::Envelope(item)));
+            }
+            Some(item) = queue.block.recv(), if !gossip_held => {
+                queue.metrics.dequeued();
+                return Some(Event::Item(Item::Gossip(item)));
+            }
+            () = ready(()), if confirm => return Some(Event::Confirm),
+            Some(item) = queue.gossip.recv(), if !gossip_held => {
+                queue.metrics.dequeued();
+                return Some(Event::Item(Item::Gossip(item)));
+            }
+            Some(item) = queue.backfill.recv() => return Some(Event::Backfill(item)),
+            // Wake on every hold change. A hold that starts while this wait is open must
+            // stop the next gossip receive; a wait that only watches while held misses it.
+            // A closed watch completes this arm, so the next loop sees that the hold is gone
+            // and the select can see that every queue is closed.
+            () = hold_changed(&mut hold), if queue.hold_open() => {
+                queue.mark_hold_seen();
+            }
+            else => return None,
         }
-        () = ready(()), if confirm => Some(Event::Confirm),
-        Some(item) = queue.gossip.recv() => {
-            queue.metrics.dequeued();
-            Some(Event::Item(Item::Gossip(item)))
+    }
+}
+
+impl<E: Preset> CoreQueue<E> {
+    /// `true` while a test holds the gossip queues. A closed watch is not a hold, so a drop of
+    /// the last sender cannot trap gossip that is already queued.
+    fn gossip_held(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.hold_open() && *self.hold_gossip.borrow()
         }
-        Some(item) = queue.backfill.recv() => Some(Event::Backfill(item)),
-        else => None,
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// A clone of the gossip-hold watch. A build without `cfg(test)` has no hold.
+    fn hold_watch(&self) -> Option<watch::Receiver<bool>> {
+        #[cfg(test)]
+        {
+            Some(self.hold_gossip.clone())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    /// Marks the current hold as seen. The clone in [`queued`] does not update this receiver.
+    fn mark_hold_seen(&mut self) {
+        #[cfg(test)]
+        {
+            let _ = self.hold_gossip.borrow_and_update();
+        }
+    }
+
+    /// `true` while the hold sender is alive. A closed watch must not keep [`queued`] awake.
+    fn hold_open(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.hold_gossip.has_changed().is_ok()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+/// Completes when a test changes the gossip hold, or when that watch closes. A build without
+/// `cfg(test)` never holds. A closed watch must complete, so [`queued`] can see that the hold
+/// ended and that every queue is closed.
+async fn hold_changed(hold: &mut Option<watch::Receiver<bool>>) {
+    match hold {
+        Some(hold) => {
+            let _ = hold.changed().await;
+        }
+        None => pending::<()>().await,
     }
 }
 
@@ -6622,42 +6717,91 @@ mod tests {
         samples[samples.len() / 2]
     }
 
-    /// One import of the slot 1 block. `flood` keeps the gossip queue full during the import.
+    /// Gossip items that make a wrong queue order miss the import bound. 64 cheap exits stay
+    /// inside the 2 ms slack.
+    #[cfg(feature = "test-hooks")]
+    const GOSSIP_LOAD: u64 = 256;
+
+    /// One import of the slot 1 block. `flood` fills the gossip queue before the import.
+    /// The hold ends after the import is queued, so the core can take gossip during the import.
     #[cfg(feature = "test-hooks")]
     async fn import_latency_ns(flood: bool) -> u128 {
-        let (sender, items) = queue::<Minimal>(64);
+        let (sender, items) = queue::<Minimal>(GOSSIP_LOAD as usize);
+        let mut registry = prometheus_client::registry::Registry::default();
+        sender.metrics().register_in(&mut registry);
+        // Hold gossip before the core starts, so both samples wake the core the same way.
+        sender.hold_gossip(true);
         let writer = import_core()
             .spawn(items, Arc::new(AlwaysValid), Handle::current())
             .expect("the core thread starts");
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flood_task = if flood {
-            let sender = sender.clone();
-            let stop = Arc::clone(&stop);
-            Some(tokio::spawn(async move {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = sender
-                        .check_gossip_operation(voluntary_exit(), None, deadline)
-                        .await;
-                }
-            }))
-        } else {
-            None
-        };
-        if flood {
+        // Decode the fixture before the import. A decode during the import is not import work.
+        let block = slot_one_block();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Both samples serve 64 gossip items before the import, so the core is warm either way.
+        for _ in 0..64 {
+            sender
+                .check_gossip_operation(voluntary_exit(), None, deadline)
+                .await
+                .expect("the gossip queue has a place");
+        }
+        sender.hold_gossip(false);
+        let drain_until = Instant::now() + Duration::from_secs(10);
+        while sender.metrics().depth() > 0 {
+            assert!(
+                Instant::now() < drain_until,
+                "the gossip queue must drain before the import"
+            );
             tokio::task::yield_now().await;
         }
-        let start = std::time::Instant::now();
-        let served = sender
-            .import(slot_one_block())
-            .expect("the import queue has a place")
-            .await
-            .expect("the core answers the import");
-        let elapsed = start.elapsed().as_nanos();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(task) = flood_task {
-            task.abort();
+        sender.hold_gossip(true);
+        // Keep the reply receivers. A dropped receiver lets the core skip the gossip work.
+        let mut replies = Vec::new();
+        if flood {
+            // The core can serve one item before it sees the hold. Fill until the queue stays full.
+            let full_until = Instant::now() + Duration::from_secs(10);
+            loop {
+                while sender.metrics().depth() < GOSSIP_LOAD {
+                    assert!(
+                        Instant::now() < full_until,
+                        "the gossip queue must fill before the import"
+                    );
+                    replies.push(
+                        sender
+                            .check_gossip_operation(voluntary_exit(), None, deadline)
+                            .await
+                            .expect("the gossip queue has a place"),
+                    );
+                }
+                tokio::task::yield_now().await;
+                if sender.metrics().depth() == GOSSIP_LOAD {
+                    break;
+                }
+                assert!(
+                    Instant::now() < full_until,
+                    "the hold must keep the gossip queue full before the import"
+                );
+            }
+            assert_eq!(
+                sender.metrics().depth(),
+                GOSSIP_LOAD,
+                "the gossip queue must be full before the import"
+            );
         }
+        let answer = sender.import(block).expect("the import queue has a place");
+        // Same release on both samples. Gossip can then compete with the queued import.
+        sender.hold_gossip(false);
+        let served = answer.await.expect("the core answers the import");
+        // The core records submit-to-answer. The caller clock also waits for this task to run
+        // again, and that wait grows when the suite is busy.
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let elapsed = text
+            .lines()
+            .find(|line| line.starts_with("chain_block_import_duration_nanoseconds{"))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|nanos| nanos.parse::<u128>().ok())
+            .expect("the core records the import duration");
+        drop(replies);
         drop(sender);
         writer.join().expect("the core thread does not panic");
         assert!(
@@ -6668,13 +6812,56 @@ mod tests {
         elapsed
     }
 
+    /// A wait in [`queued`] ends when the last sender drops, even if that drop closes the hold.
+    #[tokio::test]
+    async fn queued_stops_when_the_last_sender_drops() {
+        let (sender, mut items) = queue::<Minimal>(8);
+        let mut wait = Box::pin(queued(&mut items, true, false));
+        tokio::select! {
+            biased;
+            _event = &mut wait => panic!("queued ended before the last sender dropped"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(sender);
+        let event = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("queued must stop after the last sender drops");
+        assert!(event.is_none(), "a closed queue must end the wait");
+    }
+
+    /// A drop of the last sender during a hold must not keep gossip queued.
+    #[tokio::test]
+    async fn queued_serves_held_gossip_after_the_last_sender_drops() {
+        let (sender, mut items) = queue::<Minimal>(8);
+        sender.hold_gossip(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let _reply = sender
+            .check_gossip_operation(voluntary_exit(), None, deadline)
+            .await
+            .expect("the gossip queue has a place");
+        let mut wait = Box::pin(queued(&mut items, true, false));
+        tokio::select! {
+            biased;
+            _event = &mut wait => panic!("queued ended before the last sender dropped"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(sender);
+        let event = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("queued must take the held gossip after the last sender drops");
+        assert!(
+            matches!(event, Some(Event::Item(Item::Gossip(_)))),
+            "a drop during a hold must not trap queued gossip"
+        );
+    }
+
     /// With a saturated gossip queue, block import latency stays within 10% of the idle case.
     #[cfg(feature = "test-hooks")]
     #[tokio::test(flavor = "multi_thread")]
     async fn import_priority() {
         let mut idle = Vec::new();
         let mut loaded = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..64 {
             idle.push(import_latency_ns(false).await);
             loaded.push(import_latency_ns(true).await);
         }

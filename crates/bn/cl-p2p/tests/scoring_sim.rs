@@ -266,7 +266,12 @@ mod scoring_sim {
 
             let known = gossip_cfg.topic_set().map_err(|e| e.to_string())?;
             // The invalid sender joins first so the mesh keeps it when honest peers arrive.
+            // It listens so honest peers can keep a mesh with it after the node grafts it out.
             let mut invalid = gossip_peer(Keypair::generate_secp256k1(), &known, topic, &caps)?;
+            invalid
+                .listen_on("/memory/0".parse().map_err(|e| format!("{e}"))?)
+                .map_err(|e| e.to_string())?;
+            let invalid_addr = listen_addr(&mut invalid).await?;
             invalid.dial(addr.clone()).map_err(|e| e.to_string())?;
             let mut honest = Vec::new();
             let mut honest_addrs = Vec::new();
@@ -276,6 +281,10 @@ mod scoring_sim {
                     .map_err(|e| e.to_string())?;
                 honest_addrs.push(listen_addr(&mut peer).await?);
                 peer.dial(addr.clone()).map_err(|e| e.to_string())?;
+                // gossipsub grafts a peer with a negative score out of every mesh. The first
+                // invalid message puts the sender below 0, and the graylist is far lower, so
+                // later invalid messages reach the node through honest peers.
+                peer.dial(invalid_addr.clone()).map_err(|e| e.to_string())?;
                 honest.push(peer);
             }
             // Honest peers also mesh with each other. The node keeps about D peers, so a
