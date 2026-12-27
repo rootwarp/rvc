@@ -15,13 +15,16 @@
 //! - **The client-side contract.** The stream must open with cl-chain's hello (negotiated by
 //!   the link, within its hello timeout), and `seq` must rise. A `seq` that does not, or
 //!   `EVENT_KIND_UNSPECIFIED`, ends the subscription as a contract violation. An unknown
-//!   non-zero kind is ignored.
-//! - **Reconnect.** A subscription that is refused or fails, or whose stream ends (cl-chain
+//!   non-zero kind is ignored. An event whose `data_json` is over [`MAX_DATA_JSON`] is dropped
+//!   and counted. A message over twice that is not decoded, and ends the subscription.
+//! - **Reconnect.** A subscription that is refused or fails (no answer to the call within the
+//!   link's hello timeout included), or whose stream ends (cl-chain
 //!   stops, the stream lags cl-chain's bus and is ended `RESOURCE_EXHAUSTED`, the connection
 //!   breaks, a contract violation), is followed by a new one after a bounded, jittered,
 //!   exponential backoff ([`RESUBSCRIBE_BASE`] doubling to [`RESUBSCRIBE_CAP`]). A subscription
-//!   that opens resets it. Nothing is replayed: cl-chain keeps no past events, so each
-//!   subscription starts at its next event.
+//!   that opens resets it. The first failure to subscribe and each other error are logged as
+//!   warnings, the same error again at debug level. Nothing is replayed: cl-chain keeps no past
+//!   events, so each subscription starts at its next event.
 //! - **Reopen hint.** A subscription that opens means cl-chain is up, maybe after a restart, so
 //!   an env that wanted recovery may read again: the follower hints the reader
 //!   ([`Recovering::hint`]), and the next read of an env that is down tries a reopen at once.
@@ -69,6 +72,13 @@ pub const RESUBSCRIBE_CAP: Duration = Duration::from_secs(32);
 /// The event kinds the follower subscribes to.
 const KINDS: [EventKind; 2] = [EventKind::Head, EventKind::FinalizedCheckpoint];
 
+/// The most bytes of an event's `data_json` (`proto/ethswarm/chain/v1/events.proto`).
+pub const MAX_DATA_JSON: usize = 64 * 1024;
+
+/// The most bytes of one message of the stream: [`MAX_DATA_JSON`] and room for the other fields
+/// and the hello.
+const MAX_MESSAGE: usize = 2 * MAX_DATA_JSON;
+
 /// The deadline of the store read behind `follower_lag`.
 const LAG_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -86,6 +96,7 @@ pub struct Followed {
     finalized_slot: U64Gauge,
     lag: U64Gauge,
     subscriptions: Counter,
+    oversize: Counter,
 }
 
 impl Followed {
@@ -126,8 +137,14 @@ impl Followed {
         self.subscriptions.get()
     }
 
-    /// Registers `store_follower_{connected,seq,head_slot,finalized_slot,lag_slots}` and
-    /// `store_follower_subscriptions` (a counter: `_total`).
+    /// Events dropped so far for a `data_json` over [`MAX_DATA_JSON`].
+    #[must_use]
+    pub fn oversize(&self) -> u64 {
+        self.oversize.get()
+    }
+
+    /// Registers `store_follower_{connected,seq,head_slot,finalized_slot,lag_slots}`,
+    /// `store_follower_subscriptions` and `store_follower_oversize_events` (counters: `_total`).
     pub fn register(&self, registry: &mut Registry) {
         for (name, help, gauge) in [
             (
@@ -162,6 +179,11 @@ impl Followed {
             "store_follower_subscriptions",
             "Subscriptions to cl-chain's events opened",
             self.subscriptions.clone(),
+        );
+        registry.register(
+            "store_follower_oversize_events",
+            "Events of cl-chain dropped for a data_json over 64 KiB",
+            self.oversize.clone(),
         );
     }
 }
@@ -225,17 +247,27 @@ impl Follower {
     /// Subscribes through `client`, and again after each end, until `stop`.
     pub async fn run(
         mut self,
-        mut client: EventsServiceClient<Channel>,
+        client: EventsServiceClient<Channel>,
         stop: impl Future<Output = ()>,
     ) {
+        let mut client = client.max_decoding_message_size(MAX_MESSAGE);
         let seen = self.seen.clone();
         let follow = async {
+            // The last failure to subscribe since a subscription opened.
+            let mut failure = None;
             loop {
                 match self.subscription(&mut client).await {
                     Ok(end) => {
-                        tracing::warn!(%end, "cl-chain's event stream ended: subscribing again")
+                        tracing::warn!(%end, "cl-chain's event stream ended: subscribing again");
+                        failure = None;
                     }
-                    Err(e) => tracing::debug!(error = %e, "cannot subscribe to cl-chain's events"),
+                    Err(error) if failure.as_ref() == Some(&error) => {
+                        tracing::debug!(%error, "still cannot subscribe to cl-chain's events");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot subscribe to cl-chain's events");
+                        failure = Some(error);
+                    }
                 }
                 self.seen.connected.set(0);
                 self.update_lag().await;
@@ -260,9 +292,10 @@ impl Follower {
             resume_from_seq: 0,
             hello: Some(self.link.local()),
         };
-        let stream = client
-            .subscribe(request)
+        let limit = self.link.hello_timeout();
+        let stream = tokio::time::timeout(limit, client.subscribe(request))
             .await
+            .map_err(|_| format!("Subscribe: no answer within {limit:?}"))?
             .map_err(|e| format!("Subscribe: {e}"))?
             .into_inner();
         let mut frames = self
@@ -294,6 +327,10 @@ impl Follower {
                 return Ok(e.to_string());
             }
             last = body.seq;
+            if body.data_json.len() > MAX_DATA_JSON {
+                self.seen.oversize.inc();
+                continue;
+            }
             self.seen.seq.set(body.seq);
             match EventKind::try_from(body.kind) {
                 Ok(EventKind::Head) => {
@@ -348,8 +385,12 @@ mod tests {
         testkit::{fixture, Mode, Server},
     };
     use std::{
+        collections::VecDeque,
         path::PathBuf,
-        sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            Mutex,
+        },
         time::Instant,
     };
     use tokio::{
@@ -692,22 +733,182 @@ mod tests {
         }
     }
 
-    /// An upstream that sends its hello, then nothing, ever.
-    struct Stalled;
+    /// How a [`Scripted`] upstream answers one `Subscribe`.
+    enum Answer {
+        /// Never, not even with headers.
+        Never,
+        Refused(&'static str),
+        /// Its hello, these events, then nothing, ever.
+        Events(Vec<pb::SubscribeResponseBody>),
+    }
+
+    /// An upstream that gives these answers in turn, then `Events` with none.
+    struct Scripted(Mutex<VecDeque<Answer>>);
+
+    impl Scripted {
+        /// Serves `answers` on `socket`.
+        fn serve(socket: &Path, answers: impl IntoIterator<Item = Answer>) {
+            let service = Self(Mutex::new(answers.into_iter().collect()));
+            let listener = UnixListener::bind(socket).unwrap();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(EventsServiceServer::new(service))
+                    .serve_with_incoming(UnixListenerStream::new(listener)),
+            );
+        }
+    }
 
     #[tonic::async_trait]
-    impl EventsService for Stalled {
+    impl EventsService for Scripted {
         type SubscribeStream = StubStream<pb::SubscribeResponse>;
 
         async fn subscribe(
             &self,
             _: Request<pb::SubscribeRequest>,
         ) -> Result<Response<Self::SubscribeStream>, Status> {
+            let answer = self.0.lock().unwrap().pop_front();
+            let events = match answer {
+                Some(Answer::Never) => std::future::pending().await,
+                Some(Answer::Refused(why)) => return Err(Status::unavailable(why)),
+                Some(Answer::Events(events)) => events,
+                None => Vec::new(),
+            };
             let (_, hello) = stream_hello(&fixture::v1_link().local()).unwrap();
-            let frames = tokio_stream::once(Ok(pb::SubscribeResponse::hello(hello)))
-                .chain(tokio_stream::pending());
+            let bodies = events.into_iter().map(pb::SubscribeResponse::body);
+            let frames = std::iter::once(pb::SubscribeResponse::hello(hello)).chain(bodies);
+            let frames = tokio_stream::iter(frames.map(Ok)).chain(tokio_stream::pending());
             Ok(Response::new(Box::pin(frames)))
         }
+    }
+
+    /// The event `seq` of `kind` at `slot`, with `data_json` of `len` bytes.
+    fn event(seq: u64, kind: EventKind, slot: u64, len: usize) -> pb::SubscribeResponseBody {
+        pb::SubscribeResponseBody {
+            seq,
+            kind: kind.into(),
+            slot,
+            root: vec![7; 32],
+            data_json: vec![b' '; len],
+            optimistic: false,
+        }
+    }
+
+    /// A cl-chain that takes the `Subscribe` call and never answers does not hold the follower:
+    /// the call ends at the link's hello timeout, the follower backs off, and the next one opens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscribe_without_an_answer_backs_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("cl-chain.sock");
+        Scripted::serve(&socket, [Answer::Never]);
+        let (sleep, mut delays) = gated();
+        let link = fixture::v1_link().with_hello_timeout(Duration::from_millis(200));
+        let follower = Follower::new(link, store_at_20()).with_sleep(sleep);
+        let seen = follower.seen().clone();
+        let (_stop, _task) = spawn(follower, &socket);
+        let (delay, go) = next_delay(&mut delays).await;
+        assert!(
+            (RESUBSCRIBE_BASE / 2..=RESUBSCRIBE_BASE).contains(&delay),
+            "{delay:?}"
+        );
+        assert_eq!(seen.subscriptions(), 0);
+        go.send(()).unwrap();
+        until_with_retries("subscribed", &mut delays, || seen.connected()).await;
+    }
+
+    /// An event whose `data_json` is over [`MAX_DATA_JSON`] is dropped and counted, and the
+    /// subscription goes on; one of exactly that size is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversize_event_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("cl-chain.sock");
+        let events = vec![
+            event(1, EventKind::Head, 5, MAX_DATA_JSON),
+            event(2, EventKind::Head, 6, MAX_DATA_JSON + 1),
+            event(3, EventKind::FinalizedCheckpoint, 2, 0),
+        ];
+        Scripted::serve(&socket, [Answer::Events(events)]);
+        let follower = Follower::new(fixture::v1_link(), store_at_20());
+        let seen = follower.seen().clone();
+        let (_stop, _task) = spawn(follower, &socket);
+        until("the event after it", || seen.finalized_slot() == 2).await;
+        assert_eq!((seen.seq(), seen.head_slot()), (3, 5));
+        assert_eq!((seen.oversize(), seen.subscriptions()), (1, 1));
+        assert!(seen.connected());
+    }
+
+    /// A message over [`MAX_MESSAGE`] is not decoded: it ends the subscription, and the follower
+    /// backs off and subscribes again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_over_the_decode_limit_ends_the_subscription() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("cl-chain.sock");
+        let events = vec![event(1, EventKind::Head, 5, MAX_MESSAGE)];
+        Scripted::serve(&socket, [Answer::Events(events)]);
+        let (sleep, mut delays) = gated();
+        let follower = Follower::new(fixture::v1_link(), store_at_20()).with_sleep(sleep);
+        let seen = follower.seen().clone();
+        let (_stop, _task) = spawn(follower, &socket);
+        let (_, go) = next_delay(&mut delays).await;
+        assert_eq!((seen.seq(), seen.oversize()), (0, 0), "not decoded");
+        go.send(()).unwrap();
+        until("subscribed again", || seen.subscriptions() == 2).await;
+    }
+
+    /// This thread's log.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The first failure to subscribe, each other error, and the first failure after a
+    /// subscription are warnings. The same error again is not.
+    #[tokio::test]
+    async fn a_failure_to_subscribe_warns_once_for_each_error() {
+        let log = Log::default();
+        let writer = log.clone();
+        let logged = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logged = tracing::subscriber::set_default(logged);
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("cl-chain.sock");
+        // The unspecified kind ends the one subscription that opens.
+        let ends = vec![event(1, EventKind::Unspecified, 1, 0)];
+        let script = [
+            Answer::Refused("one"),
+            Answer::Refused("one"),
+            Answer::Refused("two"),
+            Answer::Refused("two"),
+            Answer::Events(ends),
+            Answer::Refused("two"),
+        ];
+        let tries = script.len();
+        Scripted::serve(&socket, script);
+        let (sleep, mut delays) = gated();
+        let follower = Follower::new(fixture::v1_link(), store_at_20()).with_sleep(sleep);
+        // The follower runs on this thread, whose log it is.
+        let (_stop, _task) = spawn(follower, &socket);
+        let mut warned = Vec::new();
+        for _ in 0..tries {
+            let (_, go) = next_delay(&mut delays).await;
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let warnings = log
+                .lines()
+                .filter(|l| l.contains("WARN") && l.contains("cannot subscribe"));
+            warned.push(warnings.count());
+            go.send(()).unwrap();
+        }
+        assert_eq!(warned, [1, 1, 2, 2, 2, 3]);
     }
 
     /// Reads never wait on the follower. With three followers on the same store: one on a
@@ -733,12 +934,7 @@ mod tests {
 
         // 1. Stalled.
         let stalled = tmp.path().join("stalled.sock");
-        let listener = UnixListener::bind(&stalled).unwrap();
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(EventsServiceServer::new(Stalled))
-                .serve_with_incoming(UnixListenerStream::new(listener)),
-        );
+        Scripted::serve(&stalled, []);
         let one = Follower::new(fixture::v1_link(), Arc::clone(&env));
         let stalled_seen = one.seen().clone();
         let _one = spawn(one, &stalled);
@@ -785,6 +981,13 @@ mod tests {
             }
         });
 
+        let again = |than: u64| {
+            let seen = lagging.clone();
+            move || seen.subscriptions() > than
+        };
+        until("the flooded follower lags and subscribes again", again(1)).await;
+        let before = lagging.subscriptions();
+
         let server = StoreServer::recovering(fixture::v1_link(), Arc::clone(&env));
         let conn = Mode::InProcess.connect(Server::new(server.routes())).await;
         let mut client = StoreReader::new(conn.transport.clone(), fixture::v1_link());
@@ -819,6 +1022,7 @@ mod tests {
                 .unwrap();
             assert_eq!(got.len(), 3);
         }
+        until("it still does as the reads end", again(before)).await;
         assert!(stalled_seen.connected(), "the stalled subscription is open");
         drop(flooding);
         flooder.await.unwrap();

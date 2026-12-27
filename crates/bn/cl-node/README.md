@@ -140,6 +140,10 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
   cl-store also has `ReadWritePaths=` for the two directories: an MDBX reader writes `mdbx.lck`
   (0660), and on a read-only mount it would read without the lock. The unit of cl-chain makes the
   directories first; until they are there, cl-store does not start and systemd tries again.
+  `store/` is not setgid, and does not need it: cl-store is in both groups. The unit has
+  `RestrictSUIDSGID=yes`, which refuses a chmod with that bit. For a setgid `store/`, make it exactly 2750
+  outside the unit: cl-chain keeps that mode and does no chmod. It does not start on another mode with the
+  bit, for example 2700.
   A `data_dir` in another place needs a drop-in for both units: cl-chain makes it 0700, and it
   refuses one that the group can pass while `store/` is in the socket's group, or an open `columns/` is.
   `launch` as root does not run these lines: make the directories by hand first, with that owner, group

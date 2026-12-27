@@ -189,8 +189,8 @@ Families that exist and are not on a production `/metrics` response:
 `metrics_registry` is public.
 `/metrics` of cl-verify encodes that registry after the memory series.
 
-`crates/bn/cl-store` can register seven families.
-Five gauges and one counter are `store_follower_*`.
+`crates/bn/cl-store` can register eight families.
+Five gauges and two counters are `store_follower_*`.
 `store_reopen_attempts` is a counter.
 No caller invokes those `register` methods.
 
