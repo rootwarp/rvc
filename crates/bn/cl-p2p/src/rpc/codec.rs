@@ -82,7 +82,8 @@
 //! `request_response` closes the write side; an empty answer is valid on a list protocol and
 //! `2: ServerError` on a single-response one, and a responder that failed (panicked, or had a
 //! chunk refused) gets `2: ServerError` if nothing went out, else a clean end. The booked
-//! tokens stay spent, used or not.
+//! tokens of a written answer stay spent, used or not. A ByHead booking dropped unsettled
+//! keeps cancel debt only up to [`super::limits::MAX_BYHEAD_CANCEL_DEBT`].
 
 use super::by_range::RangeRequest;
 use super::by_root::{
@@ -940,7 +941,7 @@ impl<E: EthSpec> InboundCodec<E> {
         io: &mut T,
         mut stream: Box<StreamedAnswer>,
         pacer: Option<ChunkPacer>,
-        booked: Option<Box<BookedChunks>>,
+        mut booked: Option<Box<BookedChunks>>,
     ) -> io::Result<()> {
         let deadlines = self.inner.deadlines;
         let opened = self.opened.unwrap_or_else(|| stream.started());
@@ -1035,6 +1036,9 @@ impl<E: EthSpec> InboundCodec<E> {
                 .map_err(|e| invalid_response(e.to_string()))?;
             io.write_all(&bytes).await?;
             io.flush().await?;
+        }
+        if let Some(booked) = booked.as_mut() {
+            booked.keep();
         }
         Ok(())
     }
