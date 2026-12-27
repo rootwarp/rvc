@@ -25,7 +25,11 @@
 //!   ([`BookedChunks::settle_answer`]), once and never more, and a reset before that (or a close
 //!   during the lookup) refunds nothing. A streamed answer books its responder's cost the same
 //!   way ([`super::responder::Responder::cost`]), past which its chunks take the pacer's
-//!   tokens; nothing of that booking goes back, used or not, however the answer ended.
+//!   tokens. A written streamed answer keeps every booked token. A ByHead booking dropped
+//!   unsettled (a reset, a close, or a first token too late for the handler) keeps cancel debt
+//!   only up to [`MAX_BYHEAD_CANCEL_DEBT`]: two full answers of 128, the bound
+//!   [`RpcLimits::validate`] uses, so repeated admit/cancel cycles cannot push the next first
+//!   token past the handler timeout.
 //! - [`ColumnPlaces`]: the column answers held at once, from the lookup until the stream's
 //!   writer returns, at most one per peer ([`AnswerPermit`]), each written to its booked
 //!   schedule and held no longer than the answer window and the write deadline
@@ -312,6 +316,10 @@ pub const BLOCK_ANSWER_END: Duration =
 pub const BLOCK_LOOKUP_BY: Duration =
     BLOCK_ANSWER_END.saturating_sub(super::inbound::STATUS_ANSWER_SLACK);
 
+/// Cancel debt a ByHead bucket keeps after an unsettled booking is dropped: two full answers
+/// of 128, the same bound [`RpcLimits::validate`] uses for the first token.
+pub const MAX_BYHEAD_CANCEL_DEBT: u64 = (MAX_CONCURRENT_REQUESTS as u64) * MAX_REQUEST_BLOCKS_DENEB;
+
 /// How long an admitted column request waits for a place once its tokens are due \[est\]: 2 s,
 /// so that with a 2 s lookup its first byte goes out before the requester's 5 s deadline. Past
 /// it the request gets `2: ServerError`, counted.
@@ -419,7 +427,9 @@ impl RpcLimits {
     /// writer took time, never for an instant lookup. The BlocksByHead and BlocksByRoot quotas
     /// deliver an answer's first token in time for its lookup ([`BLOCK_LOOKUP_BY`]), behind the
     /// [`MAX_CONCURRENT_REQUESTS`] answers of 128 blocks a peer may have booked, so rate limiting
-    /// never ends a held root's answer with no block (#230).
+    /// never ends a held root's answer with no block (#230). ByHead cancel debt is capped at
+    /// that same booking ([`MAX_BYHEAD_CANCEL_DEBT`]), so admit/cancel cycles cannot push the
+    /// first token past the bound.
     ///
     /// # Errors
     ///
@@ -880,6 +890,37 @@ impl RateLimiter {
             .unwrap_or_default()
     }
 
+    /// Moves `peer`'s `protocol` bucket back so at most `most` tokens stay ahead of `now`,
+    /// giving back from `booked` what is still ahead. Used when a ByHead booking is dropped
+    /// unsettled: cancel debt stays, but not past [`MAX_BYHEAD_CANCEL_DEBT`].
+    fn cap_debt(
+        &mut self,
+        peer: PeerId,
+        protocol: Protocol,
+        booked: &Booking,
+        most: u64,
+        now: Instant,
+    ) {
+        let Some(quota) = self.limits.quota(protocol) else {
+            return;
+        };
+        let Some(bucket) = self
+            .buckets
+            .get(&(peer, protocol))
+            .filter(|bucket| bucket.id == booked.bucket)
+        else {
+            return;
+        };
+        let cap = quota
+            .period
+            .saturating_mul(u32::try_from(most).unwrap_or(u32::MAX));
+        let ahead = bucket.next.saturating_duration_since(now);
+        if ahead <= cap {
+            return;
+        }
+        self.give_back(peer, protocol, booked, ahead - cap, now);
+    }
+
     /// Gives back the last `unused` tokens of `charge`, as far as they are still ahead of
     /// `now` (see [`Self::refund`]); `charge` keeps the rest.
     pub fn refund_tail(
@@ -1094,7 +1135,8 @@ impl Drop for Reservation {
 
 /// One answer's tokens, booked when its request was admitted: a column answer's, or a streamed
 /// answer's, which is never settled (see the module docs). Dropping it unsettled refunds
-/// nothing.
+/// nothing of a column booking. A ByHead booking dropped unsettled keeps cancel debt only up
+/// to [`MAX_BYHEAD_CANCEL_DEBT`].
 pub struct BookedChunks {
     limiter: SharedLimiter,
     peer: PeerId,
@@ -1104,6 +1146,8 @@ pub struct BookedChunks {
     deadlines: ColumnDeadlines,
     /// The tokens that stay charged however short the answer ([`Self::with_lookup_cost`]).
     lookup_cost: u64,
+    /// Set when a streamed writer finished the answer: those tokens stay charged.
+    kept: bool,
 }
 
 impl fmt::Debug for BookedChunks {
@@ -1138,7 +1182,13 @@ impl BookedChunks {
             metrics,
             deadlines,
             lookup_cost: 0,
+            kept: false,
         }
+    }
+
+    /// The writer finished this streamed answer: its booked tokens stay charged on drop.
+    pub(crate) fn keep(&mut self) {
+        self.kept = true;
     }
 
     /// The same booking, of which `tokens` (at most those booked) stay charged once its lookup
@@ -1245,6 +1295,7 @@ impl BookedChunks {
             unused,
             Instant::now(),
         );
+        self.kept = true;
     }
 
     /// When chunk `i` may be written; counts it as withheld if that is still ahead.
@@ -1263,6 +1314,24 @@ impl BookedChunks {
             );
         }
         due
+    }
+}
+
+impl Drop for BookedChunks {
+    fn drop(&mut self) {
+        if self.kept || self.protocol != Protocol::BlocksByHeadV1 {
+            return;
+        }
+        let Some(booked) = self.charge.booked.as_ref() else {
+            return;
+        };
+        lock(&self.limiter).cap_debt(
+            self.peer,
+            self.protocol,
+            booked,
+            MAX_BYHEAD_CANCEL_DEBT,
+            Instant::now(),
+        );
     }
 }
 

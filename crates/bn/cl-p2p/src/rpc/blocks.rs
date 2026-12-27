@@ -478,6 +478,12 @@ impl ByRangeResponder {
         self.head_streams.held()
     }
 
+    /// How many IP buckets still hold a ByHead store-stream permit.
+    #[cfg(test)]
+    pub(crate) fn held_store_ip_buckets(&self) -> usize {
+        self.head_streams.ip_buckets()
+    }
+
     /// Counts and logs `failed` of `half`, and hands it back.
     fn failed(&self, half: Half, failed: Failed) -> Failed {
         tracing::debug!(half = half.label(), kind = failed.kind, why = %failed.why,

@@ -171,9 +171,11 @@
 //!   [`Responder::cost`] (by default the items it asks for) on its peer's bucket when it is
 //!   admitted, so a peer over its quota is held back from its first request on: its lookup
 //!   starts once the first token is due (an empty answer goes out no sooner), and its chunks go
-//!   out at those tokens (then the pacer's), withheld whole, never an error or a close. Nothing
-//!   goes back, however few blocks the answer held, if it found none, or if it was reset: a
-//!   peer pays for what it asks (Ezra's E1). Its chunks wait in a queue of [`super::responder::STREAM_QUEUE_LEN`]
+//!   out at those tokens (then the pacer's), withheld whole, never an error or a close. A
+//!   written answer keeps every booked token, however few blocks it held or if it found none
+//!   (Ezra's E1). A ByHead booking dropped unsettled keeps cancel debt only up to
+//!   [`super::limits::MAX_BYHEAD_CANCEL_DEBT`], so admit/cancel cycles cannot push the next
+//!   first token past the handler timeout. Its chunks wait in a queue of [`super::responder::STREAM_QUEUE_LEN`]
 //!   and within the peer's [`RpcLimits::max_queued_bytes_per_peer`], so a slow reader holds
 //!   the responder back. The slot, the bytes and the responder's task are freed when the
 //!   stream's writer returns or is dropped (written, reset, timed out, the connection
@@ -1060,6 +1062,9 @@ struct PeerState<E: EthSpec> {
     /// The address block of its remote IP, for the per-IP column answer places.
     ip: Option<super::answer_bucket::AnswerBucket>,
     /// Its remote IP, for the per-IP ByHead store streams ([`super::blocks_head`]).
+    /// This is the IP of the first connection of the session. It stays until the last
+    /// connection of that peer closes. Streams on a later connection of the same peer
+    /// count against this IP.
     remote_ip: Option<std::net::IpAddr>,
     /// The verdict on its last judged Status.
     status_valid: Option<bool>,
@@ -8043,6 +8048,7 @@ mod tests {
     // --- BeaconBlocksByHead dispatched (#230 part B2) ---
 
     use super::super::blocks_head::{MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT};
+    use super::super::limits::BLOCK_LOOKUP_BY;
     use p2p_wire::rpc::messages::BlocksByHeadV1Request;
 
     const HEAD: Protocol = Protocol::BlocksByHeadV1;
@@ -8232,6 +8238,44 @@ mod tests {
         assert_eq!(walked(&chunks), ancestry(40, 36), "whole, no error");
     }
 
+    /// #1647 Vera N1 / Cole NIT 1: five admit-then-cancel cycles of a 128-block ByHead
+    /// request keep cancel debt, but not past two full answers. The next answer's first
+    /// token stays within [`super::super::limits::BLOCK_LOOKUP_BY`], so a held root still
+    /// gets a block before the handler timeout. Without the cap the fifth cancel leaves
+    /// the first token past 10 s.
+    #[tokio::test(start_paused = true)]
+    async fn byhead_admit_cancel_caps_debt() {
+        let (control, metrics, peers) = serving(1, |_| {});
+        let peer = peers[0];
+        let fake = Fake::new();
+        let (mut control, _) = heading(control, &fake, &metrics);
+        let root = fixture::at(40).root;
+        for _ in 0..5 {
+            let answer = control.head_answer(peer, HEAD, head(root, 128));
+            assert!(answer.is_some(), "admitted");
+            drop(answer);
+            closed(&fake).await;
+        }
+        let ready = due_on(&control, peer, HEAD);
+        let wait = ready.saturating_duration_since(Instant::now());
+        assert!(
+            wait <= BLOCK_LOOKUP_BY,
+            "first token {wait:?} past the lookup bound"
+        );
+        assert!(
+            wait > Duration::from_secs(2),
+            "cancel debt kept, not wiped: {wait:?}"
+        );
+        let request = head(root, 4);
+        let start = Instant::now();
+        let chunks = dispatch_head(&mut control, peer, request).await;
+        assert_eq!(walked(&chunks), ancestry(40, 4), "a held root gets a block");
+        assert!(
+            Instant::now() - start < crate::rpc::REQUEST_TIMEOUT,
+            "the answer ends inside the handler timeout"
+        );
+    }
+
     /// #230 AC (Vera): a stream dropped while its answer waits for the peer's token frees the
     /// task and the stream slot and reads nothing, and its tokens stay charged; an answer that
     /// is not dropped walks at its token.
@@ -8272,10 +8316,20 @@ mod tests {
         assert!(first.is_some(), "dispatched");
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(fake.calls(), [Call::ByHead(root, 4)], "the first walks");
+        // A depleted bucket: a booking of 4 tokens would move `due_on`. A full burst would not.
+        let _ = head_debt(&control, peers[1], 128);
         let due = due_on(&control, peers[1], HEAD);
-        let chunks = dispatch_head(&mut control, peers[1], head(root, 4)).await;
+        let refused = control
+            .head_answer(peers[1], HEAD, head(root, 4))
+            .expect("dispatched");
+        assert!(refused.booked.is_none(), "nothing booked");
+        assert_eq!(
+            due_on(&control, peers[1], HEAD),
+            due,
+            "nothing booked: a booking of 4 would move the depleted bucket"
+        );
+        let chunks = write_head(&control, refused, &head(root, 4)).await;
         assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
-        assert_eq!(due_on(&control, peers[1], HEAD), due, "nothing booked");
         assert_eq!(fake.calls(), [], "nothing read");
         assert_eq!(metrics.inbound_streams_refused(), 1);
         drop(first);
@@ -8348,6 +8402,30 @@ mod tests {
         drop(stalled);
         closed(&fake).await;
         assert_eq!(range.held_store_streams(), 0);
+        assert_eq!(
+            range.held_store_ip_buckets(),
+            0,
+            "per_ip is empty after release"
+        );
+        // The same IP buckets admit again: a per-IP-only leak would refuse here.
+        let root = fixture::at(40).root;
+        let mut again = Vec::new();
+        for from in [
+            "/ip4/203.0.113.7",
+            "/ip4/203.0.113.7",
+            "/ip4/203.0.113.7",
+            "/ip4/203.0.113.7",
+        ] {
+            let peer = at(&mut control, from);
+            let answer = begun(control.head_answer(peer, HEAD, head(root, 128)));
+            again.push(answer.expect("the same IP is admitted after release"));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(range.held_store_streams(), 4, "the IPv4 bucket admits 4");
+        drop(again);
+        closed(&fake).await;
+        assert_eq!(range.held_store_streams(), 0);
+        assert_eq!(range.held_store_ip_buckets(), 0, "per_ip ends empty");
     }
 
     /// #230 D8: with no block source every ByHead request is an empty success at the peer's

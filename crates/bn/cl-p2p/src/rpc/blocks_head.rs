@@ -84,9 +84,11 @@ pub const MAX_BYHEAD_STORE_STREAMS: usize = 24;
 /// Of those, the ones answers to the peers of one IP ([`BYHEAD_IP_PREFIXES`]) hold at once
 /// \[est\]: 4. One IP may open 16 ByHead streams (8 inbound connections, `peer_caps`'
 /// `max_established_incoming_per_ip`, of 2 streams each, `MAX_CONCURRENT_REQUESTS`); at 4,
-/// filling the pool takes 6 IPs, and one peer still has both its streams on each of two
-/// connections. BlocksByRoot answers to the IP share the 4: with 4 stalled walks a by-root answer
-/// to it waits [`STORE_STREAM_WAIT`], then has no cl-store half.
+/// filling the pool takes 6 IPs. A peer holds one connection in production, and
+/// [`super::inbound`] keeps the IP of that peer's first connection until the last connection
+/// closes, so later streams of the same peer count against that IP. BlocksByRoot answers to
+/// the IP share the 4: with 4 stalled walks a by-root answer to it waits [`STORE_STREAM_WAIT`],
+/// then has no cl-store half.
 pub const MAX_BYHEAD_STORE_STREAMS_PER_IP: usize = 4;
 
 /// How long an answer waits for its store-stream permit \[est\].
@@ -137,6 +139,12 @@ impl StoreStreams {
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.lock().total
+    }
+
+    /// How many IP buckets still hold a permit.
+    #[cfg(test)]
+    pub(crate) fn ip_buckets(&self) -> usize {
+        self.lock().per_ip.len()
     }
 
     /// A permit for the store stream of an answer to a peer at `ip` (`None`: not counted per
@@ -854,16 +862,29 @@ mod tests {
     }
 
     /// #230 (Vera): the walk stops at `min(count, 128)` blocks whatever the store sends: no
-    /// block past it is read, and the store's stream is dropped.
+    /// block past it is read, and the store's stream is dropped before the last block waits
+    /// on the sink. The answer is not drained first: a drop only at the end of the walk
+    /// leaves the store stream open while that last block waits.
     #[tokio::test(start_paused = true)]
     async fn byhead_hard_stop_at_count() {
         let fake = Fake::new();
         fake.overserve(10);
-        let (responder, _) = responders(&fake, None, &metrics());
-        let (chunks, _) = serve(&responder, head(fixture::at(40).root, 4)).await;
-        assert_eq!(walked(&chunks), ancestry(40, 4));
+        let (responder, range) = responders(&fake, None, &metrics());
+        let count = STREAM_QUEUE_LEN + 2;
+        let request = head(fixture::at(40).root, count as u64);
+        let (mut stream, _, _) = testing::start(&responder, request, ROOMY);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(matches!(stream.next().await, Some(Queued::Chunk { .. })));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.walk_reads(), count, "nothing read past the count");
+        assert_eq!(fake.open(), 0, "the store stream dropped at the count");
+        assert_eq!(range.held_store_streams(), 0, "the permit with it");
+        let mut rest = 1;
+        while let Some(Queued::Chunk { last: false, .. }) = stream.next().await {
+            rest += 1;
+        }
+        assert_eq!(rest, count, "the answer still holds `count` blocks");
         closed(&fake).await;
-        assert_eq!(fake.walk_reads(), 4, "nothing read past the count");
     }
 
     /// #230 (Vera): the walk streams block by block, never collected: with nothing taken from

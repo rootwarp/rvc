@@ -2537,14 +2537,15 @@ mod tests {
         assert_eq!(walk(late(500), &head).await, Ok(4), "within it");
     }
 
-    /// #230 (Vera N2, Cole NIT 2 of part A): a client that stops reading a `GetBlocksByHead`
-    /// stream holds it no longer than the stream lives: each frame waits for the client until
-    /// then at most, and the stream ends there, after what was queued, freeing its walk, its
-    /// block and its place. The server holds a place per open stream, at most
-    /// `with_head_streams` (here 1): a call past them is `RESOURCE_EXHAUSTED`
-    /// (`ERROR_CODE_OVERLOADED`, #1858) before any read; once the
-    /// stalled stream ended a call is served again, and a stream read to its end gives its
-    /// place back.
+    /// #230 (Vera N2, Cole NIT 2 of part A) and #1647: a client that stops reading a
+    /// `GetBlocksByHead` stream holds it no longer than the stream lives: each frame waits
+    /// for the client until then at most, and the stream ends there, after what was queued,
+    /// freeing its walk, its block and its place. The call timeout is below the walk
+    /// lifetime, so `lives.max(timeout)` is the walk, not the default 2 s call timeout.
+    /// The server holds a place per open stream, at most `with_head_streams` (here 1): a
+    /// call past them is `RESOURCE_EXHAUSTED` (`ERROR_CODE_OVERLOADED`, #1858) before any
+    /// read; once the stalled stream ended a call is served again, and dropping the
+    /// receiver frees the place at once so `MAX_HEAD_STREAMS` is reusable.
     #[tokio::test(flavor = "multi_thread")]
     async fn blocks_by_head_stalled_reader_released() {
         use tokio_stream::StreamExt as _;
@@ -2553,7 +2554,12 @@ mod tests {
         let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
         store.import(&all, stamp_of(1, &blocks[7], &blocks[0]));
         let lives = Duration::from_millis(300);
-        let server = Rpc(server(&store).with_walk_timeout(lives).with_head_streams(1));
+        let call = Duration::from_millis(100);
+        assert!(call < lives, "the call timeout is below the walk lifetime");
+        let server = Rpc(server(&store)
+            .with_timeout(call)
+            .with_walk_timeout(lives)
+            .with_head_streams(1));
         let request = || {
             Request::new(pb::GetBlocksByHeadRequest {
                 root: blocks[7].root.to_vec(),
@@ -2588,9 +2594,14 @@ mod tests {
             ErrorCode::Overloaded as i32,
         );
         let served = placed().await;
+        let waited = called.elapsed();
         assert!(
-            called.elapsed() >= lives,
-            "the stalled stream lived out its time"
+            waited >= lives,
+            "the stalled stream lived out its time: {waited:?}"
+        );
+        assert!(
+            waited < lives + Duration::from_millis(400),
+            "released within the walk lifetime, not the default 2 s: {waited:?}"
         );
         let frames: Vec<_> = stalled.collect().await;
         assert_eq!(
@@ -2603,7 +2614,20 @@ mod tests {
         let frames: Vec<_> = served.collect().await;
         assert_eq!(frames.len(), 9, "the hello and 8 bodies");
         assert!(frames.iter().all(Result::is_ok));
-        drop(placed().await);
+
+        // Drop the receiver: the place is free at once, without waiting out the walk.
+        let stalled = placed().await;
+        drop(stalled);
+        let reuse = Instant::now();
+        let reused = tokio::time::timeout(Duration::from_millis(200), async { placed().await })
+            .await
+            .expect("MAX_HEAD_STREAMS reusable after the receiver drops");
+        assert!(
+            reuse.elapsed() < Duration::from_millis(200),
+            "prompt reuse: {:?}",
+            reuse.elapsed()
+        );
+        drop(reused);
     }
 
     /// #1858: a range below what is stored and a store that cannot be read have one error code, and
