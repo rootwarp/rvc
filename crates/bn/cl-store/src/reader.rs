@@ -114,7 +114,7 @@ impl Deadline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     /// The snapshot has no stamp row (nothing is stamped yet, so nothing is served), or the
-    /// env cannot be read now (wants recovery, or down until it reopens: [`crate::recover`]), or a
+    /// env cannot be read now (wants recovery, had a fatal error, or is down until it reopens: [`crate::recover`]), or a
     /// slot is below the floor of the finalized slot index (what cl-chain has not indexed yet).
     #[error("store unavailable")]
     Unavailable,
@@ -179,6 +179,9 @@ pub struct Reader {
     broken: AtomicBool,
     /// Wakes every [`Reader::broken`] waiting once `broken` is set.
     on_broken: tokio::sync::Notify,
+    /// The MDBX error that the next read transaction fails to begin with.
+    #[cfg(test)]
+    begin_error: std::sync::Mutex<Option<libmdbx::Error>>,
     /// The blocks and index rows its reads touched, for the tests that count a read's work.
     #[cfg(test)]
     pub(crate) touched: std::sync::atomic::AtomicUsize,
@@ -197,6 +200,8 @@ impl Reader {
             broken: AtomicBool::new(false),
             on_broken: tokio::sync::Notify::new(),
             #[cfg(test)]
+            begin_error: Default::default(),
+            #[cfg(test)]
             touched: Default::default(),
         })
     }
@@ -211,6 +216,8 @@ impl Reader {
             env: Box::new(env),
             broken: AtomicBool::new(false),
             on_broken: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            begin_error: Default::default(),
             #[cfg(test)]
             touched: Default::default(),
         }
@@ -280,6 +287,14 @@ impl Reader {
         })
     }
 
+    fn begin(&self) -> store_schema::Result<RoTxn<'_>> {
+        #[cfg(test)]
+        if let Some(err) = self.begin_error.lock().unwrap().take() {
+            return Err(err.into());
+        }
+        env::begin_reader_txn(self.env())
+    }
+
     /// One read transaction: `f` runs in it, and the deadline is checked when it opens and
     /// again, with the transaction still open, before `f`'s value is returned.
     pub(crate) fn view<T>(
@@ -287,7 +302,7 @@ impl Reader {
         deadline: &Deadline,
         f: impl FnOnce(&Snapshot<'_>) -> Result<T, ReadError>,
     ) -> Result<T, ReadError> {
-        let txn = env::begin_reader_txn(self.env()).inspect_err(|err| {
+        let txn = self.begin().inspect_err(|err| {
             if matches!(
                 err,
                 store_schema::Error::Mdbx(libmdbx::Error::WannaRecovery | libmdbx::Error::Panic)
@@ -327,7 +342,7 @@ impl From<libmdbx::Error> for ReadError {
     fn from(err: libmdbx::Error) -> Self {
         match err {
             libmdbx::Error::ReadersFull | libmdbx::Error::Busy => Self::Overloaded,
-            libmdbx::Error::WannaRecovery => Self::Unavailable,
+            libmdbx::Error::WannaRecovery | libmdbx::Error::Panic => Self::Unavailable,
             _ => Self::Internal,
         }
     }
@@ -714,7 +729,8 @@ mod tests {
     }
 
     /// An MDBX error leaves only a fixed kind: `Overloaded` for a busy env or full reader slots,
-    /// `Unavailable` for one that wants recovery, `Internal` for any other; never its own text.
+    /// `Unavailable` for one that must be opened again, `Internal` for any other; never its own
+    /// text.
     #[test]
     fn mdbx_errors_map_to_fixed_kinds() {
         use libmdbx::Error as E;
@@ -722,8 +738,8 @@ mod tests {
             (E::ReadersFull, ReadError::Overloaded),
             (E::Busy, ReadError::Overloaded),
             (E::WannaRecovery, ReadError::Unavailable),
+            (E::Panic, ReadError::Unavailable),
             (E::Corrupted, ReadError::Internal),
-            (E::Panic, ReadError::Internal),
             (E::Access, ReadError::Internal),
             (E::Other(5), ReadError::Internal),
         ] {
@@ -734,6 +750,36 @@ mod tests {
         }
         let malformed = store_schema::Error::MalformedStamp { len: 3 };
         assert_eq!(ReadError::from(malformed), ReadError::Internal);
+    }
+
+    /// The read whose own transaction finds the env broken (`MDBX_WANNA_RECOVERY`, `MDBX_PANIC`)
+    /// is `Unavailable` already, and takes the reader out: the env opens again.
+    #[test]
+    fn the_read_that_finds_the_env_broken_is_unavailable() {
+        use crate::recover::{
+            tests::{wait, Manual},
+            Recovering,
+        };
+        let store = Arc::new(Store::new());
+        let (ssz, root) = block(9, [0; 32], 1);
+        store.import(&[&ssz], stamp(1, (9, root), (9, root)));
+        let clock = Manual::new();
+        let opener = Arc::clone(&store);
+        let env = Recovering::with_opener(Box::new(move || Ok(opener.reader())), clock.clock());
+        let head = || env.read(|r| r.head(&deadline())).map(|s| s.head_root);
+        for (n, err) in [libmdbx::Error::WannaRecovery, libmdbx::Error::Panic]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(head(), Ok(root));
+            *env.reader().unwrap().begin_error.lock().unwrap() = Some(err);
+            assert_eq!(head(), Err(ReadError::Unavailable), "break {n}");
+            assert!(!env.is_open(), "break {n}");
+            assert_eq!(head(), Err(ReadError::Unavailable), "before the delay");
+            clock.advance(wait(&env, &clock));
+            assert_eq!(head(), Ok(root));
+            assert_eq!(env.reopen_attempts(), 2 + n as u64);
+        }
     }
 
     /// The env of the two-user run (`scripts/store-two-users.sh`): another OS user (cl-chain's)
@@ -838,8 +884,8 @@ mod tests {
 
     /// The two-user run only ([`TWO_USER_ENV`]; skipped otherwise): the env is laid out as
     /// [5.43] has it, by the writer itself under umask 0077, and this user, the reader's,
-    /// cannot write it. The directory is 0750 and setgid (2750, cl-node's provisioning keeps
-    /// the files in its group), the data file 0640 and the lock file 0660, each owned by
+    /// cannot write it. The directory is 0750 and setgid (2750, as the script provisions it, which
+    /// keeps the files in its group), the data file 0640 and the lock file 0660, each owned by
     /// another user (the writer's) and in this user's group (the store group). The data file
     /// does not open for writing and no file can be created in the directory, yet the env
     /// opens read-only and serves its head.
@@ -1225,6 +1271,62 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         drop(writer);
+    }
+
+    /// cl-chain is killed (`SIGKILL`) in the middle of its commit loop, and does not restart.
+    /// cl-store closes the env and opens it again from the disk, read-only: it serves the same
+    /// stamp and block as through the handle it had open during the crash. In between, with no
+    /// process on the env, `mdbx_chk` finds no error or warning in it (`MDBX_CHK`, as in
+    /// [`registered_in_reader_list`]; that check alone is skipped without it).
+    ///
+    /// Linux only, as [`writer_crash_recovery`]: the last close of the env destroys the writer
+    /// lock, and on macOS libmdbx aborts if the killed writer held it.
+    #[test]
+    fn a_crashed_env_opens_again_and_checks_clean() {
+        if cfg!(not(target_os = "linux")) {
+            eprintln!("a crashed env needs a robust MDBX writer lock to close; skipped");
+            return;
+        }
+        use crate::recover::{
+            tests::{wait, Manual},
+            Recovering,
+        };
+        let _serial = testkit::serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env");
+        let clock = Manual::new();
+        let store = Recovering::<Reader>::at(path.clone(), clock.clock());
+        let head = || store.read(|r| r.block(BlockRef::Head, &deadline()));
+
+        let mut writer = ChildWriter::start(&path, None);
+        writer.wait("committed", 1);
+        assert!(head().is_ok(), "open before the crash");
+        writer.wait("committed", 20);
+        let last = writer.kill9().unwrap();
+        let before = head().expect("the open handle still reads");
+        let seq = before.stamp.head_seq;
+        assert!(seq == last || seq == last + 1, "{seq} after {last}");
+        assert_eq!(before.stamp, crash_stamp(&crash_chain(seq), seq));
+
+        // The read takes the broken reader out: the env is closed.
+        store.reader().unwrap().poison();
+        assert_eq!(head(), Err(ReadError::Unavailable));
+        if let Some(chk) = std::env::var_os("MDBX_CHK") {
+            let out = std::process::Command::new(chk)
+                .arg("-v")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "mdbx_chk -v: {out:?}");
+            assert!(!text.lines().any(|l| l.starts_with(" ~ ")), "{text}");
+            println!("mdbx_chk finds the crashed env clean at block {seq}");
+        } else {
+            eprintln!("MDBX_CHK is not set: mdbx_chk skipped (the mdbx-chk CI job runs it)");
+        }
+        clock.advance(wait(&store, &clock));
+        assert_eq!(head(), Ok(before));
+        assert_eq!(store.reopen_attempts(), 2, "a real second open");
     }
 
     /// cl-chain commits 1,000 blocks, each with its stamp, while cl-store reads. Every read's

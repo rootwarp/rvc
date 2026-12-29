@@ -545,6 +545,16 @@ jobs:
           cargo test -p cl-store --lib --locked -- --exact reader::tests::registered_in_reader_list --nocapture 2>&1 | tee target/reader-list.log
           grep -F "the reader table lists cl-store's pid" target/reader-list.log
 
+      # The test kills its writer. Without MDBX_CHK it leaves mdbx_chk out, so
+      # the step fails unless the test reports the check.
+      - name: mdbx_chk on the store env of a killed writer
+        env:
+          MDBX_CHK: ${{ github.workspace }}/target/mdbx-chk/mdbx_chk
+        run: |
+          set -o pipefail
+          cargo test -p cl-store --lib --locked -- --exact reader::tests::a_crashed_env_opens_again_and_checks_clean --nocapture 2>&1 | tee target/crashed-env.log
+          grep -F "mdbx_chk finds the crashed env clean" target/crashed-env.log
+
       # The SSZ stack is one git pin (ethereum_ssz, ssz_types, tree_hash).
       # `cargo tree -d` alone is not enough: ruint's primitive-types 0.12.2 is
       # lock-resident but not tree-linked, so a second primitive-types can

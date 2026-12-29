@@ -47,6 +47,16 @@ def test_ci_runs_the_reader_list_with_mdbx_chk() -> None:
     assert 'grep -F "the reader table lists cl-store\'s pid" target/reader-list.log' in text
 
 
+def test_ci_checks_the_env_of_a_killed_writer() -> None:
+    text = CI.read_text(encoding="utf-8")
+    assert (
+        "cargo test -p cl-store --lib --locked -- "
+        "--exact reader::tests::a_crashed_env_opens_again_and_checks_clean --nocapture 2>&1 | "
+        "tee target/crashed-env.log"
+    ) in text
+    assert 'grep -F "mdbx_chk finds the crashed env clean" target/crashed-env.log' in text
+
+
 def test_scripts_use_the_grouped_fill_example_and_linux_lrt() -> None:
     envs = SCRIPT.read_text(encoding="utf-8")
     build = BUILD.read_text(encoding="utf-8")
