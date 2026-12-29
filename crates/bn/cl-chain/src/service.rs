@@ -156,6 +156,7 @@ pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
             "/ethswarm.chain.v1.ReqRespService/DataColumnsByRoot",
             "/ethswarm.chain.v1.GossipService/WatchSubscriptions",
             "/ethswarm.chain.v1.GossipService/Validate",
+            "/ethswarm.chain.v1.GossipService/WatchPublish",
         ],
     ),
     ("cl-store", &[SUBSCRIBE]),
@@ -1084,6 +1085,79 @@ mod tests {
         let mut callers = all.clone();
         callers[1].2 = &[SUBSCRIBE, "/ethswarm.chain.v1.QueryService/Submit"];
         refused(&callers, "Submit");
+    }
+
+    /// cl-p2p watches the recovered columns (`cl_p2p::service::watch_publish`), so its grant
+    /// must be in the config, and a config without it is refused.
+    #[test]
+    fn cl_p2p_must_be_granted_watch_publish() {
+        const WATCH_PUBLISH: &str = "/ethswarm.chain.v1.GossipService/WatchPublish";
+        let parse = |methods: &[&str]| {
+            let callers = [("cl-p2p", 991, methods)];
+            parse(&node_text(&callers, &node_table("", "uid = 994\n")))
+        };
+        let without: Vec<&str> = (NODE_CALLERS[0].1.iter().copied())
+            .filter(|method| *method != WATCH_PUBLISH)
+            .collect();
+        let with = [&without[..], &[WATCH_PUBLISH]].concat();
+        assert_eq!(parse(&with).unwrap().caller_uid, 991);
+        let err = parse(&without).unwrap_err();
+        assert!(matches!(err, SettingsError::Acl { .. }), "{err}");
+        let wrong = format!("these UIDs: {{\"{WATCH_PUBLISH}\": []}}");
+        assert!(err.to_string().contains(&wrong), "{err}");
+    }
+
+    /// The `methods chain.v1.<service> '<callers>' <method>...` calls of a Kurtosis script: each
+    /// caller with each method that it gets.
+    fn script_grants(script: &str) -> BTreeSet<(String, String)> {
+        let mut grants = BTreeSet::new();
+        for call in script.split("$(methods chain.v1.").skip(1) {
+            let (call, _) = call.split_once(')').unwrap();
+            let [service, callers, methods] =
+                <[&str; 3]>::try_from(call.split('\'').collect::<Vec<_>>()).unwrap();
+            let callers = callers.trim_matches(['[', ']']).split(',');
+            for caller in callers.map(|caller| caller.trim().trim_matches('"')) {
+                for method in methods.split_whitespace() {
+                    let method = format!("/ethswarm.chain.v1.{}/{method}", service.trim());
+                    grants.insert((caller.to_owned(), method));
+                }
+            }
+        }
+        grants
+    }
+
+    /// Each Kurtosis script that writes a cl-chain config gives each caller exactly its methods.
+    #[test]
+    fn the_kurtosis_scripts_grant_exactly_the_node_callers() {
+        let want: BTreeSet<(String, String)> = NODE_CALLERS
+            .into_iter()
+            .flat_map(|(caller, methods)| {
+                (methods.iter()).map(move |method| (caller.to_owned(), (*method).to_owned()))
+            })
+            .collect();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testing/kurtosis");
+        let mut checked = 0;
+        let mut wrong = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "sh") {
+                continue;
+            }
+            let got = script_grants(&std::fs::read_to_string(&path).unwrap());
+            if got.is_empty() {
+                continue;
+            }
+            checked += 1;
+            let differ: Vec<_> = got.symmetric_difference(&want).cloned().collect();
+            if !differ.is_empty() {
+                wrong.insert(path.file_name().unwrap().to_owned(), differ);
+            }
+        }
+        assert!(
+            checked >= 7,
+            "only {checked} scripts have a cl-chain config"
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Callers that share a UID are one UID in the refusal, not one entry for each caller.

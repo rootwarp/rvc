@@ -39,6 +39,7 @@ cl-api = 997
 "/ethswarm.chain.v1.ReqRespService/DataColumnsByRoot" = ["cl-p2p"]
 "/ethswarm.chain.v1.GossipService/WatchSubscriptions" = ["cl-p2p"]
 "/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]
+"/ethswarm.chain.v1.GossipService/WatchPublish" = ["cl-p2p"]
 "/ethswarm.chain.v1.EventsService/Subscribe" = ["cl-store", "cl-api"]
 "/ethswarm.chain.v1.ImportService/BootstrapStream" = ["cl-sync"]
 "/ethswarm.chain.v1.ImportService/ImportBatch" = ["cl-sync"]

@@ -141,7 +141,7 @@ fn write_config(execution_client: &str) {
         ),
         methods(
             "chain.v1.GossipService",
-            &["WatchSubscriptions", "Validate"],
+            &["WatchSubscriptions", "Validate", "WatchPublish"],
             &["cl-p2p"],
         ),
         methods(

@@ -196,7 +196,12 @@ if grep -Fq '/eth/v1/beacon/states/finalized/validators' <<<"$text" && grep -Fq 
 hello_at=$(grep -n "hello accepted" "$script" | tail -n 1 | cut -d: -f1)
 answers_at=$(grep -n 'devnet-probe" answers' "$script" | head -n 1 | cut -d: -f1)
 if [[ -n $hello_at && -n $answers_at && $hello_at -gt $answers_at ]]; then ok "hello.log is collected after devnet-probe answers"; else bad "hello.log is collected after devnet-probe answers" "hello $hello_at answers $answers_at"; fi
-if grep -Fq WatchPublish <<<"$text"; then ok "the GossipService ACL grants WatchPublish"; else bad "the GossipService ACL grants WatchPublish"; fi
+# shellcheck disable=SC2016 # the pattern is the literal text of the script
+if grep -Eq '^\$\(methods chain\.v1\.GossipService .\["cl-p2p"\]. .*\bWatchPublish\b' <<<"$text"; then
+  ok "the GossipService ACL grants WatchPublish to cl-p2p"
+else
+  bad "the GossipService ACL grants WatchPublish to cl-p2p"
+fi
 if grep -Fq "journalctl -n 1 --show-cursor" <<<"$text" && ! grep -Fq "journalctl -u 'ethswarm-*' -n 1 --show-cursor" <<<"$text"; then ok "the journal cursor is captured without the unit filter"; else bad "the journal cursor is captured without the unit filter"; fi
 if grep -Fq follow_seen <<<"$text"; then ok "the follow loop stops on 16 distinct sampled slots"; else bad "the follow loop stops on 16 distinct sampled slots"; fi
 if grep -Fq "wait \"\$node_pid\" || true" <<<"$text"; then bad "launch stop keeps the cl-node exit status"; else ok "launch stop keeps the cl-node exit status"; fi

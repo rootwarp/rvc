@@ -17,12 +17,14 @@ mod p2p;
 #[path = "../../../bn/cl-chain/tests/support/mod.rs"]
 mod support;
 
+use cl_p2p::service::watch_publish;
 use consensus_types::das::custody_columns;
 use ethswarm_proto::common::Verdict;
 use host::{connect, stop, WAIT};
 use libp2p::identity::Keypair;
 use std::time::Duration;
-use tokio::time::{sleep, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep, timeout, Instant};
 
 /// The program of a [`host::Host`].
 const CL_CHAIN: &str = env!("CARGO_BIN_EXE_bn-e2e-cl-chain");
@@ -85,6 +87,36 @@ async fn node_mode_judges_the_gossip_of_cl_p2p() {
     assert!(p2p::is_head(&channel, &tip.0, WAIT).await, "the same head");
     gossip.forwards(&channel, &tip).await;
     p2p.stop();
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
+/// cl-p2p opens `WatchPublish` through the method ACL of cl-chain: cl-chain accepts its hello, and
+/// refuses no call.
+#[tokio::test(flavor = "multi_thread")]
+async fn cl_p2p_opens_watch_publish_through_the_acl() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let (bodies, _columns) = mpsc::channel(1);
+    let (quit, stopped) = watch::channel(false);
+    let watching = tokio::spawn(watch_publish(channel, network.link(), bodies, stopped));
+    let by = Instant::now() + WAIT;
+    // The only call to this cl-chain is `WatchPublish`.
+    let accepted = |line: &str| line.contains("hello accepted") && line.contains("\"server\"");
+    loop {
+        let log = child.log();
+        assert!(!log.contains("refused by the method ACL"), "{log}");
+        if log.lines().any(accepted) {
+            break;
+        }
+        assert!(Instant::now() < by, "no WatchPublish stream:\n{log}");
+        sleep(Duration::from_millis(20)).await;
+    }
+    quit.send_replace(true);
+    timeout(WAIT, watching).await.unwrap().unwrap();
     let (code, log) = stop(child).await;
     assert_eq!(code, Some(0), "{log}");
 }

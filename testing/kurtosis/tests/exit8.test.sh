@@ -22,6 +22,12 @@ fi
 
 # The live run names the three exit-8 cases and the unchanged Kurtosis args file.
 text=$(cat "$script")
+# shellcheck disable=SC2016 # the pattern is the literal text of the script
+if grep -Eq '^\$\(methods chain\.v1\.GossipService .\["cl-p2p"\]. .*\bWatchPublish\b' <<<"$text"; then
+  ok "the GossipService ACL grants WatchPublish to cl-p2p"
+else
+  bad "the GossipService ACL grants WatchPublish to cl-p2p"
+fi
 for needle in \
   'gloas-genesis.yaml' \
   'per-IP' \

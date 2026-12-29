@@ -12,6 +12,12 @@ ok() { passed=$((passed + 1)); echo "ok   - $1"; }
 bad() { failed=$((failed + 1)); echo "FAIL - $1"; [[ -n ${2:-} ]] && printf '%s\n' "$2" | sed 's/^/       /'; }
 if [[ ! -f $script ]]; then echo "FAIL - testing/kurtosis/exit9.sh is missing"; exit 1; fi
 text=$(cat "$script")
+# shellcheck disable=SC2016 # the pattern is the literal text of the script
+if grep -Eq '^\$\(methods chain\.v1\.GossipService .\["cl-p2p"\]. .*\bWatchPublish\b' <<<"$text"; then
+  ok "the GossipService ACL grants WatchPublish to cl-p2p"
+else
+  bad "the GossipService ACL grants WatchPublish to cl-p2p"
+fi
 for needle in 'gloas-nonfinality.yaml' 'arch-7a.toml' 'ARCH §7a' 'cl-node launch' 'budget_window' 'EnvelopesByRoot'; do
   if grep -Fq "$needle" <<<"$text"; then ok "the script names $needle"; else bad "the script names $needle"; fi
 done

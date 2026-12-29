@@ -274,7 +274,7 @@ write_configs() {
   sync=$(uid_of sync); api=$(uid_of api)
   write_service engine 9104 $'cl-chain = '"$chain"$'\n' "$(methods engine.v1.EngineService '["cl-chain"]' OpenSession NewPayload ForkchoiceUpdatedGated)" $'[engine]\nurl = "'"$el"$'"\n'
   write_service chain 9102 $'cl-p2p = '"$p2p"$'\ncl-store = '"$store"$'\ncl-sync = '"$sync"$'\ncl-api = '"$api"$'\n' "$(methods chain.v1.ReqRespService '["cl-p2p"]' GetStatus BlocksByRange BlocksByRoot PayloadEnvelopesByRange PayloadEnvelopesByRoot DataColumnsByRange DataColumnsByRoot)
-$(methods chain.v1.GossipService '["cl-p2p"]' WatchSubscriptions Validate)
+$(methods chain.v1.GossipService '["cl-p2p"]' WatchSubscriptions Validate WatchPublish)
 $(methods chain.v1.EventsService '["cl-store", "cl-api"]' Subscribe)
 $(methods chain.v1.ImportService '["cl-sync"]' BootstrapStream ImportBatch)
 $(methods chain.v1.ImportService '["cl-sync", "cl-api"]' GetChainStatus)

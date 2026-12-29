@@ -64,6 +64,8 @@ that became unavailable, or whose columns finality pruned, are cancelled. `/metr
 `da_reconstruct_queued`, `da_reconstruct_running`, `da_reconstruct_refused_total` and
 `da_reconstruct_duration_seconds`. After reconstruction, cl-chain offers each recovered column
 on `WatchPublish`. cl-p2p publishes that column only on a subscribed column subnet.
+Give `"/ethswarm.chain.v1.GossipService/WatchPublish"` to `cl-p2p` in the `[methods]` table of
+`/etc/ethswarm/cl-chain.toml`. cl-chain refuses a config without this line (exit 2).
 
 ## Beacon API: request concurrency 429, state and validator cost budgets, slow SSE readers closed
 

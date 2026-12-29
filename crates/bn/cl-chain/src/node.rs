@@ -101,9 +101,10 @@
 //! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
 //!   again. A later copy is IGNORE, so it comes from cl-sync.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
-//!   `WatchSubscriptions`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`, `PayloadEnvelopesByRange`,
-//!   `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot`, the head of `GetStateSummary`
-//!   and `NoteNodeValidators` do their work. The other methods check the contract and answer `UNIMPLEMENTED`.
+//!   `WatchSubscriptions`, `WatchPublish`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`,
+//!   `PayloadEnvelopesByRange`, `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot`,
+//!   the head of `GetStateSummary` and `NoteNodeValidators` do their work. The other methods check the
+//!   contract and answer `UNIMPLEMENTED`.
 
 mod columns;
 mod custody;

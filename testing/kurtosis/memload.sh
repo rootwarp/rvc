@@ -175,7 +175,7 @@ cl-store = $store
 cl-sync = $sync
 cl-api = $api
 " "$(methods chain.v1.ReqRespService '["cl-p2p"]' GetStatus BlocksByRange BlocksByRoot PayloadEnvelopesByRange PayloadEnvelopesByRoot DataColumnsByRange DataColumnsByRoot)
-$(methods chain.v1.GossipService '["cl-p2p"]' WatchSubscriptions Validate)
+$(methods chain.v1.GossipService '["cl-p2p"]' WatchSubscriptions Validate WatchPublish)
 $(methods chain.v1.EventsService '["cl-store", "cl-api"]' Subscribe)
 $(methods chain.v1.ImportService '["cl-sync"]' BootstrapStream ImportBatch)
 $(methods chain.v1.ImportService '["cl-sync", "cl-api"]' GetChainStatus)
