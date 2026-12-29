@@ -1167,3 +1167,21 @@ An imported key stays disabled until rvc writes its release to the validators fi
 Now the key runs a new window when the release comes more than 60 seconds after its window completed. It signs nothing until that window ends, also no voluntary exit. The time that the computer sleeps counts. A wall clock that stepped back, or that moved more than 60 seconds, also starts a new window, and so does a time that rvc cannot measure. rvc logs a warning that names the key and the time. While rvc cannot take the key out of the record of completed windows (`.rvc.doppelganger_windows`), the hold stays. An import or a refresh is refused in that case, before the key is loaded, because a later start could skip its window. An import in the normal course does not change: its release comes before the window ends.
 
 Operator action: none for the key. If the log shows `doppelganger re-enable was not persisted; retrying`, make the validators file writable. If an import answers `the key cannot leave the record of completed doppelganger windows`, or the log shows it for a refreshed key, make the keystore directory writable and import the key again. See "An import hold that ends late" in `docs/running-guide.md`.
+
+## Validators file: a doppelganger hold that ends too late is clamped at startup
+
+A wrong `doppelganger_hold_until` in the validators file, for example from an edit or from a clock that stepped back, kept the key disabled until that time (#613). At startup, rvc now clamps a deadline later than two epochs from now to two epochs from now, saves the file, and logs `doppelganger hold ends later than one window from now; clamped it to one window` with the two deadlines. The key still waits the full time, also with doppelganger detection off.
+
+Operator action: none. If the log shows `cannot save the clamp of an out-of-range doppelganger hold`, make the validators file and its directory writable, and restart rvc.
+
+## Keystores: startup removes the staged file of an interrupted import
+
+When rvc stopped during `POST /eth/v1/keystores`, a `0x<pubkey>.json.partial` file with the encrypted key could stay in the keystore directory (#613). rvc never loaded it. Startup now removes it after it takes the keystore lock, and logs a warning with its name.
+
+Operator action: on this warning, import the key again if it is not loaded.
+
+## Keymanager API: DELETE fsyncs the leftover files, and a retry fsyncs the import password
+
+DELETE already fsynced the removal of the keystore. Now it also fsyncs the removal of the import sidecars and of a `0x<pubkey>.json.partial` file. A retry of a DELETE that failed at the fsync of `.rvc.keymanager-secrets` now does that fsync again. Before, the retry reported `deleted` without it, and a power loss could bring back the import password (#613).
+
+Operator action: none.

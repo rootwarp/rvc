@@ -164,6 +164,16 @@ pub async fn build_services(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    // One full window from now also applies when detection is off: an opt-out
+    // does not shorten a hold.
+    let window = crate::config::doppelganger_import_window(beacon.slot_duration_ms);
+    if let Err(err) = validator_store.clamp_doppelganger_holds_at_boot(now_unix, window) {
+        warn!(
+            error = %err,
+            "cannot save the clamp of an out-of-range doppelganger hold; the key stays disabled \
+             until its stored deadline"
+        );
+    }
     // Elapsed doppelganger holds are re-enabled here. A still-open hold stays
     // disabled. When the keymanager is running, the wall-clock enable task is
     // started again for the time left. A restart does not replay doppelganger
@@ -587,6 +597,64 @@ mod tests {
                 handles.validator_store.has_validator(&pk.to_bytes()),
                 "loaded key must be tracked in the store"
             );
+        }
+    }
+
+    /// #613: a deadline in the far future must not keep a key disabled for
+    /// good. Boot clamps it to one window from now, also with detection off,
+    /// and the key stays disabled until then. With a read-only directory the
+    /// clamp is not saved, and the hold stays as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_build_services_clamps_an_out_of_range_hold() {
+        use std::os::unix::fs::PermissionsExt;
+        const FAR: u64 = i64::MAX as u64;
+        for writable in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let server = mock_bn_server("0x05000000").await;
+            let mut config = base_config(&dir, &server.uri());
+            let rows_dir = TempDir::new().unwrap();
+            let rows = rows_dir.path().join("validators.toml");
+            let pk = SecretKey::generate().public_key();
+            std::fs::write(
+                &rows,
+                format!(
+                    "[defaults]\nfee_recipient = \"{TEST_FEE_RECIPIENT}\"\n\n[[validators]]\n\
+                     pubkey = \"0x{}\"\nenabled = false\ndoppelganger_hold_until = {FAR}\n",
+                    hex::encode(pk.to_bytes())
+                ),
+            )
+            .unwrap();
+            config.validators_config = Some(rows);
+            let beacon = agreed_beacon_handles(&server).await;
+            let window = crate::config::doppelganger_import_window(beacon.slot_duration_ms);
+            let mode = |mode| {
+                let perms = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(rows_dir.path(), perms).unwrap();
+            };
+
+            mode(if writable { 0o755 } else { 0o555 });
+            let before = crate::detection_marker::unix_secs_now();
+            let booted = run_phase(
+                &config,
+                &loaded_keys(pubkey_map_with(std::slice::from_ref(&pk))),
+                &beacon,
+            )
+            .await;
+            let after = crate::detection_marker::unix_secs_now();
+            mode(0o755);
+
+            let store =
+                booted.expect("an out-of-range hold does not stop the boot").validator_store;
+            let row = store.get_config(&pk.to_bytes()).expect("the row stays");
+            let until = row.doppelganger_hold_until.expect("the hold stays");
+            assert!(!row.enabled, "the key stays disabled until the deadline");
+            if writable {
+                let latest = before + window.as_secs()..=after + window.as_secs();
+                assert!(latest.contains(&until), "{until} is not one window from now: {latest:?}");
+            } else {
+                assert_eq!(until, FAR, "a clamp that is not saved is not published");
+            }
         }
     }
 

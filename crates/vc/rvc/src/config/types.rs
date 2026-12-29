@@ -1957,7 +1957,8 @@ fn entry_error_path(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
-fn parse_import_secret_name(name: &str) -> Option<[u8; crypto::PUBLIC_KEY_BYTES_LEN]> {
+/// `0x` + lowercase bare pubkey hex, the stem of each file that import writes.
+pub(crate) fn parse_import_secret_name(name: &str) -> Option<[u8; crypto::PUBLIC_KEY_BYTES_LEN]> {
     let rest = name.strip_prefix("0x")?;
     if rest.len() != crypto::PUBLIC_KEY_BYTES_LEN * 2 {
         return None;

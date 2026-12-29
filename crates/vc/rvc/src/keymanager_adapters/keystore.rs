@@ -296,8 +296,9 @@ impl KeystoreManagerAdapter {
     }
 
     /// Keystore unlink, then the keystore-directory fsync, then the import
-    /// secret, then M-12 sidecars and a staged `.json.partial`, then the
-    /// denylist. A sidecar or partial that cannot be removed is logged.
+    /// secret, then M-12 sidecars and a staged `.json.partial` with a second
+    /// fsync, then the denylist. A sidecar or partial that cannot be removed or
+    /// synced is logged.
     ///
     /// The secret and the sidecars are removed only after the fsync succeeds, so
     /// a crash cannot bring back the keystore without them.
@@ -343,6 +344,69 @@ pub(crate) fn import_meta_path(keystore_dir: &Path, pubkey: &Pubkey) -> PathBuf 
 /// Not `*.json`, so boot load (`extension == "json"`) ignores the staged file.
 fn staged_keystore_path(keystore_dir: &Path, pubkey: &Pubkey) -> PathBuf {
     keystore_dir.join(format!("{}.json.partial", pubkey_hex(pubkey)))
+}
+
+/// Remove each `0x<pubkey>.json.partial` that an interrupted import left in
+/// `keystore_dir`, then fsync the directory. Returns the number of removed files.
+///
+/// Such an import never reported success, and boot does not load the file. The
+/// rename to `*.json` is atomic, so a staged file is never the only copy of an
+/// imported keystore. Call this only while the keystore lock is held: the
+/// staged file of another process is not stale. The staged sidecar stays,
+/// because it keeps the key Pending.
+///
+/// Only a regular file with exactly that name is removed. A failure is logged
+/// and does not stop the sweep.
+pub(crate) fn sweep_staged_keystores(keystore_dir: &Path) -> usize {
+    let entries = match std::fs::read_dir(keystore_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) => {
+            warn!(
+                path = %keystore_dir.display(),
+                error = %e,
+                "cannot list the keystore directory for staged keystores"
+            );
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pubkey) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json.partial"))
+            .and_then(crate::config::parse_import_secret_name)
+        else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed += 1;
+                warn!(
+                    pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                    path = %path.display(),
+                    "removed the staged keystore of an interrupted import; import the key again \
+                     if it is not loaded"
+                );
+            }
+            Err(e) => warn!(
+                path = %path.display(),
+                error = %e,
+                "cannot remove the staged keystore of an interrupted import; boot does not load it"
+            ),
+        }
+    }
+    if removed > 0 {
+        if let Err(e) = sync_keystore_dir(keystore_dir) {
+            warn!(error = %e, "cannot fsync the removal of a staged keystore");
+        }
+    }
+    removed
 }
 
 fn staged_meta_path(keystore_dir: &Path, pubkey: &Pubkey) -> PathBuf {
@@ -985,8 +1049,16 @@ fn remove_key_files(
     let removal = sync_dir_handle(&dir, keystore_dir)
         .map_err(|e| ImportKeystoreError::Io(format!("sync keystore directory: {e}")))
         .and_then(|()| remove_import_secret_in(&dir, keystore_dir, pubkey));
-    if removal.is_ok() {
-        remove_leftover_files(&dir, pubkey);
+    if removal.is_ok() && remove_leftover_files(&dir, pubkey) {
+        // The first fsync came before these unlinks. A power loss must not
+        // bring back a staged keystore of a key that DELETE reports as deleted.
+        if let Err(e) = sync_dir_handle(&dir, keystore_dir) {
+            warn!(
+                pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                error = %e,
+                "DELETE cannot fsync the removal of the leftover files of the key"
+            );
+        }
     }
     let in_dir = denylist.is_some_and(|denylist| {
         denylist.path() == crate::deletion_denylist::deleted_keys_path(keystore_dir)
@@ -1125,9 +1197,10 @@ fn unlink_keystore_entry(dir: &DirHandle, name: &std::ffi::OsStr) -> std::io::Re
 /// Safe cleanup remove them under `tracked_keys`.
 ///
 /// The removal is best effort: a failure leaves the file and logs its name.
-/// The denylist stops the key after a restart.
+/// The denylist stops the key after a restart. Returns whether a file was
+/// removed, and the caller then fsyncs `dir`.
 #[cfg(unix)]
-fn remove_leftover_files(dir: &DirHandle, pubkey: &Pubkey) {
+fn remove_leftover_files(dir: &DirHandle, pubkey: &Pubkey) -> bool {
     use std::ffi::OsString;
     let hex_key = pubkey_hex(pubkey);
     let mut names: Vec<OsString> = [
@@ -1150,9 +1223,10 @@ fn remove_leftover_files(dir: &DirHandle, pubkey: &Pubkey) {
             "DELETE cannot list the keystore directory for leftover files of the key"
         ),
     }
+    let mut removed = false;
     for name in names {
         match dir.unlink(&name) {
-            Ok(()) => {}
+            Ok(()) => removed = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!(
                 pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
@@ -1162,6 +1236,7 @@ fn remove_leftover_files(dir: &DirHandle, pubkey: &Pubkey) {
             ),
         }
     }
+    removed
 }
 
 /// [`remove_import_secret`] through `dir`, the open keystore directory.
@@ -1169,6 +1244,9 @@ fn remove_leftover_files(dir: &DirHandle, pubkey: &Pubkey) {
 ///
 /// `.rvc.keymanager-secrets` is opened from `dir` with `O_NOFOLLOW`, so a
 /// symlink at that name is an error and nothing is removed through it.
+///
+/// The fsync runs also when no file is left: an earlier DELETE can have
+/// unlinked the secret and then failed to sync it.
 #[cfg(unix)]
 fn remove_import_secret_in(
     dir: &DirHandle,
@@ -1184,10 +1262,9 @@ fn remove_import_secret_in(
         }
     };
     let secrets_path = import_secrets_dir(keystore_dir);
-    let mut removed = false;
     let mut first_err = None;
     match unlink_secret_entry(&secrets, std::ffi::OsStr::new(&pubkey_hex(pubkey))) {
-        Ok(()) => removed = true,
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             warn!(
@@ -1200,16 +1277,14 @@ fn remove_import_secret_in(
         }
     }
     // Partials are attempted even when the final secret could not be removed.
-    if let Err(e) = remove_staged_secret_partials_in(&secrets, &secrets_path, pubkey) {
+    if let Err(e) = remove_staged_secret_partials_in(&secrets, pubkey) {
         first_err = Some(match first_err {
             Some(first) => attach_import_sync(Some(first), e),
             None => e,
         });
     }
-    if removed {
-        if let Err(sync_err) = sync_dir_handle(&secrets, &secrets_path) {
-            first_err = Some(attach_import_sync(first_err, sync_err));
-        }
+    if let Err(sync_err) = sync_dir_handle(&secrets, &secrets_path) {
+        first_err = Some(attach_import_sync(first_err, sync_err));
     }
     match first_err {
         Some(err) => Err(err),
@@ -1218,18 +1293,16 @@ fn remove_import_secret_in(
 }
 
 /// [`remove_staged_secret_partials`] through `secrets`, the open secrets
-/// directory at `secrets_path`.
+/// directory. The caller fsyncs it.
 #[cfg(unix)]
 fn remove_staged_secret_partials_in(
     secrets: &DirHandle,
-    secrets_path: &Path,
     pubkey: &Pubkey,
 ) -> Result<(), ImportKeystoreError> {
     let prefix = format!(".{}.", pubkey_hex(pubkey));
     let names = secrets
         .names()
         .map_err(|e| ImportKeystoreError::Io(format!("read import secret directory: {e}")))?;
-    let mut removed = false;
     let mut first_err = None;
     for name in names {
         let Some(text) = name.to_str() else {
@@ -1239,7 +1312,7 @@ fn remove_staged_secret_partials_in(
             continue;
         }
         match unlink_secret_entry(secrets, &name) {
-            Ok(()) => removed = true,
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 if first_err.is_none() {
@@ -1247,11 +1320,6 @@ fn remove_staged_secret_partials_in(
                         Some(ImportKeystoreError::Io(format!("remove staged import secret: {e}")));
                 }
             }
-        }
-    }
-    if removed {
-        if let Err(sync_err) = sync_dir_handle(secrets, secrets_path) {
-            first_err = Some(attach_import_sync(first_err, sync_err));
         }
     }
     match first_err {
@@ -1938,7 +2006,8 @@ impl KeystoreManagerAdapter {
         //   3. Remove the import secret when step 2 succeeds, including the
         //      secrets-dir fsync.
         //   4. M-12 sidecars and a staged `.json.partial` when step 3
-        //      succeeds. Best effort: a failure is logged.
+        //      succeeds, then a second keystore-dir fsync. Best effort: a
+        //      failure is logged.
         //   5. Durable denylist.insert, including when step 2 or 3 fails. The
         //      first insert also fsyncs the denylist's directory.
         //   6. Remove from the signing registry only when this returns Ok.

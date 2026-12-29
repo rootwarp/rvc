@@ -158,6 +158,8 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let slashing_db = slashing_handles.db;
     let keystore_lock_guard = slashing_handles.keystore_lock;
     let deletion_denylist = slashing_handles.denylist;
+    // Under the keystore lock, as the sweep below.
+    crate::keymanager_adapters::sweep_staged_keystores(&config.keystore_path);
     if config.doppelganger_detection {
         // This process holds the keystore lock when locking is enabled. A
         // concurrent create can still fail closed.
@@ -3594,6 +3596,50 @@ mod tests {
                 record,
                 "With detection {state}, the record must have this state."
             );
+        }
+    }
+
+    /// #613: the keystore holds the staged keystore of an interrupted import.
+    /// Boot removes it with detection on and off, and only after it holds the
+    /// keystore lock: a staged keystore of another process is not stale. The
+    /// staged sidecar stays, because it keeps the key Pending.
+    #[tokio::test(flavor = "current_thread")]
+    async fn boot_removes_the_staged_keystore_of_an_interrupted_import() {
+        let staged = format!("0x{}.json.partial", "ab".repeat(48));
+        let sidecar = format!("0x{}.import_meta.json.partial", "ab".repeat(48));
+        for (detection, locked) in [(true, false), (false, false), (true, true)] {
+            let dir = rvc_test_support::real_tempdir().expect("tempdir");
+            let keystore = dir.path().join("keys");
+            std::fs::create_dir_all(&keystore).expect("create the keystore");
+            let db_path = dir.path().join("slashing.db");
+            try_seed_slashing_db(&db_path);
+            for name in [&staged, &sidecar] {
+                std::fs::write(keystore.join(name), b"{}").expect("write the staged file");
+            }
+            let _other = locked.then(|| {
+                crate::startup::acquire_keystore_lock(&keystore).expect("lock the keystore")
+            });
+            let config = Config {
+                keystore_path: keystore.clone(),
+                slashing_db_path: db_path,
+                genesis_validators_root: Some("0xzz".to_string()),
+                doppelganger_detection: detection,
+                ..Default::default()
+            };
+            let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
+            let options = RunOptions {
+                strict_permissions: false,
+                strict_slashing_semantics: false,
+                timeouts: OperationTimeouts::default(),
+            };
+            let err = run(config, options, ProcessMetrics::for_test(), executor, rx)
+                .await
+                .expect_err("the lock or the invalid genesis validators root stops the boot");
+            let case = format!("detection {detection}, locked {locked}: {err}");
+            assert_eq!(err.to_string().contains("genesis validators root"), !locked, "{case}");
+            let names = sorted_names(&keystore);
+            assert_eq!(names.contains(&staged), locked, "{case}: {names:?}");
+            assert!(names.contains(&sidecar), "{case}: {names:?}");
         }
     }
 

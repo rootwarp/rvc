@@ -344,11 +344,13 @@ async fn run_inner(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), ServerError> {
     // Install the rustls crypto provider before any TLS work. Idempotent and
-    // safe even with HTTP disabled. Forward-defense (ADR-006, R1): pins a single
-    // explicit default so the Phase-3 `ServerConfig::builder()` path stays
-    // deterministic and never hits rustls's automatic resolution, which panics
-    // if the feature graph ever compiles in more than one provider. Not
-    // load-bearing in today's ring-only build; see http_api::tls_config for details.
+    // safe even with HTTP disabled. Pins a single explicit default (ADR-006, R1)
+    // so `ServerConfig::builder()` never hits rustls's automatic resolution,
+    // which panics when more than one provider is compiled in. The shipped
+    // rvc-signer has only `ring` (architecture test `shipped_tls_provider`). A
+    // `--workspace --all-features` build also has `aws_lc_rs`, through
+    // google-cloud and libp2p-quic, and there this install is load-bearing.
+    // See http_api::tls_config for details.
     http_api::tls_config::install_crypto_provider();
 
     info!(

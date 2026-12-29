@@ -969,6 +969,52 @@ impl ValidatorStore {
         Ok(true)
     }
 
+    /// Shorten each hold that ends later than `window` from `now_unix` to
+    /// exactly that time. Returns the number of changed rows.
+    ///
+    /// An import sets a deadline of one window. A later one comes from an edit
+    /// of the file or from a wall clock that stepped back, and would keep the
+    /// key disabled, possibly for good. The key still waits a full window. All
+    /// rows change in one write, and `Err` leaves each stored deadline as it is.
+    pub fn clamp_doppelganger_holds_at_boot(
+        &self,
+        now_unix: u64,
+        window: std::time::Duration,
+    ) -> Result<usize, ValidatorStoreError> {
+        let _save_guard = self.save_lock.lock();
+        let latest = now_unix.saturating_add(window.as_secs());
+        let far: Vec<([u8; 48], u64)> = self
+            .state
+            .read()
+            .validators
+            .values()
+            .filter_map(|v| v.doppelganger_hold_until.map(|until| (v.pubkey, until)))
+            .filter(|(_, until)| *until > latest)
+            .collect();
+        if far.is_empty() {
+            return Ok(0);
+        }
+        self.commit_then_publish(|state| {
+            for (pubkey, stored) in &far {
+                if let Some(row) = state.validators.get_mut(pubkey) {
+                    // A disable that ran during the write cleared the hold.
+                    if row.doppelganger_hold_until == Some(*stored) {
+                        row.doppelganger_hold_until = Some(latest);
+                    }
+                }
+            }
+        })?;
+        for (pubkey, stored) in &far {
+            warn!(
+                pubkey = %TruncatedPubkey::new(&hex::encode(pubkey)),
+                stored_until = stored,
+                clamped_until = latest,
+                "doppelganger hold ends later than one window from now; clamped it to one window"
+            );
+        }
+        Ok(far.len())
+    }
+
     /// Re-enable holds whose deadline has passed. Still-open holds are returned
     /// as `(pubkey, residual_secs)` so the caller can re-arm the enable task.
     /// A failed re-enable is retried, then returned with a zero residual.
@@ -5703,6 +5749,53 @@ builder_boost_factor = 175
         assert!(disk.get_config(&held).unwrap().doppelganger_hold_until.is_none());
     }
 
+    /// A deadline later than one window from now is not from an import. Boot
+    /// clamps it and saves it. Each other row stays as it is.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_boot_clamps_only_an_out_of_range_hold() {
+        const NOW: u64 = 1_700_000_000;
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(768);
+        let latest = NOW + WINDOW.as_secs();
+        let rows = [
+            (test_pubkey(1), Some(i64::MAX as u64), Some(latest)),
+            (test_pubkey(2), Some(latest + 1), Some(latest)),
+            (test_pubkey(3), Some(latest), Some(latest)),
+            (test_pubkey(4), Some(NOW + 5), Some(NOW + 5)),
+            (test_pubkey(5), Some(NOW - 5), Some(NOW - 5)),
+            (test_pubkey(6), None, None),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("validators.toml");
+        let mut store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.config_path = Some(config_path.clone());
+        for (pubkey, stored, _) in rows {
+            let mut row = ValidatorConfig::new(pubkey);
+            row.enabled = false;
+            row.doppelganger_hold_until = stored;
+            store.add_validator(row).unwrap();
+        }
+        store.save_config().unwrap();
+        let store = ValidatorStore::load_from_config(&config_path).unwrap();
+
+        assert_eq!(store.clamp_doppelganger_holds_at_boot(NOW, WINDOW).unwrap(), 2);
+        let disk = ValidatorStore::load_from_config(&config_path).unwrap();
+        for (pubkey, stored, expected) in rows {
+            for (place, store) in [("live", &store), ("file", &disk)] {
+                let row = store.get_config(&pubkey).unwrap();
+                assert_eq!(row.doppelganger_hold_until, expected, "{place}: {stored:?}");
+                assert!(!row.enabled, "{place}: the clamp enables no key");
+            }
+        }
+        assert!(logs_contain("stored_until=9223372036854775807"));
+        assert!(logs_contain("clamped_until=1700000768"));
+
+        assert_eq!(store.clamp_doppelganger_holds_at_boot(NOW, WINDOW).unwrap(), 0, "in range");
+        assert!(!store.release_doppelganger_hold_with_clock(&rows[0].0, || latest - 1).unwrap());
+        assert!(store.release_doppelganger_hold_with_clock(&rows[0].0, || latest).unwrap());
+        assert!(store.is_signing_enabled(&rows[0].0), "the key signs after one window");
+    }
+
     /// Boot retries a failed re-enable of an elapsed hold instead of dropping it.
     #[test]
     fn test_elapsed_hold_reenable_is_retried_at_boot() {
@@ -8564,6 +8657,11 @@ builder_boost_factor = 175
         test_pubkey(0x56)
     }
 
+    /// A hold that ends at [`HOLD_UNTIL`]: the clamp target.
+    fn far_pk() -> [u8; 48] {
+        test_pubkey(0x57)
+    }
+
     /// File fee for `url_pk`, file default fee, then the URL values for both.
     const FILE_ROW_FEE: u8 = 0x0a;
     const FILE_DEFAULT_FEE: u8 = 0x0b;
@@ -8585,6 +8683,10 @@ builder_boost_factor = 175
         held.enabled = false;
         held.doppelganger_hold_until = Some(0);
         store.add_validator(held).unwrap();
+        let mut far = ValidatorConfig::new(far_pk());
+        far.enabled = false;
+        far.doppelganger_hold_until = Some(HOLD_UNTIL);
+        store.add_validator(far).unwrap();
         store
             .apply_remote_document(
                 vec![(
@@ -8668,7 +8770,7 @@ builder_boost_factor = 175
     }
 
     /// Writers routed through `commit_then_publish`, in [`ROUTED_WRITERS`] order.
-    fn routed_durable_callers() -> [DurableCaller; 5] {
+    fn routed_durable_callers() -> [DurableCaller; 6] {
         [
             DurableCaller {
                 name: "add_validator_durable",
@@ -8717,6 +8819,19 @@ builder_boost_factor = 175
                     store
                         .get_config(&held_pk())
                         .is_some_and(|row| row.enabled && row.doppelganger_hold_until.is_none())
+                },
+            },
+            DurableCaller {
+                name: "clamp_doppelganger_holds_at_boot",
+                call: |store| {
+                    store
+                        .clamp_doppelganger_holds_at_boot(100, std::time::Duration::from_secs(10))
+                        .map(|clamped| assert!(clamped > 0, "a hold is out of range"))
+                },
+                applied: |store| {
+                    store
+                        .get_config(&far_pk())
+                        .is_some_and(|row| !row.enabled && row.doppelganger_hold_until == Some(110))
                 },
             },
         ]
@@ -9055,7 +9170,7 @@ builder_boost_factor = 175
     #[test]
     #[tracing_test::traced_test]
     fn routed_enables_log_only_once_the_write_succeeds() {
-        let [_, _, enable, _, release] = routed_durable_callers();
+        let [_, _, enable, _, release, _] = routed_durable_callers();
         assert_eq!(
             [enable.name, release.name],
             ["persist_signing_enable", "release_doppelganger_hold_with_clock"]
@@ -9189,13 +9304,32 @@ builder_boost_factor = 175
         });
         let open = fixture.store.reconcile_doppelganger_holds_at_boot(2);
         clear_test_hooks();
-        assert!(open.is_empty(), "{open:?}");
+        assert_eq!(open, [(far_pk(), HOLD_UNTIL - 2)], "only the later hold is open");
         let enabled = [held_pk(), hold_pk()].map(|pk| fixture.store.is_signing_enabled(&pk));
         assert_eq!(enabled.iter().filter(|&&on| on).count(), 1, "{enabled:?}");
         for pk in [held_pk(), hold_pk()] {
             let row = fixture.store.get_config(&pk).expect("the row stays");
             assert_eq!(row.doppelganger_hold_until, None, "no hold is left");
         }
+    }
+
+    /// A disable that clears a listed hold during the clamp write is kept: the
+    /// clamp does not make a new hold, which a later boot would release.
+    #[test]
+    fn clamp_keeps_a_disable_that_cleared_a_listed_hold() {
+        let fixture = durable_fixture();
+        let _clear = ClearHooks;
+        let hooked = Arc::clone(&fixture.store);
+        super::DURABLE_WRITE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || hooked.set_enabled(&far_pk(), false)));
+        });
+        let window = std::time::Duration::from_secs(10);
+        let clamped = fixture.store.clamp_doppelganger_holds_at_boot(100, window);
+        clear_test_hooks();
+        clamped.expect("the clamp persists");
+        let row = fixture.store.get_config(&far_pk()).expect("the row stays");
+        assert!(!row.enabled);
+        assert_eq!(row.doppelganger_hold_until, None, "no hold is left");
     }
 
     /// H2: live `next_validator_gen` advances exactly once per inserted row.
@@ -9230,12 +9364,13 @@ builder_boost_factor = 175
     }
 
     /// Writers whose production body must persist through `commit_then_publish`.
-    const ROUTED_WRITERS: [&str; 5] = [
+    const ROUTED_WRITERS: [&str; 6] = [
         "add_validator_durable",
         "remove_validator_durable",
         "persist_signing_enable",
         "begin_doppelganger_hold",
         "release_doppelganger_hold_with_clock",
+        "clamp_doppelganger_holds_at_boot",
     ];
 
     /// The production items that may name `commit_less_safe`, once each: its
@@ -9587,6 +9722,10 @@ impl ValidatorStore {
         self.re_commit_then_publish(|s| s.enable_signing(pubkey)).map(|_| true)
     }
 
+    pub fn clamp_doppelganger_holds_at_boot(&self, latest: u64) -> Result<usize, E> {
+        self.commit_then_publish(|s| s.clamp_holds(latest))
+    }
+
     fn commit_then_publish<R>(&self, mutate: impl Fn(&mut StoreState) -> R) -> Result<R, E> {
         commit_less_safe(path, &next_doc, &previous_doc)?;
         Ok(mutate(&mut live))
@@ -9642,7 +9781,7 @@ mod tests {
                 "line 20: commit_less_safe outside its owners",
                 "line 27: commit_less_safe outside its owners",
                 "line 32: commit_less_safe outside its owners",
-                "line 54: commit_less_safe outside its owners",
+                "line 58: commit_less_safe outside its owners",
             ]
         );
 

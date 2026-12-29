@@ -161,7 +161,7 @@ DELETE follows a `*.json` symlink only when the text of the link is a relative p
 **Directory changes during a DELETE.** DELETE resolves the path of the keystore directory one time, when it starts to remove the files of a key, and opens the directory. All later steps for that key use the open directory, not the path:
 
 - the list of the files, and the read and the removal of each keystore file;
-- the fsync of the keystore directory;
+- each fsync of the keystore directory;
 - the removal of the import password and of its staged copies: `.rvc.keymanager-secrets` is opened with `O_NOFOLLOW`;
 - the removal of the sidecars and of `0x<pubkey>.json.partial`;
 - the denylist entry: `.rvc.deleted_keys` is opened with `O_NOFOLLOW`, then written, fsynced, and set to mode `0600` through that open file.
@@ -175,7 +175,11 @@ These cases are not protected:
 - A denylist file that is not `.rvc.deleted_keys` in the keystore directory. rvc always puts it there.
 - An entry of the open directory that another process replaces while DELETE runs. That process can already change the directory.
 
-DELETE also removes the import sidecars of the key and a `0x<pubkey>.json.partial` file that an interrupted import left. If DELETE cannot remove such a file, the file stays, and rvc logs a warning with its name.
+DELETE also removes the import sidecars of the key and a `0x<pubkey>.json.partial` file that an interrupted import left. If DELETE cannot remove such a file, the file stays, and rvc logs a warning with its name. After it removes such a file, DELETE fsyncs the keystore directory again. If that fsync fails, rvc logs a warning, and DELETE still reports `deleted`.
+
+DELETE also fsyncs `.rvc.keymanager-secrets` each time that this directory exists, also when a retry finds no import password. If that fsync fails, DELETE reports `error`, and you can send it again.
+
+**An interrupted import.** An import writes the encrypted key to `0x<pubkey>.json.partial` and then renames it to `0x<pubkey>.json`. If rvc stops before the rename, the import did not succeed. rvc never loads the `.json.partial` file. The next start removes it after it takes the keystore lock, and logs a warning with its name. If the key is not loaded, import it again. If rvc cannot remove the file, it logs a warning and the start continues.
 
 These errors stop the DELETE before it removes a key:
 

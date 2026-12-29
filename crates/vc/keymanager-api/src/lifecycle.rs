@@ -670,9 +670,10 @@ impl DoppelgangerLifecycle {
 
     /// Re-arm a hold that was already persisted. Does not write the validators file.
     ///
-    /// `residual` is not clamped to the window: a hold armed before the restart
-    /// waits until its stored deadline. A later enable fails safe. A residual
-    /// past the range of `Instant` waits `FAR_FUTURE`.
+    /// `residual` is not clamped here: a hold armed before the restart waits
+    /// until its stored deadline. Boot clamps a deadline later than one window
+    /// before this call. When it cannot save the clamp, the later enable fails
+    /// safe. A residual past the range of `Instant` waits `FAR_FUTURE`.
     pub fn rearm_persisted_hold(self: &Arc<Self>, pubkey: Pubkey, residual: Duration) {
         let _guard = self.lock_state();
         self.monitor.start_monitoring(pubkey);

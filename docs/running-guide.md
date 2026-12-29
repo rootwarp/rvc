@@ -737,6 +737,27 @@ keystore_path = "/var/lib/rvc/keystores"
 slashing_db_path = "/var/lib/rvc/slashing_protection.sqlite"
 ```
 
+## TLS crypto provider
+
+`rvc` and `rvc-signer` use rustls for TLS, with the `ring` crypto provider. rustls keeps one process-global default provider. When a program compiles more than one provider and installs no default, rustls panics at the first TLS configuration that needs the default.
+
+| Build | Providers in the binary |
+|-------|-------------------------|
+| `rvc`, default features or `gcp-trace` | `ring` |
+| `rvc` with `gcp-secret` | `ring` and `aws-lc-rs` (from the Google Cloud client) |
+| `rvc-signer`, default features or `dvt` | `ring` |
+
+These steps install `ring` as the process-global default:
+
+- `rvc` with `gcp-secret`: at the start of each command.
+- `rvc` with `gcp-trace`: when it creates the Cloud Trace exporter.
+- The gRPC remote signer client: when it connects with TLS files.
+- `rvc-signer serve`: at startup, also when its HTTP API is off.
+
+The first install wins, and a later one has no effect. There is no flag to select a provider.
+
+If you use the crates of this repository in your own program, the last three steps change the default provider of your process. To use a different provider, install it with `CryptoProvider::install_default` before you call them.
+
 ## Shutdown
 
 Send `SIGINT` (Ctrl+C) or `SIGTERM` for graceful shutdown. The client will:

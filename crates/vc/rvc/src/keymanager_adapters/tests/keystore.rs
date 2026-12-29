@@ -2762,11 +2762,17 @@ fn secrets_dir_sync_error(keystore_dir: &std::path::Path) -> String {
 #[test]
 fn delete_fsyncs_the_keystore_directory() {
     let password = "import-only-testpass";
-    // The keystore-dir sync on every DELETE, including one that has nothing left
-    // to unlink, then the secrets-dir sync when a secret is removed.
-    for (case, expected) in
-        [("imported", 2), ("keystore-only", 1), ("not-loaded", 2), ("nothing-left", 1)]
-    {
+    // The keystore-dir sync and the secrets-dir sync on every DELETE, including
+    // one that has nothing left to unlink, then the keystore-dir sync again when
+    // a leftover file (here the import sidecar) is removed.
+    for (case, expected) in [
+        ("imported", 3),
+        ("no-sidecar", 2),
+        ("keystore-only", 3),
+        ("not-loaded", 3),
+        ("nothing-left", 2),
+        ("no-secrets-dir", 1),
+    ] {
         let keystore_dir = TempDir::new().unwrap();
         let (adapter, composite, _validators) = validators_backed_adapter(keystore_dir.path());
         let sk = SecretKey::generate();
@@ -2774,12 +2780,19 @@ fn delete_fsyncs_the_keystore_directory() {
         block_on(adapter.import_keystore(&encrypt_json(&sk, password), password)).expect("import");
         let json_path = keystore_dir.path().join(format!("{}.json", pubkey_hex(pk)));
         let secret = secret_file(keystore_dir.path(), &pk);
+        let sidecar = import_meta_path(keystore_dir.path(), &pk);
         match case {
+            "no-sidecar" => std::fs::remove_file(&sidecar).unwrap(),
             "keystore-only" => std::fs::remove_file(&secret).unwrap(),
             "not-loaded" => assert!(composite.remove_local_key(&pk)),
             "nothing-left" => {
                 std::fs::remove_file(&secret).unwrap();
                 std::fs::remove_file(&json_path).unwrap();
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+            "no-secrets-dir" => {
+                std::fs::remove_dir_all(secret.parent().unwrap()).unwrap();
+                std::fs::remove_file(&sidecar).unwrap();
             }
             _ => {}
         }
@@ -2832,13 +2845,142 @@ fn delete_stops_before_the_next_unlinks_when_the_keystore_dir_sync_fails() {
     assert!(adapter.has_key(&pk), "the key stays registered so DELETE can be retried");
 
     assert!(adapter.delete_keystore(&pk).expect("retry"));
-    assert_eq!(dir_sync_calls(), 3, "the retry fsyncs the keystore and the secrets directory");
+    assert_eq!(
+        dir_sync_calls(),
+        4,
+        "the retry fsyncs the keystore directory, the secrets directory, and the keystore \
+         directory after the sidecars"
+    );
     assert!(!secret.exists(), "the retry removes the secret");
     for sidecar in &sidecars {
         assert!(!sidecar.exists(), "the retry removes {}", sidecar.display());
     }
     assert!(reloaded_denylist(keystore_dir.path()).contains(&pk));
     assert!(!adapter.has_key(&pk));
+}
+
+/// #613 R3a: a power loss can bring back the password that the first DELETE
+/// unlinked but did not sync. The retry finds no secret file and must sync too.
+#[test]
+fn delete_retry_fsyncs_the_secrets_directory_of_an_earlier_unlink() {
+    let password = "import-only-testpass";
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let sk = SecretKey::generate();
+    let pk = sk.public_key().to_bytes();
+    block_on(adapter.import_keystore(&encrypt_json(&sk, password), password)).expect("import");
+    let secret = secret_file(keystore_dir.path(), &pk);
+
+    for attempt in ["the DELETE", "a retry with no secret file"] {
+        let _guard = fail_secrets_dir_sync_of_delete();
+        let err = adapter.delete_keystore(&pk).expect_err(attempt);
+        let msg = err.to_string();
+        assert!(msg.contains(&secrets_dir_sync_error(keystore_dir.path())), "{attempt}: {msg}");
+        assert!(!secret.exists(), "{attempt}: the unlink is done");
+        assert!(adapter.has_key(&pk), "{attempt}: the key stays registered for a retry");
+    }
+
+    assert!(adapter.delete_keystore(&pk).expect("the sync succeeds"));
+    assert!(!adapter.has_key(&pk));
+}
+
+/// #613 R3a: a staged keystore holds the encrypted key. Its unlink comes after
+/// the first keystore-dir sync, so DELETE syncs again. A failure is logged.
+#[test]
+#[tracing_test::traced_test]
+fn delete_fsyncs_the_keystore_directory_after_the_leftover_files() {
+    let password = "import-only-testpass";
+    let keystore_dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(keystore_dir.path());
+    let sk = SecretKey::generate();
+    let pk = sk.public_key().to_bytes();
+    block_on(adapter.import_keystore(&encrypt_json(&sk, password), password)).expect("import");
+    let staged = keystore_dir.path().join(format!("{}.json.partial", pubkey_hex(pk)));
+    std::fs::write(&staged, b"{}").unwrap();
+    std::fs::remove_file(import_meta_path(keystore_dir.path(), &pk)).unwrap();
+
+    let _guard = ClearSyncFailOnCall;
+    reset_dir_sync_calls();
+    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAIL_ON_CALL.with(|slot| slot.set(3));
+    assert!(adapter.delete_keystore(&pk).expect("the leftover cleanup is best effort"));
+    assert_eq!(dir_sync_calls(), 3);
+    assert!(!staged.exists());
+    assert!(logs_contain("DELETE cannot fsync the removal of the leftover files of the key"));
+    assert!(reloaded_denylist(keystore_dir.path()).contains(&pk));
+}
+
+/// #613: boot removes the staged keystore of an interrupted import, and only
+/// a regular file with exactly that name.
+#[test]
+#[tracing_test::traced_test]
+fn sweep_removes_only_staged_keystore_files() {
+    use super::super::sweep_staged_keystores;
+
+    let dir = TempDir::new().unwrap();
+    let hex_key = |seed: u8| pubkey_hex(test_pubkey(seed));
+    let staged = [format!("{}.json.partial", hex_key(1)), format!("{}.json.partial", hex_key(2))];
+    let kept = [
+        format!("{}.json", hex_key(1)),
+        format!("{}.import_meta.json.partial", hex_key(1)),
+        format!("{}.import_meta.json", hex_key(1)),
+        format!("0x{}.json.partial", "AB".repeat(48)),
+        format!("{}.json.partial", &hex_key(1)[2..]),
+        format!("{}00.json.partial", hex_key(1)),
+        "validator.json.partial".to_string(),
+    ];
+    for name in staged.iter().chain(&kept) {
+        std::fs::write(dir.path().join(name), b"{}").unwrap();
+    }
+    let directory = dir.path().join(format!("{}.json.partial", hex_key(3)));
+    std::fs::create_dir(&directory).unwrap();
+    #[cfg(unix)]
+    let link = dir.path().join(format!("{}.json.partial", hex_key(4)));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join(&kept[0]), &link).unwrap();
+
+    reset_dir_sync_calls();
+    assert_eq!(sweep_staged_keystores(dir.path()), 2);
+    assert_eq!(dir_sync_calls(), 1, "the removals are fsynced one time");
+    for name in &staged {
+        assert!(!dir.path().join(name).exists(), "{name}");
+        assert!(logs_contain(name), "the log names {name}");
+    }
+    for name in &kept {
+        assert!(dir.path().join(name).exists(), "{name}");
+    }
+    assert!(directory.is_dir());
+    #[cfg(unix)]
+    assert!(link.is_symlink());
+
+    assert_eq!(sweep_staged_keystores(dir.path()), 0);
+    assert_eq!(dir_sync_calls(), 1, "no removal, no fsync");
+    assert_eq!(sweep_staged_keystores(&dir.path().join("missing")), 0);
+    assert!(!logs_contain("cannot"), "a missing directory is not a failure");
+}
+
+/// A sweep that cannot remove or sync a file logs it. Boot goes on, because it
+/// does not load a staged keystore.
+#[cfg(unix)]
+#[test]
+#[tracing_test::traced_test]
+fn sweep_logs_a_staged_keystore_that_it_cannot_remove() {
+    use super::super::sweep_staged_keystores;
+
+    let dir = TempDir::new().unwrap();
+    let name = format!("{}.json.partial", pubkey_hex(test_pubkey(1)));
+    let staged = dir.path().join(&name);
+    std::fs::write(&staged, b"{}").unwrap();
+    let _perms = RestoreDirPerms(dir.path().to_path_buf());
+    set_mode(dir.path(), 0o555);
+    assert_eq!(sweep_staged_keystores(dir.path()), 0);
+    assert!(staged.exists());
+    assert!(logs_contain("cannot remove the staged keystore of an interrupted import"));
+    assert!(logs_contain(&name));
+
+    set_mode(dir.path(), 0o755);
+    super::super::keystore::IMPORT_SECRET_DIR_SYNC_FAILS.with(|flag| flag.set(true));
+    assert_eq!(sweep_staged_keystores(dir.path()), 1);
+    assert!(logs_contain("cannot fsync the removal of a staged keystore"));
 }
 
 #[test]

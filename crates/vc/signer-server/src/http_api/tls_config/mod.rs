@@ -11,12 +11,13 @@
 //! `panic!`s when the number of provider features compiled into the shared
 //! `rustls` crate is **not exactly one** — i.e. with **zero or ≥2** providers.
 //!
-//! In the committed build the shared `rustls` carries **exactly one** provider
-//! (`ring`, see the dependency notes below), so `builder()` auto-resolves it and
-//! does **not** panic today. We still install an explicit default once at
-//! startup as **forward-defense (ADR-006, R1)**: if a future dependency ever
-//! unifies a second provider (`aws_lc_rs`) onto the shared `rustls` crate, the
-//! automatic resolution becomes ambiguous and `ServerConfig::builder()` would
+//! In the shipped `rvc-signer` build the shared `rustls` carries **exactly one**
+//! provider (`ring`, see the dependency notes below; the architecture test
+//! `shipped_tls_provider` checks it), so `builder()` auto-resolves it and does
+//! **not** panic. We still install an explicit default once at startup
+//! (ADR-006, R1): a `--workspace --all-features` build unifies a second provider
+//! (`aws_lc_rs`) onto the shared `rustls` crate, the automatic resolution
+//! becomes ambiguous and `ServerConfig::builder()` would
 //! panic — an installed default keeps provider selection deterministic and the
 //! Phase-3 HTTP builder path panic-free regardless of how the feature graph
 //! evolves. tonic sidesteps the same trap via explicit-provider paths; the HTTP
