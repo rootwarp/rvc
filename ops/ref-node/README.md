@@ -1,9 +1,8 @@
 # Reference node (Reth + Lighthouse): Sepolia and Hoodi
 
 One compose stack, run once per network, each instance a synced EL+CL pair on Gloas-capable
-clients: releases on Sepolia, two dev builds pinned by digest on Hoodi until releases schedule
-its fork ([Hoodi](#hoodi)). `NETWORK` in the `.env` picks the network; nothing else is copied
-per network.
+releases ([Sepolia](#sepolia), [Hoodi](#hoodi)). `NETWORK` in the `.env` picks the network;
+nothing else is copied per network.
 
 | Network | Role | Gloas / Amsterdam fork | `.env` |
 |---|---|---|---|
@@ -96,23 +95,21 @@ capture window. When both data roots share a filesystem, the free space must cov
 
 ## Versions
 
-`.env.example` and `.env.hoodi.example` pin these (tag and multi-arch index digest): Sepolia
-runs releases, Hoodi two dev builds until releases schedule its fork. `preflight.sh` and
-`collect-run-log.sh` first check that each image comes from its service's own repository,
-matched exactly on the part before the tag's `:` or the `@`: `ghcr.io/paradigmxyz/reth` for
-`RETH_IMAGE`, `sigp/lighthouse` for `LIGHTHOUSE_IMAGE` (`lib/common.sh` `service_repo`, the one
-place this map lives). So a row edited by hand on the host cannot vouch for the other client's
-image or for a lookalike (`ghcr.io/paradigmxyz/reth-evil`, `sigp/lighthouse2`,
-`docker.io/sigp/lighthouse`). They then look up the pinned image, tag and digest, in the
-network's table below; both fail if it has no row for the variable's own client (Client `reth`
-for `RETH_IMAGE`, `lighthouse` for `LIGHTHOUSE_IMAGE`, so pins swapped between the two services
-fail) or its row says it does not schedule the network's fork, and the run log copies the
-table. The pinned configs are
+`.env.example` and `.env.hoodi.example` pin these releases (tag and multi-arch index digest).
+`preflight.sh` and `collect-run-log.sh` first check that each image comes from its service's
+own repository, matched exactly on the part before the tag's `:` or the `@`:
+`ghcr.io/paradigmxyz/reth` for `RETH_IMAGE`, `sigp/lighthouse` for `LIGHTHOUSE_IMAGE`
+(`lib/common.sh` `service_repo`, the one place this map lives). So a row edited by hand on the
+host cannot vouch for the other client's image or for a lookalike
+(`ghcr.io/paradigmxyz/reth-evil`, `sigp/lighthouse2`, `docker.io/sigp/lighthouse`). They then
+look up the pinned image, tag and digest, in the network's table below; both fail if it has no
+row for the variable's own client (Client `reth` for `RETH_IMAGE`, `lighthouse` for
+`LIGHTHOUSE_IMAGE`, so pins swapped between the two services fail) or its row says it does not
+schedule the network's fork, and the run log copies the table. The pinned configs are
 `crates/common/network-config/networks/{sepolia,hoodi}/config.yaml`: Sepolia `GLOAS_FORK_EPOCH:
 353024`, `GLOAS_FORK_VERSION: 0x90000076`; Hoodi `GLOAS_FORK_EPOCH: 143616`,
 `GLOAS_FORK_VERSION: 0x80000910` (2026-12-15 19:12:24 UTC; the same pair as
-`docs/gloas-upgrade.md`). The October dev-build source checks below still name epoch 132352
-at those image commits. The EL half is Amsterdam. The consensus-specs column is the
+`docs/gloas-upgrade.md`). The EL half is Amsterdam. The consensus-specs column is the
 spec-test pin in the release's own source (`testing/ef_tests/Makefile`
 `CONSENSUS_SPECS_TEST_VERSION` at the tag); our client targets **v1.7.0-beta.4**, and the run
 log records a different one without failing it.
@@ -136,72 +133,44 @@ notes: "If you are running a node on Sepolia you'll need v8.3.0-rc.0 instead").
 ### Hoodi
 
 <!-- release-notes:hoodi:begin -->
-| Image | Client | Release | Schedules Hoodi's fork | consensus-specs | Release-note line, or a dev build's fork-schedule check: Hoodi Gloas / Amsterdam |
+| Image | Client | Release | Schedules Hoodi's fork | consensus-specs | Release-note line: Hoodi Gloas / Amsterdam |
 |---|---|---|---|---|---|
-| `ghcr.io/paradigmxyz/reth:nightly@sha256:8765a1d57878bebd40362d71bbfc0834d231847952402f9a10848c14476b90d2` | reth | dev build of [`e667968`](https://github.com/paradigmxyz/reth/commit/e667968725ff553f65dfecf161e63f6eab96fcc2) (`nightly`, built 2026-10-18; no release yet) | yes | n/a (EL) | Source check: `e667968725ff553f65dfecf161e63f6eab96fcc2` is 94 commits past `6096d25e9a50` "feat: schedule Hoodi Amsterdam activation" ([#27811](https://github.com/paradigmxyz/reth/pull/27811)) and builds with `alloy-hardforks` 0.4.10, whose `HOODI_AMSTERDAM_TIMESTAMP` is 1793036568 (2026-10-26 17:42:48 UTC, the first slot of epoch 132352). The image's SLSA provenance names this commit. |
-| `sigp/lighthouse:latest-unstable@sha256:be7fdbcd4a321647f0300ae8dc3a9542bf391129ecaf521892f0b27dfe2e9658` | lighthouse | dev build of [`c8ddac7`](https://github.com/sigp/lighthouse/commit/c8ddac7b79d49812283873eb6625149ef0d27f95) (`unstable`, built 2026-10-16; no release yet) | yes | v1.7.0-beta.4 | Source check: at `c8ddac7b79d49812283873eb6625149ef0d27f95` the built-in Hoodi config has `GLOAS_FORK_EPOCH: 132352`, and `testing/ef_tests/Makefile` pins `CONSENSUS_SPECS_TEST_VERSION` v1.7.0-beta.4. The Kurtosis devnet's Lighthouse image is built from the same commit; the image's SLSA provenance names it. |
+| `ghcr.io/paradigmxyz/reth:v2.12.1@sha256:196fb068635d1364c58b8a0982ddcb975c6f04a0d74e0c6b47797e1b0e28586c` | reth | [v2.12.1](https://github.com/paradigmxyz/reth/releases/tag/v2.12.1) | yes | n/a (EL) | "Reth v2.12.1 is a maintenance release on top of [v2.12.0](https://github.com/paradigmxyz/reth/releases/tag/v2.12.0)." v2.12.0: "Reth v2.12.0 schedules the **Amsterdam** hard fork on **Hoodi** at timestamp `1797361944` (2026-12-15 19:12:24 UTC, fork ID `0x3ae0b2e6`) ([#28782](https://github.com/paradigmxyz/reth/pull/28782))." |
+| `sigp/lighthouse:v9.0.0@sha256:4f6d24df92686fcaabe0b8e16b84fbbfde652ceec9a3f9c77f835cb801cfb91b` | lighthouse | [v9.0.0](https://github.com/sigp/lighthouse/releases/tag/v9.0.0) | yes | v1.7.3 | "Lighthouse v9.0.0 is a **mandatory** release for all users on mainnet, Hoodi and Sepolia." Its Gloas table: Hoodi, fork epoch 143616, fork slot 4595712, 15 December 2026, 19:12:24 UTC (activated); EIP-8560 on Hoodi epoch 148672, 7 January 2027, 06:30:48 UTC. |
 | `ghcr.io/paradigmxyz/reth:v2.7.0@sha256:a7f059d470878a5a59f3c575f3fc81b536d0d2d56d7a1cbed73e717a4f766336` | reth | [v2.7.0](https://github.com/paradigmxyz/reth/releases/tag/v2.7.0) | no | n/a (EL) | Sepolia only: "This release schedules Amsterdam activation on Sepolia testnet". No Hoodi line; its Hoodi fork-ID test ends at Osaka and the BPO forks. |
 | `sigp/lighthouse:v8.3.0-rc.0@sha256:3e5f0609c74b824d3cb1049920169114d99fd7bc9082b996b3adae3d4e9ef8dc` | lighthouse | [v8.3.0-rc.0](https://github.com/sigp/lighthouse/releases/tag/v8.3.0-rc.0) | no | v1.7.0-beta.2 | "The Gloas fork is not yet scheduled on Hoodi or mainnet." Its built-in Hoodi config has `GLOAS_FORK_EPOCH: 18446744073709551615`. |
 <!-- release-notes:hoodi:end -->
 
-**Hoodi runs two dev builds, pinned by digest.** As of 2026-10-19 no Reth or Lighthouse
-release schedules Hoodi's fork: v2.7.0 and v8.3.0-rc.0 are the latest tags, and the Hoodi
-announcement
-([blog.ethereum.org, 2026-10-16](https://blog.ethereum.org/en/2026/10/16/glamsterdam-hoodi-announcement))
-leaves both rows of its client tables empty ("Only use a release whose notes explicitly
-confirm support for the scheduled Glamsterdam activation on Hoodi"). The fork is scheduled only
-in unreleased code, so `.env.hoodi.example` pins the two dev images of the first two rows, the
-reference nodes' one exception to running releases, until the
-[repin to releases](#repin-to-releases) below. The Lighthouse build targets consensus-specs
-**v1.7.0-beta.4**, the same as our client. Sepolia stays on its releases, which schedule its
-fork (already past).
+Both release notes name the same activation time as our pinned Hoodi epoch (`143616`,
+2026-12-15 19:12:24 UTC). Lighthouse `v9.0.0` pins `CONSENSUS_SPECS_TEST_VERSION` `v1.7.3` in
+`testing/ef_tests/Makefile` (our client targets `v1.7.0-beta.4`, so the run log records the
+difference without failing it).
 
 `preflight.sh` accepts for Hoodi exactly the images whose row here says `yes`, each for its
-own client: these two digests under these two tags. It refuses a tag alone (`nightly`, `latest-unstable`), the same
-tag at any other digest (both tags move every day), the same digest under another tag, any
-image with no row (no recorded fork-schedule check), either pin under the other service's
-variable or the other client's repository, and the two releases whose rows say `no`.
-The run log fails criterion 1 on the same rules.
-
-**Pull both images onto the Hoodi host now, and keep them.** An untagged dev digest stays
-pullable only while its registry keeps it, and neither ghcr.io nor Docker Hub promises that
-once the tag has moved on. So, on the Hoodi host, before anything else:
-
-```bash
-sudo docker pull ghcr.io/paradigmxyz/reth:nightly@sha256:8765a1d57878bebd40362d71bbfc0834d231847952402f9a10848c14476b90d2
-sudo docker pull sigp/lighthouse:latest-unstable@sha256:be7fdbcd4a321647f0300ae8dc3a9542bf391129ecaf521892f0b27dfe2e9658
-```
-
-Check that both are there (`sudo docker image inspect <pin>` prints the image). Until the
-repin, run no `docker image prune -a` or `docker system prune -a` on that host: before the
-containers exist, either deletes the pulled images, and the digests may be gone upstream.
+own client: these two digests under these two tags. It refuses a tag alone (`v2.12.1`, `v9.0.0`),
+the same tag at any other digest, the same digest under another tag, the retired October dev
+builds (`nightly`, `latest-unstable`, deleted from the table above), any image with no row,
+either pin under the other service's variable or the other client's repository, and the two
+Sepolia releases whose rows say `no`. The run log fails criterion 1 on the same rules.
 
 <!-- repin-to-releases:begin -->
 #### Repin to releases
 
-Aim to finish by **2026-12-13**, a day before the sync deadline. A repin recreates the
-containers on the same data directories, which needs no resync unless a release note says
-otherwise. Move each client on its own, as soon as its release qualifies:
+Done on **2026-12-29**: both Hoodi clients are pinned to tagged releases and the October dev
+builds have been removed from the table above.
 
-- [ ] **Reth:** v2.8.0 or later is tagged, its release notes confirm Hoodi's Amsterdam
-  activation, and the EF announcement's client table lists it.
-- [ ] **Lighthouse:** v8.3.0 is tagged, its release notes confirm Hoodi's Gloas fork (epoch
-  143616), and the EF announcement's client table lists it.
-- [ ] For each release: take its index digest (`docker buildx imagetools inspect
-  <image:tag>`), add a row to the table above with its client, `yes`, the release-note line and (for
-  Lighthouse) the `CONSENSUS_SPECS_TEST_VERSION` at the tag, and put the pin in
-  `.env.hoodi.example` and the host's `.env.hoodi`. Delete the dev build's row, so that
-  `preflight.sh` refuses it again, and update the pins `tests/ref-node.test.sh` checks.
+- [x] **Reth:** pinned to `ghcr.io/paradigmxyz/reth:v2.12.1@sha256:196fb068635d1364c58b8a0982ddcb975c6f04a0d74e0c6b47797e1b0e28586c`
+  (`linux/amd64` + `linux/arm64` OCI index; maintenance release on top of v2.12.0, which
+  schedules Hoodi Amsterdam at timestamp `1797361944`).
+- [x] **Lighthouse:** pinned to `sigp/lighthouse:v9.0.0@sha256:4f6d24df92686fcaabe0b8e16b84fbbfde652ceec9a3f9c77f835cb801cfb91b`
+  (`linux/amd64` + `linux/arm64` OCI index; Gloas activated on Hoodi at epoch `143616`,
+  EIP-8560 at epoch `148672`; `CONSENSUS_SPECS_TEST_VERSION` `v1.7.3`).
+- [x] Updated `.env.hoodi.example`, removed the retired dev-build rows from the Hoodi table,
+  and updated `tests/ref-node.test.sh` to check the release pins and refuse the retired dev pins.
 - [ ] On the Hoodi host: `sudo docker pull <the new pin>`, `sudo ./preflight.sh --env-file
   .env.hoodi`, then the `start:` line it prints (recreates the service), and collect a new run
   log.
-- [ ] A client whose release is not out by 2026-12-13 keeps its dev pin through the fork; note
-  it in the run log.
 <!-- repin-to-releases:end -->
-
-If neither team ships and a dev build fails on Hoodi, the fallback is a pair the announcement
-lists (for example Teku 26.10.1 or Nimbus 26.10.1 with Nethermind 2.2.0 or Besu 26.10.0); that
-needs its own compose services and run-log checks, so decide it early.
 
 ## Migrating a Sepolia `.env` from `ops/sepolia-ref`
 
@@ -234,8 +203,7 @@ command (see above).
 1. **Pick versions.** Check the latest
    [Reth](https://github.com/paradigmxyz/reth/releases) and
    [Lighthouse](https://github.com/sigp/lighthouse/releases) releases for the network's Gloas /
-   Amsterdam support (Hoodi: pull and keep its dev images first, and follow
-   [Repin to releases](#repin-to-releases)). To change a pin, take the index digest
+   Amsterdam support. To change a pin, take the index digest
    (`docker buildx imagetools inspect <image:tag>`), update the network's `.env` example and
    its table above with the release-note line and the consensus-specs pin at that tag. If no
    Reth release supports the fork, fall back to Lighthouse + Geth (snap sync) and record the

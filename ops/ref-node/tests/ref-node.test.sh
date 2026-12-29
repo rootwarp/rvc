@@ -37,10 +37,14 @@ cd "$tmp"   # a stray relative write lands in the temp dir, never in the checkou
 copy_ref="$tmp/repo-copy/ops/ref-node"
 mkdir -p "$tmp/repo-copy/ops" && cp -R "$ref" "$copy_ref" && ln -s "$repo/crates" "$tmp/repo-copy/crates"
 rm -rf "$copy_ref/lib/__pycache__"
-# The images Hoodi runs (.env.hoodi.example): dev builds pinned by digest, the only ones whose
-# fork-schedule check README.md records for Hoodi. Sepolia keeps its release pins.
-hoodi_reth=ghcr.io/paradigmxyz/reth:nightly@sha256:8765a1d57878bebd40362d71bbfc0834d231847952402f9a10848c14476b90d2
-hoodi_lh=sigp/lighthouse:latest-unstable@sha256:be7fdbcd4a321647f0300ae8dc3a9542bf391129ecaf521892f0b27dfe2e9658
+# The images Hoodi runs (.env.hoodi.example): releases pinned by tag and multi-arch index digest,
+# recorded in README.md's Hoodi release-note table. Sepolia keeps its release pins.
+hoodi_reth=ghcr.io/paradigmxyz/reth:v2.12.1@sha256:196fb068635d1364c58b8a0982ddcb975c6f04a0d74e0c6b47797e1b0e28586c
+hoodi_lh=sigp/lighthouse:v9.0.0@sha256:4f6d24df92686fcaabe0b8e16b84fbbfde652ceec9a3f9c77f835cb801cfb91b
+# The retired October dev builds that Hoodi used before releases scheduled its fork: deleted from
+# README.md so preflight.sh and collect-run-log.sh refuse them again.
+old_hoodi_reth=ghcr.io/paradigmxyz/reth:nightly@sha256:8765a1d57878bebd40362d71bbfc0834d231847952402f9a10848c14476b90d2
+old_hoodi_lh=sigp/lighthouse:latest-unstable@sha256:be7fdbcd4a321647f0300ae8dc3a9542bf391129ecaf521892f0b27dfe2e9658
 sepolia_reth=ghcr.io/paradigmxyz/reth:v2.7.0@sha256:a7f059d470878a5a59f3c575f3fc81b536d0d2d56d7a1cbed73e717a4f766336
 sepolia_lh=sigp/lighthouse:v8.3.0-rc.0@sha256:3e5f0609c74b824d3cb1049920169114d99fd7bc9082b996b3adae3d4e9ef8dc
 
@@ -211,8 +215,7 @@ check_out 1 "spec-diff: the real pinned config against a pre-Gloas endpoint" \
   '^- GLOAS_FORK_EPOCH: pinned 353024, node 18446744073709551615$' \
   python3 -I -B "$helper" spec-diff "$pinned" "$tmp/pre-gloas.json"
 # Hoodi: Gloas at epoch 143616 (2026-12-15 19:12:24 UTC), its own fork versions and schedule.
-# crates/common/network-config/networks/hoodi/config.yaml. The October dev-build notes
-# still name epoch 132352 at those image commits.
+# crates/common/network-config/networks/hoodi/config.yaml.
 real_spec_json "$tmp/hoodi-spec.json" "$pinned_hoodi"
 check_out 0 "spec-diff: the real pinned Hoodi config against its own answer" \
   '^spec diff: empty \(8 fork versions, 7 fork epochs, 2 blob schedule entries\)' \
@@ -553,11 +556,11 @@ for spec in "$sep_ex sepolia" "$hoodi_ex hoodi"; do
     if [[ $row == yes\|* || $row == no\|* ]]; then ok "release notes: README.md has a $net row for ${ex##*/} $key ($row)"; else bad "release notes: README.md has a $net row for ${ex##*/} $key (got '$row')"; fi
   done
 done
-# Hoodi runs exactly the two dev pins whose fork-schedule check README.md records; Sepolia keeps
-# its releases, which do not schedule Hoodi's fork, and the dev pins have no Sepolia row.
+# Hoodi runs the two release pins whose release notes README.md records; Sepolia keeps its
+# releases, which do not schedule Hoodi's fork, and the Hoodi pins have no Sepolia row.
 for spec in "RETH_IMAGE $hoodi_reth" "LIGHTHOUSE_IMAGE $hoodi_lh"; do
   read -r key want <<< "$spec"
-  if [[ $(env_get "$hoodi_ex" "$key") == "$want" ]]; then ok "env examples: Hoodi pins $key to the reviewed dev digest"; else bad "env examples: Hoodi $key (got '$(env_get "$hoodi_ex" "$key")', want '$want')"; fi
+  if [[ $(env_get "$hoodi_ex" "$key") == "$want" ]]; then ok "env examples: Hoodi pins $key to the reviewed release digest"; else bad "env examples: Hoodi $key (got '$(env_get "$hoodi_ex" "$key")', want '$want')"; fi
 done
 for spec in "RETH_IMAGE $sepolia_reth" "LIGHTHOUSE_IMAGE $sepolia_lh"; do
   read -r key want <<< "$spec"
@@ -569,22 +572,24 @@ row_of() {
   got=$(release_row "$ref/README.md" "$1" "$2" "$3")
   if [[ $got == "$4" ]]; then ok "release notes: $5"; else bad "release notes: $5 (got '$got', want '$4')"; fi
 }
-row_of hoodi reth "$hoodi_reth" 'yes|n/a (EL)' "the Hoodi reth nightly digest schedules Hoodi's fork"
-row_of hoodi lighthouse "$hoodi_lh" 'yes|v1.7.0-beta.4' "the Hoodi Lighthouse unstable digest schedules Hoodi's fork and targets beta.4"
+row_of hoodi reth "$hoodi_reth" 'yes|n/a (EL)' "the Hoodi reth v2.12.1 release digest schedules Hoodi's fork"
+row_of hoodi lighthouse "$hoodi_lh" 'yes|v1.7.3' "the Hoodi Lighthouse v9.0.0 release digest schedules Hoodi's fork and targets v1.7.3"
+row_of hoodi reth "$old_hoodi_reth" '' "the retired Hoodi reth nightly dev pin has no Hoodi row"
+row_of hoodi lighthouse "$old_hoodi_lh" '' "the retired Hoodi Lighthouse unstable dev pin has no Hoodi row"
 row_of hoodi reth "$sepolia_reth" 'no|n/a (EL)' "reth v2.7.0 does not schedule Hoodi's fork"
 row_of hoodi lighthouse "$sepolia_lh" 'no|v1.7.0-beta.2' "Lighthouse v8.3.0-rc.0 does not schedule Hoodi's fork and targets beta.2"
-row_of hoodi reth "ghcr.io/paradigmxyz/reth:nightly@sha256:$d64" '' "the nightly tag at another digest has no Hoodi row"
-row_of hoodi lighthouse "sigp/lighthouse:latest-unstable@sha256:$d64" '' "the latest-unstable tag at another digest has no Hoodi row"
+row_of hoodi reth "ghcr.io/paradigmxyz/reth:v2.12.1@sha256:$d64" '' "the v2.12.1 tag at another digest has no Hoodi row"
+row_of hoodi lighthouse "sigp/lighthouse:v9.0.0@sha256:$d64" '' "the v9.0.0 tag at another digest has no Hoodi row"
 row_of hoodi lighthouse "sigp/lighthouse:latest@sha256:${hoodi_lh##*sha256:}" '' "the reviewed digest under another tag has no Hoodi row"
 # A row counts only for its own client: one image pinned as the other service's (the two pins
 # swapped) has no row for that service, and a reviewed digest under the other client's
 # repository has no row at all. release_client names the client a row belongs to.
-row_of hoodi reth "$hoodi_lh" '' "the Hoodi Lighthouse dev pin has no Hoodi reth row"
-row_of hoodi lighthouse "$hoodi_reth" '' "the Hoodi reth dev pin has no Hoodi Lighthouse row"
+row_of hoodi reth "$hoodi_lh" '' "the Hoodi Lighthouse release pin has no Hoodi reth row"
+row_of hoodi lighthouse "$hoodi_reth" '' "the Hoodi reth release pin has no Hoodi Lighthouse row"
 row_of sepolia reth "$sepolia_lh" '' "the Sepolia Lighthouse release has no Sepolia reth row"
 row_of sepolia lighthouse "$sepolia_reth" '' "the Sepolia reth release has no Sepolia Lighthouse row"
-row_of hoodi reth "sigp/lighthouse:nightly@sha256:${hoodi_reth##*sha256:}" '' "reth's reviewed digest under Lighthouse's repository has no Hoodi row"
-row_of hoodi lighthouse "ghcr.io/paradigmxyz/reth:latest-unstable@sha256:${hoodi_lh##*sha256:}" '' "Lighthouse's reviewed digest under reth's repository has no Hoodi row"
+row_of hoodi reth "sigp/lighthouse:v2.12.1@sha256:${hoodi_reth##*sha256:}" '' "reth's reviewed digest under Lighthouse's repository has no Hoodi row"
+row_of hoodi lighthouse "ghcr.io/paradigmxyz/reth:v9.0.0@sha256:${hoodi_lh##*sha256:}" '' "Lighthouse's reviewed digest under reth's repository has no Hoodi row"
 for spec in "hoodi $hoodi_reth reth" "hoodi $hoodi_lh lighthouse" "sepolia $sepolia_reth reth" "sepolia $sepolia_lh lighthouse" "sepolia $hoodi_lh -"; do
   read -r net image want <<< "$spec"
   if [[ $want == - ]]; then want=''; fi
@@ -625,33 +630,35 @@ repo_refused lighthouse "$hoodi_reth" ghcr.io/paradigmxyz/reth
 repo_refused lighthouse "$sepolia_reth" ghcr.io/paradigmxyz/reth
 repo_refused reth "$hoodi_lh" sigp/lighthouse
 repo_refused reth "$sepolia_lh" sigp/lighthouse
-repo_refused reth "ghcr.io/paradigmxyz/reth-evil:nightly@$hr" ghcr.io/paradigmxyz/reth-evil
-repo_refused reth "ghcr.io/paradigmxyz/reth/evil:nightly@$hr" ghcr.io/paradigmxyz/reth/evil
-repo_refused reth "ghcr.io/paradigmxyz/rethx:nightly@$hr" ghcr.io/paradigmxyz/rethx
-repo_refused reth "xghcr.io/paradigmxyz/reth:nightly@$hr" xghcr.io/paradigmxyz/reth
-repo_refused reth "paradigmxyz/reth:nightly@$hr" paradigmxyz/reth
-repo_refused reth "ghcr.io:443/paradigmxyz/reth:nightly@$hr" ghcr.io:443/paradigmxyz/reth
-repo_refused lighthouse "sigp/lighthouse2:latest-unstable@$hl" sigp/lighthouse2
-repo_refused lighthouse "sigp/lighthouse-evil:latest-unstable@$hl" sigp/lighthouse-evil
-repo_refused lighthouse "docker.io/sigp/lighthouse:latest-unstable@$hl" docker.io/sigp/lighthouse
-repo_refused lighthouse "ghcr.io/sigp/lighthouse:latest-unstable@$hl" ghcr.io/sigp/lighthouse
-repo_refused lighthouse "localhost:5000/sigp/lighthouse:latest-unstable@$hl" localhost:5000/sigp/lighthouse
+repo_refused reth "ghcr.io/paradigmxyz/reth-evil:v2.12.1@$hr" ghcr.io/paradigmxyz/reth-evil
+repo_refused reth "ghcr.io/paradigmxyz/reth/evil:v2.12.1@$hr" ghcr.io/paradigmxyz/reth/evil
+repo_refused reth "ghcr.io/paradigmxyz/rethx:v2.12.1@$hr" ghcr.io/paradigmxyz/rethx
+repo_refused reth "xghcr.io/paradigmxyz/reth:v2.12.1@$hr" xghcr.io/paradigmxyz/reth
+repo_refused reth "paradigmxyz/reth:v2.12.1@$hr" paradigmxyz/reth
+repo_refused reth "ghcr.io:443/paradigmxyz/reth:v2.12.1@$hr" ghcr.io:443/paradigmxyz/reth
+repo_refused lighthouse "sigp/lighthouse2:v9.0.0@$hl" sigp/lighthouse2
+repo_refused lighthouse "sigp/lighthouse-evil:v9.0.0@$hl" sigp/lighthouse-evil
+repo_refused lighthouse "docker.io/sigp/lighthouse:v9.0.0@$hl" docker.io/sigp/lighthouse
+repo_refused lighthouse "ghcr.io/sigp/lighthouse:v9.0.0@$hl" ghcr.io/sigp/lighthouse
+repo_refused lighthouse "localhost:5000/sigp/lighthouse:v9.0.0@$hl" localhost:5000/sigp/lighthouse
 check_out 1 "repo_check: a service of no known repository is refused" '^NETHERMIND_IMAGE: nethermind has no known image repository$' \
   repo_check NETHERMIND_IMAGE nethermind "nethermind/nethermind:1.0@$hr"
 # A copy of the stack whose README.md was edited by hand: rows whose Client cell names the other
-# client for a reviewed image, rows for lookalike repositories, and a row for a reth-repository
-# image under the lighthouse client. release_row alone would vouch for each of them.
+# client for a reviewed image, rows for lookalike repositories, a row for a reth-repository
+# image under the lighthouse client, and a synthetic Lighthouse row on our consensus-specs pin
+# (v1.7.0-beta.4) to keep testing the "the same as ours" branch of collect-run-log.sh.
 edited_ref="$tmp/edited-copy/ops/ref-node"
 mkdir -p "$tmp/edited-copy/ops" && cp -R "$ref" "$edited_ref" && ln -s "$repo/crates" "$tmp/edited-copy/crates"
 rm -rf "$edited_ref/lib/__pycache__"
 edited_row() { printf '| `%s` | %s | hand-edited | yes | %s | hand-edited row |\n' "$1" "$2" "$3"; }
 {
-  edited_row "$hoodi_reth" lighthouse v1.7.0-beta.4
+  edited_row "$hoodi_reth" lighthouse v1.7.3
   edited_row "$hoodi_lh" reth 'n/a (EL)'
-  edited_row "ghcr.io/paradigmxyz/reth-evil:nightly@$hr" reth 'n/a (EL)'
-  edited_row "sigp/lighthouse2:latest-unstable@$hl" lighthouse v1.7.0-beta.4
-  edited_row "docker.io/sigp/lighthouse:latest-unstable@$hl" lighthouse v1.7.0-beta.4
-  edited_row "ghcr.io/paradigmxyz/reth:edited@sha256:$d64" lighthouse v1.7.0-beta.4
+  edited_row "ghcr.io/paradigmxyz/reth-evil:v2.12.1@$hr" reth 'n/a (EL)'
+  edited_row "sigp/lighthouse2:v9.0.0@$hl" lighthouse v1.7.3
+  edited_row "docker.io/sigp/lighthouse:v9.0.0@$hl" lighthouse v1.7.3
+  edited_row "ghcr.io/paradigmxyz/reth:edited@sha256:$d64" lighthouse v1.7.3
+  edited_row "sigp/lighthouse:v9.0.0-ours@sha256:$d64" lighthouse v1.7.0-beta.4
 } > "$tmp/edited-hoodi.rows"
 {
   edited_row "$sepolia_reth" lighthouse v1.7.0-beta.2
@@ -661,22 +668,22 @@ EDIT_DIR=$tmp awk '
   $0 == "<!-- release-notes:hoodi:end -->" { f = ENVIRON["EDIT_DIR"] "/edited-hoodi.rows"; while ((getline l < f) > 0) print l }
   $0 == "<!-- release-notes:sepolia:end -->" { f = ENVIRON["EDIT_DIR"] "/edited-sepolia.rows"; while ((getline l < f) > 0) print l }
   { print }' "$ref/README.md" > "$edited_ref/README.md"
-for spec in "hoodi lighthouse $hoodi_reth" "hoodi reth $hoodi_lh" "hoodi reth ghcr.io/paradigmxyz/reth-evil:nightly@$hr" \
-  "hoodi lighthouse sigp/lighthouse2:latest-unstable@$hl" "hoodi lighthouse docker.io/sigp/lighthouse:latest-unstable@$hl" \
+for spec in "hoodi lighthouse $hoodi_reth" "hoodi reth $hoodi_lh" "hoodi reth ghcr.io/paradigmxyz/reth-evil:v2.12.1@$hr" \
+  "hoodi lighthouse sigp/lighthouse2:v9.0.0@$hl" "hoodi lighthouse docker.io/sigp/lighthouse:v9.0.0@$hl" \
   "sepolia lighthouse $sepolia_reth" "sepolia reth $sepolia_lh"; do
   read -r net svc image <<< "$spec"
   got=$(release_row "$edited_ref/README.md" "$net" "$svc" "$image")
   if [[ $got == yes\|* ]]; then ok "release notes: the hand-edited README vouches for $svc ${image%@*} on $net"; else bad "release notes: the hand-edited $net row for $svc ${image%@*} (got '$got')"; fi
 done
-# README.md records, for the dev pins, where each digest was built from and how to leave them.
-for spec in "e667968725ff553f65dfecf161e63f6eab96fcc2|the reth nightly source commit" \
-  "c8ddac7b79d49812283873eb6625149ef0d27f95|the Lighthouse unstable source commit" \
-  "https://blog.ethereum.org/en/2026/10/16/glamsterdam-hoodi-announcement|the EF Hoodi announcement" \
-  "<!-- repin-to-releases:begin -->|the repin-to-releases checklist"; do
+# README.md records the Hoodi release links and fork activation details.
+for spec in "https://github.com/paradigmxyz/reth/releases/tag/v2.12.1|the reth v2.12.1 release" \
+  "https://github.com/sigp/lighthouse/releases/tag/v9.0.0|the Lighthouse v9.0.0 release" \
+  "1797361944|the Hoodi Amsterdam activation timestamp" \
+  "<!-- repin-to-releases:begin -->|the repin-to-releases record"; do
   if grep -qF -- "${spec%%|*}" "$ref/README.md"; then ok "README: records ${spec#*|}"; else bad "README: records ${spec#*|} (no '${spec%%|*}')"; fi
 done
-row_of sepolia reth "$hoodi_reth" '' "the Hoodi dev pins have no Sepolia row"
-row_of sepolia lighthouse "$hoodi_lh" '' "the Hoodi Lighthouse dev pin has no Sepolia row"
+row_of sepolia reth "$hoodi_reth" '' "the Hoodi release pins have no Sepolia row"
+row_of sepolia lighthouse "$hoodi_lh" '' "the Hoodi Lighthouse release pin has no Sepolia row"
 check_out 0 "release notes: a row is matched by image digest, not by tag" '^$' \
   release_row "$ref/README.md" sepolia lighthouse "sigp/lighthouse:v8.3.0-rc.0@sha256:$d64"
 # release_row reads the whole table: an awk that stopped at the first match would leave the
@@ -2174,7 +2181,7 @@ if grep -q KEY777secret <<< "$out"; then bad "preflight: the second provider's k
 # Hoodi: two providers, run by different operators, each on the pinned Hoodi config, and
 # both holding provider 1's finalized block with the same block and state root.
 hoodi_env="$tmp/hoodi-setup.env" hroot="$tmp/hoodi-root"
-# The Hoodi cases run from the fresh copy of the stack, with the Hoodi example's dev pins.
+# The Hoodi cases run from the fresh copy of the stack, with the Hoodi example's release pins.
 hf_base() {
   pf_script="$copy_ref/preflight.sh"
   cp "$hoodi_env" "$pf_env"
@@ -2189,28 +2196,33 @@ pf_case 0 "Hoodi: provider 2's spec is checked against the Hoodi config" '^spec:
 pf_case 0 "Hoodi: the providers are recorded" '^checkpoint provider 2: https://cp2\.example\.net$'
 pf_case 0 "Hoodi: the anchor is compared" "^anchor: slot 4235200, block root $r1, state root $s1, the same on both providers: PASS$"
 pf_case 0 "Hoodi: its own ports are listed" '^ports: Engine API 127\.0\.0\.1:8552, Beacon API 127\.0\.0\.1:5053, p2p reth 30304 tcp/udp, lighthouse 9002 tcp/udp and 9003 udp$'
-# The reviewed dev pins pass: README.md records the fork-schedule check of exactly these
-# digests. Anything else is refused: a tag alone, the tag at another digest (a re-push), the
-# digest under another tag, and the Sepolia releases, which do not schedule Hoodi's fork.
-pf_case 0 "Hoodi: the reth nightly pin is recorded as scheduling the fork" \
-  '^release notes: reth nightly schedules hoodi.s Gloas / Amsterdam fork \(README\.md\): PASS$'
-pf_case 0 "Hoodi: the Lighthouse latest-unstable pin is recorded as scheduling the fork" \
-  '^release notes: lighthouse latest-unstable schedules hoodi.s Gloas / Amsterdam fork \(README\.md\): PASS$'
+# The reviewed release pins pass: README.md records the release notes of exactly these
+# digests. Anything else is refused: a tag alone, the tag at another digest, the digest under
+# another tag, the retired dev builds, and the Sepolia releases, which do not schedule Hoodi's fork.
+pf_case 0 "Hoodi: the reth v2.12.1 pin is recorded as scheduling the fork" \
+  '^release notes: reth v2\.12\.1 schedules hoodi.s Gloas / Amsterdam fork \(README\.md\): PASS$'
+pf_case 0 "Hoodi: the Lighthouse v9.0.0 pin is recorded as scheduling the fork" \
+  '^release notes: lighthouse v9\.0\.0 schedules hoodi.s Gloas / Amsterdam fork \(README\.md\): PASS$'
 pf_script=
-pf_case 0 "Hoodi: the dev pins pass from the checkout itself too" '^preflight OK \(test mode: not a deployment gate\)$'
-hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE sigp/lighthouse:latest-unstable
-pf_case 1 "Hoodi: the latest-unstable tag without a digest is refused" '^LIGHTHOUSE_IMAGE: not pinned as repo:tag@sha256:<64 hex>: FAIL$'
-hf_base; set_env "$pf_env" RETH_IMAGE ghcr.io/paradigmxyz/reth:nightly
-pf_case 1 "Hoodi: the nightly tag without a digest is refused" '^RETH_IMAGE: not pinned as repo:tag@sha256:<64 hex>: FAIL$'
-hf_base; set_env "$pf_env" RETH_IMAGE "ghcr.io/paradigmxyz/reth:nightly@sha256:$d64"
-pf_case 1 "Hoodi: the nightly tag at an unrecorded digest is refused" \
-  '^release notes: README\.md has no hoodi row for reth nightly at this digest: FAIL$'
-hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE "sigp/lighthouse:latest-unstable@sha256:$d64"
-pf_case 1 "Hoodi: the latest-unstable tag at an unrecorded digest is refused" \
-  '^release notes: README\.md has no hoodi row for lighthouse latest-unstable at this digest: FAIL$'
+pf_case 0 "Hoodi: the release pins pass from the checkout itself too" '^preflight OK \(test mode: not a deployment gate\)$'
+hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE sigp/lighthouse:v9.0.0
+pf_case 1 "Hoodi: the v9.0.0 tag without a digest is refused" '^LIGHTHOUSE_IMAGE: not pinned as repo:tag@sha256:<64 hex>: FAIL$'
+hf_base; set_env "$pf_env" RETH_IMAGE ghcr.io/paradigmxyz/reth:v2.12.1
+pf_case 1 "Hoodi: the v2.12.1 tag without a digest is refused" '^RETH_IMAGE: not pinned as repo:tag@sha256:<64 hex>: FAIL$'
+hf_base; set_env "$pf_env" RETH_IMAGE "ghcr.io/paradigmxyz/reth:v2.12.1@sha256:$d64"
+pf_case 1 "Hoodi: the v2.12.1 tag at an unrecorded digest is refused" \
+  '^release notes: README\.md has no hoodi row for reth v2\.12\.1 at this digest: FAIL$'
+hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE "sigp/lighthouse:v9.0.0@sha256:$d64"
+pf_case 1 "Hoodi: the v9.0.0 tag at an unrecorded digest is refused" \
+  '^release notes: README\.md has no hoodi row for lighthouse v9\.0\.0 at this digest: FAIL$'
 hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE "sigp/lighthouse:latest@sha256:${hoodi_lh##*sha256:}"
 pf_case 1 "Hoodi: the reviewed digest under another tag is refused" \
   '^release notes: README\.md has no hoodi row for lighthouse latest at this digest: FAIL$'
+hf_base; set_env "$pf_env" RETH_IMAGE "$old_hoodi_reth"; set_env "$pf_env" LIGHTHOUSE_IMAGE "$old_hoodi_lh"
+pf_case 1 "Hoodi: the retired reth nightly dev pin is refused" \
+  '^release notes: README\.md has no hoodi row for reth nightly at this digest: FAIL$'
+pf_case 1 "Hoodi: the retired Lighthouse latest-unstable dev pin is refused" \
+  '^release notes: README\.md has no hoodi row for lighthouse latest-unstable at this digest: FAIL$'
 hf_base; set_env "$pf_env" RETH_IMAGE "$sepolia_reth"; set_env "$pf_env" LIGHTHOUSE_IMAGE "$sepolia_lh"
 pf_case 1 "Hoodi: the Sepolia release pins do not schedule Hoodi's fork, so preflight fails" \
   '^release notes: reth v2\.7\.0 does not schedule hoodi.s Gloas / Amsterdam fork \(README\.md\): replace it before starting: FAIL$'
@@ -2221,14 +2233,14 @@ pf_case 1 "Hoodi: the Sepolia Lighthouse release fails too" '^release notes: lig
 pf_reth_repo='^RETH_IMAGE: repository sigp/lighthouse is not reth.s \(want ghcr\.io/paradigmxyz/reth\): FAIL$'
 pf_lh_repo='^LIGHTHOUSE_IMAGE: repository ghcr\.io/paradigmxyz/reth is not lighthouse.s \(want sigp/lighthouse\): FAIL$'
 hf_base; set_env "$pf_env" RETH_IMAGE "$hoodi_lh"; set_env "$pf_env" LIGHTHOUSE_IMAGE "$hoodi_reth"
-pf_case 1 "Hoodi: the Lighthouse dev pin as RETH_IMAGE is refused" "$pf_reth_repo"
-pf_case 1 "Hoodi: the reth dev pin as LIGHTHOUSE_IMAGE is refused" "$pf_lh_repo"
+pf_case 1 "Hoodi: the Lighthouse release pin as RETH_IMAGE is refused" "$pf_reth_repo"
+pf_case 1 "Hoodi: the reth release pin as LIGHTHOUSE_IMAGE is refused" "$pf_lh_repo"
 pf_base; set_env "$pf_env" RETH_IMAGE "$sepolia_lh"; set_env "$pf_env" LIGHTHOUSE_IMAGE "$sepolia_reth"
 pf_case 1 "Sepolia: the Lighthouse release as RETH_IMAGE is refused" "$pf_reth_repo"
 pf_case 1 "Sepolia: the reth release as LIGHTHOUSE_IMAGE is refused" "$pf_lh_repo"
-hf_base; set_env "$pf_env" RETH_IMAGE "sigp/lighthouse:nightly@sha256:${hoodi_reth##*sha256:}"
+hf_base; set_env "$pf_env" RETH_IMAGE "sigp/lighthouse:v2.12.1@sha256:${hoodi_reth##*sha256:}"
 pf_case 1 "Hoodi: reth's reviewed digest under Lighthouse's repository is refused" "$pf_reth_repo"
-hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE "ghcr.io/paradigmxyz/reth:latest-unstable@sha256:${hoodi_lh##*sha256:}"
+hf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE "ghcr.io/paradigmxyz/reth:v9.0.0@sha256:${hoodi_lh##*sha256:}"
 pf_case 1 "Hoodi: Lighthouse's reviewed digest under reth's repository is refused" "$pf_lh_repo"
 # A README.md edited by hand on the host (the copy above): its rows vouch for the other client's
 # image and for lookalike repositories, and the repository check refuses each of them anyway.
@@ -2238,29 +2250,29 @@ pf_edited() { # pf_edited <hf_base|pf_base> <key> <image> <description> <pattern
   pf_case 1 "hand-edited README: $4" "$5"
   pf_script=
 }
-pf_edited hf_base LIGHTHOUSE_IMAGE "$hoodi_reth" "Hoodi: the reth dev pin in a lighthouse row is refused as LIGHTHOUSE_IMAGE" "$pf_lh_repo"
-pf_edited hf_base RETH_IMAGE "$hoodi_lh" "Hoodi: the Lighthouse dev pin in a reth row is refused as RETH_IMAGE" "$pf_reth_repo"
+pf_edited hf_base LIGHTHOUSE_IMAGE "$hoodi_reth" "Hoodi: the reth release pin in a lighthouse row is refused as LIGHTHOUSE_IMAGE" "$pf_lh_repo"
+pf_edited hf_base RETH_IMAGE "$hoodi_lh" "Hoodi: the Lighthouse release pin in a reth row is refused as RETH_IMAGE" "$pf_reth_repo"
 pf_edited pf_base LIGHTHOUSE_IMAGE "$sepolia_reth" "Sepolia: the reth release in a lighthouse row is refused as LIGHTHOUSE_IMAGE" "$pf_lh_repo"
 pf_edited pf_base RETH_IMAGE "$sepolia_lh" "Sepolia: the Lighthouse release in a reth row is refused as RETH_IMAGE" "$pf_reth_repo"
-pf_edited hf_base RETH_IMAGE "ghcr.io/paradigmxyz/reth-evil:nightly@$hr" "Hoodi: a reth-evil lookalike is refused" \
+pf_edited hf_base RETH_IMAGE "ghcr.io/paradigmxyz/reth-evil:v2.12.1@$hr" "Hoodi: a reth-evil lookalike is refused" \
   '^RETH_IMAGE: repository ghcr\.io/paradigmxyz/reth-evil is not reth.s \(want ghcr\.io/paradigmxyz/reth\): FAIL$'
-pf_edited hf_base LIGHTHOUSE_IMAGE "sigp/lighthouse2:latest-unstable@$hl" "Hoodi: a lighthouse2 lookalike is refused" \
+pf_edited hf_base LIGHTHOUSE_IMAGE "sigp/lighthouse2:v9.0.0@$hl" "Hoodi: a lighthouse2 lookalike is refused" \
   '^LIGHTHOUSE_IMAGE: repository sigp/lighthouse2 is not lighthouse.s \(want sigp/lighthouse\): FAIL$'
-pf_edited hf_base LIGHTHOUSE_IMAGE "docker.io/sigp/lighthouse:latest-unstable@$hl" "Hoodi: docker.io/sigp/lighthouse, not the table's spelling, is refused" \
+pf_edited hf_base LIGHTHOUSE_IMAGE "docker.io/sigp/lighthouse:v9.0.0@$hl" "Hoodi: docker.io/sigp/lighthouse, not the table's spelling, is refused" \
   '^LIGHTHOUSE_IMAGE: repository docker\.io/sigp/lighthouse is not lighthouse.s \(want sigp/lighthouse\): FAIL$'
 # An image from the service's own repository whose only row names the other client is still
 # refused by its row, with the client that row names.
 pf_edited hf_base RETH_IMAGE "ghcr.io/paradigmxyz/reth:edited@sha256:$d64" "Hoodi: a reth image whose row says lighthouse is refused" \
   '^release notes: RETH_IMAGE is a lighthouse image in README\.md.s hoodi table, not reth.s: FAIL$'
 hf_base; pf_script="$edited_ref/preflight.sh"
-pf_case 0 "hand-edited README: Hoodi: the reviewed dev pins still pass" '^preflight OK \(test mode: not a deployment gate\)$'
+pf_case 0 "hand-edited README: Hoodi: the reviewed release pins still pass" '^preflight OK \(test mode: not a deployment gate\)$'
 pf_base; pf_script="$edited_ref/preflight.sh"
 pf_case 0 "hand-edited README: Sepolia: the release pins still pass" '^preflight OK \(test mode: not a deployment gate\)$'
 pf_script=
-# And Sepolia never takes the Hoodi dev pins: README.md has no Sepolia row for them.
+# And Sepolia never takes the Hoodi release pins: README.md has no Sepolia row for them.
 pf_base; set_env "$pf_env" LIGHTHOUSE_IMAGE "$hoodi_lh"
-pf_case 1 "Sepolia: the Hoodi Lighthouse dev pin is refused" \
-  '^release notes: README\.md has no sepolia row for lighthouse latest-unstable at this digest: FAIL$'
+pf_case 1 "Sepolia: the Hoodi Lighthouse release pin is refused" \
+  '^release notes: README\.md has no sepolia row for lighthouse v9\.0\.0 at this digest: FAIL$'
 hf_base; set_env "$pf_env" CHECKPOINT_SYNC_URL_2 ''
 pf_case 1 "Hoodi: a single provider is refused" '^CHECKPOINT_SYNC_URL_2: empty \(hoodi needs 2 checkpoint providers, run by different operators\): FAIL$'
 hf_base; set_env "$pf_env" CHECKPOINT_SYNC_URL_2 https://cp1.example.org/other
@@ -2887,7 +2899,7 @@ cl_hoodi() {
 }
 cl_hoodi; : > "$tmp/curl.log"; : > "$tmp/docker.log"
 collect_script="$copy_ref/collect-run-log.sh"
-cl_run 0 "Hoodi: a synced, hardened node on the reviewed dev pins passes" --config "$pinned_hoodi"
+cl_run 0 "Hoodi: a synced, hardened node on the reviewed release pins passes" --config "$pinned_hoodi"
 collect_script=
 for c in 1 2 3 4 5 6 7 8 9; do verdict "$c" PASS "Hoodi: criterion $c passes on a healthy node"; done
 has "# Hoodi reference node run log" "Hoodi: the title names the network"
@@ -2896,8 +2908,8 @@ if grep -q '^compose -p hoodi-ref --env-file ' "$tmp/docker.log" && ! grep -vq '
 else
   bad "run log: Hoodi: every compose call passes -p hoodi-ref" "$(cat "$tmp/docker.log")"
 fi
-has "lighthouse latest-unstable targets consensus-specs v1.7.0-beta.4 (README.md), the same as ours" "Hoodi: a Lighthouse on our consensus-specs version is recorded as the same"
-has "release notes: reth nightly schedules hoodi's Gloas / Amsterdam fork (README.md): PASS" "Hoodi: the reth dev pin is recorded as scheduling the fork"
+has "lighthouse v9.0.0 targets consensus-specs v1.7.3 (README.md): spec version differs from ours (v1.7.0-beta.4); recorded, not a FAIL" "Hoodi: Lighthouse v9.0.0 consensus-specs version is recorded without failing"
+has "release notes: reth v2.12.1 schedules hoodi's Gloas / Amsterdam fork (README.md): PASS" "Hoodi: the reth release pin is recorded as scheduling the fork"
 has "ghcr.io/paradigmxyz/reth@sha256:${hoodi_reth##*@sha256:}" "Hoodi: records reth's repo digest"
 has "- Network: hoodi; checkpoint providers: https://cp1.example.org/…, https://cp2.example.net" "Hoodi: records both providers"
 has "head_slot 4235264, wall-clock slot 4235264 (lag 0)" "Hoodi: the wall-clock slot comes from the node's genesis time"
@@ -2928,6 +2940,17 @@ verdict 5 PASS "Hoodi: the default pinned config is the network's own"
 has "release notes: reth v2.7.0 does not schedule hoodi's Gloas / Amsterdam fork (README.md): FAIL" "Hoodi: names the reth release"
 has "release notes: lighthouse v8.3.0-rc.0 does not schedule hoodi's Gloas / Amsterdam fork (README.md): FAIL" "Hoodi: names the Lighthouse release"
 has 'Release notes (from ops/ref-node/README.md, hoodi):' "Hoodi: copies the Hoodi release-note table"
+# The retired October dev builds on Hoodi: deleted from README.md, so criterion 1 fails.
+cl_hoodi
+set_env "$cl_env" RETH_IMAGE "$old_hoodi_reth"; set_env "$cl_env" LIGHTHOUSE_IMAGE "$old_hoodi_lh"
+root_saved=$root root=$hroot
+cl_container reth "ghcr.io/paradigmxyz/reth@sha256:${old_hoodi_reth##*@sha256:}" sha256:1111 ctr-reth "$me_uid" "$me_gid" 812
+cl_container lighthouse "sigp/lighthouse@sha256:${old_hoodi_lh##*@sha256:}" sha256:2222 ctr-lh "$me_uid" "$me_gid" 901
+root=$root_saved
+cl_quick "Hoodi: the retired dev pins fail" --config "$pinned_hoodi"
+verdict 1 FAIL "Hoodi: the retired dev pins fail criterion 1"
+has "reth nightly: no hoodi row in README.md's release notes for this image: FAIL" "Hoodi: names the retired reth dev pin"
+has "lighthouse latest-unstable: no hoodi row in README.md's release notes for this image: FAIL" "Hoodi: names the retired Lighthouse dev pin"
 # cl_swapped: the two pins swapped between the services. Each image is pulled, and each
 # container runs the image its service's variable names (the stub's ids: 1111 for the reth ref,
 # 2222 for the Lighthouse one), so only the client check can fail criterion 1.
@@ -2940,7 +2963,7 @@ cl_swapped() {
 cl_reth_repo="RETH_IMAGE: repository sigp/lighthouse is not reth's (want ghcr.io/paradigmxyz/reth): FAIL"
 cl_lh_repo="LIGHTHOUSE_IMAGE: repository ghcr.io/paradigmxyz/reth is not lighthouse's (want sigp/lighthouse): FAIL"
 cl_hoodi; cl_swapped
-cl_quick "Hoodi: the two dev pins swapped between the services fail" --config "$pinned_hoodi"
+cl_quick "Hoodi: the two release pins swapped between the services fail" --config "$pinned_hoodi"
 verdict 1 FAIL "Hoodi: swapped pins fail criterion 1"
 has "$cl_reth_repo" "Hoodi: names the Lighthouse repository pinned for reth"
 has "$cl_lh_repo" "Hoodi: names the reth repository pinned for Lighthouse"
@@ -2950,30 +2973,30 @@ cl_quick "Sepolia: the two release pins swapped between the services fail"
 verdict 1 FAIL "Sepolia: swapped pins fail criterion 1"
 has "$cl_reth_repo" "Sepolia: names the Lighthouse repository pinned for reth"
 has "$cl_lh_repo" "Sepolia: names the reth repository pinned for Lighthouse"
-cl_hoodi; set_env "$cl_env" RETH_IMAGE "sigp/lighthouse:nightly@sha256:${hoodi_reth##*sha256:}"
+cl_hoodi; set_env "$cl_env" RETH_IMAGE "sigp/lighthouse:v2.12.1@sha256:${hoodi_reth##*sha256:}"
 printf '%s\n' "sigp/lighthouse@sha256:${hoodi_reth##*sha256:}" >> "$tmp/docker/lighthouse.digests"
 cl_quick "Hoodi: reth's reviewed digest under Lighthouse's repository fails" --config "$pinned_hoodi"
 verdict 1 FAIL "Hoodi: a digest under the other client's repository fails criterion 1"
 has "$cl_reth_repo" "Hoodi: names the repository that is not reth's"
-# A README.md edited by hand on the host (the copy above): a row vouches for the reth dev pin as
+# A README.md edited by hand on the host (the copy above): a row vouches for the reth release pin as
 # Lighthouse's, or for a lookalike repository. The container runs the image its variable names
 # (the stub's ids: 1111 for a ref naming reth, 2222 otherwise) and every digest matches, so only
 # the repository check can fail criterion 1; no row is consulted for that image.
 collect_script="$edited_ref/collect-run-log.sh"
 cl_hoodi; set_env "$cl_env" LIGHTHOUSE_IMAGE "$hoodi_reth"; cl_inspect ctr-lh 'c["Image"] = "sha256:1111"'
-cl_quick "hand-edited README: Hoodi: the reth dev pin in a lighthouse row fails as LIGHTHOUSE_IMAGE" --config "$pinned_hoodi"
-verdict 1 FAIL "hand-edited README: the reth dev pin as LIGHTHOUSE_IMAGE fails criterion 1"
+cl_quick "hand-edited README: Hoodi: the reth release pin in a lighthouse row fails as LIGHTHOUSE_IMAGE" --config "$pinned_hoodi"
+verdict 1 FAIL "hand-edited README: the reth release pin as LIGHTHOUSE_IMAGE fails criterion 1"
 has "$cl_lh_repo" "hand-edited README: names the reth repository pinned for Lighthouse"
 has "lighthouse container ctr-lh: image sha256:1111, pinned image sha256:1111: PASS" "hand-edited README: the container runs the image LIGHTHOUSE_IMAGE names"
-if grep -q "^release notes: lighthouse nightly " "$log"; then bad "run log: hand-edited README: no row is read for an image from the wrong repository" "$(cat "$log")"; else ok "run log: hand-edited README: no row is read for an image from the wrong repository"; fi
+if grep -q "^release notes: lighthouse v2\.12\.1 " "$log"; then bad "run log: hand-edited README: no row is read for an image from the wrong repository" "$(cat "$log")"; else ok "run log: hand-edited README: no row is read for an image from the wrong repository"; fi
 cl_sepolia_swap() { cl_base; set_env "$cl_env" RETH_IMAGE "$sepolia_lh"; cl_inspect ctr-reth 'c["Image"] = "sha256:2222"'; }
 cl_sepolia_swap
 cl_quick "hand-edited README: Sepolia: the Lighthouse release in a reth row fails as RETH_IMAGE"
 verdict 1 FAIL "hand-edited README: the Lighthouse release as RETH_IMAGE fails criterion 1"
 has "$cl_reth_repo" "hand-edited README: names the Lighthouse repository pinned for reth"
-for spec in "RETH_IMAGE|ghcr.io/paradigmxyz/reth-evil:nightly@$hr|ghcr.io/paradigmxyz/reth-evil|reth|ghcr.io/paradigmxyz/reth" \
-  "LIGHTHOUSE_IMAGE|sigp/lighthouse2:latest-unstable@$hl|sigp/lighthouse2|lighthouse|sigp/lighthouse" \
-  "LIGHTHOUSE_IMAGE|docker.io/sigp/lighthouse:latest-unstable@$hl|docker.io/sigp/lighthouse|lighthouse|sigp/lighthouse"; do
+for spec in "RETH_IMAGE|ghcr.io/paradigmxyz/reth-evil:v2.12.1@$hr|ghcr.io/paradigmxyz/reth-evil|reth|ghcr.io/paradigmxyz/reth" \
+  "LIGHTHOUSE_IMAGE|sigp/lighthouse2:v9.0.0@$hl|sigp/lighthouse2|lighthouse|sigp/lighthouse" \
+  "LIGHTHOUSE_IMAGE|docker.io/sigp/lighthouse:v9.0.0@$hl|docker.io/sigp/lighthouse|lighthouse|sigp/lighthouse"; do
   IFS='|' read -r key image got svc want <<< "$spec"
   cl_hoodi; set_env "$cl_env" "$key" "$image"
   cl_quick "hand-edited README: Hoodi: the lookalike $got fails" --config "$pinned_hoodi"
@@ -2981,7 +3004,11 @@ for spec in "RETH_IMAGE|ghcr.io/paradigmxyz/reth-evil:nightly@$hr|ghcr.io/paradi
   has "$key: repository $got is not $svc's (want $want): FAIL" "hand-edited README: names the lookalike $got"
 done
 cl_hoodi
-cl_run 0 "hand-edited README: Hoodi: the reviewed dev pins still pass" --config "$pinned_hoodi"
+cl_run 0 "hand-edited README: Hoodi: the reviewed release pins still pass" --config "$pinned_hoodi"
+cl_hoodi; set_env "$cl_env" LIGHTHOUSE_IMAGE "sigp/lighthouse:v9.0.0-ours@sha256:$d64"
+printf '%s\n' "sigp/lighthouse@sha256:$d64" >> "$tmp/docker/lighthouse.digests"
+cl_run 0 "hand-edited README: Hoodi: a Lighthouse on our consensus-specs version passes" --config "$pinned_hoodi"
+has "lighthouse v9.0.0-ours targets consensus-specs v1.7.0-beta.4 (README.md), the same as ours" "Hoodi: a Lighthouse on our consensus-specs version is recorded as the same"
 collect_script=
 cl_hoodi; cp "$tmp/hoodi-pre-gloas.json" "$http/eth_v1_config_spec"
 cl_quick "Hoodi: a node without Hoodi's Gloas epoch fails" --config "$pinned_hoodi"
@@ -3374,7 +3401,7 @@ SH
   header_json "$http/cp1.example.org/eth_v1_beacon_headers_finalized" 4235200 "$r1" "$s1"
   header_json "$http/cp2.example.net/eth_v1_beacon_headers_4235200" 4235200 "$r1" "$s1"
   set_env "$hreal_env" CHECKPOINT_SYNC_URL https://cp1.example.org; set_env "$hreal_env" CHECKPOINT_SYNC_URL_2 https://cp2.example.net
-  check_out 0 "root: Hoodi preflight passes with its real users, two providers and the dev pins" '^preflight OK$' \
+  check_out 0 "root: Hoodi preflight passes with its real users, two providers and the release pins" '^preflight OK$' \
     env PATH="$tmp/stubs-curl:$PATH" bash "$copy_ref/preflight.sh" --env-file "$hreal_env"
   cp "$hreal_env" "$tmp/hoodi-releases.env"
   set_env "$tmp/hoodi-releases.env" RETH_IMAGE "$sepolia_reth"; set_env "$tmp/hoodi-releases.env" LIGHTHOUSE_IMAGE "$sepolia_lh"
