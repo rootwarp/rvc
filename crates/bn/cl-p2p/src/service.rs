@@ -603,7 +603,7 @@ pub async fn serve<E: EthSpec>(
     let slot_ms = network.config().slot_duration_ms();
     let genesis_ms = network.genesis().genesis_time.saturating_mul(1000);
     let limiter = std::sync::Arc::new(std::sync::Mutex::new(crate::gossip::TopicLimiter::new(
-        crate::gossip::RateCaps::spec_derived::<E>(),
+        crate::gossip::RateCaps::ac7::<E>(),
         slot_ms,
         genesis_ms,
         &mut hooks.unprefixed,

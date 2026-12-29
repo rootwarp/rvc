@@ -26,7 +26,8 @@
 //! - a Gloas digest: each type's Gloas bound, and for the column sidecar
 //!   `compute_max_data_column_sidecar_size()` (`gloas/p2p-interface.md` "Type-specific SSZ
 //!   bounds"), which takes the largest blob count of the whole schedule: 44,072 B on Sepolia
-//!   and Hoodi;
+//!   and Hoodi. A size of the AC7 capture ([`consensus_types::caps::AC7_CAPTURE`]) lowers the
+//!   cap of its type;
 //! - any other digest, and a Gloas topic under a Fulu digest: no cap, because no message on it
 //!   is valid.
 //!
@@ -42,7 +43,8 @@ use super::topic::{GossipKind, GossipTopic, TopicError};
 use crate::rpc::codec::max_compressed_len;
 use crate::rpc::messages::ForkDigest;
 use consensus_types::caps::{
-    fulu_data_column_sidecar_size, max_size_for, NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE,
+    ac7_capture, fulu_data_column_sidecar_size, max_size_for, CaptureCaps, NetworkCaps, ObjectKind,
+    MAX_PAYLOAD_SIZE,
 };
 use consensus_types::{EthSpec, ForkName};
 use network_config::digest::{digest_schedule, DigestInputs, Root};
@@ -104,6 +106,32 @@ impl DigestCaps {
         }
     }
 
+    /// These caps, each lowered to the size bound of `capture` where that is smaller.
+    fn lowered_to(self, capture: &CaptureCaps) -> Self {
+        let cap = |spec: Option<usize>, kind| spec.map(|spec| capture.size_cap(kind, spec));
+        Self {
+            beacon_block: cap(self.beacon_block, ObjectKind::SignedBeaconBlock),
+            aggregate_and_proof: cap(self.aggregate_and_proof, ObjectKind::SignedAggregateAndProof),
+            attestation: cap(self.attestation, ObjectKind::SingleAttestation),
+            data_column_sidecar: cap(self.data_column_sidecar, ObjectKind::DataColumnSidecar),
+            execution_payload_bid: cap(
+                self.execution_payload_bid,
+                ObjectKind::SignedExecutionPayloadBid,
+            ),
+            execution_payload: cap(
+                self.execution_payload,
+                ObjectKind::SignedExecutionPayloadEnvelope,
+            ),
+            payload_attestation_message: cap(
+                self.payload_attestation_message,
+                ObjectKind::PayloadAttestationMessage,
+            ),
+            voluntary_exit: cap(self.voluntary_exit, ObjectKind::SignedVoluntaryExit),
+            proposer_slashing: cap(self.proposer_slashing, ObjectKind::ProposerSlashing),
+            attester_slashing: cap(self.attester_slashing, ObjectKind::AttesterSlashing),
+        }
+    }
+
     /// The larger cap of each kind: a digest named twice refuses neither entry's messages.
     fn max(self, other: Self) -> Self {
         Self {
@@ -137,11 +165,13 @@ impl TopicCaps {
     /// The caps of preset `E` on `config`'s network, whose genesis validators root is
     /// `genesis_validators_root`: [`TopicCaps::from_schedule`] of its digest schedule
     /// (`network_config::digest::digest_schedule`, BPO digests included) and its
-    /// [`NetworkCaps`]. What a node on a real network uses.
+    /// [`NetworkCaps`], with the sizes of the AC7 capture ([`ac7_capture`]). What a node on a real
+    /// network uses.
     pub fn from_config<E: EthSpec>(config: &ChainConfig, genesis_validators_root: &Root) -> Self {
-        Self::from_schedule::<E>(
+        Self::from_schedule_and_capture::<E>(
             &digest_schedule(config, genesis_validators_root),
             &NetworkCaps::from_config(config),
+            ac7_capture::<E>(),
         )
     }
 
@@ -153,6 +183,17 @@ impl TopicCaps {
     /// a digest that lowered it. A digest outside `schedule` has no cap. If two entries have one
     /// digest, each kind keeps the larger cap.
     pub fn from_schedule<E: EthSpec>(schedule: &[DigestInputs], network: &NetworkCaps) -> Self {
+        Self::from_schedule_and_capture::<E>(schedule, network, None)
+    }
+
+    /// [`TopicCaps::from_schedule`], with each Gloas cap lowered to the size bound of `capture`
+    /// ([`CaptureCaps::size_cap`]). A Fulu digest keeps its caps: the capture is of Gloas traffic,
+    /// and a Fulu sidecar is larger.
+    pub fn from_schedule_and_capture<E: EthSpec>(
+        schedule: &[DigestInputs],
+        network: &NetworkCaps,
+        capture: Option<&CaptureCaps>,
+    ) -> Self {
         let mut entries: Vec<&DigestInputs> = schedule.iter().collect();
         entries.sort_by_key(|entry| entry.epoch);
         let mut by_digest: Vec<(ForkDigest, DigestCaps)> = Vec::with_capacity(schedule.len());
@@ -163,7 +204,10 @@ impl TopicCaps {
             if entry.fork == ForkName::Fulu {
                 fulu_blobs = fulu_blobs.max(blobs);
             }
-            let caps = DigestCaps::at::<E>(entry.fork, fulu_blobs.max(blobs), network);
+            let mut caps = DigestCaps::at::<E>(entry.fork, fulu_blobs.max(blobs), network);
+            if let Some(capture) = capture.filter(|_| entry.fork == ForkName::Gloas) {
+                caps = caps.lowered_to(capture);
+            }
             match by_digest.iter_mut().find(|(d, _)| *d == entry.fork_digest) {
                 Some((_, held)) => *held = held.max(caps),
                 None => by_digest.push((entry.fork_digest, caps)),
@@ -325,6 +369,7 @@ pub fn decompress_bounded(data: &[u8], cap: usize) -> Result<Vec<u8>, TransformE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus_types::caps::TopicBound;
     use consensus_types::Mainnet;
 
     const BLOCK: &str = "/eth2/00000000/beacon_block/ssz_snappy";
@@ -624,6 +669,44 @@ mod tests {
                 Some(44_072)
             );
         }
+    }
+
+    /// A capture lowers the Gloas caps of the kinds it has data for, never past the spec bound,
+    /// and leaves the other kinds and every Fulu digest as they are.
+    #[test]
+    fn a_capture_lowers_only_the_gloas_caps_it_has_data_for() {
+        let (config, gvr) = sepolia();
+        let schedule = network_config::digest::digest_schedule(&config, &gvr);
+        let network = NetworkCaps::from_config(&config);
+        let bound = |kind, max_bytes| TopicBound { kind, max_msgs_per_slot: 2, max_bytes };
+        let capture = CaptureCaps {
+            network: "hoodi".into(),
+            archive_sha256: vec![[7; 32]].into(),
+            slot_start: 1,
+            slot_end: 1_000,
+            headroom_percent: 200,
+            bounds: vec![
+                bound(ObjectKind::DataColumnSidecar, 9_000),
+                bound(ObjectKind::SignedBeaconBlock, usize::MAX),
+            ]
+            .into(),
+        };
+        let spec = TopicCaps::from_schedule::<Mainnet>(&schedule, &network);
+        let caps =
+            TopicCaps::from_schedule_and_capture::<Mainnet>(&schedule, &network, Some(&capture));
+        let column = GossipKind::DataColumnSidecar { subnet_id: 5 };
+        assert_eq!(caps.cap_at(SEPOLIA_GLOAS, column), Some(9_000));
+        for digest in [SEPOLIA_FULU, SEPOLIA_BPO1, SEPOLIA_BPO2] {
+            assert_eq!(caps.cap_at(digest, column), spec.cap_at(digest, column));
+        }
+        for kind in [GossipKind::BeaconBlock, GossipKind::ExecutionPayloadBid] {
+            assert_eq!(caps.cap_at(SEPOLIA_GLOAS, kind), spec.cap_at(SEPOLIA_GLOAS, kind));
+        }
+        let t = SnappyTransform::new(caps);
+        assert_eq!(
+            t.inbound(&column_topic(SEPOLIA_GLOAS), &declaring(9_001)),
+            Err(TransformError::DeclaredTooLarge { declared: 9_001, cap: 9_000 })
+        );
     }
 
     /// Two schedule entries with one digest (none on a real network) keep the larger cap of

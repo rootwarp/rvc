@@ -7,6 +7,7 @@
 //!                  [--slots-per-segment N] [--max-bytes N]
 //!                  [--genesis-validators-root 0xROOT]
 //! archiver verify SEGMENT_DIR
+//! archiver caps HEADROOM_PERCENT (SEGMENT_DIR ARCHIVE_SHA256)...
 //! archiver --help
 //! ```
 //!
@@ -23,7 +24,10 @@
 //! segment that spans a fork or BPO boundary (a late payload joins the open segment) names
 //! both digests. `verify` runs [`testkit::archive::open_verified`] and prints the segment's
 //! slot range, file count and archive sha256. It refuses a file whose fork digest is not the
-//! one that the manifest's schedule gives for its slot.
+//! one that the manifest's schedule gives for its slot. `caps` runs
+//! [`testkit::caps::caps_from_capture`] over the segments of one Hoodi capture, each pinned to its
+//! archive sha256, and prints the value of `consensus_types::caps::AC7_CAPTURE`. It refuses a
+//! capture that cannot set the AC7 caps (`CaptureCaps::check`).
 //!
 //! Exit codes: 0 done, 1 a payload refused, the capture stopped or the archive refused, 64
 //! usage.
@@ -40,6 +44,7 @@ use testkit::archive::{
     max_compressed_payload_len, open_verified, Capture, CaptureConfig, ChainParams, ForkDigest,
     Writer,
 };
+use testkit::caps::{caps_from_capture, render_config, PinnedSegment};
 
 const USAGE: &str = "\
 usage: archiver capture --network mainnet|hoodi|holesky|sepolia --input DIR --out DIR --host HOST
@@ -47,6 +52,7 @@ usage: archiver capture --network mainnet|hoodi|holesky|sepolia --input DIR --ou
                         [--slots-per-segment N] [--max-bytes N]
                         [--genesis-validators-root 0xROOT]
        archiver verify SEGMENT_DIR
+       archiver caps HEADROOM_PERCENT (SEGMENT_DIR ARCHIVE_SHA256)...
        archiver --help";
 const HELP: &str = "\
 Archive captured gossip payloads with a sha256 manifest, or verify an archive segment.
@@ -75,6 +81,10 @@ verify checks a segment's manifest digest and every file's length and sha256, an
 missing and extra files. It also checks each file's fork digest against the digest schedule
 in the manifest (each digest with the epoch where it starts) for the file's slot.
 
+caps verifies the segments of one Hoodi capture against the given archive sha256 values and
+prints the AC7 per-topic caps: the most messages in a slot and the largest message, each times
+HEADROOM_PERCENT / 100. The output is the value of AC7_CAPTURE in consensus_types::caps.
+
 Exit codes: 0 done, 1 a payload refused, the capture stopped or the archive refused, 64 usage.";
 
 const EXIT_FAILED: u8 = 1;
@@ -87,6 +97,7 @@ const INPUT_SUFFIX: &str = ".ssz_snappy";
 enum Command {
     Help,
     Verify(PathBuf),
+    Caps(u32, Vec<PinnedSegment>),
     Capture(CaptureArgs),
 }
 
@@ -122,10 +133,35 @@ fn parse(args: &[String]) -> Result<Command, String> {
             [dir] => Ok(Command::Verify(dir.into())),
             _ => Err("verify takes exactly one SEGMENT_DIR".into()),
         },
+        Some("caps") => parse_caps(&args[1..]),
         Some("capture") => parse_capture(&args[1..]).map(Command::Capture),
         Some(other) => Err(format!("unknown command {other:?}")),
         None => Err("no command".into()),
     }
+}
+
+fn parse_caps(args: &[String]) -> Result<Command, String> {
+    let (headroom, segments) = match args.split_first() {
+        Some((h, rest)) if !rest.is_empty() && rest.len() % 2 == 0 => (h, rest),
+        _ => {
+            return Err("caps takes HEADROOM_PERCENT, then SEGMENT_DIR ARCHIVE_SHA256 pairs".into())
+        }
+    };
+    let segments = segments
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[dir, sha]| {
+            Ok(PinnedSegment {
+                dir: PathBuf::from(dir),
+                archive_sha256: hex32("ARCHIVE_SHA256", sha)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Command::Caps(
+        number("HEADROOM_PERCENT", headroom)?,
+        segments,
+    ))
 }
 
 fn parse_capture(args: &[String]) -> Result<CaptureArgs, String> {
@@ -198,15 +234,21 @@ fn parse_capture(args: &[String]) -> Result<CaptureArgs, String> {
 /// `0x` and 64 lowercase hex digits.
 fn root(flag: &str, value: &str) -> Result<[u8; 32], String> {
     let digits = value.strip_prefix("0x").unwrap_or_default();
+    hex32(flag, digits)
+        .map_err(|_| format!("{flag}: {value:?} is not 0x and 64 lowercase hex digits"))
+}
+
+/// 64 lowercase hex digits.
+fn hex32(what: &str, value: &str) -> Result<[u8; 32], String> {
     let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-    let mut root = [0u8; 32];
-    if digits.len() != 64 || !digits.bytes().all(lower_hex) {
-        return Err(format!(
-            "{flag}: {value:?} is not 0x and 64 lowercase hex digits"
-        ));
+    let mut out = [0u8; 32];
+    if value.len() != 64
+        || !value.bytes().all(lower_hex)
+        || hex::decode_to_slice(value, &mut out).is_err()
+    {
+        return Err(format!("{what}: {value:?} is not 64 lowercase hex digits"));
     }
-    hex::decode_to_slice(digits, &mut root).map_err(|e| format!("{flag}: {e}"))?;
-    Ok(root)
+    Ok(out)
 }
 
 fn number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
@@ -296,6 +338,7 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             0
         }
         Command::Verify(dir) => verify(&dir, out, err),
+        Command::Caps(headroom, segments) => caps(headroom, &segments, out, err),
         Command::Capture(args) => capture(&args, out, err),
     }
 }
@@ -317,6 +360,22 @@ fn verify(dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         }
         Err(e) => {
             let _ = writeln!(err, "archiver: {}: refused: {e}", dir.display());
+            EXIT_FAILED
+        }
+    }
+}
+
+fn caps(headroom: u32, segments: &[PinnedSegment], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let checked = caps_from_capture(segments, headroom)
+        .map_err(|e| e.to_string())
+        .and_then(|caps| caps.check().map(|()| caps).map_err(|e| e.to_string()));
+    match checked {
+        Ok(caps) => {
+            let _ = write!(out, "{}", render_config(&caps));
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "archiver: caps: refused: {e}");
             EXIT_FAILED
         }
     }
@@ -1303,6 +1362,33 @@ mod tests {
         let (code, _, stderr) = run_args(&capture_args(empty.to_str().unwrap(), o));
         assert_eq!(code, EXIT_FAILED);
         assert!(stderr.contains("no topic"), "{stderr}");
+    }
+
+    /// `caps` reads pinned segments, and refuses a capture that cannot set the AC7 caps.
+    #[test]
+    fn caps_refuses_a_capture_of_another_network() {
+        let root = tempfile::tempdir().unwrap();
+        let (segments, _) = capture_into(root.path());
+        let dir = segments[0].to_str().unwrap();
+        let sha = hex::encode(open_verified(&segments[0]).unwrap().archive_sha256());
+        let (code, out, err) = run_args(&["caps", "200", dir, &sha]);
+        assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
+        assert!(err.contains("a capture of \"sepolia\""), "{err}");
+        let (code, _, err) = run_args(&["caps", "200", dir, &"0".repeat(64)]);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(
+            err.contains(&format!("archive_sha256 is {sha}, want 0000")),
+            "{err}"
+        );
+        for bad in [
+            &["caps"][..],
+            &["caps", "200"],
+            &["caps", "200", dir],
+            &["caps", "x", dir, &sha],
+            &["caps", "200", dir, "0x12"],
+        ] {
+            assert_eq!(run_args(bad).0, EXIT_USAGE, "{bad:?}");
+        }
     }
 
     #[test]

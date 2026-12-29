@@ -25,6 +25,14 @@
 //! cannot fall back to a looser cap by omission. Callers without a network (tests, tools) pass
 //! [`NetworkCaps::PRESET_BOUND`] explicitly. No other kind depends on the network.
 //!
+//! # AC7 capture caps
+//!
+//! [`CaptureCaps`] is the per-topic record of a gossip capture: the most messages of one slot and
+//! the largest message, each times a headroom, with the archives and the headroom that they come
+//! from. [`AC7_CAPTURE`] is the record that this build applies. Rates replace the spec-derived ones
+//! in `cl-p2p`'s `gossip::config::RateCaps`. Sizes only lower a cap of this module
+//! ([`CaptureCaps::size_cap`]), and only under a Gloas fork digest.
+//!
 //! # Decode-memory budget
 //!
 //! The cap bounds the input, not the heap the decoded value needs. Gloas lists without a spec
@@ -85,6 +93,7 @@ use crate::{common, fulu, gloas};
 use network_config::{BlobParameters, ChainConfig, MAX_BLOB_COMMITMENTS_PER_BLOCK};
 use ssz::{BitList, BitVector, Encode, ProgressiveBitList};
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+use std::borrow::Cow;
 use std::fmt;
 use typenum::Unsigned;
 
@@ -457,6 +466,134 @@ pub fn max_size_for<E: EthSpec>(
     let bound = type_max_len_for::<E>(kind, fork, network)?;
     let limit = kind.transport_limit();
     Some(usize::try_from(bound).map_or(limit, |b| b.min(limit)))
+}
+
+/// The network whose steady-state capture sets the AC7 caps. A capture of another network
+/// (Sepolia) does not.
+pub const AC7_NETWORK: &str = "hoodi";
+
+/// The fewest slots of a capture that sets the AC7 caps.
+pub const AC7_MIN_SLOTS: u64 = 1_000;
+
+/// The preset of [`AC7_NETWORK`]. Another preset has other committee sizes and column counts, so
+/// it keeps its spec-derived caps.
+const AC7_PRESET: &str = "mainnet";
+
+/// What one topic may carry, from a capture: the observed maxima times the headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopicBound {
+    /// The type of the topic's messages. The subnets of one kind share a bound.
+    pub kind: ObjectKind,
+    /// Messages on one topic in one slot.
+    pub max_msgs_per_slot: u32,
+    /// Uncompressed SSZ bytes of one message.
+    pub max_bytes: usize,
+}
+
+/// The per-topic bounds of a capture and where they come from. `testkit::caps::caps_from_capture`
+/// makes one from verified archive segments, and `archiver caps` prints it as the value of
+/// [`AC7_CAPTURE`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureCaps {
+    /// The captured network.
+    pub network: Cow<'static, str>,
+    /// The `archive_sha256` of each archive segment, in slot order.
+    pub archive_sha256: Cow<'static, [[u8; 32]]>,
+    /// The first captured slot.
+    pub slot_start: u64,
+    /// The last captured slot.
+    pub slot_end: u64,
+    /// The headroom factor in percent: 200 doubles the observed maxima.
+    pub headroom_percent: u32,
+    /// One bound for each kind with capture data. Every other kind keeps its spec-derived caps.
+    pub bounds: Cow<'static, [TopicBound]>,
+}
+
+/// Why a [`CaptureCaps`] cannot be the AC7 record.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CaptureCapsError {
+    /// A capture of another network.
+    #[error("a capture of {0:?}: the AC7 caps come from {AC7_NETWORK}")]
+    Network(String),
+    /// No archive digest, or a digest of zeros.
+    #[error("no archive_sha256, or one that is all zeros")]
+    Digest,
+    /// Fewer than [`AC7_MIN_SLOTS`] slots.
+    #[error("{0} slots: the AC7 caps need {AC7_MIN_SLOTS}")]
+    Slots(u64),
+    /// A headroom below 100 %, which refuses traffic that the capture saw.
+    #[error("headroom of {0} %: want 100 or more")]
+    Headroom(u32),
+    /// No bound at all.
+    #[error("no topic has a bound")]
+    Empty,
+    /// A bound of 0, or a second bound of one kind.
+    #[error("{0}: a bound of 0, or a second bound")]
+    Bound(ObjectKind),
+}
+
+impl CaptureCaps {
+    /// The slots from the first to the last captured one.
+    pub fn slots(&self) -> u64 {
+        self.slot_end.checked_sub(self.slot_start).map_or(0, |n| n.saturating_add(1))
+    }
+
+    /// The bound of `kind`; `None` without capture data.
+    pub fn bound(&self, kind: ObjectKind) -> Option<&TopicBound> {
+        self.bounds.iter().find(|b| b.kind == kind)
+    }
+
+    /// The size cap of `kind`, whose spec bound is `spec`: the capture's where it is smaller. A
+    /// capture never raises a cap past the spec bound.
+    pub fn size_cap(&self, kind: ObjectKind, spec: usize) -> usize {
+        self.bound(kind).map_or(spec, |b| b.max_bytes.min(spec))
+    }
+
+    /// Checks that this record can set the AC7 caps.
+    ///
+    /// # Errors
+    ///
+    /// [`CaptureCapsError`] for the first rule it breaks.
+    pub fn check(&self) -> Result<(), CaptureCapsError> {
+        if self.network != AC7_NETWORK {
+            return Err(CaptureCapsError::Network(self.network.to_string()));
+        }
+        if self.archive_sha256.is_empty() || self.archive_sha256.contains(&[0; 32]) {
+            return Err(CaptureCapsError::Digest);
+        }
+        if self.slots() < AC7_MIN_SLOTS {
+            return Err(CaptureCapsError::Slots(self.slots()));
+        }
+        if self.headroom_percent < 100 {
+            return Err(CaptureCapsError::Headroom(self.headroom_percent));
+        }
+        if self.bounds.is_empty() {
+            return Err(CaptureCapsError::Empty);
+        }
+        for (i, b) in self.bounds.iter().enumerate() {
+            let twice = self.bounds[..i].iter().any(|other| other.kind == b.kind);
+            if twice || b.max_msgs_per_slot == 0 || b.max_bytes == 0 {
+                return Err(CaptureCapsError::Bound(b.kind));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The capture that sets the AC7 caps. `None`: the Hoodi steady-state capture (#1494) does not
+/// exist yet, so every topic has its spec-derived caps.
+///
+/// To set it, paste the output of `archiver caps` (#1550). Two decisions come first:
+///
+/// - The headroom factor (PRD OQ7) has no approval yet. Record the approval here.
+/// - A message over a size cap fails the gossip transform, and gossipsub counts that against the
+///   peer. A size below the spec bound therefore penalises valid messages that are larger than
+///   the capture's, for example the columns of a block with more blobs.
+pub static AC7_CAPTURE: Option<CaptureCaps> = None;
+
+/// [`AC7_CAPTURE`] for the preset `E`; `None` for a preset that is not the captured one.
+pub fn ac7_capture<E: EthSpec>() -> Option<&'static CaptureCaps> {
+    AC7_CAPTURE.as_ref().filter(|_| E::NAME == AC7_PRESET)
 }
 
 /// Worst-case peak live heap of decoding a Gloas `SignedExecutionPayloadEnvelope`, in requested

@@ -6,6 +6,7 @@
 //!   schedule over its slot range; replay opens an archive only through
 //!   [`archive::open_verified`], which refuses any mismatch, a fork digest that is not its
 //!   slot's included.
+//! - [`caps`]: the AC7 per-topic caps of a capture, from its verified archive segments.
 //! - [`collector`]: the gossip/SSE arrival collector. Each arrival is stamped with a monotonic
 //!   and a wall clock before anything decodes it; slot-relative and envelope-relative offsets
 //!   are computed from the records afterwards.
@@ -33,6 +34,7 @@
 #[cfg(feature = "test-support")]
 pub mod anchor;
 pub mod archive;
+pub mod caps;
 pub mod collector;
 pub mod export_blocks;
 pub mod gossip_replay;

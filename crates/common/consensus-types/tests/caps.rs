@@ -6,8 +6,8 @@
 mod common;
 
 use consensus_types::caps::{
-    self, max_size, max_size_for, type_max_len, NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE,
-    MAX_SSZ_ENCODING,
+    self, max_size, max_size_for, type_max_len, CaptureCaps, CaptureCapsError, NetworkCaps,
+    ObjectKind, TopicBound, MAX_PAYLOAD_SIZE, MAX_SSZ_ENCODING,
 };
 use consensus_types::codec::{check_size, check_size_for, decode, decode_for, DecodeError, Object};
 use consensus_types::forked::SignedBeaconBlock as SignedBeaconBlockOf;
@@ -229,7 +229,7 @@ fn states_within_cap_decode() {
 #[test]
 fn decode_rejects_over_cap() {
     // The counter itself must see allocations, or a zero below proves nothing.
-    assert_eq!(allocations_during(|| drop(vec![1u8; 3])).0, 1);
+    assert_eq!(allocations_during(|| drop(std::hint::black_box(vec![1u8; 3]))).0, 1);
     rejects_over_cap::<Minimal>(None);
     rejects_over_cap::<Mainnet>(None);
     rejects_over_cap::<Minimal>(Some(&NetworkCaps::PRESET_BOUND));
@@ -585,5 +585,53 @@ fn block_decode_heap_stays_within_budget() {
             used.allocated_model <= input * caps::BLOCK_DECODE_ALLOCATED_HEAP_MODEL_PER_INPUT_BYTE,
             "{what}: {used:?}"
         );
+    }
+}
+
+/// A capture record sets the AC7 caps only with its provenance and a bound for each kind it lists.
+/// Its sizes lower a spec bound and never raise it.
+#[test]
+fn a_capture_record_is_checked() {
+    let bound =
+        |kind, max_msgs_per_slot, max_bytes| TopicBound { kind, max_msgs_per_slot, max_bytes };
+    let block = ObjectKind::SignedBeaconBlock;
+    let good = CaptureCaps {
+        network: "hoodi".into(),
+        archive_sha256: vec![[7; 32], [8; 32]].into(),
+        slot_start: 5,
+        slot_end: 1_004,
+        headroom_percent: 100,
+        bounds: vec![bound(block, 2, 1_000)].into(),
+    };
+    assert_eq!((good.slots(), good.check()), (1_000, Ok(())));
+    assert_eq!(good.size_cap(block, 5_000), 1_000);
+    assert_eq!(good.size_cap(block, 900), 900);
+    assert_eq!(good.size_cap(ObjectKind::AttesterSlashing, 900), 900);
+
+    type Edit = fn(&mut CaptureCaps);
+    let refusals: [(Edit, CaptureCapsError); 9] = [
+        (|c| c.network = "sepolia".into(), CaptureCapsError::Network("sepolia".into())),
+        (|c| c.archive_sha256 = vec![].into(), CaptureCapsError::Digest),
+        (|c| c.archive_sha256 = vec![[7; 32], [0; 32]].into(), CaptureCapsError::Digest),
+        (|c| c.slot_end = 1_003, CaptureCapsError::Slots(999)),
+        (|c| c.slot_end = 4, CaptureCapsError::Slots(0)),
+        (|c| c.headroom_percent = 99, CaptureCapsError::Headroom(99)),
+        (|c| c.bounds = vec![].into(), CaptureCapsError::Empty),
+        (
+            |c| c.bounds.to_mut()[0].max_bytes = 0,
+            CaptureCapsError::Bound(ObjectKind::SignedBeaconBlock),
+        ),
+        (
+            |c| {
+                let again = c.bounds[0];
+                c.bounds.to_mut().push(again);
+            },
+            CaptureCapsError::Bound(ObjectKind::SignedBeaconBlock),
+        ),
+    ];
+    for (edit, want) in refusals {
+        let mut bad = good.clone();
+        edit(&mut bad);
+        assert_eq!(bad.check(), Err(want));
     }
 }

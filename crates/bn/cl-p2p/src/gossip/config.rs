@@ -34,6 +34,7 @@
 
 use super::GossipError;
 use crate::peers::scoring::{self, Scoring, TopicParams, ACTIVE_VALIDATORS};
+use consensus_types::caps::{ac7_capture, CaptureCaps};
 use consensus_types::EthSpec;
 use libp2p::gossipsub;
 use libp2p::gossipsub::{
@@ -366,8 +367,28 @@ impl RateCaps {
         }
     }
 
-    /// Spec-derived maxima of the preset `E`, times a headroom of 2. The Hoodi capture
-    /// of #1550 replaces these values. A mesh peer can forward every message of a
+    /// The AC7 caps of the preset `E`: the rates of [`consensus_types::caps::AC7_CAPTURE`], or
+    /// [`Self::spec_derived`] while there is no capture of this preset.
+    #[must_use]
+    pub fn ac7<E: EthSpec>() -> Self {
+        ac7_capture::<E>().map_or_else(Self::spec_derived::<E>, Self::from_capture::<E>)
+    }
+
+    /// The rates of `capture`. A topic without capture data keeps its cap of
+    /// [`Self::spec_derived`].
+    #[must_use]
+    pub fn from_capture<E: EthSpec>(capture: &CaptureCaps) -> Self {
+        let mut caps = Self::spec_derived::<E>();
+        for (kind, cap) in &mut caps.per_kind {
+            if let Some(bound) = capture.bound(kind.object_kind()) {
+                *cap = bound.max_msgs_per_slot.max(1);
+            }
+        }
+        caps
+    }
+
+    /// Spec-derived maxima of the preset `E`, times a headroom of 2. A capture
+    /// replaces these values ([`Self::from_capture`]). A mesh peer can forward every message of a
     /// topic, so the per-peer cap is the honest rate of the topic, not a share of it.
     ///
     /// Gossip has no per-slot inclusion limit on exits or slashings. Those three
@@ -456,7 +477,7 @@ impl GossipConfig {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_initial_delay: HEARTBEAT_INITIAL_DELAY,
             scoring: Scoring::default(),
-            rate_caps: RateCaps::spec_derived::<consensus_types::Mainnet>(),
+            rate_caps: RateCaps::ac7::<consensus_types::Mainnet>(),
             lazy_pull: true,
         }
     }
@@ -478,7 +499,7 @@ impl GossipConfig {
                 topics: TopicParams::gloas::<E>(slot_ms, ACTIVE_VALIDATORS),
                 ..Scoring::default()
             },
-            rate_caps: RateCaps::spec_derived::<E>(),
+            rate_caps: RateCaps::ac7::<E>(),
             ..Self::new(topics, caps, seen_ttl(slot_ms, per_epoch))
         }
     }
@@ -693,11 +714,123 @@ impl DataTransform for WireTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use consensus_types::caps::NetworkCaps;
-    use consensus_types::Mainnet;
+    use crate::gossip::topics::TopicList;
+    use consensus_types::caps::{
+        CaptureCapsError, NetworkCaps, ObjectKind, TopicBound, AC7_CAPTURE,
+    };
+    use consensus_types::{Mainnet, Minimal};
     use network_config::Network;
 
     const BLOCK: &str = "/eth2/00000000/beacon_block/ssz_snappy";
+
+    /// A record that can set the AC7 caps: 1,000 Hoodi slots with blocks and columns.
+    fn capture() -> CaptureCaps {
+        let bound = |kind, max_msgs_per_slot, max_bytes| TopicBound {
+            kind,
+            max_msgs_per_slot,
+            max_bytes,
+        };
+        CaptureCaps {
+            network: "hoodi".into(),
+            archive_sha256: vec![[7; 32]].into(),
+            slot_start: 4_600_000,
+            slot_end: 4_600_999,
+            headroom_percent: 300,
+            bounds: vec![
+                bound(ObjectKind::SignedBeaconBlock, 6, 300_000),
+                bound(ObjectKind::DataColumnSidecar, 9, 30_000),
+            ]
+            .into(),
+        }
+    }
+
+    /// The AC7 record cites a Hoodi capture: its archive digest, slots and headroom. The record
+    /// of a Sepolia capture is refused, and the shipped record passes the same check.
+    #[test]
+    fn caps_provenance() {
+        assert_eq!(capture().check(), Ok(()));
+        let sepolia = CaptureCaps {
+            network: "sepolia".into(),
+            ..capture()
+        };
+        assert_eq!(
+            sepolia.check(),
+            Err(CaptureCapsError::Network("sepolia".into()))
+        );
+        match &AC7_CAPTURE {
+            Some(shipped) => {
+                assert_eq!(shipped.check(), Ok(()));
+                assert_eq!(
+                    RateCaps::ac7::<Mainnet>(),
+                    RateCaps::from_capture::<Mainnet>(shipped)
+                );
+            }
+            None => assert_eq!(
+                RateCaps::ac7::<Mainnet>(),
+                RateCaps::spec_derived::<Mainnet>()
+            ),
+        }
+        // The capture is of the mainnet preset.
+        assert_eq!(
+            RateCaps::ac7::<Minimal>(),
+            RateCaps::spec_derived::<Minimal>()
+        );
+    }
+
+    /// A capture sets the rate of each topic that it has data for, on every subnet. The other
+    /// topics keep the spec-derived rate.
+    #[test]
+    fn a_capture_sets_the_rates_it_has_data_for() {
+        let caps = RateCaps::from_capture::<Mainnet>(&capture());
+        let spec = RateCaps::spec_derived::<Mainnet>();
+        assert_eq!(caps.cap(GossipKind::BeaconBlock), 6);
+        for subnet_id in [0, 127] {
+            assert_eq!(caps.cap(GossipKind::DataColumnSidecar { subnet_id }), 9);
+        }
+        for kind in [
+            GossipKind::ExecutionPayload,
+            GossipKind::PayloadAttestationMessage,
+            GossipKind::BeaconAttestation { subnet_id: 3 },
+            GossipKind::VoluntaryExit,
+        ] {
+            assert_eq!(caps.cap(kind), spec.cap(kind), "{kind}");
+        }
+    }
+
+    /// Every topic the node can subscribe has a rate cap of its own (not the fallback of an
+    /// unknown kind) and a size cap, with a capture and without one.
+    #[test]
+    fn every_topic_capped() {
+        let shipped = TopicList::parse(include_str!("../../gossip-topics.toml")).unwrap();
+        let mut kinds = shipped.kinds().to_vec();
+        kinds.extend([
+            GossipKind::ExecutionPayloadBid,
+            GossipKind::BeaconAttestation { subnet_id: 0 },
+            GossipKind::DataColumnSidecar { subnet_id: 0 },
+        ]);
+        let chain = ChainConfig::load(Network::Hoodi).unwrap();
+        let gvr = Network::Hoodi.genesis().unwrap().genesis_validators_root;
+        let schedule = network_config::digest::digest_schedule(&chain, &gvr);
+        let gloas = schedule.last().unwrap().fork_digest;
+        let capture = capture();
+        for capture in [None, Some(&capture)] {
+            let rates = capture.map_or_else(
+                RateCaps::spec_derived::<Mainnet>,
+                RateCaps::from_capture::<Mainnet>,
+            );
+            let sizes = TopicCaps::from_schedule_and_capture::<Mainnet>(
+                &schedule,
+                &NetworkCaps::from_config(&chain),
+                capture,
+            );
+            for kind in &kinds {
+                let rate = rates.per_kind.iter().find(|(k, _)| k == kind);
+                assert!(rate.is_some_and(|(_, cap)| *cap > 0), "{kind}: rate");
+                let size = sizes.cap_at(gloas, *kind);
+                assert!(size.is_some_and(|cap| cap > 0), "{kind}: size");
+            }
+        }
+    }
 
     fn config() -> GossipConfig {
         let caps = TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_blob_schedule(21, &[]));
