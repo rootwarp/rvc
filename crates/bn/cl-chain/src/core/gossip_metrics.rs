@@ -1,9 +1,10 @@
 //! The metrics of the gossip queues of the core, and of the time of a block import.
 //!
-//! `chain_block_import_seconds` is a histogram with exponential buckets of factor 2, so a
-//! 10% change of import p99 can stay inside one bucket. Each import also keeps its raw
-//! duration in nanoseconds as `chain_block_import_duration_nanoseconds{n}`. A later scrape
-//! of `/metrics` can sort those samples and take nearest-rank p99. The log keeps the newest
+//! `chain_block_import_seconds` is a histogram with eight buckets for each factor of 2. A
+//! bucket is 9.05% wide, so a 10% change of import p99 always leaves its bucket. The histogram
+//! does not give the size of the change. For that, each import also keeps its raw duration in
+//! nanoseconds as `chain_block_import_duration_nanoseconds{n}`. A later scrape of `/metrics`
+//! can sort those samples and take nearest-rank p99. The log keeps the newest
 //! 65,536 durations. `chain_block_import_samples_dropped_total` counts the durations that
 //! left the log.
 
@@ -12,7 +13,7 @@ use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::counter::{ConstCounter, Counter};
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
-use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
+use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use std::collections::VecDeque;
@@ -23,6 +24,19 @@ use std::time::Duration;
 /// How many raw import durations the log keeps. One import per 12 s fills this in about
 /// nine days. Older samples leave first.
 const MAX_IMPORT_SAMPLES: usize = 65_536;
+
+/// Buckets of the import histogram for each factor of 2.
+const IMPORT_BUCKETS_PER_DOUBLING: u16 = 8;
+
+/// Factors of 2 from the first bound of the import histogram, 1 ms, to its last, 8.192 s.
+const IMPORT_DOUBLINGS: u16 = 13;
+
+/// The upper bounds of the import histogram, in seconds. Each bound comes from its index, not from
+/// the bound before it, so no rounding error collects and 0.064 is not 0.06400000000000006.
+fn import_buckets() -> impl Iterator<Item = f64> {
+    (0..=IMPORT_DOUBLINGS * IMPORT_BUCKETS_PER_DOUBLING)
+        .map(|i| 0.001 * (f64::from(i) / f64::from(IMPORT_BUCKETS_PER_DOUBLING)).exp2())
+}
 
 /// The metrics of gossip queue depth, deadline drops, and import latency. A clone counts in the
 /// same ones, so node mode registers them before it has a core.
@@ -54,8 +68,7 @@ impl Default for GossipMetrics {
         Self {
             depth: Gauge::default(),
             drops: Family::default(),
-            // 1 ms to 8 s.
-            import: Histogram::new(exponential_buckets(0.001, 2.0, 14)),
+            import: Histogram::new(import_buckets()),
             samples: Arc::new(Mutex::new(ImportSampleLog::default())),
         }
     }
@@ -181,7 +194,6 @@ impl Collector for ImportDurations {
 mod tests {
     use super::*;
     use prometheus_client::encoding::text::encode;
-    use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 
     /// Raw durations of each import, in observation order, from a `/metrics` body.
     fn raw_import_durations_ns(text: &str) -> Vec<u64> {
@@ -295,63 +307,55 @@ mod tests {
         );
     }
 
-    /// A 10% p99 rise is visible in the raw samples. The current histogram buckets hide it.
-    #[test]
-    fn raw_samples_resolve_a_ten_percent_p99_rise() {
-        let baseline = GossipMetrics::default();
-        let risen = GossipMetrics::default();
+    /// The `/metrics` body after 100 imports that each took `elapsed`.
+    fn hundred_imports(elapsed: Duration) -> String {
+        let metrics = GossipMetrics::default();
         for _ in 0..100 {
-            baseline.imported(Duration::from_millis(50));
-            risen.imported(Duration::from_millis(55));
+            metrics.imported(elapsed);
         }
-        let baseline_text = encode_metrics(&baseline);
-        let risen_text = encode_metrics(&risen);
-
-        let baseline_p99 = p99_ns(&raw_import_durations_ns(&baseline_text));
-        let risen_p99 = p99_ns(&raw_import_durations_ns(&risen_text));
-        assert_eq!(baseline_p99, 50_000_000);
-        assert_eq!(risen_p99, 55_000_000);
-        assert!(
-            risen_p99 * 100 >= baseline_p99 * 110,
-            "raw p99 must show the 10% rise: baseline {baseline_p99} ns, risen {risen_p99} ns"
-        );
-
-        assert_eq!(
-            histogram_p99_le(&baseline_text),
-            histogram_p99_le(&risen_text),
-            "exponential buckets of factor 2 put 50 ms and 55 ms in the same bucket"
-        );
-        assert_eq!(histogram_p99_le(&baseline_text), 0.064);
+        encode_metrics(&metrics)
     }
 
-    /// The histogram of the current buckets cannot tell 50 ms from 55 ms.
+    /// The raw samples give the exact size of a 10% p99 rise.
     #[test]
-    fn exponential_buckets_hide_a_ten_percent_change() {
-        let histogram = Histogram::new(exponential_buckets(0.001, 2.0, 14));
-        histogram.observe(0.050);
-        let mut registry = Registry::default();
-        registry.register("chain_block_import_seconds", "import", histogram.clone());
-        let mut fifty = String::new();
-        encode(&mut fifty, &registry).unwrap();
+    fn raw_samples_resolve_a_ten_percent_p99_rise() {
+        let baseline = hundred_imports(Duration::from_millis(50));
+        let risen = hundred_imports(Duration::from_millis(55));
+        assert_eq!(p99_ns(&raw_import_durations_ns(&baseline)), 50_000_000);
+        assert_eq!(p99_ns(&raw_import_durations_ns(&risen)), 55_000_000);
+    }
 
-        let histogram = Histogram::new(exponential_buckets(0.001, 2.0, 14));
-        histogram.observe(0.055);
-        let mut registry = Registry::default();
-        registry.register("chain_block_import_seconds", "import", histogram);
-        let mut fifty_five = String::new();
-        encode(&mut fifty_five, &registry).unwrap();
+    /// A 10% p99 rise moves the histogram p99 to a later bucket, for each p99 from 1 ms to 7.4 s.
+    #[test]
+    fn histogram_resolves_a_ten_percent_p99_rise() {
+        let mut micros = 1_000;
+        while micros <= 7_400_000 {
+            let baseline = histogram_p99_le(&hundred_imports(Duration::from_micros(micros)));
+            let risen = histogram_p99_le(&hundred_imports(Duration::from_micros(
+                micros + micros / 10,
+            )));
+            assert!(
+                risen > baseline,
+                "a 10% rise from {micros} us must leave the bucket le={baseline}"
+            );
+            // A step of 3% puts samples at many places in each bucket.
+            micros += micros * 3 / 100;
+        }
+    }
 
-        let buckets = |text: &str| {
-            text.lines()
-                .filter(|line| line.starts_with("chain_block_import_seconds_bucket"))
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            buckets(&fifty),
-            buckets(&fifty_five),
-            "50 ms and 55 ms must land in the same buckets:\n{fifty}\n{fifty_five}"
-        );
+    /// The bounds of the earlier factor 2 buckets, 1 ms to 8.192 s, stay with the same `le` text,
+    /// so a query that names one still has its series.
+    #[test]
+    fn histogram_keeps_the_factor_two_bounds() {
+        let text = encode_metrics(&GossipMetrics::default());
+        for power in 0..14 {
+            let bound = 0.001 * f64::from(1 << power);
+            let series = format!("chain_block_import_seconds_bucket{{le=\"{bound}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "{series} is missing:\n{text}"
+            );
+        }
     }
 
     /// A clone records in the same log, so the sender and the core share the samples.
