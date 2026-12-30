@@ -13,18 +13,23 @@
 //! | `ethswarm_memory_anon_bytes` | `anon` of `memory.stat`: the heap and the stacks |
 //! | `ethswarm_memory_file_bytes` | `file` of `memory.stat`: the page cache, with the MDBX map |
 //! | `ethswarm_memory_events_total{event="…"}` | `high`, `max`, `oom` and `oom_kill` of `memory.events`, since the cgroup was made |
-//! | `ethswarm_memory_alert{level="…"}` | `warn` and `page`: 1 while `memory.current` is at or above the level ([`Levels::of`]) |
+//! | `ethswarm_memory_alert{level="…"}` | `warn` and `page`: 1 while `anon` is at or above the level ([`Levels::of`]) |
 //! | `ethswarm_memory_alert_off` | 1 if the levels of this service are off, else 0 |
 //!
 //! Only `ethswarm_memory_watch_up` and `ethswarm_memory_alert_off` are there when the watcher is
 //! off. `ethswarm_memory_alert_off` is there only for a service that has levels, and
 //! `ethswarm_memory_alert` only while they are on.
 //!
+//! The levels use `anon` and not `memory.current`: the kernel can reclaim the page cache, so a
+//! large MDBX map is no alert. In a 1-hour supernode soak of cl-chain (#1543, #1916), `anon`
+//! stayed at 94 to 102 MiB while `file` grew to 647 MiB, over 83% of `memory.current`.
+//!
 //! The watcher does not stop or slow the service. It has its own task, and it reads the files on
 //! the blocking pool. Without cgroup v2 it is off and logs one line. A file that is missing, has
 //! a bad value or does not answer within [`READ_TIMEOUT`] gives one log line, its metrics keep
-//! their last values, and the watcher tries again at the next interval. A read that did not
-//! answer keeps its thread, so the next one of that file starts only after it ends.
+//! their last values, and the watcher tries again at the next interval. For `memory.stat` that
+//! includes the alerts, so `ethswarm_memory_watch_up` 0 means that they can be old. A read that
+//! did not answer keeps its thread, so the next one of that file starts only after it ends.
 //!
 //! In a cgroup with more than one process (`cl-node launch`, the container image), the values
 //! are the sum of all its processes. The levels are for cl-chain alone, so they are off there.
@@ -68,7 +73,7 @@ const STAT_KEYS: [&str; 2] = ["anon", "file"];
 
 const GIB: u64 = 1 << 30;
 
-/// The alert levels of a service, in bytes of `memory.current`.
+/// The alert levels of a service, in bytes of `anon` of `memory.stat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Levels {
     pub warn: u64,
@@ -86,10 +91,10 @@ impl Levels {
         })
     }
 
-    fn alert(self, bytes: u64) -> Alert {
-        if bytes >= self.page {
+    fn alert(self, anon: u64) -> Alert {
+        if anon >= self.page {
             Alert::Page
-        } else if bytes >= self.warn {
+        } else if anon >= self.warn {
             Alert::Warn
         } else {
             Alert::None
@@ -318,7 +323,7 @@ impl Watcher {
             alert_off.set(0);
             registry.register(
                 "memory_alert",
-                "1 while memory.current is at or above the level",
+                "1 while anon of memory.stat is at or above the level",
                 alerts.clone(),
             );
         }
@@ -361,7 +366,6 @@ impl Watcher {
         );
         if let Ok(bytes) = current {
             self.current.set(bytes);
-            self.check(bytes);
         }
         if let Ok(counts) = events {
             for (counter, count) in self.events.iter().zip(counts) {
@@ -373,6 +377,8 @@ impl Watcher {
             for (gauge, bytes) in self.stat.iter().zip(sizes) {
                 gauge.set(bytes);
             }
+            let [anon, _file] = sizes;
+            self.check(anon);
         }
         let error = current.err().or(events.err()).or(stat.err());
         self.up.set(error.is_none().into());
@@ -389,10 +395,10 @@ impl Watcher {
         self.failing = error.is_some();
     }
 
-    /// Sets the alerts for `bytes`, and logs a change.
-    fn check(&mut self, bytes: u64) {
+    /// Sets the alerts for `anon`, and logs a change.
+    fn check(&mut self, anon: u64) {
         let Some(levels) = self.levels else { return };
-        let alert = levels.alert(bytes);
+        let alert = levels.alert(anon);
         for (gauge, level) in self.alerts.iter().zip([Alert::Warn, Alert::Page]) {
             gauge.set((alert >= level).into());
         }
@@ -401,16 +407,16 @@ impl Watcher {
         }
         let Levels { warn, page } = levels;
         match alert {
-            Alert::Page => tracing::error!(bytes, page, "memory is at or above the page level"),
+            Alert::Page => tracing::error!(anon, page, "anon memory is at or above the page level"),
             Alert::Warn => {
                 tracing::warn!(
-                    bytes,
+                    anon,
                     warn,
                     page,
-                    "memory is between the warn and page levels"
+                    "anon memory is between the warn and page levels"
                 );
             }
-            Alert::None => tracing::info!(bytes, warn, "memory is below the warn level again"),
+            Alert::None => tracing::info!(anon, warn, "anon memory is below the warn level again"),
         }
     }
 }
@@ -582,6 +588,10 @@ mod tests {
             self.write(CURRENT, &format!("{bytes}\n"));
         }
 
+        fn stat(&self, anon: u64, file: u64) {
+            self.write(STAT, &format!("anon {anon}\nfile {file}\nkernel 5\n"));
+        }
+
         fn find(&self) -> Result<Cgroup, NoCgroup> {
             Cgroup::find(Self::SELF, self.0.path())
         }
@@ -686,12 +696,12 @@ mod tests {
             (WARN, 1, 0, Some("WARN")),
             (WARN - 1, 0, 0, Some("INFO")),
         ] {
-            fake.current(bytes);
+            fake.stat(bytes, 8192);
             watcher.sample().await;
             assert_shows(
                 &registry,
                 &[
-                    &format!("ethswarm_memory_current_bytes {bytes}"),
+                    &format!("ethswarm_memory_anon_bytes {bytes}"),
                     &format!("ethswarm_memory_alert{{level=\"warn\"}} {warn}"),
                     &format!("ethswarm_memory_alert{{level=\"page\"}} {page}"),
                     "ethswarm_memory_alert_off 0",
@@ -712,6 +722,67 @@ mod tests {
         }
     }
 
+    /// The page cache of MDBX is in `memory.current`, and the kernel can reclaim it (#1916).
+    #[tokio::test]
+    async fn the_page_cache_raises_no_alert_and_anon_does() {
+        // `anon` at the end of the 1-hour soak of #1543.
+        const SOAK_ANON: u64 = 107_077_632;
+        let fake = Fake::new();
+        let (registry, mut watcher) = fake.watch("cl-chain");
+        for (anon, file, warn, page) in [
+            (SOAK_ANON, PAGE, 0, 0),
+            (WARN - 1, PAGE, 0, 0),
+            (WARN, PAGE, 1, 0),
+            (PAGE - 1, PAGE, 1, 0),
+            (PAGE, 0, 1, 1),
+            (SOAK_ANON, PAGE, 0, 0),
+        ] {
+            let current = anon + file;
+            fake.current(current);
+            fake.stat(anon, file);
+            watcher.sample().await;
+            assert_shows(
+                &registry,
+                &[
+                    &format!("ethswarm_memory_current_bytes {current}"),
+                    &format!("ethswarm_memory_anon_bytes {anon}"),
+                    &format!("ethswarm_memory_file_bytes {file}"),
+                    &format!("ethswarm_memory_alert{{level=\"warn\"}} {warn}"),
+                    &format!("ethswarm_memory_alert{{level=\"page\"}} {page}"),
+                ],
+            );
+        }
+    }
+
+    /// Without `anon`, the alert is neither cleared nor taken from `memory.current`.
+    #[tokio::test]
+    async fn an_alert_keeps_its_value_while_anon_cannot_be_read() {
+        for (anon, current, alert) in [(PAGE, 1, 1), (4096, PAGE, 0)] {
+            for bad in [None, Some(""), Some("file 1\n"), Some("anon x\nfile 1\n")] {
+                let fake = Fake::new();
+                let (registry, mut watcher) = fake.watch("cl-chain");
+                fake.stat(anon, 0);
+                watcher.sample().await;
+                match bad {
+                    Some(text) => fake.write(STAT, text),
+                    None => fake.remove(STAT),
+                }
+                fake.current(current);
+                watcher.sample().await;
+                assert_shows(
+                    &registry,
+                    &[
+                        "ethswarm_memory_watch_up 0",
+                        &format!("ethswarm_memory_current_bytes {current}"),
+                        &format!("ethswarm_memory_anon_bytes {anon}"),
+                        &format!("ethswarm_memory_alert{{level=\"warn\"}} {alert}"),
+                        &format!("ethswarm_memory_alert{{level=\"page\"}} {alert}"),
+                    ],
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn every_service_exports_the_events_and_only_cl_chain_has_levels() {
         for service in [
@@ -725,15 +796,16 @@ mod tests {
         ] {
             let fake = Fake::new();
             let (registry, mut watcher) = fake.watch(service);
-            fake.current(PAGE);
+            fake.current(PAGE + 8192);
+            fake.stat(PAGE, 8192);
             fake.write(EVENTS, &events(1, 2, 3, 4));
             watcher.sample().await;
             assert_shows(
                 &registry,
                 &[
                     "ethswarm_memory_watch_up 1",
-                    "ethswarm_memory_current_bytes 1932735283",
-                    "ethswarm_memory_anon_bytes 4096",
+                    "ethswarm_memory_current_bytes 1932743475",
+                    "ethswarm_memory_anon_bytes 1932735283",
                     "ethswarm_memory_file_bytes 8192",
                     "ethswarm_memory_events_total{event=\"high\"} 1",
                     "ethswarm_memory_events_total{event=\"max\"} 2",
@@ -819,14 +891,21 @@ mod tests {
         let fake = Fake::new();
         let (registry, mut watcher) = fake.watch("cl-chain");
         fake.remove(EVENTS);
-        fake.current(PAGE);
+        fake.stat(PAGE, 0);
         watcher.sample().await;
         assert_shows(&registry, &["ethswarm_memory_alert{level=\"page\"} 1"]);
         fake.remove(CURRENT);
         fake.write(EVENTS, &events(0, 0, 0, 6));
+        fake.stat(WARN, 0);
         watcher.sample().await;
-        let oom_kill = "ethswarm_memory_events_total{event=\"oom_kill\"} 6";
-        assert_shows(&registry, &[oom_kill]);
+        assert_shows(
+            &registry,
+            &[
+                "ethswarm_memory_events_total{event=\"oom_kill\"} 6",
+                "ethswarm_memory_alert{level=\"warn\"} 1",
+                "ethswarm_memory_alert{level=\"page\"} 0",
+            ],
+        );
     }
 
     /// The real clock: a paused one does not advance by itself while a `spawn_blocking` task runs
@@ -995,13 +1074,13 @@ mod tests {
     async fn a_shared_cgroup_has_no_levels() {
         let fake = Fake::new();
         fake.write("cgroup.procs", "4242\n4243\n");
-        fake.current(PAGE);
+        fake.stat(PAGE, 0);
         let (registry, mut watcher) = fake.watch("cl-chain");
         watcher.sample().await;
         assert_shows(
             &registry,
             &[
-                "ethswarm_memory_current_bytes 1932735283",
+                "ethswarm_memory_anon_bytes 1932735283",
                 "ethswarm_memory_alert_off 1",
             ],
         );

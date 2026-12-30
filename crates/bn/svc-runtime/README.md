@@ -46,7 +46,7 @@ that order, with one `# EOF`.
 | `ethswarm_memory_anon_bytes` | `anon` of `memory.stat`: the heap and the stacks |
 | `ethswarm_memory_file_bytes` | `file` of `memory.stat`: the page cache |
 | `ethswarm_memory_events_total{event}` | `high`, `max`, `oom`, `oom_kill` |
-| `ethswarm_memory_alert{level}` | `warn` (1.5 GiB) and `page` (1.8 GiB), only for cl-chain |
+| `ethswarm_memory_alert{level}` | 1 while `anon` is at or above `warn` (1.5 GiB) or `page` (1.8 GiB), only for cl-chain |
 | `ethswarm_memory_alert_off` | 1 if the levels of cl-chain are off, else 0. Only for cl-chain |
 
 A change of the alert level gives one log line. Without cgroup v2 (macOS, a v1 host) the watcher
@@ -54,8 +54,12 @@ is off, with one log line, and only `ethswarm_memory_watch_up` is there, with
 `ethswarm_memory_alert_off` for cl-chain. A file that is missing, has a bad value or does not answer within 2 s also gives one line,
 and the other metrics keep their last values. None of this stops the service.
 
-The levels use `memory.current`, so a large page cache of MDBX can raise them. `anon` and `file`
-show which of the two it is. A soak run decides whether the levels change (#1916).
+The levels use `anon`, not `memory.current`: the kernel can reclaim the page cache of MDBX, so a
+large one is no alert. In a 1-hour supernode soak (#1543 at `b1865bea`, 120 samples, #1916) `anon` of
+cl-chain stayed flat (93.9 to 102.1 MiB) while `file` grew to 647.4 MiB, over 83% of `memory.current`.
+`ethswarm_memory_events_total{event="high"}` shows the pressure of the whole cgroup at `MemoryHigh`.
+While `memory.stat` cannot be read or has no `anon`, the alerts keep their last values too, and
+`ethswarm_memory_watch_up` is 0. Alert on that metric as well.
 
 - systemd makes a new cgroup at each start of a unit, so the counters start at 0 again. An
   `oom_kill` that ended the service is in the journal, not in these counters.

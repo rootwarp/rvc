@@ -101,11 +101,15 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
   `src/units.rs`, the one place to change if that ruling does) with `IPAddressAllow=localhost`
   and `IPAddressDeny=any`; the five network services get no such pair. cl-sync is one of them: it
   gets the anchor from its two checkpoint providers (ARCH: "cl-sync → providers HTTPS").
-- **1536M for cl-sync, not the 1G of ARCH §9, is for the checkpoint fetch only** \[est\], not measured
-  yet (#1916). The budgets of range sync and backfill still fit in 1G. The bodies go to a file first. Then the state is in memory as SSZ (139 bytes
+- **1536M for cl-sync, not the 1G of ARCH §9, is for the checkpoint fetch only.**
+  The budgets of range sync and backfill still fit in 1G. The bodies go to a file first. Then the state is in memory as SSZ (139 bytes
   for each validator, and 3 MB) and decoded (about 460 bytes, and 18 MB) at the same time, which is the
   peak. For 1.2 million validators that is about 170 MB and 570 MB. For 1.75 million it is about 245 MB
-  and 820 MB, so 1,065 MB of the 1,611 MB. About 2.5 million validators fit. `max_body_bytes` of the fetch
+  and 820 MB, so 1,065 MB of the 1,611 MB \[est\] (#1778). By that estimate about 2.5 million validators fit.
+  Measured on Hoodi (#1916, `anchor-fetch` at `b4db38ab` with `MemoryMax=1536M`): 1,738,190 validators,
+  `state.ssz` of 248,108,529 B, `memory.peak` 1.2G (about 1,288 MB, 21% above the estimate), swap 0B,
+  5.939 s. `memory.peak` also counts the page cache. If all of it grows with the validators, about
+  2 million fit. `max_body_bytes` of the fetch
   (512 MiB, which is also its largest value) is not a bound that fits. The hand-over reads the state in
   chunks. A kill by the limit leaves no anchor, and the next start fetches again.
 - **The provider file of cl-sync** (`checkpoint_config`) is `root:ethswarm-sync` with mode 0640. cl-sync
