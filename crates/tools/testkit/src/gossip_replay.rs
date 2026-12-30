@@ -2,12 +2,14 @@
 //!
 //! [`plan`] opens each archive segment through [`open_verified`], joins collector
 //! `records.jsonl` on `(topic, slot, block_root)`, and orders messages by `recv_mono_ns`.
+//! A gossip record gives the time of a message. Without one, the SSE event of a reference node
+//! does (`block_gossip`, `data_column_sidecar`).
 //! Offsets are relative to the first kept message. A seeded invalid-sender rate appends a
 //! mutated copy of selected honest payloads. The `replay --gossip` binary writes the schedule.
 
 use crate::archive::{open_verified, ArchiveFile};
 use crate::collector::{records, ArrivalRecord, Source, RECORDS_FILE};
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -280,20 +282,44 @@ fn load_stamps(
         });
     }
     let iter = records(&dir).map_err(|e| GossipReplayError::Records(e.to_string()))?;
-    let mut stamps = BTreeMap::new();
+    let mut stamps: BTreeMap<_, (Source, u64)> = BTreeMap::new();
     for row in iter {
         let row: ArrivalRecord = row.map_err(|e| GossipReplayError::Records(e.to_string()))?;
-        if row.source != Source::Gossip {
-            continue;
-        }
+        let stamp = (row.source, row.recv_mono_ns);
         let (Some(slot), Some(root)) = (row.slot, row.block_root) else {
             continue;
         };
-        stamps
-            .entry((row.topic, slot, format!("{root}")))
-            .or_insert(row.recv_mono_ns);
+        let Some(topic) = archive_topic(row) else {
+            continue;
+        };
+        match stamps.entry((topic, slot, format!("{root}"))) {
+            Entry::Vacant(entry) => {
+                entry.insert(stamp);
+            }
+            Entry::Occupied(mut entry) => {
+                if entry.get().0 == Source::Sse && stamp.0 == Source::Gossip {
+                    entry.insert(stamp);
+                }
+            }
+        }
     }
-    Ok(stamps)
+    Ok(stamps
+        .into_iter()
+        .map(|(key, (_, mono))| (key, mono))
+        .collect())
+}
+
+/// The archive topic of the message that `row` observed. `None` for an SSE event of no archived
+/// topic, and for a column event without its subnet.
+fn archive_topic(row: ArrivalRecord) -> Option<String> {
+    match (row.source, row.topic.as_str()) {
+        (Source::Gossip, _) => Some(row.topic),
+        (Source::Sse, "block_gossip") => Some("beacon_block".into()),
+        (Source::Sse, "data_column_sidecar") => row
+            .subnet
+            .map(|subnet| format!("data_column_sidecar_{subnet}")),
+        (Source::Sse, _) => None,
+    }
 }
 
 fn mutate(payload: &[u8]) -> Vec<u8> {

@@ -164,6 +164,104 @@ fn gossip_plan_refuses_a_missing_record() {
     assert!(text.contains(&format!("{missing_root}")), "{text}");
 }
 
+const COLUMN: &str = "data_column_sidecar_3";
+
+/// A segment with the block and the column of subnet 3 at [`GLOAS_SLOT`], and their block root.
+fn block_and_column(out: &Path) -> (PathBuf, consensus_types::primitives::Root) {
+    let mut config = capture_config();
+    config.topics.push(COLUMN.into());
+    let mut writer = Writer::<Spec>::create(out, config, fixtures::chain()).unwrap();
+    let (block, root) = fixtures::block(GLOAS_SLOT, 0);
+    let (column, _) = fixtures::column(GLOAS_SLOT, 0, 3);
+    for (topic, payload) in [("beacon_block", &block), (COLUMN, &column)] {
+        writer
+            .put(Capture {
+                topic,
+                fork_digest: fixtures::fork_digest(GLOAS_SLOT),
+                payload,
+            })
+            .unwrap();
+    }
+    (writer.close().unwrap().remove(0), root)
+}
+
+/// One `collector sse` record at [`GLOAS_SLOT`].
+fn sse(
+    topic: &str,
+    subnet: Option<u64>,
+    root: consensus_types::primitives::Root,
+    mono: u64,
+) -> ArrivalRecord {
+    ArrivalRecord {
+        source: Source::Sse,
+        topic: topic.into(),
+        subnet,
+        ..record(GLOAS_SLOT, root, mono)
+    }
+}
+
+fn offsets(plan: &GossipPlan) -> Vec<(&str, u64)> {
+    plan.messages
+        .iter()
+        .map(|m| (m.topic.as_str(), m.offset_ns))
+        .collect()
+}
+
+/// SSE events stamp the archive topics: `block_gossip` the block, `data_column_sidecar` the
+/// column of its subnet.
+#[test]
+fn gossip_plan_joins_sse_records() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (segment, root) = block_and_column(scratch.path());
+    let rows = [
+        sse("block_gossip", None, root, 1_000),
+        sse("data_column_sidecar", Some(4), root, 1_100),
+        sse("data_column_sidecar", None, root, 1_200),
+        sse("data_column_sidecar", Some(3), root, 1_300),
+    ];
+    let records = write_records(scratch.path(), &rows);
+    let plan = plan(&segment, &records, 0.0, 1, None).unwrap();
+    assert_eq!(offsets(&plan), [("beacon_block", 0), (COLUMN, 300)]);
+}
+
+/// A gossip record stamps the message, before or after the SSE event in the file.
+#[test]
+fn gossip_plan_prefers_gossip_over_sse() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (segment, root) = block_and_column(scratch.path());
+    let gossip = |topic: &str, mono| ArrivalRecord {
+        topic: topic.into(),
+        ..record(GLOAS_SLOT, root, mono)
+    };
+    let rows = [
+        sse("block_gossip", None, root, 1_000),
+        gossip("beacon_block", 2_000),
+        gossip(COLUMN, 2_500),
+        sse("data_column_sidecar", Some(3), root, 1_100),
+    ];
+    let records = write_records(scratch.path(), &rows);
+    let plan = plan(&segment, &records, 0.0, 1, None).unwrap();
+    assert_eq!(offsets(&plan), [("beacon_block", 0), (COLUMN, 500)]);
+}
+
+/// An SSE event of another subnet or another event name does not stamp an archived column.
+#[test]
+fn gossip_plan_refuses_a_column_without_its_sse_record() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (segment, root) = block_and_column(scratch.path());
+    let rows = [
+        sse("block_gossip", None, root, 1_000),
+        sse("data_column_sidecar", Some(4), root, 1_100),
+        sse(COLUMN, Some(3), root, 1_200),
+    ];
+    let records = write_records(scratch.path(), &rows);
+    let err = plan(&segment, &records, 0.0, 1, None).unwrap_err();
+    assert!(
+        matches!(&err, GossipReplayError::MissingRecord { topic, .. } if topic == COLUMN),
+        "{err}"
+    );
+}
+
 /// `replay --gossip` writes the publish schedule and a summary.
 #[test]
 fn replay_gossip_cli_writes_the_schedule() {

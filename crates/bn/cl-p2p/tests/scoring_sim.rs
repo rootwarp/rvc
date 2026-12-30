@@ -2,6 +2,13 @@
 //!
 //! The CI subset is 50 slots, 25 honest peers and 1 invalid sender. Verdicts are reported
 //! in-test: ACCEPT for archive messages, REJECT for the invalid sender.
+//!
+//! `hoodi_schedule_replay` plays a `schedule.jsonl` of `replay --gossip` (testkit):
+//!
+//! ```text
+//! RVC_SCORING_SIM_SCHEDULE=out/schedule.jsonl RVC_SCORING_SIM_SLOTS=100 RVC_SCORING_SIM_OUT=out \
+//!   cargo test --release --locked -p cl-p2p --test scoring_sim -- --ignored --nocapture
+//! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -80,9 +87,84 @@ async fn invalid_sender_graylisted() {
     );
 }
 
+/// Plays the schedule in `RVC_SCORING_SIM_SCHEDULE`: its first `RVC_SCORING_SIM_SLOTS` slots, or
+/// all of them. Writes `scores.csv` and `summary.txt` to `RVC_SCORING_SIM_OUT`, or to a folder in
+/// the temporary directory.
+#[tokio::test]
+#[ignore = "needs a schedule.jsonl of `replay --gossip` in RVC_SCORING_SIM_SCHEDULE"]
+async fn hoodi_schedule_replay() {
+    let schedule = std::env::var_os("RVC_SCORING_SIM_SCHEDULE")
+        .expect("RVC_SCORING_SIM_SCHEDULE names a schedule.jsonl");
+    let slots = std::env::var("RVC_SCORING_SIM_SLOTS")
+        .ok()
+        .map(|n| n.parse().expect("RVC_SCORING_SIM_SLOTS is a number"));
+    let out = std::env::var_os("RVC_SCORING_SIM_OUT").map_or_else(
+        || std::env::temp_dir().join("scoring_sim_hoodi"),
+        std::path::PathBuf::from,
+    );
+    let report = scoring_sim::run_schedule(schedule.as_ref(), slots)
+        .await
+        .expect("the schedule replays");
+    println!("{}", report.summary);
+    report.write(&out).expect("the report is written");
+    assert_replay(&report);
+}
+
+/// A 5-slot schedule under two fork digests plays through the same runner. Its blocks are
+/// larger than gossipsub's default message limit of 64 KiB, as those of Hoodi can be.
+#[tokio::test]
+async fn schedule_replay_graylists_the_invalid_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let schedule = dir.path().join("schedule.jsonl");
+    std::fs::write(&schedule, scoring_sim::synthetic_schedule(5)).unwrap();
+    let report = scoring_sim::run_schedule(&schedule, None)
+        .await
+        .expect("the schedule replays");
+    report.write(dir.path()).unwrap();
+    assert_replay(&report);
+    assert_eq!(report.slots, 5, "every slot of the schedule must play");
+    let summary = std::fs::read_to_string(dir.path().join("summary.txt")).unwrap();
+    assert_eq!(summary.trim_end(), report.summary);
+    let csv = std::fs::read_to_string(dir.path().join("scores.csv")).unwrap();
+    let slots: std::collections::BTreeSet<&str> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split(',').nth(1))
+        .collect();
+    assert_eq!(slots, ["100", "101", "102", "103", "104"].into());
+}
+
+/// The slot limit keeps the lowest slots. A schedule without a message and a bad line are errors.
+#[test]
+fn schedule_loader_limits_slots_and_refuses_bad_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedule.jsonl");
+    let text = scoring_sim::synthetic_schedule(5);
+    std::fs::write(&path, &text).unwrap();
+    let all = scoring_sim::load_schedule(&path, None).unwrap();
+    assert_eq!(all.len(), text.lines().count());
+    let two = scoring_sim::load_schedule(&path, Some(2)).unwrap();
+    assert_eq!(two[..], all[..two.len()], "the order of the file stays");
+    assert_eq!(two.last().map(|m| m.slot), Some(101));
+    assert!(scoring_sim::load_schedule(&path, Some(0)).is_err());
+
+    std::fs::write(&path, text.replacen("beacon_block", "beacon_blob", 1)).unwrap();
+    let err = scoring_sim::load_schedule(&path, None).unwrap_err();
+    assert!(err.contains(":1:") && err.contains("beacon_blob"), "{err}");
+}
+
+fn assert_replay(report: &scoring_sim::Report) {
+    let summary = &report.summary;
+    assert!(report.invalid_min <= scoring_sim::GRAYLIST, "{summary}");
+    assert!(report.invalid_disconnected, "{summary}");
+    assert!(report.invalid_banned, "{summary}");
+    assert_eq!(report.honest_connected, 25, "{summary}");
+    assert!(report.honest_min > scoring_sim::GOSSIP, "{summary}");
+}
+
 mod scoring_sim {
     use cl_p2p::behaviour::{Behaviour, SpecBehaviourEvent};
-    use cl_p2p::gossip::config::{message_id, topic_hash};
+    use cl_p2p::gossip::config::{max_message_size, message_id, topic_hash};
     use cl_p2p::gossip::{
         GossipConfig, Handled, IgnoreAll, IgnoreAllEvent, TopicSet, WireTransform,
     };
@@ -98,13 +180,15 @@ mod scoring_sim {
     use futures::{FutureExt as _, StreamExt as _};
     use libp2p::core::transport::MemoryTransport;
     use libp2p::core::upgrade::Version;
-    use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageAuthenticity};
+    use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageAuthenticity, MessageId};
     use libp2p::identity::Keypair;
     use libp2p::swarm::SwarmEvent;
     use libp2p::{noise, Multiaddr, PeerId, Swarm, SwarmBuilder, Transport as _};
     use p2p_wire::gossip::{GossipKind, GossipTopic, SnappyTransform, TopicCaps};
     use prometheus_client::registry::Registry;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashSet};
+    use std::io::BufRead as _;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -116,6 +200,9 @@ mod scoring_sim {
     const HEARTBEAT: Duration = Duration::from_millis(100);
     const WAIT: Duration = Duration::from_secs(30);
     const DIGEST: [u8; 4] = [0xab, 0xcd, 0x00, 0x49];
+    /// Honest peers of a schedule replay.
+    const HONEST: usize = 25;
+
     /// The seeded CI subset.
     #[derive(Clone, Copy, Debug)]
     pub struct CiSubset {
@@ -163,6 +250,38 @@ mod scoring_sim {
         pub summary: String,
     }
 
+    impl Report {
+        /// Writes `scores.csv` and `summary.txt` under `out`.
+        pub fn write(&self, out: &Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(out)?;
+            std::fs::write(out.join("scores.csv"), &self.csv)?;
+            std::fs::write(out.join("summary.txt"), format!("{}\n", self.summary))
+        }
+    }
+
+    /// One line of `schedule.jsonl`. The replay reads no other field.
+    #[derive(serde::Deserialize)]
+    struct ScheduleLine {
+        topic: String,
+        fork_digest: String,
+        slot: u64,
+        invalid: bool,
+        payload: String,
+    }
+
+    /// One message of a schedule.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Scheduled {
+        /// The topic, with its fork digest.
+        pub topic: GossipTopic,
+        /// Slot of the payload.
+        pub slot: u64,
+        /// Whether the invalid sender publishes it.
+        pub invalid: bool,
+        /// Snappy-compressed payload.
+        pub payload: Vec<u8>,
+    }
+
     type GossipPeer = Swarm<gossipsub::Behaviour<WireTransform>>;
 
     struct Sim {
@@ -170,11 +289,11 @@ mod scoring_sim {
         watch: GraylistWatch,
         honest: Vec<GossipPeer>,
         invalid: GossipPeer,
-        topic: GossipTopic,
-        invalid_payloads: Arc<Mutex<HashSet<Vec<u8>>>>,
-        pending: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
-        captured: Arc<Mutex<Vec<Vec<u8>>>>,
-        judged: HashSet<Vec<u8>>,
+        topics: Vec<GossipTopic>,
+        /// Ids of the messages that the invalid sender published.
+        invalid_ids: Arc<Mutex<HashSet<MessageId>>>,
+        /// Ids of the messages that the node gave a verdict.
+        judged: HashSet<MessageId>,
         csv: String,
         honest_min: f64,
         invalid_min: f64,
@@ -186,7 +305,8 @@ mod scoring_sim {
         if cfg.honest < 25 {
             return Err(format!("need at least 25 honest peers, got {}", cfg.honest));
         }
-        let mut sim = Sim::start(cfg.honest).await?;
+        let topic = GossipTopic::new(DIGEST, GossipKind::BeaconBlock);
+        let mut sim = Sim::start(cfg.honest, vec![topic]).await?;
         sim.wait_mesh().await?;
         let mut rng = cfg.seed | 1;
         let mut played = 0u64;
@@ -200,36 +320,129 @@ mod scoring_sim {
             sim.finish_graylist().await?;
             sim.drive_graylist().await?;
         }
-        let disconnected = sim.invalid_gone();
-        let banned = sim.node.behaviour().bans.is_banned(&sim.invalid_id());
-        let honest_connected = sim
-            .honest
-            .iter()
-            .filter(|peer| sim.node.is_connected(peer.local_peer_id()))
-            .count();
-        let summary = format!(
-            "scoring_sim slots={played} honest={} honest_min={:.3} invalid_min={:.3} disconnected={disconnected} banned={banned}",
-            cfg.honest, sim.honest_min, sim.invalid_min
-        );
-        Ok(Report {
-            honest_peers: cfg.honest,
-            slots: played,
-            invalid_min: sim.invalid_min,
-            honest_min: sim.honest_min,
-            invalid_disconnected: disconnected,
-            invalid_banned: banned,
-            honest_connected,
-            csv: sim.csv,
-            summary,
+        Ok(sim.report(played))
+    }
+
+    /// Replays the first `slots` slots of the schedule at `path`, or all of them.
+    ///
+    /// The messages keep the order of the file. Each one waits for the verdict of the one before,
+    /// not for its `offset_ns`. The invalid sender stops when the node has disconnected it.
+    pub async fn run_schedule(path: &Path, slots: Option<u64>) -> Result<Report, String> {
+        let messages = load_schedule(path, slots)?;
+        let mut topics = Vec::new();
+        for msg in &messages {
+            if !topics.contains(&msg.topic) {
+                topics.push(msg.topic);
+            }
+        }
+        let snappy = SnappyTransform::new(caps());
+        let mut sim = Sim::start(HONEST, topics).await?;
+        sim.wait_subscribed().await?;
+        for (i, msg) in messages.iter().enumerate() {
+            let ssz = snappy
+                .inbound(&msg.topic.to_string(), &msg.payload)
+                .map_err(|e| format!("slot {} {}: {e}", msg.slot, msg.topic))?;
+            if !msg.invalid {
+                sim.deliver(Some(i % HONEST), msg.topic, ssz).await?;
+            } else if !sim.invalid_gone() {
+                sim.deliver(None, msg.topic, ssz).await?;
+                sim.sample(msg.slot);
+                sim.drive_graylist().await?;
+            }
+            if messages.get(i + 1).is_none_or(|next| next.slot != msg.slot) {
+                sim.sample(msg.slot);
+            }
+        }
+        let played: BTreeSet<u64> = messages.iter().map(|msg| msg.slot).collect();
+        Ok(sim.report(played.len() as u64))
+    }
+
+    /// The messages of the `schedule.jsonl` at `path`, of its lowest `slots` slots when set.
+    pub fn load_schedule(path: &Path, slots: Option<u64>) -> Result<Vec<Scheduled>, String> {
+        let at = path.display();
+        let file = std::fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
+        let mut messages = Vec::new();
+        for (i, line) in std::io::BufReader::new(file).lines().enumerate() {
+            let msg = line
+                .map_err(|e| e.to_string())
+                .and_then(|line| parse_line(&line))
+                .map_err(|e| format!("{at}:{}: {e}", i + 1))?;
+            messages.push(msg);
+        }
+        if let Some(limit) = slots {
+            let ids: BTreeSet<u64> = messages.iter().map(|msg| msg.slot).collect();
+            let kept: BTreeSet<u64> = ids.into_iter().take(limit as usize).collect();
+            messages.retain(|msg| kept.contains(&msg.slot));
+        }
+        if messages.is_empty() {
+            return Err(format!("{at}: no message to replay"));
+        }
+        Ok(messages)
+    }
+
+    fn parse_line(line: &str) -> Result<Scheduled, String> {
+        let line: ScheduleLine = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let topic = format!("/eth2/{}/{}/ssz_snappy", line.fork_digest, line.topic);
+        Ok(Scheduled {
+            topic: GossipTopic::parse(&topic).map_err(|e| e.to_string())?,
+            slot: line.slot,
+            invalid: line.invalid,
+            payload: data_encoding::HEXLOWER
+                .decode(line.payload.as_bytes())
+                .map_err(|e| format!("payload: {e}"))?,
         })
     }
 
+    /// A `schedule.jsonl` of `slots` slots from slot 100, in the format of testkit's
+    /// `write_plan`: a block and three columns a slot, each with an invalid twin. The fork digest
+    /// changes at slot 103.
+    pub fn synthetic_schedule(slots: u64) -> String {
+        let snappy = SnappyTransform::new(caps());
+        let mut rng = 1607;
+        let mut out = String::new();
+        for i in 0..slots {
+            let slot = 100 + i;
+            let digest = if i < 3 { "abcd0049" } else { "abcd0050" };
+            for (k, topic) in [
+                "beacon_block",
+                "data_column_sidecar_3",
+                "data_column_sidecar_4",
+                "data_column_sidecar_127",
+            ]
+            .iter()
+            .enumerate()
+            {
+                // Random bytes do not compress, so the block stays over 64 KiB on the wire.
+                let len = if k == 0 { 80 * 1024 } else { 1024 };
+                let mut ssz: Vec<u8> = (0..len).map(|_| (unit(&mut rng) * 256.0) as u8).collect();
+                let offset = i * 12_000_000_000 + k as u64 * 1_000;
+                for invalid in [false, true] {
+                    if invalid {
+                        ssz[len - 1] ^= 0xff;
+                    }
+                    let payload = snappy
+                        .outbound(&format!("/eth2/{digest}/{topic}/ssz_snappy"), &ssz)
+                        .expect("within the caps");
+                    out.push_str(&format!(
+                        "{{\"topic\":\"{topic}\",\"fork_digest\":\"{digest}\",\"slot\":{slot},\"root\":\"0x{slot:064x}\",\"offset_ns\":{},\"invalid\":{invalid},\"payload\":\"{}\"}}\n",
+                        offset + u64::from(invalid),
+                        data_encoding::HEXLOWER.encode(&payload)
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn caps() -> TopicCaps {
+        TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_blob_schedule(21, &[]))
+    }
+
     impl Sim {
-        async fn start(honest_n: usize) -> Result<Self, String> {
-            let topic = GossipTopic::new(DIGEST, GossipKind::BeaconBlock);
-            let caps = TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_blob_schedule(21, &[]));
+        async fn start(honest_n: usize, topics: Vec<GossipTopic>) -> Result<Self, String> {
+            let caps = caps();
             let mut gossip_cfg =
-                GossipConfig::new(vec![topic], caps.clone(), Duration::from_secs(60));
+                GossipConfig::new(topics.clone(), caps.clone(), Duration::from_secs(60));
             gossip_cfg.heartbeat_interval = HEARTBEAT;
             gossip_cfg.heartbeat_initial_delay = HEARTBEAT;
             gossip_cfg.scoring = Scoring::new(
@@ -239,21 +452,10 @@ mod scoring_sim {
             )
             .with_topics(TopicParams::gloas::<Mainnet>(1_000, ACTIVE_VALIDATORS));
 
-            let invalid_payloads = Arc::new(Mutex::new(HashSet::new()));
-            let pending = Arc::new(Mutex::new(HashMap::new()));
-            let captured = Arc::new(Mutex::new(Vec::new()));
-            let seen = pending.clone();
-            let seen_data = captured.clone();
             let mut registry = Registry::default();
             let gossip = IgnoreAll::new(&gossip_cfg, &mut registry)
                 .map_err(|e| e.to_string())?
-                .with_handler(Box::new(move |captured| {
-                    seen.lock()
-                        .expect("pending")
-                        .insert(captured.message_id, captured.data.clone());
-                    seen_data.lock().expect("captured").push(captured.data);
-                    Handled::Later
-                }));
+                .with_handler(Box::new(|_| Handled::Later));
             let key = Keypair::generate_secp256k1();
             let (req_resp, _) = control(&mut registry, control_config(None));
             let behaviour = Behaviour::new(key.public(), "rvc-scoring-sim".into(), req_resp)
@@ -267,7 +469,7 @@ mod scoring_sim {
             let known = gossip_cfg.topic_set().map_err(|e| e.to_string())?;
             // The invalid sender joins first so the mesh keeps it when honest peers arrive.
             // It listens so honest peers can keep a mesh with it after the node grafts it out.
-            let mut invalid = gossip_peer(Keypair::generate_secp256k1(), &known, topic, &caps)?;
+            let mut invalid = gossip_peer(Keypair::generate_secp256k1(), &known, &topics, &caps)?;
             invalid
                 .listen_on("/memory/0".parse().map_err(|e| format!("{e}"))?)
                 .map_err(|e| e.to_string())?;
@@ -276,7 +478,7 @@ mod scoring_sim {
             let mut honest = Vec::new();
             let mut honest_addrs = Vec::new();
             for _ in 0..honest_n {
-                let mut peer = gossip_peer(Keypair::generate_secp256k1(), &known, topic, &caps)?;
+                let mut peer = gossip_peer(Keypair::generate_secp256k1(), &known, &topics, &caps)?;
                 peer.listen_on("/memory/0".parse().map_err(|e| format!("{e}"))?)
                     .map_err(|e| e.to_string())?;
                 honest_addrs.push(listen_addr(&mut peer).await?);
@@ -301,10 +503,8 @@ mod scoring_sim {
                 watch,
                 honest,
                 invalid,
-                topic,
-                invalid_payloads,
-                pending,
-                captured,
+                topics,
+                invalid_ids: Arc::default(),
                 judged: HashSet::new(),
                 csv: "t_ms,slot,peer,role,score\n".into(),
                 honest_min: f64::INFINITY,
@@ -313,6 +513,31 @@ mod scoring_sim {
             };
             sim.wait_connected(honest_n + 1).await?;
             Ok(sim)
+        }
+
+        fn report(self, slots: u64) -> Report {
+            let disconnected = self.invalid_gone();
+            let banned = self.node.behaviour().bans.is_banned(&self.invalid_id());
+            let honest_connected = self
+                .honest
+                .iter()
+                .filter(|peer| self.node.is_connected(peer.local_peer_id()))
+                .count();
+            let summary = format!(
+                "scoring_sim slots={slots} honest={} honest_min={:.3} invalid_min={:.3} disconnected={disconnected} banned={banned}",
+                self.honest.len(), self.honest_min, self.invalid_min
+            );
+            Report {
+                honest_peers: self.honest.len(),
+                slots,
+                invalid_min: self.invalid_min,
+                honest_min: self.honest_min,
+                invalid_disconnected: disconnected,
+                invalid_banned: banned,
+                honest_connected,
+                csv: self.csv,
+                summary,
+            }
         }
 
         fn invalid_id(&self) -> PeerId {
@@ -344,8 +569,23 @@ mod scoring_sim {
                 .await
         }
 
+        /// Every peer knows that the node subscribes to each topic, so a publish reaches it.
+        async fn wait_subscribed(&mut self) -> Result<(), String> {
+            let node = *self.node.local_peer_id();
+            self.until("subscriptions of the node", |sim| {
+                std::iter::once(&sim.invalid)
+                    .chain(&sim.honest)
+                    .all(|peer| {
+                        peer.behaviour()
+                            .all_peers()
+                            .any(|(id, topics)| *id == node && topics.len() == sim.topics.len())
+                    })
+            })
+            .await
+        }
+
         async fn wait_mesh(&mut self) -> Result<(), String> {
-            let hash = topic_hash(&self.topic);
+            let hash = topic_hash(&self.topics[0]);
             let invalid = self.invalid_id();
             self.until("invalid sender in the mesh", |sim| {
                 sim.gossip()
@@ -363,8 +603,12 @@ mod scoring_sim {
             .await
         }
 
-        async fn wait_publisher(&mut self, honest: Option<usize>) -> Result<(), String> {
-            let hash = topic_hash(&self.topic);
+        async fn wait_publisher(
+            &mut self,
+            honest: Option<usize>,
+            topic: GossipTopic,
+        ) -> Result<(), String> {
+            let hash = topic_hash(&topic);
             self.until("publisher mesh", |sim| match honest {
                 Some(i) => sim.honest[i].behaviour().mesh_peers(&hash).next().is_some(),
                 None => {
@@ -377,42 +621,39 @@ mod scoring_sim {
         async fn play_slot(&mut self, slot: u64, rate: f64, rng: &mut u64) -> Result<(), String> {
             let honest_i = (slot as usize) % self.honest.len();
             let payload = format!("archive-slot-{slot}").into_bytes();
-            self.wait_publisher(Some(honest_i)).await?;
-            self.publish_honest(honest_i, &payload)?;
-            self.wait_verdict(&payload, true).await?;
+            let topic = self.topics[0];
+            self.deliver(Some(honest_i), topic, payload).await?;
             if !self.invalid_gone() && rate > 0.0 && unit(rng) < rate {
                 let bad = format!("invalid-slot-{slot}").into_bytes();
-                self.invalid_payloads
-                    .lock()
-                    .expect("invalid set")
-                    .insert(bad.clone());
-                self.wait_publisher(None).await?;
-                self.publish_invalid(&bad)?;
-                self.wait_verdict(&bad, false).await?;
+                self.deliver(None, topic, bad).await?;
             }
             Ok(())
         }
 
-        fn publish_honest(&mut self, i: usize, payload: &[u8]) -> Result<(), String> {
-            self.honest[i]
+        /// Publishes `ssz` from an honest peer, or from the invalid sender for `None`, and waits
+        /// for the verdict of the node.
+        async fn deliver(
+            &mut self,
+            honest: Option<usize>,
+            topic: GossipTopic,
+            ssz: Vec<u8>,
+        ) -> Result<(), String> {
+            self.wait_publisher(honest, topic).await?;
+            let peer = match honest {
+                Some(i) => &mut self.honest[i],
+                None => &mut self.invalid,
+            };
+            let id = peer
                 .behaviour_mut()
-                .publish(IdentTopic::new(self.topic.to_string()), payload.to_vec())
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-
-        fn publish_invalid(&mut self, payload: &[u8]) -> Result<(), String> {
-            self.invalid
-                .behaviour_mut()
-                .publish(IdentTopic::new(self.topic.to_string()), payload.to_vec())
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-
-        async fn wait_verdict(&mut self, payload: &[u8], _accept: bool) -> Result<(), String> {
-            let want = payload.to_vec();
-            self.until("verdict", |sim| sim.judged.contains(&want))
-                .await
+                .publish(IdentTopic::new(topic.to_string()), ssz)
+                .map_err(|e| format!("publish on {topic}: {e}"))?;
+            if honest.is_none() {
+                self.invalid_ids
+                    .lock()
+                    .expect("invalid ids")
+                    .insert(id.clone());
+            }
+            self.until("verdict", |sim| sim.judged.contains(&id)).await
         }
 
         async fn finish_graylist(&mut self) -> Result<(), String> {
@@ -428,13 +669,7 @@ mod scoring_sim {
                 // Extra invalid publishes if the mesh dropped the first ones.
                 let n = self.judged.len();
                 let bad = format!("invalid-extra-{n}").into_bytes();
-                self.invalid_payloads
-                    .lock()
-                    .expect("invalid set")
-                    .insert(bad.clone());
-                self.wait_publisher(None).await?;
-                self.publish_invalid(&bad)?;
-                self.wait_verdict(&bad, false).await?;
+                self.deliver(None, self.topics[0], bad).await?;
             }
             Ok(())
         }
@@ -490,25 +725,25 @@ mod scoring_sim {
         }
 
         async fn drive_once(&mut self) {
-            let invalid_set = self.invalid_payloads.clone();
+            let invalid_ids = self.invalid_ids.clone();
             self.drain_node();
             while let Some(Some(event)) = self.invalid.next().now_or_never() {
-                report_peer(&mut self.invalid, event, &invalid_set);
+                report_peer(&mut self.invalid, event, &invalid_ids);
             }
             for peer in &mut self.honest {
                 while let Some(Some(event)) = peer.next().now_or_never() {
-                    report_peer(peer, event, &invalid_set);
+                    report_peer(peer, event, &invalid_ids);
                 }
             }
             tokio::select! {
                 event = self.node.select_next_some() => self.on_node(event),
                 event = self.invalid.select_next_some() => {
-                    report_peer(&mut self.invalid, event, &invalid_set);
+                    report_peer(&mut self.invalid, event, &invalid_ids);
                 }
                 _ = async {
                     let futs = self.honest.iter_mut().map(|p| p.select_next_some().boxed());
                     let (event, i, _) = select_all(futs).await;
-                    report_peer(&mut self.honest[i], event, &invalid_set);
+                    report_peer(&mut self.honest[i], event, &invalid_ids);
                 } => {}
                 () = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
@@ -528,54 +763,33 @@ mod scoring_sim {
                 ..
             })) = event
             {
-                let data = self
-                    .pending
-                    .lock()
-                    .expect("pending")
-                    .remove(&message_id.0)
-                    .or_else(|| {
-                        let mut captured = self.captured.lock().expect("captured");
-                        if captured.is_empty() {
-                            None
-                        } else {
-                            Some(captured.remove(0))
-                        }
-                    });
-                if let Some(data) = data {
-                    let reject = self
-                        .invalid_payloads
-                        .lock()
-                        .expect("invalid set")
-                        .contains(&data);
-                    let acceptance = if reject {
-                        MessageAcceptance::Reject
-                    } else {
-                        MessageAcceptance::Accept
-                    };
-                    let _ = self.gossip_mut().report(&message_id, &source, acceptance);
-                    self.judged.insert(data);
-                }
+                let acceptance = verdict(&message_id, &self.invalid_ids);
+                let _ = self.gossip_mut().report(&message_id, &source, acceptance);
+                self.judged.insert(message_id);
             }
+        }
+    }
+
+    fn verdict(id: &MessageId, invalid: &Mutex<HashSet<MessageId>>) -> MessageAcceptance {
+        if invalid.lock().expect("invalid ids").contains(id) {
+            MessageAcceptance::Reject
+        } else {
+            MessageAcceptance::Accept
         }
     }
 
     fn report_peer(
         peer: &mut GossipPeer,
         event: SwarmEvent<gossipsub::Event>,
-        invalid: &Arc<Mutex<HashSet<Vec<u8>>>>,
+        invalid: &Mutex<HashSet<MessageId>>,
     ) {
         if let SwarmEvent::Behaviour(gossipsub::Event::Message {
             propagation_source,
             message_id,
-            message,
+            ..
         }) = event
         {
-            let reject = invalid.lock().expect("invalid set").contains(&message.data);
-            let acceptance = if reject {
-                MessageAcceptance::Reject
-            } else {
-                MessageAcceptance::Accept
-            };
+            let acceptance = verdict(&message_id, invalid);
             let _ = peer.behaviour_mut().report_message_validation_result(
                 &message_id,
                 &propagation_source,
@@ -615,13 +829,14 @@ mod scoring_sim {
     fn gossip_peer(
         key: Keypair,
         topics: &TopicSet,
-        topic: GossipTopic,
+        subscribed: &[GossipTopic],
         caps: &TopicCaps,
     ) -> Result<GossipPeer, String> {
         let config = gossipsub::ConfigBuilder::default()
             .validation_mode(gossipsub::ValidationMode::Anonymous)
             .validate_messages()
             .message_id_fn(message_id)
+            .max_transmit_size(max_message_size())
             .heartbeat_interval(HEARTBEAT)
             .heartbeat_initial_delay(HEARTBEAT)
             .build()
@@ -633,9 +848,11 @@ mod scoring_sim {
             transform,
         )
         .map_err(|e| e.to_string())?;
-        behaviour
-            .subscribe(&IdentTopic::new(topic.to_string()))
-            .map_err(|e| e.to_string())?;
+        for topic in subscribed {
+            behaviour
+                .subscribe(&IdentTopic::new(topic.to_string()))
+                .map_err(|e| e.to_string())?;
+        }
         swarm(key, behaviour)
     }
 
