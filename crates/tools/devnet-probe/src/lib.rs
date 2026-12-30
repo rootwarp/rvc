@@ -13,6 +13,8 @@
 //!   its reason.
 //! - [`answers`]: asks a node that runs for its custody columns by `DataColumnSidecarsByRange` and
 //!   `DataColumnSidecarsByRoot`, as a peer would, and compares every answer with its store ([`serve`]).
+//! - [`find_peers`]: the `FindPeers` of cl-discv5, asked for subnets or custody columns on a devnet
+//!   or on a public testnet: every candidate's record must match, ranked by overlap.
 //! - [`fetch`]: one finalized epoch by BlocksByRange v2 ([`cl_p2p::rpc::outbound::fetch_epoch`]
 //!   over the [`cl_p2p::rpc::outbound::RangeRequester`]), every slot's root compared with
 //!   `/eth/v1/beacon/blocks/{slot}/root` (404: an empty slot); nothing may be unconfirmed. Its
@@ -21,7 +23,7 @@
 //! Shared parts: [`devnet`] (the devnet's config, genesis and preset, and the rule that every
 //! address the probe contacts is local), [`api`] (the reference beacon API, through
 //! testkit's collector client),
-//! [`ours`] (our Status, from the wall clock and that API),
+//! [`cli`] (the flags' values), [`ours`] (our Status, from the wall clock and that API),
 //! [`swarm`] (the probe swarm from cl-p2p's `build_swarm` over the devnet's preset) and
 //! [`report`]. Everything runs in process against the given addresses; nothing here starts or
 //! talks to Kurtosis or Docker. `testing/kurtosis/README.md` ("Probe checks") has the operator
@@ -34,10 +36,12 @@
 
 pub mod answers;
 pub mod api;
+pub mod cli;
 pub mod connect;
 pub mod devnet;
 pub mod discover;
 pub mod fetch;
+pub mod find_peers;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 pub mod ours;

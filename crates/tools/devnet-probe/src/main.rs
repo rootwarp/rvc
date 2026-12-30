@@ -9,6 +9,10 @@
 //!              [--status-secs N] [--hold-secs N] [--ping-secs N] [--fetch-secs N] [--epoch N]
 //! devnet-probe answers (--network-dir DIR | --config PATH [--genesis PATH])
 //!              --node MULTIADDR --columns-dir DIR --node-id 0x<64 hex> [--behind-slots N]
+//! devnet-probe find-peers (--bootnode ENR | --api URL)... [--network NAME]
+//!              [--network-mode local|public] [--listen IP:PORT] [--discv5-socket PATH]
+//!              ([--attnets CSV] [--columns CSV] [--min-peers N] |
+//!               --each-column CSV [--min-per-column N]) [--target N] [--deadline SECS]
 //! devnet-probe --help
 //! ```
 //!
@@ -16,13 +20,17 @@
 //! run ends with one `verdict:` line (`devnet_probe::report`). The checks are in
 //! `devnet_probe`: `discover`, `connect`, `status` and `fetch-epoch`; `all` runs the
 //! four in that order. `answers` (`devnet_probe::answers`) runs on its own: it asks a node that runs for
-//! its custody columns, as a peer would, and judges the answers against the store of that node. A `setup` check runs first: the config parses, and the genesis (from the
-//! genesis state and every `--api`) is one, and for the checks that dial, every `--api`'s node
-//! is one of the `--peer`s.
+//! its custody columns, as a peer would, and judges the answers against the store of that node.
+//! `find-peers` (`devnet_probe::find_peers`) runs on its own too, with its own flags and setup: it
+//! asks cl-discv5's `FindPeers`, and it is the only one that can use a public testnet. For the
+//! others, a `setup` check runs first: the config parses, and the genesis (from the genesis state
+//! and every `--api`) is one, and for the checks that dial, every `--api`'s node is one of the
+//! `--peer`s.
 //!
 //! Exit codes: 0 every check passed, 1 a check failed, 2 usage (an `--api` node no `--peer`
 //! names included), 3 diagnostic: every check passed, but `status` held less than
-//! [`status::ACCEPTANCE_HOLD`], so it printed `DIAGNOSTIC` instead of `PASS`.
+//! [`status::ACCEPTANCE_HOLD`], so it printed `DIAGNOSTIC` instead of `PASS`. A usage error of
+//! `find-peers` is 64 ([`find_peers::EXIT_USAGE`]).
 //!
 //! A recorded deviation (a `connect` peer on mplex, which offers no yamux) is still a pass and
 //! exits 0, but the check's summary and the verdict name it:
@@ -41,10 +49,12 @@ use consensus_types::primitives::U256;
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use devnet_probe::answers::{self, AnswersPlan};
 use devnet_probe::api::{ProbeApi, DEFAULT_API_TIMEOUT};
+use devnet_probe::cli::{seconds, unknown_argument};
 use devnet_probe::connect::{self, ConnectPlan};
 use devnet_probe::devnet::{is_devnet_ip, parse_peer, read_config, read_genesis, Devnet, Preset};
 use devnet_probe::discover::{self, DiscoverPlan};
 use devnet_probe::fetch::{self, FetchPlan};
+use devnet_probe::find_peers;
 use devnet_probe::ours::{Clock, DEFAULT_REFRESH_INTERVAL};
 use devnet_probe::report::{verdict, Check, Outcome};
 use devnet_probe::status::{self, StatusPlan};
@@ -71,11 +81,15 @@ usage: devnet-probe <discover|connect|status|fetch-epoch|all>
        devnet-probe answers (--network-dir DIR | --config PATH [--genesis PATH])
                     --node MULTIADDR --columns-dir DIR --node-id 0x<64 hex>
                     [--behind-slots N]
+       devnet-probe find-peers (--bootnode ENR | --api URL)... [--network NAME]
+                    [--network-mode local|public] [--listen IP:PORT] [--discv5-socket PATH]
+                    ([--attnets CSV] [--columns CSV] [--min-peers N] |
+                     --each-column CSV [--min-per-column N]) [--target N] [--deadline SECS]
        devnet-probe --help";
 const HELP: &str = "\
 Check our probe against the reference CLs of a local devnet. Every address must be local
 (loopback, private, link-local, CGNAT, IPv6 unique-local): the probe talks to a local devnet
-only.
+only, but for find-peers --network-mode public.
 
   discover      our discv5 (local mode: it queries local addresses only), seeded with
                 --bootnode, must find every reference CL's record (--enr, and the ENR of
@@ -92,6 +106,8 @@ only.
                 --node-id, as a peer would, by range from its Status's earliest_available_slot
                 to --behind-slots before the clock, and by root: every answer must be what its
                 store (--columns-dir, opened read-only) holds
+  find-peers    ask cl-discv5's FindPeers for attestation subnets and custody columns: every
+                candidate's record must serve one of them, ranked by how many it serves
 
   --network-dir DIR      the devnet's genesis data: DIR/config.yaml and DIR/genesis.ssz
   --config PATH          the devnet's config.yaml (PRESET_BASE picks the preset)
@@ -119,11 +135,30 @@ only.
   --node-id 0x<64 hex>   answers: the node ID, whose custody columns it serves
   --behind-slots N       answers: the range ends N slots before the clock (default 2 epochs)
 
-Every -secs flag takes 1 to 86400.
+The flags of find-peers (it takes no other):
+  --bootnode ENR         a record our discv5 starts from; repeatable
+  --api URL              a beacon API, http:// to a loopback host; repeatable. Its node is a
+                         bootnode too, and the first gives the network (spec and genesis)
+  --network NAME         a pinned network (mainnet, hoodi, holesky, sepolia) instead; without
+                         it and --api, the bootnodes' records give the fork digest
+  --network-mode MODE    local (default: local addresses only) or public (a public testnet)
+  --listen IP:PORT       our discv5 UDP address (default 0.0.0.0:0, a free port)
+  --discv5-socket PATH   ask the cl-discv5 that runs there instead of our own; needs --api or
+                         --network, and an ACL that lets our user call FindPeers
+  --attnets CSV          the wanted attestation subnets, 0 to 63
+  --columns CSV          the wanted custody columns, 0 to 127
+  --min-peers N          the distinct matching candidates needed (default 1; 0 for none)
+  --each-column CSV      one query for each of these columns
+  --min-per-column N     the distinct matching candidates each needs (default 3)
+  --target N             the most candidates of one answer, 1 to 16 (default 16)
+  --deadline SECS        how long all queries together may take (default 60)
+
+Every -secs flag and --deadline takes 1 to 86400.
 
 Exit codes: 0 every check passed (an acceptance pass), 1 a check failed, 2 usage (including an
 --api node no --peer names), 3 diagnostic: every check passed but one ran outside the
-acceptance rules (a hold under 600 s), so it prints DIAGNOSTIC, never PASS.
+acceptance rules (a hold under 600 s), so it prints DIAGNOSTIC, never PASS. A usage error of
+find-peers is 64.
 
 A recorded deviation (connect mplex) is still a pass, with exit 0, but the verdict names every
 recorded deviation, as each check's summary does:
@@ -261,34 +296,6 @@ fn parse_node_id(text: &str) -> Result<U256, String> {
     Ok(U256::from_be_bytes(bytes))
 }
 
-/// The error for an argument the probe does not take: only a flag's key is named, never a
-/// value, which may be a URL with a key in it.
-fn unknown_argument(arg: &str) -> String {
-    let key = arg.split_once('=').map_or(arg, |(key, _)| key);
-    let flag_like = key.len() <= 32
-        && key.strip_prefix("--").is_some_and(|name| {
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    if flag_like {
-        format!("unknown argument {key} (a flag and its value are two arguments)")
-    } else {
-        "unknown argument (not shown: it may hold a URL)".into()
-    }
-}
-
-/// The longest duration a flag takes: one day.
-const MAX_SECONDS: u64 = 86_400;
-
-fn seconds(flag: &str, value: &str) -> Result<Duration, String> {
-    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    match digits.then(|| value.parse::<u64>().ok()).flatten() {
-        None => Err(format!("{flag}: not a number")),
-        Some(0) => Err(format!("{flag} must be at least 1")),
-        Some(s) if s > MAX_SECONDS => Err(format!("{flag} must be at most {MAX_SECONDS}")),
-        Some(s) => Ok(Duration::from_secs(s)),
-    }
-}
-
 /// A record given on the command line: `enr:` text with a secp256k1 key and an `eth2` field.
 fn parse_enr(flag: &str, text: &str) -> Result<Enr, String> {
     let enr: Enr = text
@@ -317,14 +324,19 @@ fn parse_bootnode(text: &str) -> Result<Enr, String> {
     Ok(enr)
 }
 
+fn asks_help(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--help" || a == "-h")
+}
+
 fn parse(argv: &[String]) -> Result<Parsed, String> {
-    if argv.iter().any(|a| a == "--help" || a == "-h") {
+    if asks_help(argv) {
         return Ok(Parsed::Help);
     }
     let command = match argv.first() {
         None => return Err("no command".into()),
         Some(c) => Command::parse(c).ok_or_else(|| {
-            "unknown command (want discover, connect, status, fetch-epoch, all or answers)"
+            "unknown command (want discover, connect, status, fetch-epoch, all, answers or \
+             find-peers)"
                 .to_owned()
         })?,
     };
@@ -633,6 +645,9 @@ async fn checks<E: EthSpec>(args: &Args, devnet: &Devnet, out: &mut dyn Write) -
 
 /// The whole run for `argv`; returns the exit code.
 fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    if argv.first().is_some_and(|c| c == find_peers::NAME) && !asks_help(argv) {
+        return run_find_peers(&argv[1..], out, err);
+    }
     let args = match parse(argv) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
@@ -644,15 +659,8 @@ fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let _ = writeln!(err, "devnet-probe: tokio runtime: {e}");
-            return EXIT_FAILED;
-        }
+    let Some(runtime) = runtime(err) else {
+        return EXIT_FAILED;
     };
     let ran = runtime.block_on(async {
         let (mut setup, devnet) = setup(&args).await;
@@ -692,13 +700,45 @@ fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let (outcome, line) = verdict(&all);
+    conclude(&all, out)
+}
+
+/// Writes the verdict over `checks`; returns the exit code.
+fn conclude(checks: &[Check], out: &mut dyn Write) -> u8 {
+    let (outcome, line) = verdict(checks);
     let _ = writeln!(out, "{line}");
     match outcome {
         Outcome::Pass => 0,
         Outcome::Fail => EXIT_FAILED,
         Outcome::Diagnostic => EXIT_DIAGNOSTIC,
     }
+}
+
+fn runtime(err: &mut dyn Write) -> Option<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .inspect_err(|e| drop(writeln!(err, "devnet-probe: tokio runtime: {e}")))
+        .ok()
+}
+
+/// `find-peers` with the arguments after it; returns the exit code.
+fn run_find_peers(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let args = match find_peers::parse(argv) {
+        Ok(args) => args,
+        Err(e) => {
+            let _ = writeln!(err, "devnet-probe: {e}\n{USAGE}");
+            return find_peers::EXIT_USAGE;
+        }
+    };
+    let Some(runtime) = runtime(err) else {
+        return EXIT_FAILED;
+    };
+    let checks = runtime.block_on(find_peers::run(&args));
+    for line in checks.iter().flat_map(Check::render) {
+        let _ = writeln!(out, "{line}");
+    }
+    conclude(&checks, out)
 }
 
 /// The libp2p peer ID of every `--api`'s node (`/eth/v1/node/identity`), by `--api` index; a

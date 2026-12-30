@@ -2136,6 +2136,7 @@ dependencies = [
  "consensus-types",
  "devnet-probe",
  "ethereum_ssz",
+ "ethswarm-proto",
  "futures",
  "hex",
  "ipc",

@@ -1091,6 +1091,57 @@ target/release/devnet-probe answers --network-dir "$net" --node /ip4/127.0.0.1/t
 - Every answer must be what the store holds, by range and by root, from the `earliest_available_slot` of the
   Status on. A column that the node does not custody must get `3: ResourceUnavailable`.
 
+### FindPeers check
+
+`devnet-probe find-peers` (`crates/tools/devnet-probe/src/find_peers.rs`, issue 1631) asks the `FindPeers`
+of cl-discv5 for attestation subnets or custody columns, and judges every answer against the records in
+it. It runs its own cl-discv5 server in the process, or asks the one at `--discv5-socket`. `all` does not
+run it. It prints one line per candidate (node ID, ENR `attnets` and `cgc`, what matched, the overlap),
+then:
+
+- `predicate`: every candidate serves at least one wanted subnet or column.
+- `ranking`: the overlap never increases from one candidate to the next.
+- `minimum`: at least `--min-peers` (default 1) or `--min-per-column` (default 3) distinct candidates
+  match within `--deadline` (default 60 s). All queries share the deadline.
+
+It exits 0 on a pass, 1 on a failure and 64 on a usage error.
+
+`find-peers.yaml` starts four CL/EL pairs, each with other `attnets` and another `cgc` in its record (the
+table is in the file). A CL can take some epochs to advertise the `cgc` of its validators, so read the
+records first:
+
+```bash
+enclave=ethswarm-find-peers; logs=target/kurtosis/$enclave; mkdir -p "$logs"
+kurtosis run --enclave "$enclave" \
+  github.com/ethpandaops/ethereum-package@3416a0252e5bc25a0d31d24fea9c46707447eb08 \
+  --args-file testing/kurtosis/find-peers.yaml
+for svc in cl-1-lighthouse-geth cl-2-lighthouse-geth cl-3-lodestar-geth cl-4-lodestar-geth; do
+  curl -s "$(kurtosis port print "$enclave" "$svc" http)/eth/v1/node/identity" \
+    | jq -c '.data | {enr, attnets: .metadata.attnets, cgc: .metadata.custody_group_count}'
+done | tee "$logs/records.log"
+boot=$(head -1 "$logs/records.log" | jq -r .enr)
+```
+
+The records have container addresses, so run the probe on a Linux host, or in a container on the
+enclave's network as `discover` above. The bootnode's record gives the fork digest:
+
+```bash
+probe=target/release/devnet-probe
+"$probe" find-peers --bootnode "$boot" --attnets 0,1,2,3,4,5,6,7 2>"$logs/attnets.err" \
+  | tee "$logs/attnets.log"; echo "attnets exit ${PIPESTATUS[0]}"
+"$probe" find-peers --bootnode "$boot" --columns 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 --min-peers 3 \
+  2>"$logs/columns.err" | tee "$logs/columns.log"; echo "columns exit ${PIPESTATUS[0]}"
+kurtosis enclave rm -f "$enclave"
+```
+
+On a public testnet, `--each-column` takes our sampling columns. `--network` gives the pinned config, and
+`--api` is a synced beacon node on a loopback port, whose record is the first bootnode:
+
+```bash
+"$probe" find-peers --network hoodi --network-mode public --api http://127.0.0.1:5052 \
+  --each-column "$columns" --min-per-column 3 --deadline 60 2>hoodi.err | tee hoodi.log
+```
+
 ## Changing a pin
 
 1. Pick the new tag and confirm its spec version at the source commit (Lighthouse

@@ -1,0 +1,55 @@
+# ethereum-package args for the FindPeers check (issue 1631): four CL/EL pairs, each with other
+# attestation subnets and another custody in its node record. README.md, "FindPeers check", has the
+# commands. Image pins match gloas-genesis.yaml (scripts/check-kurtosis-pins.sh).
+#
+# The record of each node (`attnets`, `cgc`):
+#   cl-1 Lighthouse, supernode:             two subnets from its node ID, cgc 128
+#   cl-2 Lighthouse, subscribe-all-subnets: all 64 subnets,               cgc 32
+#   cl-3 Lodestar:                          two subnets from its node ID, cgc 24
+#   cl-4 Lodestar:                          two subnets from its node ID, cgc 8
+# Without --supernode, `cgc` follows the validators of a node: one group for each 32 ETH, 8 at least
+# (get_validators_custody_requirement, fulu/validator.md). So validator_count sets it.
+participants:
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    vc_type: lighthouse
+    vc_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    supernode: true
+    validator_count: 64
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    cl_extra_params:
+      - --subscribe-all-subnets
+    vc_type: lighthouse
+    vc_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    validator_count: 32
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    vc_type: lodestar
+    vc_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    validator_count: 24
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    vc_type: lodestar
+    vc_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    validator_count: 8
+
+network_params:
+  preset: minimal
+  network_id: "3151908"
+  fulu_fork_epoch: 0
+  gloas_fork_epoch: 0
+  genesis_delay: 120
+  genesis_time: 0
+
+# Builds the EL and CL genesis: pinned, so a newer generator cannot move the genesis root.
+ethereum_genesis_generator_params:
+  image: ethpandaops/ethereum-genesis-generator:6.2.6@sha256:f9a6d6b3a54942d3adbf057435a230241261d1af7d963637962d1644c29408cb

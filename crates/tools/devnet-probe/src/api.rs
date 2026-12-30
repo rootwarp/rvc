@@ -1,5 +1,5 @@
 //! The reference CL's beacon API, as far as the probe reads it: the genesis, the node's identity
-//! (its peer ID and ENR), the finalized checkpoint and its header (for our Status) and each slot's
+//! (its peer ID and ENR), the network's config, the finalized checkpoint and its header (for our Status) and each slot's
 //! block root.
 //!
 //! Plain `http://` to a loopback [`ReferenceApiUrl`] (`kurtosis port print <enclave> <service>
@@ -9,11 +9,13 @@
 use consensus_types::primitives::{Root, Slot};
 use network_config::{Epoch, Genesis};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use testkit::collector::get_json_at as api_get_json;
 
 pub use testkit::collector::{
     ApiError, ReferenceApiUrl, GENESIS_PATH, IDENTITY_PATH, MAX_IDENTITY_BYTES, MAX_JSON_BYTES,
+    MAX_SPEC_BYTES, SPEC_PATH,
 };
 
 /// `GET /eth/v1/beacon/blocks/{block_id}/root`.
@@ -162,6 +164,53 @@ impl ProbeApi {
         })
     }
 
+    /// `/eth/v1/config/spec` as a `config.yaml`: the keys whose value is a string or a list of
+    /// records of strings, for [`network_config`]'s strict reader. A value of another form, or one
+    /// that the file cannot hold in quotes, is left out, so the reader names it if it needs it.
+    ///
+    /// # Errors
+    ///
+    /// The request failed.
+    pub async fn config_yaml(&self) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct Data {
+            data: BTreeMap<String, Field>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Field {
+            Scalar(String),
+            Records(Vec<BTreeMap<String, String>>),
+            Other(serde::de::IgnoredAny),
+        }
+        let path = SPEC_PATH;
+        let d: Data = api_get_json(&self.url, path, path, MAX_SPEC_BYTES, self.timeout).await?;
+        let plain = |v: &String| !v.contains('\'') && !v.contains(char::is_control);
+        let named = |k: &String| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let mut yaml = String::new();
+        for (key, field) in d.data.iter().filter(|(key, _)| named(key)) {
+            match field {
+                Field::Scalar(value) if plain(value) => yaml += &format!("{key}: '{value}'\n"),
+                Field::Records(records)
+                    if records
+                        .iter()
+                        .all(|r| !r.is_empty() && r.keys().all(named) && r.values().all(plain)) =>
+                {
+                    let empty = if records.is_empty() { " []" } else { "" };
+                    yaml += &format!("{key}:{empty}\n");
+                    for record in records {
+                        for (n, (field, value)) in record.iter().enumerate() {
+                            let dash = if n == 0 { '-' } else { ' ' };
+                            yaml += &format!("  {dash} {field}: '{value}'\n");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(yaml)
+    }
+
     /// The head state's finalized checkpoint.
     ///
     /// # Errors
@@ -294,6 +343,35 @@ mod tests {
             api.identity().await,
             Err(ApiError::Status { status: 503, .. })
         ));
+    }
+
+    /// The spec gives the config that the `config.yaml` of the network gives. What the strict reader
+    /// cannot hold is left out, and a value cannot add a line.
+    #[tokio::test]
+    async fn the_spec_is_the_networks_config() {
+        use network_config::ChainConfig;
+        let chain = FixtureChain::default();
+        let server = chain.serve().await;
+        let api = ProbeApi::new(server.url(""), T);
+        assert!(api.config_yaml().await.is_err());
+        chain.with(|s| s.spec = Some(crate::fixtures::SPEC.into()));
+        let yaml = api.config_yaml().await.unwrap();
+        let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
+        let want = testkit::export_blocks::fixtures::chain();
+        assert_eq!(
+            config.scalars().collect::<Vec<_>>(),
+            want.scalars().collect::<Vec<_>>()
+        );
+        assert_eq!(config.blob_schedule(), want.blob_schedule());
+        assert_eq!(config.fork_schedule(), want.fork_schedule());
+
+        chain.with(|s| {
+            s.spec = Some(
+                r#"{"data":{"A":"1\nB: 2","C":"it's","D":["x"],"E":[],"F: 1\nG":"3","H":4,"I":"5"}}"#
+                    .into(),
+            );
+        });
+        assert_eq!(api.config_yaml().await.unwrap(), "E: []\nI: '5'\n");
     }
 
     #[tokio::test]

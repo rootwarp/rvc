@@ -12,6 +12,8 @@ use testkit::collector::testing::{FixtureServer, Reply};
 pub struct ChainState {
     /// `/eth/v1/beacon/genesis`.
     pub genesis: Option<(Genesis, [u8; 4])>,
+    /// `/eth/v1/config/spec`: the whole answer ([`SPEC`]).
+    pub spec: Option<String>,
     /// `/eth/v1/node/identity`: the peer ID and the ENR.
     pub identity: Option<(String, String)>,
     /// `/eth/v1/beacon/states/head/finality_checkpoints`: the finalized checkpoint.
@@ -28,6 +30,13 @@ pub struct ChainState {
     /// Every request answers 503 while set.
     pub down: bool,
 }
+
+/// `/eth/v1/config/spec` of the fixture devnet ([`devnet`]), with a value that is no string.
+pub const SPEC: &str = r#"{"data":{"PRESET_BASE":"minimal","CONFIG_NAME":"fixture-devnet",
+"GENESIS_FORK_VERSION":"0x00000001","ELECTRA_FORK_EPOCH":"0","FULU_FORK_VERSION":"0x60000001",
+"FULU_FORK_EPOCH":"0","GLOAS_FORK_VERSION":"0x70000001","GLOAS_FORK_EPOCH":"2",
+"SLOT_DURATION_MS":"6000","MAX_PAYLOAD_SIZE":"10485760","MAX_BLOBS_PER_BLOCK_ELECTRA":"9",
+"BLOB_SCHEDULE":[{"EPOCH":"1","MAX_BLOBS_PER_BLOCK":"12"}],"NOT_A_STRING":[1]}}"#;
 
 /// The state behind a running fixture API, for the test to change.
 #[derive(Debug, Clone, Default)]
@@ -72,6 +81,7 @@ impl FixtureChain {
                     hex0x(&version)
                 )
             }),
+            "/eth/v1/config/spec" => s.spec,
             "/eth/v1/node/identity" => s.identity.map(|(peer_id, enr)| {
                 format!(
                     r#"{{"data":{{"peer_id":"{peer_id}","enr":"{enr}","p2p_addresses":[],"discovery_addresses":[],"metadata":{{"seq_number":"1","attnets":"0x0000000000000000","syncnets":"0x00"}}}}}}"#

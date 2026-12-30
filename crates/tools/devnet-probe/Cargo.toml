@@ -30,6 +30,10 @@ cl-chain = { workspace = true }
 # answers: the column store of the node, opened read-only.
 cl-chain-columns = { workspace = true }
 ipc = { workspace = true }
+# find-peers: the FindPeers client, and the socket in a temp directory for our own cl-discv5 server.
+ethswarm-proto = { workspace = true }
+tonic = { workspace = true }
+tempfile = { workspace = true }
 ethereum_ssz = { workspace = true }
 # The beacon API client (collector's HTTP/1.1 GET, the loopback URL rule).
 testkit = { workspace = true }
@@ -58,9 +62,6 @@ ipc = { workspace = true, features = ["testkit"] }
 cl-p2p = { workspace = true, features = ["testkit"] }
 p2p-wire = { workspace = true, features = ["testkit"] }
 testkit = { workspace = true, features = ["test-support"] }
-# tests/discovery_feed.rs: the socket of cl-discv5.
-tonic = { workspace = true }
-tempfile = { workspace = true }
 # The stalled-stderr test fills a pipe without blocking (`fcntl` O_NONBLOCK).
 # The workspace entry already enables `fs` and `process`.
 rustix = { workspace = true }

@@ -1,0 +1,237 @@
+//! `devnet-probe find-peers`, the binary, against five cl-discv5 nodes on loopback UDP with other
+//! `attnets` and custody each: `FindPeers` returns only the nodes that serve what is wanted,
+//! ranked by overlap, and the exit code says so.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use cl_discv5::enr::{
+    build_local_enr, set_attnets, set_cgc, CombinedKey, Enr, LocalAddr, DEFAULT_QUIC_PORT,
+};
+use cl_discv5::server::{DiscoveryServer, PeerFeed};
+use cl_discv5::service::{Discovery, DiscoveryConfig, Events, NetworkMode, ServiceError};
+use consensus_types::das;
+use consensus_types::primitives::U256;
+use devnet_probe::fixtures::{devnet, now_ms, on_free_udp_port, FixtureChain, SPEC};
+use p2p_wire::enr::ForkFields;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+
+/// A running node with these `attnets`; without a `cgc`, its record has no such field.
+async fn node(attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
+    let fork: ForkFields = devnet().fork_fields(now_ms()).unwrap();
+    on_free_udp_port(|port| async move {
+        let key = CombinedKey::generate_secp256k1();
+        let addr = LocalAddr {
+            ip: Ipv4Addr::LOCALHOST,
+            tcp_port: port,
+            udp_port: port,
+            quic_port: DEFAULT_QUIC_PORT,
+        };
+        let mut enr = build_local_enr(&key, &fork, 4, &addr).unwrap();
+        set_attnets(&mut enr, &key, attnets).unwrap();
+        match cgc {
+            Some(cgc) => drop(set_cgc(&mut enr, &key, cgc).unwrap()),
+            None => {
+                let none = std::iter::empty::<(&str, &[u8])>();
+                enr.remove_insert(std::iter::once("cgc"), none, &key)
+                    .unwrap();
+            }
+        }
+        let mut config = DiscoveryConfig::new(Ipv4Addr::LOCALHOST.into(), NetworkMode::Local);
+        config.udp_port = port;
+        let mut node = Discovery::new(enr, key, &config).unwrap();
+        let events = node.start().await?;
+        Ok::<_, ServiceError>((node, events))
+    })
+    .await
+}
+
+struct Net {
+    /// The node that knows all others: its record is the bootnode.
+    boot: Enr,
+    /// Every record: `cgc` 4, 8, 128, none (4) and empty (0).
+    records: Vec<Enr>,
+    _nodes: Vec<(Discovery, Events)>,
+}
+
+async fn net() -> Net {
+    let mut nodes = Vec::new();
+    for (attnets, cgc) in [
+        (0b0111, Some(4)),
+        (0b0011, Some(8)),
+        (0b0001, Some(128)),
+        (0b1000, None),
+        (0, Some(0)),
+    ] {
+        nodes.push(node(attnets, cgc).await);
+    }
+    let records: Vec<Enr> = nodes.iter().map(|(node, _)| node.local_enr()).collect();
+    for enr in &records[..4] {
+        // The last node, which serves nothing, is the bootnode.
+        nodes[4].0.add_enr(enr.clone()).unwrap();
+    }
+    Net {
+        boot: records[4].clone(),
+        records,
+        _nodes: nodes,
+    }
+}
+
+fn id(enr: &Enr) -> String {
+    devnet_probe::api::hex0x(&enr.node_id().raw())
+}
+
+/// Runs the binary; its exit code, its stdout and the node IDs of the candidates, in order.
+async fn probe(args: &[&str]) -> (Option<i32>, String, Vec<String>) {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_devnet-probe"));
+    let out = command.arg("find-peers").args(args).output().await.unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let candidate = |line: &str| {
+        let (_, rest) = line.split_once(": candidate ")?;
+        let (_, node) = rest.split_once("node ")?;
+        Some(node.split(',').next()?.to_owned())
+    };
+    let ids = text.lines().filter_map(candidate).collect();
+    (out.status.code(), text, ids)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attnets_give_only_matching_peers_by_overlap() {
+    let net = net().await;
+    let boot = net.boot.to_base64();
+    let query = [
+        "--bootnode",
+        &boot,
+        "--listen",
+        "127.0.0.1:0",
+        "--attnets",
+        "0,1,2",
+    ];
+    let (code, out, ids) = probe(&[&query[..], &["--min-peers", "3"]].concat()).await;
+    assert_eq!(code, Some(0), "{out}");
+    let last = &ids[ids.len() - 3..];
+    let want: Vec<String> = net.records[..3].iter().map(id).collect();
+    assert_eq!(last, want, "{out}");
+    assert!(
+        out.contains("predicate: 3 candidates, 0 non-matching"),
+        "{out}"
+    );
+    assert!(
+        out.contains("ranking: overlaps [3, 2, 1] never increase"),
+        "{out}"
+    );
+    assert!(out.ends_with("verdict: PASS (2/2 checks)\n"), "{out}");
+
+    // One more than there are: the predicate and the ranking hold, and the run fails.
+    let more = [&query[..], &["--min-peers", "4", "--deadline", "3"]].concat();
+    let (code, out, _) = probe(&more).await;
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("FAIL attnets 0,1,2 columns -: minimum: 3 distinct"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("FAIL attnets 0,1,2 columns -: predicate"),
+        "{out}"
+    );
+}
+
+/// The wanted columns are the four of the node without a `cgc`; the overlaps of the others follow
+/// from their node IDs. The node with an empty `cgc` serves none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn columns_give_only_matching_peers_by_overlap() {
+    let net = net().await;
+    let custody = |n: usize, cgc| {
+        let node = U256::from_be_bytes(net.records[n].node_id().raw());
+        das::custody_columns(node, cgc).unwrap()
+    };
+    let wanted = custody(3, 4);
+    let mut want: Vec<(usize, String)> = [(0, 4), (1, 8), (2, 128), (3, 4)]
+        .into_iter()
+        .map(|(n, cgc)| {
+            let mine = custody(n, cgc);
+            let overlap = wanted.iter().filter(|c| mine.contains(c)).count();
+            (overlap, id(&net.records[n]))
+        })
+        .filter(|(overlap, _)| *overlap > 0)
+        .collect();
+    want.sort_by_key(|(overlap, node)| (std::cmp::Reverse(*overlap), node.clone()));
+    assert!(want.len() >= 2, "the supernode and the node itself");
+    let csv = wanted
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let min = want.len().to_string();
+    let boot = net.boot.to_base64();
+    let common = [
+        "--bootnode",
+        &boot,
+        "--listen",
+        "127.0.0.1:0",
+        "--deadline",
+        "20",
+    ];
+    let query = ["--columns", &csv, "--min-peers", &min];
+    let (code, out, ids) = probe(&[&common[..], &query[..]].concat()).await;
+    assert_eq!(code, Some(0), "{out}");
+    let want: Vec<String> = want.into_iter().map(|(_, node)| node).collect();
+    assert_eq!(ids[ids.len() - want.len()..], want, "{out}");
+    assert!(out.contains("cgc 4 (no field)"), "{out}");
+    assert!(!ids.contains(&id(&net.boot)), "{out}");
+
+    // Each column has two peers at least: the supernode and the node without a cgc.
+    let each = ["--each-column", &csv, "--min-per-column", "2"];
+    let (code, out, _) = probe(&[&common[..], &each[..]].concat()).await;
+    assert_eq!(code, Some(0), "{out}");
+    let met = |l: &&str| l.contains("PASS") && l.contains("minimum: ");
+    assert_eq!(out.lines().filter(met).count(), 4, "{out}");
+}
+
+/// `--discv5-socket`: a cl-discv5 server that runs, on the network of `--api`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_cl_discv5_is_asked_over_its_socket() {
+    let net = net().await;
+    let (own, _events) = node(0, Some(4)).await;
+    own.add_enr(net.boot.clone()).unwrap();
+    let link = ipc::Link::network(Arc::clone(devnet().network()), 1).unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let slots = Arc::new(|| u64::try_from(now_ms() / 1000).unwrap());
+    let server = DiscoveryServer::new(link, Arc::new(own), PeerFeed::default(), stopped, slots);
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cl-discv5.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let routes = tonic::service::Routes::new(server.into_service());
+    tokio::spawn(ipc::stub::serve_uds(
+        listener,
+        routes,
+        std::future::pending(),
+    ));
+    let chain = FixtureChain::default();
+    chain.with(|s| {
+        s.genesis = Some((devnet().genesis(), [0, 0, 0, 1]));
+        s.spec = Some(SPEC.into());
+    });
+    let api = format!("http://{}", chain.serve().await.addr);
+    let socket = socket.to_str().unwrap();
+    let (code, out, ids) = probe(&[
+        "--discv5-socket",
+        socket,
+        "--api",
+        &api,
+        "--attnets",
+        "1,2",
+        "--min-peers",
+        "2",
+    ])
+    .await;
+    assert_eq!(code, Some(0), "{out}");
+    let want: Vec<String> = net.records[..2].iter().map(id).collect();
+    assert_eq!(ids[ids.len() - 2..], want, "{out}");
+}
+
+#[tokio::test]
+async fn a_usage_error_exits_64() {
+    let (code, out, _) = probe(&["--attnets", "0"]).await;
+    assert_eq!((code, out.as_str()), (Some(64), ""));
+}
