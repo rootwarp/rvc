@@ -10,9 +10,19 @@
 //! goes out (sent on a dial, or answered) is read fresh from cl-chain
 //! ([`StatusSource::fresh`]), so its `earliest_available_slot` is what the column store serves
 //! from at that moment, never a cached value the store has since passed (a first stored
-//! column, a finality prune or a detected gap raises it). A fresh read that fails or passes its
-//! deadline gives no Status: the peer's request is answered `2: ServerError` and nothing is
-//! sent, rather than the cached value, which may be below what the store serves from.
+//! column, a finality prune or a detected gap raises it).
+//!
+//! When a fresh read fails or passes its deadline (cl-chain is down), the last good Status goes
+//! out with `earliest_available_slot = head_slot + 1`: it claims no slot up to its head, as
+//! cl-chain's own Status does when its column store gives no slot, because the cached value may be
+//! below what the store serves from by now. A peer that gets `2: ServerError` for each Status
+//! scores us down and disconnects, so an outage within the AC8 grace would cost us our peers.
+//! The cached Status itself keeps its `earliest_available_slot`. Before the first good Status
+//! there is nothing to fall back to: the request is answered `2: ServerError` and nothing is sent.
+//!
+//! The fallback is only for a Status that goes out. The floor of a range answer
+//! ([`StatusSource::fresh_or_none`]) stays the last good one, so finalized ranges are still served
+//! from cl-store during the outage.
 
 use super::inbound::{
     status_from_chain, ChainStatusError, SharedStatus, StatusLookup, StatusSource,
@@ -111,7 +121,8 @@ impl ChainStatus {
 }
 
 /// The swarm's Status from cl-chain (see the module docs): the last good one for judging, a
-/// fresh read for every Status that goes out.
+/// fresh read for every Status that goes out, and the last good one with no slot claimed up to its
+/// head when that read fails.
 #[derive(Clone, Debug)]
 pub struct ChainStatusSource {
     client: ChainStatus,
@@ -138,6 +149,13 @@ impl ChainStatusSource {
     #[must_use]
     pub fn keep_current(&self, every: Duration) -> tokio::task::JoinHandle<()> {
         self.client.clone().keep_current(self.cached(), every)
+    }
+
+    /// One read of cl-chain's Status, kept as the last good one.
+    async fn read(self) -> Result<StatusV2, StatusCallError> {
+        let status = self.client.status().await?;
+        self.cached.set(status.clone());
+        Ok(status)
     }
 
     /// [`Self::keep_current`], and [`crate::chain_link::Health`] follows each call.
@@ -177,18 +195,37 @@ impl StatusSource for ChainStatusSource {
     }
 
     fn fresh(&self) -> Option<StatusLookup> {
-        let (client, cached) = (self.client.clone(), self.cached());
+        let source = self.clone();
         Some(Box::pin(async move {
-            match client.status().await {
-                Ok(status) => {
-                    cached.set(status.clone());
-                    Some(status)
-                }
+            let cached = source.cached();
+            match source.read().await {
+                Ok(status) => Some(status),
                 Err(e) => {
-                    tracing::warn!(error = %e, "no fresh Status of ours: none goes out");
-                    None
+                    let Some(mut last) = cached.status() else {
+                        tracing::warn!(error = %e, "no Status of ours yet: none goes out");
+                        return None;
+                    };
+                    last.earliest_available_slot = last.head_slot.saturating_add(1);
+                    tracing::warn!(
+                        error = %e,
+                        head_slot = last.head_slot,
+                        earliest_available_slot = last.earliest_available_slot,
+                        "no fresh Status of ours: the last good one goes out, claiming no slot up to its head"
+                    );
+                    Some(last)
                 }
             }
+        }))
+    }
+
+    fn fresh_or_none(&self) -> Option<StatusLookup> {
+        let source = self.clone();
+        Some(Box::pin(async move {
+            source
+                .read()
+                .await
+                .inspect_err(|e| tracing::warn!(error = %e, "no fresh floor of ours: keeping the last good one"))
+                .ok()
         }))
     }
 }
@@ -196,6 +233,8 @@ impl StatusSource for ChainStatusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain_link::{CachedWhileDown, Health};
+    use crate::rpc::inbound::status_now;
     use cl_chain::reqresp::{
         ChainStatus as Served, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock,
         StatusLookup,
@@ -392,30 +431,100 @@ mod tests {
         assert_eq!(client.status().await, Err(StatusCallError::Deadline));
     }
 
-    /// The service's Status source: the last good Status for judging, a fresh `GetStatus` for
-    /// each Status that goes out, and no Status at all when that read fails, never the cached
-    /// one (which may be below what the store serves from by now).
+    /// A source over cl-chain's scripted `answers`, each call within 100 ms.
+    async fn source(
+        answers: Vec<Option<Result<pb::GetStatusResponse, tonic::Status>>>,
+    ) -> (
+        ChainStatusSource,
+        tempfile::TempDir,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (channel, dir, stop) = chain_steps(answers).await;
+        let client = ChainStatus::new(channel).with_deadline(Duration::from_millis(100));
+        (ChainStatusSource::new(client), dir, stop)
+    }
+
+    fn unavailable() -> Option<Result<pb::GetStatusResponse, tonic::Status>> {
+        Some(Err(tonic::Status::unavailable("outage")))
+    }
+
+    async fn fresh(source: &dyn StatusSource) -> Option<StatusV2> {
+        source.fresh().expect("reads fresh").await
+    }
+
+    /// Before cl-chain ever gave a Status, a failed read gives none: nothing is made up.
     #[tokio::test]
-    async fn the_source_reads_fresh_and_refuses_on_a_failed_read() {
-        let (channel, _dir, _stop) = chain_steps(vec![
-            Some(Ok(response(64))),
-            Some(Err(tonic::Status::unavailable("store"))),
-            None,
-            Some(Ok(response(72))),
-        ])
-        .await;
-        let source = ChainStatusSource::new(
-            ChainStatus::new(channel).with_deadline(Duration::from_millis(100)),
-        );
-        assert_eq!(source.status(), None);
-        let fresh = |s: &ChainStatusSource| s.fresh().expect("reads fresh");
-        assert_eq!(fresh(&source).await.map(|s| s.head_slot), Some(64));
-        assert_eq!(source.status().map(|s| s.head_slot), Some(64), "kept");
+    async fn a_failed_read_before_any_good_one_gives_no_status() {
+        let (source, _dir, _stop) = source(vec![unavailable(), None, Some(Ok(response(64)))]).await;
         assert_eq!(fresh(&source).await, None, "a refused read");
         assert_eq!(fresh(&source).await, None, "a stalled read");
-        assert_eq!(source.status().map(|s| s.head_slot), Some(64));
-        assert_eq!(fresh(&source).await.map(|s| s.head_slot), Some(72));
-        assert!(Arc::ptr_eq(&source.cached(), &source.cached()));
+        assert_eq!(source.status(), None);
+        assert_eq!(
+            fresh(&source).await,
+            Some(status_from_chain(&response(64)).unwrap())
+        );
+    }
+
+    /// While cl-chain is down, the last good Status goes out and claims no slot up to its head,
+    /// whether its own floor is below that or past it. The cached one keeps its floor, and the
+    /// first good read is cl-chain's Status again.
+    #[tokio::test]
+    async fn a_failed_read_after_a_good_one_claims_no_slot_up_to_the_head() {
+        for earliest_available_slot in [10, 100] {
+            let first = pb::GetStatusResponse {
+                earliest_available_slot,
+                ..response(64)
+            };
+            let (source, _dir, _stop) = source(vec![
+                Some(Ok(first.clone())),
+                unavailable(),
+                None,
+                Some(Ok(response(72))),
+            ])
+            .await;
+            let good = status_from_chain(&first).unwrap();
+            assert_eq!(fresh(&source).await.as_ref(), Some(&good));
+            let fallback = StatusV2 {
+                earliest_available_slot: 65,
+                ..good.clone()
+            };
+            for read in ["refused", "stalled"] {
+                assert_eq!(fresh(&source).await.as_ref(), Some(&fallback), "{read}");
+                assert_eq!(source.status().as_ref(), Some(&good), "{read}: kept");
+            }
+            let recovered = status_from_chain(&response(72)).unwrap();
+            assert_eq!(recovered.earliest_available_slot, 100);
+            assert_eq!(fresh(&source).await.as_ref(), Some(&recovered));
+            assert_eq!(source.status(), Some(recovered));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fallback_does_not_overflow_at_the_last_slot() {
+        let (source, _dir, _stop) = source(vec![Some(Ok(response(u64::MAX))), unavailable()]).await;
+        assert!(fresh(&source).await.is_some());
+        let fallback = fresh(&source).await.unwrap();
+        assert_eq!(fallback.head_slot, u64::MAX);
+        assert_eq!(fallback.earliest_available_slot, u64::MAX);
+    }
+
+    /// AC8: during the outage the Status that goes out claims no slot up to the head, but the floor
+    /// of a range answer stays the last good one, so cl-store still serves finalized ranges. Both
+    /// hold through the service's wrapper.
+    #[tokio::test]
+    async fn the_floor_of_a_range_answer_stays_the_last_good_one_in_an_outage() {
+        let first = pb::GetStatusResponse {
+            earliest_available_slot: 10,
+            ..response(64)
+        };
+        let (source, _dir, _stop) = source(vec![Some(Ok(first)), unavailable()]).await;
+        let health = Arc::new(Health::new(Duration::from_secs(12), 32));
+        let service = CachedWhileDown::new(Arc::new(source.clone()), health);
+        let floor = |status: Option<StatusV2>| status.map(|s| s.earliest_available_slot);
+        assert_eq!(floor(status_now(&service).await), Some(10), "a good read");
+        assert_eq!(floor(status_now(&service).await), Some(10), "a failed read");
+        assert_eq!(floor(status_now(&source).await), Some(10), "a failed read");
+        assert_eq!(floor(fresh(&service).await), Some(65), "goes out");
     }
 
     /// `GetStatus`'s `earliest_available_slot`, as [`ChainStatus`] reads it, is the column

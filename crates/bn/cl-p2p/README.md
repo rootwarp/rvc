@@ -220,12 +220,15 @@ unless `serve_envelopes = false` (see
     which lets only the caller `cl-p2p` call those three; the swarm's `ChainColumns` and
     `rpc::chain_status::ChainStatusSource` connect to it through `ipc::uds`'s peer-checked
     connector. Our Status is read from `GetStatus` afresh for every Status we send or answer
-    (`StatusSource::fresh`), so its `earliest_available_slot` never lags the store; a read that
-    fails or passes its 2 s deadline sends no Status and answers `2: ServerError`, never the
-    cached one. The cached Status (refreshed every 12 s, each call within the same deadline)
-    is what a peer's Status is judged against. Every table built for serving comes from
-    `rpc::network_context_table` and carries the network's caps
-    (`NetworkCaps::from_config`): without them every column answer would be
+    (`StatusSource::fresh`), so its `earliest_available_slot` never lags the store. When a read
+    fails or passes its 2 s deadline, the cached Status goes out with
+    `earliest_available_slot = head_slot + 1`: it claims no slot up to its head, and peers do not
+    drop us for `2: ServerError` answers during a cl-chain outage. Before the first good Status,
+    nothing is sent and the answer is `2: ServerError`. The floor of an envelope range stays the
+    cached one, so cl-store still serves finalized ranges. The cached Status (refreshed every
+    12 s, each call within the same deadline) is what a peer's Status is judged against.
+    Every table built for serving comes from `rpc::network_context_table` and carries the
+    network's caps (`NetworkCaps::from_config`): without them every column answer would be
     `2: ServerError`.
 - **Streamed answers** (`rpc::responder`, #234): a `Responder` given with
   `Control::with_blocks_responder` serves `BeaconBlocksByRange`; without one cl-p2p does not

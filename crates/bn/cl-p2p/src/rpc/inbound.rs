@@ -23,14 +23,15 @@
 //!   request gets its outbound slot (see [Status](#status)). The answer is `2: ServerError`
 //!   (Status does not specify `3`) when there is no Status of ours:
 //!   - none known yet, from a source that reads none fresh;
-//!   - the fresh read failed or passed its deadline: cl-chain is down or refused it, has no
-//!     reference sample yet (`UNAVAILABLE` before its first), or its column store cannot say
-//!     what it serves from;
+//!   - the fresh read gave none: the service's source does so when cl-chain is down or refuses
+//!     the read before it ever gave a good Status (`UNAVAILABLE` before its first sample). After a
+//!     good one, that Status goes out instead, claiming no slot up to its head
+//!     ([`super::chain_status`]);
 //!   - the read would end past the requester's first-byte deadline less
 //!     [`STATUS_ANSWER_SLACK`] (it is cut there), or its token is due past it (refused on
 //!     arrival, unread, its token given back);
-//!   - cl-chain's answer breaks the contract: a field of the wrong length, or no finalized
-//!     checkpoint ([`status_from_chain`]).
+//!   - cl-chain's first answers break the contract: a field of the wrong length, or no finalized
+//!     checkpoint ([`status_from_chain`]). A later one that does is a failed read, as above.
 //!
 //!   The peer's Status is then judged ([`relevance`], against the last known Status), and
 //!   [`ControlEvent::StatusAnswered`] follows once our Status was written to its stream.
@@ -509,12 +510,20 @@ pub trait StatusSource: Send + Sync + 'static {
 
     /// A fresh read of our Status for one Status that goes out (sent on a dial, or answered),
     /// if this source reads one: its `earliest_available_slot` is then what the column store
-    /// serves from at that moment, never a cached value the store has since passed. The read
-    /// bounds its own time; `None` from it means no Status: the request is answered
-    /// `2: ServerError` and nothing is sent. Without one (the default), [`Self::status`] goes
-    /// out at once.
+    /// serves from at that moment, never a cached value the store has since passed. When the read
+    /// fails, the source may give its last known Status with an `earliest_available_slot` past its
+    /// head, which claims no slot up to it. The read bounds its own time; `None` from it means no
+    /// Status: the request is answered `2: ServerError` and nothing is sent. Without one (the
+    /// default), [`Self::status`] goes out at once.
     fn fresh(&self) -> Option<StatusLookup> {
         None
+    }
+
+    /// [`Self::fresh`], but `None` from the read whenever it failed: what a range answer reads, so
+    /// that the stand-in of a failed read is never the floor of a range answer. A source whose
+    /// [`Self::fresh`] gives a stand-in overrides this.
+    fn fresh_or_none(&self) -> Option<StatusLookup> {
+        self.fresh()
     }
 }
 
@@ -525,7 +534,7 @@ pub trait StatusSource: Send + Sync + 'static {
 ///
 /// [`ChainStatus::keep_current`]: super::chain_status::ChainStatus::keep_current
 pub(crate) async fn status_now(source: &dyn StatusSource) -> Option<StatusV2> {
-    if let Some(read) = source.fresh() {
+    if let Some(read) = source.fresh_or_none() {
         if let Some(status) = read.await {
             return Some(status);
         }

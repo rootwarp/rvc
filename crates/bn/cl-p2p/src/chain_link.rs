@@ -131,7 +131,8 @@ pub struct CachedWhileDown {
 }
 
 impl CachedWhileDown {
-    /// Wraps `inner`. While `health` is down, [`StatusSource::fresh`] is not used.
+    /// Wraps `inner`. While `health` is down, [`StatusSource::fresh`] and
+    /// [`StatusSource::fresh_or_none`] are not used.
     #[must_use]
     pub fn new(inner: Arc<dyn StatusSource>, health: Arc<Health>) -> Self {
         Self { inner, health }
@@ -148,6 +149,14 @@ impl StatusSource for CachedWhileDown {
             None
         } else {
             self.inner.fresh()
+        }
+    }
+
+    fn fresh_or_none(&self) -> Option<crate::rpc::inbound::StatusLookup> {
+        if self.health.is_down() {
+            None
+        } else {
+            self.inner.fresh_or_none()
         }
     }
 }
