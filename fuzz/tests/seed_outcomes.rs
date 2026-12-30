@@ -706,7 +706,12 @@ fn inbound(target: &str, name: &str) -> (String, Result<Vec<u8>, TransformError>
 #[test]
 fn gossip_seeds() {
     let caps = topic_caps();
-    let block_cap = caps.cap(GossipKind::BeaconBlock);
+    // The AC7 capture lowers the block cap of the Gloas digest only.
+    let block_cap = caps
+        .cap_at(gossip_digests()[3].0, GossipKind::BeaconBlock)
+        .unwrap();
+    assert_eq!(block_cap, 112_344);
+    assert_eq!(caps.cap(GossipKind::BeaconBlock), MAX_PAYLOAD_SIZE);
     assert_eq!(
         caps.cap(GossipKind::DataColumnSidecar { subnet_id: 0 }),
         45_380
@@ -769,6 +774,7 @@ fn gossip_seeds() {
             (u32::MAX as usize, block_cap)
         );
         assert_eq!(declared("block-over-cap"), (block_cap + 1, block_cap));
+        assert_eq!(got("block-at-cap").map(|d| d.len()), Ok(block_cap));
         for name in [
             "block-declares-over-4gib",
             "block-declares-u64-max",

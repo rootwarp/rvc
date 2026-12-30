@@ -635,3 +635,35 @@ fn a_capture_record_is_checked() {
         assert_eq!(bad.check(), Err(want));
     }
 }
+
+/// The shipped AC7 record is the Hoodi capture of #1494 at 300 % headroom: both archive digests,
+/// the slots and the bounds. The block size lowers the cap. The column size is over the bound of a
+/// 21-blob schedule, so a full column stays valid. The minimal preset has no record.
+#[test]
+fn the_shipped_capture_is_the_hoodi_archive() {
+    let shipped = caps::AC7_CAPTURE.as_ref().expect("the Hoodi capture of #1494");
+    assert_eq!(shipped.check(), Ok(()));
+    let hex = |sha: &[u8; 32]| sha.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let digests: Vec<String> = shipped.archive_sha256.iter().map(hex).collect();
+    assert_eq!(
+        digests,
+        [
+            "7be580a992fa60e9d2e9fd540840d78f65b21a0d055350fb763e634876f8761f",
+            "4ee8072d9fd6a10c27813348d4cff10213186a82ad46161a0e3d19cd0201131b",
+        ]
+    );
+    assert_eq!((shipped.slot_start, shipped.slot_end), (4_698_240, 4_699_263));
+    assert_eq!((shipped.slots(), shipped.headroom_percent), (1_024, 300));
+
+    let (block, column) = (ObjectKind::SignedBeaconBlock, ObjectKind::DataColumnSidecar);
+    let bound = |kind, max_bytes| TopicBound { kind, max_msgs_per_slot: 3, max_bytes };
+    assert_eq!(*shipped.bounds, [bound(block, 3 * 37_448), bound(column, 3 * 44_072)]);
+
+    let network = NetworkCaps::from_blob_schedule(21, &[]);
+    let spec = |kind| max_size_for::<Mainnet>(kind, ForkName::Gloas, &network).unwrap();
+    assert_eq!(shipped.size_cap(block, spec(block)), 112_344);
+    assert_eq!(shipped.size_cap(column, spec(column)), 44_072);
+
+    assert_eq!(caps::ac7_capture::<Mainnet>(), Some(shipped));
+    assert_eq!(caps::ac7_capture::<Minimal>(), None);
+}

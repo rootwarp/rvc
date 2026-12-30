@@ -108,7 +108,9 @@ fn prefilter_seeds() -> Vec<(String, Vec<u8>)> {
         })
         .collect();
     let valid = block(first);
-    let cap = topic_caps().cap(GossipKind::BeaconBlock) as u64;
+    let cap = topic_caps()
+        .cap_at(digest(3), GossipKind::BeaconBlock)
+        .expect("a Gloas topic") as u64;
     for (name, text, data) in [
         (
             "topic-unknown-name",
@@ -361,7 +363,7 @@ fn messages() -> Vec<(String, Vec<u8>)> {
         ),
         (
             "block-snappy-bomb-1mib".to_owned(),
-            gloas.clone(),
+            topic(digest(2), GossipKind::BeaconBlock),
             compress(&vec![0; BOMB_LEN]),
         ),
         (

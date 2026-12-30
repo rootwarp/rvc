@@ -492,9 +492,10 @@ to the topic's SSZ cap before anything is decompressed. The cap is that of the f
 digest names (`TopicCaps::from_config`, BPO digests included): on a Fulu digest the column
 sidecar of the largest Fulu blob limit at or before the digest (45,380 bytes at 21 blobs on
 Mainnet; a BPO entry that lowers the limit keeps the larger cap, for late sidecars), on a Gloas
-digest `compute_max_data_column_sidecar_size()` (44,072 bytes on Sepolia and Hoodi). A digest
-off the schedule, or a Gloas topic under a Fulu digest, has no cap, and its message is refused
-unread.
+digest `compute_max_data_column_sidecar_size()` (44,072 bytes on Sepolia and Hoodi). On a Gloas
+digest of the mainnet preset, `consensus_types::caps::AC7_CAPTURE` lowers the block cap to 112,344
+bytes. A digest off the schedule, or a Gloas topic under a Fulu digest, has no cap, and its message
+is refused unread.
 
 What this crate bounds in gossipsub:
 

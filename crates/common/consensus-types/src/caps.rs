@@ -580,16 +580,46 @@ impl CaptureCaps {
     }
 }
 
-/// The capture that sets the AC7 caps. `None`: the Hoodi steady-state capture (#1494) does not
-/// exist yet, so every topic has its spec-derived caps.
+/// The capture that sets the AC7 caps: the output of `archiver caps 300` on the two verified
+/// archive segments of the Hoodi steady-state capture (#1494).
 ///
-/// To set it, paste the output of `archiver caps` (#1550). Two decisions come first:
+/// The capture has 1,024 contiguous slots after finalized epoch 146852, all under the Gloas fork
+/// digest `5ad30129`: 959 blocks and 3,576 column sidecars.
 ///
-/// - The headroom factor (PRD OQ7) has no approval yet. Record the approval here.
-/// - A message over a size cap fails the gossip transform, and gossipsub counts that against the
-///   peer. A size below the spec bound therefore penalises valid messages that are larger than
-///   the capture's, for example the columns of a block with more blobs.
-pub static AC7_CAPTURE: Option<CaptureCaps> = None;
+/// The headroom factor (PRD OQ7) is 300 %, three times the observed maxima (#1550):
+///
+/// - `SignedBeaconBlock`: 37,448 bytes observed, 112,344 allowed. This is below the spec bound. A
+///   message over a size cap fails the gossip transform, and gossipsub counts that against the
+///   peer, so a valid block over 112,344 bytes is refused on gossip.
+/// - `DataColumnSidecar`: 44,072 bytes observed, the full sidecar of a 21-blob schedule. Three times
+///   that is over the spec bound, so [`CaptureCaps::size_cap`] keeps the spec bound and no valid
+///   column is refused for its size.
+///
+/// The archive holds blocks and columns only. Every other topic keeps its spec-derived caps.
+pub static AC7_CAPTURE: Option<CaptureCaps> = Some(CaptureCaps {
+    network: Cow::Borrowed("hoodi"),
+    archive_sha256: Cow::Borrowed(&[
+        // 7be580a992fa60e9d2e9fd540840d78f65b21a0d055350fb763e634876f8761f
+        [
+            123, 229, 128, 169, 146, 250, 96, 233, 210, 233, 253, 84, 8, 64, 215, 143, 101, 178,
+            26, 13, 5, 83, 80, 251, 118, 62, 99, 72, 118, 248, 118, 31,
+        ],
+        // 4ee8072d9fd6a10c27813348d4cff10213186a82ad46161a0e3d19cd0201131b
+        [
+            78, 232, 7, 45, 159, 214, 161, 12, 39, 129, 51, 72, 212, 207, 241, 2, 19, 24, 106, 130,
+            173, 70, 22, 26, 14, 61, 25, 205, 2, 1, 19, 27,
+        ],
+    ]),
+    slot_start: 4698240,
+    slot_end: 4699263,
+    headroom_percent: 300,
+    // A topic that is not in this list has no capture data. It keeps its
+    // spec-derived caps.
+    bounds: Cow::Borrowed(&[
+        TopicBound { kind: ObjectKind::SignedBeaconBlock, max_msgs_per_slot: 3, max_bytes: 112344 },
+        TopicBound { kind: ObjectKind::DataColumnSidecar, max_msgs_per_slot: 3, max_bytes: 132216 },
+    ]),
+});
 
 /// [`AC7_CAPTURE`] for the preset `E`; `None` for a preset that is not the captured one.
 pub fn ac7_capture<E: EthSpec>() -> Option<&'static CaptureCaps> {

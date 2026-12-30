@@ -757,19 +757,21 @@ mod tests {
             sepolia.check(),
             Err(CaptureCapsError::Network("sepolia".into()))
         );
-        match &AC7_CAPTURE {
-            Some(shipped) => {
-                assert_eq!(shipped.check(), Ok(()));
-                assert_eq!(
-                    RateCaps::ac7::<Mainnet>(),
-                    RateCaps::from_capture::<Mainnet>(shipped)
-                );
-            }
-            None => assert_eq!(
-                RateCaps::ac7::<Mainnet>(),
-                RateCaps::spec_derived::<Mainnet>()
-            ),
-        }
+        let shipped = AC7_CAPTURE.as_ref().expect("the Hoodi capture of #1494");
+        assert_eq!(shipped.check(), Ok(()));
+        let hex = |sha: &[u8; 32]| sha.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let digests: Vec<String> = shipped.archive_sha256.iter().map(hex).collect();
+        assert_eq!(
+            digests,
+            [
+                "7be580a992fa60e9d2e9fd540840d78f65b21a0d055350fb763e634876f8761f",
+                "4ee8072d9fd6a10c27813348d4cff10213186a82ad46161a0e3d19cd0201131b",
+            ]
+        );
+        let rates = RateCaps::ac7::<Mainnet>();
+        assert_eq!(rates, RateCaps::from_capture::<Mainnet>(shipped));
+        assert_eq!(rates.cap(GossipKind::BeaconBlock), 3);
+        assert_eq!(rates.cap(GossipKind::DataColumnSidecar { subnet_id: 9 }), 3);
         // The capture is of the mainnet preset.
         assert_eq!(
             RateCaps::ac7::<Minimal>(),
@@ -813,7 +815,7 @@ mod tests {
         let schedule = network_config::digest::digest_schedule(&chain, &gvr);
         let gloas = schedule.last().unwrap().fork_digest;
         let capture = capture();
-        for capture in [None, Some(&capture)] {
+        for capture in [None, Some(&capture), AC7_CAPTURE.as_ref()] {
             let rates = capture.map_or_else(
                 RateCaps::spec_derived::<Mainnet>,
                 RateCaps::from_capture::<Mainnet>,

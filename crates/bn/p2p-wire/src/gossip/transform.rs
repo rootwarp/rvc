@@ -550,11 +550,11 @@ mod tests {
                 Err(TransformError::DeclaredTooLarge { declared, cap: 44_072 })
             );
         }
-        // The same as the fork-agnostic Gloas caps.
+        // The same as the fork-agnostic Gloas caps, except the block: the AC7 capture lowers it.
         let (config, _) = sepolia();
         let gloas = TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_config(&config));
+        assert_eq!(t.caps().cap_at(SEPOLIA_GLOAS, GossipKind::BeaconBlock), Some(112_344));
         for kind in [
-            GossipKind::BeaconBlock,
             GossipKind::BeaconAggregateAndProof,
             GossipKind::BeaconAttestation { subnet_id: 3 },
             GossipKind::DataColumnSidecar { subnet_id: 9 },
@@ -586,8 +586,11 @@ mod tests {
                 (SEPOLIA_GLOAS, ForkName::Gloas, 21),
             ]
         );
-        let caps =
-            TopicCaps::from_schedule::<Mainnet>(&schedule, &NetworkCaps::from_config(&config));
+        let caps = TopicCaps::from_schedule_and_capture::<Mainnet>(
+            &schedule,
+            &NetworkCaps::from_config(&config),
+            ac7_capture::<Mainnet>(),
+        );
         assert_eq!(caps, TopicCaps::from_config::<Mainnet>(&config, &gvr));
         let column = GossipKind::DataColumnSidecar { subnet_id: 64 };
         // 356 + blobs * 2,144.
