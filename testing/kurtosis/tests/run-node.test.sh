@@ -268,5 +268,9 @@ path.write_text(json.dumps(child) + "\n")
 PY
 want "a child parent_block_hash that is not the anchor fails" 1 parent_block_hash eval_archive "$fail_parent"
 if grep -Fq 'cl-api→cl-sync' "$here/../README.md"; then ok "the README records the cl-api cl-sync follow-up"; else bad "the README records the cl-api cl-sync follow-up"; fi
+# shellcheck source=testing/kurtosis/tests/el-boot-cases.sh
+source "$here/el-boot-cases.sh"
+el_boot_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

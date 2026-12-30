@@ -420,6 +420,11 @@ cl-sync uses the two CLs as checkpoint providers. Their API is plain HTTP,
 so `anchor-fetch.toml` sets `allow_insecure_http`. The two provider URLs use
 the distinct container IPs of the CLs.
 
+Our node has a dedicated Geth. `lib/el_boot.sh` reads the enodes of the two
+enclave ELs for its `--bootnodes`. The script exits 1 when it finds no enode,
+because an EL without a peer answers SYNCING to each payload. `memload.sh`,
+`chaos.sh` and `range-sync.sh` use the same file.
+
 The node starts in two ways:
 
 - `cl-node launch --foreground`

@@ -22,6 +22,8 @@ case $src in
 esac
 here=$(cd "$here" && pwd)
 root=$(cd "$here/../.." && pwd)
+# shellcheck source=testing/kurtosis/lib/el_boot.sh
+source "$here/lib/el_boot.sh"
 PKG=github.com/ethpandaops/ethereum-package@3416a0252e5bc25a0d31d24fea9c46707447eb08
 ENCLAVE=${ENCLAVE:-node-mode}
 ARGS=$here/gloas-genesis.yaml
@@ -449,22 +451,7 @@ jwt_dir="$out/el-jwt"
 mkdir -p "$jwt_dir"
 printf '0x%s\n' "$jwt_hex" >"$jwt_dir/jwtsecret"
 chmod 0644 "$jwt_dir/jwtsecret"
-el_boot=
-for svc in el-1-geth-lighthouse el-2-geth-lodestar; do
-  rpc=$(kurtosis port print "$ENCLAVE" "$svc" rpc 2>/dev/null || true)
-  if [[ $rpc == http://* ]]; then
-    enode=$(curl -sf -X POST -H 'Content-Type: application/json' \
-      --data '{"jsonrpc":"2.0","id":1,"method":"admin_nodeInfo","params":[]}' \
-      "$rpc" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["enode"])' || true)
-    if [[ -n $enode ]]; then
-      if [[ -n $el_boot ]]; then
-        el_boot="$el_boot,$enode"
-      else
-        el_boot=$enode
-      fi
-    fi
-  fi
-done
+el_boot=$(el_bootnodes "$ENCLAVE" el-1-geth-lighthouse el-2-geth-lodestar) || exit 1
 docker pull "$GETH_IMAGE" >/dev/null
 docker rm -f "$EL_NAME" >/dev/null 2>&1 || true
 docker run -d --name "$EL_NAME" --network "kt-$ENCLAVE" \
@@ -477,7 +464,7 @@ docker run -d --name "$EL_NAME" --network "kt-$ENCLAVE" \
   --http --http.addr=0.0.0.0 --http.api=admin,engine,net,eth \
   --authrpc.addr=0.0.0.0 --authrpc.port=8551 --authrpc.jwtsecret=/jwt/jwtsecret \
   --authrpc.vhosts=* --syncmode=full --networkid=3151908 \
-  ${el_boot:+--bootnodes="$el_boot"} >/dev/null
+  --bootnodes="$el_boot" >/dev/null
 started_el=1
 peer_list=
 boot_list=

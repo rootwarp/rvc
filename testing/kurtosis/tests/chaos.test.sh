@@ -798,5 +798,9 @@ else
   bad "the evaluator fails when Goodbye reason 3 appears only during recover" "exit $rc"$'\n'"$out"
 fi
 
+# shellcheck source=testing/kurtosis/tests/el-boot-cases.sh
+source "$here/el-boot-cases.sh"
+el_boot_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

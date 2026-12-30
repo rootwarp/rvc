@@ -311,5 +311,9 @@ else
     "lh_port=${lh_port:-missing} p2p_port=${p2p_port:-missing}"$'\n'"$lh_cmd"
 fi
 
+# shellcheck source=testing/kurtosis/tests/el-boot-cases.sh
+source "$here/el-boot-cases.sh"
+el_boot_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

@@ -86,5 +86,9 @@ else
   bad "a marked tree proceeds past the host check" "exit $rc"$'\n'"$out"
 fi
 if grep -Fq -- '--eval-only' <<<"$text"; then ok "the script can evaluate a finished run"; else bad "the script can evaluate a finished run"; fi
+# shellcheck source=testing/kurtosis/tests/el-boot-cases.sh
+source "$here/el-boot-cases.sh"
+el_boot_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]
