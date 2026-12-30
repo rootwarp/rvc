@@ -93,7 +93,7 @@ pub(super) struct Source {
     pub gossip_wait: GossipWait,
     /// The first slot whose columns peers must serve.
     pub window: Window,
-    /// CPU, memory and queue bounds of reconstruction.
+    /// Memory and queue bounds of reconstruction.
     pub reconstruct: ReconstructBounds,
     /// Offers reconstructed columns to cl-p2p for publish.
     pub publisher: crate::gossip::publish::Publisher,

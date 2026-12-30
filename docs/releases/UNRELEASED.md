@@ -71,7 +71,8 @@ cl-chain reconstructs the missing columns of a block when that block holds at le
 columns. One block root starts at most one reconstruction. A new root is IGNORE when
 `[chain.reconstruct] max_pending` jobs already wait or run. A job whose memory estimate
 (`blobs × 128` cells) is above `max_job_bytes` is IGNORE. The recover lane of cl-verify uses
-2 threads by default (`--lane-threads`). A supernode sets `--lane-threads 4`. Jobs of a block
+2 threads by default (`--lane-threads`). A supernode sets `--lane-threads 4`. cl-chain accepts
+`[chain.reconstruct] lane_threads`, but the key has no effect. Jobs of a block
 that became unavailable, or whose columns finality pruned, are cancelled. `/metrics` shows
 `da_reconstruct_queued`, `da_reconstruct_running`, `da_reconstruct_refused_total` and
 `da_reconstruct_duration_seconds`. After reconstruction, cl-chain offers each recovered column

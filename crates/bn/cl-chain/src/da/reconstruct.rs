@@ -9,6 +9,9 @@
 //! Admission order: dedup by root, then the pending cap, then the memory estimate.
 //! A job whose block became unavailable, or whose columns finality pruned, is cancelled.
 //! A cancelled running job keeps its in-flight slot until the recover call returns.
+//!
+//! The job reads and writes the column store on the blocking threads of the runtime: a write waits
+//! for the other writers of the env and for the disk.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -17,7 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use cl_chain_columns::{Column, ColumnWriter};
+use cl_chain_columns::{BlockLink, Column, ColumnWriter};
 use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::gloas::DataColumnSidecar;
 use consensus_types::primitives::{ColumnIndex, Root, Slot};
@@ -29,6 +32,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::registry::Registry;
 use ssz::{Decode, Encode};
 
+use crate::persist::budget::Branch;
 use crate::verify::client::{KzgClient, RecoverOutcome};
 
 /// Half of `NUMBER_OF_COLUMNS`. Reconstruction starts only from this many verified columns.
@@ -40,14 +44,15 @@ pub const BYTES_PER_CELL: usize = 2_048;
 /// The recover call of one reconstruction job. The PTC cutoff of ARCH §11.5 is 9 s.
 pub const RECOVER_TIMEOUT: Duration = Duration::from_secs(9);
 
-/// CPU, memory and queue bounds of reconstruction (ARCH §6a / V-7).
+/// Memory and queue bounds of reconstruction (ARCH §6a / V-7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconstructBounds {
     /// Jobs admitted and not yet finished. A new root at this cap is IGNORE.
     pub max_pending: usize,
     /// Jobs that run at once.
     pub max_inflight: usize,
-    /// Threads of the recover lane. 2 by default, 4 for a supernode.
+    /// Not used here: cl-verify owns the recover lane, and `cl-verify --lane-threads` sets its
+    /// threads. The key stays, so that a config that sets it is not refused.
     pub lane_threads: usize,
     /// Largest memory estimate of one job, in bytes (`blobs × 128 × BYTES_PER_CELL`).
     pub max_job_bytes: usize,
@@ -65,7 +70,8 @@ impl Default for ReconstructBounds {
 }
 
 impl ReconstructBounds {
-    /// The bounds of a supernode: the same queue and memory, and a 4-thread lane.
+    /// The bounds of a supernode: the same queue and memory, and 4 `lane_threads`, which nothing here
+    /// uses ([`Self::lane_threads`]).
     #[must_use]
     pub fn supernode() -> Self {
         Self {
@@ -486,13 +492,16 @@ impl<E: EthSpec> Reconstruct<E> {
     /// Starts reconstruction of `root` if the block has enough verified columns and the bounds
     /// admit the job. Returns the columns that were missing, as SSZ sidecars, or an empty list
     /// when no job ran.
+    ///
+    /// The disk budget charges the columns on `branch`: [`Branch::Canonical`] only for the head.
     pub async fn maybe_reconstruct(
         &self,
         root: Root,
         slot: Slot,
         blobs: usize,
+        branch: Branch,
     ) -> ReconstructOutcome {
-        let verified = match self.verified_columns(root) {
+        let verified = match self.verified_columns(root).await {
             Ok(verified) => verified,
             Err(why) => return ReconstructOutcome::Failed(why),
         };
@@ -517,7 +526,9 @@ impl<E: EthSpec> Reconstruct<E> {
             done: false,
         };
         let started = Instant::now();
-        let outcome = self.run(root, slot, blobs, &verified, token).await;
+        let outcome = self
+            .run((root, slot, branch), blobs, &verified, token)
+            .await;
         self.lock().finish_run(root, token, started.elapsed());
         guard.done = true;
         outcome
@@ -530,8 +541,7 @@ impl<E: EthSpec> Reconstruct<E> {
 
     async fn run(
         &self,
-        root: Root,
-        slot: Slot,
+        (root, slot, branch): (Root, Slot, Branch),
         blobs: usize,
         verified: &BTreeMap<ColumnIndex, DataColumnSidecar<E>>,
         token: u64,
@@ -552,55 +562,75 @@ impl<E: EthSpec> Reconstruct<E> {
                 if self.lock().is_cancelled(token) {
                     return ReconstructOutcome::Failed("reconstruction was cancelled".into());
                 }
-                if let Err(why) = self.store_columns(root, slot, &columns) {
-                    return ReconstructOutcome::Failed(why);
+                match self.store_columns(root, slot, branch, columns).await {
+                    Ok(columns) => ReconstructOutcome::Reconstructed(columns),
+                    Err(why) => ReconstructOutcome::Failed(why),
                 }
-                ReconstructOutcome::Reconstructed(columns)
             }
             Err(why) => ReconstructOutcome::Failed(why),
         }
     }
 
-    fn verified_columns(
+    async fn verified_columns(
         &self,
         root: Root,
     ) -> Result<BTreeMap<ColumnIndex, DataColumnSidecar<E>>, String> {
-        let stored = self
-            .store
-            .reader()
-            .columns_for_root(&root.0)
-            .map_err(|e| e.to_string())?;
-        let mut verified = BTreeMap::new();
-        for (index, ssz) in stored {
-            let Ok(sidecar) = DataColumnSidecar::<E>::from_ssz_bytes(&ssz) else {
-                continue;
-            };
-            if sidecar.index != index || sidecar.beacon_block_root != root {
-                continue;
+        let store = Arc::clone(&self.store);
+        off_the_async_threads(move || {
+            let stored = store
+                .reader()
+                .columns_for_root(&root.0)
+                .map_err(|e| e.to_string())?;
+            let mut verified = BTreeMap::new();
+            for (index, ssz) in stored {
+                let Ok(sidecar) = DataColumnSidecar::<E>::from_ssz_bytes(&ssz) else {
+                    continue;
+                };
+                if sidecar.index != index || sidecar.beacon_block_root != root {
+                    continue;
+                }
+                verified.insert(index, sidecar);
             }
-            verified.insert(index, sidecar);
-        }
-        Ok(verified)
+            Ok(verified)
+        })
+        .await
     }
 
-    fn store_columns(
+    /// Writes `columns` and gives them back.
+    async fn store_columns(
         &self,
         root: Root,
         slot: Slot,
-        columns: &[(ColumnIndex, Vec<u8>)],
-    ) -> Result<(), String> {
+        branch: Branch,
+        columns: Vec<(ColumnIndex, Vec<u8>)>,
+    ) -> Result<Vec<(ColumnIndex, Vec<u8>)>, String> {
         if columns.is_empty() {
-            return Ok(());
+            return Ok(columns);
         }
-        let rows: Vec<Column<'_>> = columns
-            .iter()
-            .map(|(index, ssz)| Column { index: *index, ssz })
-            .collect();
-        self.store
-            .write_columns(slot, &root.0, &rows)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let store = Arc::clone(&self.store);
+        off_the_async_threads(move || {
+            let rows: Vec<Column<'_>> = columns
+                .iter()
+                .map(|(index, ssz)| Column { index: *index, ssz })
+                .collect();
+            // The verified columns were stored with the link of the block, and a gap does not
+            // replace it.
+            store
+                .write_block_columns_on(slot, &root.0, BlockLink::Gap, branch, &rows)
+                .map_err(|failed| failed.error.to_string())?;
+            Ok(columns)
+        })
+        .await
     }
+}
+
+/// Runs `work`, which blocks on the column store, on a blocking thread.
+async fn off_the_async_threads<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(format!("the column store task: {e}")))
 }
 
 /// How [`Reconstruct::maybe_reconstruct`] ended.
@@ -1032,7 +1062,11 @@ mod tests {
         slot: Slot,
     ) -> tokio::task::JoinHandle<ReconstructOutcome> {
         let reconstruct = Arc::clone(reconstruct);
-        tokio::spawn(async move { reconstruct.maybe_reconstruct(root(n), slot, 1).await })
+        tokio::spawn(async move {
+            reconstruct
+                .maybe_reconstruct(root(n), slot, 1, Branch::Side)
+                .await
+        })
     }
 
     fn fake(
@@ -1061,14 +1095,74 @@ mod tests {
         });
         store_verified(&store, root(1), 1, 64);
         store_verified(&store, root(2), 2, 64);
-        let first = reconstruct.maybe_reconstruct(root(1), 1, 1).await;
+        let first = reconstruct
+            .maybe_reconstruct(root(1), 1, 1, Branch::Side)
+            .await;
         assert!(matches!(first, ReconstructOutcome::Reconstructed(_)));
-        let second = reconstruct.maybe_reconstruct(root(2), 2, 1).await;
+        let second = reconstruct
+            .maybe_reconstruct(root(2), 2, 1, Branch::Side)
+            .await;
         assert!(matches!(second, ReconstructOutcome::Reconstructed(_)));
         assert_eq!(recover.calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             store.reader().columns_for_root(&root(1).0).unwrap().len(),
             NUMBER_OF_COLUMNS as usize
+        );
+    }
+
+    /// The read of the stored columns runs on a blocking thread. The only one is busy here, so the job
+    /// waits for it and the async thread does not read. 63 columns end the job after the read.
+    #[test]
+    fn the_columns_are_read_on_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (store, _dir, _recover, reconstruct) = fake(ReconstructBounds::default());
+            store_verified(&store, root(1), 1, 63);
+            let (free, busy) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || busy.recv());
+            let mut job =
+                std::pin::pin!(reconstruct.maybe_reconstruct(root(1), 1, 1, Branch::Side));
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(job.as_mut().poll(cx).is_ready()));
+            assert!(!first.await, "the async thread read the columns");
+            free.send(()).unwrap();
+            let got = job.await;
+            assert!(
+                matches!(got, ReconstructOutcome::Skipped(Admit::TooFew)),
+                "{got:?}"
+            );
+            holder.await.unwrap().unwrap();
+        });
+    }
+
+    /// Each write transaction of the recovered columns runs on a blocking thread. The runtime of this
+    /// test has one async thread, the one of the test.
+    #[tokio::test]
+    async fn the_columns_are_written_on_a_blocking_thread() {
+        let (store, _dir, _recover, reconstruct) = fake(ReconstructBounds::default());
+        store_verified(&store, root(1), 1, 64);
+        let writers = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&writers);
+        store.set_before_commit(Box::new(move |_| {
+            log.lock().unwrap().push(std::thread::current().id());
+        }));
+        let got = reconstruct
+            .maybe_reconstruct(root(1), 1, 1, Branch::Side)
+            .await;
+        assert!(
+            matches!(got, ReconstructOutcome::Reconstructed(_)),
+            "{got:?}"
+        );
+        let writers = writers.lock().unwrap();
+        assert_eq!(writers.len(), 4, "64 columns, 16 in each transaction");
+        let here = std::thread::current().id();
+        assert!(
+            writers.iter().all(|thread| *thread != here),
+            "the async thread wrote the columns"
         );
     }
 
@@ -1088,7 +1182,9 @@ mod tests {
                 }],
             )
             .unwrap();
-        let got = reconstruct.maybe_reconstruct(root(1), 1, 1).await;
+        let got = reconstruct
+            .maybe_reconstruct(root(1), 1, 1, Branch::Side)
+            .await;
         assert!(
             matches!(got, ReconstructOutcome::Skipped(Admit::TooFew)),
             "63 verified columns and 1 invalid column must not start recovery: {got:?}"
@@ -1103,7 +1199,9 @@ mod tests {
         let (store, _dir, recover, reconstruct) = fake(ReconstructBounds::default());
         store_verified(&store, root(1), 1, 64);
         for _ in 0..10 {
-            let _ = reconstruct.maybe_reconstruct(root(1), 1, 1).await;
+            let _ = reconstruct
+                .maybe_reconstruct(root(1), 1, 1, Branch::Side)
+                .await;
         }
         assert_eq!(recover.calls.load(Ordering::SeqCst), 1);
     }
@@ -1147,7 +1245,9 @@ mod tests {
         store_verified(&store, root(2), 2, 64);
         let first = spawn_job(&reconstruct, 1, 1);
         recover.started.notified().await;
-        let second = reconstruct.maybe_reconstruct(root(2), 2, 1).await;
+        let second = reconstruct
+            .maybe_reconstruct(root(2), 2, 1, Branch::Side)
+            .await;
         assert!(matches!(
             second,
             ReconstructOutcome::Skipped(Admit::QueueFull)
@@ -1212,8 +1312,8 @@ mod tests {
         let first = spawn_job(&reconstruct, 1, 1);
         recover.started.notified().await;
         reconstruct.cancel(root(1));
-        let second = spawn_job(&reconstruct, 2, 2);
-        tokio::task::yield_now().await;
+        let second = spawn_job(&reconstruct, 2, 2).await.unwrap();
+        assert!(matches!(second, ReconstructOutcome::Queued), "{second:?}");
         // Cancel must not start a second job while the cancelled job still runs.
         assert_eq!(
             recover.calls.load(Ordering::SeqCst),
@@ -1225,7 +1325,6 @@ mod tests {
             first.await.unwrap(),
             ReconstructOutcome::Failed(_)
         ));
-        let _ = second.await.unwrap();
     }
 
     /// A restart of the same root must wait. The old job must not store columns.
@@ -1236,8 +1335,11 @@ mod tests {
         let first = spawn_job(&reconstruct, 1, 1);
         recover.started.notified().await;
         reconstruct.cancel(root(1));
-        let restart = spawn_job(&reconstruct, 1, 1);
-        tokio::task::yield_now().await;
+        let restart = spawn_job(&reconstruct, 1, 1).await.unwrap();
+        assert!(
+            matches!(restart, ReconstructOutcome::Skipped(Admit::Duplicate)),
+            "{restart:?}"
+        );
         // A restart must wait until the cancelled job of the same root exits.
         assert_eq!(recover.calls.load(Ordering::SeqCst), 1, "restart must wait");
         recover.release.notify_waiters();
@@ -1245,7 +1347,6 @@ mod tests {
             first.await.unwrap(),
             ReconstructOutcome::Failed(_)
         ));
-        let _ = restart.await.unwrap();
         // The cancelled job must not write recovered columns.
         assert_eq!(
             store.reader().columns_for_root(&root(1).0).unwrap().len(),

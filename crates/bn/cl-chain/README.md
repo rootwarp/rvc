@@ -61,9 +61,11 @@ uid = 994                               # UID of ethswarm-engine
 
 With `custody_groups = 128` the node keeps and serves each column. When a block holds at least
 64 verified columns, the node reconstructs the missing columns under `[chain.reconstruct]`
-(pending cap, in-flight cap, recover lane, memory estimate). It then offers each recovered
+(pending cap, in-flight cap, memory estimate). It then offers each recovered
 column on `WatchPublish`. cl-p2p publishes a recovered column only on a column subnet that
-this node subscribes.
+this node subscribes. cl-verify recovers the cells, and its `--lane-threads` sets the number of
+threads. `[chain.reconstruct] lane_threads` has no effect. cl-chain still accepts it, so that a
+config that has it starts.
 
 cl-store reads the two envs in `data_dir`. This is one table of `/etc/ethswarm/cl-store.toml`, and not the
 complete file. `crates/bn/cl-store/src/service.rs` has the other tables.

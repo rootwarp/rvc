@@ -507,7 +507,7 @@ impl ImportStore {
     /// Stores the envelope `ssz`, whose payload the EL permits, in a transaction of its own. It is
     /// durable once this returns. Call it before [`Self::record_payload`]. A refusal of `budget` is
     /// no error, and neither is a full map: the payload counts, and its envelope is not stored
-    /// ([`envelopes`]).
+    /// ([`envelopes`]). What the store has stays: a refused write commits nothing.
     pub(crate) fn write_envelope(
         &mut self,
         ssz: &[u8],
@@ -520,7 +520,9 @@ impl ImportStore {
         let start = std::time::Instant::now();
         let wrote = (|| {
             let txn = txn::begin(&disk.env)?;
-            envelopes::write(&txn, ssz, branch, budget)?;
+            if envelopes::write(&txn, ssz, branch, budget)? == envelopes::Outcome::Ignored {
+                return Ok(());
+            }
             #[cfg(feature = "test-hooks")]
             if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
                 return Err(StoreError::Stopped);

@@ -9,6 +9,7 @@ use std::time::Duration;
 use cl_chain::da::reconstruct::{
     CellRecoverer, Reconstruct, ReconstructBounds, ReconstructOutcome,
 };
+use cl_chain::persist::budget::Branch;
 use cl_chain::verify::client::RecoverOutcome;
 use cl_chain_columns::{Column, ColumnWriter};
 use consensus_types::gloas::DataColumnSidecar;
@@ -115,7 +116,9 @@ async fn reconstructs_missing_columns_from_the_kzg_vector() {
         .map(|(index, ssz)| Column { index: *index, ssz })
         .collect();
     store.write_columns(1, &root.0, &rows).unwrap();
-    let got = reconstruct.maybe_reconstruct(root, 1, 1).await;
+    let got = reconstruct
+        .maybe_reconstruct(root, 1, 1, Branch::Side)
+        .await;
     let ReconstructOutcome::Reconstructed(missing) = got else {
         panic!("64 vector columns must reconstruct the rest: {got:?}");
     };

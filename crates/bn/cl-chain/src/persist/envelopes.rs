@@ -6,7 +6,8 @@
 //!
 //! **The budget.** A row above finality is charged to [`Kind::Envelopes`]. The budget can refuse it.
 //! The payload is then imported without its row, as a block is without its state snapshot: the node
-//! must follow the chain. What serves the envelopes of a chain must stop there.
+//! must follow the chain. What serves the envelopes of a chain must stop there. A refusal deletes
+//! nothing: other bytes that the budget refuses leave the row that the block has, and its charge.
 //!
 //! **A full map.** The caller treats it as a refusal of the budget, and counts it in
 //! [`EnvelopeMetrics`]: the node must not lose its payloads because an old row has no room.
@@ -51,8 +52,8 @@ pub const MAX_EXPIRED_PER_PRUNE: usize = 1024;
 pub enum Outcome {
     /// The row is in the transaction.
     Stored,
-    /// The table has no row of this block: the budget refused it, or the finalized chain does not use
-    /// the payload.
+    /// The transaction is as it was: the budget refused the row, or the finalized chain does not use
+    /// the payload. An older row of the block stays.
     Ignored,
 }
 
@@ -121,7 +122,8 @@ pub fn window(config: &ChainConfig, slots_per_epoch: u64, anchor_slot: u64) -> E
     })
 }
 
-/// Stores the envelope `ssz` in `txn` on `branch`, and charges it to `budget`, if there is one.
+/// Stores the envelope `ssz` in `txn` on `branch`, and charges it to `budget`, if there is one. A row
+/// that it replaces gives its charge back, so the budget decides on the growth only.
 ///
 /// # Errors
 ///
@@ -134,7 +136,7 @@ pub fn write(
 ) -> Result<Outcome, Error> {
     let (slot, root) =
         envelopes::slot_and_root(ssz).ok_or(Error::Envelope("not the SSZ of an envelope"))?;
-    let old = envelopes::stored(txn, &root)?.map(|row| (row.ssz.len(), *row.ssz == *ssz));
+    let old = envelopes::stored(txn, &root)?.map(|row| (row.ssz.len() as u64, *row.ssz == *ssz));
     if let Some((_, true)) = old {
         return Ok(Outcome::Stored);
     }
@@ -148,15 +150,11 @@ pub fn write(
         return Ok(Outcome::Ignored);
     }
     if let Some(budget) = budget {
-        if let Some((len, _)) = old {
-            let table = txn.open_table(Some(ENVELOPES))?;
-            txn.del(&table, slot_root_key(slot, &root), None)?;
-            if branch != Branch::Finalized {
-                budget.release(txn, Kind::Envelopes, len as u64, 1)?;
-            }
-        }
-        let decision = budget.admit(txn, Kind::Envelopes, branch, ssz.len() as u64, 1)?;
-        if !decision.admitted() {
+        let charged = match old {
+            Some((len, _)) if is_charged(txn, slot)? => Some(len),
+            _ => None,
+        };
+        if !replace_charge(txn, budget, branch, charged, ssz.len() as u64)? {
             tracing::warn!(
                 slot,
                 branch = branch.name(),
@@ -168,6 +166,36 @@ pub fn write(
     }
     envelopes::put(txn, ssz)?;
     Ok(Outcome::Stored)
+}
+
+/// Whether the budget counts the stored row at `slot`: it is above the finalized block of the stamp.
+///
+/// The finality of fork choice, which gives the [`Branch`] of a write, can be ahead of it. The rows
+/// between the two have a charge until the next [`recount`].
+fn is_charged(txn: &RwTxn<'_>, slot: u64) -> Result<bool, Error> {
+    Ok(stamp::read(txn)?.is_none_or(|stamp| slot > stamp.finalized_slot))
+}
+
+/// Charges a row of `new` bytes on `branch` in place of one with a charge of `old` bytes, if there is
+/// one. `false` if the budget refuses it, and then `txn` is as it was.
+fn replace_charge(
+    txn: &RwTxn<'_>,
+    budget: &Budget,
+    branch: Branch,
+    old: Option<u64>,
+    new: u64,
+) -> Result<bool, Error> {
+    let kind = Kind::Envelopes;
+    match old {
+        Some(old) if branch == Branch::Finalized => budget.release(txn, kind, old, 1)?,
+        // It asks for no room.
+        Some(old) if new <= old => budget.release(txn, kind, old - new, 0)?,
+        _ => {
+            let (bytes, items) = old.map_or((new, 1), |old| (new - old, 0));
+            return Ok(budget.admit(txn, kind, branch, bytes, items)?.admitted());
+        }
+    };
+    Ok(true)
 }
 
 /// Deletes rows that the node does not keep (see the module docs): a limited number in each call, so
@@ -539,23 +567,25 @@ mod tests {
         assert_eq!(slots(&txn), [8, 9]);
     }
 
+    /// An envelope of the stored block `root` with `transactions` empty transactions: other bytes than
+    /// the one of [`block`].
+    fn another(txn: &RwTxn<'_>, root: Root, transactions: usize) -> Vec<u8> {
+        let stored = blocks::stored(txn, &root).unwrap().unwrap();
+        let SignedBeaconBlock::Gloas(decoded) =
+            SignedBeaconBlock::<Spec>::from_ssz_bytes_by_slot(&stored.ssz, &schedule()).unwrap()
+        else {
+            panic!("a Gloas block");
+        };
+        envelope_of(&decoded.message, root.into(), transactions).as_ssz_bytes()
+    }
+
     /// Other bytes for the same block replace the row and its charge.
     #[test]
     fn another_envelope_of_the_block_replaces_the_row_and_its_charge() {
         let (_dir, env) = env();
         let txn = txn::begin(&env).unwrap();
         let (root, first) = block(&txn, 9, 1, [7; 32], Hash32::ZERO);
-        let read = blocks::stored(&txn, &root)
-            .unwrap()
-            .unwrap()
-            .ssz
-            .into_owned();
-        let SignedBeaconBlock::Gloas(decoded) =
-            SignedBeaconBlock::<Spec>::from_ssz_bytes_by_slot(&read, &schedule()).unwrap()
-        else {
-            panic!("a Gloas block");
-        };
-        let longer = envelope_of(&decoded.message, root.into(), 5).as_ssz_bytes();
+        let longer = another(&txn, root, 5);
         assert!(longer.len() > first.len());
         // Room for one of them, not for both.
         let budget = capped(longer.len() as u64, u64::MAX);
@@ -568,6 +598,79 @@ mod tests {
             };
             assert_eq!(budget.used(Kind::Envelopes), want);
             assert_eq!(*envelopes::stored(&txn, &root).unwrap().unwrap().ssz, **ssz);
+        }
+    }
+
+    /// The budget never deletes: a refused write leaves the row that is there, and its charge, on each
+    /// branch that can be refused. A shorter envelope asks for no room, so it is not refused.
+    #[test]
+    fn a_refused_overwrite_keeps_the_stored_envelope_and_its_charge() {
+        let (_dir, env) = env();
+        for branch in [Branch::Side, Branch::Canonical] {
+            let txn = txn::begin(&env).unwrap();
+            let (root, first) = block(&txn, 9, 1, [7; 32], Hash32::ZERO);
+            let longer = another(&txn, root, 5);
+            let len = first.len() as u64;
+            let budget = capped(len, len);
+            let one = Usage {
+                bytes: len,
+                items: 1,
+            };
+            assert_eq!(
+                write(&txn, &first, branch, Some(&budget)).unwrap(),
+                Outcome::Stored
+            );
+            let wrote = write(&txn, &longer, branch, Some(&budget)).unwrap();
+            assert_eq!(wrote, Outcome::Ignored, "{branch:?}");
+            let kept = envelopes::stored(&txn, &root).unwrap();
+            let kept = kept.map(|row| row.ssz.into_owned());
+            assert!(kept == Some(first), "{branch:?}: the stored row is gone");
+            assert_eq!(budget.used(Kind::Envelopes), one, "{branch:?}");
+            assert_eq!(stored(&txn, Kind::Envelopes).unwrap(), Some(one));
+            assert_eq!(budget.refusals(Kind::Envelopes, branch), 1);
+
+            let shorter = another(&txn, root, 0);
+            write(&txn, &longer, branch, None).unwrap();
+            let over = Budget::new(Caps {
+                aggregate: 0,
+                ..Caps::unlimited()
+            });
+            over.release(&txn, Kind::Envelopes, len, 1).unwrap();
+            over.charge(&txn, Kind::Envelopes, longer.len() as u64, 1)
+                .unwrap();
+            let wrote = write(&txn, &shorter, branch, Some(&over)).unwrap();
+            assert_eq!(wrote, Outcome::Stored, "{branch:?}");
+            assert_eq!(over.used(Kind::Envelopes), one, "{branch:?}");
+        }
+    }
+
+    /// Finality can pass a charged row before the next import counts the rows again. Its overwrite as
+    /// finalized takes the charge of the old row off. A row that was finalized when it was stored has
+    /// no charge, and its overwrite releases none of the others.
+    #[test]
+    fn a_finalized_overwrite_releases_the_charge_of_the_row() {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let budget = unlimited();
+        let (finalized, uncharged) = block(&txn, 8, 1, [7; 32], Hash32::ZERO);
+        let txn = stamped(&env, txn, 1, (8, finalized));
+        write(&txn, &uncharged, Branch::Finalized, Some(&budget)).unwrap();
+        let (root, charged) = block(&txn, 9, 1, finalized, hash(8, 1));
+        write(&txn, &charged, Branch::Canonical, Some(&budget)).unwrap();
+        let one = Usage {
+            bytes: charged.len() as u64,
+            items: 1,
+        };
+        assert_eq!(budget.used(Kind::Envelopes), one);
+
+        for (root, left) in [(finalized, one), (root, Usage::default())] {
+            let longer = another(&txn, root, 5);
+            let wrote = write(&txn, &longer, Branch::Finalized, Some(&budget)).unwrap();
+            assert_eq!(wrote, Outcome::Stored);
+            assert_eq!(budget.used(Kind::Envelopes), left);
+            assert_eq!(stored(&txn, Kind::Envelopes).unwrap(), Some(left));
+            let row = envelopes::stored(&txn, &root).unwrap().unwrap();
+            assert_eq!(*row.ssz, *longer);
         }
     }
 
@@ -862,6 +965,32 @@ mod tests {
         assert_eq!(envelope_at(&chain, root.0), None);
         let core = restart(&chain);
         assert!(fork_choice::is_payload_verified(core.fork_choice(), root));
+    }
+
+    /// The budget refuses other bytes for a stored envelope: the first ones and their charge are still
+    /// on disk after the write.
+    #[test]
+    fn a_refused_envelope_does_not_delete_the_one_on_disk() {
+        drive_and(chained(&[8, 9], true, None), |core, _, _| {
+            let root = tip_root(core.fork_choice_store());
+            core.note_payload_for_test(root, false).unwrap();
+            let env = core.writer_env_for_test();
+            let on_disk = || {
+                let txn = env.begin_ro_txn().unwrap();
+                let row = envelopes::stored(&txn, &root.0).unwrap();
+                let row = row.map(|row| row.ssz.into_owned());
+                (row, stored(&txn, Kind::Envelopes).unwrap())
+            };
+            let before = on_disk();
+            assert!(before.0.is_some());
+            core.set_disk_budget_for_test(Arc::new(capped(0, 0)));
+            let block = core.fork_choice_store().block(root).unwrap();
+            let other = envelope_of(block, root, 5);
+            assert_eq!(core.store_envelope_for_test(&other), Ok(()));
+            let refused = core.disk_budget_for_test();
+            assert_eq!(refused.refusals(Kind::Envelopes, Branch::Canonical), 1);
+            assert!(on_disk() == before, "the refused write changed the store");
+        });
     }
 
     /// The payload of the chain of the head is canonical: over the cap of its kind it gets the

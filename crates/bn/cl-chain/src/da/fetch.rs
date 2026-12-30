@@ -2090,8 +2090,11 @@ where
         }
         let slot = block.slot;
         let blobs = block.commitments.len();
+        let branch = self.branch(root);
         self.tasks.spawn(async move {
-            let outcome = reconstruct.maybe_reconstruct(root, slot, blobs).await;
+            let outcome = reconstruct
+                .maybe_reconstruct(root, slot, blobs, branch)
+                .await;
             Done::Reconstructed(root, outcome)
         });
     }
@@ -2153,14 +2156,19 @@ where
         }
     }
 
-    /// How the columns of `root` are written: the link to the block before it, which the writer
-    /// resolves, and the branch they are charged on. Only the head is known to be canonical.
-    fn place(&self, root: Root) -> (BlockLink, Branch) {
-        let branch = if *self.inputs.head.borrow() == Some(root) {
+    /// The branch that the columns of `root` are charged on. Only the head is known to be canonical.
+    fn branch(&self, root: Root) -> Branch {
+        if *self.inputs.head.borrow() == Some(root) {
             Branch::Canonical
         } else {
             Branch::Side
-        };
+        }
+    }
+
+    /// How the columns of `root` are written: the link to the block before it, which the writer
+    /// resolves, and the branch they are charged on.
+    fn place(&self, root: Root) -> (BlockLink, Branch) {
+        let branch = self.branch(root);
         let mut parent = self.blocks.get(&root).map(|block| block.parent);
         for _ in 0..MAX_LINK_WALK {
             let Some(at) = parent else { break };
@@ -3392,9 +3400,17 @@ mod tests {
         store: Arc<ColumnWriter>,
         reconstruct: Arc<Reconstruct<Minimal>>,
     ) -> Fetcher<Minimal, Empty, NoKzg> {
+        fetcher_at(None, store, reconstruct)
+    }
+
+    fn fetcher_at(
+        head: Option<Root>,
+        store: Arc<ColumnWriter>,
+        reconstruct: Arc<Reconstruct<Minimal>>,
+    ) -> Fetcher<Minimal, Empty, NoKzg> {
         let inputs = Inputs {
             sampling: watch::channel(BTreeSet::from([1, 2, 3])).1,
-            head: watch::channel(None).1,
+            head: watch::channel(head).1,
             finalized: watch::channel(0).1,
         };
         Fetcher::<Minimal, _, _>::new(
@@ -3405,6 +3421,56 @@ mod tests {
             Arc::new(|_| Duration::ZERO),
         )
         .with_reconstruct(reconstruct)
+    }
+
+    /// The cap of the columns is 75% of the aggregate. The recovered columns of the head go past it, in
+    /// the room of the canonical chain. The ones of another block stop at the cap. The link that the
+    /// block was stored with stays.
+    #[tokio::test]
+    async fn the_head_is_reconstructed_above_the_cap_of_a_side_branch() {
+        use cl_chain_columns::WriterOptions;
+        use store_schema::budget::{Budget, Caps, Kind};
+
+        let len = one_blob(ROOT, 0, SLOT).len() as u64;
+        for (head, stored) in [(Some(ROOT), 128), (None, 96)] {
+            let mut caps = Caps {
+                aggregate: 128 * len,
+                ..Caps::unlimited()
+            };
+            caps.bytes[Kind::Columns as usize] = Some(96 * len);
+            let dir = tempfile::tempdir().unwrap();
+            let options = WriterOptions::default();
+            let budget = Arc::new(Budget::new(caps));
+            let store = ColumnWriter::open_with_budget(dir.path(), options, budget).unwrap();
+            store.seed_stamp().unwrap();
+            let store = Arc::new(store);
+            let owned: Vec<_> = (0..64).map(|i| (i, one_blob(ROOT, i, SLOT))).collect();
+            let rows: Vec<_> = owned
+                .iter()
+                .map(|(index, ssz)| Column { index: *index, ssz })
+                .collect();
+            store
+                .write_block_columns(SLOT, &ROOT.0, BlockLink::Start, &rows)
+                .unwrap();
+            let reconstruct = Arc::new(Reconstruct::<Minimal>::new(
+                ReconstructBounds::default(),
+                Arc::new(FakeRecover),
+                Arc::clone(&store),
+            ));
+            let mut fetcher = fetcher_at(head, Arc::clone(&store), reconstruct);
+            fetcher.on_committed(commit(ROOT, SLOT));
+            fetcher.on_stored(ROOT, None, &(0..64).collect::<Vec<_>>(), None);
+            let done = fetcher.tasks.join_next().await.unwrap().unwrap();
+            let Done::Reconstructed(_, outcome) = done else {
+                panic!("reconstruction must finish");
+            };
+            let held = store.reader().columns_for_root(&ROOT.0).unwrap();
+            assert_eq!(held.len(), stored, "head {head:?}: {outcome:?}");
+            let whole = matches!(outcome, ReconstructOutcome::Reconstructed(_));
+            assert_eq!(whole, head.is_some());
+            let link = store.reader().link_of(&ROOT.0).unwrap();
+            assert_eq!(link, Some(BlockLink::Start));
+        }
     }
 
     /// A queued reconstruction must wait for a free slot. `Queued` must not spawn again.

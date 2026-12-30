@@ -42,7 +42,7 @@
 //! [chain.reconstruct]                           # optional, every key: the proposed values
 //! max_pending = 8                               # IGNORE a new root when this many jobs wait or run
 //! max_inflight = 1
-//! lane_threads = 2                              # 4 for a supernode (`custody_groups = 128`)
+//! lane_threads = 2                              # no effect: use `cl-verify --lane-threads`
 //! max_job_bytes = 5505024                       # 21 blobs × 128 cells × 2048 bytes
 //! ```
 //!
@@ -86,9 +86,10 @@
 //! - **`[chain.engine]`** is for the forkchoiceUpdated sender ([`crate::engine::client`]): `socket`
 //!   is cl-engine's socket ([`DEFAULT_ENGINE_SOCKET`]), an absolute path, and `uid` is the UID that
 //!   its server must run as, which the config must give. The newPayload client uses them too.
-//! - **`[chain.reconstruct]`** is the CPU, memory and queue bounds of reconstruction. A missing
-//!   key is its default. A supernode (`custody_groups = 128`) uses a 4-thread lane unless
-//!   `lane_threads` is given.
+//! - **`[chain.reconstruct]`** is the memory and queue bounds of reconstruction. A missing key is
+//!   its default. `lane_threads` has no effect: cl-verify owns the threads that recover the cells,
+//!   and `cl-verify --lane-threads` sets their number (4 for a supernode). cl-chain still accepts
+//!   the key, 1 or more, so that a config that has it starts.
 //! - **`node_id`** is public (the discv5 node ID of the node's key, which cl-discv5 logs).
 //!   cl-chain never gets the key itself. The custody columns follow it.
 //!
@@ -278,6 +279,7 @@ struct ChainTable {
 struct ReconstructTable {
     max_pending: Option<usize>,
     max_inflight: Option<usize>,
+    /// Accepted and checked, with no effect: cl-verify owns the recover lane.
     lane_threads: Option<usize>,
     max_job_bytes: Option<usize>,
 }
@@ -334,7 +336,7 @@ pub struct ChainSettings {
     pub engine_socket: PathBuf,
     /// The UID cl-engine runs as.
     pub engine_uid: u32,
-    /// CPU, memory and queue bounds of reconstruction (`[chain.reconstruct]`).
+    /// Memory and queue bounds of reconstruction (`[chain.reconstruct]`).
     pub reconstruct: crate::da::reconstruct::ReconstructBounds,
 }
 
@@ -904,7 +906,7 @@ mod tests {
         assert!(parse(&node("mode = \"node\"\n")).is_ok());
     }
 
-    /// Default reconstruct bounds use a 2-thread lane. A supernode uses 4. A bound of 0 is refused.
+    /// `lane_threads` is 2 by default and 4 for a supernode. A bound of 0 is refused.
     #[test]
     fn reconstruct_bounds_default_supernode_and_zero() {
         let s = parse(&node("")).unwrap();
@@ -928,6 +930,22 @@ mod tests {
         let err = parse(&zero).unwrap_err();
         assert!(
             matches!(&err, SettingsError::Key { key, .. } if *key == "reconstruct.max_pending"),
+            "{err}"
+        );
+    }
+
+    /// cl-chain has no recover lane, but a config that sets `lane_threads` still starts. Its value is
+    /// checked as before.
+    #[test]
+    fn a_config_with_lane_threads_is_accepted() {
+        let with = |n: usize| {
+            let table = format!("[chain.reconstruct]\nlane_threads = {n}\n\n[chain.engine]");
+            parse(&node("").replace("[chain.engine]", &table))
+        };
+        assert_eq!(with(3).unwrap().reconstruct.lane_threads, 3);
+        let err = with(0).unwrap_err();
+        assert!(
+            matches!(&err, SettingsError::Key { key, .. } if *key == "reconstruct.lane_threads"),
             "{err}"
         );
     }
