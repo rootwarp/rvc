@@ -518,28 +518,6 @@ pub trait StatusSource: Send + Sync + 'static {
     fn fresh(&self) -> Option<StatusLookup> {
         None
     }
-
-    /// [`Self::fresh`], but `None` from the read whenever it failed: what a range answer reads, so
-    /// that the stand-in of a failed read is never the floor of a range answer. A source whose
-    /// [`Self::fresh`] gives a stand-in overrides this.
-    fn fresh_or_none(&self) -> Option<StatusLookup> {
-        self.fresh()
-    }
-}
-
-/// The Status a range answer uses. A source that reads a fresh Status is asked again, so the
-/// floor is not the value that [`ChainStatus::keep_current`] stored up to 12 s ago. A failed
-/// fresh read falls back to the last known Status. A source with no fresh read uses that last
-/// known Status at once.
-///
-/// [`ChainStatus::keep_current`]: super::chain_status::ChainStatus::keep_current
-pub(crate) async fn status_now(source: &dyn StatusSource) -> Option<StatusV2> {
-    if let Some(read) = source.fresh_or_none() {
-        if let Some(status) = read.await {
-            return Some(status);
-        }
-    }
-    source.status()
 }
 
 /// A fresh read of our Status ([`StatusSource::fresh`]). It reads when first polled, not when

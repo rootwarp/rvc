@@ -2,7 +2,6 @@ use super::*;
 use crate::rpc::blocks::{BlockSource, Blocks, Lookup, RootItems};
 use crate::rpc::envelopes_range::tests::answer_to;
 use crate::rpc::envelopes_range::{EnvelopePart, MAX_ENVELOPE_ANSWERS_PER_IP};
-use crate::rpc::inbound::SharedStatus;
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::metrics::RpcMetrics;
 use crate::rpc::responder::testing;
@@ -131,7 +130,6 @@ fn counted_responder(
 ) -> EnvelopeRangeResponder {
     EnvelopeRangeResponder::new(
         Arc::clone(source) as Arc<dyn BlockSource>,
-        Arc::new(SharedStatus::new(Some(wire::status()))),
         Arc::new(move || Some(window)),
         &RpcLimits::default(),
         metrics,

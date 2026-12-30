@@ -159,7 +159,7 @@ fn control(backend: Backend) -> Control<E> {
         None,
     )
     .with_window(Arc::clone(&window));
-    let envelopes = EnvelopeRangeResponder::new(blocks, Arc::clone(&status), window, &limits, None);
+    let envelopes = EnvelopeRangeResponder::new(blocks, window, &limits, None);
     let cfg = ControlConfig {
         status,
         contexts: Arc::clone(table()),

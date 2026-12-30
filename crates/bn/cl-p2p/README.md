@@ -224,8 +224,7 @@ unless `serve_envelopes = false` (see
     fails or passes its 2 s deadline, the cached Status goes out with
     `earliest_available_slot = head_slot + 1`: it claims no slot up to its head, and peers do not
     drop us for `2: ServerError` answers during a cl-chain outage. Before the first good Status,
-    nothing is sent and the answer is `2: ServerError`. The floor of an envelope range stays the
-    cached one, so cl-store still serves finalized ranges. The cached Status (refreshed every
+    nothing is sent and the answer is `2: ServerError`. The cached Status (refreshed every
     12 s, each call within the same deadline) is what a peer's Status is judged against.
     Every table built for serving comes from `rpc::network_context_table` and carries the
     network's caps (`NetworkCaps::from_config`): without them every column answer would be
@@ -339,10 +338,14 @@ unless `serve_envelopes = false` (see
   before a block whose payload is on the chain and whose envelope is not stored. If that is the first
   one, the answer is `3`, because an empty success would say that the block has no payload. A `count`
   above `MAX_REQUEST_PAYLOADS` (128) is `1: InvalidRequest`. A finalized start below
-  `max(GLOAS_FORK_EPOCH, current_epoch - compute_min_epochs_for_block_requests())` is `3`, and an
-  unfinalized start is always served. At most 8 answers are open at once, 2 for the peers of one IP.
+  `max(GLOAS_FORK_EPOCH, current_epoch - compute_min_epochs_for_block_requests())` is `3`, and so is
+  one below the block floor of cl-store, as for BlocksByRange (`{store, window}` and
+  `{store, floor}`). The finalized slot and the floor come from one `GetChainHead`. The floor of our
+  Status is not used: it is `head_slot + 1` while the columns of a new head arrive, and a peer can ban
+  a node that then refuses an envelope it has. For an unfinalized start neither check applies.
+  At most 8 answers are open at once, 2 for the peers of one IP.
   One past either waits 1 s for a place and is then `2`. An overload is never `3`, because a peer can
-  ban a node for it, and neither is a failure to read the finalized slot. At most 2 calls run at once,
+  ban a node for it, and neither is a failure to read the head of cl-store. At most 2 calls run at once,
   one for each IP. An answer whose peer does not read ends after 2 s and the time that the chunks sent
   need at the pace of a column answer \[est\]. Its first chunk can wait as long as one of 10 MiB needs
   at that pace. An answer holds at most 20 MiB: one part of 10 MiB and one queued chunk. Its bucket has the values of
@@ -368,8 +371,8 @@ unless `serve_envelopes = false` (see
   ResourceUnavailable` goes out only where the protocol specifies it: `BeaconBlocksByRange`
   (a finalized start below the serve window or the block floor of cl-store, or a range that cl-store
   or cl-chain does not have), `BeaconBlocksByHead` (a finalized `beacon_root` below the serve window),
-  `ExecutionPayloadEnvelopesByRange` (a missing envelope, or a start below the window), and the
-  two column protocols. `BeaconBlocksByRoot` and `ExecutionPayloadEnvelopesByRoot` never get it
+  `ExecutionPayloadEnvelopesByRange` (a missing envelope, or a finalized start below the window or
+  the block floor), and the two column protocols. `BeaconBlocksByRoot` and `ExecutionPayloadEnvelopesByRoot` never get it
   from us. An overload of cl-p2p or cl-store, and a cl-store that cannot read, is
   `2: ServerError` for every block and envelope protocol. A Status we cannot answer (no Status of
   ours yet) gets `2: ServerError`. Error chunks carry no context bytes.

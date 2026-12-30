@@ -136,9 +136,8 @@ pub struct CachedWhileDown {
 }
 
 impl CachedWhileDown {
-    /// Wraps `inner`. While `health` is down, its [`StatusSource::fresh`] and
-    /// [`StatusSource::fresh_or_none`] are not used. The Status that goes out is then the cached one
-    /// with no slot claimed up to its head, as after a failed read.
+    /// Wraps `inner`. While `health` is down, its [`StatusSource::fresh`] is not used. The Status that
+    /// goes out is then the cached one with no slot claimed up to its head, as after a failed read.
     #[must_use]
     pub fn new(inner: Arc<dyn StatusSource>, health: Arc<Health>) -> Self {
         Self { inner, health }
@@ -156,14 +155,6 @@ impl StatusSource for CachedWhileDown {
             Some(Box::pin(std::future::ready(last)))
         } else {
             self.inner.fresh()
-        }
-    }
-
-    fn fresh_or_none(&self) -> Option<crate::rpc::inbound::StatusLookup> {
-        if self.health.is_down() {
-            None
-        } else {
-            self.inner.fresh_or_none()
         }
     }
 }
@@ -336,10 +327,6 @@ mod tests {
         let health = Arc::new(Health::new(slot, 32));
         health.missed_deadline();
         let source = CachedWhileDown::new(Arc::new(cached) as Arc<dyn StatusSource>, health);
-        assert!(
-            source.fresh_or_none().is_none(),
-            "While chain.v1 is down, Status must not ask for a fresh read."
-        );
         let out = source.fresh().expect("a Status goes out").await;
         assert_eq!(
             out.map(|s| (s.head_slot, s.earliest_available_slot)),

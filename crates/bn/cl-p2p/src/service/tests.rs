@@ -1087,8 +1087,10 @@ async fn the_swarm_serves_ranges_and_envelopes_only_from_their_source() {
         (source(), source(), range(101), Some(vec![])),
         (source(), source(), roots(), Some(vec![])),
     ] {
+        // #2087: as while the columns of the head arrive. The floor of our Status refuses nothing.
         let status = StatusV2 {
-            earliest_available_slot: 0,
+            head_slot: 110,
+            earliest_available_slot: 111,
             ..p2p_wire::testkit::status()
         };
         let sources = swarm::Sources {

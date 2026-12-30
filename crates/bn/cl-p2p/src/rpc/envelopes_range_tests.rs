@@ -1,14 +1,13 @@
 use super::*;
 use crate::rpc::blocks::{Blocks, Lookup, RootItems};
 use crate::rpc::codec::{Answer, Deadlines, InboundCodec, RpcCodec, RpcRequest};
-use crate::rpc::inbound::{SharedStatus, StatusLookup, StatusSource};
 use crate::rpc::responder::{testing, Queued};
 use consensus_types::caps::NetworkCaps;
 use consensus_types::Minimal;
 use libp2p::request_response::Codec as _;
-use p2p_wire::rpc::messages::StatusV2;
 use p2p_wire::rpc::protocols::ResponseChunk;
 use p2p_wire::testkit::{self as wire, GLOAS_DIGEST};
+use prometheus_client::registry::Registry;
 use ssz::Encode as _;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -31,6 +30,8 @@ enum At {
 /// its finalized one, a part ends after `per_part` envelopes and at a missing one.
 struct Source {
     finalized: u64,
+    /// The block floor of the store.
+    floor: u64,
     per_part: usize,
     chain: BTreeMap<u64, At>,
     /// Envelopes served in place of the one at a slot.
@@ -38,7 +39,7 @@ struct Source {
     /// Every part has this `next_slot`.
     next_slot: Option<u64>,
     stalls: bool,
-    /// The finalized slot cannot be read.
+    /// The head of the store cannot be read.
     down: bool,
     calls: Mutex<Vec<(Half, u64, u64)>>,
 }
@@ -51,6 +52,7 @@ impl Source {
         chain.remove(&36);
         Self {
             finalized: 40,
+            floor: 0,
             per_part: 128,
             chain,
             replaced: BTreeMap::new(),
@@ -118,9 +120,16 @@ fn padded(slot: u64, parent: u64, transactions: Vec<Vec<u8>>) -> ServedEnvelope 
 
 impl BlockSource for Source {
     fn finalized_slot(&self) -> Lookup<u64> {
+        unreachable!("the finalized slot and the floor are of one read")
+    }
+
+    fn store_head(&self) -> Lookup<StoreHead> {
         let down = || unavailable("unavailable", "the env is down".into());
-        let finalized = (!self.down).then_some(self.finalized);
-        Box::pin(std::future::ready(finalized.ok_or_else(down)))
+        let head = (!self.down).then_some(StoreHead {
+            finalized: self.finalized,
+            block_floor: self.floor,
+        });
+        Box::pin(std::future::ready(head.ok_or_else(down)))
     }
 
     fn blocks(&self, _: Half, _: u64, _: u64) -> Lookup<Blocks> {
@@ -144,19 +153,19 @@ impl BlockSource for Source {
     }
 }
 
-/// A responder over `source`, with our `earliest_available_slot` at `floor`.
-fn responder(source: &Arc<Source>, floor: u64, window: u64) -> Arc<dyn Responder<E>> {
-    let status = StatusV2 {
-        earliest_available_slot: floor,
-        ..wire::status()
-    };
-    Arc::new(EnvelopeRangeResponder::new(
+/// A responder over `source`, with the window of the finalized envelopes from `window`.
+fn responder(source: &Arc<Source>, window: u64) -> Arc<dyn Responder<E>> {
+    Arc::new(typed(source, window, None))
+}
+
+/// [`responder`] by its type, which counts in `metrics`.
+fn typed(source: &Arc<Source>, window: u64, metrics: Option<RpcMetrics>) -> EnvelopeRangeResponder {
+    EnvelopeRangeResponder::new(
         Arc::clone(source) as Arc<dyn BlockSource>,
-        Arc::new(SharedStatus::new(Some(status))),
         Arc::new(move || Some(window)),
         &RpcLimits::default(),
-        None,
-    ))
+        metrics,
+    )
 }
 
 fn range(start_slot: u64, count: u64) -> Request {
@@ -222,82 +231,67 @@ const UNAVAILABLE: (Vec<u64>, Option<ResultCode>) =
     (Vec::new(), Some(ResultCode::ResourceUnavailable));
 
 /// A finalized start below the window is refused, the whole request. One in the window, or
-/// above finality, is served. A start below our `earliest_available_slot` is refused too.
+/// above finality, is served.
 #[tokio::test(start_paused = true)]
 async fn envelopes_byrange_window() {
     let source = Arc::new(Source::new());
-    let windowed = responder(&source, 0, 38);
+    let windowed = responder(&source, 38);
     assert_eq!(serve(&windowed, 37, 4).await, UNAVAILABLE);
     assert_eq!(*source.calls.lock().unwrap(), [], "no envelope was read");
     assert_eq!(serve(&windowed, 38, 2).await, (vec![38, 39], None));
-    let late = responder(&source, 0, 47);
+    let late = responder(&source, 47);
     assert_eq!(serve(&late, 40, 2).await, UNAVAILABLE);
     assert_eq!(serve(&late, 41, 3).await, (vec![41, 43], None));
-    let floored = responder(&source, 38, 0);
+}
+
+/// #2087: a finalized start below the block floor of cl-store is `3` with no envelope read, counted
+/// as `{store, floor}`. One at the floor is served.
+#[tokio::test(start_paused = true)]
+async fn a_finalized_start_below_the_block_floor_is_refused() {
+    let metrics = RpcMetrics::register(&mut Registry::default());
+    let source = Arc::new(Source {
+        floor: 38,
+        ..Source::new()
+    });
+    let floored: Arc<dyn Responder<E>> = Arc::new(typed(&source, 0, Some(metrics.clone())));
     assert_eq!(serve(&floored, 37, 4).await, UNAVAILABLE);
+    assert_eq!(*source.calls.lock().unwrap(), [], "no envelope was read");
+    assert_eq!(metrics.block_lookup_failures("store", "floor"), 1);
     assert_eq!(serve(&floored, 38, 1).await, (vec![38], None));
+    assert_eq!(metrics.block_lookup_failures("store", "floor"), 1);
 }
 
-/// Slot 0 is the unsigned genesis block. An `earliest_available_slot` of 1 serves an envelope
-/// range that starts at 0 from slot 1, and `count` still bounds the range. A floor of 2 still
-/// refuses a start of 0. The fixture chain starts at slot 32, a Gloas slot of `serving_table`.
+/// #2087: the block floor is not in force above the finalized slot, whether the store does not say
+/// one (0) or covers nothing yet (past the start). There cl-chain alone decides.
 #[tokio::test(start_paused = true)]
-async fn envelopes_byrange_from_slot_0_is_served_when_the_floor_is_1() {
-    let source = Arc::new(Source::new());
-    let floored = responder(&source, 1, 0);
+async fn an_unfinalized_start_is_served_whatever_the_block_floor() {
+    for floor in [0, 41, 47] {
+        let source = Arc::new(Source {
+            floor,
+            ..Source::new()
+        });
+        let late = responder(&source, 47);
+        assert_eq!(serve(&late, 41, 3).await, (vec![41, 43], None), "{floor}");
+        assert_eq!(*source.calls.lock().unwrap(), [(Half::Chain, 41, 3)]);
+    }
+}
+
+/// Slot 0 is the unsigned genesis block. A block floor of 1 serves an envelope range that starts at
+/// 0 from slot 1, and `count` still bounds the range. A floor of 2 still refuses a start of 0. The
+/// fixture chain starts at slot 32, a Gloas slot of `serving_table`.
+#[tokio::test(start_paused = true)]
+async fn envelopes_byrange_from_slot_0_is_served_when_the_block_floor_is_1() {
+    let from = |floor| {
+        let source = Source {
+            floor,
+            ..Source::new()
+        };
+        responder(&Arc::new(source), 0)
+    };
+    let floored = from(1);
     assert_eq!(serve(&floored, 0, 1).await, (vec![], None), "count 1");
-    let (slots, code) = serve(&floored, 0, 33).await;
-    assert_eq!(code, None);
-    assert_eq!(slots, serve(&floored, 32, 1).await.0);
-    let refused = responder(&source, 2, 0);
-    assert_eq!(serve(&refused, 0, 33).await, UNAVAILABLE);
-}
-
-/// A Status source whose last stored Status is older than a later read.
-struct StoredThenRead {
-    stored: StatusV2,
-    read: StatusV2,
-}
-
-impl StatusSource for StoredThenRead {
-    fn status(&self) -> Option<StatusV2> {
-        Some(self.stored.clone())
-    }
-
-    fn fresh(&self) -> Option<StatusLookup> {
-        let read = self.read.clone();
-        Some(Box::pin(async move { Some(read) }))
-    }
-}
-
-/// #1956: the stored Status can keep `earliest_available_slot = head_slot + 1` after the
-/// column follower has the head. An envelope range that starts at a slot that the node has
-/// must use a Status that is not older than that head.
-#[tokio::test(start_paused = true)]
-async fn envelopes_byrange_uses_a_status_that_is_not_older_than_the_head() {
-    let source = Arc::new(Source::new());
-    let stored = StatusV2 {
-        head_slot: 48,
-        earliest_available_slot: 49,
-        ..wire::status()
-    };
-    let read = StatusV2 {
-        head_slot: 48,
-        earliest_available_slot: 0,
-        ..wire::status()
-    };
-    let responder: Arc<dyn Responder<E>> = Arc::new(EnvelopeRangeResponder::new(
-        Arc::clone(&source) as Arc<dyn BlockSource>,
-        Arc::new(StoredThenRead { stored, read }),
-        Arc::new(|| Some(0)),
-        &RpcLimits::default(),
-        None,
-    ));
-    assert_eq!(
-        serve(&responder, 38, 2).await,
-        (vec![38, 39], None),
-        "the node has these slots"
-    );
+    assert_eq!(serve(&floored, 0, 33).await, (vec![32], None));
+    assert_eq!(serve(&from(2), 0, 33).await, UNAVAILABLE);
 }
 
 /// The envelopes of the FULL blocks come from cl-store below the finalized slot and from
@@ -309,7 +303,7 @@ async fn a_range_goes_on_from_cl_store_to_cl_chain() {
         per_part: 3,
         ..Source::new()
     });
-    let responder = responder(&source, 0, 0);
+    let responder = responder(&source, 0);
     let served = vec![33, 35, 37, 38, 39, 40, 41, 43, 44];
     assert_eq!(serve(&responder, 33, 12).await, (served, None));
     let calls = std::mem::take(&mut *source.calls.lock().unwrap());
@@ -333,7 +327,7 @@ async fn a_range_goes_on_from_cl_store_to_cl_chain() {
 async fn an_answer_never_passes_a_missing_envelope() {
     let source = Source::new().with(35, At::Missing).with(43, At::Missing);
     let source = Arc::new(source);
-    let responder = responder(&source, 0, 0);
+    let responder = responder(&source, 0);
     assert_eq!(serve(&responder, 32, 16).await, (vec![32, 33], None));
     assert_eq!(serve(&responder, 34, 14).await, UNAVAILABLE);
     assert_eq!(serve(&responder, 35, 1).await, UNAVAILABLE);
@@ -350,12 +344,12 @@ async fn an_answer_never_passes_a_missing_envelope() {
 async fn an_envelope_off_the_chain_ends_the_answer() {
     let mut source = Source::new();
     source.replaced.insert(38, envelope(38, 35));
-    let responder = responder(&Arc::new(source), 0, 0);
+    let responder = responder(&Arc::new(source), 0);
     assert_eq!(serve(&responder, 33, 12).await, (vec![33, 35, 37], None));
     let mut source = Source::new();
     source.per_part = 3;
     source.replaced.insert(44, envelope(44, 40));
-    let responder = self::responder(&Arc::new(source), 0, 0);
+    let responder = self::responder(&Arc::new(source), 0);
     assert_eq!(serve(&responder, 40, 8).await, (vec![40, 41, 43], None));
 }
 
@@ -385,7 +379,7 @@ async fn a_part_that_breaks_the_contract_is_an_error() {
     ] {
         let mut source = Source::new();
         source.replaced.insert(38, wrong.clone());
-        let responder = responder(&Arc::new(source), 0, 0);
+        let responder = responder(&Arc::new(source), 0);
         assert_eq!(serve(&responder, 38, 2).await, failed, "{wrong:?}");
     }
     for next_slot in [37, 41] {
@@ -393,7 +387,7 @@ async fn a_part_that_breaks_the_contract_is_an_error() {
             next_slot: Some(next_slot),
             ..Source::new()
         });
-        assert_eq!(serve(&responder(&source, 0, 0), 38, 2).await, failed);
+        assert_eq!(serve(&responder(&source, 0), 38, 2).await, failed);
     }
 }
 
@@ -416,7 +410,7 @@ async fn an_envelope_out_of_order_is_not_sent() {
         let mut source = Source::new();
         source.replaced.insert(38, next);
         source.next_slot = next_slot;
-        let responder = responder(&Arc::new(source), 0, 0);
+        let responder = responder(&Arc::new(source), 0);
         assert_eq!(
             serve(&responder, start, 2).await,
             want,
@@ -430,14 +424,7 @@ async fn an_envelope_out_of_order_is_not_sent() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_does_not_read_loses_its_place() {
     let source = Arc::new(Source::new());
-    let status = Arc::new(SharedStatus::new(Some(wire::status())));
-    let typed = EnvelopeRangeResponder::new(
-        Arc::clone(&source) as Arc<dyn BlockSource>,
-        status,
-        Arc::new(|| Some(0)),
-        &RpcLimits::default(),
-        None,
-    );
+    let typed = typed(&source, 0, None);
     let responder: Arc<dyn Responder<E>> = Arc::new(typed.clone());
     let (mut stalled, _, _) = testing::start(&responder, range(40, 9), 1 << 20);
     tokio::time::sleep(SEND_WAIT).await;
@@ -474,7 +461,7 @@ async fn a_slow_peer_at_pace_gets_the_whole_answer() {
         let envelope = padded(slot, parent, vec![noise.clone()]);
         source.replaced.insert(slot, envelope);
     }
-    let responder = responder(&Arc::new(source), 0, 0);
+    let responder = responder(&Arc::new(source), 0);
     let (mut stream, _, _) = testing::start(&responder, range(43, 6), 1 << 20);
     let began = Instant::now();
     let mut chunks = 0;
@@ -491,7 +478,7 @@ async fn a_slow_peer_at_pace_gets_the_whole_answer() {
 /// longer.
 #[tokio::test(start_paused = true)]
 async fn the_first_chunk_waits_for_another_answer() {
-    let responder = responder(&Arc::new(Source::new()), 0, 0);
+    let responder = responder(&Arc::new(Source::new()), 0);
     for (busy, want) in [(5, 8), (8, 0)] {
         let (mut stream, _, budget) = testing::start(&responder, range(40, 9), 1 << 20);
         let other = budget.hold(1 << 20).await;
@@ -505,14 +492,14 @@ async fn the_first_chunk_waits_for_another_answer() {
     }
 }
 
-/// A finalized slot that cannot be read is `2`: it does not say that an envelope is missing.
+/// A head of cl-store that cannot be read is `2`: it does not say that an envelope is missing.
 #[tokio::test(start_paused = true)]
 async fn a_store_that_is_down_is_a_server_error() {
     let source = Source {
         down: true,
         ..Source::new()
     };
-    let responder = responder(&Arc::new(source), 0, 0);
+    let responder = responder(&Arc::new(source), 0);
     let failed = (vec![], Some(ResultCode::ServerError));
     assert_eq!(serve(&responder, 32, 8).await, failed);
 }
@@ -527,16 +514,7 @@ async fn the_answers_at_once_are_bounded() {
         ..Source::new()
     });
     let places = |responder: &EnvelopeRangeResponder| responder.places.held();
-    let typed = EnvelopeRangeResponder::new(
-        Arc::clone(&source) as Arc<dyn BlockSource>,
-        Arc::new(SharedStatus::new(Some(StatusV2 {
-            earliest_available_slot: 0,
-            ..wire::status()
-        }))),
-        Arc::new(|| Some(0)),
-        &RpcLimits::default(),
-        None,
-    );
+    let typed = typed(&source, 0, None);
     let responder: Arc<dyn Responder<E>> = Arc::new(typed.clone());
     let ip = |n: u8| Some(IpAddr::from(Ipv4Addr::new(10, 0, 0, n)));
     let start = |n: u8| testing::start_from(&responder, ip(n), range(33, 4), 1 << 20);

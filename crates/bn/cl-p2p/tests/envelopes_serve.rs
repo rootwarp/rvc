@@ -270,11 +270,11 @@ async fn node_for(
         finalized_epoch: FINALIZED / 8,
         head_root: root.into(),
         head_slot: HEAD,
-        earliest_available_slot: 0,
+        // #2087: what cl-chain says while the columns of the head arrive.
+        earliest_available_slot: HEAD + 1,
     }))) as Arc<dyn StatusSource>;
     let responder = EnvelopeRangeResponder::new(
         Arc::new(IpcBlocks::new(store, chain, link())),
-        Arc::clone(&status),
         Arc::new(|| Some(0)),
         &RpcLimits::default(),
         None,
@@ -408,10 +408,17 @@ async fn envelopes_never_empty() {
     assert_eq!(ask(&mut peer, id, 38, 8).await, (vec![38], None));
 }
 
+/// #2087: while the columns of the head arrive, our Status has `earliest_available_slot = head_slot +
+/// 1`. The finalized envelopes are served all the same from the block floor of cl-store on, which is
+/// 31 here, and a start below that floor is `3`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn payload_envelopes_by_range_serves_a_slot_below_the_finalized_anchor() {
+async fn finalized_envelopes_are_served_while_the_columns_of_the_head_arrive() {
     let (mut peer, id, _dirs) = node(None, PayloadStatus::Full, true).await;
+    assert_eq!(ask(&mut peer, id, 31, 2).await, (vec![32], None));
     assert_eq!(ask(&mut peer, id, 32, 1).await, (vec![32], None));
+    assert_eq!(ask(&mut peer, id, FINALIZED, 1).await, (vec![36], None));
+    assert_eq!(ask(&mut peer, id, 38, 1).await, (vec![38], None));
+    assert_eq!(ask(&mut peer, id, 30, 4).await, UNAVAILABLE);
     assert_eq!(ask(&mut peer, id, 20, 4).await, UNAVAILABLE);
 }
 

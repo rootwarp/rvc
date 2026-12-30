@@ -211,7 +211,6 @@ pub fn serving_swarm_in<E: EthSpec>(
     if let Some(source) = sources.envelopes {
         let envelopes = EnvelopeRangeResponder::new(
             source,
-            Arc::clone(&sources.status),
             envelope_window_start::<E>(config, genesis),
             &plan.limits,
             Some(metrics.clone()),

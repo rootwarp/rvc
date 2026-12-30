@@ -9,7 +9,7 @@
 //! have: it ends before that block. With no envelope sent before it, the answer is `3:
 //! ResourceUnavailable` and not an empty success. An overload is never `3`: it is `2: ServerError`,
 //! because a peer can ban a node that has no envelope it must have. So is any failure to read the
-//! finalized slot, which says nothing about an envelope. cl-store and cl-chain decide which blocks
+//! head of cl-store, which says nothing about an envelope. cl-store and cl-chain decide which blocks
 //! have a payload on the chain, and each of their answers ([`EnvelopePart`]) says how far it decided.
 //!
 //! As a second check, each envelope must build on the one before it: its `parent_hash` is the
@@ -19,14 +19,17 @@
 //!
 //! # An answer
 //!
-//! 1. **The floor**: a `start_slot` below our Status's `earliest_available_slot` is `3`. The
-//!    Status is not older than the last head.
-//! 2. **A place**: at most [`MAX_ENVELOPE_ANSWERS`] answers at once, [`MAX_ENVELOPE_ANSWERS_PER_IP`]
+//! 1. **A place**: at most [`MAX_ENVELOPE_ANSWERS`] answers at once, [`MAX_ENVELOPE_ANSWERS_PER_IP`]
 //!    for the peers of one IP. Past either the answer waits [`PLACE_WAIT`], then it is `2`.
-//! 3. **The window**: a start that is finalized and below the window's start is `3`. The window
-//!    starts at `max(GLOAS_FORK_EPOCH, current_epoch - compute_min_epochs_for_block_requests())`.
-//!    An unfinalized start is always served.
-//! 4. **The parts**: cl-store from a start below its finalized slot, as long as it makes progress,
+//! 2. **The head read** ([`BlockSource::store_head`]): the finalized slot of cl-store and its block
+//!    floor, of one read. The two checks below are for a finalized start only. cl-chain decides an
+//!    unfinalized one from the envelopes that it has.
+//! 3. **The window**: a start below the window's start is `3`. The window starts at
+//!    `max(GLOAS_FORK_EPOCH, current_epoch - compute_min_epochs_for_block_requests())`.
+//! 4. **The floor**: a start below the block floor is `3`. It is not our Status's
+//!    `earliest_available_slot`, which is about columns too: that one is `head_slot + 1` while the
+//!    columns of a new head arrive, and we MUST answer with the envelopes that we have.
+//! 5. **The parts**: cl-store from a start below its finalized slot, as long as it makes progress,
 //!    then cl-chain. Each call goes on from where the one before it ended.
 //!
 //! A failure ends the answer with its code before the first chunk, and at the last whole chunk
@@ -49,10 +52,9 @@
 //! A part is at most [`MAX_PART_BYTES`]. An answer holds one part, and one more chunk of that size
 //! can wait in the stream's queue: 20 MiB, so 160 MiB for 8 answers, and the copy that is encoded.
 
-use super::blocks::{BlockSource, Failed, Half, Out, WindowStart, BLOCK_LOOKUP_TIMEOUT};
+use super::blocks::{BlockSource, Failed, Half, Out, StoreHead, WindowStart, BLOCK_LOOKUP_TIMEOUT};
 use super::blocks_head::StoreStreams;
 use super::envelopes_root::EnvelopeRootResponder;
-use super::inbound::{status_now, StatusSource};
 use super::limits::RpcLimits;
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
@@ -109,7 +111,6 @@ pub struct EnvelopePart {
 #[derive(Clone)]
 pub struct EnvelopeRangeResponder {
     pub(super) source: Arc<dyn BlockSource>,
-    status: Arc<dyn StatusSource>,
     pub(super) window: WindowStart,
     pub(super) places: StoreStreams,
     pub(super) calls: StoreStreams,
@@ -135,13 +136,11 @@ impl Pace {
 }
 
 impl EnvelopeRangeResponder {
-    /// Answers from `source`, its floor our Status's from `status`, and refuses finalized starts
-    /// below the start of `window`. A peer must read at the pace of `limits`. Its failures count in
-    /// `metrics`.
+    /// Answers from `source`, and refuses finalized starts below its block floor or below the start
+    /// of `window`. A peer must read at the pace of `limits`. Its failures count in `metrics`.
     #[must_use]
     pub fn new(
         source: Arc<dyn BlockSource>,
-        status: Arc<dyn StatusSource>,
         window: WindowStart,
         limits: &RpcLimits,
         metrics: Option<RpcMetrics>,
@@ -154,7 +153,6 @@ impl EnvelopeRangeResponder {
             .max(rate.envelopes_by_root.period);
         Self {
             source,
-            status,
             window,
             places: StoreStreams::new(MAX_ENVELOPE_ANSWERS, MAX_ENVELOPE_ANSWERS_PER_IP),
             calls: StoreStreams::new(MAX_ENVELOPE_CALLS, 1),
@@ -238,24 +236,24 @@ impl EnvelopeRangeResponder {
         out: &mut Out<E>,
     ) -> Result<(), Failed> {
         let start = range.start_slot;
-        let floor = status_now(self.status.as_ref())
-            .await
-            .ok_or_else(|| Failed::server_error("status", "no Status of ours"))?
-            .earliest_available_slot;
-        if start < floor && !(start == 0 && floor == 1) {
-            let why = format!("start_slot {start} below earliest_available_slot {floor}");
-            return Err(unavailable("floor", why));
-        }
         let place = self.places.take_within(ip, PLACE_WAIT).await;
         let _place = place.map_err(|f| self.failed(Half::Store, f))?;
-        let finalized = self.source.finalized_slot().await;
-        let finalized = finalized.map_err(|f| {
+        let StoreHead {
+            finalized,
+            block_floor: floor,
+        } = self.source.store_head().await.map_err(|f| {
             let code = ResultCode::ServerError;
             self.failed(Half::Store, Failed { code, ..f })
         })?;
-        if let Some(window) = (self.window)().filter(|w| start < *w && start <= finalized) {
-            let why = format!("start_slot {start} is final and below the window's {window}");
-            return Err(self.failed(Half::Store, unavailable("window", why)));
+        if start <= finalized {
+            if let Some(window) = (self.window)().filter(|window| start < *window) {
+                let why = format!("start_slot {start} is final and below the window's {window}");
+                return Err(self.failed(Half::Store, unavailable("window", why)));
+            }
+            if start < floor && !(start == 0 && floor == 1) {
+                let why = format!("start_slot {start} below the block floor {floor}");
+                return Err(self.failed(Half::Store, unavailable("floor", why)));
+            }
         }
         let end = start.saturating_add(range.count);
         let mut half = if start < finalized {

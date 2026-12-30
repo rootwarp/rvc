@@ -19,10 +19,6 @@
 //! scores us down and disconnects, so an outage within the AC8 grace would cost us our peers.
 //! The cached Status itself keeps its `earliest_available_slot`. Before the first good Status
 //! there is nothing to fall back to: the request is answered `2: ServerError` and nothing is sent.
-//!
-//! The fallback is only for a Status that goes out. The floor of a range answer
-//! ([`StatusSource::fresh_or_none`]) stays the last good one, so finalized ranges are still served
-//! from cl-store during the outage.
 
 use super::inbound::{
     status_from_chain, ChainStatusError, SharedStatus, StatusLookup, StatusSource,
@@ -225,24 +221,12 @@ impl StatusSource for ChainStatusSource {
             }
         }))
     }
-
-    fn fresh_or_none(&self) -> Option<StatusLookup> {
-        let source = self.clone();
-        Some(Box::pin(async move {
-            source
-                .read()
-                .await
-                .inspect_err(|e| tracing::warn!(error = %e, "no fresh floor of ours: keeping the last good one"))
-                .ok()
-        }))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chain_link::{CachedWhileDown, Health};
-    use crate::rpc::inbound::status_now;
     use cl_chain::reqresp::{
         ChainStatus as Served, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock,
         StatusLookup,
@@ -523,31 +507,24 @@ mod tests {
         assert_eq!(fallback.earliest_available_slot, u64::MAX);
     }
 
-    /// AC8: during the outage the Status that goes out claims no slot up to the head, but the floor
-    /// of a range answer stays the last good one, so cl-store still serves finalized ranges. Both
-    /// hold through the service's wrapper.
+    /// AC8: during the outage the Status that goes out through the service's wrapper claims no slot
+    /// up to the head, also once the refresh has marked cl-chain down.
     #[tokio::test]
-    async fn the_floor_of_a_range_answer_stays_the_last_good_one_in_an_outage() {
+    async fn the_services_wrapper_claims_no_slot_up_to_the_head_in_an_outage() {
         let first = pb::GetStatusResponse {
             earliest_available_slot: 10,
             ..response(64)
         };
         let (source, _dir, _stop) = source(vec![Some(Ok(first)), unavailable()]).await;
         let health = Arc::new(Health::new(Duration::from_secs(12), 32));
-        let service = CachedWhileDown::new(Arc::new(source.clone()), Arc::clone(&health));
+        let service = CachedWhileDown::new(Arc::new(source), Arc::clone(&health));
         let floor = |status: Option<StatusV2>| status.map(|s| s.earliest_available_slot);
-        assert_eq!(floor(status_now(&service).await), Some(10), "a good read");
-        assert_eq!(floor(status_now(&service).await), Some(10), "a failed read");
-        assert_eq!(floor(status_now(&source).await), Some(10), "a failed read");
-        assert_eq!(floor(fresh(&service).await), Some(65), "goes out");
+        assert_eq!(floor(fresh(&service).await), Some(10), "a good read");
+        assert_eq!(floor(fresh(&service).await), Some(65), "a failed read");
         // The same once the refresh has marked cl-chain down, when nothing is read any more.
         health.missed_deadline();
-        assert_eq!(floor(status_now(&service).await), Some(10), "down");
-        assert_eq!(
-            floor(fresh(&service).await),
-            Some(65),
-            "goes out while down"
-        );
+        assert_eq!(floor(fresh(&service).await), Some(65), "down");
+        assert_eq!(floor(service.status()), Some(10), "the cached one");
     }
 
     /// cl-chain's Status until the test sets the next one, and how often it was asked.
