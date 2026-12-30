@@ -623,5 +623,7 @@ impl<E: EthSpec> BeaconState<E> {
     }
 }
 
+mod decode_on;
+
 #[cfg(test)]
 mod tests;

@@ -43,8 +43,13 @@
 //! payload can have no frame: a recorded import on it makes it `Optimistic`. The
 //! proposer boost in the bytes is dropped. The clock is applied before replay, so a block after
 //! the wall clock is an error, and again after.
+//!
+//! **The memory.** A state of a large network is hundreds of megabytes, and the caller has one already: the
+//! state of the restart base. Each state from the disk is decoded onto that one, so the restore holds one
+//! whole state and what the others change.
 
-use std::cell::Cell;
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::time::Instant;
@@ -227,6 +232,9 @@ pub enum Error {
 /// each read of a block or of a state, so it stops when the restore hangs. The caller
 /// replays the anchor store with `catch_up`. No durable anchor is [`Error::NoAnchor`].
 ///
+/// `held` is the state of the restart base that the caller already has. Each state of the result shares its
+/// equal subtrees with it, and its file is not decoded again.
+///
 /// # Errors
 ///
 /// A database or file error, a tick failure, a replay failure, no durable anchor, or a base or an
@@ -238,11 +246,20 @@ pub fn restore_latest<E: Preset>(
     schedule: &ForkSchedule,
     config: &ChainConfig,
     now_ms: u64,
+    held: Option<&BeaconState<E>>,
     progress: &dyn Fn(),
 ) -> Result<Outcome<E>, Error> {
-    let Some(base) = files.current_base()? else {
+    let Some(mut base) = files.current_base()? else {
         return Err(Error::NoAnchor);
     };
+    let shared = shared_with(held);
+    if shared
+        .get()
+        .is_some_and(|held| is_state_of(held, &base, schedule))
+    {
+        // [`Disk::state`] gives the held one. The bytes are hundreds of megabytes.
+        base.state = Vec::new();
+    }
     let rows = snapshot_rows(env)?;
     let records = files.read_imports()?;
     let mut fallbacks = 0u64;
@@ -256,11 +273,12 @@ pub fn restore_latest<E: Preset>(
         operator: Root::from(base.anchor.root),
         before: Root::from(base.before),
         base: Some(&base),
+        shared,
         progress,
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
     };
-    disk.check_base::<E>(&base)?;
+    disk.check_base(&base)?;
     if rows.is_empty() {
         return Ok(Outcome {
             store: None,
@@ -349,6 +367,7 @@ pub(crate) fn catch_up<E: Preset>(
         operator: Root::from(anchor.root),
         before: Root::from(before),
         base: None,
+        shared: shared_with(store.block_state(store.anchor_root())),
         progress,
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
@@ -399,6 +418,7 @@ pub(crate) fn rebuild_missing_state<E: Preset>(
         operator: Root::from(base.anchor.root),
         before: Root::from(base.before),
         base: Some(&base),
+        shared: OnceCell::new(),
         progress: &|| (),
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
@@ -435,6 +455,7 @@ pub(crate) fn rebuild_walk<E: Preset>(
         operator: Root::from(base.anchor.root),
         before: Root::from(base.before),
         base: Some(&base),
+        shared: OnceCell::new(),
         progress: &|| (),
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
@@ -467,12 +488,12 @@ pub(crate) fn descends<E: Preset>(store: &Store<E>, mut current: Root, ancestor:
 /// The anchor of the snapshot `store` is on the chain of `base`, and the store has each block that
 /// `import.log` lost when `base` became the restart base.
 fn is_on_chain_of<E: Preset>(
-    disk: &Disk<'_, impl ReadTxn>,
+    disk: &Disk<'_, impl ReadTxn, E>,
     store: &Store<E>,
     base: &Base,
 ) -> Result<bool, Error> {
     let (base, anchor) = (Root::from(base.root), store.anchor_root());
-    let (Some((base_slot, _)), Some(block)) = (disk.header::<E>(base)?, store.block(anchor)) else {
+    let (Some((base_slot, _)), Some(block)) = (disk.header(base)?, store.block(anchor)) else {
         return Ok(false);
     };
     let (from, to, floor) = if block.slot > base_slot {
@@ -482,7 +503,7 @@ fn is_on_chain_of<E: Preset>(
     } else {
         return Ok(false);
     };
-    let end = disk.walk_down::<E>(from, floor, |root| root == to)?;
+    let end = disk.walk_down(from, floor, |root| root == to)?;
     Ok(matches!(end, WalkEnd::Met(_)))
 }
 
@@ -521,7 +542,7 @@ impl<T: Into<Error>> From<T> for Refusal {
 }
 
 fn apply_snapshot<E: Preset, T: ReadTxn>(
-    disk: &Disk<'_, T>,
+    disk: &Disk<'_, T, E>,
     records: &[ImportRecord],
     now_ms: u64,
     bytes: &[u8],
@@ -588,7 +609,7 @@ fn snapshot_rows(env: &WriterEnv) -> Result<Vec<(u64, Vec<u8>)>, Error> {
 }
 
 /// Where the bodies and the states of a snapshot come from.
-struct Disk<'a, T> {
+struct Disk<'a, T, E: Preset> {
     txn: &'a T,
     schedule: &'a ForkSchedule,
     config: &'a ChainConfig,
@@ -599,12 +620,34 @@ struct Disk<'a, T> {
     before: Root,
     /// The restart base: its state is a file, not a `states` row. `None` if the store has it already.
     base: Option<&'a Base>,
+    /// Each state from the disk is decoded onto this one, so the restore holds one full state and what the
+    /// others change. The state that the caller holds, or else the first one from the disk.
+    shared: OnceCell<BeaconState<E>>,
     /// Told of each read.
     progress: &'a dyn Fn(),
     /// States rebuilt in this restore.
     rebuilt: Cell<u64>,
     /// Transitions run to rebuild those states.
     transitions: Cell<u64>,
+}
+
+/// [`Disk::shared`] with `held` in it.
+fn shared_with<E: Preset>(held: Option<&BeaconState<E>>) -> OnceCell<BeaconState<E>> {
+    let mut held = held.cloned();
+    // `tree_hash_root` panics on a tree with pending updates.
+    held.take_if(|held| held.apply_updates().is_err());
+    held.map_or_else(OnceCell::new, OnceCell::from)
+}
+
+/// `held` is the post-state of the block of `base`.
+fn is_state_of<E: Preset>(held: &BeaconState<E>, base: &Base, schedule: &ForkSchedule) -> bool {
+    match ForkedBlock::<E>::from_ssz_bytes_by_slot(&base.block, schedule) {
+        Ok(ForkedBlock::Gloas(signed)) => {
+            signed.message.tree_hash_root().0 == base.root
+                && signed.message.state_root == held.tree_hash_root()
+        }
+        _ => false,
+    }
 }
 
 /// How [`Disk::walk_down`] ends.
@@ -617,10 +660,10 @@ enum WalkEnd {
     Broken,
 }
 
-impl<T: ReadTxn> Disk<'_, T> {
+impl<T: ReadTxn, E: Preset> Disk<'_, T, E> {
     /// The slot and the parent of the stored block `root`, from its bytes. `None` if it is not stored, or
     /// if the bytes have another root.
-    fn header<E: Preset>(&self, root: Root) -> Result<Option<(Slot, Root)>, Error> {
+    fn header(&self, root: Root) -> Result<Option<(Slot, Root)>, Error> {
         let Some(stored) = store_schema::blocks::stored(self.txn, &root.0)? else {
             return Ok(None);
         };
@@ -631,7 +674,7 @@ impl<T: ReadTxn> Disk<'_, T> {
 
     /// Walks the stored blocks from `from` down, to the first one that `is_end` takes, and not below the
     /// slot `floor`. Each block is a step: without finality the walk is long.
-    fn walk_down<E: Preset>(
+    fn walk_down(
         &self,
         from: Root,
         floor: Slot,
@@ -640,8 +683,7 @@ impl<T: ReadTxn> Disk<'_, T> {
         let (mut at, mut below) = (from, Slot::MAX);
         loop {
             (self.progress)();
-            let Some((slot, parent)) = self.header::<E>(at)?.filter(|(slot, _)| *slot < below)
-            else {
+            let Some((slot, parent)) = self.header(at)?.filter(|(slot, _)| *slot < below) else {
                 return Ok(WalkEnd::Broken);
             };
             if is_end(at) {
@@ -663,25 +705,21 @@ impl<T: ReadTxn> Disk<'_, T> {
 
     /// The stored blocks lead from `base` to the base before it. The anchor of the operator is the first
     /// base.
-    fn check_base<E: Preset>(&self, base: &Base) -> Result<(), Error> {
+    fn check_base(&self, base: &Base) -> Result<(), Error> {
         if base.kind == BaseKind::Anchor {
             return Ok(());
         }
-        self.walk_to_before::<E>(Root::from(base.root), |_| false)?;
+        self.walk_to_before(Root::from(base.root), |_| false)?;
         Ok(())
     }
 
     /// Walks from `from` down to the first block that `is_end` takes, or to the base before the restart
     /// base. Gives the block where it ends, or the error that it meets none of them.
-    fn walk_to_before<E: Preset>(
-        &self,
-        from: Root,
-        is_end: impl Fn(Root) -> bool,
-    ) -> Result<Root, Error> {
-        let Some((floor, _)) = self.header::<E>(self.before)? else {
+    fn walk_to_before(&self, from: Root, is_end: impl Fn(Root) -> bool) -> Result<Root, Error> {
+        let Some((floor, _)) = self.header(self.before)? else {
             return Err(self.broken(from));
         };
-        match self.walk_down::<E>(from, floor, |at| at == self.before || is_end(at))? {
+        match self.walk_down(from, floor, |at| at == self.before || is_end(at))? {
             WalkEnd::Met(at) => Ok(at),
             WalkEnd::Passed | WalkEnd::Broken => Err(self.broken(from)),
         }
@@ -691,13 +729,13 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// `store`, and it leads to the base before the restart base. `false` if it meets one, so the log lost an
     /// import between the two. A branch that leads to neither is an error: finality leaves no branch below
     /// the anchor of the operator.
-    fn is_left<E: Preset>(&self, store: &Store<E>, root: Root) -> Result<bool, Error> {
-        let end = self.walk_to_before::<E>(root, |at| store.block(at).is_some())?;
+    fn is_left(&self, store: &Store<E>, root: Root) -> Result<bool, Error> {
+        let end = self.walk_to_before(root, |at| store.block(at).is_some())?;
         Ok(store.block(end).is_none())
     }
 
     /// A block that is not stored, or is not a Gloas block, makes the snapshot unusable.
-    fn block<E: Preset>(&self, root: Root) -> Result<SignedBeaconBlock<E>, Refusal> {
+    fn block(&self, root: Root) -> Result<SignedBeaconBlock<E>, Refusal> {
         (self.progress)();
         let stored = store_schema::blocks::stored(self.txn, &root.0)?
             .ok_or_else(|| Refusal::unusable(format!("block {root} is not stored")))?;
@@ -710,22 +748,34 @@ impl<T: ReadTxn> Disk<'_, T> {
     }
 
     /// The post-state of `block` from the restart base, from the operator anchor beside it, or from its
-    /// `states` row, if it has one.
-    fn state<E: Preset>(
+    /// `states` row, if it has one. It shares its equal subtrees with [`Disk::shared`].
+    fn state(&self, root: Root, block: &BeaconBlock<E>) -> Result<Option<BeaconState<E>>, Refusal> {
+        let state = self.stored_state(root, block)?;
+        if let Some(state) = &state {
+            self.shared.get_or_init(|| state.clone());
+        }
+        Ok(state)
+    }
+
+    fn stored_state(
         &self,
         root: Root,
         block: &BeaconBlock<E>,
     ) -> Result<Option<BeaconState<E>>, Refusal> {
         (self.progress)();
         let state_root = &block.state_root.0;
+        let shared = self.shared.get();
         let decoded = |ssz: &[u8]| {
-            state_snapshot::decode_ssz(state_root, ssz)
+            state_snapshot::decode_ssz_on(state_root, ssz, shared)
                 .map(Some)
                 .map_err(Refusal::CorruptState)
         };
         if let Some(base) = self.base {
             if base.root == root.0 {
-                return decoded(&base.state);
+                return match shared.filter(|held| held.tree_hash_root() == block.state_root) {
+                    Some(held) => Ok(Some(held.clone())),
+                    None => decoded(&base.state),
+                };
             }
             if self.operator == root {
                 if let Some(ssz) = self.files.anchor_state(root.0)? {
@@ -738,22 +788,27 @@ impl<T: ReadTxn> Disk<'_, T> {
             .open_table(Some(STATES))
             .map_err(store_schema::Error::from)?;
         let key = epoch_state_key(E::epoch_at_slot(block.slot), state_root);
+        // Borrowed from the map: a copy of the row would be over a hundred megabytes of heap.
         self.txn
-            .get::<Vec<u8>>(&table, &key)
+            .get::<Cow<'_, [u8]>>(&table, &key)
             .map_err(store_schema::Error::from)?
-            .map(|value| state_snapshot::decode(state_root, &value))
+            .map(|value| state_snapshot::decode_on(state_root, &value, shared))
             .transpose()
             .map_err(Refusal::CorruptState)
+    }
+
+    /// Shares the equal subtrees of a state that a transition made with [`Disk::shared`].
+    fn share(&self, state: &mut BeaconState<E>) {
+        if let Some(shared) = self.shared.get() {
+            // A failed rebase only shares less memory.
+            let _ = state.rebase_on(shared);
+        }
     }
 
     /// The post-state of block `root`: the one it has, or the one of its nearest ancestor that
     /// has one, with the stored blocks after it replayed. The transition checks each
     /// `block.state_root`. The ancestor can be below the anchor of `store`.
-    fn rebuilt_state<E: Preset>(
-        &self,
-        store: &mut Store<E>,
-        root: Root,
-    ) -> Result<BeaconState<E>, Refusal> {
+    fn rebuilt_state(&self, store: &mut Store<E>, root: Root) -> Result<BeaconState<E>, Refusal> {
         // Roots only: without a near row the walk is long, and a body is large.
         let mut path = Vec::new();
         let mut at = root;
@@ -762,7 +817,7 @@ impl<T: ReadTxn> Disk<'_, T> {
             if let Some(state) = store.block_state(at) {
                 break state.clone();
             }
-            let block = self.block::<E>(at)?.message;
+            let block = self.block(at)?.message;
             if block.slot >= below {
                 return Err(Refusal::unusable(format!(
                     "block {at} is not at a lower slot than its child"
@@ -783,6 +838,7 @@ impl<T: ReadTxn> Disk<'_, T> {
                 .map_err(|err| deposits.not_replayed(block.message.slot, root, &err))?;
             self.transitions
                 .set(self.transitions.get().saturating_add(1));
+            self.share(&mut state);
             // A pruned ancestor can still be on the walk. The store holds only its descendants.
             if store.block(root).is_some() {
                 persist::install_block_state(store, root, state.clone())
@@ -795,12 +851,12 @@ impl<T: ReadTxn> Disk<'_, T> {
 
     /// The post-states from the nearest stored state up to `root`. One [`TransitionCaches`]
     /// covers the walk. The walk does not read the fork-choice store.
-    fn walked<E: Preset>(&self, root: Root) -> Result<Vec<(Root, BeaconState<E>)>, Refusal> {
+    fn walked(&self, root: Root) -> Result<Vec<(Root, BeaconState<E>)>, Refusal> {
         let mut path = Vec::new();
         let mut at = root;
         let mut below = u64::MAX;
         let mut state = loop {
-            let block = self.block::<E>(at)?.message;
+            let block = self.block(at)?.message;
             if block.slot >= below {
                 return Err(Refusal::unusable(format!(
                     "block {at} is not at a lower slot than its child"
@@ -830,7 +886,7 @@ impl<T: ReadTxn> Disk<'_, T> {
 
     /// Installs the rebuilt state of block `root` when it has none. A block that is not in `store`
     /// is refused before the disk is read.
-    fn ensure_state<E: Preset>(&self, store: &mut Store<E>, root: Root) -> Result<(), Refusal> {
+    fn ensure_state(&self, store: &mut Store<E>, root: Root) -> Result<(), Refusal> {
         if store.block_state(root).is_some() {
             return Ok(());
         }
@@ -849,7 +905,7 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// Keeps the state of the justified checkpoint of `store`, which `get_head` reads, and the
     /// post-state of its block. Each step that can move the checkpoint needs it: `on_tick` and
     /// `on_block` do not make the state.
-    fn keep_justified<E: Preset>(&self, store: &mut Store<E>) -> Result<(), Refusal> {
+    fn keep_justified(&self, store: &mut Store<E>) -> Result<(), Refusal> {
         let justified = store.justified_checkpoint().clone();
         if store.checkpoint_state(&justified).is_some() {
             return Ok(());
@@ -863,7 +919,7 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// The replay of a block gives its votes to fork choice, which reads the state of each
     /// attestation target. A target the store does not hold, or a walk that cannot rebuild it,
     /// leaves that vote as it is.
-    fn ensure_vote_targets<E: Preset>(
+    fn ensure_vote_targets(
         &self,
         store: &mut Store<E>,
         block: &SignedBeaconBlock<E>,
@@ -885,7 +941,7 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// `get_head` reads the state of each current-epoch block whose EMPTY or FULL node is a
     /// leaf (`get_voting_source`). A verified payload makes one of those nodes a leaf even when
     /// the block has a child.
-    fn ensure_current_epoch<E: Preset>(&self, store: &mut Store<E>) -> Result<(), Refusal> {
+    fn ensure_current_epoch(&self, store: &mut Store<E>) -> Result<(), Refusal> {
         let epoch = fork_choice::get_current_store_epoch(store);
         let roots: Vec<Root> = store
             .block_roots()
@@ -906,7 +962,7 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// The epoch boundary asks if the deposits of new keys are valid ([`Stored`]), and no state root
     /// covers this state. So with such a deposit, a stored block after the boundary must replay to
     /// its own state root on the result. Without such a block the state is refused.
-    fn checkpoint_state<E: Preset>(
+    fn checkpoint_state(
         &self,
         store: &Store<E>,
         checkpoint: &Checkpoint,
@@ -936,6 +992,7 @@ impl<T: ReadTxn> Disk<'_, T> {
             process_slots_with(&mut state, start, bls, &mut TransitionCaches::default())
         })
         .map_err(|err| deposits.not_replayed(start, checkpoint.root, &err))?;
+        self.share(&mut state);
         if let Some(child) = proof {
             let block = self.block(child)?;
             transition(
@@ -963,7 +1020,7 @@ fn child_after<E: Preset>(store: &Store<E>, root: Root, start: Slot) -> Option<R
 }
 
 fn install_bodies<E: Preset, T: ReadTxn>(
-    disk: &Disk<'_, T>,
+    disk: &Disk<'_, T, E>,
     store: &mut Store<E>,
 ) -> Result<(), Refusal> {
     let roots: Vec<Root> = store.block_roots().collect();
@@ -978,7 +1035,7 @@ fn install_bodies<E: Preset, T: ReadTxn>(
 /// fork choice reads before the first live import: the anchor, the justified block, and each
 /// block of the current epoch.
 fn install_states<E: Preset, T: ReadTxn>(
-    disk: &Disk<'_, T>,
+    disk: &Disk<'_, T, E>,
     store: &mut Store<E>,
 ) -> Result<(), Refusal> {
     let roots: Vec<Root> = store.block_roots().collect();
@@ -1014,7 +1071,7 @@ fn tip_root<E: Preset>(store: &Store<E>) -> Root {
 /// `on_tick` to `now`, the imports after `tip`, and `on_tick` again for its prune. The clock is
 /// first, so a block after the wall clock is an error.
 fn tick_and_replay<E: Preset, T: ReadTxn>(
-    disk: &Disk<'_, T>,
+    disk: &Disk<'_, T, E>,
     store: &mut Store<E>,
     records: &[ImportRecord],
     now: u64,
@@ -1034,7 +1091,7 @@ fn tick_and_replay<E: Preset, T: ReadTxn>(
 }
 
 fn replay<E: Preset, T: ReadTxn>(
-    disk: &Disk<'_, T>,
+    disk: &Disk<'_, T, E>,
     store: &mut Store<E>,
     records: &[ImportRecord],
     tip: u64,
@@ -1379,8 +1436,11 @@ mod tests {
     use crate::engine::verdict::ExecutionStatus;
     use crate::events::ChainEvents;
     use crate::import::block::PermitAll;
+    use crate::import::install::arm_core;
+    use crate::import::store::ImportStore;
     #[cfg(feature = "test-hooks")]
     use crate::import::store::BASE_RETRY_MS;
+    use crate::persist::budget::{Budget, Caps};
     #[cfg(feature = "test-hooks")]
     use crate::persist::durable::Step;
     use crate::persist::durable::{
@@ -1388,7 +1448,7 @@ mod tests {
     };
     use crate::persist::envelopes::envelope_of;
     use crate::persist::verdict_frame::{
-        advanced, arm_at, arm_told, arm_with, chained, child, clock_at, drive_and,
+        advanced, arm_at, arm_told, arm_with, chained, child, clock_at, clock_of, drive_and,
         drive_with_deposits, gloas_at_genesis, import_voting, produce, restart, root_at, tip_root,
         Drive, Driven, Errors, GENESIS_TIME, INVALID_SIGNATURE,
     };
@@ -1584,7 +1644,7 @@ mod tests {
         let chain = drive(&[1, 2, 3]);
         let config = ChainConfig::load(Network::Sepolia).unwrap();
         let steps = std::cell::Cell::new(0);
-        let disk = super::Disk {
+        let disk = super::Disk::<_, Spec> {
             txn: &chain.env.begin_ro_txn().unwrap(),
             schedule: &gloas_at_genesis(&config),
             config: &config,
@@ -1592,12 +1652,13 @@ mod tests {
             operator: chain.live.anchor_root(),
             before: chain.live.anchor_root(),
             base: None,
+            shared: std::cell::OnceCell::new(),
             progress: &|| steps.set(steps.get() + 1),
             rebuilt: std::cell::Cell::new(0),
             transitions: std::cell::Cell::new(0),
         };
         let tip = tip_root(&chain.live);
-        let end = disk.walk_down::<Spec>(tip, 0, |root| root == disk.operator);
+        let end = disk.walk_down(tip, 0, |root| root == disk.operator);
         assert!(matches!(end, Ok(super::WalkEnd::Met(at)) if at == disk.operator));
         assert_eq!(steps.get(), 4);
     }
@@ -1627,11 +1688,174 @@ mod tests {
             &gloas_at_genesis(&config),
             &config,
             now,
+            None,
             &|| (),
         )
         .unwrap();
         assert!(outcome.store.is_none());
         assert!(outcome.stats.fallbacks >= 1);
+    }
+
+    /// The state of the restart base of `chain`, decoded as a start does, and its block.
+    fn held(chain: &Driven) -> (BeaconState<Spec>, SignedBeaconBlock<Spec>) {
+        let base = base_of(chain);
+        let mut state = BeaconState::from_ssz_bytes(&base.state).unwrap();
+        let block = SignedBeaconBlock::from_ssz_bytes(&base.block).unwrap();
+        let computed = state_transition::state_root(&mut state).unwrap();
+        assert_eq!(computed, block.message.state_root);
+        (state, block)
+    }
+
+    /// [`super::restore_latest`] on the disk of `chain` at the wall clock of its tip.
+    fn restore_on(chain: &Driven, held: Option<&BeaconState<Spec>>) -> super::Outcome<Spec> {
+        let mut files = FileSet::open(chain.dir.path()).unwrap().0;
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let (schedule, now) = (gloas_at_genesis(&config), chain.live.time_ms());
+        let env = &chain.env;
+        super::restore_latest(env, &mut files, &schedule, &config, now, held, &|| ()).unwrap()
+    }
+
+    /// Where the memory of the first validator of `state` is. Two states that share the tree of their
+    /// registry have the same place.
+    fn registry(state: &BeaconState<Spec>) -> *const consensus_types::common::Validator {
+        state.validators.get(0).unwrap()
+    }
+
+    /// The registry of each state of `store`: the post-states and the state of the justified checkpoint.
+    fn registries(
+        store: &fork_choice::Store<Spec>,
+    ) -> Vec<*const consensus_types::common::Validator> {
+        let states = store.block_roots().filter_map(|at| store.block_state(at));
+        let justified = store.checkpoint_state(store.justified_checkpoint());
+        states.chain(justified).map(registry).collect()
+    }
+
+    /// Each state of the restored store shares its memory with the state that the caller holds, before
+    /// anything else touches the store: the ones with a row, the rebuilt ones and the justified one.
+    #[test]
+    fn each_restored_state_shares_its_memory_with_the_held_state() {
+        let slots: Vec<u64> = (1..=26).collect();
+        for chain in [drive_with(chained(&slots, false, None)), finalized()] {
+            let (held, _) = held(&chain);
+            let outcome = restore_on(&chain, Some(&held));
+            assert_eq!(outcome.stats.fallbacks, 0);
+            let store = outcome.store.unwrap();
+            let registries = registries(&store);
+            assert!(registries.len() > 3, "{} states", registries.len());
+            assert!(registries.iter().all(|at| *at == registry(&held)));
+            assert_same(&chain.live, &store);
+            let with_state = |root: &Root| store.block_state(*root).is_some();
+            for root in store.block_roots().filter(with_state) {
+                assert_own_state(&store, root);
+            }
+        }
+    }
+
+    /// The states with a row share the memory of the first one if the caller holds none, or one of
+    /// another chain.
+    #[test]
+    fn the_restored_states_share_their_memory_without_the_state_of_the_base() {
+        let slots: Vec<u64> = (1..=26).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let mut other = held(&chain).0;
+        other.genesis_validators_root = Root::repeat_byte(0x77);
+        state_transition::state_root(&mut other).unwrap();
+        for held in [None, Some(&other)] {
+            let outcome = restore_on(&chain, held);
+            assert_eq!(outcome.stats.fallbacks, 0);
+            let store = outcome.store.unwrap();
+            let registries = registries(&store);
+            assert!(registries.iter().all(|at| *at == registries[0]));
+            assert_same(&chain.live, &store);
+            let anchor = store.anchor_root();
+            assert_own_state(&store, anchor);
+        }
+    }
+
+    /// A state that a transition made shares what it has in common with the held state too: the rebuilt state
+    /// of the justified block, and the one of its checkpoint at an empty boundary.
+    #[test]
+    fn a_state_that_a_transition_made_shares_its_memory_with_the_held_state() {
+        let chain = justified_at_an_empty_boundary(Vec::new());
+        let justified = chain.live.justified_checkpoint();
+        let block = chain.live.block_state(justified.root).unwrap();
+        let ssz = advanced(block, justified.epoch * 8).as_ssz_bytes();
+        let mut held = BeaconState::<Spec>::from_ssz_bytes(&ssz).unwrap();
+        state_transition::state_root(&mut held).unwrap();
+        // The root of the block at `slot`, which the transition to the next slot writes.
+        let written = |state: &BeaconState<Spec>, slot| -> *const Root {
+            state.block_roots.get(slot).unwrap()
+        };
+
+        let outcome = restore_on(&chain, Some(&held));
+        assert!(outcome.stats.rebuilt_states > 0);
+        let store = outcome.store.unwrap();
+        let rebuilt = store.block_state(justified.root).unwrap();
+        assert_eq!((rebuilt.slot, written(rebuilt, 6)), (7, written(&held, 6)));
+        let state = store.checkpoint_state(justified).unwrap();
+        assert_eq!((state.slot, written(state, 7)), (8, written(&held, 7)));
+    }
+
+    /// The core of a start gives its anchor state to the restore, so its store after the start shares the
+    /// memory of the state that it had before.
+    #[test]
+    fn a_start_restores_onto_its_own_anchor_state() {
+        let slots: Vec<u64> = (1..=26).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let (state, block) = held(&chain);
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let millis = Arc::new(AtomicU64::new(chain.live.time_ms()));
+        let files = FileSet::open(chain.dir.path()).unwrap().0;
+        let schedule = gloas_at_genesis(&config);
+        let imports = ImportStore::new(Arc::clone(&chain.env), files, schedule).unwrap();
+        let core = ChainCore::from_anchor(state.clone(), block, config)
+            .unwrap()
+            .with_clock(clock_of(millis));
+        let budget = Arc::new(Budget::new(Caps::unlimited()));
+        let core = arm_core(core, imports, &chain.env, budget).unwrap();
+        assert_eq!(core.restore_stats().snapshot_epoch, Some(2));
+        let store = core.fork_choice_store();
+        assert_same(&chain.live, store);
+        assert!(registries(store).iter().all(|at| *at == registry(&state)));
+        let head = core.state(&core.head().block_root).unwrap();
+        assert_eq!(registry(head), registry(&state));
+    }
+
+    /// A restore without a usable snapshot leaves the store of the caller as it was, and `catch_up` goes on
+    /// with it. The states that it reads share the memory of the anchor state.
+    #[test]
+    fn a_restore_without_a_snapshot_leaves_the_anchor_store_to_catch_up() {
+        let chain = drive_with(chained(&[1, 2, 8, 9], false, None));
+        plant_corrupt_newest(&chain.env);
+        plant_garbage(&chain.env);
+        let (state, block) = held(&chain);
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let slot_ms = std::num::NonZeroU64::new(config.slot_duration_ms()).unwrap();
+        let mut store =
+            fork_choice::get_forkchoice_store(state.clone(), block.message, slot_ms).unwrap();
+        let (anchor, time) = (store.anchor_root(), store.time_ms());
+
+        let outcome = restore_on(&chain, store.block_state(anchor));
+        assert!(outcome.store.is_none());
+        assert_eq!(
+            (outcome.stats.fallbacks, outcome.stats.corrupt_states),
+            (2, 0)
+        );
+        assert_eq!((store.anchor_root(), store.time_ms()), (anchor, time));
+        assert_eq!(store.block_roots().collect::<Vec<_>>(), [anchor]);
+        assert_eq!(store.block_state(anchor), Some(&state));
+
+        let mut files = FileSet::open(chain.dir.path()).unwrap().0;
+        let (schedule, now) = (gloas_at_genesis(&config), chain.live.time_ms());
+        let env = &chain.env;
+        let caught =
+            super::catch_up(env, &mut files, &schedule, &config, &mut store, now, &|| ()).unwrap();
+        assert_eq!(
+            (caught.replayed_from, caught.replayed_to),
+            (Some(1), Some(9))
+        );
+        assert_same(&chain.live, &store);
+        assert!(registries(&store).iter().all(|at| *at == registry(&state)));
     }
 
     /// The base that `CURRENT` names.
@@ -2546,8 +2770,9 @@ mod tests {
         let mut files = FileSet::open(dir.path()).unwrap().0;
         let config = ChainConfig::load(Network::Sepolia).unwrap();
         let schedule = gloas_at_genesis(&config);
-        let err = super::restore_latest::<Spec>(&env, &mut files, &schedule, &config, 1, &|| ())
-            .expect_err("a missing anchor");
+        let err =
+            super::restore_latest::<Spec>(&env, &mut files, &schedule, &config, 1, None, &|| ())
+                .expect_err("a missing anchor");
         assert!(err.to_string().contains("no durable anchor"), "{err}");
     }
 

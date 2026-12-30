@@ -2064,7 +2064,9 @@ impl<E: Preset> ChainCore<E> {
             let Some((env, files, schedule)) = imports.disk_mut() else {
                 return Ok(());
             };
-            fc_restore::restore_latest(env, files, schedule, &self.config, now, &*progress)
+            // The restore decodes its states onto this one. `catch_up` below needs it if no snapshot is usable.
+            let held = self.store.block_state(self.store.anchor_root());
+            fc_restore::restore_latest(env, files, schedule, &self.config, now, held, &*progress)
                 .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
         };
         self.restore_stats = outcome.stats;

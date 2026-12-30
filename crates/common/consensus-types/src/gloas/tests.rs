@@ -205,3 +205,73 @@ fn rebase_on_keeps_the_values_and_the_hash_of_the_state() {
     assert_eq!(other.balances.to_vec().last().copied(), Some(3));
     assert_eq!(other.tree_hash_root(), other_root);
 }
+
+/// `decoded` reads its first validator from the tree of `base`.
+fn shares_the_registry(decoded: &BeaconState<Minimal>, base: &BeaconState<Minimal>) -> bool {
+    let first = |state: &BeaconState<Minimal>| state.validators.get(0).map(std::ptr::from_ref);
+    first(base).is_some() && first(decoded) == first(base)
+}
+
+/// `count` validators, with other values for each `seed` in all lists that have an entry for each one.
+fn with_registry(count: usize, seed: u64) -> BeaconState<Minimal> {
+    let mut state = zero_state::<Minimal>();
+    mutate_every_tree(&mut state);
+    let validator = state.validators.get(0).unwrap().clone();
+    for index in 1..count as u64 {
+        // Each third validator differs between two seeds.
+        let exit_epoch = if index % 3 == 0 { seed } else { FAR_FUTURE_EPOCH };
+        let validator = Validator { effective_balance: index, exit_epoch, ..validator.clone() };
+        state.validators.push(validator).unwrap();
+        state.balances.push(index + seed).unwrap();
+        state.previous_epoch_participation.push((index % 7) as u8).unwrap();
+        state.current_epoch_participation.push((seed % 7) as u8).unwrap();
+        state.inactivity_scores.push(index % 5 * seed).unwrap();
+    }
+    state.slot = seed;
+    state.apply_updates().unwrap();
+    state
+}
+
+/// The decode on a base gives the state of the plain decode, with the hash of a tree that shares nothing:
+/// on the same state, on another one, and on one with fewer or with more validators.
+#[test]
+fn a_decode_on_a_base_gives_the_same_state() {
+    let bytes = with_registry(100, 3).as_ssz_bytes();
+    let plain = BeaconState::<Minimal>::from_ssz_bytes(&bytes).unwrap();
+    let want = plain.tree_hash_root();
+    for base in [
+        with_registry(100, 3),
+        with_registry(100, 4),
+        with_registry(37, 4),
+        with_registry(164, 4),
+        zero_state(),
+    ] {
+        let _ = base.tree_hash_root();
+        let kept = base.clone();
+        let decoded = BeaconState::from_ssz_bytes_on(&bytes, &base).unwrap();
+        assert_eq!(decoded, plain);
+        assert_eq!(decoded.tree_hash_root(), want);
+        let has_validators = !base.validators.is_empty();
+        assert_eq!(shares_the_registry(&decoded, &base), has_validators);
+        assert_eq!(base, kept, "the base stays as it is");
+    }
+    assert!(!shares_the_registry(&plain, &with_registry(100, 3)));
+}
+
+/// Bytes that are cut or damaged give the result of the plain decode, also the error.
+#[test]
+fn a_decode_on_a_base_refuses_what_the_plain_decode_refuses() {
+    let base = with_registry(20, 3);
+    let bytes = with_registry(20, 4).as_ssz_bytes();
+    let mut refused = 0;
+    for at in (0..bytes.len()).step_by(41) {
+        let mut damaged = bytes.clone();
+        damaged[at] ^= 0x55;
+        for bytes in [&damaged[..], &bytes[..at]] {
+            let plain = BeaconState::<Minimal>::from_ssz_bytes(bytes);
+            refused += usize::from(plain.is_err());
+            assert_eq!(BeaconState::from_ssz_bytes_on(bytes, &base), plain, "byte {at}");
+        }
+    }
+    assert!(refused > 0);
+}

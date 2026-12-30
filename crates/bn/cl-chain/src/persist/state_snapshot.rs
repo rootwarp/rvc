@@ -299,7 +299,16 @@ pub fn decode<E: EthSpec>(
     state_root: &[u8; 32],
     value: &[u8],
 ) -> Result<BeaconState<E>, DecodeError> {
-    decode_ssz(state_root, &inflate(value)?)
+    decode_on(state_root, value, None)
+}
+
+/// [`decode()`] of a state that shares its equal subtrees with `base`.
+pub(crate) fn decode_on<E: EthSpec>(
+    state_root: &[u8; 32],
+    value: &[u8],
+    base: Option<&BeaconState<E>>,
+) -> Result<BeaconState<E>, DecodeError> {
+    decode_ssz_on(state_root, &inflate(value)?, base)
 }
 
 /// The `effective_balance` of each validator in one `states` row, by validator index.
@@ -348,13 +357,17 @@ fn inflate(value: &[u8]) -> Result<Vec<u8>, DecodeError> {
     Ok(ssz)
 }
 
-/// The state in `ssz`, whose root must be `state_root`.
-pub(crate) fn decode_ssz<E: EthSpec>(
+/// The state in `ssz`, whose root must be `state_root`. It shares its equal subtrees with `base`.
+pub(crate) fn decode_ssz_on<E: EthSpec>(
     state_root: &[u8; 32],
     ssz: &[u8],
+    base: Option<&BeaconState<E>>,
 ) -> Result<BeaconState<E>, DecodeError> {
-    let mut state = BeaconState::<E>::from_ssz_bytes(ssz)
-        .map_err(|err| DecodeError::Ssz(format!("{err:?}")))?;
+    let decoded = match base {
+        Some(base) => BeaconState::<E>::from_ssz_bytes_on(ssz, base),
+        None => BeaconState::<E>::from_ssz_bytes(ssz),
+    };
+    let mut state = decoded.map_err(|err| DecodeError::Ssz(format!("{err:?}")))?;
     let computed = hashed(&mut state).map_err(|err| DecodeError::State(err.to_string()))?;
     if computed != *state_root {
         return Err(DecodeError::Root {
@@ -1474,6 +1487,34 @@ mod tests {
         assert_eq!(stats.replayed_from_slot, Some(9));
         assert_eq!(stats.replayed_to_slot, Some(20));
         assert_eq!(Some(head_state(&restored)), live);
+    }
+
+    /// The base of a decode does not hide a corrupt row: the values that it lends are the ones in the row, and
+    /// the root covers all of them.
+    #[test]
+    fn a_base_hides_no_corrupt_row() {
+        let mut base = genesis_state::<Spec>(&[BALANCE; VALIDATORS]);
+        let held = hashed(&mut base).unwrap();
+        let mut state = base.clone();
+        *state.balances.get_mut(3).unwrap() += 1;
+        let stored = hashed(&mut state).unwrap();
+
+        let row = compress(&state).unwrap();
+        assert_eq!(decode_on(&stored, &row, Some(&base)).unwrap(), state);
+        // The row of another state, which is the one of the base.
+        let computed = held;
+        assert_eq!(
+            decode_on(&stored, &compress(&base).unwrap(), Some(&base)),
+            Err(DecodeError::Root { computed, stored })
+        );
+        let ssz = state.as_ssz_bytes();
+        for at in (0..ssz.len()).step_by(ssz.len() / 64) {
+            let mut damaged = ssz.clone();
+            damaged[at] ^= 1;
+            let plain = decode_ssz_on::<Spec>(&stored, &damaged, None);
+            assert!(plain.is_err(), "byte {at}");
+            assert_eq!(decode_ssz_on(&stored, &damaged, Some(&base)), plain);
+        }
     }
 
     /// A large row with a flipped header: the length is refused before any allocation.
