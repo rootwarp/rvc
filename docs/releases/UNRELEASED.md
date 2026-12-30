@@ -38,6 +38,13 @@ A batch over 128 blocks, 16,384 columns, or 8 MiB of column SSZ is split. No ite
   and `serve_envelopes`. Give the method to `cl-sync` in the `[methods]` table of
   `/etc/ethswarm/cl-p2p.toml`.
 
+## Beacon API: request limits cover streaming answers, id lists and validator POSTs
+
+- A response that still streams now counts as a request in flight. One client can have 8 open answers and all clients together 32, also for `/eth/v2/debug/beacon/states/{state_id}` and the unfiltered validator list. One more is 429.
+- The debug state SSZ has its own budget of 1 GiB. The 16 MiB budget of the JSON state routes does not apply to it.
+- Each comma-separated `id` of a validator list counts against the id budget.
+- `prepare_beacon_proposer` and `beacon_committee_subscriptions` check `Origin` and `Content-Type` before they read the body. `Origin` must be exactly `http(s)://host[:port]` with a loopback host. A body over 2 MiB or 32,768 items is 413 (#2069).
+
 ## Beacon API: root and finality checkpoints of the head state
 
 cl-api now answers `GET /eth/v1/beacon/states/head/root` and `GET /eth/v1/beacon/states/head/finality_checkpoints` from cl-chain, as it does for `states/head/fork`. Before, the two routes were 404 when the head was not at the start of an epoch. They are 503 when cl-chain does not answer. Update cl-chain before cl-api: an older cl-chain does not send the previous justified checkpoint, and `finality_checkpoints` of the head is then 503 (#2065).

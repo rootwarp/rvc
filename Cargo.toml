@@ -143,6 +143,8 @@ futures-util = { version = "0.3", default-features = false }
 #   does not look for the end of the answer first.
 # The test `the_answers_that_clients_do_not_read_are_bounded` of cl-chain covers it.
 hyper = "1"
+# The `Body` trait. cl-api wraps its response bodies.
+http-body = "1"
 http-body-util = "0.1"
 # The ipc ACL is a tower layer over http. hyper-util hands tonic a peer-checked Unix stream.
 # Versions and features match crates/ipc at eth-swarm a0b8f25. The root workspace there has neither.

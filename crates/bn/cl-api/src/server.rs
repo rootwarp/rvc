@@ -495,7 +495,7 @@ fn named_host(request: &Request) -> Result<Option<Authority>, ApiError> {
 
 /// `value` as `uri-host [":" port]` (RFC 9110 §7.2): no userinfo, a port of digits only, and an
 /// IPv6 address in brackets (`Authority` alone accepts `localhost:port` and `[garbage]`).
-fn host_and_port(value: &str) -> Option<Authority> {
+pub(crate) fn host_and_port(value: &str) -> Option<Authority> {
     let authority: Authority = value.parse().ok()?;
     let host = authority.host();
     let port = authority.as_str().strip_prefix(host)?;

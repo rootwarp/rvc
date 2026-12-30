@@ -37,8 +37,10 @@ mod tests {
     use http::{Request, StatusCode};
     use tokio::net::UnixListener;
     use tokio_stream::wrappers::UnixListenerStream;
+    use tower::ServiceExt;
     use tree_hash::TreeHash;
 
+    use crate::limits::DEFAULT_PER_CLIENT_CONCURRENCY;
     use crate::node_state::{ChainHead, NodeState};
     use crate::routes::beacon::BeaconStates;
     use crate::server::{HttpBind, DEFAULT_HTTP_ADDR};
@@ -295,6 +297,39 @@ mod tests {
             "A missing snapshot names the reason."
         );
 
+        drop(served.stop);
+        let _ = served.done.await;
+    }
+
+    /// Each open state download of the store keeps one of its client's slots until it is dropped.
+    #[tokio::test]
+    async fn an_open_state_download_holds_its_slot() {
+        let dir = tempfile::tempdir().expect("The test owns a temporary directory.");
+        let chain = Chain::open(dir.path(), false);
+        let served = served(&chain).await;
+        let (status, _, _) = ready_ssz(&served.app, STATE_PATH).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let open = || {
+            let request = Request::get(STATE_PATH)
+                .header(ACCEPT, "application/octet-stream")
+                .body(Body::empty())
+                .expect("The request builds.");
+            served.app.clone().oneshot(request)
+        };
+        let mut downloads = Vec::new();
+        for _ in 0..DEFAULT_PER_CLIENT_CONCURRENCY {
+            let response = open().await.expect("The router answers.");
+            assert_eq!(response.status(), StatusCode::OK);
+            downloads.push(response);
+        }
+        let refused = open().await.expect("The router answers.");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        downloads.pop();
+        let next = open().await.expect("The router answers.");
+        assert_eq!(next.status(), StatusCode::OK);
+
+        drop((downloads, next));
         drop(served.stop);
         let _ = served.done.await;
     }

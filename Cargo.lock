@@ -1164,6 +1164,7 @@ dependencies = [
  "futures-util",
  "gossip-validation",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",

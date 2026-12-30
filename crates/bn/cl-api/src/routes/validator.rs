@@ -5,23 +5,32 @@
 //! (`QueryService/NoteNodeValidators`). The fee recipient and the committee fields are not
 //! stored: this node does not produce a block yet. A body that is not the JSON of the Beacon
 //! API is 400. Without cl-chain the answer is 503.
+//!
+//! The headers are checked before the body is read: a foreign `Origin` is 403, and a body that is
+//! not `application/json` is 415. A body over 2 MiB, or an array over 32,768 items, is 413.
 
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use ethswarm_proto::chain::query_service_client::QueryServiceClient;
 use ethswarm_proto::chain::NoteNodeValidatorsRequest;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use tonic::transport::Channel;
 
-use crate::server::{ApiError, ApiState};
+use crate::server::{host_and_port, ApiError, ApiState};
 
 const CHAIN_DEADLINE: Duration = Duration::from_secs(5);
 const CHAIN_DOWN: &str = "Beacon chain is unavailable";
+/// Bytes of one POST body. A proposer preparation is about 92 bytes, so this is about 22,000 of them.
+const MAX_BODY_BYTES: usize = 2 << 20;
+/// Items of one POST body. More than [`MAX_BODY_BYTES`] holds of complete items, so it refuses
+/// only an array of items that are too short to be real.
+const MAX_ITEMS: usize = 32_768;
 
 /// The validator routes that name the indices of this node.
 pub fn routes() -> Router<ApiState> {
@@ -34,24 +43,36 @@ pub fn routes() -> Router<ApiState> {
             "/eth/v1/validator/beacon_committee_subscriptions",
             post(beacon_committee_subscriptions),
         )
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 async fn prepare_beacon_proposer(
     State(state): State<ApiState>,
-    headers: HeaderMap,
-    body: Bytes,
+    ValidatorIndices(indices): ValidatorIndices,
 ) -> Result<StatusCode, ApiError> {
-    check_post(&headers)?;
-    note(&state, indices_of(&body)?).await
+    note(&state, indices).await
 }
 
 async fn beacon_committee_subscriptions(
     State(state): State<ApiState>,
-    headers: HeaderMap,
-    body: Bytes,
+    ValidatorIndices(indices): ValidatorIndices,
 ) -> Result<StatusCode, ApiError> {
-    check_post(&headers)?;
-    note(&state, indices_of(&body)?).await
+    note(&state, indices).await
+}
+
+/// The validator indices of a POST. The body is read only after [`check_post`] accepts the headers.
+struct ValidatorIndices(Vec<u64>);
+
+impl<S: Send + Sync> FromRequest<S> for ValidatorIndices {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        check_post(request.headers())?;
+        let body = Bytes::from_request(request, state)
+            .await
+            .map_err(|refused| ApiError::new(refused.status(), refused.body_text()))?;
+        indices_of(&body).map(Self)
+    }
 }
 
 /// A validator POST is JSON. A foreign `Origin` is refused.
@@ -82,30 +103,28 @@ fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
 }
 
 fn reject_foreign_origin(headers: &HeaderMap) -> Result<(), ApiError> {
-    let Some(value) = headers.get(axum::http::header::ORIGIN) else {
-        return Ok(());
-    };
-    let refused = || ApiError::new(StatusCode::FORBIDDEN, "Origin is not allowed");
-    let Ok(origin) = value.to_str() else {
-        return Err(refused());
-    };
-    match origin_host(origin) {
-        Some(host) if local_origin_host(host) => Ok(()),
-        _ => Err(refused()),
+    let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+    if origins.all(|origin| origin.to_str().is_ok_and(is_local_origin)) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Origin is not allowed",
+        ))
     }
 }
 
-fn origin_host(origin: &str) -> Option<&str> {
-    let rest = origin
+/// Whether `origin` is `http(s)://host[:port]` (RFC 6454 §6.2) with a loopback name as the host.
+/// [`host_and_port`] refuses userinfo, a path, a query, a fragment, and text after `]`.
+fn is_local_origin(origin: &str) -> bool {
+    let authority = origin
         .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))?;
-    let hostport = rest.split('/').next()?;
-    if let Some(inner) = hostport.strip_prefix('[') {
-        let end = inner.find(']')?;
-        Some(&hostport[..=end + 1])
-    } else {
-        Some(hostport.split(':').next().filter(|host| !host.is_empty())?)
-    }
+        .or_else(|| origin.strip_prefix("http://"))
+        .and_then(host_and_port);
+    authority.is_some_and(|authority| {
+        let host = authority.host();
+        (authority.as_str() == host || authority.port_u16().is_some()) && local_origin_host(host)
+    })
 }
 
 fn local_origin_host(host: &str) -> bool {
@@ -113,6 +132,16 @@ fn local_origin_host(host: &str) -> bool {
 }
 
 fn indices_of(body: &[u8]) -> Result<Vec<u64>, ApiError> {
+    // Counts the items without keeping them, before the array is built.
+    let count = serde_json::from_slice::<Vec<IgnoredAny>>(body)
+        .map_err(|_| ApiError::bad_request("Invalid JSON"))?
+        .len();
+    if count > MAX_ITEMS {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Too many validators in request",
+        ));
+    }
     let value: Value =
         serde_json::from_slice(body).map_err(|_| ApiError::bad_request("Invalid JSON"))?;
     let items = value
@@ -162,6 +191,9 @@ async fn note_on(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use super::*;
     use crate::node_state::NodeState;
@@ -252,5 +284,137 @@ mod tests {
             .unwrap();
         let (status, _, _) = request(&app, local).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    const PREPARE: &str = "/eth/v1/validator/prepare_beacon_proposer";
+    const SUBSCRIBE: &str = "/eth/v1/validator/beacon_committee_subscriptions";
+
+    /// Only `http(s)://` and a local host, with a port or without one, is a local `Origin`.
+    #[test]
+    fn an_origin_is_parsed_strictly() {
+        let check = |origins: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for origin in origins {
+                headers.append(http::header::ORIGIN, origin.parse().unwrap());
+            }
+            reject_foreign_origin(&headers).map_err(|refused| refused.status)
+        };
+        for origin in [
+            "http://localhost",
+            "http://localhost:5052",
+            "https://LOCALHOST:3000",
+            "http://127.0.0.1:5052",
+            "http://[::1]",
+            "http://[::1]:5052",
+        ] {
+            assert_eq!(check(&[origin]), Ok(()), "{origin}");
+        }
+        for origin in [
+            "http://localhost:5052@evil.com",
+            "http://localhost@evil.com",
+            "http://evil.com@localhost",
+            "http://[::1]evil.com",
+            "http://[::1]:5052@evil.com",
+            "http://[::1].evil.com:5052",
+            "http://localhost.evil.com",
+            "http://localhost:5052/",
+            "http://localhost/path",
+            "http://localhost?query",
+            "http://localhost#fragment",
+            "http://localhost:",
+            "http://localhost:port",
+            "http://localhost:99999",
+            "http://localhost:5052:5052",
+            "http://",
+            "ftp://localhost",
+            "localhost:5052",
+            "null",
+            "",
+        ] {
+            assert_eq!(check(&[origin]), Err(StatusCode::FORBIDDEN), "{origin}");
+        }
+        assert_eq!(
+            check(&["http://localhost", "http://evil.com"]),
+            Err(StatusCode::FORBIDDEN),
+            "each Origin counts"
+        );
+    }
+
+    /// The audit's two origins are refused through the router, on both routes.
+    #[tokio::test]
+    async fn a_disguised_foreign_origin_is_refused() {
+        let app = router(testing::api_state(NodeState::new(testing::clock())));
+        for uri in [PREPARE, SUBSCRIBE] {
+            for origin in ["http://localhost:5052@evil.com", "http://[::1]evil.com"] {
+                let req = Request::post(uri)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(http::header::ORIGIN, origin)
+                    .body(Body::from("[]"))
+                    .unwrap();
+                let (status, _, _) = request(&app, req).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {origin}");
+            }
+        }
+    }
+
+    /// The headers are checked first: a refused POST does not read one byte of its body.
+    #[tokio::test]
+    async fn a_refused_post_does_not_read_its_body() {
+        let app = router(testing::api_state(NodeState::new(testing::clock())));
+        for uri in [PREPARE, SUBSCRIBE] {
+            for (content_type, origin, want) in [
+                ("text/plain", None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+                (
+                    "application/json",
+                    Some("https://evil.example"),
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let read = Arc::new(AtomicUsize::new(0));
+                let reads = read.clone();
+                // 64 MiB, far above the body limit.
+                let chunks = (0..64).map(move |_| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, std::convert::Infallible>(Bytes::from(vec![b' '; 1 << 20]))
+                });
+                let mut req = Request::post(uri).header(http::header::CONTENT_TYPE, content_type);
+                if let Some(origin) = origin {
+                    req = req.header(http::header::ORIGIN, origin);
+                }
+                let body = Body::from_stream(futures_util::stream::iter(chunks));
+                let (status, _, _) = request(&app, req.body(body).unwrap()).await;
+                assert_eq!(status, want, "{uri}");
+                assert_eq!(read.load(Ordering::SeqCst), 0, "{uri} read its body");
+            }
+        }
+    }
+
+    /// A body over the byte limit is 413 with the error body of the Beacon API.
+    #[tokio::test]
+    async fn an_oversized_body_is_413() {
+        let app = router(testing::api_state(NodeState::new(testing::clock())));
+        let body = " ".repeat((2 << 20) + 1);
+        for uri in [PREPARE, SUBSCRIBE] {
+            let (status, bytes) = post(&app, uri, &body).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(json(&bytes)["code"], 413);
+        }
+    }
+
+    /// An array over the item limit is 413, although its bytes fit. One at the limit is read.
+    #[tokio::test]
+    async fn an_array_with_too_many_items_is_413() {
+        let app = router(testing::api_state(NodeState::new(testing::clock())));
+        let items = |count: usize| {
+            let items = vec![r#"{"validator_index":"1"}"#; count].join(",");
+            assert!(items.len() < 2 << 20);
+            format!("[{items}]")
+        };
+        assert_eq!(indices_of(items(32_768).as_bytes()).unwrap().len(), 32_768);
+        for uri in [PREPARE, SUBSCRIBE] {
+            let (status, bytes) = post(&app, uri, &items(32_769)).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(json(&bytes)["code"], 413);
+        }
     }
 }

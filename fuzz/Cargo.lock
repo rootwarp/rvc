@@ -868,6 +868,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "http",
+ "http-body",
  "hyper-util",
  "ipc",
  "network-config",

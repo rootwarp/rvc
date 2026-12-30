@@ -29,6 +29,8 @@ form_urlencoded = { workspace = true }
 # The workspace entry keeps default features off, as eth-swarm a0b8f25 does.
 futures-util = { workspace = true }
 http = { workspace = true }
+# `limits` wraps a response body: it holds the concurrency slots and counts the bytes.
+http-body = { workspace = true }
 # The server's connections: auto::Builder, TokioTimer and TowerToHyperService.
 # The workspace hyper-util entry enables `tokio`. This line adds `http1`, `server`, and `service`.
 hyper-util = { workspace = true, features = ["http1", "server", "service"] }
