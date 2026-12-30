@@ -4,14 +4,19 @@
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::core::publish::Publisher;
 use cl_chain::core::{queue, ChainCore, CoreSender};
+use cl_chain::events::ChainEvents;
 use cl_chain::import::columns::ColumnImport;
 use cl_chain::import::service::ImportServer;
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
+use cl_chain::reqresp::{
+    ChainStatus, ColumnServer, ColumnStore, ServeBudget, ServeClock, ViewStatus,
+};
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
-use cl_chain_columns::{BlockLink, Column, ColumnWriter};
+use cl_chain_columns::{BlockLink, Column, ColumnWriter, CustodyRecord};
 use consensus_types::gloas::{DataColumnSidecar, SignedBeaconBlock};
-use consensus_types::primitives::Root;
+use consensus_types::primitives::{Root, U256};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::chain::import_service_client::ImportServiceClient;
@@ -449,10 +454,13 @@ async fn a_fulu_blob_ancestor_is_the_pending_parent() {
     );
 }
 
+/// `base` at `slot`. In a chain of these blocks, each one builds on the payload of its parent.
 fn shifted(base: &Block, slot: u64, parent: Root) -> Block {
     let mut block = base.clone();
     block.message.slot = slot;
     block.message.parent_root = parent;
+    let bid = &mut block.message.body.signed_execution_payload_bid.message;
+    bid.parent_block_hash = bid.block_hash;
     block
 }
 
@@ -661,6 +669,219 @@ async fn a_pruned_prefix_does_not_pin_the_serving_floor() {
         Some(kept),
         "earliest_available_slot can move to the retained slot"
     );
+}
+
+/// What the block of a slot has in the chain of [`chain_of`].
+#[derive(Clone, Copy, PartialEq)]
+enum Payload {
+    /// The bid has no blob commitments.
+    Blobless,
+    /// The bid has blob commitments, and the next block builds on the payload.
+    Full,
+    /// The bid has blob commitments, and the next block does not build on the payload.
+    Empty,
+}
+
+/// Gloas blocks from slot 1 on. The parent of the first one is not stored.
+fn chain_of(base: &Block, payloads: &[Payload]) -> Vec<Block> {
+    let (mut parent, mut full) = (Root::repeat_byte(0xaa), Root::repeat_byte(0xab));
+    let mut blocks = Vec::new();
+    for (slot, payload) in (1u64..).zip(payloads) {
+        let mut block = shifted(base, slot, parent);
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = full;
+        bid.block_hash = Root::left_padding_from(&slot.to_be_bytes());
+        if *payload == Payload::Blobless {
+            bid.blob_kzg_commitments = Default::default();
+        }
+        if *payload != Payload::Empty {
+            full = bid.block_hash;
+        }
+        parent = block.message.tree_hash_root();
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// A finalized chain whose last block is a checkpoint with columns.
+struct Backfill {
+    _dir: tempfile::TempDir,
+    blocks: Vec<Block>,
+    columns: Arc<ColumnWriter>,
+    stream: Stream,
+}
+
+impl Backfill {
+    async fn new(payloads: &[Payload]) -> Self {
+        let (base, config, core) = blob_block();
+        let blocks = chain_of(&base, payloads);
+        let dir = tempfile::tempdir().unwrap();
+        let (env, columns) = open_chain(dir.path(), &blocks, &config);
+        gap_at(&columns, blocks.last().unwrap());
+        let stream = Stream::open(env, Arc::clone(&columns), config, core).await;
+        Self {
+            _dir: dir,
+            blocks,
+            columns,
+            stream,
+        }
+    }
+
+    fn root(&self, slot: u64) -> [u8; 32] {
+        let block = self.blocks.iter().find(|b| b.message.slot == slot);
+        block.unwrap().message.tree_hash_root().0
+    }
+
+    /// Imports the custody column of each of `slots`, one batch for each.
+    async fn import(&mut self, slots: &[u64]) {
+        for slot in slots {
+            let block = self.blocks.iter().find(|b| b.message.slot == *slot);
+            let column = column_of(block.unwrap(), COLUMN, 0x11);
+            let answer = self.stream.import_columns(vec![column]).await;
+            assert!(answer.error.is_none(), "slot {slot}: {:?}", answer.error);
+        }
+    }
+
+    /// The backfill floor and the contiguous slot.
+    fn floors(&self) -> (Option<u64>, Option<u64>) {
+        let reader = self.columns.reader();
+        (
+            reader.backfill_from().unwrap(),
+            reader.contiguous_from().unwrap(),
+        )
+    }
+
+    fn link(&self, slot: u64) -> Option<BlockLink> {
+        self.columns.reader().link_of(&self.root(slot)).unwrap()
+    }
+}
+
+/// #2083: a block with no blobs has no column, so the floor is not at the first stored column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blobless_prefix_lowers_the_serving_floor() {
+    use Payload::{Blobless, Full};
+    let mut node = Backfill::new(&[Blobless, Full, Full]).await;
+    node.import(&[2]).await;
+    let first = node.columns.reader().first_stored_slot().unwrap();
+    assert_eq!(first, Some(2));
+    assert_eq!(node.floors(), (Some(1), Some(1)));
+    // The next import does not raise it.
+    node.import(&[2]).await;
+    assert_eq!(node.floors(), (Some(1), Some(1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_with_only_blobless_blocks_below_it_lowers_the_serving_floor() {
+    use Payload::{Blobless, Full};
+    let mut node = Backfill::new(&[Blobless, Blobless, Full]).await;
+    node.import(&[3]).await;
+    let first = node.columns.reader().first_stored_slot().unwrap();
+    assert_eq!(first, Some(3), "the first stored slot is the checkpoint");
+    assert_eq!(node.floors(), (Some(1), Some(1)));
+}
+
+/// The bid of an EMPTY block has commitments, but nobody has a column of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_gloas_block_does_not_hold_the_serving_floor() {
+    use Payload::{Blobless, Empty, Full};
+    let mut node = Backfill::new(&[Full, Empty, Empty, Blobless, Full, Full]).await;
+    node.import(&[5, 1]).await;
+    assert_eq!(node.floors(), (Some(1), Some(1)));
+    assert_eq!(
+        node.link(5),
+        Some(BlockLink::Parent(node.root(1))),
+        "no block waits for the columns of an EMPTY block"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_first_block_lowers_the_serving_floor() {
+    use Payload::{Empty, Full};
+    let mut node = Backfill::new(&[Empty, Full, Full]).await;
+    // The live fetch does not know yet that the parent is EMPTY.
+    let bytes = column_of(&node.blocks[1], COLUMN, 0x11).as_ssz_bytes();
+    let row = [Column {
+        index: COLUMN,
+        ssz: &bytes,
+    }];
+    let waits = BlockLink::Pending(node.root(1), 1);
+    node.columns
+        .write_retained_block_columns(2, &node.root(2), waits, &row)
+        .unwrap();
+    node.import(&[2]).await;
+    assert_eq!(node.floors(), (Some(1), Some(1)));
+    assert_eq!(node.link(2), Some(BlockLink::Gap));
+    let waiting = node.columns.reader().snapshot().unwrap();
+    assert_eq!(waiting.first_pending_target(0, 4, None).unwrap(), None);
+}
+
+/// The floor stops above a FULL block that lacks its columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_gloas_block_without_columns_holds_the_serving_floor() {
+    use Payload::{Blobless, Full};
+    let mut node = Backfill::new(&[Blobless, Full, Blobless, Full, Full]).await;
+    node.import(&[4]).await;
+    assert_eq!(node.floors(), (Some(3), Some(3)));
+    assert_eq!(
+        node.link(4),
+        Some(BlockLink::Pending(node.root(2), 2)),
+        "slot 4 waits for the FULL block"
+    );
+    node.import(&[2]).await;
+    assert_eq!(node.floors(), (Some(1), Some(1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blobless_prefix_is_not_claimed_below_the_retained_slot() {
+    use Payload::{Blobless, Full};
+    let mut node = Backfill::new(&[Blobless, Blobless, Blobless, Full, Full]).await;
+    node.columns.prune_before(2).unwrap();
+    node.import(&[4]).await;
+    assert_eq!(node.floors(), (Some(2), Some(2)));
+}
+
+/// #2083: the Status after a backfill whose first block has no blobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_claims_slot_0_after_a_backfill_with_a_blobless_first_block() {
+    use Payload::{Blobless, Empty, Full};
+    struct Always;
+    impl ServeClock for Always {
+        fn serve_range(&self) -> Option<(u64, u64)> {
+            Some((0, 1000))
+        }
+        fn fork_digest(&self, _: u64) -> Option<[u8; 4]> {
+            Some([0; 4])
+        }
+    }
+    let mut node = Backfill::new(&[Blobless, Full, Empty, Full]).await;
+    let custody = CustodyRecord {
+        cgc: 4,
+        cgc_set_slot: 4,
+        ..Default::default()
+    };
+    node.columns.set_custody(&custody).unwrap();
+    node.import(&[2]).await;
+    let server = ColumnServer::new(
+        Arc::clone(&node.columns) as Arc<dyn ColumnStore>,
+        U256::ZERO,
+        Arc::new(Always),
+        ServeBudget::default(),
+    );
+    assert_eq!(server.earliest_available_slot(), Some(1));
+    assert_eq!(server.status_floor(), Ok(1));
+
+    let f = fixture();
+    let state = f.core.state(&f.core.head().block_root).unwrap();
+    let genesis = Genesis {
+        genesis_time: state.genesis_time,
+        genesis_validators_root: *state.genesis_validators_root,
+    };
+    let net = ChainNetwork::new("cl-chain/test", f.config, genesis).unwrap();
+    let (publisher, views) = Publisher::new(ChainEvents::new(8));
+    let _core = f.core.with_publisher(publisher).unwrap();
+    let status = ViewStatus::new(&net, views, Arc::new(system_ms), Arc::new(server));
+    let told = status.status().await.unwrap();
+    assert_eq!(told.earliest_available_slot, 0);
 }
 
 fn fulu_schedule() -> ForkSchedule {

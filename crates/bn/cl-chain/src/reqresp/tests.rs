@@ -2475,6 +2475,76 @@ fn a_checkpoint_gap_drops_after_backfill_chunks() {
     );
 }
 
+/// #2083: slot 1 has no blobs, so the lowest stored columns are of slot 2, whose link is a gap.
+fn blobless_first_slot() -> (tempfile::TempDir, Arc<ColumnWriter>, ColumnServer) {
+    let (dir, writer) = store();
+    put_root(&writer, 2, root(2), BlockLink::Gap, &CUSTODY);
+    put_root(&writer, 3, root(3), BlockLink::Parent(root(2)), &CUSTODY);
+    writer
+        .finalize_held(3, &HashSet::from([root(2), root(3)]), 2, 2)
+        .unwrap();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 3);
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    );
+    (dir, writer, server)
+}
+
+#[test]
+fn a_verified_blobless_prefix_lowers_the_serving_floor_below_the_first_column() {
+    let (_dir, writer, server) = blobless_first_slot();
+    assert_eq!(server.earliest_available_slot(), Some(3));
+    writer.record_serving_floor(1, &[]).unwrap();
+    assert_eq!(writer.reader().first_stored_slot().unwrap(), Some(2));
+    assert_eq!(writer.reader().backfill_from().unwrap(), Some(1));
+    assert_eq!(server.earliest_available_slot(), Some(1));
+    assert_eq!(server.status_floor(), Ok(1));
+    for start in [0, 1, 2] {
+        let served = server.by_range(start, 4 - start, &[1], None).unwrap();
+        assert_eq!(keys(&served), [(2, 1), (3, 1)], "from slot {start}");
+    }
+    assert_eq!(server.by_range(0, 2, &[1], None), Ok(Vec::new()));
+    writer.note_backfill_floor().unwrap();
+    assert_eq!(server.status_floor(), Ok(1), "the next import keeps it");
+}
+
+#[test]
+fn a_later_gap_ends_the_claim_of_a_verified_blobless_prefix() {
+    let (_dir, writer, server) = blobless_first_slot();
+    writer.record_serving_floor(1, &[]).unwrap();
+    put_root(&writer, 6, root(6), BlockLink::Gap, &CUSTODY);
+    let server = server.following(following_every_block());
+    assert_eq!(server.earliest_available_slot(), Some(6));
+    let why = unavailable(server.by_range(1, 6, &[1], None));
+    assert!(why.contains("below earliest_available_slot 6"), "{why}");
+    let snapshot = snap(&writer);
+    let why = unavailable(columns_by_range(&snapshot, 4, 3, &[1], &view(Some(1))));
+    assert!(why.contains("before slot 6"), "{why}");
+}
+
+#[test]
+fn a_verified_prefix_with_no_column_is_claimed() {
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 5);
+    writer.finalize_held(5, &HashSet::new(), 5, 5).unwrap();
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    );
+    assert_eq!(server.earliest_available_slot(), None);
+    writer.record_serving_floor(1, &[]).unwrap();
+    assert_eq!(writer.reader().first_stored_slot().unwrap(), None);
+    assert_eq!(server.earliest_available_slot(), Some(1));
+    assert_eq!(server.status_floor(), Ok(1));
+}
+
 #[test]
 fn a_newest_first_backfill_serves_across_chunk_boundaries() {
     let (_dir, writer) = store();

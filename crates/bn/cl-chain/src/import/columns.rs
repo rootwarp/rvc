@@ -76,7 +76,6 @@ impl<E, V> ColumnImport<E, V> {
 struct Ready {
     slot: u64,
     root: Root,
-    parent: Root,
     index: u64,
     ssz: Vec<u8>,
 }
@@ -137,13 +136,13 @@ impl<E: Preset, V: KzgVerifier> ColumnImport<E, V> {
                 let txn = env.begin_ro_txn().map_err(|e| e.to_string())?;
                 let stored = blocks::stored(&txn, &root.0).map_err(|e| e.to_string())?;
                 let canonical = on_finalized_chain(&txn, slot, root.0)?;
-                Ok(stored.map(|b| (b.slot, b.parent, b.ssz.into_owned(), canonical)))
+                Ok(stored.map(|b| (b.slot, b.ssz.into_owned(), canonical)))
             })
             .await
             .map_err(|e| ColumnError::batch(ErrorCode::ResourceUnavailable, e.to_string()))?
             .map_err(|why: String| ColumnError::batch(ErrorCode::ResourceUnavailable, why))?
         };
-        let Some((slot, parent, ssz, canonical)) = stored else {
+        let Some((slot, ssz, canonical)) = stored else {
             return Err(bad(
                 ErrorCode::NotFound,
                 "the block of the column is not stored".into(),
@@ -213,7 +212,6 @@ impl<E: Preset, V: KzgVerifier> ColumnImport<E, V> {
             KzgOutcome::Valid => Ok(Ready {
                 slot: sidecar.slot,
                 root: sidecar.root,
-                parent: Root::from(parent),
                 index: sidecar.index,
                 ssz: wire.ssz,
             }),
@@ -226,26 +224,28 @@ impl<E: Preset, V: KzgVerifier> ColumnImport<E, V> {
     }
 
     async fn write(&self, ready: Vec<Ready>) -> Result<(), ColumnError> {
-        type Group = (Root, Vec<(u64, Vec<u8>)>);
-        let mut by_block: BTreeMap<(u64, Root), Group> = BTreeMap::new();
+        type Rows = Vec<(u64, Vec<u8>)>;
+        let mut by_block: BTreeMap<(u64, Root), Rows> = BTreeMap::new();
         for column in ready {
             by_block
                 .entry((column.slot, column.root))
-                .or_insert_with(|| (column.parent, Vec::new()))
-                .1
+                .or_default()
                 .push((column.index, column.ssz));
         }
         let store = Arc::clone(&self.columns);
         let env = Arc::clone(&self.env);
         tokio::task::spawn_blocking(move || {
-            for ((slot, root), (parent, columns)) in by_block {
+            for ((slot, root), columns) in by_block {
                 let rows: Vec<_> = columns
                     .iter()
                     .map(|(index, ssz)| Column { index: *index, ssz })
                     .collect();
                 let unavailable = |e: String| ColumnError::batch(ErrorCode::ResourceUnavailable, e);
                 let txn = env.begin_ro_txn().map_err(|e| unavailable(e.to_string()))?;
-                let link = link_of::<E>(&txn, parent).map_err(unavailable)?;
+                let snapshot = store.reader().snapshot();
+                let snapshot = snapshot.map_err(|e| unavailable(e.to_string()))?;
+                let link = link_of::<E>(&txn, &snapshot, root.0).map_err(unavailable)?;
+                drop(snapshot);
                 let canonical = on_finalized_chain(&txn, slot, root.0).map_err(unavailable)?;
                 drop(txn);
                 if !canonical {
@@ -305,16 +305,57 @@ fn on_finalized_chain(
     Ok(covered && finalized::root_at(txn, slot).map_err(|e| e.to_string())? == Some(root))
 }
 
+/// What a stored Fulu or Gloas block says of its blob columns.
+struct BlobNeed {
+    has_blobs: bool,
+    /// `block_hash` and `parent_block_hash` of a Gloas bid. `None` for Fulu.
+    bid: Option<([u8; 32], [u8; 32])>,
+}
+
+impl BlobNeed {
+    /// `None` when the bytes are not a block of either fork.
+    fn of<E: Preset>(ssz: &[u8]) -> Option<Self> {
+        if let Ok(block) = gloas::SignedBeaconBlock::<E>::from_ssz_bytes(ssz) {
+            let bid = &block.message.body.signed_execution_payload_bid.message;
+            return Some(Self {
+                has_blobs: !bid.blob_kzg_commitments.is_empty(),
+                bid: Some((bid.block_hash.0, bid.parent_block_hash.0)),
+            });
+        }
+        let block = fulu::SignedBeaconBlock::<E>::from_ssz_bytes(ssz).ok()?;
+        Some(Self {
+            has_blobs: !block.message.body.blob_kzg_commitments.is_empty(),
+            bid: None,
+        })
+    }
+
+    /// The payload that a Gloas block builds on.
+    fn builds_on(&self) -> Option<[u8; 32]> {
+        self.bid.map(|(_, parent)| parent)
+    }
+
+    /// Whether the chain must have columns of this block. `child` is the payload that the next block of
+    /// the chain builds on. A Gloas block is EMPTY when that is not its own payload: its bid has
+    /// commitments, but there are no columns. With no Gloas child, that is not known.
+    fn needs_columns(&self, child: Option<[u8; 32]>) -> bool {
+        let is_empty = matches!((self.bid, child), (Some((own, _)), Some(on)) if own != on);
+        self.has_blobs && !is_empty
+    }
+}
+
 /// A verified serving floor and the links of the blob blocks on that finalized walk.
 struct VerifiedFloor {
     slot: u64,
     links: Vec<(cl_chain_columns::BlockRoot, BlockLink)>,
 }
 
-/// The serving floor at `max(first_stored_slot, retained_from)`, when every canonical blob
-/// block from there up to the contiguous slot holds its custody columns.
-/// A missing block, a blob block without its columns, or bytes that are not a Fulu or Gloas
-/// block yields `None`. A block below the retained slot is outside the walk.
+/// The lowest slot below the contiguous slot from which each block of the finalized chain that needs
+/// columns holds the custody columns.
+///
+/// The walk goes down from the finalized block. A block with no blobs and an EMPTY Gloas block need no
+/// columns, so the floor can be below the first stored slot. The walk ends above a block that lacks its
+/// columns, a block that is not stored, and bytes that are not a Fulu or Gloas block. It does not go below
+/// the retained slot. `None` when it verifies no block below the contiguous slot.
 fn verified_serving_slot<E: Preset>(
     txn: &impl store_schema::txn::ReadTxn,
     store: &ColumnWriter,
@@ -324,21 +365,12 @@ fn verified_serving_slot<E: Preset>(
     let Some(contiguous) = snapshot.contiguous_from().map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    let Some(first) = snapshot.first_stored_slot().map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    // `first_stored_slot` never rises when old columns are pruned. The walk stops at the
-    // slot columns are still kept from.
     let retained = snapshot
         .retained_from()
         .map_err(|e| e.to_string())?
         .unwrap_or(0);
-    let first = first.max(retained);
-    if first >= contiguous {
-        return Ok(None);
-    }
     let required = snapshot.custody_columns().map_err(|e| e.to_string())?;
-    if required.is_empty() {
+    if required.is_empty() || retained >= contiguous {
         return Ok(None);
     }
     let Some(stamp) = stamp::read(txn).map_err(|e| e.to_string())? else {
@@ -348,63 +380,74 @@ fn verified_serving_slot<E: Preset>(
         return Ok(None);
     }
     let mut root = stamp.finalized_root;
-    let mut covered = false;
+    let mut above = None;
+    let mut child = None;
+    let mut floor = None;
     let mut blobs = Vec::new();
-    loop {
-        let Some(block) = blocks::stored(txn, &root).map_err(|e| e.to_string())? else {
+    while let Some(block) = blocks::stored(txn, &root).map_err(|e| e.to_string())? {
+        if above.is_some_and(|above| block.slot >= above) {
             return Ok(None);
-        };
-        if block.slot < first {
+        }
+        if block.slot < retained {
+            // The chain has no block from the retained slot up to the last verified one.
+            floor = floor.map(|_| retained);
             break;
         }
-        let blobs_here = blocks::has_blobs::<E>(&block.ssz);
-        let held = blobs_here == Some(true) && columns_held(&snapshot, &root, &required)?;
-        if block.slot < contiguous {
-            covered = true;
-            match blobs_here {
-                Some(false) => {}
-                Some(true) if held => blobs.push((block.slot, root)),
-                _ => return Ok(None),
-            }
-        } else if held {
+        let need = BlobNeed::of::<E>(&block.ssz);
+        let held = need.as_ref().is_some_and(|need| need.has_blobs)
+            && columns_held(&snapshot, &root, &required)?;
+        if held {
             blobs.push((block.slot, root));
         }
-        if block.slot <= first {
+        if block.slot < contiguous {
+            let is_verified = need
+                .as_ref()
+                .is_some_and(|need| held || !need.needs_columns(child));
+            if !is_verified {
+                break;
+            }
+            floor = Some(block.slot);
+        }
+        if block.slot == retained {
             break;
         }
-        let Some(parent) = blocks::stored(txn, &block.parent).map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        if parent.slot >= block.slot {
-            return Ok(None);
-        }
+        above = Some(block.slot);
+        child = need.and_then(|need| need.builds_on());
         root = block.parent;
     }
-    if !covered {
+    let Some(slot) = floor else {
         return Ok(None);
-    }
+    };
     blobs.reverse();
-    let links = floor_links::<E>(txn, &snapshot, &blobs, &required)?;
-    Ok(Some(VerifiedFloor { slot: first, links }))
+    let links = floor_links::<E>(txn, &snapshot, slot, &blobs, &required)?;
+    Ok(Some(VerifiedFloor { slot, links }))
 }
 
 /// Parent links for every blob block on the walk except the lowest.
-/// The lowest stays pending on its blob ancestor until that ancestor's columns are stored.
+/// The lowest stays pending on its blob ancestor until that ancestor's columns are stored. When it waits for
+/// a block of the verified walk, that block is EMPTY and its columns never come: it gets a gap.
 fn floor_links<E: Preset>(
     txn: &impl store_schema::txn::ReadTxn,
     snapshot: &cl_chain_columns::Snapshot<'_>,
+    floor: u64,
     blobs: &[(u64, [u8; 32])],
     required: &[u64],
 ) -> Result<Vec<(cl_chain_columns::BlockRoot, BlockLink)>, String> {
     let mut links = Vec::with_capacity(blobs.len());
     if let Some((_, lowest)) = blobs.first() {
-        if let Some((ancestor, slot)) = nearest_blob::<E>(txn, *lowest)? {
+        if let Some((ancestor, slot)) = nearest_blob::<E>(txn, snapshot, *lowest)? {
             let link = if columns_held(snapshot, &ancestor, required)? {
                 BlockLink::Parent(ancestor)
             } else {
                 BlockLink::Pending(ancestor, slot)
             };
             links.push((*lowest, link));
+        } else if let Some(BlockLink::Pending(_, target)) =
+            snapshot.link_of(lowest).map_err(|e| e.to_string())?
+        {
+            if target >= floor {
+                links.push((*lowest, BlockLink::Gap));
+            }
         }
     }
     for pair in blobs.windows(2) {
@@ -413,24 +456,31 @@ fn floor_links<E: Preset>(
     Ok(links)
 }
 
-/// The nearest blob-carrying ancestor of `root`, when the block store has one.
+/// The nearest ancestor of `root` that needs columns or has one, when the block store has it.
 fn nearest_blob<E: Preset>(
     txn: &impl store_schema::txn::ReadTxn,
+    snapshot: &cl_chain_columns::Snapshot<'_>,
     root: [u8; 32],
 ) -> Result<Option<([u8; 32], u64)>, String> {
     let Some(block) = blocks::stored(txn, &root).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     let mut parent = block.parent;
+    let mut child = BlobNeed::of::<E>(&block.ssz).and_then(|need| need.builds_on());
     for _ in 0..MAX_LINK_WALK {
         let Some(block) = blocks::stored(txn, &parent).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        match blocks::has_blobs::<E>(&block.ssz) {
-            Some(true) => return Ok(Some((parent, block.slot))),
-            Some(false) => parent = block.parent,
-            None => return Ok(None),
+        // Bytes of neither fork end the walk.
+        let Some(need) = BlobNeed::of::<E>(&block.ssz) else {
+            return Ok(None);
+        };
+        let has_column = || snapshot.slot_of(&parent).map_err(|e| e.to_string());
+        if need.needs_columns(child) || has_column()?.is_some() {
+            return Ok(Some((parent, block.slot)));
         }
+        child = need.builds_on();
+        parent = block.parent;
     }
     Ok(None)
 }
@@ -452,22 +502,16 @@ fn columns_held(
     Ok(true)
 }
 
+/// The link of the block `root` to its nearest blob ancestor. The writer resolves it.
 fn link_of<E: Preset>(
     txn: &impl store_schema::txn::ReadTxn,
-    mut parent: Root,
+    snapshot: &cl_chain_columns::Snapshot<'_>,
+    root: [u8; 32],
 ) -> Result<BlockLink, String> {
-    for _ in 0..MAX_LINK_WALK {
-        let Some(block) = blocks::stored(txn, &parent.0).map_err(|e| e.to_string())? else {
-            return Ok(BlockLink::Gap);
-        };
-        // A Fulu or Gloas block with no blobs is skipped. Bytes of neither fork end the walk.
-        match blocks::has_blobs::<E>(&block.ssz) {
-            Some(false) => parent = Root::from(block.parent),
-            Some(true) => return Ok(BlockLink::Pending(parent.0, block.slot)),
-            None => return Ok(BlockLink::Gap),
-        }
-    }
-    Ok(BlockLink::Gap)
+    let ancestor = nearest_blob::<E>(txn, snapshot, root)?;
+    Ok(ancestor.map_or(BlockLink::Gap, |(root, slot)| {
+        BlockLink::Pending(root, slot)
+    }))
 }
 
 /// One decoded Fulu or Gloas sidecar.

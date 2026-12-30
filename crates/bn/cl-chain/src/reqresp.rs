@@ -37,6 +37,8 @@
 //!   `cgc_set_slot` are of a smaller custody, and a blob-carrying block that was never stored
 //!   (downtime, or every one of its columns missed gossip) leaves a gap the store detects
 //!   through the chain links of the blocks after it ([`cl_chain_columns::BlockLink::Gap`]).
+//!   A verified backfill floor below them ([`cl_chain_columns::ColumnReader::backfill_from`]) replaces
+//!   the first stored slot too: the blocks from there to the first stored one need no columns.
 //!   With all four, the value is the lowest slot from which the store holds every blob-carrying
 //!   block it knows of. For a node that stores forward from the slot `cgc` was set at, without
 //!   a gap, it is that slot (`fulu/validator.md` L173–175: "the `earliest_available_slot` field
@@ -612,7 +614,9 @@ pub fn columns_by_range(
         BlockLink::Pending(_, target) => target >= start_slot,
         // Slot 0 is unsigned genesis. Backfill stores slot 1 with `Gap`.
         BlockLink::Gap => {
-            blocks[first].slot > start_slot && !(start_slot == 0 && blocks[first].slot == 1)
+            blocks[first].slot > start_slot
+                && !(start_slot == 0 && blocks[first].slot == 1)
+                && !is_verified_from(snapshot, start_slot)?
         }
         BlockLink::Start => false,
     };
@@ -744,6 +748,13 @@ fn safe_backfill(from: Option<Slot>, contiguous: Option<Slot>) -> Option<Slot> {
         (Some(from), Some(gap)) if from < gap => None,
         (from, _) => from,
     }
+}
+
+/// Whether the backfill verified the chain from `start` on: each block before the first stored one then
+/// needs no columns. Slot 0 is unsigned genesis.
+fn is_verified_from(snapshot: &Snapshot<'_>, start: Slot) -> Result<bool, Refusal> {
+    let floor = safe_backfill(snapshot.backfill_from()?, snapshot.contiguous_from()?);
+    Ok(floor.is_some_and(|from| start.max(1) >= from))
 }
 
 /// The lowest slot the column store may claim to serve: the highest of `first_stored_slot`
@@ -949,6 +960,11 @@ impl ColumnServer {
                     .map_err(|e| Refusal::Store(format!("custody: {e:?}")))?;
                 let (first, contiguous) = known_range(reader, chain.as_deref())?;
                 let backfill = safe_backfill(reader.backfill_from()?, contiguous);
+                // The verified prefix can start with blocks that have no columns.
+                let first = match backfill {
+                    Some(from) => Some(first.map_or(from, |slot| slot.min(from))),
+                    None => first,
+                };
                 let cgc_set =
                     backfill.map_or(record.cgc_set_slot, |from| record.cgc_set_slot.min(from));
                 let contiguous = match (contiguous, backfill) {

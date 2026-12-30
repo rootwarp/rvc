@@ -115,12 +115,12 @@ impl ViewStatus {
 
 /// Status v2 `earliest_available_slot` from the column floor and the block floor.
 ///
-/// Slot 0 is unsigned genesis. After a full backfill both floors are 1, and a peer that
+/// Slot 0 is unsigned genesis. After a full backfill both floors are at most 1, and a peer that
 /// starts at genesis waits for a Status slot of 0. A floor of 2 or more stays at 2 or more.
 fn status_eas(column: Slot, block: Slot) -> Slot {
-    if column == 1 && block <= 1 {
+    if column <= 1 && block <= 1 {
         0
-    } else if column == 1 && block >= 2 {
+    } else if column <= 1 {
         block
     } else {
         column
@@ -271,11 +271,12 @@ pub(super) mod tests {
         assert_eq!(none.code(), Code::Unavailable, "before genesis: {none}");
     }
 
-    /// After backfill the column floor and the block floor are 1. Status v2 then reports
-    /// `earliest_available_slot` 0, so a peer that starts at genesis can ask from slot 0.
-    /// A column floor of 2 or more, or a block floor of 2 or more, still reports 2 or more.
+    /// After backfill the column floor is 1, or 0 with a stored genesis block, and the block floor
+    /// is 1. Status v2 then reports `earliest_available_slot` 0, so a peer that starts at genesis
+    /// can ask from slot 0. A column floor of 2 or more, or a block floor of 2 or more, still
+    /// reports 2 or more.
     #[tokio::test]
-    async fn status_v2_reports_slot_0_when_the_column_floor_is_1() {
+    async fn status_v2_reports_slot_0_when_the_column_floor_is_at_most_1() {
         let yaml = format!("{DEVNET_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n");
         let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
         let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
@@ -285,7 +286,17 @@ pub(super) mod tests {
         let clock = Arc::new(move || now);
         let source = ViewStatus::new(&net, views, clock, Arc::clone(&floor) as _);
 
-        for (column, block, want) in [(1, 0, 0), (1, 1, 0), (1, 2, 2), (2, 1, 2), (3, 1, 3)] {
+        for (column, block, want) in [
+            (0, 0, 0),
+            (0, 1, 0),
+            (0, 2, 2),
+            (0, 7, 7),
+            (1, 0, 0),
+            (1, 1, 0),
+            (1, 2, 2),
+            (2, 1, 2),
+            (3, 1, 3),
+        ] {
             *floor.column.lock().unwrap() = Some(column);
             *floor.block.lock().unwrap() = block;
             let got = source.status().await.unwrap().earliest_available_slot;
