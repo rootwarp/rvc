@@ -80,6 +80,11 @@ pub const PTC_TIMELINESS_INDEX: usize = 1;
 /// block for `on_block` ([`Store::is_known_block`]). It keeps only the roots, 32 bytes for each
 /// block, and it does not forget them.
 ///
+/// `evicted` is not a spec field. It has the `current_justified_checkpoint` of each post-state that
+/// the caller took out of memory ([`crate::persist::evict_block_state`]), of a block that the store
+/// still has. The voting source of a block of the current epoch reads it, so `get_head` needs no
+/// state of such a block. It is empty in a store without evictions.
+///
 /// `children` and `ptc_timely_proposals` are not spec fields. They are indexes of `blocks`,
 /// so that head selection reads the blocks that it needs and does not scan every block for
 /// each node. `children` maps an EMPTY or a FULL node to the roots of the blocks that build
@@ -121,6 +126,7 @@ pub struct Store<E: Preset> {
     pub(crate) ptc_timely_proposals: BTreeMap<(Slot, ValidatorIndex), Vec<Root>>,
     pub(crate) dropped: HashMap<Root, DroppedBlock<E>>,
     pub(crate) forgotten: HashSet<Root>,
+    pub(crate) evicted: HashMap<Root, Checkpoint>,
 }
 
 /// A block that a prune dropped, and its post-state: what `validate_on_attestation`,
@@ -130,8 +136,9 @@ pub struct Store<E: Preset> {
 pub(crate) struct DroppedBlock<E: Preset> {
     /// `store.blocks[root]`, with its body: the gossip checks of an envelope read its bid.
     pub(crate) block: BeaconBlock<E>,
-    /// `store.block_states[root]`.
-    pub(crate) state: BeaconState<E>,
+    /// `store.block_states[root]`. `None` if the store had no state of the block at the prune, or if
+    /// the caller evicted it.
+    pub(crate) state: Option<BeaconState<E>>,
     /// The last epoch in which the store keeps the block: the second epoch after the prune.
     pub(crate) last_epoch: Epoch,
 }
@@ -212,12 +219,19 @@ impl<E: Preset> Store<E> {
 
     /// `store.block_states[root]` as the spec's store has it: the post-state of a block of the
     /// store ([`Store::block_state`]), else of a block that a prune dropped and the store
-    /// retains. It has the post-state of each block of [`Store::block_or_dropped`].
+    /// retains. `None` for a block whose state is not in memory: see [`Store::has_evicted_state`].
     pub fn block_state_or_dropped(&self, root: Root) -> Option<&BeaconState<E>> {
         match self.block_states.get(&root) {
             Some(state) => Some(state),
-            None => self.dropped.get(&root).map(|d| &d.state),
+            None => self.dropped.get(&root).and_then(|d| d.state.as_ref()),
         }
+    }
+
+    /// The caller took the post-state of this block out of memory
+    /// ([`crate::persist::evict_block_state`]). So the block passed its validation, and only its
+    /// state is not here.
+    pub fn has_evicted_state(&self, root: Root) -> bool {
+        self.evicted.contains_key(&root)
     }
 
     /// `root in store.blocks` as the spec's store has it, which keeps every block: a block of
@@ -276,6 +290,14 @@ impl<E: Preset> Store<E> {
         self.block_states
             .get(&root)
             .ok_or(Error::UnknownBlock(root))
+    }
+
+    /// `store.block_states[root].current_justified_checkpoint`, also of an evicted state.
+    pub(crate) fn state_justified_checkpoint(&self, root: Root) -> Result<&Checkpoint, Error> {
+        match self.evicted.get(&root) {
+            Some(checkpoint) => Ok(checkpoint),
+            None => Ok(&self.get_block_state(root)?.current_justified_checkpoint),
+        }
     }
 
     /// The slot and the parent root of `store.blocks[root]` for the checks of an attestation:
@@ -396,6 +418,7 @@ pub fn get_forkchoice_store<E: Preset>(
         ptc_timely_proposals: BTreeMap::from([(anchor_proposal, vec![anchor_root])]),
         dropped: HashMap::new(),
         forgotten: HashSet::new(),
+        evicted: HashMap::new(),
         justified_checkpoint,
         finalized_checkpoint,
     };
@@ -635,10 +658,10 @@ pub fn is_ancestor<E: Preset>(
 /// finalized checkpoint.
 ///
 /// It keeps the finalized checkpoint block and its descendants. It moves every other block to
-/// `store.dropped` with its body and its state, which stay there until [`release_dropped`]
-/// forgets the block, and keeps the root of its verified payload. It drops the other per-block
-/// entries of each, the index of children of each, and the checkpoint states of earlier epochs
-/// or of dropped blocks. The finalized block becomes the anchor, so the ancestor walk stops
+/// `store.dropped` with its body and, if the store has it, its state, which stay there until
+/// [`release_dropped`] forgets the block, and keeps the root of its verified payload. It drops the
+/// other per-block entries of each, the index of children of each, and the checkpoint states of
+/// earlier epochs or of dropped blocks. The finalized block becomes the anchor, so the ancestor walk stops
 /// there ([`get_ancestor`]). Latest messages and equivocating indices stay as the spec keeps
 /// them.
 ///
@@ -701,7 +724,7 @@ pub(crate) fn prune<E: Preset>(store: &mut Store<E>) {
     for root in drop {
         let block = store.blocks.remove(&root);
         let state = store.block_states.remove(&root);
-        if let (Some(block), Some(state)) = (block, state) {
+        if let Some(block) = block {
             let dropped = DroppedBlock {
                 block,
                 state,
@@ -774,6 +797,7 @@ pub(crate) fn release_dropped<E: Preset>(store: &mut Store<E>) {
         return;
     }
     store.dropped.retain(|root, _| !released.contains(root));
+    store.evicted.retain(|root, _| !released.contains(root));
     store.payloads.retain(|root| !released.contains(root));
     store
         .checkpoint_states

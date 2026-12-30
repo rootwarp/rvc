@@ -435,6 +435,19 @@ fn a_message_for_a_block_with_no_post_state_must_reject() {
     );
 }
 
+/// The caller took the post-state out of memory. The block passed its validation, so the verdict is the
+/// one of the store with the state.
+#[test]
+fn a_message_for_a_block_with_an_evicted_state_gets_the_same_verdict() {
+    let Pruned { mut store, b } = pruned();
+    let m = message(12, b, 9);
+    let (sets, key) = pending(validate_at(&Seen::default(), &store, &m, time_at(9)));
+    assert!(fork_choice::persist::evict_block_state(&mut store, b));
+    assert!(StoreView::block_state(&store, b).is_none());
+    let evicted = pending(validate_at(&Seen::default(), &store, &m, time_at(9)));
+    assert_eq!(evicted, (sets, key));
+}
+
 #[test]
 fn a_message_of_another_slot_than_its_block_must_ignore() {
     let chain = chain();

@@ -210,6 +210,11 @@ impl ImportStore {
         self.disk.as_ref().map_or(0, |disk| disk.pruned_through)
     }
 
+    /// This store keeps the blocks on a disk. `false` only for [`Self::memory_only`].
+    pub(crate) fn has_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
     /// The env, the durable files and the fork schedule, when this store has a disk.
     pub(crate) fn disk_mut(&mut self) -> Option<(&Arc<WriterEnv>, &mut FileSet, &ForkSchedule)> {
         let disk = self.disk.as_mut()?;

@@ -2,20 +2,21 @@
 //!
 //! A block imports on the post-state of its parent, so the core keeps the post-state of each
 //! block it commits as the pre-state of the children of that block. The anchor pre-state (the
-//! installed anchor, later the finalized state) always stays. The other pre-states go least
-//! recently used first, past [`max_pre_states`]: [`PRE_STATE_EPOCHS`] epochs of pre-states plus
-//! the anchor.
+//! installed anchor, later the finalized state: [`Snapshots::finalize`]) always stays. The other
+//! pre-states go least recently used first, past [`max_pre_states`]: [`PRE_STATE_EPOCHS`] epochs of
+//! pre-states plus the anchor.
 //!
 //! The bound is provisional. It holds until the state retention of the store binds the disk
 //! budget of states (the last two per-epoch states plus the finalized one).
 //!
-//! [`Snapshots::insert`] is the only path that drops a pre-state. The chain core then drops the
-//! states that its walks keep for that parent (see [`advance`](super::advance)). There is no
-//! prune at finality yet; when one comes, it must also drop the kept walk states of the
-//! parents that it prunes.
+//! An insert past the bound, [`Snapshots::finalize`] and [`Snapshots::retain`] drop pre-states. After
+//! each of them the chain core drops the states that its walks keep for those parents (see
+//! [`advance`](super::advance)).
 //!
 //! A [`BeaconState`] that insert keeps is rebased onto a held pre-state, so equal milhouse
-//! subtrees share memory. A decoded state from disk does not share until that rebase.
+//! subtrees share memory. A decoded state from disk does not share until that rebase. The core
+//! rebases a post-state before the fork choice store gets it ([`Snapshots::share`]), so the store
+//! and the LRU hold the same trees ([`Snapshots::insert_shared`]).
 
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::Root;
@@ -100,6 +101,29 @@ impl<S> Snapshots<S> {
         false
     }
 
+    /// The block of the anchor pre-state.
+    pub fn anchor(&self) -> Root {
+        self.anchor.0
+    }
+
+    /// The blocks of the `count` most recently used pre-states, without the anchor.
+    pub fn newest(&self, count: usize) -> impl Iterator<Item = Root> + '_ {
+        self.recent.iter().rev().take(count).map(|(root, _)| *root)
+    }
+
+    /// Makes `state` of the finalized block `root` the anchor pre-state, and keeps only the other
+    /// pre-states for which `keep` is `true`.
+    pub fn finalize(&mut self, root: Root, state: S, keep: impl Fn(&Root) -> bool) {
+        self.anchor = (root, state);
+        self.recent.retain(|(r, _)| *r != root && keep(r));
+    }
+
+    /// Keeps the anchor, and only the other pre-states for which `keep` is `true`. The order of use
+    /// does not change.
+    pub fn retain(&mut self, keep: impl Fn(&Root) -> bool) {
+        self.recent.retain(|(root, _)| keep(root));
+    }
+
     fn keep(&mut self, root: Root, state: S) {
         if self.anchor.0 == root {
             return;
@@ -147,6 +171,22 @@ impl<E: EthSpec> Snapshots<BeaconState<E>> {
         self.keep(root, state);
     }
 
+    /// [`Self::insert`] of a state that [`Self::share`] already rebased.
+    pub fn insert_shared(&mut self, root: Root, state: BeaconState<E>) {
+        self.keep(root, state);
+    }
+
+    /// Rebases `state` onto the held pre-state of block `near`, or else onto the most recently used one,
+    /// or else onto the anchor. The values of `state` do not change.
+    pub fn share(&mut self, near: &Root, state: &mut BeaconState<E>) {
+        let at = self.recent.iter().position(|(root, _)| root == near);
+        let base = match at.or(self.recent.len().checked_sub(1)) {
+            Some(at) if self.anchor.0 != *near => &mut self.recent[at].1,
+            _ => &mut self.anchor.1,
+        };
+        let _ = share_beacon_state(state, base);
+    }
+
     /// The number of inserts that rebased a beacon state onto a held one.
     #[cfg(test)]
     pub fn rebases(&self) -> usize {
@@ -172,6 +212,22 @@ mod tests {
 
     fn root(byte: u8) -> Root {
         Root::repeat_byte(byte)
+    }
+
+    #[test]
+    fn finality_moves_the_anchor_and_drops_what_it_left() {
+        let mut snaps = Snapshots::new(root(0), 0u8, 8);
+        for byte in 1..=4 {
+            snaps.insert(root(byte), byte);
+        }
+        snaps.finalize(root(2), 2, |at| *at > root(2));
+        assert_eq!(snaps.anchor(), root(2));
+        assert_eq!(snaps.len(), 3, "the anchor is no second entry");
+        assert!(!snaps.contains(&root(0)) && !snaps.contains(&root(1)));
+        assert_eq!(snaps.newest(1).collect::<Vec<_>>(), [root(4)]);
+        snaps.retain(|at| *at == root(3));
+        assert_eq!(snaps.peek(&root(2)), Some(&2), "the anchor stays");
+        assert_eq!(snaps.newest(8).collect::<Vec<_>>(), [root(3)]);
     }
 
     /// A decoded copy of the anchor shares no tree with it. After insert, the values stay,

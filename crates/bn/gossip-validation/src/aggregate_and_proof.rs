@@ -220,7 +220,7 @@ where
         return Err(IgnoreReason::UnknownBlock(block_root).into());
     }
     // [REJECT] The block being voted for passes validation
-    if store.block_state(block_root).is_none() {
+    if !store.is_validated(block_root) {
         return Err(RejectReason::BlockNotValid(block_root).into());
     }
     // [IGNORE] The attestation's slot is not from a future slot

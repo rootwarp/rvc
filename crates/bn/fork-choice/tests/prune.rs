@@ -15,6 +15,7 @@ use consensus_types::gloas::{
 };
 use consensus_types::primitives::{Epoch, Gwei, Root, Slot, ValidatorIndex};
 use consensus_types::Minimal;
+use fork_choice::persist::{evict_block_state, evict_dropped_states, install_block_state};
 use fork_choice::testing::{add_equivocating_index, mark_payload_verified, set_latest_message};
 use fork_choice::{
     get_ancestor, get_filtered_node_tree, get_forkchoice_store, get_head, get_node_children,
@@ -1170,4 +1171,106 @@ fn a_full_vote_for_a_dropped_block_reads_its_verified_payload_after_the_prune() 
         tick(&mut f.store, 4 * SLOTS_PER_EPOCH);
         assert!(!is_payload_verified(&f.store, f.x));
     }
+}
+
+/// The evicted state of a block changes no result of head selection: `d` and `e` are of the current
+/// epoch, so their voting sources are in their post-states.
+#[test]
+fn get_head_after_an_eviction_matches_the_store_before_it() {
+    let mut f = finalized_with_justified_e();
+    vote(&mut f.store, 6, 10, f.d);
+    vote(&mut f.store, 8, 10, f.e);
+    vote(&mut f.store, 9, 9, f.a);
+    let before = head_and_weights(&f.store);
+    let live = f.store.clone();
+    for root in [f.a, f.c, f.d, f.e] {
+        assert!(!f.store.has_evicted_state(root));
+        assert!(evict_block_state(&mut f.store, root));
+        assert!(f.store.block_state(root).is_none());
+        assert!(f.store.has_evicted_state(root));
+        assert!(!evict_block_state(&mut f.store, root), "a second eviction");
+    }
+    assert!(!evict_block_state(&mut f.store, Root::repeat_byte(0x77)));
+    assert_eq!(head_and_weights(&f.store), before);
+    for root in [f.a, f.c, f.d, f.e] {
+        assert!(f.store.block(root).is_some());
+        assert!(f.store.is_known_block(root));
+        let state = live.block_state(root).unwrap().clone();
+        install_block_state(&mut f.store, root, state).unwrap();
+        assert!(!f.store.has_evicted_state(root));
+    }
+    assert_eq!(f.store, live, "the store of the installed states");
+}
+
+/// A prune keeps a block without a state, and an eviction after it keeps the dropped block, until the
+/// store forgets both.
+#[test]
+fn a_dropped_block_without_a_state_stays_until_its_release() {
+    let mut f = finalized();
+    assert!(evict_block_state(&mut f.store, f.b));
+    let time = f.store.time_ms();
+    on_tick(&mut f.store, time).unwrap();
+    let before = head_and_weights(&f.store);
+    assert!(f.store.block_or_dropped(f.b).is_some(), "without a state");
+    assert!(f.store.block_state_or_dropped(f.b).is_none());
+    assert!(f.store.block_state_or_dropped(f.x).is_some());
+    assert_eq!(evict_dropped_states(&mut f.store, |root| root == f.x), 1);
+    assert!(f.store.block_state_or_dropped(f.anchor).is_none());
+    assert!(f.store.block_state_or_dropped(f.x).is_some(), "it is kept");
+    assert!(evict_block_state(&mut f.store, f.x));
+    for root in [f.anchor, f.b, f.x] {
+        assert!(f.store.block(root).is_none());
+        assert!(f.store.block_or_dropped(root).is_some());
+        assert!(f.store.block_state_or_dropped(root).is_none());
+        assert!(f.store.has_evicted_state(root));
+        assert!(f.store.is_known_block(root));
+    }
+    assert_eq!(head_and_weights(&f.store), before);
+    // The prune was in epoch 1. The first tick of epoch 4 forgets the blocks.
+    tick(&mut f.store, 4 * SLOTS_PER_EPOCH - 1);
+    assert!(f.store.block_or_dropped(f.x).is_some());
+    tick(&mut f.store, 4 * SLOTS_PER_EPOCH);
+    for root in [f.anchor, f.b, f.x] {
+        assert!(f.store.block_or_dropped(root).is_none());
+        assert!(!f.store.has_evicted_state(root));
+        assert!(f.store.is_known_block(root));
+    }
+}
+
+/// An epoch transition writes each balance. A new checkpoint state shares the trees with equal values
+/// with the state of its block.
+#[test]
+fn a_new_checkpoint_state_shares_the_equal_trees_of_its_block() {
+    struct Rewriting;
+    impl StateProvider<E> for Rewriting {
+        fn state_transition(
+            &self,
+            _: &mut BeaconState<E>,
+            _: &SignedBeaconBlock<E>,
+        ) -> Result<(), StfError> {
+            unreachable!("no block")
+        }
+
+        fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
+            state.slot = slot;
+            state.balances = state
+                .balances
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            Ok(())
+        }
+    }
+    let (mut store, anchor) = new_store();
+    let root = anchor.tree_hash_root();
+    let target = Checkpoint { epoch: 1, root };
+    store_target_checkpoint_state(&mut store, &Rewriting, &target).unwrap();
+    let state = store.checkpoint_state(&target).unwrap();
+    let base = store.block_state(root).unwrap();
+    assert_eq!(state.slot, SLOTS_PER_EPOCH);
+    assert_eq!(state.balances, base.balances);
+    let first = |state: &BeaconState<E>| std::ptr::from_ref(state.balances.get(0).unwrap());
+    assert_eq!(first(state), first(base), "one leaf in memory");
 }

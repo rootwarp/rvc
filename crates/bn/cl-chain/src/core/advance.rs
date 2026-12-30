@@ -28,8 +28,7 @@
 //!
 //! An import reads a kept state only after it finds the pre-state of the parent. So after each
 //! new pre-state, the chain core drops the kept states of each parent whose pre-state left the
-//! LRU ([`Advanced::retain`]). A later prune of pre-states at finality must also drop the kept
-//! states of the parents that it prunes.
+//! LRU ([`Advanced::retain`]), and so it does after a prune of pre-states at finality.
 //!
 //! - after the proposer signature, the chain core reads its clock again, and the walk must fit
 //!   in the admission budget of that slot of the clock ([`AdvanceBudget`]). Else it is IGNORE, with

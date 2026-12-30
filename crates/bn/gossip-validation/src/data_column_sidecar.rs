@@ -163,7 +163,7 @@ where
 {
     let root = sidecar.beacon_block_root;
     let block = store.block(root).ok_or(IgnoreReason::UnknownBlock(root))?;
-    if store.block_state(root).is_none() {
+    if !store.is_validated(root) {
         return Err(RejectReason::BlockNotValid(root).into());
     }
     if sidecar.slot != block.slot {

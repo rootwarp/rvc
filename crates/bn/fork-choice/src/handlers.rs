@@ -301,12 +301,16 @@ pub(crate) fn target_checkpoint_state<E: Preset, P: StateProvider<E> + ?Sized>(
     if store.checkpoint_states.contains_key(&key(target)) {
         return Ok(None);
     }
-    let mut base_state = store.target_block_state(target.root)?.clone();
+    let block_state = store.target_block_state(target.root)?;
+    let mut base_state = block_state.clone();
     let start_slot = compute_start_slot_at_epoch::<E>(target.epoch)?;
     if base_state.slot < start_slot {
         provider
             .process_slots(&mut base_state, start_slot)
             .map_err(Error::StateTransition)?;
+        // The epoch transition writes each value of some lists, also the equal ones. A failed rebase
+        // changes no value of the state: it only shares less memory.
+        let _ = base_state.rebase_on(block_state);
     }
     Ok(Some(base_state))
 }

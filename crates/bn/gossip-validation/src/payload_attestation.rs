@@ -147,7 +147,7 @@ where
     let Some(block) = store.block(block_root) else {
         return Verdict::Ignore(IgnoreReason::UnknownBlock(block_root));
     };
-    if store.block_state(block_root).is_none() {
+    if !store.is_validated(block_root) {
         return Verdict::Reject(RejectReason::BlockNotValid(block_root));
     }
     if block.slot != data.slot {

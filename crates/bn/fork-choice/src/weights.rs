@@ -199,10 +199,7 @@ pub(crate) fn get_voting_source<E: Preset>(
             .cloned()
             .ok_or(Error::UnknownBlock(block_root))
     } else {
-        Ok(store
-            .get_block_state(block_root)?
-            .current_justified_checkpoint
-            .clone())
+        store.state_justified_checkpoint(block_root).cloned()
     }
 }
 

@@ -231,6 +231,7 @@ pub fn decode_snapshot<E: Preset>(bytes: &[u8]) -> Result<Store<E>, PersistError
         ptc_timely_proposals: BTreeMap::new(),
         dropped: HashMap::new(),
         forgotten: HashSet::new(),
+        evicted: HashMap::new(),
     })
 }
 
@@ -274,6 +275,7 @@ pub fn graft<E: Preset>(decoded: &mut Store<E>, live: &Store<E>) -> Result<(), P
         .clone_from(&live.ptc_timely_proposals);
     decoded.dropped.clone_from(&live.dropped);
     decoded.forgotten.clone_from(&live.forgotten);
+    decoded.evicted.clone_from(&live.evicted);
     decoded.sync_votes();
     Ok(())
 }
@@ -336,8 +338,70 @@ pub fn install_block_state<E: Preset>(
     if !store.blocks.contains_key(&root) {
         return Err(PersistError::MissingBlock { root });
     }
+    store.evicted.remove(&root);
     store.block_states.insert(root, state);
     Ok(())
+}
+
+/// Rebases each state of the store onto the post-state of block `root`, so equal subtrees share
+/// memory. No value changes. The states that a restart decoded share nothing before it. Nothing if the
+/// store does not have that post-state.
+pub fn share_states<E: Preset>(store: &mut Store<E>, root: Root) {
+    let Some(mut base) = store.block_states.get(&root).cloned() else {
+        return;
+    };
+    if base.apply_updates().is_err() {
+        return;
+    }
+    // A rebase compares hashes before values.
+    let _ = base.tree_hash_root();
+    let states = store.block_states.iter_mut();
+    let others = states
+        .filter(|(at, _)| **at != root)
+        .map(|(_, state)| state);
+    for state in others.chain(store.checkpoint_states.values_mut()) {
+        // A failed rebase only shares less memory.
+        let _ = state.rebase_on(&base);
+    }
+}
+
+/// Takes the post-state of the block `root` out of memory, of a block of the store or of one that a
+/// prune dropped and the store retains. `false` if the store has no such state.
+///
+/// The block stays, and [`crate::get_head`] gives the same result. Each other reader of the state
+/// fails as for a block that the store does not have, until [`install_block_state`] puts it back. So
+/// a caller evicts only a state that it can build again, and keeps the states of the justified
+/// block, of the head and of its parent.
+pub fn evict_block_state<E: Preset>(store: &mut Store<E>, root: Root) -> bool {
+    let state = match store.block_states.remove(&root) {
+        Some(state) => Some(state),
+        None => store.dropped.get_mut(&root).and_then(|d| d.state.take()),
+    };
+    let Some(state) = state else {
+        return false;
+    };
+    store
+        .evicted
+        .insert(root, state.current_justified_checkpoint);
+    true
+}
+
+/// [`evict_block_state`] for each block that a prune dropped, except the blocks for which `is_kept`
+/// is `true`. It gives the number of evicted states.
+pub fn evict_dropped_states<E: Preset>(
+    store: &mut Store<E>,
+    is_kept: impl Fn(Root) -> bool,
+) -> usize {
+    let roots: Vec<Root> = store
+        .dropped
+        .iter()
+        .filter(|(root, dropped)| dropped.state.is_some() && !is_kept(**root))
+        .map(|(root, _)| *root)
+        .collect();
+    for root in &roots {
+        evict_block_state(store, *root);
+    }
+    roots.len()
 }
 
 /// Stores a checkpoint state and refreshes the vote balances when it is the justified one.

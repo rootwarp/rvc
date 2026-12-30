@@ -133,9 +133,9 @@
 //! ([`crate::import`] has the order, and what a crash or an error between two steps leaves. An
 //! import that fork choice has and the disk has not halts the core). It makes the parent pre-state the most recently used (a parent
 //! pre-state that the store served stays out of the LRU), keeps the post-state as a pre-state,
-//! and drops the kept walk states of each block whose pre-state is not in the LRU. There is no
-//! prune of pre-states at finality yet; when one comes, it must also drop the kept walk states
-//! of the parents that it prunes. On any other outcome the head and the pre-states do not
+//! and drops the kept walk states of each block whose pre-state is not in the LRU. When finality
+//! moves, the finalized block becomes the anchor of the LRU, and the pre-states before it go with their
+//! walk states. On any other outcome the head and the pre-states do not
 //! change, their order of use included. An INVALID outcome of the transition is kept.
 //!
 //! # A paused import
@@ -174,7 +174,9 @@
 //!
 //! The core owns a fork choice store, built from the anchor (`get_forkchoice_store`), and is
 //! its only writer. The store keeps the post-state of each block until finality prunes it, on
-//! top of the pre-states. A block that passed each check above goes to the store first:
+//! top of the pre-states, but a core with a disk keeps only some of them
+//! (see [States in memory](#states-in-memory)). A block that passed each check above goes to the
+//! store first:
 //! `on_tick` with the wall clock (never back), then `on_block`, whose state transition gives the
 //! post-state the core computed (no second transition, no second VerifyBls call). A refusal of
 //! the store is IGNORE and not kept: the core commits nothing (a tick stays, as time passed).
@@ -278,6 +280,31 @@
 //! not count, as its builder can withhold it. The safe hash names it only when a child on it is
 //! confirmed, and the status of that child is the status of this payload.
 //!
+//! # States in memory
+//!
+//! A core with an import store on disk and a disk budget ([`ChainCore::with_disk_budget`]) can build each
+//! post-state again: from the stored state of the first block of its epoch, with the blocks after it.
+//! So, after each refresh of fork choice, the store and the LRU keep only these post-states, and the
+//! others leave memory ([`fork_choice::persist::evict_block_state`]):
+//!
+//! - of the finalized and the justified block, also of the unrealized checkpoints, and of the justified
+//!   blocks that the fast confirmation reads;
+//! - of the head, its parent, the parent of the block with the proposer boost, and the fork choice leaves
+//!   with the newest slots, at most [`KEPT_LEAVES`];
+//! - of the checkpoint blocks on the chains of those leaves, for the current epoch, the epoch of the leaf,
+//!   and the epoch before each: the votes have them as targets, also while the node catches up;
+//! - of the `HOT_STATES` blocks that were imported, or got a child, last;
+//! - of the blocks of a parked envelope or of a newPayload call that is out, and of the parent of a paused
+//!   import;
+//! - of the last `MAX_KEPT_REBUILDS` rebuilds.
+//!
+//! An import, an envelope, a new head and a due vote that need an evicted state wait for its rebuild. A
+//! gossip message does not: it is IGNORE and starts a rebuild off the core, for evicted states at most one
+//! in a slot, because the message has no checked signature. A core without a disk keeps every state.
+//!
+//! The post-state of a block is rebased onto the one of its parent before the store and the LRU get it, so
+//! the states in memory share each subtree that did not change.
+//!
 //! # Seen roots
 //!
 //! The core keeps the root of each block it committed, and of the anchor, apart from the
@@ -285,7 +312,8 @@
 //! pre-state left the LRU. `get_head` reads the fork choice store, not the LRU, so such a block can still be the
 //! head. Where the LRU no longer holds the pre-state of a block, the core reads it from the fork
 //! choice store ([`Store::block_state`]), which holds the post-state of each block until
-//! finality prunes it: such a head can still import its envelope and a child. These roots are
+//! finality prunes it, or builds it again: such a head can still import its envelope and a child. These
+//! roots are
 //! not bounded until a prune at finality exists: 32 bytes for each committed block, and the
 //! overhead of the set.
 //!
@@ -575,7 +603,7 @@ use crate::persist::confirmed_root;
 use crate::persist::envelopes;
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
-use crate::persist::state_snapshot::{self, opens_epoch};
+use crate::persist::state_snapshot::{self, opens_epoch, KEPT_LEAVES};
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::key_feeds::KeyFeeds;
@@ -1545,6 +1573,11 @@ struct Rebuilt<E: Preset> {
 const MAX_STATE_REBUILDS: usize = 1;
 /// Roots that wait for that rebuild.
 const MAX_PENDING_REBUILDS: usize = 4;
+/// The most recently used pre-states whose states stay in memory (see
+/// [States in memory](self#states-in-memory)).
+const HOT_STATES: usize = 8;
+/// The last rebuilt states that stay in memory, so that the messages for one block share a rebuild.
+const MAX_KEPT_REBUILDS: usize = 4;
 
 /// A test closes this gate so the first gossip answer is IGNORE while the rebuild waits.
 #[cfg(test)]
@@ -1771,6 +1804,10 @@ pub struct ChainCore<E: Preset> {
     rebuild_inflight: HashSet<Root>,
     /// Roots that wait for a free rebuild.
     rebuild_pending: VecDeque<Root>,
+    /// The last rebuilt states, at most [`MAX_KEPT_REBUILDS`], the newest last.
+    rebuilt: VecDeque<Root>,
+    /// The slot of the last rebuild of an evicted state that a gossip message started.
+    evicted_rebuild_slot: Option<Slot>,
     /// Where a finished rebuild sends its states.
     rebuild_tx: mpsc::Sender<Rebuilt<E>>,
     /// Where the core takes a finished rebuild.
@@ -1883,6 +1920,8 @@ impl<E: Preset> ChainCore<E> {
             rebuild_failed: HashSet::new(),
             rebuild_inflight: HashSet::new(),
             rebuild_pending: VecDeque::new(),
+            rebuilt: VecDeque::new(),
+            evicted_rebuild_slot: None,
             rebuild_tx,
             rebuild_rx,
             #[cfg(test)]
@@ -2095,6 +2134,7 @@ impl<E: Preset> ChainCore<E> {
     fn bind_store(&mut self, notes: &[fc_restore::PayloadNote]) -> Result<(), String> {
         let head = store_head(&self.store).map_err(|err| err.to_string())?;
         let anchor = self.store.anchor_root();
+        fork_choice::persist::share_states(&mut self.store, anchor);
         let anchor_state = self.store.block_state(anchor).cloned();
         let head_state = (head.block_root != anchor)
             .then(|| self.store.block_state(head.block_root).cloned())
@@ -2142,6 +2182,11 @@ impl<E: Preset> ChainCore<E> {
         let Some((env, files, schedule)) = imports.disk_mut() else {
             return;
         };
+        let evicted: Vec<Root> = self
+            .store
+            .block_roots()
+            .filter(|at| *at != root && self.store.has_evicted_state(*at))
+            .collect();
         if let Err(why) = fc_restore::rebuild_missing_state::<E>(
             env,
             files,
@@ -2153,47 +2198,129 @@ impl<E: Preset> ChainCore<E> {
             self.rebuild_failed.insert(root);
             tracing::debug!(%root, %why, "the state of a block was not rebuilt");
         }
+        // The walk also installs the states before it.
+        for at in evicted {
+            fork_choice::persist::evict_block_state(&mut self.store, at);
+        }
+        self.keep_rebuilt(root);
     }
 
-    /// The blocks whose post-state a gossip check of `work` reads.
-    fn gossip_states(work: &GossipWork<E>) -> Vec<Root> {
-        match work {
-            GossipWork::Check(block) => vec![block.message.parent_root],
-            GossipWork::Operation(operation) => operation.named_states(),
-            GossipWork::Envelope { envelope, .. } | GossipWork::Admit { envelope, .. } => {
-                vec![envelope.message.beacon_block_root]
+    /// Shares the memory of the rebuilt state of `root` with the held states, and keeps it for the
+    /// next messages.
+    fn keep_rebuilt(&mut self, root: Root) {
+        let Some(mut state) = self.store.block_state(root).cloned() else {
+            return;
+        };
+        self.snapshots.share(&root, &mut state);
+        // The block is in the store, as it has a state there.
+        let _ = fork_choice::persist::install_block_state(&mut self.store, root, state);
+        self.rebuilt.retain(|kept| *kept != root);
+        self.rebuilt.push_back(root);
+        if self.rebuilt.len() > MAX_KEPT_REBUILDS {
+            self.rebuilt.pop_front();
+        }
+    }
+
+    /// Takes the post-states that the core can build again out of memory, but for the ones it needs
+    /// (see [States in memory](self#states-in-memory)).
+    fn bound_states(&mut self) {
+        // Without a budget there are no stored states of the epochs, so a rebuild has no bound.
+        let has_disk = self.imports.as_ref().is_some_and(ImportStore::has_disk);
+        if !has_disk || self.disk_budget.is_none() {
+            return;
+        }
+        let pinned = self.pinned_states();
+        let roots = self.store.block_roots();
+        let evict: Vec<Root> = roots.filter(|root| !pinned.contains(root)).collect();
+        for root in evict {
+            fork_choice::persist::evict_block_state(&mut self.store, root);
+        }
+        fork_choice::persist::evict_dropped_states(&mut self.store, |root| pinned.contains(&root));
+        self.snapshots.retain(|root| pinned.contains(root));
+        self.drop_walks();
+    }
+
+    /// Drops the kept walk states of each parent whose pre-state is not in the LRU.
+    fn drop_walks(&mut self) {
+        let snapshots = &self.snapshots;
+        self.advanced.retain(|parent| snapshots.contains(parent));
+    }
+
+    /// The blocks whose post-states stay in memory (see [States in memory](self#states-in-memory)).
+    fn pinned_states(&self) -> HashSet<Root> {
+        let store = &self.store;
+        let fcr = self.confirmation.fcr_store();
+        let mut pinned = HashSet::from([
+            store.anchor_root(),
+            store.finalized_checkpoint().root,
+            store.justified_checkpoint().root,
+            store.unrealized_finalized_checkpoint().root,
+            store.unrealized_justified_checkpoint().root,
+            fcr.previous_epoch_observed_justified_checkpoint().root,
+            fcr.current_epoch_observed_justified_checkpoint().root,
+        ]);
+        pinned.extend(self.snapshots.newest(HOT_STATES));
+        pinned.extend(self.rebuilt.iter().copied());
+        pinned.extend(self.calls.keys().copied());
+        pinned.extend(self.park.waiting(|_, _, _| true));
+        let paused = self.paused.as_ref();
+        pinned.extend(paused.map(|paused| paused.item.block.message.parent_root));
+
+        let blocks = || {
+            let roots = store.block_roots();
+            roots.filter_map(|root| Some((root, store.block(root)?)))
+        };
+        let parents: HashSet<Root> = blocks().map(|(_, block)| block.parent_root).collect();
+        let mut tips: Vec<(Slot, Root)> = blocks()
+            .filter(|(root, _)| !parents.contains(root))
+            .map(|(root, block)| (block.slot, root))
+            .collect();
+        tips.sort_unstable_by(|a, b| b.cmp(a));
+        tips.truncate(KEPT_LEAVES);
+        tips.push((self.head.slot, self.head.block_root));
+        let of_children = [self.head.block_root, store.proposer_boost_root()];
+        let children = of_children.iter().filter_map(|root| store.block(*root));
+        pinned.extend(children.map(|block| block.parent_root));
+
+        let now = get_current_store_epoch(store);
+        for (slot, tip) in tips {
+            pinned.insert(tip);
+            let own = E::epoch_at_slot(slot);
+            let mut at = tip;
+            // From the newest: `own` is not after `now`.
+            for epoch in [now, now.saturating_sub(1), own, own.saturating_sub(1)] {
+                let start = E::start_slot_at_epoch(epoch.min(now));
+                while let Some(block) = store.block(at).filter(|block| block.slot > start) {
+                    at = block.parent_root;
+                }
+                pinned.insert(at);
             }
-            GossipWork::Commit(_, _) | GossipWork::Column { .. } => Vec::new(),
         }
+        pinned
     }
 
-    /// Whether `answer` failed because a block that `work` names has no state.
-    fn gossip_needs_state(&self, work: &GossipWork<E>, answer: &GossipAnswer) -> bool {
-        let missing = Self::gossip_states(work)
-            .into_iter()
-            .any(|root| self.store.block(root).is_some() && self.store.block_state(root).is_none());
-        missing
-            && matches!(
-                answer,
-                Ok(Verdict::Reject(
-                    RejectReason::ParentNotValid(_) | RejectReason::BlockNotValid(_)
-                ) | Verdict::Ignore(IgnoreReason::NoTargetState { .. }))
-            )
-    }
-
-    /// Rebuilds each missing state that a gossip check of `work` reads.
-    #[cfg(test)]
-    fn ensure_gossip_states(&mut self, work: &GossipWork<E>) {
-        for root in Self::gossip_states(work) {
-            self.ensure_block_state(root);
+    /// The block whose missing state is the cause of `answer` to `work`. `None` if there is none, as for a
+    /// vote whose committees are only not ready. A sidecar starts no rebuild.
+    fn missing_gossip_state(&self, work: &GossipWork<E>, answer: &GossipAnswer) -> Option<Root> {
+        if matches!(work, GossipWork::Column { .. }) {
+            return None;
         }
-    }
-
-    /// Queues a rebuild of each missing state that `work` names. The core does not wait for it.
-    fn queue_gossip_rebuild(&mut self, work: &GossipWork<E>, runtime: &Handle) {
-        for root in Self::gossip_states(work) {
-            self.ask_rebuild(root, runtime);
-        }
+        let root = match answer {
+            Ok(Verdict::Reject(
+                RejectReason::ParentNotValid(root) | RejectReason::BlockNotValid(root),
+            )) => *root,
+            Ok(Verdict::Ignore(IgnoreReason::NoTargetState { epoch, root })) => {
+                let (epoch, root) = (*epoch, *root);
+                let target = Checkpoint { epoch, root };
+                if self.store.committee_state(&target).is_some() {
+                    return None;
+                }
+                root
+            }
+            _ => return None,
+        };
+        let is_missing = self.store.block(root).is_some() && self.store.block_state(root).is_none();
+        is_missing.then_some(root)
     }
 
     /// Starts a rebuild of `root`, or holds it until one finishes. A failed root is not tried again.
@@ -2205,6 +2332,13 @@ impl<E: Preset> ChainCore<E> {
             || self.rebuild_pending.contains(&root)
         {
             return;
+        }
+        if self.store.has_evicted_state(root) {
+            let slot = Some(get_current_slot(&self.store));
+            if self.evicted_rebuild_slot == slot {
+                return;
+            }
+            self.evicted_rebuild_slot = slot;
         }
         if self.rebuild_inflight.len() >= MAX_STATE_REBUILDS {
             if self.rebuild_pending.len() < MAX_PENDING_REBUILDS {
@@ -2250,11 +2384,15 @@ impl<E: Preset> ChainCore<E> {
         match done.states {
             Ok(states) => {
                 for (root, state) in states {
-                    if self.store.block(root).is_some() && self.store.block_state(root).is_none() {
+                    let is_wanted = root == done.root || !self.store.has_evicted_state(root);
+                    let is_missing =
+                        self.store.block(root).is_some() && self.store.block_state(root).is_none();
+                    if is_wanted && is_missing {
                         let _ =
                             fork_choice::persist::install_block_state(&mut self.store, root, state);
                     }
                 }
+                self.keep_rebuilt(done.root);
             }
             Err(why) => {
                 self.rebuild_failed.insert(done.root);
@@ -2355,6 +2493,7 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) -> GossipAnswer {
         let now_ms = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+        let work = GossipWork::Operation(operation.clone());
         let check = |core: &mut Self| {
             let (seen, config) = (&core.seen, &core.config);
             let view = HeadView {
@@ -2367,29 +2506,16 @@ impl<E: Preset> ChainCore<E> {
             };
             operation.check(seen, &view, now_ms, config)
         };
-        let answer = check(self);
-        let work = GossipWork::Operation(operation);
-        if self.gossip_needs_state(&work, &answer) {
-            self.ensure_gossip_states(&work);
-            let GossipWork::Operation(operation) = work else {
-                return answer;
+        let mut answer = check(self);
+        // A vote names two blocks.
+        for _ in 0..2 {
+            let Some(root) = self.missing_gossip_state(&work, &answer) else {
+                break;
             };
-            let check = |core: &mut Self| {
-                let (seen, config) = (&core.seen, &core.config);
-                let view = HeadView {
-                    store: &core.store,
-                    head: core.head.block_root,
-                    statuses: &core.statuses,
-                    committees: RefCell::new(&mut core.committees),
-                    walks: RefCell::new(&mut core.walks),
-                    runtime,
-                };
-                operation.check(seen, &view, now_ms, config)
-            };
-            check(self)
-        } else {
-            answer
+            self.ensure_block_state(root);
+            answer = check(self);
         }
+        answer
     }
 
     /// The gossip check of `envelope`, as [`Self::serve_gossip`] runs it.
@@ -3304,8 +3430,9 @@ impl<E: Preset> ChainCore<E> {
                 }
                 _ => {
                     let answer = check(self, &work);
-                    if self.gossip_needs_state(&work, &answer) {
-                        self.queue_gossip_rebuild(&work, runtime);
+                    // The core does not wait for the rebuild.
+                    if let Some(root) = self.missing_gossip_state(&work, &answer) {
+                        self.ask_rebuild(root, runtime);
                     }
                     answer
                 }
@@ -4022,6 +4149,7 @@ impl<E: Preset> ChainCore<E> {
         let parent = block.message.parent_root;
         match imported {
             Ok(mut imported) => {
+                self.snapshots.share(&parent, &mut imported.post);
                 // Fork choice first: a block that the store refuses commits nothing.
                 if let Err(why) = self.store_block(block, &imported.post, &no_call) {
                     // Its tick can have moved the store: the head and the forkchoiceUpdated
@@ -4054,12 +4182,12 @@ impl<E: Preset> ChainCore<E> {
                 self.votes.apply(&mut self.store, &self.committees);
                 slash_in_block(&mut self.store, block, &imported.post);
                 self.snapshots.promote(&parent);
-                self.snapshots.insert(imported.block_root, imported.post);
+                self.snapshots
+                    .insert_shared(imported.block_root, imported.post);
                 // The insert can drop the pre-state of a parent, and a parent that the store
                 // served is not in the LRU. Their kept walk states go: a later child of such a
                 // parent walks again from the post-state that the store serves.
-                let snapshots = &self.snapshots;
-                self.advanced.retain(|parent| snapshots.contains(parent));
+                self.drop_walks();
                 self.committed.insert(imported.block_root);
                 tracing::info!(
                     root = %imported.block_root,
@@ -4926,7 +5054,19 @@ impl<E: Preset> ChainCore<E> {
         on_block(&mut self.store, &provider, block).map_err(refused)?;
         let sink = self.sink.as_deref();
         check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
-        keep_justified_state(&mut self.store, &provider);
+        // The block can justify one whose state is not in memory.
+        let moved = self.store.justified_checkpoint().clone();
+        if moved != justified || self.store.checkpoint_state(&moved).is_none() {
+            self.ensure_block_state(moved.root);
+            let provider = Provider {
+                post: Some(post),
+                config: &self.config,
+                verdict,
+                deposits: &self.deposits,
+                caches: RefCell::new(&mut self.caches),
+            };
+            keep_justified_state(&mut self.store, &provider);
+        }
         Ok(())
     }
 
@@ -4981,6 +5121,7 @@ impl<E: Preset> ChainCore<E> {
         if self.prepare_fork_choice() {
             self.publish_head();
         }
+        self.bound_states();
     }
 
     /// The tick, the justified state, the votes and finality. `false` when the head stays: the
@@ -5025,6 +5166,7 @@ impl<E: Preset> ChainCore<E> {
         match store_head(&self.store) {
             Ok(head) => {
                 let before = std::mem::replace(&mut self.head, head);
+                self.ensure_block_state(head.block_root);
                 if before.block_root != head.block_root {
                     if let Some((columns, block)) = self.missing_columns(head.block_root) {
                         columns.committed(block);
@@ -5183,6 +5325,7 @@ impl<E: Preset> ChainCore<E> {
         // The votes can move the head. `publish_head` below takes the new one, also if the rule has an
         // error or the new head is too old for it.
         let head = store_head(&self.store).unwrap_or(self.head);
+        self.ensure_block_state(head.block_root);
         if self.is_confirm_due(Some(head.slot)) {
             if let Some(mut updates) = self.slot_updates.take() {
                 let slot = get_current_slot(&self.store);
@@ -5299,9 +5442,28 @@ impl<E: Preset> ChainCore<E> {
                 self.statuses.prune_finalized(&bid.parent_block_hash);
             }
             self.finalized = finalized.clone();
+            self.ensure_block_state(self.finalized.root);
             self.feed_finalized();
         }
+        self.finalize_snapshots();
         self.prune_park();
+    }
+
+    /// Makes the finalized block the anchor of the LRU, and drops the pre-states that finality left,
+    /// with their walk states. Nothing while the store has no state of that block.
+    fn finalize_snapshots(&mut self) {
+        let root = self.store.finalized_checkpoint().root;
+        if self.snapshots.anchor() == root {
+            return;
+        }
+        self.ensure_block_state(root);
+        let store = &self.store;
+        let (Some(block), Some(state)) = (store.block(root), store.block_state(root)) else {
+            return;
+        };
+        let is_later = |at: &Root| store.block(*at).is_some_and(|b| b.slot > block.slot);
+        self.snapshots.finalize(root, state.clone(), is_later);
+        self.drop_walks();
     }
 
     /// Publishes the registries of the new finalized checkpoint to the key feeds.
@@ -6244,6 +6406,10 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod state_tests;
 
 #[cfg(test)]
 mod tests {

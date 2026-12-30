@@ -124,6 +124,12 @@ pub trait StoreView<E: Preset> {
     /// `store.block_states[root]`.
     fn block_state(&self, root: Root) -> Option<&BeaconState<E>>;
 
+    /// `root in store.block_states`: the block passed its validation. A view that can be without the
+    /// state of such a block gives `true` for it too.
+    fn is_validated(&self, root: Root) -> bool {
+        self.block_state(root).is_some()
+    }
+
     /// `store.finalized_checkpoint`.
     fn finalized_checkpoint(&self) -> &Checkpoint;
 
@@ -229,6 +235,10 @@ impl<E: Preset> StoreView<E> for Store<E> {
 
     fn block_state(&self, root: Root) -> Option<&BeaconState<E>> {
         Store::block_state_or_dropped(self, root)
+    }
+
+    fn is_validated(&self, root: Root) -> bool {
+        Store::block_state_or_dropped(self, root).is_some() || self.has_evicted_state(root)
     }
 
     fn finalized_checkpoint(&self) -> &Checkpoint {
