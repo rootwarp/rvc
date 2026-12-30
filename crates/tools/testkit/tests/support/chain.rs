@@ -92,6 +92,25 @@ pub fn genesis_and_blocks() -> (BeaconState<Minimal>, Vec<SignedBeaconBlock<Mini
     (genesis_state, blocks)
 }
 
+/// The state after every block of `blocks` through `slot`, from the genesis state.
+pub fn state_after(
+    genesis: &BeaconState<Minimal>,
+    blocks: &[SignedBeaconBlock<Minimal>],
+    slot: Slot,
+) -> BeaconState<Minimal> {
+    let config = chain_config();
+    let mut state = genesis.clone();
+    for block in blocks
+        .iter()
+        .filter(|b| (1..=slot).contains(&b.message.slot))
+    {
+        with_bls(&config, |bls| {
+            state_transition(&mut state, block, true, bls).expect("the fixture chain applies");
+        });
+    }
+    state
+}
+
 fn genesis_with_keys(keys: &[SecretKey]) -> BeaconState<Minimal> {
     let mut state = genesis_state::<Minimal>(&[BALANCE; VALIDATORS]);
     for (i, sk) in keys.iter().enumerate() {

@@ -17,13 +17,15 @@
 //! - `replay` (feature `replay`): replay of that export from the genesis state. Each block runs
 //!   `state_transition(..., validate_result = true)` on the in-process BLS backend, and the
 //!   post-state root must equal `block.state_root`. The first mismatch writes the pre-state,
-//!   the block and our post-state and stops. The feature is not default, so a dev-dependency
-//!   on this crate does not link `crypto-bls/verify`.
+//!   the block and our post-state and stops. `replay_live` runs the same check on live archive
+//!   segments, each opened through [`archive::open_verified_pinned`], from an `anchor` directory.
+//!   The feature is not default, so a dev-dependency on this crate does not link
+//!   `crypto-bls/verify`.
 //!
-//! - `anchor` (feature `test-support`): the checked anchor (state and signed block) of an
-//!   `anchor-fetch` output directory, with `anchor.json` as its commit marker. Only tests load
-//!   an anchor this way, so a tool that links this crate without the feature does not link the
-//!   loader.
+//! - `anchor` (feature `test-support` or `replay`): the checked anchor (state and signed block)
+//!   of an `anchor-fetch` output directory, with `anchor.json` as its commit marker. Only tests
+//!   and the live replay load an anchor this way, so a tool that links this crate without these
+//!   features does not link the loader.
 //! - `checkpoint_server` (feature `checkpoint-server`): loopback checkpoint providers for tests,
 //!   honest or with one fault.
 //! - `da_peers` (feature `da-peers`): in-process data-availability peers. Each one serves
@@ -31,7 +33,7 @@
 //!
 //! The crate never links `cl-sync`: replay reads `anchor-fetch`'s output directory instead.
 
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "replay"))]
 pub mod anchor;
 pub mod archive;
 pub mod caps;

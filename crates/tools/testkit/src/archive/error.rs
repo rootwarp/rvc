@@ -59,6 +59,24 @@ pub enum ArchiveError {
         /// The cause.
         source: ManifestError,
     },
+    /// The segment is not the pinned one: it verifies, but with another `archive_sha256`.
+    #[error("{}: archive_sha256 {actual}, the pin is {expected}", dir.display())]
+    NotPinned {
+        /// The segment directory.
+        dir: PathBuf,
+        /// The pin.
+        expected: String,
+        /// The digest of the segment's manifest.
+        actual: String,
+    },
+    /// The manifest's preset or `digest_schedule` is not the one of the network's config.
+    #[error("{}: {detail}", dir.display())]
+    NotOfConfig {
+        /// The segment directory.
+        dir: PathBuf,
+        /// What differs.
+        detail: String,
+    },
     /// A file the manifest lists is not there.
     #[error("missing file {0}")]
     MissingFile(String),

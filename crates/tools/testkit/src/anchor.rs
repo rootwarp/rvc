@@ -16,6 +16,7 @@
 //! record that `anchor-fetch` writes. This crate never links cl-sync, so [`AnchorRecord`] is
 //! its own copy of that shape.
 
+#[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
@@ -152,6 +153,7 @@ pub enum AnchorError {
 /// An anchor that [`load_anchor`] checked. Only [`load_anchor`] makes one.
 #[derive(Debug, Clone)]
 pub struct LoadedAnchor<E: EthSpec> {
+    record: AnchorRecord,
     state: BeaconState<E>,
     block: SignedBeaconBlock<E>,
     block_root: Root,
@@ -159,6 +161,12 @@ pub struct LoadedAnchor<E: EthSpec> {
 }
 
 impl<E: EthSpec> LoadedAnchor<E> {
+    /// `anchor.json`. [`load_anchor`] does not check `epoch`, `finalized_epoch`, `providers` and
+    /// `fetched_at`.
+    pub fn record(&self) -> &AnchorRecord {
+        &self.record
+    }
+
     /// The anchor state: the post-state of [`Self::block`].
     pub fn state(&self) -> &BeaconState<E> {
         &self.state
@@ -250,6 +258,7 @@ pub fn load_anchor<E: EthSpec>(dir: &Path) -> Result<LoadedAnchor<E>, AnchorErro
         )));
     }
     Ok(LoadedAnchor {
+        record,
         state,
         block,
         block_root,

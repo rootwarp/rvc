@@ -1,12 +1,16 @@
-//! [`open_verified`]: the only way replay opens an archive.
+//! [`open_verified`] and [`open_verified_pinned`]: the only ways replay opens an archive.
 
 use super::error::ArchiveError;
 use super::manifest::{
-    ArchiveFile, Manifest, ManifestError, Sha256Digest, MANIFEST_FILE, MAX_MANIFEST_LEN,
+    schedule_over, ArchiveFile, DigestEntry, Manifest, ManifestError, Sha256Digest, MANIFEST_FILE,
+    MAX_MANIFEST_LEN,
 };
 use super::names::segment_name;
 use super::payload::decompress;
 use super::writer::OPEN_PREFIX;
+use consensus_types::primitives::{Epoch, Root};
+use network_config::digest::digest_schedule;
+use network_config::{ChainConfig, Network};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -62,6 +66,57 @@ impl Archive {
     pub fn read_ssz(&self, file: &ArchiveFile) -> Result<Vec<u8>, ArchiveError> {
         Ok(decompress(&self.read(file)?)?)
     }
+
+    /// Checks that the manifest is of the network of `config` and `genesis_validators_root`:
+    /// its preset is the config's, and its `digest_schedule` is the one `network-config`
+    /// computes over its slot range. If `network` is a known network, the root must be that
+    /// network's genesis validators root.
+    pub fn check_fork_digests(
+        &self,
+        config: &ChainConfig,
+        genesis_validators_root: &Root,
+    ) -> Result<(), ArchiveError> {
+        let refuse = |detail: String| {
+            Err(ArchiveError::NotOfConfig {
+                dir: self.dir.clone(),
+                detail,
+            })
+        };
+        let m = &self.manifest;
+        if m.preset != config.preset_base() {
+            return refuse(format!(
+                "the preset is {}, the config's is {}",
+                m.preset,
+                config.preset_base()
+            ));
+        }
+        let known = Network::ALL
+            .into_iter()
+            .find(|network| network.name() == m.network)
+            .and_then(Network::genesis);
+        if known.is_some_and(|g| g.genesis_validators_root != genesis_validators_root.0) {
+            return refuse(format!(
+                "genesis_validators_root {genesis_validators_root} is not the one of {}",
+                m.network
+            ));
+        }
+        let computed: Vec<(Epoch, _)> = digest_schedule(config, &genesis_validators_root.0)
+            .iter()
+            .map(|d| (d.epoch, d.fork_digest))
+            .collect();
+        let expected = match (m.epoch_at(m.slot_start), m.epoch_at(m.slot_end)) {
+            (Some(start), Some(end)) => schedule_over(&computed, start, end),
+            _ => return refuse(format!("unknown preset {:?}", m.preset)),
+        };
+        if m.digest_schedule != expected {
+            return refuse(format!(
+                "the digest_schedule is {}, the config gives {}",
+                show_schedule(&m.digest_schedule),
+                show_schedule(&expected)
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Opens the segment at `dir` after verifying all of it: the manifest's header digest and
@@ -114,6 +169,35 @@ pub fn open_verified(dir: &Path) -> Result<Archive, ArchiveError> {
         manifest,
         archive_sha256,
     })
+}
+
+/// [`open_verified`], then the check that the verified `archive_sha256` is
+/// `expected_archive_sha256`, the digest in the capture record.
+///
+/// [`open_verified`] proves only that a segment agrees with its own manifest. Someone who
+/// rewrites a payload can rewrite the manifest too, so a live replay opens each segment here.
+pub fn open_verified_pinned(
+    dir: &Path,
+    expected_archive_sha256: &Sha256Digest,
+) -> Result<Archive, ArchiveError> {
+    let archive = open_verified(dir)?;
+    if archive.archive_sha256 != *expected_archive_sha256 {
+        return Err(ArchiveError::NotPinned {
+            dir: dir.to_owned(),
+            expected: hex::encode(expected_archive_sha256),
+            actual: hex::encode(archive.archive_sha256),
+        });
+    }
+    Ok(archive)
+}
+
+/// `[epoch: 0xdigest, ..]`.
+fn show_schedule(schedule: &[DigestEntry]) -> String {
+    let entries: Vec<String> = schedule
+        .iter()
+        .map(|d| format!("{}: 0x{}", d.epoch, hex::encode(d.digest)))
+        .collect();
+    format!("[{}]", entries.join(", "))
 }
 
 /// The last component of `path`, if it is UTF-8.

@@ -25,6 +25,9 @@
 //! A segment can span a fork or BPO boundary (a late payload joins the open segment), so one
 //! manifest can hold two digests.
 //!
+//! `open_verified` compares a segment only with its own manifest. A live replay needs the
+//! `archive_sha256` of the capture record too, and opens through [`open_verified_pinned`].
+//!
 //! Segments of one capture can overlap: a late payload joins the open segment and lowers its
 //! `slot_start`, and a segment that rolls on its manifest's size limit shares its window with
 //! the next. A payload can also be in more than one segment (a restarted capture fed the same
@@ -55,7 +58,7 @@ pub use payload::{
     decode_payload, decompress, max_compressed_payload_len, ChainParams, Decoded, PayloadError,
 };
 pub(crate) use verify::read_regular;
-pub use verify::{open_verified, Archive};
+pub use verify::{open_verified, open_verified_pinned, Archive};
 #[cfg(any(test, feature = "test-support"))]
 pub use writer::Fault;
 pub(crate) use writer::{create_dir_new_durable, write_durable};

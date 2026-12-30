@@ -1,4 +1,5 @@
-//! Replay a devnet export from its genesis state.
+//! Replay a devnet export from its genesis state ([`replay`]), or archived live blocks from a
+//! checked anchor ([`replay_live`]).
 //!
 //! The export is opened only through [`open_export_pinned`],
 //! which checks the pinned `export_sha256` and opens every archive segment through
@@ -14,7 +15,14 @@
 //! The report counts blocks, epoch boundaries crossed, FULL and EMPTY parents, and self-build
 //! and builder bids. A category with zero blocks is flagged for the adversarial devnet.
 
-use crate::archive::Sha256Digest;
+mod live;
+mod prescan;
+
+pub use live::{replay_live, LiveOptions, LiveReport, PinnedArchive};
+pub use prescan::{Prescan, PrescanFlag};
+
+use crate::anchor::AnchorError;
+use crate::archive::{canonical_hex, ArchiveError, Sha256Digest};
 use crate::export_blocks::{open_export_pinned, Export, ExportError, ExportManifest};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{BLSPubkey, Epoch, Root, Slot};
@@ -59,7 +67,7 @@ pub struct ReplayOptions<'a> {
 }
 
 /// Counts from one replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     /// Blocks checked, the genesis block included.
     pub blocks: u64,
@@ -93,16 +101,20 @@ impl Report {
         }
         names
     }
-}
 
-impl std::fmt::Display for Report {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt_counts(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "blocks: {}", self.blocks)?;
         writeln!(f, "epochs_crossed: {}", self.epochs_crossed)?;
         writeln!(f, "full_parents: {}", self.full_parents)?;
         writeln!(f, "empty_parents: {}", self.empty_parents)?;
         writeln!(f, "self_build: {}", self.self_build)?;
-        writeln!(f, "builder_bids: {}", self.builder_bids)?;
+        writeln!(f, "builder_bids: {}", self.builder_bids)
+    }
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fmt_counts(f)?;
         for name in self.zero_categories() {
             writeln!(f, "flag: {name}=0 for adversarial devnet [5.32]")?;
         }
@@ -113,15 +125,25 @@ impl std::fmt::Display for Report {
 /// Why a replay stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
-    /// The pin file cannot be read or does not hold a digest and two paths.
+    /// The pin file cannot be read or does not hold a digest and two paths, or a live replay
+    /// has no archive.
     #[error("replay pin: {0}")]
     Pin(String),
-    /// The devnet config cannot be read, or it disagrees with the export.
+    /// The config cannot be read, or it disagrees with the export or with a live archive.
     #[error("replay config: {0}")]
     Config(String),
     /// [`open_export_pinned`] refused the export.
     #[error(transparent)]
     Open(#[from] ExportError),
+    /// [`open_verified_pinned`](crate::archive::open_verified_pinned) refused a live segment.
+    #[error("archive: {0}")]
+    Archive(#[source] ArchiveError),
+    /// [`load_anchor`](crate::anchor::load_anchor) refused the anchor.
+    #[error("anchor: {0}")]
+    Anchor(#[from] AnchorError),
+    /// The archived blocks after the anchor are not one chain from the anchor block.
+    #[error("replay window: {0}")]
+    Window(String),
     /// The decoded blocks are not the manifest's root list.
     #[error("root list: {0}")]
     RootList(String),
@@ -167,13 +189,21 @@ impl ReplayError {
     pub fn before_first_block(&self) -> bool {
         matches!(
             self,
-            Self::Pin(_) | Self::Config(_) | Self::Open(_) | Self::RootList(_) | Self::Preset(_)
+            Self::Pin(_)
+                | Self::Config(_)
+                | Self::Open(_)
+                | Self::Archive(_)
+                | Self::Anchor(_)
+                | Self::Window(_)
+                | Self::RootList(_)
+                | Self::Preset(_)
         )
     }
 
-    /// [`open_verified`](crate::archive::open_verified) refused a segment.
+    /// [`open_verified`](crate::archive::open_verified) or the pin check of
+    /// [`open_verified_pinned`](crate::archive::open_verified_pinned) refused a segment.
     pub fn open_verified_failed(&self) -> bool {
-        matches!(self, Self::Open(ExportError::Archive(_)))
+        matches!(self, Self::Archive(_) | Self::Open(ExportError::Archive(_)))
     }
 }
 
@@ -207,16 +237,21 @@ pub fn load_pin(path: &Path) -> Result<Pin, ReplayError> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let export_dir = resolve(base, &file.export);
     let config_path = resolve(base, &file.config);
-    let export_sha256 = parse_sha(&file.export_sha256)?;
-    let yaml = read_limited(&config_path, MAX_CONFIG_BYTES)?;
-    let digest: [u8; 32] = Sha256::digest(&yaml).into();
-    let config = ChainConfig::from_yaml(&yaml, &digest)
-        .map_err(|e| ReplayError::Config(format!("{}: {e}", config_path.display())))?;
+    let export_sha256 = parse_sha256(&file.export_sha256)
+        .ok_or_else(|| ReplayError::Pin("export_sha256 must be 64 lowercase hex digits".into()))?;
     Ok(Pin {
         export_dir,
         export_sha256,
-        config,
+        config: load_config(&config_path)?,
     })
+}
+
+/// Reads and parses the `config.yaml` at `path`.
+pub fn load_config(path: &Path) -> Result<ChainConfig, ReplayError> {
+    let yaml = read_limited(path, MAX_CONFIG_BYTES)?;
+    let digest: [u8; 32] = Sha256::digest(&yaml).into();
+    ChainConfig::from_yaml(&yaml, &digest)
+        .map_err(|e| ReplayError::Config(format!("{}: {e}", path.display())))
 }
 
 /// [`replay`] of the export named by `manifest`, writing a mismatch into `out`.
@@ -374,14 +409,7 @@ fn replay_chain<E: Preset>(
     out: &Path,
 ) -> Result<Report, ReplayError> {
     let mut state = chain.state.clone();
-    let mut report = Report {
-        blocks: 0,
-        epochs_crossed: 0,
-        full_parents: 0,
-        empty_parents: 0,
-        self_build: 0,
-        builder_bids: 0,
-    };
+    let mut report = Report::default();
     for (block, root) in chain.blocks.iter().zip(&chain.roots) {
         apply_block(&mut state, block, *root, config, out, &mut report)?;
     }
@@ -396,7 +424,8 @@ fn apply_block<E: Preset>(
     out: &Path,
     report: &mut Report,
 ) -> Result<(), ReplayError> {
-    let pre = state.as_ssz_bytes();
+    // A copy shares its trees with `state`. Only a mismatch serializes it.
+    let pre = state.clone();
     let slot = block.message.slot;
     if slot == state.slot {
         if slot != 0 {
@@ -434,7 +463,7 @@ fn check_roots<E: Preset>(
     state: &mut BeaconState<E>,
     block: &SignedBeaconBlock<E>,
     exported_root: Root,
-    pre: &[u8],
+    pre: &BeaconState<E>,
     out: &Path,
     report: &mut Report,
 ) -> Result<(), ReplayError> {
@@ -516,12 +545,17 @@ fn transition<E: Preset>(
 fn mismatch<E: Preset>(
     slot: Slot,
     detail: &str,
-    pre: &[u8],
+    pre: &BeaconState<E>,
     block: &SignedBeaconBlock<E>,
     post: &BeaconState<E>,
     out: &Path,
 ) -> Result<(), ReplayError> {
-    write_mismatch(out, pre, &block.as_ssz_bytes(), &post.as_ssz_bytes())?;
+    write_mismatch(
+        out,
+        &pre.as_ssz_bytes(),
+        &block.as_ssz_bytes(),
+        &post.as_ssz_bytes(),
+    )?;
     Err(ReplayError::Mismatch {
         slot,
         detail: detail.to_owned(),
@@ -557,23 +591,9 @@ fn resolve(base: &Path, path: &str) -> PathBuf {
     }
 }
 
-fn parse_sha(text: &str) -> Result<Sha256Digest, ReplayError> {
-    let lowercase = text.len() == 64
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    let bytes = lowercase
-        .then(|| hex::decode(text).ok())
-        .flatten()
-        .filter(|v| v.len() == 32);
-    let Some(bytes) = bytes else {
-        return Err(ReplayError::Pin(
-            "export_sha256 must be 64 lowercase hex digits".into(),
-        ));
-    };
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+/// A pin: exactly 64 lowercase hex digits.
+pub fn parse_sha256(text: &str) -> Option<Sha256Digest> {
+    canonical_hex(text)
 }
 
 fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>, ReplayError> {

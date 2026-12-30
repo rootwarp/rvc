@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Capture and replay tooling for live-network runs: the gossip/SSE arrival collector, the block/column archiver with a verified sha256 manifest, the devnet block and root export, and genesis replay of that export. Never links cl-sync."
+description = "Capture and replay tooling for live-network runs: the gossip/SSE arrival collector, the block/column archiver with a verified sha256 manifest, the devnet block and root export, genesis replay of that export, and live replay of an archive from an anchor. Never links cl-sync."
 
 [lints]
 workspace = true
@@ -68,7 +68,8 @@ required-features = ["exit7-equivocate"]
 # the export's fixture devnet (`export_blocks::fixtures`), and the anchor loader (`anchor`, with
 # `anchor::fixtures`).
 test-support = ["p2p-wire/testkit", "dep:ssz_types", "hyper/server"]
-# Genesis replay. Not a default: cl-chain's dev-dependency on this crate must not pull
+# Genesis replay and live replay from an anchor (it turns on the anchor loader, `anchor`). Not a
+# default: cl-chain's dev-dependency on this crate must not pull
 # `crypto-bls/verify` (scripts/check-cl-chain-features.sh). `cargo run --bin replay` turns it on.
 replay = ["dep:crypto-bls", "dep:state-transition"]
 
