@@ -818,6 +818,10 @@ fn assert_view(views: &ChainViews, core: &ChainCore<Minimal>, optimistic: bool) 
     assert_eq!(view.optimistic, optimistic);
     assert_eq!(&view.finalized, store.finalized_checkpoint());
     assert_eq!(view.fork, state.fork);
+    assert_eq!(
+        view.state_previous_justified,
+        state.previous_justified_checkpoint
+    );
     assert_eq!(view.state_justified, state.current_justified_checkpoint);
     assert_eq!(view.state_finalized, state.finalized_checkpoint);
     assert_eq!(view.anchor_slot, 0);

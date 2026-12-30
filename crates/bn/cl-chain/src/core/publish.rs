@@ -48,6 +48,8 @@ pub struct ChainView {
     pub finalized_slot: Slot,
     /// `fork` of the head state.
     pub fork: Fork,
+    /// `previous_justified_checkpoint` of the head state.
+    pub state_previous_justified: Checkpoint,
     /// `current_justified_checkpoint` of the head state.
     pub state_justified: Checkpoint,
     /// `finalized_checkpoint` of the head state.
@@ -166,6 +168,7 @@ impl Publisher {
                 finalized: checkpoint.clone(),
                 finalized_slot: finalized.slot,
                 fork: state.fork.clone(),
+                state_previous_justified: state.previous_justified_checkpoint.clone(),
                 state_justified: state.current_justified_checkpoint.clone(),
                 state_finalized: state.finalized_checkpoint.clone(),
                 seq: seqs.last + u64::from(finality_moved),
@@ -219,7 +222,8 @@ mod tests {
     use crate::core::ChainCore;
     use crate::persist::durable::{FileSet, PayloadStatus};
     use crate::testing::{self, Spec};
-    use ethswarm_proto::chain::EventKind;
+    use ethswarm_proto::chain::{self as pb, EventKind};
+    use ethswarm_proto::common::Checkpoint as WireCheckpoint;
     use network_config::{ChainConfig, ForkSchedule, Network, ScheduledFork};
     use ssz::Encode as _;
     use state_transition::state_root;
@@ -253,7 +257,13 @@ mod tests {
 
     impl Chain {
         fn new() -> Self {
+            Self::on(|_| ())
+        }
+
+        /// [`Self::new`] on the anchor state that `edit` gives.
+        fn on(edit: impl FnOnce(&mut BeaconState<Spec>)) -> Self {
             let mut state = genesis_state::<Spec>(&[32_000_000_000; 64]);
+            edit(&mut state);
             state.genesis_time = 1_700_000_000;
             let mut anchor = testing::gloas_block(0, &[]).0;
             anchor.message.state_root = state_root(&mut state).unwrap();
@@ -364,6 +374,42 @@ mod tests {
             );
         }
         assert_eq!(chain.stamped().head_seq, 3);
+    }
+
+    /// The view and the summary have each checkpoint of the head state in its own field. The finalized
+    /// one is of that state, and not of fork choice.
+    #[test]
+    fn the_view_has_the_checkpoints_of_the_head_state() {
+        let at = |epoch: u8| Checkpoint {
+            epoch: epoch.into(),
+            root: [epoch; 32].into(),
+        };
+        let chain = Chain::on(|state| {
+            state.previous_justified_checkpoint = at(4);
+            state.current_justified_checkpoint = at(5);
+            state.finalized_checkpoint = at(3);
+        });
+        chain.store_anchor();
+        let (publisher, views) = Publisher::new(ChainEvents::new(8));
+        let _core = chain.core.with_publisher(publisher).unwrap();
+        let view = views.borrow().clone().expect("a view");
+        assert_eq!(view.state_previous_justified, at(4));
+        assert_eq!(view.state_justified, at(5));
+        assert_eq!(view.state_finalized, at(3));
+        assert_ne!(view.finalized, at(3));
+
+        let summary = pb::GetStateSummaryResponse::from(&view);
+        let wire = |epoch: u8| {
+            Some(WireCheckpoint {
+                epoch: epoch.into(),
+                root: vec![epoch; 32],
+            })
+        };
+        assert_eq!(summary.previous_justified, wire(4));
+        assert_eq!(summary.justified, wire(5));
+        assert_eq!(summary.finalized, wire(3));
+        let anchor = &chain.anchor.message;
+        assert_eq!(summary.state_root, anchor.state_root.to_vec());
     }
 
     /// The view is always a head that was stamped, so its root is the head at its `seq`. A stamp that

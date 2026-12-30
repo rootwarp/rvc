@@ -38,6 +38,10 @@ A batch over 128 blocks, 16,384 columns, or 8 MiB of column SSZ is split. No ite
   and `serve_envelopes`. Give the method to `cl-sync` in the `[methods]` table of
   `/etc/ethswarm/cl-p2p.toml`.
 
+## Beacon API: root and finality checkpoints of the head state
+
+cl-api now answers `GET /eth/v1/beacon/states/head/root` and `GET /eth/v1/beacon/states/head/finality_checkpoints` from cl-chain, as it does for `states/head/fork`. Before, the two routes were 404 when the head was not at the start of an epoch. They are 503 when cl-chain does not answer. Update cl-chain before cl-api: an older cl-chain does not send the previous justified checkpoint, and `finality_checkpoints` of the head is then 503 (#2065).
+
 ## Beacon API: debug state SSZ on loopback
 
 cl-api now serves `GET /eth/v2/debug/beacon/states/{state_id}` as SSZ when the request asks for `application/octet-stream`. The route reads a stored epoch snapshot from cl-store. A state id with no stored snapshot is 404. Every other debug route stays off. The Beacon API still binds to `127.0.0.1` by default (#1547).

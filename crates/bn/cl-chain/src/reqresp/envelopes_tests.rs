@@ -326,6 +326,7 @@ fn view(chain: &Chain, payload_status: PayloadStatus) -> ChainView {
             current_version: [0; 4],
             epoch: 0,
         },
+        state_previous_justified: checkpoint.clone(),
         state_justified: checkpoint.clone(),
         state_finalized: checkpoint,
         seq: 1,

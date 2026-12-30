@@ -64,6 +64,7 @@ mod query_service {
     use ethswarm_proto::chain::hot_state_id::Id;
     use ethswarm_proto::chain::query_service_client::QueryServiceClient;
     use ethswarm_proto::chain::{self as pb, HeadPayloadStatus};
+    use ethswarm_proto::common::Checkpoint;
     use fork_choice::PayloadStatus;
     use ipc::testkit::{fixture::v1_link, Mode};
     use tokio::sync::watch;
@@ -120,6 +121,19 @@ mod query_service {
                     epoch: state.fork.epoch,
                 })
             );
+            let wire = |checkpoint: &consensus_types::gloas::Checkpoint| {
+                Some(Checkpoint {
+                    epoch: checkpoint.epoch,
+                    root: checkpoint.root.to_vec(),
+                })
+            };
+            assert_eq!(
+                summary.previous_justified,
+                wire(&state.previous_justified_checkpoint)
+            );
+            assert_eq!(summary.justified, wire(&state.current_justified_checkpoint));
+            assert_eq!(summary.finalized, wire(&state.finalized_checkpoint));
+            assert_eq!(summary.state_root, core.head().state_root.to_vec());
             tell.send_modify(|view| {
                 view.as_mut().unwrap().head.payload_status = Recorded::Full;
             });

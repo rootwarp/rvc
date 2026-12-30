@@ -52,7 +52,8 @@
 //!   (`ipc::uds::PeerCheckedConnector`). The channel connects lazily, so cl-api starts, and
 //!   answers 503 from `node/health`, while cl-chain is still down. cl-chain's ACL must give
 //!   cl-api [`CHAIN_METHODS`]: `ImportService/GetChainStatus` (the poller),
-//!   `QueryService/GetStateSummary` (`states/head/fork`),
+//!   `QueryService/GetStateSummary` (`root`, `fork` and `finality_checkpoints` of
+//!   `states/head`),
 //!   `QueryService/NoteNodeValidators` (the validator indices of this node) and
 //!   `EventsService/Subscribe`
 //!   (`/eth/v1/events`, one subscription for every client: [`crate::sse`]). Without the subscription, `/eth/v1/events` answers 503.
@@ -60,7 +61,8 @@
 //!   block routes call `StoreService.GetBlock` and the state routes call `StoreService.GetState`.
 //!   The debug state route calls `StoreService.GetStateSsz`.
 //!   `GetHealth` calls `StoreService.GetChainHead` ([`STORE_METHODS`], [`crate::health`]). Without
-//!   them those routes answer 503, but `/eth/v1/beacon/genesis` and `states/head/fork` still answer. cl-store opens MDBX read-only; this process never opens it and never sees
+//!   them those routes answer 503, but `/eth/v1/beacon/genesis` and those three routes of
+//!   `states/head` still answer. cl-store opens MDBX read-only; this process never opens it and never sees
 //!   the JWT secret.
 //! - **cl-p2p** (`p2p_socket` and `p2p_uid`, both or neither). With them `node/identity`,
 //!   `node/peers` and `node/peer_count` read `NetworkService.GetNodeIdentity` and
@@ -1423,15 +1425,18 @@ mod tests {
             .unwrap();
     }
 
-    /// `states/head/fork` through the method ACL of cl-chain: the fork of the state that the core has
-    /// at its head, with no cl-store. Without an anchor, and without the grant, it is 503.
+    /// `fork`, `finality_checkpoints` and `root` of `states/head`, through the method ACL of cl-chain:
+    /// the state that the core has at its head, with no cl-store. Without an anchor, and without the
+    /// grant, each is 503.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_fork_of_the_head_comes_from_cl_chain() {
+    async fn the_summary_of_the_head_comes_from_cl_chain() {
         use cl_chain::core::publish::ChainView;
         use cl_chain::query::QueryServer;
         const SUMMARY: &str = "/ethswarm.chain.v1.QueryService/GetStateSummary";
-        const FORK: &str = "/eth/v1/beacon/states/head/fork";
-        let checkpoint = consensus_types::common::Checkpoint::default;
+        let checkpoint = |epoch: u8| consensus_types::common::Checkpoint {
+            epoch: epoch.into(),
+            root: root(epoch),
+        };
         let view = ChainView {
             head: cl_chain::core::Head {
                 block_root: root(1),
@@ -1441,17 +1446,38 @@ mod tests {
             },
             optimistic: true,
             anchor_slot: 0,
-            finalized: checkpoint(),
+            finalized: checkpoint(0),
             finalized_slot: 0,
             fork: consensus_types::common::Fork {
                 previous_version: [1, 2, 3, 4],
                 current_version: [5, 6, 7, 8],
                 epoch: 353_024,
             },
-            state_justified: checkpoint(),
-            state_finalized: checkpoint(),
+            state_previous_justified: checkpoint(4),
+            state_justified: checkpoint(5),
+            state_finalized: checkpoint(3),
             seq: 3,
         };
+        let wire = |epoch: u8| serde_json::json!({"epoch": epoch.to_string(), "root": hex(epoch)});
+        let routes = [
+            (
+                "fork",
+                serde_json::json!({
+                    "previous_version": "0x01020304",
+                    "current_version": "0x05060708",
+                    "epoch": "353024",
+                }),
+            ),
+            (
+                "finality_checkpoints",
+                serde_json::json!({
+                    "previous_justified": wire(4),
+                    "current_justified": wire(5),
+                    "finalized": wire(3),
+                }),
+            ),
+            ("root", serde_json::json!({ "root": hex(2) })),
+        ];
         let without: Vec<&str> = CHAIN_METHODS
             .into_iter()
             .filter(|m| *m != SUMMARY)
@@ -1469,28 +1495,30 @@ mod tests {
             let (_, _chain) = serve_chain(&chain_socket, chain.routes(), methods);
             let (_stop, stopped) = watch::channel(false);
             let http = api_for(&chain_socket, stopped).await;
-            let (status, body) = http_get(http.addr, FORK).await;
-            assert_eq!(status, want, "{body:?}");
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            if want == 200 {
-                let fork = serde_json::json!({
-                    "execution_optimistic": true,
-                    "finalized": false,
-                    "data": {
-                        "previous_version": "0x01020304",
-                        "current_version": "0x05060708",
-                        "epoch": "353024",
-                    },
-                });
-                assert_eq!(body, fork);
-            } else {
-                assert_eq!(body["message"], "Beacon chain is unavailable");
+            for (tail, data) in &routes {
+                let uri = format!("/eth/v1/beacon/states/head/{tail}");
+                let (status, body) = http_get(http.addr, &uri).await;
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(status, want, "{uri}: {body}");
+                if want == 200 {
+                    let answer = serde_json::json!({
+                        "execution_optimistic": true,
+                        "finalized": false,
+                        "data": data,
+                    });
+                    assert_eq!(body, answer, "{uri}");
+                } else {
+                    assert_eq!(body["message"], "Beacon chain is unavailable", "{uri}");
+                }
+                // Another state is a read of cl-store, which is not there.
+                for id in ["9", "finalized", "justified", "genesis"] {
+                    let uri = format!("/eth/v1/beacon/states/{id}/{tail}");
+                    let (status, body) = http_get(http.addr, &uri).await;
+                    assert_eq!(status, 503, "{uri}");
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["message"], "cl-store is not configured", "{uri}");
+                }
             }
-            // Another state is a read of cl-store, which is not there.
-            let (status, body) = http_get(http.addr, "/eth/v1/beacon/states/9/fork").await;
-            assert_eq!(status, 503);
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["message"], "cl-store is not configured");
             drop(tell);
         }
     }

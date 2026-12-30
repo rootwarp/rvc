@@ -197,6 +197,7 @@ pub(super) mod tests {
                 current_version: [0; 4],
                 epoch: 0,
             },
+            state_previous_justified: checkpoint.clone(),
             state_justified: checkpoint.clone(),
             // Not the checkpoint of fork choice.
             state_finalized: gloas::Checkpoint {

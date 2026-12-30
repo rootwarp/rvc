@@ -1,29 +1,39 @@
 //! The five beacon state routes over one real cl-store snapshot.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
+use beacon_api_types::Spec;
 use cl_store::fixture::{minimal_link, Chain, VALIDATORS_PAST_JSON_CAP};
 use cl_store::server::StoreServer;
-use ethswarm_proto::common::{Envelope, PayloadType};
+use ethswarm_proto::chain as chain_pb;
+use ethswarm_proto::chain::query_service_client::QueryServiceClient;
+use ethswarm_proto::chain::query_service_server::{QueryService, QueryServiceServer};
+use ethswarm_proto::common::{Checkpoint, Envelope, PayloadType, ReadStamp};
 use ethswarm_proto::store::store_service_server::{StoreService, StoreServiceServer};
 use ethswarm_proto::store::{self as store_pb};
 use futures_util::stream::{self, Stream};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use ipc::frame::OutFrame;
+use ipc::uds::PeerCheckedConnector;
 use ipc::Link;
+use serde_json::json;
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
+use tonic::transport::Endpoint;
 use tonic::{Request as RpcRequest, Response as RpcResponse, Status};
 use tower::ServiceExt;
 
 use crate::node_state::{ChainHead, NodeState};
+use crate::openapi::check_response;
 use crate::routes::beacon::BeaconStates;
+use crate::server::ApiState;
 use crate::testing::{self, api_state};
 
 fn hex(bytes: &[u8]) -> String {
@@ -47,6 +57,7 @@ impl Drop for Socket {
 
 struct Served {
     app: axum::Router,
+    state: ApiState,
     stop: tokio::sync::oneshot::Sender<()>,
     done: tokio::sync::oneshot::Receiver<()>,
     _socket: Socket,
@@ -146,6 +157,312 @@ async fn a_stored_snapshot_is_served_on_the_five_routes() {
         let (status, body) = get(app, uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         assert_eq!(testing::json(&body)["message"], "State not found");
+    }
+
+    drop(served.stop);
+    let _ = served.done.await;
+}
+
+const HEAD_ROOT: &str = "/eth/v1/beacon/states/head/root";
+const HEAD_FINALITY: &str = "/eth/v1/beacon/states/head/finality_checkpoints";
+
+/// cl-chain with a scripted `GetStateSummary`. `None` never answers.
+struct HeadSummary {
+    answer: Option<chain_pb::GetStateSummaryResponse>,
+    asked: Arc<AtomicU64>,
+}
+
+#[tonic::async_trait]
+impl QueryService for HeadSummary {
+    async fn get_state_summary(
+        &self,
+        request: RpcRequest<chain_pb::GetStateSummaryRequest>,
+    ) -> Result<RpcResponse<chain_pb::GetStateSummaryResponse>, Status> {
+        let id = request.into_inner().state.and_then(|state| state.id);
+        assert_eq!(id, Some(chain_pb::hot_state_id::Id::Named("head".into())));
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        match &self.answer {
+            Some(answer) => Ok(RpcResponse::new(answer.clone())),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn get_fork_choice(
+        &self,
+        _: RpcRequest<chain_pb::GetForkChoiceRequest>,
+    ) -> Result<RpcResponse<chain_pb::GetForkChoiceResponse>, Status> {
+        idle()
+    }
+
+    async fn get_hot_state(
+        &self,
+        _: RpcRequest<chain_pb::GetHotStateRequest>,
+    ) -> Result<RpcResponse<chain_pb::GetHotStateResponse>, Status> {
+        idle()
+    }
+
+    async fn get_hot_validators(
+        &self,
+        _: RpcRequest<chain_pb::GetHotValidatorsRequest>,
+    ) -> Result<RpcResponse<chain_pb::GetHotValidatorsResponse>, Status> {
+        idle()
+    }
+
+    async fn get_hot_committees(
+        &self,
+        _: RpcRequest<chain_pb::GetHotCommitteesRequest>,
+    ) -> Result<RpcResponse<chain_pb::GetHotCommitteesResponse>, Status> {
+        idle()
+    }
+
+    async fn get_duties(
+        &self,
+        _: RpcRequest<chain_pb::GetDutiesRequest>,
+    ) -> Result<RpcResponse<chain_pb::GetDutiesResponse>, Status> {
+        idle()
+    }
+
+    async fn produce(
+        &self,
+        _: RpcRequest<chain_pb::ProduceRequest>,
+    ) -> Result<RpcResponse<chain_pb::ProduceResponse>, Status> {
+        idle()
+    }
+
+    async fn submit(
+        &self,
+        _: RpcRequest<chain_pb::SubmitRequest>,
+    ) -> Result<RpcResponse<chain_pb::SubmitResponse>, Status> {
+        idle()
+    }
+
+    async fn note_node_validators(
+        &self,
+        _: RpcRequest<chain_pb::NoteNodeValidatorsRequest>,
+    ) -> Result<RpcResponse<chain_pb::NoteNodeValidatorsResponse>, Status> {
+        idle()
+    }
+}
+
+/// A summary with a value of its own in each field.
+fn summary() -> chain_pb::GetStateSummaryResponse {
+    let checkpoint = |epoch: u8| {
+        Some(Checkpoint {
+            epoch: epoch.into(),
+            root: vec![epoch; 32],
+        })
+    };
+    chain_pb::GetStateSummaryResponse {
+        slot: 9,
+        state_root: vec![0xa1; 32],
+        block_root: vec![0xb2; 32],
+        previous_justified: checkpoint(0x14),
+        justified: checkpoint(0x15),
+        finalized: checkpoint(0x13),
+        stamp: Some(ReadStamp {
+            as_of_seq: 7,
+            as_of_root: vec![0xb2; 32],
+            as_of_slot: 9,
+            execution_optimistic: true,
+            finalized: false,
+        }),
+        ..Default::default()
+    }
+}
+
+/// The API of `served`, which asks a cl-chain on `socket` for its head.
+fn with_chain(served: &Served, socket: &Path) -> axum::Router {
+    let connector = PeerCheckedConnector::new(socket, ipc::peercred::effective_uid());
+    let channel = Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector);
+    testing::router(ApiState {
+        chain: Some(QueryServiceClient::new(channel)),
+        ..served.state.clone()
+    })
+}
+
+/// [`with_chain`] on a cl-chain that gives `answer`, and the count of its calls.
+fn with_summary(
+    served: &Served,
+    socket: &Path,
+    answer: Option<chain_pb::GetStateSummaryResponse>,
+) -> (axum::Router, Arc<AtomicU64>, testing::RunningChain) {
+    let asked = Arc::new(AtomicU64::new(0));
+    let service = QueryServiceServer::new(HeadSummary {
+        answer,
+        asked: Arc::clone(&asked),
+    });
+    let chain = testing::serve_routes_uds(socket, tonic::service::Routes::new(service));
+    (with_chain(served, socket), asked, chain)
+}
+
+/// The head is slot 9, and cl-store has no state of it (404). cl-chain answers for that head, with the
+/// flags of its stamp. Each other id is still a read of cl-store.
+#[tokio::test]
+async fn a_head_between_two_snapshots_is_answered_by_cl_chain() {
+    let dir = tempfile::tempdir().expect("dir");
+    let chain = Chain::open(dir.path(), false);
+    let served = served(&chain).await;
+    let socket = dir.path().join("chain.sock");
+    let (app, asked, _chain) = with_summary(&served, &socket, Some(summary()));
+    for uri in [HEAD_ROOT, HEAD_FINALITY] {
+        assert_eq!(ready(&served.app, uri).await.0, StatusCode::NOT_FOUND);
+    }
+
+    let spec = Spec::load();
+    let checkpoint = |epoch: u8| json!({"epoch": epoch.to_string(), "root": hex(&[epoch; 32])});
+    let finality = json!({
+        "previous_justified": checkpoint(0x14),
+        "current_justified": checkpoint(0x15),
+        "finalized": checkpoint(0x13),
+    });
+    for (path, uri, data) in [
+        (
+            "/eth/v1/beacon/states/{state_id}/root",
+            HEAD_ROOT,
+            json!({ "root": hex(&[0xa1; 32]) }),
+        ),
+        (
+            "/eth/v1/beacon/states/{state_id}/finality_checkpoints",
+            HEAD_FINALITY,
+            finality,
+        ),
+    ] {
+        let (status, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let want = json!({"execution_optimistic": true, "finalized": false, "data": data});
+        assert_eq!(testing::json(&body), want, "{uri}");
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let status = check_response(&spec, &app, path, request, &mut BTreeSet::new()).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+    let epoch_state = hex(&chain.epoch_state);
+    for tail in ["root", "finality_checkpoints"] {
+        for (id, want) in [
+            ("8", StatusCode::OK),
+            ("finalized", StatusCode::OK),
+            ("genesis", StatusCode::OK),
+            (epoch_state.as_str(), StatusCode::OK),
+            ("9", StatusCode::NOT_FOUND),
+            ("justified", StatusCode::NOT_FOUND),
+        ] {
+            let uri = format!("/eth/v1/beacon/states/{id}/{tail}");
+            let (status, body) = get(&app, &uri).await;
+            assert_eq!(status, want, "{uri}");
+            assert_eq!(body, get(&served.app, &uri).await.1, "{uri}");
+        }
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+    drop(served.stop);
+    let _ = served.done.await;
+}
+
+/// cl-store has a state for its head here, but it can be an older head. So a summary without a
+/// field that the route needs is 503, and not a read of cl-store.
+#[tokio::test]
+async fn an_incomplete_summary_of_the_head_is_503() {
+    type Edit = fn(&mut chain_pb::GetStateSummaryResponse);
+    let dir = tempfile::tempdir().expect("dir");
+    let chain = Chain::open(dir.path(), true);
+    let served = served(&chain).await;
+    for uri in [HEAD_ROOT, HEAD_FINALITY] {
+        assert_eq!(ready(&served.app, uri).await.0, StatusCode::OK);
+    }
+    let edits: [(&str, Edit, bool, bool); 9] = [
+        ("no stamp", |s| s.stamp = None, false, false),
+        ("no state_root", |s| s.state_root.clear(), false, true),
+        (
+            "a 31-byte state_root",
+            |s| s.state_root.truncate(31),
+            false,
+            true,
+        ),
+        (
+            "no previous_justified",
+            |s| s.previous_justified = None,
+            true,
+            false,
+        ),
+        ("no justified", |s| s.justified = None, true, false),
+        ("no finalized", |s| s.finalized = None, true, false),
+        (
+            "a short previous_justified",
+            |s| shorten(&mut s.previous_justified),
+            true,
+            false,
+        ),
+        (
+            "a short justified",
+            |s| shorten(&mut s.justified),
+            true,
+            false,
+        ),
+        (
+            "a short finalized",
+            |s| shorten(&mut s.finalized),
+            true,
+            false,
+        ),
+    ];
+    for (i, (what, edit, root_ok, finality_ok)) in edits.into_iter().enumerate() {
+        let mut answer = summary();
+        edit(&mut answer);
+        let socket = dir.path().join(format!("chain-{i}.sock"));
+        let (app, _, _chain) = with_summary(&served, &socket, Some(answer));
+        for (uri, ok) in [(HEAD_ROOT, root_ok), (HEAD_FINALITY, finality_ok)] {
+            let (status, body) = get(&app, uri).await;
+            if ok {
+                assert_eq!(status, StatusCode::OK, "{what}: {uri}");
+            } else {
+                assert_chain_down(status, &body, &format!("{what}: {uri}"));
+            }
+        }
+    }
+
+    drop(served.stop);
+    let _ = served.done.await;
+}
+
+fn shorten(checkpoint: &mut Option<Checkpoint>) {
+    checkpoint.as_mut().expect("a checkpoint").root.pop();
+}
+
+fn assert_chain_down(status: StatusCode, body: &[u8], what: &str) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+    let message = &testing::json(body)["message"];
+    assert_eq!(message, "Beacon chain is unavailable", "{what}");
+}
+
+/// A cl-chain that is down, or that does not answer in time, is 503, and not a read of cl-store.
+#[tokio::test]
+async fn a_head_without_an_answer_of_cl_chain_is_503() {
+    let dir = tempfile::tempdir().expect("dir");
+    let chain = Chain::open(dir.path(), true);
+    let served = served(&chain).await;
+    for uri in [HEAD_ROOT, HEAD_FINALITY] {
+        assert_eq!(ready(&served.app, uri).await.0, StatusCode::OK);
+    }
+    let down = with_chain(&served, &dir.path().join("none.sock"));
+    let (silent, asked, _chain) = with_summary(&served, &dir.path().join("chain.sock"), None);
+    for uri in [HEAD_ROOT, HEAD_FINALITY] {
+        let (status, body) = get(&down, uri).await;
+        assert_chain_down(status, &body, uri);
+        // The call is with cl-chain before the time moves past its deadline.
+        let before = asked.load(Ordering::SeqCst);
+        let call = tokio::spawn({
+            let silent = silent.clone();
+            async move { get(&silent, uri).await }
+        });
+        while asked.load(Ordering::SeqCst) == before {
+            assert!(!call.is_finished(), "{uri} did not ask cl-chain");
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        let (status, body) = call.await.expect("an answer");
+        tokio::time::resume();
+        assert_chain_down(status, &body, uri);
     }
 
     drop(served.stop);
@@ -570,7 +887,8 @@ async fn listen(routes: tonic::service::Routes, link: Link, head_slot: Option<u6
     }
     state.states = BeaconStates::connect(&socket.0, ipc::peercred::effective_uid(), link);
     Served {
-        app: testing::router(state),
+        app: testing::router(state.clone()),
+        state,
         stop,
         done: done_rx,
         _socket: socket,

@@ -202,6 +202,7 @@ impl QueryService for Adapter {
             stamp: None,
             payload_status,
             fork: None,
+            previous_justified: None,
         }))
     }
 

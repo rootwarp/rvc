@@ -58,6 +58,21 @@ fn generated_clients_and_servers_exist_for_each_service() {
 }
 
 #[test]
+fn previous_justified_is_field_9_and_absent_from_an_older_server() {
+    use ethswarm_proto::chain::GetStateSummaryResponse;
+    use ethswarm_proto::common::Checkpoint;
+    let summary = GetStateSummaryResponse {
+        previous_justified: Some(Checkpoint { epoch: 7, root: Vec::new() }),
+        ..Default::default()
+    };
+    // Tag 9 with wire type 2, then a 2-byte Checkpoint: epoch (1) is 7.
+    let bytes = [0x4a, 2, 0x08, 7];
+    assert_eq!(summary.encode_to_vec(), bytes);
+    assert_eq!(GetStateSummaryResponse::decode(&bytes[..]).unwrap(), summary);
+    assert_eq!(GetStateSummaryResponse::decode(&[][..]).unwrap().previous_justified, None);
+}
+
+#[test]
 fn head_payload_status_has_explicit_presence_and_stable_wire_values() {
     use ethswarm_proto::chain::{GetStateSummaryResponse, HeadPayloadStatus};
     let absent = GetStateSummaryResponse::default();

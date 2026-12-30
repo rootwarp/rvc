@@ -147,6 +147,9 @@ message GetStateSummaryResponse {
   optional HeadPayloadStatus payload_status = 7;
   // The fork of the state at state_root. Absent from an older server.
   StateFork fork = 8;
+  // `previous_justified_checkpoint` of the state at state_root, as justified (4) is its
+  // `current_justified_checkpoint`. Absent from an older server: never infer it from justified.
+  ethswarm.common.v1.Checkpoint previous_justified = 9;
 }
 
 message GetHotValidatorsRequest {

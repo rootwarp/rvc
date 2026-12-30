@@ -106,6 +106,7 @@ impl From<&ChainView> for pb::GetStateSummaryResponse {
                 current_version: view.fork.current_version.to_vec(),
                 epoch: view.fork.epoch,
             }),
+            previous_justified: Some(wire(&view.state_previous_justified)),
         }
     }
 }

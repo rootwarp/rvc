@@ -346,7 +346,8 @@ pub struct ApiState {
     pub blocks: BeaconBlocks,
     /// Beacon state routes. [`BeaconStates::Absent`] answers 503 on those routes.
     pub states: BeaconStates,
-    /// cl-chain, which answers `states/head/fork`. `None` (the tests) leaves it to [`Self::states`].
+    /// cl-chain, which answers `root`, `fork` and `finality_checkpoints` of `states/head`. `None` (the
+    /// tests) leaves them to [`Self::states`].
     pub chain: Option<QueryServiceClient<Channel>>,
     /// `None` makes `/eth/v1/beacon/genesis` answer 404. The process sets it from the network.
     pub genesis: Option<GenesisInfo>,

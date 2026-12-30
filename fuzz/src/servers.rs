@@ -260,6 +260,7 @@ fn chain_view() -> ChainView {
             current_version: [1; 4],
             epoch: checkpoint.epoch,
         },
+        state_previous_justified: checkpoint.clone(),
         state_justified: checkpoint.clone(),
         state_finalized: checkpoint,
         seq: 1,
