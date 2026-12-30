@@ -569,6 +569,9 @@ in it, because cl-chain names them.
 - cl-p2p forwards a message after ACCEPT only. REJECT lowers the score of the peer that sent it. No
   verdict by the deadline, no stream, no room and an unknown verdict are IGNORE. A late ACCEPT
   changes nothing.
+- While `chain_link::Health` is down (a refresh of our Status failed or passed its deadline), cl-p2p
+  leaves every topic: a peer that keeps us in its mesh would count the missing deliveries against us
+  (P3). The connections stay. The topics come back when cl-chain answers again.
 - An unspecified verdict breaks the contract. cl-p2p records it, the batch is IGNORE, and the
   stream is opened again.
 - There are four lanes: blocks, payload envelopes, columns, and all others. Each lane has its own

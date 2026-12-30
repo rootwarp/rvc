@@ -368,6 +368,46 @@ wait_checkpoint() {
   return 1
 }
 
+# retry runs a command up to 3 times, 1 s apart, and prints the output of the first success. One
+# request that passes the 2 s limit of cl-api must not end a run of 90 minutes.
+retry() {
+  local attempt got
+  for attempt in 1 2 3; do
+    if got=$("$@"); then
+      printf '%s\n' "$got"
+      return 0
+    fi
+    if [[ $attempt -lt 3 ]]; then
+      sleep 1
+    fi
+  done
+  echo "no answer after 3 attempts: $*" >&2
+  return 1
+}
+
+fetch_peer_count() {
+  curl -sf "$api/eth/v1/node/peer_count" \
+    | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["data"]["connected"]))'
+}
+
+fetch_head_slot() {
+  curl -sf "$1/eth/v1/beacon/headers/head" \
+    | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["data"]["header"]["message"]["slot"]))'
+}
+
+# The body goes out only when it has the fields that sample reads.
+fetch_syncing() {
+  curl -sf "$api/eth/v1/node/syncing" | python3 -c 'import json,sys
+body = sys.stdin.read()
+data = json.loads(body)["data"]
+int(data["head_slot"]), data["is_syncing"]
+print(body.strip())'
+}
+
+peer_count() { retry fetch_peer_count; }
+head_slot() { retry fetch_head_slot "$1"; }
+syncing_json() { retry fetch_syncing; }
+
 if [[ ${CHAOS_LIB_ONLY:-} == 1 ]]; then
   if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
     return 0
@@ -600,20 +640,6 @@ for _ in $(seq 1 180); do
   sleep 1
 done
 curl -sf "$api/eth/v1/node/health" >/dev/null
-
-peer_count() {
-  curl -sf "$api/eth/v1/node/peer_count" \
-    | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["data"]["connected"]))'
-}
-
-head_slot() {
-  curl -sf "$1/eth/v1/beacon/headers/head" \
-    | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["data"]["header"]["message"]["slot"]))'
-}
-
-syncing_json() {
-  curl -sf "$api/eth/v1/node/syncing"
-}
 
 wait_peers() {
   local got=0

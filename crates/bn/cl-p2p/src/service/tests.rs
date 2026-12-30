@@ -1274,21 +1274,21 @@ async fn grace_restores_full_req_resp_when_chain_v1_recovers() {
     let (mut owner, _feed) = sepolia_owner(status, id, &mut registry);
 
     owner.health.missed_deadline();
-    owner.apply_grace();
+    owner.apply_grace().unwrap();
     assert!(
         !owner.swarm.behaviour().req_resp.status_ping_only(),
         "During the grace, req/resp must still serve more than Status and Ping."
     );
 
     tokio::time::advance(owner.health.grace() + owner.health.slot()).await;
-    owner.apply_grace();
+    owner.apply_grace().unwrap();
     assert!(
         owner.swarm.behaviour().req_resp.status_ping_only(),
         "After the grace, req/resp must keep only Status and Ping."
     );
 
     owner.health.recovered();
-    owner.apply_grace();
+    owner.apply_grace().unwrap();
     assert!(
         !owner.swarm.behaviour().req_resp.status_ping_only(),
         "After chain.v1 recovers, req/resp must serve the full set again."
@@ -1345,7 +1345,7 @@ async fn grace_does_not_dial_above_the_minimum_peer_count() {
 
     owner.health.missed_deadline();
     tokio::time::advance(owner.health.grace() + owner.health.slot()).await;
-    owner.apply_grace();
+    owner.apply_grace().unwrap();
     owner.dial();
     let after = owner.dialer.dialling().count();
     assert!(
@@ -1360,4 +1360,124 @@ async fn grace_does_not_dial_above_the_minimum_peer_count() {
         recovered > crate::chain_link::MIN_PEERS,
         "After chain.v1 recovers, the owner must dial toward the configured peer count again."
     );
+}
+
+/// The topics that gossipsub has subscribed, as the owner's swarm holds them.
+fn gossip_topics(owner: &Owner<Mainnet>) -> std::collections::BTreeSet<String> {
+    let gossip = owner.swarm.behaviour().gossipsub.as_ref().unwrap();
+    let topics = gossip.gossipsub().topics();
+    let topics: std::collections::BTreeSet<_> = topics.map(ToString::to_string).collect();
+    assert_eq!(gossip.subscribed_len(), topics.len());
+    topics
+}
+
+/// While chain.v1 is down the owner has no gossip topic, because a mesh member that forwards
+/// nothing loses score at its peers (P3). A body that comes during the outage changes what is
+/// subscribed after it, and nothing before. The whitelist stays, so the peers' subscriptions do.
+#[tokio::test(start_paused = true)]
+async fn an_outage_leaves_every_gossip_topic_until_chain_v1_recovers() {
+    use crate::peers::scoring::{tests as scored, ScoreThresholds};
+    let mut cfg = scored::fast_config(32, &ScoreThresholds::default());
+    cfg.topics = vec![GossipTopic::new([1; 4], GossipKind::BeaconBlock)];
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(Some(grace_status())));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    owner.swarm = scored::node(&cfg).0;
+    let first = CustodySubscriptions::from_chain(&body(vec![3, 70], &[[1; 4], [2; 4]])).unwrap();
+    owner.topics.set_body(first);
+    owner.follow_digests().unwrap();
+    let before = gossip_topics(&owner);
+    assert_eq!(before.len(), 2 * 3, "a block and two columns: {before:?}");
+    let whitelist = |owner: &Owner<Mainnet>| {
+        let gossip = owner.swarm.behaviour().gossipsub.as_ref();
+        gossip.unwrap().whitelist_len()
+    };
+    let known = whitelist(&owner);
+
+    owner.apply_grace().unwrap();
+    assert_eq!(gossip_topics(&owner), before, "chain.v1 is up");
+
+    owner.health.missed_deadline();
+    owner.apply_grace().unwrap();
+    assert!(gossip_topics(&owner).is_empty());
+    assert_eq!(whitelist(&owner), known);
+    owner.follow_digests().unwrap();
+    assert!(gossip_topics(&owner).is_empty(), "no topic comes back");
+
+    owner.health.recovered();
+    owner.apply_grace().unwrap();
+    assert_eq!(gossip_topics(&owner), before);
+
+    owner.health.missed_deadline();
+    owner.apply_grace().unwrap();
+    let later = CustodySubscriptions::from_chain(&body(vec![3, 71], &[[2; 4]])).unwrap();
+    owner.topics.set_body(later);
+    owner.follow_digests().unwrap();
+    tokio::time::advance(owner.health.grace() + owner.health.slot()).await;
+    owner.apply_grace().unwrap();
+    assert!(gossip_topics(&owner).is_empty(), "also after the grace");
+
+    owner.health.recovered();
+    owner.apply_grace().unwrap();
+    let wanted = [
+        GossipKind::BeaconBlock,
+        GossipKind::DataColumnSidecar { subnet_id: 3 },
+        GossipKind::DataColumnSidecar { subnet_id: 71 },
+    ];
+    let wanted = wanted.map(|kind| GossipTopic::new([2; 4], kind).to_string());
+    assert_eq!(gossip_topics(&owner), wanted.into());
+}
+
+/// The driven owner tells a connected peer that it leaves the topics, which takes it out of the
+/// peer's mesh, and subscribes them again after the outage. The connection stays all the time.
+#[tokio::test(start_paused = true)]
+async fn a_peer_sees_the_topics_leave_and_come_back_on_one_connection() {
+    use crate::gossip::WireTransform;
+    use crate::peers::scoring::{tests as scored, ScoreThresholds};
+    use libp2p::gossipsub;
+    let topic = GossipTopic::new([1; 4], GossipKind::BeaconBlock);
+    let hash = crate::gossip::config::topic_hash(&topic);
+    let mut cfg = scored::fast_config(32, &ScoreThresholds::default());
+    cfg.topics = vec![topic];
+    let (mut node, _) = scored::node(&cfg);
+    let addr = scored::listen(&mut node).await;
+    let known = cfg.topic_set().unwrap();
+    let mut peer = scored::peer(Keypair::generate_secp256k1(), &known, &cfg.topics, false);
+    peer.dial(addr).unwrap();
+    scored::join(&mut node, &mut peer).await;
+    let ours = *node.local_peer_id();
+
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(Some(grace_status())));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    owner.graylist = GraylistWatch::new(&node);
+    owner.swarm = node;
+    let health = Arc::clone(&owner.health);
+    let (_candidates, candidates_rx) = mpsc::channel(1);
+    let (_subscriptions, subscriptions_rx) = mpsc::channel(1);
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(owner.drive(candidates_rx, subscriptions_rx, stopped));
+
+    // Runs the peer until our node is subscribed (`true`), or left the topic and its mesh (`false`).
+    let until = async |peer: &mut Swarm<gossipsub::Behaviour<WireTransform>>, subscribed: bool| {
+        let done = |gossip: &gossipsub::Behaviour<WireTransform>| {
+            let topics = gossip.all_peers().find(|(p, _)| **p == ours);
+            let has = topics.is_some_and(|(_, topics)| topics.contains(&&hash));
+            let meshed = gossip.mesh_peers(&hash).any(|p| *p == ours);
+            has == subscribed && (subscribed || !meshed)
+        };
+        let seen = async {
+            while !done(peer.behaviour()) {
+                let event = peer.select_next_some().await;
+                let closed = matches!(event, SwarmEvent::ConnectionClosed { .. });
+                assert!(!closed, "the connection stays");
+            }
+        };
+        let seen = tokio::time::timeout(3 * DIAL_EVERY, seen).await;
+        seen.is_ok()
+    };
+    assert!(until(&mut peer, true).await);
+    health.missed_deadline();
+    assert!(until(&mut peer, false).await, "the topic must leave");
+    health.recovered();
+    assert!(until(&mut peer, true).await, "the topic must come back");
+    assert!(peer.is_connected(&ours));
 }

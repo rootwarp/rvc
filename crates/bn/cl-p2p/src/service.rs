@@ -30,7 +30,8 @@
 //!   columns in a later body are subscribed first, then they go into our MetaData, with the
 //!   `seq_number` that cl-chain gave them, and into our ENR ([`record::keep_record`]). A peer that
 //!   announced a new column subnet before joins its mesh only once it connects again
-//!   ([`crate::gossip::IgnoreAll::subscribe`]).
+//!   ([`crate::gossip::IgnoreAll::subscribe`]). While cl-chain is down ([`crate::chain_link`]) no
+//!   topic is subscribed.
 //! - **cl-discv5** ([`peers::watch_peers`]): the candidates it finds, their addresses held to the
 //!   `mode`'s IP rule, are dialled by the [`peers::Dialer`] up to `target_peers` of our own dials
 //!   (inbound peers come in addition), with the static peers first and always. With an `asn_table`
@@ -1133,11 +1134,10 @@ impl<E: EthSpec> Owner<E> {
                 () = self.graylist.due() => self.cut_graylisted(),
                 _ = dials.tick() => {
                     self.feed.flush();
-                    if let Err(e) = self.follow_digests() {
+                    self.decay_scores();
+                    if let Err(e) = self.apply_grace() {
                         break Err(e);
                     }
-                    self.decay_scores();
-                    self.apply_grace();
                     self.dial();
                 }
                 _ = persist.tick() => self.save_peers(),
@@ -1251,24 +1251,61 @@ impl<E: EthSpec> Owner<E> {
         }
     }
 
+    /// While chain.v1 is down, no gossip topic is subscribed ([`Self::leave_topics`]). While it is
+    /// up, the topics follow its subscriptions ([`Self::follow_digests`]), so they come back at the
+    /// first call after it recovers.
+    ///
     /// After the grace, trim to the minimum peer count and keep Status and Ping.
     /// When chain.v1 recovers, full req/resp serves again.
-    fn apply_grace(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::follow_digests`].
+    fn apply_grace(&mut self) -> Result<(), ServeError> {
         let over = self.health.grace_over();
         self.swarm
             .behaviour_mut()
             .req_resp
             .set_status_ping_only(over);
+        if self.health.is_down() {
+            self.leave_topics();
+        } else {
+            self.follow_digests()?;
+        }
         if !over {
-            return;
+            return Ok(());
         }
         let connected: Vec<_> = self.swarm.connected_peers().copied().collect();
         if connected.len() <= crate::chain_link::MIN_PEERS {
-            return;
+            return Ok(());
         }
         for peer in connected.into_iter().skip(crate::chain_link::MIN_PEERS) {
             let _ = self.swarm.disconnect_peer_id(peer);
         }
+        Ok(())
+    }
+
+    /// Unsubscribes every gossip topic. We forward nothing without cl-chain's verdicts, and a peer
+    /// that has us in its mesh takes that from our score (P3) once its activation time is over. The
+    /// PRUNE takes us out of the mesh before that. The topics stay in the whitelist
+    /// ([`crate::gossip::IgnoreAll::unsubscribe`]), so they mesh again on the same connections.
+    fn leave_topics(&mut self) {
+        let Some(gossip) = self.swarm.behaviour_mut().gossipsub.as_mut() else {
+            return;
+        };
+        let topics: Vec<_> = gossip
+            .gossipsub()
+            .topics()
+            .filter_map(|topic| p2p_wire::gossip::GossipTopic::parse(topic.as_str()).ok())
+            .collect();
+        if topics.is_empty() {
+            return;
+        }
+        let unsubscribed = gossip.unsubscribe(&topics);
+        tracing::warn!(
+            unsubscribed,
+            "cl-chain is down: no gossip topic until it recovers"
+        );
     }
 
     /// Applies the application-score penalty of each peer that sent a message past a cap.
@@ -1458,13 +1495,17 @@ impl<E: EthSpec> Owner<E> {
     }
 
     /// Brings the gossip topics to the last subscriptions body ([`digests::DigestTopics`]):
-    /// the digests past their grace retire, the new ones are subscribed.
+    /// the digests past their grace retire, the new ones are subscribed. While chain.v1 is down it
+    /// does nothing: [`Self::apply_grace`] left the topics.
     ///
     /// # Errors
     ///
     /// [`ServeError::Software`]: the topics of the current digest do not fit, or gossipsub
     /// refused a topic. The topic set would no longer follow the chain.
     fn follow_digests(&mut self) -> Result<(), ServeError> {
+        if self.health.is_down() {
+            return Ok(());
+        }
         let Some(gossip) = self.swarm.behaviour_mut().gossipsub.as_mut() else {
             return Ok(());
         };

@@ -665,6 +665,69 @@ else
   bad "the checkpoint wait continues past a zero root and returns the later checkpoint" "exit $rc"$'\n'"$out"$'\n'"$(cat "$tmp/wait.err")"
 fi
 
+# Issue 2077: a sample must not end the run on a transient fetch failure. The stub fails the first
+# FETCH_FAILS requests, half of them with no answer and half with an empty body.
+fstub="$tmp/fbin"
+mkdir -p "$fstub"
+fcount="$tmp/fetch.count"
+fsleep="$tmp/fetch.sleep"
+cat >"$fstub/curl" <<EOF
+#!/usr/bin/env bash
+n=\$((\$(cat "$fcount") + 1))
+printf '%s\n' "\$n" >"$fcount"
+if [[ \$n -le \$FETCH_FAILS ]]; then
+  exit \$((n % 2 * 22))
+fi
+case \${@: -1} in
+  */eth/v1/node/peer_count) echo '{"data":{"connected":"2"}}' ;;
+  */eth/v1/node/syncing) echo '{"data":{"head_slot":"41","is_syncing":false}}' ;;
+  */eth/v1/beacon/headers/head) echo '{"data":{"header":{"message":{"slot":"42"}}}}' ;;
+  *) exit 1 ;;
+esac
+EOF
+cat >"$fstub/sleep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$fsleep"
+EOF
+chmod +x "$fstub/curl" "$fstub/sleep"
+# fetch_case FAILS COMMAND: runs COMMAND of the script under set -e, as sample() does.
+fetch_case() {
+  printf '%s\n' 0 >"$fcount"
+  : >"$fsleep"
+  PATH="$fstub:$PATH" FETCH_FAILS=$1 FETCH_CMD=$2 CHAOS_LIB_ONLY=1 CHAOS_SCRIPT="$script" bash -c '
+    set -euo pipefail
+    set --
+    source "$CHAOS_SCRIPT"
+    api=http://127.0.0.1:5052
+    read -ra cmd <<<"$FETCH_CMD"
+    got=$("${cmd[@]}")
+    printf "%s\n" "$got"
+  ' 2>"$tmp/fetch.err"
+}
+for fetch in \
+  'peer_count|2' \
+  'syncing_json|{"data":{"head_slot":"41","is_syncing":false}}' \
+  'head_slot http://127.0.0.1:4000|42'
+do
+  cmd=${fetch%%|*} want=${fetch#*|} name=${fetch%%[ |]*}
+  for fails in 0 1 2; do
+    out=$(fetch_case "$fails" "$cmd") && rc=0 || rc=$?
+    if [[ $rc -eq 0 && $out == "$want" && $(cat "$fcount") -eq $((fails + 1)) \
+      && $(grep -c '^1$' "$fsleep") -eq $fails ]]; then
+      ok "$name gives its value after $fails failed requests"
+    else
+      bad "$name gives its value after $fails failed requests" \
+        "exit $rc"$'\n'"$out"$'\n'"$(cat "$fcount") requests"$'\n'"$(cat "$tmp/fetch.err")"
+    fi
+  done
+  out=$(fetch_case 9 "$cmd") && rc=0 || rc=$?
+  if [[ $rc -ne 0 && -z $out && $(cat "$fcount") -eq 3 ]]; then
+    ok "$name fails after 3 failed requests"
+  else
+    bad "$name fails after 3 failed requests" "exit $rc"$'\n'"$out"$'\n'"$(cat "$fcount") requests"
+  fi
+done
+
 # Issue 1618: one 2 epochs + 1 slot run. Goodbye or is_syncing. Peer recovery
 # starts when head lag is at most 2 slots.
 write_four() {

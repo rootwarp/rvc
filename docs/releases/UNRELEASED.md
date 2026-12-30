@@ -1200,3 +1200,13 @@ Operator action: on this warning, import the key again if it is not loaded.
 DELETE already fsynced the removal of the keystore. Now it also fsyncs the removal of the import sidecars and of a `0x<pubkey>.json.partial` file. A retry of a DELETE that failed at the fsync of `.rvc.keymanager-secrets` now does that fsync again. Before, the retry reported `deleted` without it, and a power loss could bring back the import password (#613).
 
 Operator action: none.
+
+## cl-p2p: no gossip topic while cl-chain is down
+
+- When cl-chain refuses a `GetStatus` refresh or lets it pass its 2 s deadline, `cl-p2p` marks it down.
+  Before, only the deadline did that, so a killed cl-chain was never marked down.
+- While cl-chain is down, `cl-p2p` unsubscribes every gossip topic, and logs one warning. Peers do not
+  then count missing deliveries against this node. The connections stay. The topics come back when
+  cl-chain answers again.
+- After 2 epochs, `cl-p2p` keeps 6 peers and serves only Status and Ping, now also for a killed cl-chain.
+- A cl-chain that has no chain yet refuses `GetStatus` too, so `cl-p2p` has no gossip topic until then.

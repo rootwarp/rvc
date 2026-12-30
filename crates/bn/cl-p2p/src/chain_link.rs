@@ -1,9 +1,13 @@
 //! The link from cl-p2p to chain.v1, and the AC8 grace while that link is down.
 //!
-//! [`Health`] marks chain.v1 down after a missed call deadline. While it is down:
+//! [`Health`] marks chain.v1 down after a refresh of our Status that failed or passed its deadline
+//! ([`crate::rpc::chain_status::ChainStatusSource::keep_current_health`]). While it is down:
 //!
 //! - gossip IGNOREs without a Validate call, forwards nothing, and adds no app-score penalty;
-//! - Status answers from the last cached [`crate::rpc::inbound::StatusSource`] value;
+//! - the owner leaves every gossip topic, so no peer counts missing deliveries against us (P3),
+//!   and subscribes them again when chain.v1 is up;
+//! - Status answers from the last cached [`crate::rpc::inbound::StatusSource`] value, which then
+//!   claims no slot up to its head;
 //! - finalized req/resp keeps serving from cl-store.
 //!
 //! The grace lasts 2 epochs (64 slots on Mainnet), from the slot duration and the slots of
@@ -11,6 +15,7 @@
 //! Status and Ping. [`Health::is_syncing`] is then true, for the [6.9] sync report.
 
 use crate::gossip::config::MESH_N_LOW;
+use crate::rpc::chain_status::claiming_no_slot;
 use crate::rpc::inbound::StatusSource;
 use libp2p::PeerId;
 use p2p_wire::rpc::messages::StatusV2;
@@ -51,7 +56,7 @@ impl Health {
         }
     }
 
-    /// Marks chain.v1 down after a missed call deadline.
+    /// Marks chain.v1 down after a call that failed or passed its deadline.
     pub fn missed_deadline(&self) {
         if !self.down.swap(true, Ordering::SeqCst) {
             let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -131,8 +136,9 @@ pub struct CachedWhileDown {
 }
 
 impl CachedWhileDown {
-    /// Wraps `inner`. While `health` is down, [`StatusSource::fresh`] and
-    /// [`StatusSource::fresh_or_none`] are not used.
+    /// Wraps `inner`. While `health` is down, its [`StatusSource::fresh`] and
+    /// [`StatusSource::fresh_or_none`] are not used. The Status that goes out is then the cached one
+    /// with no slot claimed up to its head, as after a failed read.
     #[must_use]
     pub fn new(inner: Arc<dyn StatusSource>, health: Arc<Health>) -> Self {
         Self { inner, health }
@@ -146,7 +152,8 @@ impl StatusSource for CachedWhileDown {
 
     fn fresh(&self) -> Option<crate::rpc::inbound::StatusLookup> {
         if self.health.is_down() {
-            None
+            let last = self.inner.status().map(claiming_no_slot);
+            Some(Box::pin(std::future::ready(last)))
         } else {
             self.inner.fresh()
         }
@@ -330,8 +337,14 @@ mod tests {
         health.missed_deadline();
         let source = CachedWhileDown::new(Arc::new(cached) as Arc<dyn StatusSource>, health);
         assert!(
-            source.fresh().is_none(),
+            source.fresh_or_none().is_none(),
             "While chain.v1 is down, Status must not ask for a fresh read."
+        );
+        let out = source.fresh().expect("a Status goes out").await;
+        assert_eq!(
+            out.map(|s| (s.head_slot, s.earliest_available_slot)),
+            Some((32, 33)),
+            "While chain.v1 is down, the Status that goes out must claim no slot up to its head."
         );
         assert_eq!(
             source.status().map(|s| s.head_slot),

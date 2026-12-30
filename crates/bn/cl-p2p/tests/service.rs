@@ -43,7 +43,8 @@ use consensus_types::das::{
 };
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
-use ethswarm_proto::common::ErrorCode;
+use ethswarm_proto::chain::GetStatusResponse;
+use ethswarm_proto::common::{Checkpoint, ErrorCode};
 use ethswarm_proto::p2p::network_service_client::NetworkServiceClient;
 use ethswarm_proto::p2p::{
     GetNodeIdentityRequest, ListNodePeersRequest, ListPeersRequest, ReportPeerRequest,
@@ -92,6 +93,24 @@ impl ChainStatus for NoStatus {
     fn status(&self) -> StatusLookup<'_> {
         let none = tonic::Status::unavailable("no chain yet");
         Box::pin(std::future::ready(Err(none)))
+    }
+}
+
+/// cl-chain is at genesis.
+struct AtGenesis;
+
+impl ChainStatus for AtGenesis {
+    fn status(&self) -> StatusLookup<'_> {
+        Box::pin(std::future::ready(Ok(GetStatusResponse {
+            fork_digest: vec![0; 4],
+            finalized: Some(Checkpoint {
+                epoch: 0,
+                root: vec![0; 32],
+            }),
+            head_root: vec![1; 32],
+            head_slot: 0,
+            earliest_available_slot: 0,
+        })))
     }
 }
 
@@ -362,6 +381,16 @@ impl Host {
 
     /// [`Self::chain`], and its custody.
     fn chain_with_custody(&self, node_id: U256) -> (tokio::task::JoinHandle<()>, ChainCustody) {
+        self.chain_with_status(node_id, Arc::new(NoStatus))
+    }
+
+    /// [`Self::chain_with_custody`], its Status from `status`. Without one, cl-p2p takes cl-chain
+    /// for down and leaves the gossip topics.
+    fn chain_with_status(
+        &self,
+        node_id: U256,
+        status: Arc<dyn ChainStatus>,
+    ) -> (tokio::task::JoinHandle<()>, ChainCustody) {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
         let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
@@ -376,7 +405,7 @@ impl Host {
         let clock = WallClock::new(net.params()).unwrap();
         let columns = ColumnServer::new(store, node_id, Arc::new(clock), ServeBudget::default());
         let columns = Arc::new(columns.following(Arc::default()));
-        let req_resp = ReqRespServer::new(link.clone(), columns).serving_status(Arc::new(NoStatus));
+        let req_resp = ReqRespServer::new(link.clone(), columns).serving_status(status);
 
         let backbone = Arc::new(Subnets(Arc::clone(&custody), node_id));
         let subscriptions = Subscriptions::new(&net, Vec::new()).with_backbone(backbone);
@@ -729,7 +758,7 @@ fn gossip_peer(addr: &str, topic: &str) -> tokio::task::JoinHandle<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_score_histogram_is_on_metrics() {
     let host = Host::new();
-    let chain = host.chain(our_node_id());
+    let (chain, _) = host.chain_with_status(our_node_id(), Arc::new(AtGenesis));
     let child = host.start();
     let by = Instant::now() + WAIT;
     let field = |log: &str, key: &str| {

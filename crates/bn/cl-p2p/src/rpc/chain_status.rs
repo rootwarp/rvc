@@ -158,7 +158,10 @@ impl ChainStatusSource {
         Ok(status)
     }
 
-    /// [`Self::keep_current`], and [`crate::chain_link::Health`] follows each call.
+    /// [`Self::keep_current`], and [`crate::chain_link::Health`] follows each call: down after one
+    /// that failed or passed its deadline, up after a good one. A killed cl-chain refuses a call at
+    /// once, and only one that hangs lets it pass the deadline. A response that breaks the contract
+    /// changes nothing: cl-chain is there.
     #[must_use]
     pub fn keep_current_health(
         &self,
@@ -178,7 +181,7 @@ impl ChainStatusSource {
                         shared.set(status);
                     }
                     Err(e) => {
-                        if matches!(e, StatusCallError::Deadline) {
+                        if matches!(e, StatusCallError::Deadline | StatusCallError::Call(_)) {
                             health.missed_deadline();
                         }
                         tracing::warn!(error = %e, "our Status: keeping the last good one");
@@ -187,6 +190,12 @@ impl ChainStatusSource {
             }
         })
     }
+}
+
+/// `last` as it goes out while cl-chain gives no fresh one: it claims no slot up to its head.
+pub(crate) fn claiming_no_slot(mut last: StatusV2) -> StatusV2 {
+    last.earliest_available_slot = last.head_slot.saturating_add(1);
+    last
 }
 
 impl StatusSource for ChainStatusSource {
@@ -201,11 +210,10 @@ impl StatusSource for ChainStatusSource {
             match source.read().await {
                 Ok(status) => Some(status),
                 Err(e) => {
-                    let Some(mut last) = cached.status() else {
+                    let Some(last) = cached.status().map(claiming_no_slot) else {
                         tracing::warn!(error = %e, "no Status of ours yet: none goes out");
                         return None;
                     };
-                    last.earliest_available_slot = last.head_slot.saturating_add(1);
                     tracing::warn!(
                         error = %e,
                         head_slot = last.head_slot,
@@ -245,6 +253,7 @@ mod tests {
     use ipc::envelope::DigestTable;
     use ipc::Link;
     use network_config::{ForkName, ForkSchedule, ScheduledFork};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     struct Always;
@@ -324,6 +333,13 @@ mod tests {
     async fn chain_steps(
         answers: Vec<Option<Result<pb::GetStatusResponse, tonic::Status>>>,
     ) -> (Channel, tempfile::TempDir, tokio::sync::oneshot::Sender<()>) {
+        chain_of(Arc::new(Scripted(Mutex::new(answers)))).await
+    }
+
+    /// [`chain`], its Status from `served`.
+    async fn chain_of(
+        served: Arc<dyn Served>,
+    ) -> (Channel, tempfile::TempDir, tokio::sync::oneshot::Sender<()>) {
         let dir = tempfile::tempdir().unwrap();
         let writer =
             std::sync::Arc::new(ColumnWriter::open_seeded(dir.path().join("columns")).unwrap());
@@ -333,8 +349,7 @@ mod tests {
             std::sync::Arc::new(Always),
             ServeBudget::default(),
         ));
-        let server = ReqRespServer::new(link(), columns)
-            .serving_status(std::sync::Arc::new(Scripted(Mutex::new(answers))));
+        let server = ReqRespServer::new(link(), columns).serving_status(served);
         let socket = dir.path().join("chain.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -519,12 +534,83 @@ mod tests {
         };
         let (source, _dir, _stop) = source(vec![Some(Ok(first)), unavailable()]).await;
         let health = Arc::new(Health::new(Duration::from_secs(12), 32));
-        let service = CachedWhileDown::new(Arc::new(source.clone()), health);
+        let service = CachedWhileDown::new(Arc::new(source.clone()), Arc::clone(&health));
         let floor = |status: Option<StatusV2>| status.map(|s| s.earliest_available_slot);
         assert_eq!(floor(status_now(&service).await), Some(10), "a good read");
         assert_eq!(floor(status_now(&service).await), Some(10), "a failed read");
         assert_eq!(floor(status_now(&source).await), Some(10), "a failed read");
         assert_eq!(floor(fresh(&service).await), Some(65), "goes out");
+        // The same once the refresh has marked cl-chain down, when nothing is read any more.
+        health.missed_deadline();
+        assert_eq!(floor(status_now(&service).await), Some(10), "down");
+        assert_eq!(
+            floor(fresh(&service).await),
+            Some(65),
+            "goes out while down"
+        );
+    }
+
+    /// cl-chain's Status until the test sets the next one, and how often it was asked.
+    struct Held {
+        answer: Mutex<Result<pb::GetStatusResponse, tonic::Status>>,
+        asked: AtomicUsize,
+    }
+
+    impl Served for Held {
+        fn status(&self) -> StatusLookup<'_> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answer.lock().unwrap().clone();
+            Box::pin(async move { answer })
+        }
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A killed cl-chain refuses each call at once (`Unavailable`), so no call passes its deadline.
+    /// That marks it down too, and the next good answer marks it up. An answer that breaks the
+    /// contract comes from a cl-chain that is there: it changes nothing.
+    #[tokio::test]
+    async fn a_refused_refresh_marks_cl_chain_down_until_a_good_one() {
+        let held = Arc::new(Held {
+            answer: Mutex::new(Ok(response(64))),
+            asked: AtomicUsize::new(0),
+        });
+        let (channel, _dir, _stop) = chain_of(Arc::clone(&held) as Arc<dyn Served>).await;
+        let source = ChainStatusSource::new(ChainStatus::new(channel));
+        let health = Arc::new(Health::new(Duration::from_secs(12), 32));
+        let task = source.keep_current_health(Duration::from_millis(10), Arc::clone(&health));
+        until("a first Status", || source.status().is_some()).await;
+        assert!(!health.is_down());
+
+        *held.answer.lock().unwrap() = Ok(pb::GetStatusResponse {
+            head_root: vec![1; 31],
+            ..response(64)
+        });
+        let asked = held.asked.load(Ordering::SeqCst);
+        // The third call from here starts after the second one was judged.
+        until("more calls", || {
+            held.asked.load(Ordering::SeqCst) >= asked + 3
+        })
+        .await;
+        assert!(!health.is_down(), "a broken contract is not an outage");
+
+        *held.answer.lock().unwrap() = Err(tonic::Status::unavailable("outage"));
+        until("a refused call marks it down", || health.is_down()).await;
+        assert_eq!(source.status().unwrap().head_slot, 64);
+
+        *held.answer.lock().unwrap() = Ok(response(72));
+        until("a good call marks it up", || !health.is_down()).await;
+        until("the new Status", || {
+            source.status().unwrap().head_slot == 72
+        })
+        .await;
+        task.abort();
     }
 
     /// `GetStatus`'s `earliest_available_slot`, as [`ChainStatus`] reads it, is the column
