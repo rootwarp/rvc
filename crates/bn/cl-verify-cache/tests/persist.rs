@@ -11,8 +11,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use cl_verify_cache::persist::{
-    effective_uid, load_with, save_with, stage_with, startup_with, RebuildReason, Registry,
-    Startup, StartupError, REBUILD_CHUNK_ENTRIES,
+    effective_uid, load_with, save_with, save_with_reader, stage_with, startup_with, RebuildReason,
+    Registry, Startup, StartupError, MAX_REBUILD_RESERVE, REBUILD_CHUNK_ENTRIES,
+    SAVE_CHUNK_ENTRIES,
 };
 use common::{cache_of, contents, keys, TestCodec, TestKey, VecFeed};
 
@@ -496,5 +497,102 @@ fn persist_overlapping_stages_publish_their_own_content() {
             Startup::Use(c) if contents(&c) == *last
         ));
         assert_eq!(temps(dir.path()), Vec::<PathBuf>::new());
+    }
+}
+
+// A chunked save writes the same file as a save of the whole cache, one bounded chunk at a time.
+
+#[test]
+fn persist_chunked_save_is_byte_identical_and_bounded() {
+    let chunk = SAVE_CHUNK_ENTRIES as u64;
+    for n in [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk + 17] {
+        let all = keys(1, n);
+        let cache = cache_of(&all);
+        let (_whole_dir, whole) = saved(&all);
+        let (_dir, path) = dir();
+        let mut next = 0;
+        let read = |range: std::ops::Range<u64>, out: &mut Vec<TestKey>| {
+            assert_eq!(range.start, next, "in order, without a gap");
+            assert!(range.end - range.start <= chunk, "{range:?}");
+            assert!(out.is_empty(), "earlier chunks are not kept");
+            assert_eq!(out.capacity(), SAVE_CHUNK_ENTRIES, "one buffer, reused");
+            next = range.end;
+            out.extend_from_slice(cache.range(range).unwrap());
+        };
+        save_with_reader(&TestCodec, n, read, &path).unwrap();
+        assert_eq!(next, n);
+        assert!(
+            std::fs::read(&path).unwrap() == std::fs::read(&whole).unwrap(),
+            "{n} keys: other bytes than save_with"
+        );
+        assert!(matches!(
+            load_with(&TestCodec, &path, &registry(&all)),
+            Startup::Use(c) if contents(&c) == all
+        ));
+    }
+}
+
+#[test]
+fn persist_chunked_save_with_a_wrong_count_keeps_the_old_snapshot() {
+    let old = keys(1, 10);
+    for wrong in [0, 99, 101] {
+        let (dir, path) = saved(&old);
+        let read = |_: std::ops::Range<u64>, out: &mut Vec<TestKey>| out.extend(keys(2, wrong));
+        let err = save_with_reader(&TestCodec, 100, read, &path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(temps(dir.path()), Vec::<PathBuf>::new());
+        assert!(matches!(
+            load_with(&TestCodec, &path, &registry(&old)),
+            Startup::Use(c) if contents(&c) == old
+        ));
+    }
+}
+
+// The registry length is known at start-up, so the cache is allocated once, at that size.
+
+#[test]
+fn persist_loaded_cache_has_no_spare_capacity() {
+    let all = keys(1, 10_000);
+    let (_dir, path) = saved(&all);
+    let Startup::Use(cache) = load_with(&TestCodec, &path, &registry(&all)) else {
+        panic!("the snapshot matches");
+    };
+    assert_eq!(cache.capacity(), 10_000);
+}
+
+#[test]
+fn persist_rebuilt_cache_has_no_spare_capacity() {
+    /// Sends ranges shorter than asked for, so growth on demand cannot end at the exact size.
+    struct ShortRanges(VecFeed);
+    impl cl_verify_cache::persist::RegistryFeed for ShortRanges {
+        type Key = TestKey;
+        type Error = String;
+        fn registry(&mut self) -> Result<Option<Registry>, String> {
+            self.0.registry()
+        }
+        fn range(&mut self, start: u64, max: usize) -> Result<Vec<TestKey>, String> {
+            self.0.range(start, max.min(100))
+        }
+    }
+    let (_dir, path) = dir();
+    let mut feed = ShortRanges(VecFeed::honest(keys(1, 10_000)));
+    let restored = startup_with(&TestCodec, &path, &mut feed).unwrap();
+    assert_eq!(restored.rebuilt, Some(RebuildReason::Missing));
+    assert_eq!(restored.cache.capacity(), 10_000);
+}
+
+/// The announced length is not proven yet when the rebuild starts: an impossible one must end as
+/// a feed error, not as an allocation failure that aborts the process.
+#[test]
+fn persist_impossible_announced_length_is_not_allocated() {
+    let (_dir, path) = dir();
+    for len in [MAX_REBUILD_RESERVE as u64 + 1, u64::MAX] {
+        let mut feed = VecFeed::honest(keys(1, 5_000));
+        feed.registry.as_mut().unwrap().len = len;
+        let err = startup_with(&TestCodec, &path, &mut feed).unwrap_err();
+        assert!(
+            matches!(err, StartupError::EmptyRange { start: 5_000 }),
+            "{err}"
+        );
     }
 }

@@ -69,6 +69,8 @@
 //! `MAX_SEED_LOOKAHEAD` (4) epochs, re-evaluated on every feed frame it applies; the bound is in
 //! [`lag`].
 
+use std::ops::Range;
+
 pub mod builders;
 pub mod eligibility;
 pub mod lag;
@@ -82,6 +84,10 @@ pub use eligibility::{
     Violation, MAX_INLINE_KEYS_PER_BATCH, MAX_SETS_PER_BATCH,
 };
 pub use lag::{feed_lag_epochs, feed_lag_exceeded};
+
+/// A full cache grows by this fraction of its length: the spare room stays below 2 %, and an
+/// append stays O(1) amortized.
+const GROWTH_DIVISOR: usize = 64;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AppendError {
@@ -109,6 +115,41 @@ pub struct PubkeyCache<K> {
     keys: Vec<K>,
 }
 
+impl<K> PubkeyCache<K> {
+    /// An empty cache with room for exactly `entries` keys. The memory is allocated at once, so
+    /// the caller must bound a length that it did not check.
+    #[must_use]
+    pub fn with_capacity(entries: usize) -> Self {
+        Self {
+            keys: Vec::with_capacity(entries),
+        }
+    }
+
+    /// Entries the cache can hold before it must reallocate.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.keys.capacity()
+    }
+
+    /// The entries of `range`, or `None` if it is not within `0..high_water()`.
+    #[must_use]
+    pub fn range(&self, range: Range<u64>) -> Option<&[K]> {
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        self.keys.get(start..end)
+    }
+
+    /// Makes room for `additional` more keys. The registry has more than 10^6 keys and grows by a
+    /// few at a time, so a full `Vec` grows by 1/64 of its length and does not double.
+    fn reserve(&mut self, additional: usize) {
+        let len = self.keys.len();
+        if self.keys.capacity() - len < additional {
+            self.keys
+                .reserve_exact(additional.max(len / GROWTH_DIVISOR));
+        }
+    }
+}
+
 impl<K: PartialEq> PubkeyCache<K> {
     #[must_use]
     pub fn new() -> Self {
@@ -121,6 +162,7 @@ impl<K: PartialEq> PubkeyCache<K> {
             Lookup::Known(old) if *old == key => Ok(()),
             Lookup::Known(_) => Err(AppendError::KeyChanged { index }),
             Lookup::Unknown if index == expected => {
+                self.reserve(1);
                 self.keys.push(key);
                 Ok(())
             }
@@ -137,6 +179,7 @@ impl<K: PartialEq> PubkeyCache<K> {
         let expected = self.high_water();
         match start.cmp(&expected) {
             std::cmp::Ordering::Equal => {
+                self.reserve(keys.len());
                 self.keys.extend(keys);
                 Ok(())
             }
@@ -274,6 +317,28 @@ mod tests {
         );
         assert_eq!(c.append_range(3, vec![30, 40]), Ok(()));
         assert_eq!(c.high_water(), 5);
+    }
+
+    #[test]
+    fn range_is_the_requested_entries_or_none() {
+        let c = filled(3);
+        assert_eq!(c.range(1..3), Some(&[10, 20][..]));
+        assert_eq!(c.range(3..3), Some(&[][..]));
+        assert_eq!(c.range(2..4), None);
+        assert_eq!(c.range(u64::MAX - 1..u64::MAX), None);
+    }
+
+    #[test]
+    fn a_full_cache_grows_by_a_small_fraction() {
+        let mut c = PubkeyCache::with_capacity(64_000);
+        c.append_range(0, (0..64_000).collect()).unwrap();
+        assert_eq!(c.capacity(), 64_000, "the reserved room is enough");
+        c.append_range(64_000, vec![7]).unwrap();
+        assert_eq!(c.capacity(), 65_000, "1/64 more, not double");
+        c.append(64_001, 8).unwrap();
+        assert_eq!(c.capacity(), 65_000, "later appends use the spare room");
+        c.append_range(64_002, vec![9; 5_000]).unwrap();
+        assert_eq!(c.capacity(), 69_002, "a long range gets its own length");
     }
 
     #[test]

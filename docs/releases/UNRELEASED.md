@@ -7,6 +7,10 @@ are folded into `docs/releases/vX.Y.Z.md` at release time.
 
 `/metrics` of cl-verify now shows `verify_pubkey_feed_lag_epochs` and `verify_pubkey_feed_lag_alert` with the memory series. The process writes JSON log lines on stderr, as the other services do.
 
+## cl-verify: a snapshot save needs no second copy of the pubkey cache
+
+cl-verify writes `pubkeys.bin` from the live cache in chunks of 4,096 keys. Before, each save copied the full cache (about 167 MiB with the 1.74 million Hoodi validators), and the kernel stopped the process at `MemoryMax=512M`. A rebuild now allocates the cache once, at the announced registry length. The file format does not change.
+
 ## cl-p2p: payload envelope protocols served with a store
 
 A cl-p2p with `store_socket` and `store_uid` listens for `execution_payload_envelopes_by_range/1` and `execution_payload_envelopes_by_root/1` unless `[p2p] serve_envelopes` is false. `serve_envelopes = true` without a store is still refused. Without a store the two ids stay unregistered.

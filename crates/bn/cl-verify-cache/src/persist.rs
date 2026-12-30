@@ -62,6 +62,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -80,6 +81,12 @@ pub const COMPRESSED_LEN: usize = 48;
 pub const UNCOMPRESSED_LEN: usize = 96;
 /// Most entries [`startup_with`] asks the feed for at once while rebuilding.
 pub const REBUILD_CHUNK_ENTRIES: usize = 4_096;
+/// Most entries [`stage_with_reader`] asks its reader for at once.
+pub const SAVE_CHUNK_ENTRIES: usize = 4_096;
+/// Most entries a rebuild allocates room for before the keys arrive. The announced length is not
+/// proven until the rebuild ends, so a wrong one must not allocate without a limit. This is more
+/// than twice the Hoodi registry; a longer registry grows the cache as its keys arrive.
+pub const MAX_REBUILD_RESERVE: usize = 1 << 22;
 /// The only mode a snapshot may have.
 pub const FILE_MODE: u32 = 0o600;
 
@@ -261,6 +268,16 @@ pub fn save_with<C: KeyCodec>(
     stage_with(codec, cache, path)?.commit() // stamped-commits: not an env txn (StagedSnapshot)
 }
 
+/// Writes entries `0..len` from `read` to `path` atomically: [`stage_with_reader`], then
+/// [`StagedSnapshot::commit`].
+pub fn save_with_reader<C, R>(codec: &C, len: u64, read: R, path: &Path) -> io::Result<()>
+where
+    C: KeyCodec,
+    R: FnMut(Range<u64>, &mut Vec<C::Key>),
+{
+    stage_with_reader(codec, len, read, path)?.commit() // stamped-commits: not an env txn (StagedSnapshot)
+}
+
 /// A complete, fsynced snapshot in its own temp file `<path>.tmp.<pid>.<n>` that has not
 /// replaced `path` yet.
 ///
@@ -319,6 +336,54 @@ pub fn stage_with<C: KeyCodec>(
     cache: &PubkeyCache<C::Key>,
     path: &Path,
 ) -> io::Result<StagedSnapshot> {
+    stage(path, |out| {
+        cache.keys.iter().try_for_each(|key| out.push(codec, key))
+    })
+}
+
+/// [`stage_with`] for a cache that the caller does not hold for the whole write: the snapshot
+/// holds entries `0..len`, which `read` supplies in order.
+///
+/// Each call of `read(range, chunk)` must add exactly the entries of `range`, at most
+/// [`SAVE_CHUNK_ENTRIES`], to the empty `chunk`. Another count is an error, and nothing is staged.
+/// The keys are encoded and written between the calls, so a reader that takes a lock holds it
+/// only to copy one chunk. The cache is append-only, so the chunks are one consistent prefix also
+/// when entries at or past `len` are appended during the write.
+pub fn stage_with_reader<C, R>(
+    codec: &C,
+    len: u64,
+    mut read: R,
+    path: &Path,
+) -> io::Result<StagedSnapshot>
+where
+    C: KeyCodec,
+    R: FnMut(Range<u64>, &mut Vec<C::Key>),
+{
+    stage(path, |out| {
+        let mut chunk = Vec::with_capacity(SAVE_CHUNK_ENTRIES);
+        let mut start = 0;
+        while start < len {
+            let end = len.min(start.saturating_add(SAVE_CHUNK_ENTRIES as u64));
+            chunk.clear();
+            read(start..end, &mut chunk);
+            if chunk.len() as u64 != end - start {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("read {} pubkeys for entries {start}..{end}", chunk.len()),
+                ));
+            }
+            chunk.iter().try_for_each(|key| out.push(codec, key))?;
+            start = end;
+        }
+        Ok(())
+    })
+}
+
+/// Stages the snapshot whose entries `fill` pushes; see [`stage_with`].
+fn stage(
+    path: &Path,
+    fill: impl FnOnce(&mut BodyWriter) -> io::Result<()>,
+) -> io::Result<StagedSnapshot> {
     let prefix = tmp_prefix(path)?;
     let tmp = {
         let mut live = live_temps();
@@ -333,7 +398,7 @@ pub fn stage_with<C: KeyCodec>(
         live.insert(tmp.clone());
         TempClaim(tmp)
     };
-    match write_temp(codec, cache, &tmp.0) {
+    match write_temp(&tmp.0, fill) {
         Ok(()) => Ok(StagedSnapshot {
             tmp,
             dest: path.to_path_buf(),
@@ -345,7 +410,23 @@ pub fn stage_with<C: KeyCodec>(
     }
 }
 
-fn write_temp<C: KeyCodec>(codec: &C, cache: &PubkeyCache<C::Key>, tmp: &Path) -> io::Result<()> {
+/// The snapshot body as it is written, with both digests of the header.
+struct BodyWriter {
+    out: BufWriter<File>,
+    registry: RegistryHasher,
+    body: Sha256,
+}
+
+impl BodyWriter {
+    fn push<C: KeyCodec>(&mut self, codec: &C, key: &C::Key) -> io::Result<()> {
+        let point = codec.uncompressed(key);
+        self.body.update(point);
+        self.registry.push(&codec.compressed(key));
+        self.out.write_all(&point)
+    }
+}
+
+fn write_temp(tmp: &Path, fill: impl FnOnce(&mut BodyWriter) -> io::Result<()>) -> io::Result<()> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -356,14 +437,17 @@ fn write_temp<C: KeyCodec>(codec: &C, cache: &PubkeyCache<C::Key>, tmp: &Path) -
 
     let mut out = BufWriter::with_capacity(1 << 20, file);
     out.write_all(&[0; HEADER_LEN])?;
-    let mut registry = RegistryHasher::default();
-    let mut body = Sha256::new();
-    for key in &cache.keys {
-        let point = codec.uncompressed(key);
-        body.update(point);
-        registry.push(&codec.compressed(key));
-        out.write_all(&point)?;
-    }
+    let mut writer = BodyWriter {
+        out,
+        registry: RegistryHasher::default(),
+        body: Sha256::new(),
+    };
+    fill(&mut writer)?;
+    let BodyWriter {
+        out,
+        registry,
+        body,
+    } = writer;
     let mut file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
     let header = encode_header(&registry.finish(), &body.finalize().into());
     file.seek(SeekFrom::Start(0))?;
@@ -428,7 +512,7 @@ fn encode_header(registry: &Registry, body: &[u8; 32]) -> [u8; HEADER_LEN] {
 /// else is [`Startup::Rebuild`] (see the [module docs](self)). Never returns a partial cache.
 pub fn load_with<C: KeyCodec>(codec: &C, path: &Path, expected: &Registry) -> Startup<C::Key> {
     match read_snapshot(codec, path, expected) {
-        Ok(keys) => Startup::Use(PubkeyCache { keys }),
+        Ok(cache) => Startup::Use(cache),
         Err(reason) => Startup::Rebuild(reason),
     }
 }
@@ -441,7 +525,7 @@ fn read_snapshot<C: KeyCodec>(
     codec: &C,
     path: &Path,
     expected: &Registry,
-) -> Result<Vec<C::Key>, RebuildReason> {
+) -> Result<PubkeyCache<C::Key>, RebuildReason> {
     let (mut file, meta) = open_snapshot(path)?;
 
     let mut header = [0u8; HEADER_LEN];
@@ -528,18 +612,19 @@ fn read_header_part(file: &mut File, buf: &mut [u8]) -> Result<(), RebuildReason
 }
 
 /// Streams the body: hashes every byte, decodes points until one fails, then checks the body
-/// digest first and the recomputed registry digest last.
+/// digest first and the recomputed registry digest last. The caller has checked `len` against the
+/// file size, so the cache is allocated once, at its exact size.
 fn read_body<C: KeyCodec>(
     codec: &C,
     file: &mut File,
     len: u64,
     body_digest: &[u8; 32],
     expected: &Registry,
-) -> Result<Vec<C::Key>, RebuildReason> {
+) -> Result<PubkeyCache<C::Key>, RebuildReason> {
     let len = usize::try_from(len).map_err(|_| {
         RebuildReason::Unreadable(format!("{len} entries exceed the address space"))
     })?;
-    let mut keys = Vec::with_capacity(len);
+    let mut cache = PubkeyCache::with_capacity(len);
     let mut body = Sha256::new();
     let mut registry = RegistryHasher::default();
     let mut invalid = None;
@@ -557,9 +642,9 @@ fn read_body<C: KeyCodec>(
             match codec.decode_uncompressed_unchecked(point) {
                 Some(key) => {
                     registry.push(&codec.compressed(&key));
-                    keys.push(key);
+                    cache.keys.push(key);
                 }
-                None => invalid = Some(keys.len() as u64),
+                None => invalid = Some(cache.keys.len() as u64),
             }
         }
         left -= n;
@@ -573,7 +658,7 @@ fn read_body<C: KeyCodec>(
     if registry.finish() != *expected {
         return Err(RebuildReason::RootMismatch);
     }
-    Ok(keys)
+    Ok(cache)
 }
 
 /// cl-chain's side of `PubkeyFeed`, as [`startup_with`] consumes it. Both calls block, so run
@@ -674,7 +759,11 @@ where
     C: KeyCodec,
     F: RegistryFeed<Key = C::Key>,
 {
-    let mut keys = Vec::new();
+    let mut cache = PubkeyCache::with_capacity(
+        usize::try_from(registry.len)
+            .unwrap_or(usize::MAX)
+            .min(MAX_REBUILD_RESERVE),
+    );
     let mut digest = RegistryHasher::default();
     while digest.len < registry.len {
         let start = digest.len;
@@ -692,15 +781,16 @@ where
                 max: max as u64,
             });
         }
+        cache.reserve(range.len());
         for key in range {
             digest.push(&codec.compressed(&key));
-            keys.push(key);
+            cache.keys.push(key);
         }
     }
     if digest.finish() != *registry {
         return Err(StartupError::RegistryMismatch);
     }
-    Ok(PubkeyCache { keys })
+    Ok(cache)
 }
 
 /// SHA-256 over the concatenated compressed keys.

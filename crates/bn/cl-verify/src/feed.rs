@@ -21,6 +21,7 @@
 
 use std::any::Any;
 use std::io;
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,7 +30,7 @@ use std::time::Duration;
 
 use blst::min_pk::PublicKey;
 use cl_verify_cache::persist::{
-    save_with, startup_with, KeyCodec, RebuildReason, Registry, RegistryFeed, StartupError,
+    save_with_reader, startup_with, KeyCodec, RebuildReason, Registry, RegistryFeed, StartupError,
     COMPRESSED_LEN, REBUILD_CHUNK_ENTRIES, UNCOMPRESSED_LEN,
 };
 use cl_verify_cache::PubkeyCache;
@@ -254,9 +255,46 @@ pub fn restore<L: FeedLink>(
 /// disk.
 const MIN_SAVE_RETRY: Duration = Duration::from_secs(1);
 
-/// Writes one snapshot of the cache to the path. The production saver is [`save_with`] with
-/// [`BlstCodec`]; tests inject slow or failing ones.
-pub type Saver = Arc<dyn Fn(&PubkeyCache<PublicKey>, &Path) -> io::Result<()> + Send + Sync>;
+/// Entries `0..high_water()` of the shared cache, as they were when a save started. The cache is
+/// append-only, so these entries do not change and no copy of them is necessary: later appends
+/// are past the end. Holds no lock.
+pub struct CachePrefix<'a> {
+    cache: &'a RwLock<PubkeyCache<PublicKey>>,
+    len: u64,
+}
+
+impl<'a> CachePrefix<'a> {
+    fn of(cache: &'a RwLock<PubkeyCache<PublicKey>>) -> Self {
+        Self {
+            cache,
+            len: high_water(cache),
+        }
+    }
+
+    /// Entries in this prefix. The cache can hold more by now.
+    #[must_use]
+    pub fn high_water(&self) -> u64 {
+        self.len
+    }
+
+    /// Writes the prefix to `path` atomically ([`save_with_reader`]), with one short read lock for
+    /// each chunk. The extra memory is one chunk of keys, not a second registry.
+    pub fn save<C>(&self, codec: &C, path: &Path) -> io::Result<()>
+    where
+        C: KeyCodec<Key = PublicKey>,
+    {
+        let read = |range: Range<u64>, chunk: &mut Vec<PublicKey>| {
+            let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
+            // A cache that got shorter leaves the chunk empty, which fails the save.
+            chunk.extend_from_slice(cache.range(range).unwrap_or_default());
+        };
+        save_with_reader(codec, self.len, read, path)
+    }
+}
+
+/// Writes one snapshot of the cache to the path. The production saver is [`CachePrefix::save`]
+/// with [`BlstCodec`]; tests inject slow or failing ones.
+pub type Saver = Arc<dyn Fn(&CachePrefix<'_>, &Path) -> io::Result<()> + Send + Sync>;
 
 /// Keeps the on-disk snapshot current after a restore.
 ///
@@ -267,11 +305,12 @@ pub type Saver = Arc<dyn Fn(&PubkeyCache<PublicKey>, &Path) -> io::Result<()> + 
 /// is restored, so an unrestored (empty) cache is never written over a good snapshot.
 ///
 /// Each save runs entirely on a blocking thread: it takes the save lock, clears the dirty mark,
-/// copies the cache under its read lock (VerifyBls readers are not blocked; a feed append waits
-/// only for the copy, not the write), writes the copy through the atomic stage-and-commit path,
-/// and records the outcome. Cancelling the caller (e.g. a timeout around
+/// fixes the length to save ([`CachePrefix`]), writes those entries through the atomic
+/// stage-and-commit path, and records the outcome. It copies one chunk of keys at a time under the
+/// read lock (VerifyBls readers are not blocked; a feed append waits only for one chunk copy, not
+/// the write), so a save does not hold the registry in memory twice. Cancelling the caller (e.g. a timeout around
 /// [`save_if_dirty`](Self::save_if_dirty)) does not cut that short, so saves never overlap and a
-/// failure is always recorded. Saves are monotonic: a copy shorter than the last committed
+/// failure is always recorded. Saves are monotonic: a prefix shorter than the last committed
 /// snapshot is never written. A failed save is logged, leaves the snapshot dirty and is retried
 /// after `max(interval, 1 s)`; it is never fatal. A saver that panics counts as a failed save.
 pub struct SnapshotWriter {
@@ -301,15 +340,15 @@ impl SaveState {
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return Ok(false);
         }
-        let copy = cache.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let len = copy.high_water();
+        let prefix = CachePrefix::of(cache);
+        let len = prefix.high_water();
         if committed.is_some_and(|last| len < last) {
             tracing::warn!(len, last = ?*committed, "pubkey snapshot not rolled back");
             return Ok(false);
         }
         // A panicking saver is a failed save, recorded here: a cancelled caller never sees the
         // blocking job's outcome.
-        let saved = panic::catch_unwind(AssertUnwindSafe(|| (self.saver)(&copy, &self.path)))
+        let saved = panic::catch_unwind(AssertUnwindSafe(|| (self.saver)(&prefix, &self.path)))
             .unwrap_or_else(|payload| Err(io::Error::other(panic_message(&*payload))));
         match saved {
             Ok(()) => {
@@ -342,15 +381,13 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 impl SnapshotWriter {
-    /// A writer that saves with [`save_with`] and [`BlstCodec`].
+    /// A writer that saves with [`CachePrefix::save`] and [`BlstCodec`].
     #[must_use]
     pub fn new(path: PathBuf, interval: Duration) -> Self {
         Self::with_saver(
             path,
             interval,
-            Arc::new(|cache: &PubkeyCache<PublicKey>, path: &Path| {
-                save_with(&BlstCodec, cache, path)
-            }),
+            Arc::new(|prefix: &CachePrefix<'_>, path: &Path| prefix.save(&BlstCodec, path)),
         )
     }
 
@@ -405,7 +442,7 @@ impl SnapshotWriter {
     }
 
     /// Writes the snapshot now if it is dirty: `Ok(true)` if written, `Ok(false)` if clean (or
-    /// the copy would be shorter than the snapshot on disk). A failure leaves it dirty. The save
+    /// the cache is shorter than the snapshot on disk). A failure leaves it dirty. The save
     /// runs to completion on a blocking thread even if this future is dropped.
     pub async fn save_if_dirty(&self, cache: &SharedCache) -> io::Result<bool> {
         let (state, cache) = (Arc::clone(&self.state), Arc::clone(cache));
@@ -751,7 +788,7 @@ mod tests {
 
     // Snapshot restore on the first frame.
 
-    use cl_verify_cache::persist::{load_with, save_with, Registry, Startup};
+    use cl_verify_cache::persist::{load_with, save_with, Registry, Startup, SAVE_CHUNK_ENTRIES};
     use std::collections::VecDeque;
 
     use crate::proto::verify::FinalizedRegistry;
@@ -1132,12 +1169,12 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
         let first = std::sync::atomic::AtomicBool::new(true);
-        let saver: Saver = Arc::new(move |c: &PubkeyCache<PublicKey>, p: &Path| {
+        let saver: Saver = Arc::new(move |c: &CachePrefix<'_>, p: &Path| {
             entered_tx.send(c.high_water()).unwrap();
             if first.swap(false, Ordering::SeqCst) {
                 release_rx.lock().unwrap().recv().unwrap();
             }
-            save_with(&BlstCodec, c, p)
+            c.save(&BlstCodec, p)
         });
         let writer = Arc::new(SnapshotWriter::with_saver(
             path.clone(),
@@ -1178,7 +1215,7 @@ mod tests {
     async fn a_cancelled_failing_flush_is_still_counted_and_retried() {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
-        let saver: Saver = Arc::new(move |_: &PubkeyCache<PublicKey>, _: &Path| {
+        let saver: Saver = Arc::new(move |_: &CachePrefix<'_>, _: &Path| {
             release_rx.lock().unwrap().recv().unwrap();
             Err(io::Error::other("disk full"))
         });
@@ -1210,12 +1247,12 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
         let first = AtomicBool::new(true);
-        let saver: Saver = Arc::new(move |c: &PubkeyCache<PublicKey>, p: &Path| {
+        let saver: Saver = Arc::new(move |c: &CachePrefix<'_>, p: &Path| {
             if first.swap(false, Ordering::SeqCst) {
                 release_rx.lock().unwrap().recv().unwrap();
                 panic!("saver bug");
             }
-            save_with(&BlstCodec, c, p)
+            c.save(&BlstCodec, p)
         });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pubkeys.bin");
@@ -1259,5 +1296,85 @@ mod tests {
         assert_eq!(file_len(&path), Some(5));
         assert_eq!(writer.saves(), 0);
         drop(dir);
+    }
+
+    // Streamed saves: the cache stays writable, and only the prefix from the start is written.
+
+    /// `n` keys, more than one save chunk, from a few distinct ones (key generation is slow).
+    fn many_keys(n: usize) -> Vec<PublicKey> {
+        keys(61).into_iter().cycle().take(n).collect()
+    }
+
+    /// [`BlstCodec`] that calls `hook` with the number of keys encoded so far, before each key.
+    struct Hooked<H>(H, AtomicU64);
+
+    impl<H: Fn(u64)> KeyCodec for Hooked<H> {
+        type Key = PublicKey;
+        fn compressed(&self, key: &PublicKey) -> [u8; COMPRESSED_LEN] {
+            BlstCodec.compressed(key)
+        }
+        fn uncompressed(&self, key: &PublicKey) -> [u8; UNCOMPRESSED_LEN] {
+            (self.0)(self.1.fetch_add(1, Ordering::Relaxed));
+            BlstCodec.uncompressed(key)
+        }
+        fn decode_uncompressed_unchecked(&self, b: &[u8; UNCOMPRESSED_LEN]) -> Option<PublicKey> {
+            BlstCodec.decode_uncompressed_unchecked(b)
+        }
+    }
+
+    #[test]
+    fn appends_during_a_save_neither_wait_nor_change_the_saved_prefix() {
+        let n = 2 * SAVE_CHUNK_ENTRIES + 5;
+        let prefix_keys = many_keys(n);
+        let cache = SharedCache::default();
+        let append = |keys: Vec<PublicKey>| {
+            // try_write: a save that holds the read lock while it encodes fails here, not hangs.
+            let mut c = cache.try_write().expect("no lock is held while encoding");
+            let start = c.high_water();
+            c.append_range(start, keys).unwrap();
+        };
+        append(prefix_keys.clone());
+        let codec = Hooked(
+            |i: u64| {
+                if i.is_multiple_of(1_000) {
+                    append(keys(3));
+                }
+            },
+            AtomicU64::new(0),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pubkeys.bin");
+        CachePrefix::of(&cache).save(&codec, &path).unwrap();
+
+        assert_eq!(cache.read().unwrap().high_water(), n as u64 + 9 * 3);
+        let expected = Registry::of(&BlstCodec, &prefix_keys);
+        let Startup::Use(saved) = load_with(&BlstCodec, &path, &expected) else {
+            panic!("the file is not the prefix from the start of the save");
+        };
+        assert_eq!(saved.range(0..n as u64), Some(&prefix_keys[..]));
+    }
+
+    /// Shows that the keys are read as the save goes on, not copied up front: a cache cut short
+    /// after the first chunk fails the save. The snapshot on disk stays.
+    #[test]
+    fn a_save_reads_the_cache_chunk_by_chunk() {
+        let (dir, path) = snapshot_of(5);
+        let cache = SharedCache::default();
+        let all = many_keys(2 * SAVE_CHUNK_ENTRIES);
+        cache.write().unwrap().append_range(0, all).unwrap();
+        let codec = Hooked(
+            |i: u64| {
+                if i == 0 {
+                    *cache.try_write().expect("no lock is held while encoding") =
+                        PubkeyCache::new();
+                }
+            },
+            AtomicU64::new(0),
+        );
+        let err = CachePrefix::of(&cache).save(&codec, &path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(codec.1.into_inner(), SAVE_CHUNK_ENTRIES as u64);
+        assert_eq!(file_len(&path), Some(5));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
