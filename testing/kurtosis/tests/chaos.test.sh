@@ -583,7 +583,7 @@ else
   bad "goodbye3_count and the log export use the journal cursor of this run" "exit $rc"$'\n'"$out"$'\n'"$(cat "$jlog")"
 fi
 
-# P0-2: the checkpoint comes from states/finalized, and a zero root is refused.
+# P0-2: the checkpoint comes from states/head, and a zero root is refused.
 cstub="$tmp/cbin"
 mkdir -p "$cstub"
 clog="$tmp/curl.log"
@@ -593,7 +593,7 @@ cat >"$cstub/curl" <<EOF
 #!/usr/bin/env bash
 url=\${@: -1}
 printf '%s\n' "\$url" >>"$clog"
-if [[ \$url == *states/finalized/finality_checkpoints ]]; then
+if [[ \$url == *states/head/finality_checkpoints ]]; then
   root=\${CHAOS_TEST_ROOT:-$good_root}
   printf '{"data":{"finalized":{"epoch":"3","root":"%s"}}}\n' "\$root"
   exit 0
@@ -609,11 +609,11 @@ out=$(PATH="$cstub:$PATH" CHAOS_LIB_ONLY=1 CHAOS_SCRIPT="$script" bash -c '
   finalized_of "http://127.0.0.1:4000"
 ' 2>&1) && rc=0 || rc=$?
 if [[ $rc -eq 0 && $out == "3 $good_root" ]] \
-  && grep -Fq '/eth/v1/beacon/states/finalized/finality_checkpoints' "$clog" \
-  && ! grep -Fq '/eth/v1/beacon/states/head/finality_checkpoints' "$clog"; then
-  ok "finalized_of queries states/finalized/finality_checkpoints"
+  && grep -Fq '/eth/v1/beacon/states/head/finality_checkpoints' "$clog" \
+  && ! grep -Fq '/eth/v1/beacon/states/finalized/finality_checkpoints' "$clog"; then
+  ok "finalized_of queries states/head/finality_checkpoints"
 else
-  bad "finalized_of queries states/finalized/finality_checkpoints" "exit $rc"$'\n'"$out"$'\n'"$(cat "$clog")"
+  bad "finalized_of queries states/head/finality_checkpoints" "exit $rc"$'\n'"$out"$'\n'"$(cat "$clog")"
 fi
 : >"$clog"
 out=$(PATH="$cstub:$PATH" CHAOS_TEST_ROOT="$zero_root" CHAOS_LIB_ONLY=1 CHAOS_SCRIPT="$script" bash -c '
@@ -638,7 +638,7 @@ url=\${@: -1}
 n=\$(cat "$ncount")
 n=\$((n + 1))
 printf '%s\n' "\$n" >"$ncount"
-if [[ \$url != *states/finalized/finality_checkpoints ]]; then
+if [[ \$url != *states/head/finality_checkpoints ]]; then
   echo "unexpected URL \$url" >&2
   exit 1
 fi
@@ -821,6 +821,10 @@ fi
 # shellcheck source=testing/kurtosis/tests/el-boot-cases.sh
 source "$here/el-boot-cases.sh"
 el_boot_cases "$script"
+
+# shellcheck source=testing/kurtosis/tests/finality-cases.sh
+source "$here/finality-cases.sh"
+finality_cases "$script"
 
 # shellcheck source=testing/kurtosis/tests/service-user-cases.sh
 source "$here/service-user-cases.sh"

@@ -272,6 +272,10 @@ if grep -Fq 'cl-api→cl-sync' "$here/../README.md"; then ok "the README records
 source "$here/el-boot-cases.sh"
 el_boot_cases "$script"
 
+# shellcheck source=testing/kurtosis/tests/finality-cases.sh
+source "$here/finality-cases.sh"
+finality_cases "$script"
+
 # shellcheck source=testing/kurtosis/tests/service-user-cases.sh
 source "$here/service-user-cases.sh"
 service_user_cases "$script"

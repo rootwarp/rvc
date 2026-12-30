@@ -479,8 +479,10 @@ done
 checkpoint=$(python3 - "$lh_ref" "$ls_ref" <<'PY'
 import json, sys, urllib.request
 def fin(url):
-    with urllib.request.urlopen(url + "/eth/v1/beacon/states/finalized/finality_checkpoints", timeout=10) as fh:
+    with urllib.request.urlopen(url + "/eth/v1/beacon/states/head/finality_checkpoints", timeout=10) as fh:
         data = json.load(fh)["data"]["finalized"]
+    if int(data["root"], 16) == 0:
+        raise SystemExit("finalized root is zero")
     return int(data["epoch"]), data["root"]
 a = fin(sys.argv[1]); b = fin(sys.argv[2])
 if a != b or a[0] < 1:

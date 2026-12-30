@@ -256,7 +256,7 @@ print(slot_ms // 1000, slots)
 PY
 }
 finalized_of() {
-  curl -sf "$1/eth/v1/beacon/states/finalized/finality_checkpoints" | python3 -c '
+  curl -sf "$1/eth/v1/beacon/states/head/finality_checkpoints" | python3 -c '
 import json,sys
 fin=json.load(sys.stdin)["data"]["finalized"]
 epoch=int(fin["epoch"])

@@ -20,7 +20,7 @@
 //!
 //! The requests of cl-sync's anchor fetch, and the `finalized` ids of the beacon API:
 //!
-//! - `/eth/v1/beacon/states/finalized/finality_checkpoints` and
+//! - `/eth/v1/beacon/states/head/finality_checkpoints` and
 //!   `/eth/v1/beacon/headers/{finalized, slot or block root}`, as JSON;
 //! - `/eth/v2/beacon/blocks/{finalized, slot or block root}` and
 //!   `/eth/v2/debug/beacon/states/{finalized, slot or state root}`, as SSZ with
@@ -254,7 +254,7 @@ fn routes(mode: Mode, provided: &Provided) -> HashMap<String, Reply> {
         "root": format!("{:#x}", anchor.block_root),
     });
     routes.insert(
-        "/eth/v1/beacon/states/finalized/finality_checkpoints".to_owned(),
+        "/eth/v1/beacon/states/head/finality_checkpoints".to_owned(),
         finalized_json(json!({
             "previous_justified": checkpoint,
             "current_justified": checkpoint,

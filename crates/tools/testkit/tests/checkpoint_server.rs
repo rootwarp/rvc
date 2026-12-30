@@ -29,7 +29,7 @@ const KAT_DIGEST: [u8; 4] = [0xab, 0x88, 0x9b, 0x2b];
 const WS_PERIOD: u64 = 256;
 
 const SSZ: &str = "application/octet-stream";
-const FINALITY: &str = "/eth/v1/beacon/states/finalized/finality_checkpoints";
+const FINALITY: &str = "/eth/v1/beacon/states/head/finality_checkpoints";
 const HEADERS: &str = "/eth/v1/beacon/headers";
 const BLOCKS: &str = "/eth/v2/beacon/blocks";
 const STATES: &str = "/eth/v2/debug/beacon/states";

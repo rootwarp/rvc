@@ -328,9 +328,10 @@ print(n)
 '
 }
 
-# finalized_of reads the finalized state, which is the checkpoint cl-sync validates.
+# finalized_of reads the current finalized checkpoint from the head state, as cl-sync does. The
+# finalized state has an older one, whose state the reference CLs have pruned.
 finalized_of() {
-  curl -sf "$1/eth/v1/beacon/states/finalized/finality_checkpoints" | python3 -c '
+  curl -sf "$1/eth/v1/beacon/states/head/finality_checkpoints" | python3 -c '
 import json,sys
 fin=json.load(sys.stdin)["data"]["finalized"]
 epoch=int(fin["epoch"])

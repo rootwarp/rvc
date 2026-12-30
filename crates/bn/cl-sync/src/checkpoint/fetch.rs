@@ -10,7 +10,7 @@
 //! 0. **Independence.** Both providers' hosts are resolved once; a common address (one
 //!    machine behind two names) is refused ([`AnchorError::SameAddress`]) before any request,
 //!    and every request then dials exactly those addresses (TLS and `Host` keep the name).
-//! 1. **Resolve.** `GET /eth/v1/beacon/states/finalized/finality_checkpoints` on both (equal
+//! 1. **Resolve.** `GET /eth/v1/beacon/states/head/finality_checkpoints` on both (equal
 //!    epochs with different roots: [`AnchorError::ProvidersDisagree`]). Each must have
 //!    finalized the operator's epoch `E` ([`AnchorError::WsNotFinalized`]). Then each is asked
 //!    for its own checkpoint block of `E`: `GET /eth/v1/beacon/headers/{slot}` at the first
@@ -129,7 +129,9 @@ pub const LOCK_FILE: &str = ".lock";
 
 /// The fork this fetcher requests and decodes.
 const FORK: ForkName = ForkName::Gloas;
-const FINALITY_PATH: &str = "/eth/v1/beacon/states/finalized/finality_checkpoints";
+/// The head state holds the current finalized checkpoint. The finalized state holds an older one,
+/// whose state the providers have pruned.
+const FINALITY_PATH: &str = "/eth/v1/beacon/states/head/finality_checkpoints";
 
 /// Why an anchor fetch aborted. [`AnchorError::name`] is the name written to the run log and
 /// printed by the binary; [`AnchorError::exit_code`] is never 0.

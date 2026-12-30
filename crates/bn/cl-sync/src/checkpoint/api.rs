@@ -6,7 +6,7 @@ use consensus_types::common::BeaconBlockHeader;
 use consensus_types::primitives::{Epoch, Root};
 use serde::{Deserialize, Deserializer};
 
-/// `GET /eth/v1/beacon/states/finalized/finality_checkpoints`.
+/// `GET /eth/v1/beacon/states/head/finality_checkpoints`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct FinalityResponse {
     pub data: FinalityData,

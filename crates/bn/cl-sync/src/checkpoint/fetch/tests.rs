@@ -27,7 +27,9 @@ const WS: WsCheckpoint = WsCheckpoint {
     root: Root::repeat_byte(0x11),
     epoch: 5,
 };
-const FINALITY: &str = "/eth/v1/beacon/states/finalized/finality_checkpoints";
+const FINALITY: &str = "/eth/v1/beacon/states/head/finality_checkpoints";
+/// The same question of the finalized state: its answer is about two epochs old.
+const STALE_FINALITY: &str = "/eth/v1/beacon/states/finalized/finality_checkpoints";
 
 /// What one fixture node knows.
 #[derive(Clone)]
@@ -102,24 +104,33 @@ impl Node {
 
     fn routes(&self) -> HashMap<String, Reply> {
         let mut routes = HashMap::new();
-        routes.insert(
-            FINALITY.to_owned(),
-            Reply::Json(
-                serde_json::json!({
-                    "execution_optimistic": false,
-                    "finalized": true,
-                    "data": {
-                        "previous_justified": {"epoch": "0", "root": root_hex(&Root::ZERO)},
-                        "current_justified": {"epoch": "0", "root": root_hex(&Root::ZERO)},
-                        "finalized": {
-                            "epoch": self.finalized_epoch.to_string(),
-                            "root": root_hex(&self.finalized_root),
-                        },
-                    }
-                })
-                .to_string(),
-            ),
+        let stale = (
+            self.finalized_epoch.saturating_sub(2),
+            Root::repeat_byte(0x5a),
         );
+        for (path, (epoch, root)) in [
+            (FINALITY, (self.finalized_epoch, self.finalized_root)),
+            (STALE_FINALITY, stale),
+        ] {
+            routes.insert(
+                path.to_owned(),
+                Reply::Json(
+                    serde_json::json!({
+                        "execution_optimistic": false,
+                        "finalized": true,
+                        "data": {
+                            "previous_justified": {"epoch": "0", "root": root_hex(&Root::ZERO)},
+                            "current_justified": {"epoch": "0", "root": root_hex(&Root::ZERO)},
+                            "finalized": {
+                                "epoch": epoch.to_string(),
+                                "root": root_hex(&root),
+                            },
+                        }
+                    })
+                    .to_string(),
+                ),
+            );
+        }
         for (root, header) in &self.headers {
             routes.insert(
                 format!("/eth/v1/beacon/headers/{}", root_hex(root)),
@@ -399,6 +410,22 @@ async fn happy_path() {
             .count(),
         0
     );
+}
+
+/// Issue #2056: `states/finalized` holds the checkpoint of two epochs before, whose state the
+/// providers have pruned.
+#[tokio::test]
+async fn the_current_finalized_checkpoint_is_read_from_the_head_state() {
+    let a0 = anchor0();
+    let net = Net::start(Node::honest(&a0, 5), Node::honest(&a0, 5)).await;
+
+    let anchor = net.run().await.unwrap();
+
+    assert_eq!(anchor.finalized_epoch, 5);
+    for server in [&net.a, &net.b] {
+        assert!(server.paths().iter().any(|p| p == FINALITY));
+        assert!(!server.paths().iter().any(|p| p == STALE_FINALITY));
+    }
 }
 
 #[tokio::test]
