@@ -6,7 +6,7 @@ use consensus_types::caps::NetworkCaps;
 use consensus_types::primitives::Root;
 use consensus_types::{gloas, Mainnet};
 use ethswarm_proto::chain::import_service_server::{ImportService, ImportServiceServer};
-use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType, PeerId};
+use ethswarm_proto::common::{Checkpoint, Envelope, ErrorCode, PayloadType, PeerId};
 use ethswarm_proto::p2p::network_service_server::{NetworkService, NetworkServiceServer};
 use ethswarm_proto::p2p::response_chunk::Result as Item;
 use ethswarm_proto::verify::verify_service_server::{VerifyService, VerifyServiceServer};
@@ -28,13 +28,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{mpsc, Notify};
-use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
+use tonic::codegen::tokio_stream::{iter, wrappers::ReceiverStream};
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
 use tree_hash::TreeHash;
 
 /// Gloas on the fixture schedule, then 64 mainnet epochs.
-const CHECKPOINT: u64 = 353_024 * SLOTS_PER_EPOCH;
+pub(super) const CHECKPOINT: u64 = 353_024 * SLOTS_PER_EPOCH;
 const EPOCHS: u64 = 64;
 const THROUGH: u64 = CHECKPOINT + EPOCHS * SLOTS_PER_EPOCH - 1;
 const COLUMNS: [u64; 2] = [1, 2];
@@ -49,8 +49,21 @@ struct Seen {
     columns: Vec<u64>,
 }
 
-struct State {
+/// A peer of `ListPeers`, by its cached Status, and the last slot whose block it gives.
+pub(super) struct Served {
+    pub(super) id: &'static str,
+    pub(super) head: u64,
+    pub(super) earliest: u64,
+    pub(super) last: u64,
+}
+
+pub(super) struct State {
     link: Link,
+    pub(super) served: Mutex<Vec<Served>>,
+    /// The blocks of the peers. A sidecar of a slot here has the root of its block.
+    pub(super) chain: Mutex<BTreeMap<u64, gloas::SignedBeaconBlock<Mainnet>>>,
+    /// The peer of each block request.
+    pub(super) blocks_asked: Mutex<Vec<String>>,
     omit: Mutex<HashSet<(u64, u64)>>,
     reject_all: AtomicBool,
     requests: Mutex<Vec<Seen>>,
@@ -86,9 +99,12 @@ impl Drop for StreamEnd {
 }
 
 impl State {
-    fn new(link: Link, omit: HashSet<(u64, u64)>) -> Self {
+    pub(super) fn new(link: Link, omit: HashSet<(u64, u64)>) -> Self {
         Self {
             link,
+            served: Mutex::new(Vec::new()),
+            chain: Mutex::new(BTreeMap::new()),
+            blocks_asked: Mutex::new(Vec::new()),
             omit: Mutex::new(omit),
             reject_all: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
@@ -165,8 +181,13 @@ fn fulu_sidecar(slot: u64, index: u64, _root: Root) -> (Vec<u8>, [u8; 32]) {
     (sidecar.as_ssz_bytes(), header)
 }
 
-fn envelope(link: &Link, slot: u64, index: u64, seq: u64) -> Envelope {
-    let ssz = if slot < CHECKPOINT {
+fn envelope(state: &State, slot: u64, index: u64, seq: u64) -> Envelope {
+    let link = &state.link;
+    let ssz = if let Some(block) = state.chain.lock().unwrap().get(&slot) {
+        let mut bytes = sidecar(slot, index);
+        bytes[24..56].copy_from_slice(block.message.tree_hash_root().as_slice());
+        bytes
+    } else if slot < CHECKPOINT {
         fulu_sidecar(slot, index, Root::ZERO).0
     } else {
         sidecar(slot, index)
@@ -201,14 +222,57 @@ impl NetworkService for Net {
         &self,
         _: Request<pb::ListPeersRequest>,
     ) -> Result<Response<pb::ListPeersResponse>, Status> {
-        Err(Status::unimplemented("list_peers"))
+        let served = self.0.served.lock().unwrap();
+        let peers = served.iter().map(|peer| pb::PeerInfo {
+            peer: Some(PeerId { id: peer.id.into() }),
+            status: Some(pb::PeerStatus {
+                finalized: Some(Checkpoint::default()),
+                head_slot: peer.head,
+                earliest_available_slot: peer.earliest,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        Ok(Response::new(pb::ListPeersResponse {
+            peers: peers.collect(),
+        }))
     }
 
     async fn request_blocks_by_range(
         &self,
-        _: Request<pb::RequestBlocksByRangeRequest>,
+        request: Request<pb::RequestBlocksByRangeRequest>,
     ) -> Result<Response<Self::RequestBlocksByRangeStream>, Status> {
-        Err(Status::unimplemented("blocks"))
+        let request = request.into_inner();
+        let link = &self.0.link;
+        let hello = request.hello.as_ref();
+        link.accept_hello_field(hello).map_err(|e| e.to_status())?;
+        let (_, hello) = stream_hello(&link.local()).map_err(|e| e.to_status())?;
+        let id = request.target.and_then(|target| target.peer);
+        let id = id.map(|peer| peer.id).unwrap_or_default();
+        self.0.blocks_asked.lock().unwrap().push(id.clone());
+        let served = self.0.served.lock().unwrap();
+        let last = served.iter().find(|p| p.id == id).map_or(0, |p| p.last);
+        let end = (request.start_slot + request.count).min(last + 1);
+        let chain = self.0.chain.lock().unwrap();
+        let blocks = chain.range(request.start_slot..end.max(request.start_slot));
+        let mut frames = vec![Ok(pb::RequestBlocksByRangeResponse::hello(hello))];
+        frames.extend((1..).zip(blocks).map(|(seq, (slot, block))| {
+            let block = Envelope {
+                fork_digest: link.fork_digest_at_slot(*slot).unwrap().to_vec(),
+                slot: *slot,
+                payload_type: PayloadType::SignedBeaconBlock as i32,
+                seq,
+                ssz: block.as_ssz_bytes(),
+                ..Default::default()
+            };
+            let item = pb::ResponseChunk {
+                peer: Some(PeerId { id: id.clone() }),
+                result: Some(Item::Chunk(block)),
+            };
+            let body = pb::RequestBlocksByRangeResponseBody { item: Some(item) };
+            Ok(pb::RequestBlocksByRangeResponse::body(body))
+        }));
+        Ok(Response::new(Box::pin(iter(frames))))
     }
 
     async fn request_blocks_by_root(
@@ -299,7 +363,7 @@ impl NetworkService for Net {
                     }
                     let item = pb::ResponseChunk {
                         peer: Some(PeerId { id: peer.clone() }),
-                        result: Some(Item::Chunk(envelope(&state.link, slot, *index, seq))),
+                        result: Some(Item::Chunk(envelope(&state, slot, *index, seq))),
                     };
                     seq += 1;
                     let body = pb::RequestDataColumnsByRangeResponseBody { item: Some(item) };
@@ -317,7 +381,7 @@ impl NetworkService for Net {
             for _ in 0..extra {
                 let item = pb::ResponseChunk {
                     peer: Some(PeerId { id: peer.clone() }),
-                    result: Some(Item::Chunk(envelope(&state.link, start, index, seq))),
+                    result: Some(Item::Chunk(envelope(&state, start, index, seq))),
                 };
                 seq += 1;
                 let body = pb::RequestDataColumnsByRangeResponseBody { item: Some(item) };
@@ -610,7 +674,7 @@ impl ImportService for Imp {
     }
 }
 
-async fn serve(state: Arc<State>) -> ipc::testkit::Connection {
+pub(super) async fn serve(state: Arc<State>) -> ipc::testkit::Connection {
     let routes = Routes::new(NetworkServiceServer::new(Net(Arc::clone(&state))))
         .add_service(VerifyServiceServer::new(Ver(Arc::clone(&state))))
         .add_service(ImportServiceServer::new(Imp(state)));

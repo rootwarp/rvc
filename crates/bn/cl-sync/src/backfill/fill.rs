@@ -66,6 +66,7 @@ use ipc::ContractError;
 use pb::import_failed_item::Item;
 use prost::Message;
 use ssz::Decode;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -612,12 +613,7 @@ where
         let view = peers(self.p2p)
             .await
             .map_err(|why| later(why.to_string()))?;
-        let mut covering: Vec<PeerId> = view
-            .into_peers()
-            .into_iter()
-            .filter(|(_, s)| s.earliest_available_slot <= checkpoint && s.head_slot >= head)
-            .map(|(peer, _)| peer)
-            .collect();
+        let mut covering = column_peers(view, checkpoint);
         if covering.is_empty() {
             return Err(later(
                 "no peer can serve the custody columns of the window".into(),
@@ -650,7 +646,6 @@ where
         };
         let network = NetworkCaps::from_config(&self.sync.config);
         let names: Vec<String> = covering.iter().map(ToString::to_string).collect();
-        let before = progress.imported.len();
         let sources = Sources {
             peers: &names,
             custody_group_count: Some(self.sync.custody_group_count),
@@ -673,9 +668,6 @@ where
             Some(why) => return Err(later(why.to_string())),
             None => filled.progress,
         };
-        if progress.imported.len() == before {
-            hold.rotate = hold.rotate.wrapping_add(1);
-        }
         if hold.head != Some(head) {
             return Err(later("the block answer does not cover the window".into()));
         }
@@ -731,6 +723,25 @@ where
         }
         Ok(())
     }
+}
+
+/// The peers that can serve the window from `checkpoint` on, the highest Status head first.
+///
+/// A Status can be minutes old, and the head of cl-chain moves each slot. So a peer whose Status head is
+/// below that head stays: the block answer shows whether it has the blocks up to there. Only a peer whose
+/// Status head is before the window is left out. A head of 0 is in a window that starts at 0: each Status
+/// from the time of the genesis has it.
+fn column_peers(view: PeerView, checkpoint: Slot) -> Vec<PeerId> {
+    // Slot 0 is the genesis block. Nobody serves it.
+    let first = checkpoint.max(1);
+    let mut peers: Vec<_> = view
+        .into_peers()
+        .into_iter()
+        .filter(|(_, s)| s.earliest_available_slot <= first && s.head_slot >= checkpoint)
+        .collect();
+    // The sort is stable, so equal heads stay in the order of the peer ids.
+    peers.sort_by_key(|(_, status)| Reverse(status.head_slot));
+    peers.into_iter().map(|(peer, _)| peer).collect()
 }
 
 fn progress_path(anchor_dir: &Path) -> Option<PathBuf> {
@@ -1077,6 +1088,9 @@ fn judge(answer: &pb::ImportBatchResponseBody, sent: usize) -> Result<(), Refuse
         }
     }
 }
+
+#[cfg(test)]
+mod column_tests;
 
 #[cfg(test)]
 mod tests {
