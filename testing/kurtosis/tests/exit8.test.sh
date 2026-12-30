@@ -192,5 +192,9 @@ else
   bad "the cases file lists the three exit-8 tests"
 fi
 
+# shellcheck source=testing/kurtosis/tests/service-user-cases.sh
+source "$here/service-user-cases.sh"
+service_user_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

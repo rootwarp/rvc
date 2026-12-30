@@ -90,5 +90,9 @@ if grep -Fq -- '--eval-only' <<<"$text"; then ok "the script can evaluate a fini
 source "$here/el-boot-cases.sh"
 el_boot_cases "$script"
 
+# shellcheck source=testing/kurtosis/tests/service-user-cases.sh
+source "$here/service-user-cases.sh"
+service_user_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

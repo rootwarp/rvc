@@ -104,5 +104,10 @@ if printf '0 3\n48 3\n' | python3 -I "$root/testing/kurtosis/lib/exit9.py" stall
 else
   bad "an unchanged finalized epoch for 48 s is the stall baseline"
 fi
+
+# shellcheck source=testing/kurtosis/tests/service-user-cases.sh
+source "$here/service-user-cases.sh"
+service_user_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

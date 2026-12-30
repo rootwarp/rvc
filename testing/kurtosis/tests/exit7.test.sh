@@ -100,5 +100,9 @@ else
   bad "the plan lists the six exit-7 scenarios" "$plan"
 fi
 
+# shellcheck source=testing/kurtosis/tests/service-user-cases.sh
+source "$here/service-user-cases.sh"
+service_user_cases "$script"
+
 echo "$passed passed, $failed failed"
 [[ $failed -eq 0 ]]

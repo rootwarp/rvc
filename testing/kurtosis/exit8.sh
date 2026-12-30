@@ -186,7 +186,7 @@ ensure_users() {
   local user
   for user in verify engine chain store discv5 p2p sync api; do
     if ! id "ethswarm-$user" >/dev/null 2>&1; then
-      useradd --no-create-home --user-group --shell /usr/sbin/nologin "ethswarm-$user"
+      useradd --system --no-create-home --user-group --shell /usr/sbin/nologin "ethswarm-$user"
     fi
   done
   usermod -aG ethswarm-chain-store ethswarm-chain || true
