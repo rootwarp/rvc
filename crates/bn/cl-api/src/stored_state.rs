@@ -748,14 +748,15 @@ async fn a_stalled_chunk_reader_does_not_finish_json() {
     let _ = served.done.await;
 }
 
-/// `t0` for the deadline arm and the read's two checks. Every later sample is 3 s on,
-/// past [`cl_store::server::DEFAULT_TIMEOUT`] and inside the stream bound.
+/// `t0` for the deadline arm, the read's two checks and the three of the decode (before the
+/// inflate, after the decode, after the hash). Every later sample is 3 s on, past
+/// [`cl_store::server::DEFAULT_TIMEOUT`] and inside the stream bound.
 fn jump_clock() -> cl_store::reader::Clock {
     let t0 = Instant::now();
     let calls = Arc::new(AtomicU64::new(0));
     Arc::new(move || {
         let n = calls.fetch_add(1, Ordering::SeqCst);
-        if n < 3 {
+        if n < 6 {
             t0
         } else {
             t0 + Duration::from_secs(3)

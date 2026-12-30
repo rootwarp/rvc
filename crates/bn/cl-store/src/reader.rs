@@ -17,7 +17,8 @@
 //!
 //! Every transaction runs under its call's [`Deadline`], checked when it opens, every 64 blocks
 //! it walks and once more before its data is returned, with the transaction open, so a slow read
-//! cannot pin MVCC pages past it. [`ParentWalk`] (`GetBlocksByHead`) is stamped once, by its
+//! cannot pin MVCC pages past it. A state row is only copied in its transaction: `crate::state`
+//! decodes it with none open. [`ParentWalk`] (`GetBlocksByHead`) is stamped once, by its
 //! first transaction, then reads each further block in a short transaction of its own: the
 //! walk's deadline bounds when a step may start, and each step's transaction is checked against
 //! its step timeout from the step's start ([`ParentWalk::with_step_timeout`]), the first step's

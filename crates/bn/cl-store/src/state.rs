@@ -7,6 +7,15 @@
 //! [`ReadError::NotFound`]. This module does not build a state the table does not hold.
 //! `justified` is the head snapshot's `current_justified_checkpoint`; with no head snapshot it
 //! is not found either.
+//!
+//! A read transaction ends once the compressed row, the stamp and the finality proof are copied out.
+//! The inflate, the decode, the hash and the JSON run with none open, so a slow one pins no MVCC
+//! page. They look at the call's [`Deadline`] between the steps and every [`DEADLINE_ROWS`]
+//! validators, so a call past it frees its place in the server's pool. Two lookups read again after
+//! a decode, under the stamp of the first read: `justified`, for the block that the head state
+//! names, and a state root, for the proof at the slot that only the state has.
+
+use std::collections::{HashMap, HashSet};
 
 use consensus_types::forked::BeaconState;
 use consensus_types::gloas::{Checkpoint, Fork, Validator};
@@ -15,7 +24,7 @@ use store_schema::keys::Root;
 use store_schema::stamp::Stamp;
 use tree_hash::TreeHash;
 
-use crate::reader::{Deadline, ReadError, Reader, Snapshot};
+use crate::reader::{Deadline, ReadError, Reader, Snapshot, Stamped};
 use crate::stamp::MAX_JSON_BYTES;
 
 /// A beacon-API row is at most this many JSON bytes. The same ceiling cl-api budgets.
@@ -27,6 +36,10 @@ const MAX_STATE_SSZ: usize = 1 << 30;
 const MAX_SNAPPY_RATIO: usize = 22;
 /// `SignedBeaconBlock` SSZ: message offset 100, then slot, proposer, parent, state root.
 const STATE_ROOT_AT: usize = 148;
+/// How many validators a scan or a render takes between two looks at the deadline.
+const DEADLINE_ROWS: usize = 4_096;
+/// The end of a validator list.
+const LIST_END: &[u8] = b"]}";
 
 /// Which stored state a `GetState` asks for.
 #[derive(Clone, Copy)]
@@ -81,11 +94,24 @@ pub(crate) struct StateBody {
     pub finalized: bool,
 }
 
+/// One stored row, copied out of its read transaction.
 struct Loaded {
+    key: RowKey,
+    compressed: Vec<u8>,
+}
+
+/// What a row was found by, for the checks once its state is decoded.
+struct RowKey {
     epoch: u64,
     root: Root,
-    block_slot: Option<u64>,
-    compressed: Vec<u8>,
+    /// The block that names the row. `None` for a lookup by state root.
+    block: Option<NamedBy>,
+}
+
+struct NamedBy {
+    slot: u64,
+    /// [`proven`] at `slot`.
+    finalized: bool,
 }
 
 /// The sub-resource `ask` names, from the stamped snapshot.
@@ -93,14 +119,25 @@ struct Loaded {
 /// # Errors
 ///
 /// [`ReadError::NotFound`] when the snapshot is not stored, [`ReadError::Overloaded`] when the
-/// validator JSON would pass 16 MiB, and [`ReadError::Internal`] when a stored row is corrupt.
+/// validator JSON would pass 16 MiB, [`ReadError::DeadlineExceeded`] once `deadline` has passed, and
+/// [`ReadError::Internal`] when a stored row is corrupt.
 pub(crate) fn read(
     reader: &Reader,
     ask: &Ask,
     deadline: &Deadline,
-) -> Result<crate::reader::Stamped<StateBody>, ReadError> {
+) -> Result<Stamped<StateBody>, ReadError> {
     let spe = preset_len(ask.spe)?;
-    reader.read(deadline, |snap, stamp| load(snap, stamp, ask, spe))
+    let Stamped { stamp, value: row } = fetch(reader, ask, spe, deadline)?;
+    let Loaded { key, compressed } = row;
+    let raw = inflate(&compressed, deadline)?;
+    drop(compressed);
+    let (json, slot) = render(raw, key.root, ask, deadline)?;
+    let finalized = key.check(reader, &stamp, slot, spe, deadline)?;
+    deadline.check()?;
+    Ok(Stamped {
+        stamp,
+        value: StateBody { json, finalized },
+    })
 }
 
 /// The stored SSZ of `ask`, from one stamped read. The row is inflated and checked, then the
@@ -108,15 +145,33 @@ pub(crate) fn read(
 ///
 /// # Errors
 ///
-/// [`ReadError::NotFound`] when the snapshot is not stored, and [`ReadError::Internal`] when a
-/// stored row is corrupt or larger than [`MAX_STATE_SSZ`].
+/// [`ReadError::NotFound`] when the snapshot is not stored, [`ReadError::DeadlineExceeded`] once
+/// `deadline` has passed, and [`ReadError::Internal`] when a stored row is corrupt or larger than
+/// [`MAX_STATE_SSZ`].
 pub(crate) fn read_ssz(
     reader: &Reader,
     ask: &Ask,
     deadline: &Deadline,
-) -> Result<crate::reader::Stamped<SszBody>, ReadError> {
+) -> Result<Stamped<SszBody>, ReadError> {
     let spe = preset_len(ask.spe)?;
-    reader.read(deadline, |snap, stamp| load_ssz(snap, stamp, ask, spe))
+    let Stamped { stamp, value: row } = fetch(reader, ask, spe, deadline)?;
+    let Loaded { key, compressed } = row;
+    let ssz = inflate(&compressed, deadline)?;
+    drop(compressed);
+    if ssz.len() > MAX_STATE_SSZ {
+        return Err(ReadError::Internal);
+    }
+    let slot = check_raw(&ssz, key.root, spe, &ask.schedule, deadline)?;
+    let finalized = key.check(reader, &stamp, slot, spe, deadline)?;
+    Ok(Stamped {
+        stamp,
+        value: SszBody {
+            ssz,
+            slot,
+            root: key.root,
+            finalized,
+        },
+    })
 }
 
 /// Inflated SSZ of one stored snapshot.
@@ -127,39 +182,16 @@ pub(crate) struct SszBody {
     pub finalized: bool,
 }
 
-fn load_ssz(snap: &Snapshot<'_>, stamp: &Stamp, ask: &Ask, spe: u64) -> Result<SszBody, ReadError> {
-    let Loaded {
-        epoch,
-        root,
-        block_slot,
-        compressed,
-    } = locate(snap, stamp, ask, spe)?;
-    let raw = inflate(&compressed)?;
-    drop(compressed);
-    if raw.len() > MAX_STATE_SSZ {
-        return Err(ReadError::Internal);
-    }
-    let slot = check_raw(&raw, root, spe, &ask.schedule)?;
-    if block_slot.is_some_and(|block_slot| block_slot != slot) || slot / spe != epoch {
-        return Err(ReadError::Internal);
-    }
-    Ok(SszBody {
-        ssz: raw,
-        slot,
-        root,
-        finalized: proven(snap, stamp, slot, root)?,
-    })
-}
-
 fn check_raw(
     raw: &[u8],
     expect: Root,
     spe: u64,
     schedule: &ForkSchedule,
+    deadline: &Deadline,
 ) -> Result<u64, ReadError> {
     match spe {
-        8 => check_preset::<Minimal>(raw, expect, schedule),
-        _ => check_preset::<Mainnet>(raw, expect, schedule),
+        8 => check_preset::<Minimal>(raw, expect, schedule, deadline),
+        _ => check_preset::<Mainnet>(raw, expect, schedule, deadline),
     }
 }
 
@@ -167,16 +199,11 @@ fn check_preset<E: EthSpec>(
     raw: &[u8],
     expect: Root,
     schedule: &ForkSchedule,
+    deadline: &Deadline,
 ) -> Result<u64, ReadError> {
-    let mut state =
+    let state =
         BeaconState::<E>::from_ssz_bytes_by_slot(raw, schedule).map_err(|_| ReadError::Internal)?;
-    if let BeaconState::Gloas(state) = &mut state {
-        state.apply_updates().map_err(|_| ReadError::Internal)?;
-    }
-    if state.tree_hash_root().0 != expect {
-        return Err(ReadError::Internal);
-    }
-    Ok(state.slot())
+    Ok(verified(state, expect, deadline)?.slot())
 }
 
 fn preset_len(spe: u64) -> Result<u64, ReadError> {
@@ -187,56 +214,60 @@ fn preset_len(spe: u64) -> Result<u64, ReadError> {
     }
 }
 
-fn load(snap: &Snapshot<'_>, stamp: &Stamp, ask: &Ask, spe: u64) -> Result<StateBody, ReadError> {
-    let Loaded {
-        epoch,
-        root,
-        block_slot,
-        compressed,
-    } = locate(snap, stamp, ask, spe)?;
-    let raw = inflate(&compressed)?;
-    drop(compressed);
-    let (json, slot) = render(raw, root, ask)?;
-    if block_slot.is_some_and(|block_slot| block_slot != slot) || slot / spe != epoch {
-        return Err(ReadError::Internal);
-    }
-    Ok(StateBody {
-        json,
-        finalized: proven(snap, stamp, slot, root)?,
-    })
-}
-
-fn locate(snap: &Snapshot<'_>, stamp: &Stamp, ask: &Ask, spe: u64) -> Result<Loaded, ReadError> {
+/// The row `ask` names, with the stamp of the transaction that it was found in. No transaction is
+/// open once this returns.
+fn fetch(
+    reader: &Reader,
+    ask: &Ask,
+    spe: u64,
+    deadline: &Deadline,
+) -> Result<Stamped<Loaded>, ReadError> {
+    let at_slot = |slot| {
+        reader.read(deadline, |snap, stamp| {
+            let block = snap.canonical_at(stamp, slot)?.ok_or(ReadError::NotFound)?;
+            row_of_block(snap, stamp, block, spe)
+        })
+    };
     match ask.id {
-        StateRef::StateRoot(root) => {
-            let epoch = snap.find_state_epoch(&root)?.ok_or(ReadError::NotFound)?;
-            let compressed = snap.state_bytes(epoch, &root)?.ok_or(ReadError::Internal)?;
-            Ok(Loaded {
-                epoch,
-                root,
-                block_slot: None,
-                compressed,
-            })
+        StateRef::StateRoot(root) => reader.read(deadline, |snap, _| row_of_state(snap, root)),
+        StateRef::Justified => justified(reader, ask, spe, deadline),
+        StateRef::Head => reader.read(deadline, |snap, stamp| {
+            row_of_block(snap, stamp, stamp.head_root, spe)
+        }),
+        StateRef::Finalized => reader.read(deadline, |snap, stamp| {
+            row_of_block(snap, stamp, stamp.finalized_root, spe)
+        }),
+        StateRef::Genesis => at_slot(0),
+        StateRef::Slot(slot) => at_slot(slot),
+        StateRef::BlockRoot(root) => {
+            reader.read(deadline, |snap, stamp| row_of_block(snap, stamp, root, spe))
         }
-        StateRef::Justified => justified(snap, stamp, ask),
-        StateRef::Head => hit_of_block(snap, stamp.head_root, spe),
-        StateRef::Finalized => hit_of_block(snap, stamp.finalized_root, spe),
-        StateRef::Genesis => hit_of_block(
-            snap,
-            snap.canonical_at(stamp, 0)?.ok_or(ReadError::NotFound)?,
-            spe,
-        ),
-        StateRef::Slot(slot) => hit_of_block(
-            snap,
-            snap.canonical_at(stamp, slot)?.ok_or(ReadError::NotFound)?,
-            spe,
-        ),
-        StateRef::BlockRoot(root) => hit_of_block(snap, root, spe),
     }
 }
 
-/// The head snapshot's justified checkpoint is a block root. No head row means the checkpoint
-/// is not in the store, so justified is not found rather than guessed from another snapshot.
+impl RowKey {
+    /// Whether the decoded state, whose slot is `slot`, is proven finalized. A row whose state is not
+    /// at the slot of its block, or not in the epoch of its key, is an error.
+    fn check(
+        &self,
+        reader: &Reader,
+        stamp: &Stamp,
+        slot: u64,
+        spe: u64,
+        deadline: &Deadline,
+    ) -> Result<bool, ReadError> {
+        if slot / spe != self.epoch {
+            return Err(ReadError::Internal);
+        }
+        match &self.block {
+            Some(block) if block.slot == slot => Ok(block.finalized),
+            Some(_) => Err(ReadError::Internal),
+            // What the index holds at or below the finalized slot of `stamp` is final.
+            None => reader.view(deadline, |snap| proven(snap, stamp, slot, self.root)),
+        }
+    }
+}
+
 /// Both forks expose the fields a beacon sub-resource reads.
 macro_rules! on_state {
     ($state:expr, |$s:ident| $body:expr) => {
@@ -247,13 +278,24 @@ macro_rules! on_state {
     };
 }
 
-fn justified(snap: &Snapshot<'_>, stamp: &Stamp, ask: &Ask) -> Result<Loaded, ReadError> {
-    let head = hit_of_block(snap, stamp.head_root, ask.spe)?;
-    let raw = inflate(&head.compressed)?;
-    let expect = head.root;
+/// The head snapshot's justified checkpoint is a block root. No head row means the checkpoint
+/// is not in the store, so justified is not found rather than guessed from another snapshot. The
+/// head row has a transaction of its own, whose stamp is the one that the result has.
+fn justified(
+    reader: &Reader,
+    ask: &Ask,
+    spe: u64,
+    deadline: &Deadline,
+) -> Result<Stamped<Loaded>, ReadError> {
+    let Stamped { stamp, value: head } = reader.read(deadline, |snap, stamp| {
+        row_of_block(snap, stamp, stamp.head_root, spe)
+    })?;
+    let raw = inflate(&head.compressed, deadline)?;
+    let expect = head.key.root;
     drop(head);
-    let block = justified_block(ask.spe, raw, expect, &ask.schedule)?;
-    hit_of_block(snap, block, ask.spe)
+    let block = justified_block(spe, raw, expect, &ask.schedule, deadline)?;
+    let value = reader.view(deadline, |snap| row_of_block(snap, &stamp, block, spe))?;
+    Ok(Stamped { stamp, value })
 }
 
 fn justified_block(
@@ -261,21 +303,40 @@ fn justified_block(
     raw: Vec<u8>,
     expect: Root,
     schedule: &ForkSchedule,
+    deadline: &Deadline,
 ) -> Result<Root, ReadError> {
     let root = match spe {
         8 => {
-            let state = open_state::<Minimal>(raw, expect, schedule)?;
+            let state = open_state::<Minimal>(raw, expect, schedule, deadline)?;
             on_state!(&state, |s| s.current_justified_checkpoint.root.0)
         }
         _ => {
-            let state = open_state::<Mainnet>(raw, expect, schedule)?;
+            let state = open_state::<Mainnet>(raw, expect, schedule, deadline)?;
             on_state!(&state, |s| s.current_justified_checkpoint.root.0)
         }
     };
     Ok(root)
 }
 
-fn hit_of_block(snap: &Snapshot<'_>, block_root: Root, spe: u64) -> Result<Loaded, ReadError> {
+fn row_of_state(snap: &Snapshot<'_>, root: Root) -> Result<Loaded, ReadError> {
+    let epoch = snap.find_state_epoch(&root)?.ok_or(ReadError::NotFound)?;
+    let compressed = snap.state_bytes(epoch, &root)?.ok_or(ReadError::Internal)?;
+    Ok(Loaded {
+        key: RowKey {
+            epoch,
+            root,
+            block: None,
+        },
+        compressed,
+    })
+}
+
+fn row_of_block(
+    snap: &Snapshot<'_>,
+    stamp: &Stamp,
+    block_root: Root,
+    spe: u64,
+) -> Result<Loaded, ReadError> {
     let Some(block) = snap.stored(&block_root)? else {
         return Err(ReadError::NotFound);
     };
@@ -285,9 +346,14 @@ fn hit_of_block(snap: &Snapshot<'_>, block_root: Root, spe: u64) -> Result<Loade
         return Err(ReadError::NotFound);
     };
     Ok(Loaded {
-        epoch,
-        root,
-        block_slot: Some(block.slot),
+        key: RowKey {
+            epoch,
+            root,
+            block: Some(NamedBy {
+                slot: block.slot,
+                finalized: proven(snap, stamp, block.slot, root)?,
+            }),
+        },
         compressed,
     })
 }
@@ -314,7 +380,8 @@ fn inflated_len(compressed: &[u8]) -> Result<usize, ReadError> {
     Ok(len)
 }
 
-fn inflate(compressed: &[u8]) -> Result<Vec<u8>, ReadError> {
+fn inflate(compressed: &[u8], deadline: &Deadline) -> Result<Vec<u8>, ReadError> {
+    deadline.check()?;
     let mut ssz = zeroed(inflated_len(compressed)?)?;
     let len = snap::raw::Decoder::new()
         .decompress(compressed, &mut ssz)
@@ -336,10 +403,15 @@ fn zeroed(len: usize) -> Result<Vec<u8>, ReadError> {
     Ok(bytes)
 }
 
-fn render(raw: Vec<u8>, root: Root, ask: &Ask) -> Result<(Vec<u8>, u64), ReadError> {
+fn render(
+    raw: Vec<u8>,
+    root: Root,
+    ask: &Ask,
+    deadline: &Deadline,
+) -> Result<(Vec<u8>, u64), ReadError> {
     match ask.spe {
-        8 => render_preset::<Minimal>(raw, root, ask),
-        _ => render_preset::<Mainnet>(raw, root, ask),
+        8 => render_preset::<Minimal>(raw, root, ask, deadline),
+        _ => render_preset::<Mainnet>(raw, root, ask, deadline),
     }
 }
 
@@ -347,8 +419,9 @@ fn render_preset<E: EthSpec>(
     raw: Vec<u8>,
     root: Root,
     ask: &Ask,
+    deadline: &Deadline,
 ) -> Result<(Vec<u8>, u64), ReadError> {
-    let state = open_state::<E>(raw, root, &ask.schedule)?;
+    let state = open_state::<E>(raw, root, &ask.schedule, deadline)?;
     let slot = state.slot();
     let json = on_state!(&state, |s| {
         match ask.view {
@@ -360,12 +433,12 @@ fn render_preset<E: EthSpec>(
                 &s.finalized_checkpoint,
             )),
             View::Validators => validators_json(
-                s.slot,
-                E::slots_per_epoch(),
-                s.validators.len(),
+                s.slot / E::slots_per_epoch(),
+                s.validators.iter(),
                 |index| s.validators.get(index),
                 |index| s.balances.get(index).copied(),
                 &ask.filter,
+                deadline,
             ),
         }
     })?;
@@ -378,16 +451,28 @@ fn open_state<E: EthSpec>(
     raw: Vec<u8>,
     expect: Root,
     schedule: &ForkSchedule,
+    deadline: &Deadline,
 ) -> Result<BeaconState<E>, ReadError> {
-    let mut state = BeaconState::<E>::from_ssz_bytes_by_slot(&raw, schedule)
+    let state = BeaconState::<E>::from_ssz_bytes_by_slot(&raw, schedule)
         .map_err(|_| ReadError::Internal)?;
     drop(raw);
+    verified(state, expect, deadline)
+}
+
+/// `state`, once its hash is `expect`.
+fn verified<E: EthSpec>(
+    mut state: BeaconState<E>,
+    expect: Root,
+    deadline: &Deadline,
+) -> Result<BeaconState<E>, ReadError> {
+    deadline.check()?;
     if let BeaconState::Gloas(state) = &mut state {
         state.apply_updates().map_err(|_| ReadError::Internal)?;
     }
     if state.tree_hash_root().0 != expect {
         return Err(ReadError::Internal);
     }
+    deadline.check()?;
     Ok(state)
 }
 
@@ -439,39 +524,32 @@ fn checkpoint_json(checkpoint: &Checkpoint) -> String {
     )
 }
 
+/// `scan` is each validator in index order. It is taken once at most, and only for a filter with a
+/// pubkey.
 fn validators_json<'v>(
-    slot: u64,
-    slots_per_epoch: u64,
-    count: usize,
+    epoch: u64,
+    scan: impl ExactSizeIterator<Item = &'v Validator>,
     validator_at: impl Fn(usize) -> Option<&'v Validator>,
     balance_at: impl Fn(usize) -> Option<u64>,
     filter: &Filter,
+    deadline: &Deadline,
 ) -> Result<Vec<u8>, ReadError> {
+    let count = scan.len();
     // A status filter does not shrink the bound: a partial list is not a successful read.
     if filter.ids.is_empty() && unfiltered_exceeds(count) {
         return Err(ReadError::Overloaded);
     }
-    let epoch = slot / slots_per_epoch.max(1);
-    let mut out = Vec::from(&b"{\"data\":["[..]);
-    let mut emitted = false;
-    let mut seen = Vec::new();
     let indexes: Vec<usize> = if filter.ids.is_empty() {
         (0..count).collect()
     } else {
-        let mut found = Vec::new();
-        for id in &filter.ids {
-            let Some(index) = index_of(count, &validator_at, id)? else {
-                continue;
-            };
-            if seen.contains(&index) {
-                continue;
-            }
-            seen.push(index);
-            found.push(index);
-        }
-        found
+        indexes_of(&filter.ids, scan, deadline)?
     };
-    for index in indexes {
+    let mut out = Vec::from(&b"{\"data\":["[..]);
+    let mut emitted = false;
+    for (done, index) in indexes.into_iter().enumerate() {
+        if done.is_multiple_of(DEADLINE_ROWS) {
+            deadline.check()?;
+        }
         let validator = validator_at(index).ok_or(ReadError::Internal)?;
         let balance = balance_at(index).ok_or(ReadError::Internal)?;
         let status = status_of(validator, balance, epoch);
@@ -485,12 +563,53 @@ fn validators_json<'v>(
         }
         emitted = true;
         push_row(&mut out, index, balance, status, validator);
+        if out.len() + LIST_END.len() > MAX_JSON_BYTES {
+            return Err(ReadError::Overloaded);
+        }
     }
-    out.extend_from_slice(b"]}");
-    if out.len() > MAX_JSON_BYTES {
-        return Err(ReadError::Overloaded);
-    }
+    out.extend_from_slice(LIST_END);
     Ok(out)
+}
+
+/// The indexes that `ids` name, each once, in the order of `ids`. An id that names no validator is
+/// left out. All pubkeys are looked up in one pass over `scan`, which ends at the last one found.
+fn indexes_of<'v>(
+    ids: &[ValId],
+    scan: impl ExactSizeIterator<Item = &'v Validator>,
+    deadline: &Deadline,
+) -> Result<Vec<usize>, ReadError> {
+    let count = scan.len();
+    let mut by_pubkey: HashMap<&[u8; 48], Option<usize>> = ids
+        .iter()
+        .filter_map(|id| match id {
+            ValId::Pubkey(pubkey) => Some((pubkey, None)),
+            ValId::Index(_) => None,
+        })
+        .collect();
+    let mut missing = by_pubkey.len();
+    if missing > 0 {
+        for (index, validator) in scan.enumerate() {
+            if index.is_multiple_of(DEADLINE_ROWS) {
+                deadline.check()?;
+            }
+            if let Some(found @ None) = by_pubkey.get_mut(&validator.pubkey) {
+                *found = Some(index);
+                missing -= 1;
+                if missing == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    Ok(ids
+        .iter()
+        .filter_map(|id| match id {
+            ValId::Index(index) => usize::try_from(*index).ok().filter(|index| *index < count),
+            ValId::Pubkey(pubkey) => by_pubkey.get(pubkey).copied().flatten(),
+        })
+        .filter(|index| seen.insert(*index))
+        .collect())
 }
 
 fn unfiltered_exceeds(count: usize) -> bool {
@@ -565,12 +684,12 @@ impl OpenedValidators {
     }
 }
 
-/// The snapshot `ask` names, decoded once. The read transaction ends before the caller emits.
+/// The snapshot `ask` names, decoded once, with no read transaction open.
 ///
 /// # Errors
 ///
-/// [`ReadError::NotFound`] when the snapshot is not stored, and [`ReadError::Internal`] when a
-/// stored row is corrupt.
+/// [`ReadError::NotFound`] when the snapshot is not stored, [`ReadError::DeadlineExceeded`] once
+/// `deadline` has passed, and [`ReadError::Internal`] when a stored row is corrupt.
 pub(crate) fn open_validators(
     reader: &Reader,
     ask: &Ask,
@@ -588,7 +707,7 @@ pub(crate) fn open_validators(
     }
 }
 
-type LoadedValidators<E> = crate::reader::Stamped<(BeaconState<E>, Root, u64, bool)>;
+type LoadedValidators<E> = Stamped<(BeaconState<E>, Root, u64, bool)>;
 
 fn pack<E: EthSpec>(
     loaded: LoadedValidators<E>,
@@ -611,24 +730,17 @@ fn load_validators<E: EthSpec>(
     ask: &Ask,
     deadline: &Deadline,
 ) -> Result<LoadedValidators<E>, ReadError> {
-    reader.read(deadline, |snap, stamp| {
-        let Loaded {
-            epoch,
-            root,
-            block_slot,
-            compressed,
-        } = locate(snap, stamp, ask, E::slots_per_epoch())?;
-        let raw = inflate(&compressed)?;
-        drop(compressed);
-        let state = open_state::<E>(raw, root, &ask.schedule)?;
-        let slot = state.slot();
-        if block_slot.is_some_and(|block_slot| block_slot != slot)
-            || slot / E::slots_per_epoch() != epoch
-        {
-            return Err(ReadError::Internal);
-        }
-        let finalized = proven(snap, stamp, slot, root)?;
-        Ok((state, root, slot, finalized))
+    let spe = E::slots_per_epoch();
+    let Stamped { stamp, value: row } = fetch(reader, ask, spe, deadline)?;
+    let Loaded { key, compressed } = row;
+    let raw = inflate(&compressed, deadline)?;
+    drop(compressed);
+    let state = open_state::<E>(raw, key.root, &ask.schedule, deadline)?;
+    let slot = state.slot();
+    let finalized = key.check(reader, &stamp, slot, spe, deadline)?;
+    Ok(Stamped {
+        stamp,
+        value: (state, key.root, slot, finalized),
     })
 }
 
@@ -694,25 +806,6 @@ fn validator_chunk<E: EthSpec>(
         }
         Ok(out)
     })
-}
-
-fn index_of<'v>(
-    count: usize,
-    validator_at: &impl Fn(usize) -> Option<&'v Validator>,
-    id: &ValId,
-) -> Result<Option<usize>, ReadError> {
-    match id {
-        ValId::Index(index) => Ok(usize::try_from(*index).ok().filter(|index| *index < count)),
-        ValId::Pubkey(pubkey) => {
-            for index in 0..count {
-                let validator = validator_at(index).ok_or(ReadError::Internal)?;
-                if &validator.pubkey == pubkey {
-                    return Ok(Some(index));
-                }
-            }
-            Ok(None)
-        }
-    }
 }
 
 /// Beacon-API status, in the order lighthouse uses.
@@ -785,9 +878,14 @@ fn hex_bytes(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::fixture::Chain;
-    use crate::reader::BlockRef;
+    use crate::reader::{BlockRef, Clock};
     use crate::testkit::deadline;
 
     fn ask(id: StateRef, view: View) -> Ask {
@@ -807,7 +905,7 @@ mod tests {
     fn a_fulu_slot_state_is_served() {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), false);
-        let root = fetch(&chain, StateRef::Slot(8), View::Root).expect("fulu slot");
+        let root = fetch_view(&chain, StateRef::Slot(8), View::Root).expect("fulu slot");
         assert_eq!(json_root(&root), hex_bytes(&chain.epoch_state));
     }
 
@@ -817,7 +915,7 @@ mod tests {
         let chain = Chain::open(dir.path(), false);
         let root = chain.store_gloas_at_fulu_slot();
         assert_eq!(
-            fetch(&chain, StateRef::StateRoot(root), View::Root).unwrap_err(),
+            fetch_view(&chain, StateRef::StateRoot(root), View::Root).unwrap_err(),
             ReadError::Internal
         );
     }
@@ -844,10 +942,10 @@ mod tests {
             .compress_vec(&zeros)
             .expect("snappy");
         assert_eq!(inflated_len(&dense), Ok(zeros.len()));
-        assert_eq!(inflate(&dense), Ok(zeros));
+        assert_eq!(inflate(&dense, &deadline()), Ok(zeros));
     }
 
-    fn fetch(chain: &Chain, id: StateRef, view: View) -> Result<StateBody, ReadError> {
+    fn fetch_view(chain: &Chain, id: StateRef, view: View) -> Result<StateBody, ReadError> {
         Ok(read(&chain.reader(), &ask(id, view), &deadline())?.value)
     }
 
@@ -869,7 +967,7 @@ mod tests {
     fn stored_snapshot_is_served_and_a_missing_one_is_not_found() {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), false);
-        let root = fetch(&chain, StateRef::Slot(8), View::Root).expect("slot 8");
+        let root = fetch_view(&chain, StateRef::Slot(8), View::Root).expect("slot 8");
         assert!(root.finalized);
         assert_eq!(json_root(&root), hex_bytes(&chain.epoch_state));
         let stamped = read(
@@ -891,7 +989,7 @@ mod tests {
             hex_bytes(&chain.fork_current)
         );
         assert_eq!(fork["data"]["epoch"], chain.fork_epoch.to_string());
-        let finality = fetch(
+        let finality = fetch_view(
             &chain,
             StateRef::StateRoot(chain.epoch_state),
             View::Finality,
@@ -911,7 +1009,7 @@ mod tests {
             finality["data"]["finalized"]["root"],
             hex_bytes(&chain.finalized_checkpoint_root)
         );
-        let rows = fetch(
+        let rows = fetch_view(
             &chain,
             StateRef::BlockRoot(chain.epoch_block),
             View::Validators,
@@ -928,7 +1026,7 @@ mod tests {
             rows["data"][0]["validator"]["withdrawal_credentials"],
             hex_bytes(&chain.epoch_credentials)
         );
-        let genesis = fetch(&chain, StateRef::Genesis, View::Root).expect("genesis");
+        let genesis = fetch_view(&chain, StateRef::Genesis, View::Root).expect("genesis");
         assert!(genesis.finalized);
         assert_eq!(json_root(&genesis), hex_bytes(&chain.genesis_state));
         assert_ne!(chain.genesis_state, chain.epoch_state);
@@ -938,23 +1036,23 @@ mod tests {
             .expect("tail");
         assert_eq!(block.value.slot, chain.head_slot);
         assert_eq!(
-            fetch(&chain, StateRef::Head, View::Root).unwrap_err(),
+            fetch_view(&chain, StateRef::Head, View::Root).unwrap_err(),
             ReadError::NotFound
         );
         assert_eq!(
-            fetch(&chain, StateRef::Slot(chain.head_slot), View::Root).unwrap_err(),
+            fetch_view(&chain, StateRef::Slot(chain.head_slot), View::Root).unwrap_err(),
             ReadError::NotFound
         );
         assert_eq!(
-            fetch(&chain, StateRef::Slot(4), View::Root).unwrap_err(),
+            fetch_view(&chain, StateRef::Slot(4), View::Root).unwrap_err(),
             ReadError::NotFound
         );
         assert_eq!(
-            fetch(&chain, StateRef::StateRoot([0xee; 32]), View::Root).unwrap_err(),
+            fetch_view(&chain, StateRef::StateRoot([0xee; 32]), View::Root).unwrap_err(),
             ReadError::NotFound
         );
         assert_eq!(
-            fetch(&chain, StateRef::Justified, View::Root).unwrap_err(),
+            fetch_view(&chain, StateRef::Justified, View::Root).unwrap_err(),
             ReadError::NotFound
         );
         let mut wrong = ask(StateRef::StateRoot(chain.epoch_state), View::Root);
@@ -969,9 +1067,265 @@ mod tests {
     fn justified_follows_the_stored_head_snapshot() {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), true);
-        let justified = fetch(&chain, StateRef::Justified, View::Root).expect("justified");
+        let justified = fetch_view(&chain, StateRef::Justified, View::Root).expect("justified");
         assert_eq!(json_root(&justified), hex_bytes(&chain.genesis_state));
-        let head = fetch(&chain, StateRef::Head, View::Root).expect("head");
+        let head = fetch_view(&chain, StateRef::Head, View::Root).expect("head");
         assert_eq!(json_root(&head), hex_bytes(&chain.epoch_state));
+    }
+
+    /// `count` active validators. The pubkey of each one is its index.
+    fn registry(count: usize) -> Vec<Validator> {
+        (0..count)
+            .map(|index| Validator {
+                pubkey: pubkey(index),
+                withdrawal_credentials: [0xab; 32].into(),
+                effective_balance: 32_000_000_000,
+                slashed: false,
+                activation_eligibility_epoch: 0,
+                activation_epoch: 0,
+                exit_epoch: u64::MAX,
+                withdrawable_epoch: u64::MAX,
+            })
+            .collect()
+    }
+
+    fn pubkey(index: usize) -> [u8; 48] {
+        let mut key = [0; 48];
+        key[..8].copy_from_slice(&u64::try_from(index).expect("index").to_be_bytes());
+        key
+    }
+
+    /// The result of [`validators_json`] over a registry, and the work that it took.
+    struct Listed {
+        json: Result<Vec<u8>, ReadError>,
+        scanned: usize,
+        rendered: usize,
+    }
+
+    fn list(registry: &[Validator], ids: Vec<ValId>, deadline: &Deadline) -> Listed {
+        let (scanned, rendered) = (Cell::new(0), Cell::new(0));
+        let filter = Filter {
+            ids,
+            statuses: Vec::new(),
+        };
+        let json = validators_json(
+            1,
+            registry.iter().inspect(|_| scanned.set(scanned.get() + 1)),
+            |index| {
+                rendered.set(rendered.get() + 1);
+                registry.get(index)
+            },
+            |_| Some(32_000_000_000),
+            &filter,
+            deadline,
+        );
+        Listed {
+            json,
+            scanned: scanned.get(),
+            rendered: rendered.get(),
+        }
+    }
+
+    /// A deadline that passes after `looks` looks at it.
+    fn passes_after(looks: usize) -> Deadline {
+        let start = Instant::now();
+        // The first look is the one of `Deadline::after`.
+        let looked = AtomicUsize::new(0);
+        let clock: Clock = Arc::new(move || {
+            let past = looked.fetch_add(1, Ordering::SeqCst) > looks;
+            start + Duration::from_secs(if past { 3600 } else { 0 })
+        });
+        Deadline::after(clock, Duration::from_secs(1))
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_pubkey_scan() {
+        let registry = registry(3 * DEADLINE_ROWS);
+        let unknown = || vec![ValId::Pubkey([0xff; 48])];
+        let listed = list(&registry, unknown(), &passes_after(1));
+        assert_eq!(listed.json, Err(ReadError::DeadlineExceeded));
+        assert!(listed.scanned <= DEADLINE_ROWS + 1, "{}", listed.scanned);
+        assert_eq!(listed.rendered, 0);
+        let listed = list(&registry, unknown(), &deadline());
+        assert_eq!(listed.json, Ok(br#"{"data":[]}"#.to_vec()));
+        assert_eq!(listed.scanned, registry.len());
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_render() {
+        let registry = registry(3 * DEADLINE_ROWS);
+        let listed = list(&registry, Vec::new(), &passes_after(1));
+        assert_eq!(listed.json, Err(ReadError::DeadlineExceeded));
+        assert_eq!(listed.rendered, DEADLINE_ROWS);
+        let listed = list(&registry, Vec::new(), &deadline());
+        assert!(listed.json.is_ok());
+        assert_eq!(listed.rendered, registry.len());
+    }
+
+    #[test]
+    fn many_pubkeys_take_one_pass_and_each_validator_is_listed_once() {
+        let mut registry = registry(1_000);
+        // The first validator with a pubkey is the one that it names.
+        registry[900].pubkey = pubkey(700);
+        let mut ids = vec![
+            ValId::Index(5),
+            ValId::Pubkey(pubkey(700)),
+            ValId::Pubkey([0xff; 48]),
+            ValId::Pubkey(pubkey(5)),
+            ValId::Index(1_000),
+            ValId::Index(700),
+            ValId::Pubkey(pubkey(700)),
+        ];
+        ids.extend((0..500).rev().map(|index| ValId::Pubkey(pubkey(index))));
+        let listed = list(&registry, ids, &deadline());
+        let rows: serde_json::Value =
+            serde_json::from_slice(&listed.json.expect("rows")).expect("json");
+        let indexes: Vec<usize> = rows["data"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|row| row["index"].as_str().expect("index").parse().expect("u64"))
+            .collect();
+        // The order of the request, without the unknown ids and the repeats.
+        let expected: Vec<usize> = [5, 700]
+            .into_iter()
+            .chain((0..500).rev().filter(|index| *index != 5))
+            .collect();
+        assert_eq!(indexes, expected);
+        assert_eq!(listed.scanned, registry.len(), "one pass");
+        assert_eq!(listed.rendered, expected.len());
+
+        let first = list(&registry, vec![ValId::Pubkey(pubkey(9))], &deadline());
+        assert_eq!(first.scanned, 10, "the pass ends at the last one found");
+        let none = list(&registry, vec![ValId::Index(9)], &deadline());
+        assert_eq!(none.scanned, 0, "an index needs no pass");
+    }
+
+    #[test]
+    fn a_list_past_16_mib_ends_at_the_row_that_passes_it() {
+        let registry = registry(60_000);
+        let ids = |count: u64| (0..count).map(ValId::Index).collect::<Vec<_>>();
+        let listed = list(&registry, ids(60_000), &deadline());
+        assert_eq!(listed.json, Err(ReadError::Overloaded));
+        let past = listed.rendered;
+        assert!(past < registry.len(), "all {past} rows were rendered");
+        // One row less fits, and that list is at the bound to within one row.
+        let fits = u64::try_from(past - 1).expect("rows");
+        let json = list(&registry, ids(fits), &deadline()).json.expect("fits");
+        assert!(json.len() <= MAX_JSON_BYTES);
+        assert!(json.len() + ROW_JSON_CEILING > MAX_JSON_BYTES);
+    }
+
+    /// The read transactions that are open now on the env of `reader`, from MDBX's reader table.
+    #[allow(unsafe_code)]
+    fn open_reads(reader: &Reader) -> usize {
+        unsafe extern "C" fn count(
+            ctx: *mut std::ffi::c_void,
+            _num: std::ffi::c_int,
+            _slot: std::ffi::c_int,
+            _pid: mdbx_sys::mdbx_pid_t,
+            _thread: mdbx_sys::mdbx_tid_t,
+            txnid: u64,
+            _lag: u64,
+            _used: usize,
+            _retained: usize,
+        ) -> std::ffi::c_int {
+            if txnid != 0 {
+                // SAFETY: `ctx` is the `usize` that `open_reads` passes, alive for the whole call.
+                unsafe { *ctx.cast::<usize>() += 1 };
+            }
+            0
+        }
+        let mut open = 0usize;
+        // SAFETY: the env is open while `reader` lives, and `open` outlives the call.
+        let code = unsafe {
+            mdbx_sys::mdbx_reader_list(
+                reader.env().ptr().0,
+                Some(count),
+                std::ptr::from_mut(&mut open).cast(),
+            )
+        };
+        assert!(
+            matches!(code, mdbx_sys::MDBX_SUCCESS | mdbx_sys::MDBX_RESULT_TRUE),
+            "reader list: {code}"
+        );
+        open
+    }
+
+    /// What `read` found at each look at its deadline: `R` with a read transaction open, `-` with
+    /// none.
+    fn looks<T>(
+        chain: &Chain,
+        read: impl FnOnce(&Reader, &Deadline) -> Result<T, ReadError>,
+    ) -> String {
+        let reader = Arc::new(chain.reader());
+        let seen = Arc::new(Mutex::new(String::new()));
+        let clock: Clock = {
+            let (reader, seen) = (Arc::clone(&reader), Arc::clone(&seen));
+            Arc::new(move || {
+                let look = if open_reads(&reader) == 0 { '-' } else { 'R' };
+                seen.lock().expect("looks").push(look);
+                Instant::now()
+            })
+        };
+        let deadline = Deadline::after(clock, Duration::from_secs(600));
+        seen.lock().expect("looks").clear();
+        assert!(read(&reader, &deadline).is_ok());
+        let looks = seen.lock().expect("looks").clone();
+        looks
+    }
+
+    /// A read transaction looks at the deadline as it opens and before it ends (`RR`). The looks
+    /// before the inflate, after the decode, after the hash and in the render find none open.
+    #[test]
+    fn no_read_transaction_is_open_while_a_state_is_decoded_or_rendered() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = Chain::open(dir.path(), true);
+        let get = |id, view| looks(&chain, |reader, by| read(reader, &ask(id, view), by));
+        assert_eq!(get(StateRef::Slot(8), View::Root), "RR----");
+        assert_eq!(get(StateRef::Head, View::Validators), "RR-----");
+        // The justified block is in the head state, which has a transaction of its own.
+        assert_eq!(get(StateRef::Justified, View::Root), "RR---RR----");
+        // Only the state has the slot, so the proof is read after the decode.
+        let by_state = StateRef::StateRoot(chain.epoch_state);
+        assert_eq!(get(by_state, View::Root), "RR---RR-");
+        let slot = || ask(StateRef::Slot(8), View::Validators);
+        assert_eq!(
+            looks(&chain, |reader, by| read_ssz(reader, &slot(), by)),
+            "RR---"
+        );
+        assert_eq!(
+            looks(&chain, |reader, by| open_validators(reader, &slot(), by)),
+            "RR---"
+        );
+    }
+
+    #[test]
+    fn a_deadline_that_passes_after_the_read_ends_the_decode() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = Chain::open(dir.path(), true);
+        // The two looks of the read transaction, then each one of the decode and the render.
+        for passed in 2..7 {
+            let by = passes_after(passed);
+            let ask = ask(StateRef::Slot(8), View::Validators);
+            assert_eq!(
+                read(&chain.reader(), &ask, &by).unwrap_err(),
+                ReadError::DeadlineExceeded,
+                "after {passed} looks"
+            );
+        }
+        let ask = ask(StateRef::Slot(8), View::Validators);
+        assert!(read(&chain.reader(), &ask, &passes_after(7)).is_ok());
+    }
+
+    #[test]
+    fn a_state_root_is_proven_finalized_after_its_decode() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = Chain::open(dir.path(), true);
+        for root in [chain.genesis_state, chain.epoch_state] {
+            let body = fetch_view(&chain, StateRef::StateRoot(root), View::Root).expect("state");
+            assert!(body.finalized);
+            assert_eq!(json_root(&body), hex_bytes(&root));
+        }
     }
 }

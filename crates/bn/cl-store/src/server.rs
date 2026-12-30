@@ -64,7 +64,8 @@
 //!   epoch snapshot, decoded as the fork of that state's slot. A slot, a name or a root with
 //!   no row is `NOT_FOUND`. An empty path (full SSZ) is `UNIMPLEMENTED`: a beacon state does
 //!   not fit one unary envelope. `params_json` over 64 KiB is `INVALID_ARGUMENT`
-//!   (`ERROR_CODE_CONTRACT_VIOLATION`). At most [`MAX_STATE_READS`] of these reads run at
+//!   (`ERROR_CODE_CONTRACT_VIOLATION`), and so are more than [`MAX_FILTER_IDS`] ids in it. At most
+//!   [`MAX_STATE_READS`] of these reads run at
 //!   once; a call past them is `UNAVAILABLE`, unread. `GetValidators` is the unfiltered list:
 //!   one JSON chunk at a time. The open and the decode use the call deadline. Emitting uses
 //!   [`VALIDATOR_STREAM_TIMEOUT`], and a chunk the reader does not take within
@@ -73,7 +74,7 @@
 //!   before the first chunk fails the call. A failure after a chunk is an error body.
 //!   An empty list is one empty chunk, so the body still carries `ReadMeta`.
 //!   `GetStateSsz` streams the stored SSZ of one snapshot, a chunk of at most
-//!   `MAX_PAYLOAD_SIZE` at a time, from one read transaction. A chunk that the client does not take
+//!   `MAX_PAYLOAD_SIZE` at a time, all from one stored row. A chunk that the client does not take
 //!   within [`STATE_CHUNK_SEND_TIMEOUT`] ends it `DEADLINE_EXCEEDED`, and frees the state.
 //! - `GetEnvelopesByRange` and `GetEnvelopesByRoot` serve the payload envelopes of finalized blocks
 //!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
@@ -245,6 +246,11 @@ const _: () = assert!(MAX_CALLER_ENVELOPE_ANSWERS > MAX_ENVELOPE_READS);
 /// Two of those copies fit (468 MB). Three do not (702 MB). A call past the two is
 /// `UNAVAILABLE` before any read.
 pub const MAX_STATE_READS: usize = 2;
+
+/// The most validator ids in one `params_json`: the ID list of about 1000 that `store.proto` gives
+/// room for. 64 KiB holds 648 pubkeys at most, so this bounds a list of short indices. cl-api
+/// sends 64 at most.
+pub const MAX_FILTER_IDS: usize = 1_024;
 
 /// How long one unread `GetStateSsz` chunk may wait \[est\]: 30 s, the write timeout of cl-api
 /// (`DEFAULT_WRITE_TIMEOUT_MS`), which sends the 10 MiB chunks on at the pace of its HTTP client. The
@@ -950,6 +956,13 @@ fn state_filter(bytes: &[u8]) -> Result<crate::state::Filter, Status> {
         let list = raw
             .as_array()
             .ok_or_else(|| invalid("validator ids are strings"))?;
+        if list.len() > MAX_FILTER_IDS {
+            return Err(failed(
+                Code::InvalidArgument,
+                ErrorCode::ContractViolation,
+                "params_json has at most 1024 ids",
+            ));
+        }
         for item in list {
             let text = item
                 .as_str()
@@ -3114,6 +3127,46 @@ mod tests {
             .await
             .expect("a place serves the state");
         assert!(served.into_inner().json.windows(4).any(|b| b == b"root"));
+    }
+
+    /// A list of [`MAX_FILTER_IDS`] ids is served. One id more is refused before any read, although
+    /// its `params_json` is under 64 KiB.
+    #[tokio::test]
+    async fn a_filter_past_the_id_cap_is_a_contract_violation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = crate::fixture::Chain::open(dir.path(), true);
+        let link = crate::fixture::minimal_link();
+        let server = StoreServer::new(link, Arc::new(chain.reader()));
+        let request = |ids: usize| {
+            let params = serde_json::json!({ "ids": vec!["0"; ids] }).to_string();
+            assert!(params.len() < 65_536);
+            Request::new(pb::GetStateRequest {
+                id: Some(pb::BlockId {
+                    id: Some(Id::Slot(8)),
+                }),
+                path: "validators".into(),
+                params_json: params.into_bytes(),
+                ..Default::default()
+            })
+        };
+        // With no place for a read, only a refusal before the read is `INVALID_ARGUMENT`.
+        let refused = Rpc(server.clone().with_state_reads(0))
+            .get_state(request(MAX_FILTER_IDS + 1))
+            .await
+            .expect_err("past the cap");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(
+            ipc::error::error_from_status(&refused).code,
+            ErrorCode::ContractViolation as i32
+        );
+        assert_eq!(refused.message(), "params_json has at most 1024 ids");
+        let served = Rpc(server)
+            .get_state(request(MAX_FILTER_IDS))
+            .await
+            .expect("at the cap");
+        let rows: serde_json::Value =
+            serde_json::from_slice(&served.into_inner().json).expect("json");
+        assert_eq!(rows["data"].as_array().expect("list").len(), 1);
     }
 
     /// `message` with `wait` as its `grpc-timeout`, if any.
