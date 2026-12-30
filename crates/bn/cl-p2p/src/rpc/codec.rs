@@ -3047,8 +3047,8 @@ mod tests {
     }
 
     /// BUG-001: a chunk that waits for its token gives the requester nothing to read meanwhile.
-    /// With the burst spent, 500 one-blob sidecars before 165 of 21 blobs take 2.5 s at the
-    /// token rate, and a requester reading at the answer's pace from when each byte is offered
+    /// With the burst spent, 500 one-blob sidecars before 165 of 21 blobs take 2.5 s at one token
+    /// per 5 ms, and a requester reading at the answer's pace from when each byte is offered
     /// then needs 4.3 s more for the large ones. The answer is cut, at a whole block, to what it
     /// reads in the window given when each token is due: a shorter, valid answer, never a reset.
     #[tokio::test(start_paused = true)]
@@ -3076,7 +3076,10 @@ mod tests {
         .unwrap();
         let contexts = testkit::column_context_table();
         let metrics = RpcMetrics::register(&mut prometheus_client::registry::Registry::default());
-        let limiter = shared_limiter(RateLimits::default());
+        let limiter = shared_limiter(RateLimits {
+            data_columns_by_range: Quota::new(512, Duration::from_millis(5)),
+            ..RateLimits::default()
+        });
         let places = ColumnPlaces::new(1, 1, None);
         let peer = libp2p::PeerId::random();
         // The burst went on an earlier answer.
@@ -3867,7 +3870,7 @@ mod tests {
 
     /// SEC-001: a lookup that finds nothing still costs its peer one token per root it named
     /// (per identifier naming a column; one per range), so empty lookups drain the quota like any other answer: past the burst
-    /// (512) a peer naming 128 unknown roots a time waits 128 tokens (640 ms) per lookup. An
+    /// (2,048) a peer naming 128 unknown roots a time waits 128 tokens (80 ms) per lookup. An
     /// honest peer is never charged more than the same request answered in full, so a pattern
     /// within its quota never waits for its tokens: a syncing peer asking every 100 ms for 8
     /// roots of 8 columns each we do not hold, and every 200 ms for 32 empty slots of them.
@@ -3881,13 +3884,14 @@ mod tests {
         let flood = unknown_roots(128, &[0]);
         let start = Instant::now();
         let mut waited = Duration::ZERO;
-        for _ in 0..12 {
+        for _ in 0..48 {
             waited += serve_unknown(&limiter, &limits, flooding, &flood).await;
         }
-        // 12 × 128 lookups, 512 of them in the burst, the rest at one per 5 ms.
-        let period = limits.rate.data_columns_by_root.period;
-        assert!(waited >= period * (12 * 128 - 512 - 128), "{waited:?}");
-        assert!(start.elapsed() >= period * (12 * 128 - 512 - 128));
+        // 48 × 128 lookups, 2,048 of them in the burst, the rest at one per 625 µs. A
+        // timer fires up to 1 ms late, and the next lookup then waits that much less.
+        let paced = limits.rate.data_columns_by_root.period * (48 * 128 - 2_048 - 128);
+        assert!(waited + Duration::from_millis(48) >= paced, "{waited:?}");
+        assert!(start.elapsed() >= paced);
 
         let honest = libp2p::PeerId::random();
         let custody: Vec<u64> = (0..8).collect();

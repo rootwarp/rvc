@@ -193,9 +193,9 @@
 //!   whole (an empty answer: when its writer starts), past the chunks it holds and its lookup's
 //!   cost, which stays charged however little the lookup found: one token per identifier
 //!   naming a column (the store looks its root up), one per range (`lookup_cost`). At the
-//!   default quota (512 at once, then 200 a second) a peer naming 128 unknown roots a time
-//!   keeps 128 tokens (640 ms) per lookup, so past its burst its empty lookups run at no more
-//!   than 200 roots a second. The cost never exceeds the sidecars a request names (each such
+//!   default quota (2,048 at once, then 1,600 a second) a peer naming 128 unknown roots a time
+//!   keeps 128 tokens (80 ms) per lookup, so past its burst its empty lookups run at no more
+//!   than 1,600 roots a second. The cost never exceeds the sidecars a request names (each such
 //!   identifier names one at least), so no peer pays more for an empty answer than for the
 //!   same request answered in full, and a pattern its quota serves in time with full answers
 //!   is served in time with empty ones.
@@ -8693,7 +8693,17 @@ mod tests {
 
     /// A node that serves `servers`' columns, and a requester of `protocol` connected to it.
     async fn column_node_for(protocol: Protocol, servers: &Servers) -> (PeerId, RawSwarm) {
+        column_node_within(protocol, servers, RpcLimits::default()).await
+    }
+
+    /// [`column_node_for`], the node under `limits`.
+    async fn column_node_within(
+        protocol: Protocol,
+        servers: &Servers,
+        limits: RpcLimits,
+    ) -> (PeerId, RawSwarm) {
         let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        cfg.limits = limits;
         cfg.columns = Some(servers.source(true));
         let mut registry = prometheus_client::registry::Registry::default();
         let metrics = RpcMetrics::register(&mut registry);
@@ -8900,10 +8910,37 @@ mod tests {
         assert_eq!(got, Err(ResultCode::ServerError));
     }
 
+    /// #2085: a supernode asks by root for every column of one epoch of the minimal preset, 8 blocks
+    /// and 1,024 sidecars. Under the default limits it gets them all: Lighthouse counts a short
+    /// answer for finalized blocks against us, and leaves after two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_byroot_supernode_epoch() {
+        let servers = Servers::start(Plan {
+            cgc: 128,
+            ..Plan::default()
+        })
+        .await;
+        let slots: Vec<u64> = (FIRST..=FINALIZED)
+            .filter(|slot| !NO_BLOBS.contains(slot))
+            .take(8)
+            .collect();
+        let ids: Vec<([u8; 32], &[u64])> = slots
+            .iter()
+            .map(|&slot| (halves::root(slot), &servers.custody[..]))
+            .collect();
+        let want = halves::canonical(FIRST..slots[7] + 1, &servers.custody);
+        assert_eq!(want.len(), 1_024);
+        let (node, mut peer) = column_node_for(Protocol::DataColumnsByRootV1, &servers).await;
+        let got = sidecars_of(&mut peer, node, &by_root(&ids)).await.unwrap();
+        assert_eq!(got.len(), 1_024, "cut short");
+        assert!(got == want, "not the sidecars of the epoch");
+    }
+
     /// At a custody of all 128 columns, the largest request (128 slots, 16,384 sidecars) is
-    /// served under the shared caps: whole blocks only, 5 of them (640 sidecars, at most the
-    /// 756 of one answer), across the finalized boundary, at the pace of the peer's quota. One
-    /// slot more is `1: InvalidRequest`.
+    /// served under the shared caps, across the finalized boundary, at the pace of the peer's
+    /// quota: every block of the chain under the default limits, and whole blocks only, 5 of them
+    /// (640 sidecars), under a quota that gives an answer 756. One slot more is
+    /// `1: InvalidRequest`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn columns_byrange_full_custody() {
         let servers = Servers::start(Plan {
@@ -8913,14 +8950,20 @@ mod tests {
         .await;
         let (node, mut peer) = column_node(&servers).await;
         assert_eq!(servers.custody, (0..128).collect::<Vec<u64>>());
-        let limits = RpcLimits::default();
-        let share = limits.column_answer_sidecars(COLUMNS);
-        assert_eq!(share / 128, 5, "whole blocks in one answer");
-
         let got = ask_columns(&mut peer, node, (FIRST, 129), &servers.custody).await;
         assert_eq!(got, Err(ResultCode::InvalidRequest));
         assert_eq!(servers.chain_reads(), 0);
 
+        let got = ask_columns(&mut peer, node, (FIRST, 128), &servers.custody).await;
+        let want = halves::canonical(FIRST..halves::HEAD + 1, &servers.custody);
+        assert_eq!(want.len(), 19 * 128);
+        assert!(got == Ok(want), "not every block up to the head");
+
+        let mut limits = RpcLimits::default();
+        limits.rate.data_columns_by_range = Quota::new(512, Duration::from_millis(5));
+        let share = limits.column_answer_sidecars(COLUMNS);
+        assert_eq!((share, share / 128), (756, 5), "whole blocks in one answer");
+        let (node, mut peer) = column_node_within(COLUMNS, &servers, limits).await;
         let start = FINALIZED - 2;
         let asked = std::time::Instant::now();
         let got = ask_columns(&mut peer, node, (start, 128), &servers.custody).await;

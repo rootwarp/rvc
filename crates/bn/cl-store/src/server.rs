@@ -51,7 +51,7 @@
 //! - `GetDataColumnsByRange` is served when [`StoreServer::with_columns`] attached the column
 //!   env (`UNAVAILABLE` while that env is down, as for the store env): sidecars at or below that
 //!   env's finalized watermark, each body stamped with the chain env's head. One answer holds at
-//!   most 8 MiB and 756 sidecars, cut before a later block that would pass that budget (the
+//!   most 8 MiB and 5,024 sidecars, cut before a later block that would pass that budget (the
 //!   first block is read whole), and those frames are built before the first is sent. A start below the custody claim, or a finalized range with nothing
 //!   stored, is `UNAVAILABLE`. At most [`MAX_COLUMN_READS`] of these answers are open at once; a
 //!   call past them is `UNAVAILABLE`, unread. A client that does not read its answer loses it

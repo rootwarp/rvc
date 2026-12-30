@@ -182,7 +182,7 @@ unless `serve_envelopes = false` (see
   message per code; details stay in the log.
   - **Admission** (`rpc::limits::BookedChunks`): a request books its tokens when it arrives,
     as many sidecars as it names, at most its share of what the quota delivers in 5 s (half,
-    for the two streams a peer may open: `RpcLimits::column_answer_sidecars`, 756 by default)
+    for the two streams a peer may open: `RpcLimits::column_answer_sidecars`, 5,024 by default)
     and what the bucket can still deliver in that window, at least one whole block. Its lookup
     waits until its first token is due, so a peer over its quota costs no lookup; the answer
     goes out at the booked tokens, and those it does not use go back once it is known, moving
@@ -383,8 +383,8 @@ unless `serve_envelopes = false` (see
   peer and protocol, counted in response chunks \[est\]: Status 5 at once then one per 2 s,
   MetaData and Ping 2 then one per 2 s, BeaconBlocksByRange 128 then one per 20 ms,
   BeaconBlocksByHead and BeaconBlocksByRoot the same, each in its own bucket, each column
-  protocol 512 sidecars then one per
-  5 ms. A peer
+  protocol 2,048 sidecars then one per
+  625 µs. A peer
   over its quota gets no error chunk and its stream stays open: the stream's writer
   (`rpc::codec::InboundCodec`) charges each chunk when it is next to go and withholds it until
   its own token is free, then sends it whole (`phase0` L1269–1274). With at most 2 requests

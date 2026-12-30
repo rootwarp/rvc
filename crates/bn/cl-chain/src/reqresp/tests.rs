@@ -1120,6 +1120,41 @@ fn by_root_dedupes_skips_and_cuts() {
     );
 }
 
+/// #2085: a supernode asks for every column of one epoch at once. The default budget has room for
+/// the sidecars of 8 blocks (minimal) and of 32 (mainnet), by root and by range.
+#[test]
+fn a_supernode_epoch_is_within_the_default_budget() {
+    let (_dir, writer) = store();
+    let all: Vec<u64> = (0..128).collect();
+    let slots: Vec<u64> = (10..42).collect();
+    let mut link = BlockLink::Start;
+    for &slot in &slots {
+        let small: Vec<Column<'_>> = all
+            .iter()
+            .map(|&index| Column { index, ssz: b"x" })
+            .collect();
+        writer
+            .write_block_columns(slot, &root(slot), link, &small)
+            .unwrap();
+        link = BlockLink::Parent(root(slot));
+    }
+    let v = ServeView {
+        custody: all.clone(),
+        ..view(Some(10))
+    };
+    let snapshot = snap(&writer);
+    for blocks in [8, 32] {
+        let ids: Vec<_> = slots[..blocks]
+            .iter()
+            .map(|&slot| (root(slot), all.clone()))
+            .collect();
+        let served = columns_by_root(&snapshot, &ids, &v).unwrap();
+        assert_eq!(served.len(), blocks * 128, "{blocks} blocks by root");
+        let served = columns_by_range(&snapshot, 10, blocks as u64, &all, &v).unwrap();
+        assert_eq!(served.len(), blocks * 128, "{blocks} blocks by range");
+    }
+}
+
 #[test]
 fn range_bounds_are_invalid() {
     let (_dir, writer) = store();

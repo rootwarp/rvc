@@ -201,11 +201,11 @@ pub const MAX_REQUEST_BLOCKS_DENEB: usize = 128;
 /// `MAX_COLUMN_RESPONSE_BYTES`.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 << 20;
 
-/// The sidecars one answer holds at most by default: 756, cl-p2p's per-answer share of what
-/// its default column quota (512 at once, then one per 5 ms) delivers in its 5 s answer window,
+/// The sidecars one answer holds at most by default: 5,024, cl-p2p's per-answer share of what
+/// its default column quota (2,048 at once, then one per 625 µs) delivers in its 5 s answer window,
 /// split between the two streams a peer may hold open
 /// (`cl_p2p::rpc::limits::RpcLimits::column_answer_sidecars`).
-pub const DEFAULT_MAX_RESPONSE_SIDECARS: usize = 756;
+pub const DEFAULT_MAX_RESPONSE_SIDECARS: usize = 5_024;
 
 /// Column reads that run at once by default \[est\]: each holds at most one answer's budget, so at
 /// most 8 × 8 MiB of SSZ is read at once. cl-p2p holds at most as many answers

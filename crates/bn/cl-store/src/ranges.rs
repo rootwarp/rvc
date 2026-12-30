@@ -29,8 +29,8 @@ pub(crate) const MAX_COLUMN_SIDECARS: u64 = 16_384;
 /// answer. A later block that would pass it is cut whole.
 pub(crate) const COLUMN_ANSWER_BYTES: usize = 8 << 20;
 
-/// Sidecars one finalized column answer holds: 756, the same bound cl-chain uses for one answer.
-pub(crate) const COLUMN_ANSWER_SIDECARS: usize = 756;
+/// Sidecars one finalized column answer holds: 5,024, the same bound cl-chain uses for one answer.
+pub(crate) const COLUMN_ANSWER_SIDECARS: usize = 5_024;
 
 /// One finalized column sidecar, SSZ as stored.
 #[derive(Clone, Debug, PartialEq, Eq)]

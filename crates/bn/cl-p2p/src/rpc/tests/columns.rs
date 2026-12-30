@@ -417,7 +417,7 @@ async fn answers_are_cut_at_a_whole_block_by_count_and_bytes() {
         refused(&raw.outcome(id).await.unwrap()),
         ResultCode::ResourceUnavailable
     );
-    // The defaults: 8 MiB, and 756 sidecars, what cl-chain cuts at too; and no more answer
+    // The defaults: 8 MiB, and 5,024 sidecars, what cl-chain cuts at too; and no more answer
     // places than cl-chain runs reads, so a burst of lookups is never refused as overloaded.
     let limits = RpcLimits::default();
     assert_eq!(limits.max_column_response_bytes, 8 << 20);
@@ -429,6 +429,7 @@ async fn answers_are_cut_at_a_whole_block_by_count_and_bytes() {
             limits.column_answer_sidecars(protocol),
             cl_chain::reqresp::DEFAULT_MAX_RESPONSE_SIDECARS as u64
         );
+        assert_eq!(limits.column_answer_sidecars(protocol), 5_024);
     }
     assert_eq!(
         limits.max_column_response_bytes,
@@ -452,11 +453,14 @@ async fn answers_are_cut_at_a_whole_block_by_count_and_bytes() {
 
 /// BUG-002: two answers of the most sidecars at once, as a peer may have two streams open,
 /// both complete within the requester's deadlines, each cut at a whole block: each books what
-/// the bucket can still deliver in the window.
+/// the bucket can still deliver in the window. A quota of 512 at once, then one per 5 ms, gives
+/// an answer 756 sidecars.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_concurrent_maximum_answers_both_complete_in_time() {
     let stored = block_columns(9..409);
-    let ours = Node::spawn(with_columns(Scripted::new(ColumnReply::Sidecars(stored)))).await;
+    let mut cfg = with_columns(Scripted::new(ColumnReply::Sidecars(stored)));
+    cfg.limits.rate.data_columns_by_range = Quota::new(512, Duration::from_millis(5));
+    let ours = Node::spawn(cfg).await;
     let mut raw = requester(&ours).await;
     let start = Instant::now();
     let ids = [

@@ -573,6 +573,27 @@ fn column_answer_budget_matches_the_chain_serve_budget() {
     let budget = cl_chain::reqresp::ServeBudget::default();
     assert_eq!(super::COLUMN_ANSWER_BYTES, budget.max_bytes);
     assert_eq!(super::COLUMN_ANSWER_SIDECARS, budget.max_sidecars);
+    assert_eq!(
+        super::COLUMN_ANSWER_SIDECARS,
+        cl_chain::reqresp::DEFAULT_MAX_RESPONSE_SIDECARS
+    );
+    assert_eq!(super::COLUMN_ANSWER_SIDECARS, 5_024);
+}
+
+/// #2085: one mainnet epoch of a supernode, 32 blocks of 128 columns, is within the sidecar
+/// budget of one answer.
+#[test]
+fn a_supernode_epoch_is_not_cut_by_the_sidecar_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    let all: Vec<u64> = (0..128).collect();
+    writer.custody(&all).unwrap();
+    let roots: Vec<[u8; 32]> = (1..=32).map(|slot| [slot; 32]).collect();
+    for (slot, root) in (1..).zip(&roots) {
+        put_columns(&writer, slot, root, &all);
+    }
+    writer.finalize(32, &roots, 0).unwrap();
+    assert_eq!(column_ids(&writer, 1, 32, &all).unwrap().len(), 32 * 128);
 }
 
 /// A deadline that has already passed serves nothing, including a column that is stored.

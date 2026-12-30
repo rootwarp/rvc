@@ -1210,3 +1210,14 @@ Operator action: none.
   cl-chain answers again.
 - After 2 epochs, `cl-p2p` keeps 6 peers and serves only Status and Ping, now also for a killed cl-chain.
 - A cl-chain that has no chain yet refuses `GetStatus` too, so `cl-p2p` has no gossip topic until then.
+
+## cl-p2p, cl-chain, cl-store: a column answer holds up to 5,024 sidecars
+
+- The default quota of each data-column protocol is 2,048 sidecars at once, then 1,600 a second for each
+  peer. It was 512, then 200 a second. One answer holds at most 5,024 sidecars. It was 756.
+- Before, an answer to a peer that asked for all 128 columns ended after 5 blocks. Lighthouse
+  (`--supernode`) counts that as a fault and disconnected after two of them (#2085).
+- The limit of 8 MiB for one answer did not change. Blocks with many blobs reach it first, and the
+  answer then still ends at a whole block.
+
+Operator action: none.

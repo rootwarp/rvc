@@ -110,8 +110,8 @@ impl Quota {
 /// an answer's first token is due within 256 periods (5.1 s), inside the 9 s its lookup may start by
 /// ([`RpcLimits::validate`]). The column protocols count sidecars, and an answer holds no more
 /// than its quota delivers in [`COLUMN_ANSWER_WINDOW`] ([`RpcLimits::column_answer_sidecars`]:
-/// 512 + 5 s / 5 ms = 1,512 by default), so a paced answer is never cut by the requester's
-/// deadline. `Goodbye` has no quota: its one response chunk ends the connection.
+/// half of 2,048 + 5 s / 625 µs = 10,048 by default), so a paced answer is never cut by the
+/// requester's deadline. `Goodbye` has no quota: its one response chunk ends the connection.
 /// A Status read fresh reserves its token on arrival ([`super::inbound::STATUS_ANSWER_SLACK`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimits {
@@ -123,7 +123,8 @@ pub struct RateLimits {
     pub ping: Quota,
     /// `BeaconBlocksByRange`, in blocks: 128 at once, then one per 20 ms (50 a second).
     pub blocks_by_range: Quota,
-    /// `DataColumnSidecarsByRange`, in sidecars: 512 at once, then one per 5 ms (200 a second).
+    /// `DataColumnSidecarsByRange`, in sidecars: 2,048 at once, then one per 625 µs
+    /// (1,600 a second, about Lighthouse's 16,384 in 10 s).
     pub data_columns_by_range: Quota,
     /// `DataColumnSidecarsByRoot`, in sidecars: as by range.
     pub data_columns_by_root: Quota,
@@ -145,8 +146,8 @@ impl Default for RateLimits {
             metadata: Quota::new(2, Duration::from_secs(2)),
             ping: Quota::new(2, Duration::from_secs(2)),
             blocks_by_range: Quota::new(128, Duration::from_millis(20)),
-            data_columns_by_range: Quota::new(512, Duration::from_millis(5)),
-            data_columns_by_root: Quota::new(512, Duration::from_millis(5)),
+            data_columns_by_range: Quota::new(2_048, Duration::from_micros(625)),
+            data_columns_by_root: Quota::new(2_048, Duration::from_micros(625)),
             blocks_by_head: Quota::new(128, Duration::from_millis(20)),
             blocks_by_root: Quota::new(128, Duration::from_millis(20)),
             envelopes_by_range: Quota::new(128, Duration::from_millis(20)),
@@ -1938,11 +1939,11 @@ mod tests {
         let limits = RpcLimits::default();
         assert_eq!(
             limits.column_answer_sidecars(Protocol::DataColumnsByRangeV1),
-            756
+            5_024
         );
         assert_eq!(
             limits.column_answer_sidecars(Protocol::DataColumnsByRootV1),
-            756
+            5_024
         );
         assert_eq!(
             limits.column_answer_sidecars(Protocol::GoodbyeV1),
@@ -2038,6 +2039,35 @@ mod tests {
         }
     }
 
+    /// #2085: a supernode syncs one epoch per request, 32 blocks of 128 columns on mainnet. The
+    /// default quotas are as fast as Lighthouse's (16,384 sidecars in 10 s) and give an answer the
+    /// share cl-chain cuts at, which has room for that many sidecars.
+    #[test]
+    fn the_default_column_quotas_have_room_for_a_supernode_epoch() {
+        let limits = RpcLimits::default();
+        let quota = Quota::new(2_048, Duration::from_micros(625));
+        for protocol in [
+            Protocol::DataColumnsByRangeV1,
+            Protocol::DataColumnsByRootV1,
+        ] {
+            assert_eq!(limits.rate.quota(protocol), Some(quota), "{protocol}");
+            let share = limits.column_answer_sidecars(protocol);
+            assert_eq!(share, 5_024, "{protocol}");
+            assert_eq!(
+                share,
+                cl_chain::reqresp::DEFAULT_MAX_RESPONSE_SIDECARS as u64
+            );
+            assert!(share >= 32 * NUMBER_OF_COLUMNS);
+        }
+        let in_ten_seconds = u64::from(quota.burst) + 10_000_000 / 625;
+        assert!(in_ten_seconds >= MAX_REQUEST_DATA_COLUMN_SIDECARS);
+        assert_eq!(validate(&limits), Ok(()));
+        assert_eq!(
+            limits.validate::<consensus_types::Mainnet>(&network()),
+            Ok(())
+        );
+    }
+
     /// How long `bytes` take at the default answer's pace (8 MiB in 5 s).
     fn at_the_pace(bytes: usize) -> Duration {
         let nanos =
@@ -2125,15 +2155,15 @@ mod tests {
                 ..
             })
         ));
-        // A shorter hold refuses the default quota: the block takes 3.47 s at the pace.
+        // A shorter hold refuses the default quota: the 128th token is 79 ms after the first.
         let limits = RpcLimits {
-            column_answer_window: Duration::from_millis(500),
-            column_write_deadline: Duration::from_millis(100),
+            column_answer_window: Duration::from_millis(50),
+            column_write_deadline: Duration::from_millis(10),
             ..RpcLimits::default()
         };
         assert!(matches!(
             validate(&limits),
-            Err(RpcLimitsError::ColumnQuotaTooSlow { hold, .. }) if hold == Duration::from_millis(600)
+            Err(RpcLimitsError::ColumnQuotaTooSlow { hold, .. }) if hold == Duration::from_millis(60)
         ));
         // A period too long to multiply out is refused, not wrapped.
         let limits = with_column_quota(Quota::new(1, Duration::MAX));
@@ -2267,17 +2297,18 @@ mod tests {
         let quota = limits.data_columns_by_range;
         let period = quota.period;
         let p = Protocol::DataColumnsByRangeV1;
+        let share = RpcLimits::default().column_answer_sidecars(p);
         let peer = PeerId::random();
         let now = Instant::now();
         let mut limiter = RateLimiter::new(limits);
-        let first = limiter.charge_block(peer, p, 756, now);
-        let mut second = limiter.charge_block(peer, p, 756, now);
-        let booked: Vec<Instant> = (0..756)
+        let first = limiter.charge_block(peer, p, share, now);
+        let mut second = limiter.charge_block(peer, p, share, now);
+        let booked: Vec<Instant> = (0..share)
             .map(|i| limiter.due_of(peer, p, &second, i))
             .collect();
-        assert_eq!(booked[0], now + period * (756 - 511));
+        assert_eq!(booked[0], now + period * (5_024 - 2_047));
         // The second answer holds 376: its own tail goes back, its due times stay.
-        limiter.refund_tail(peer, p, &mut second, 380, now);
+        limiter.refund_tail(peer, p, &mut second, share - 376, now);
         assert_eq!(second.tokens(), 376);
         for (i, &at) in (0..376).zip(&booked) {
             assert_eq!(limiter.due_of(peer, p, &second, i), at, "chunk {i}");
@@ -2295,17 +2326,17 @@ mod tests {
         let third = limiter.charge_block(peer, p, 1, now);
         assert_eq!(
             limiter.due_of(peer, p, &third, 0),
-            now + period * (756 + 376 - 511)
+            now + period * (5_024 + 376 - 2_047)
         );
         // A refund of a later booking leaves an earlier one as booked.
         let mut limiter = RateLimiter::new(limits);
-        let first = limiter.charge_block(peer, p, 756, now);
-        let mut second = limiter.charge_block(peer, p, 756, now);
-        let booked: Vec<Instant> = (0..756)
+        let first = limiter.charge_block(peer, p, share, now);
+        let mut second = limiter.charge_block(peer, p, share, now);
+        let booked: Vec<Instant> = (0..share)
             .map(|i| limiter.due_of(peer, p, &first, i))
             .collect();
-        limiter.refund_tail(peer, p, &mut second, 756, now);
-        for (i, &at) in (0..756).zip(&booked) {
+        limiter.refund_tail(peer, p, &mut second, share, now);
+        for (i, &at) in (0..share).zip(&booked) {
             assert_eq!(limiter.due_of(peer, p, &first, i), at, "chunk {i}");
         }
     }
