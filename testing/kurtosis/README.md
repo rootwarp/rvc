@@ -227,6 +227,9 @@ bash testing/kurtosis/tests/exit8.test.sh
 ## AC8 chaos (issues 1569 and 1618)
 
 `chaos.yaml` starts the same two reference CL/EL pairs as `gloas-genesis.yaml`.
+It uses the mainnet preset and starts Lodestar with `--serveHistoricalState`.
+cl-sync fetches the finalized anchor state from Lodestar, and without the flag
+Lodestar answers 500 for a state that is no longer in its cache.
 Every image has a tag and a digest. `chaos.sh` starts that enclave, starts a
 dedicated Geth for our node, and starts the eight services with systemd units
 from `cl-node units`.

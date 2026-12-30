@@ -17,6 +17,10 @@ participants:
     el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
     cl_type: lodestar
     cl_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    # cl-sync fetches the anchor state of a past finalized epoch from this node. Without the
+    # flag, Lodestar answers 500 for that state.
+    cl_extra_params:
+      - --serveHistoricalState
     vc_type: lodestar
     vc_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
 

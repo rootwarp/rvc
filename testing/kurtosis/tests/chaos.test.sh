@@ -85,6 +85,26 @@ else
   bad "chaos.yaml has two pinned CL/EL pairs"
 fi
 
+# cl-sync fetches the anchor state of a past finalized epoch from Lodestar. Without the flag,
+# Lodestar answers 500 for that state on the mainnet preset (issue 2050).
+out=$(python3 - "$args" 2>&1 <<'PY'
+import sys, yaml
+doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+parts = [p for p in doc.get("participants") or [] if p.get("cl_type") == "lodestar"]
+if not parts:
+    raise SystemExit("no lodestar participant")
+for p in parts:
+    params = p.get("cl_extra_params")
+    if not isinstance(params, list) or "--serveHistoricalState" not in params:
+        raise SystemExit(f"lodestar cl_extra_params is {params!r}")
+PY
+) && rc=0 || rc=$?
+if [[ $rc -eq 0 ]]; then
+  ok "chaos.yaml runs Lodestar with --serveHistoricalState"
+else
+  bad "chaos.yaml runs Lodestar with --serveHistoricalState" "$out"
+fi
+
 # The pin lint of CI accepts chaos.yaml with the other args files.
 if bash "$root/scripts/check-kurtosis-pins.sh" "$here/.." >/dev/null; then
   ok "the pin lint accepts chaos.yaml"
