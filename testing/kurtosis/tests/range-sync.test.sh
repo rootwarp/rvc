@@ -285,7 +285,7 @@ fi
 lh_cmd=$(awk '
   /docker run -d --name range-sync-lh --network host/ {keep=1}
   keep {print}
-  keep && /--disable-deposit-contract-sync/ {exit}
+  keep && !/\\$/ {exit}
 ' "$script")
 lh_port=$(python3 - "$script" <<'PY'
 import re, sys
@@ -309,6 +309,43 @@ if [[ $lh_port =~ ^[0-9]+$ && $p2p_port =~ ^[0-9]+$ && $lh_port -ne 9000 \
 else
   bad "syncing Lighthouse uses a non-9000 P2P port distinct from cl-p2p" \
     "lh_port=${lh_port:-missing} p2p_port=${p2p_port:-missing}"$'\n'"$lh_cmd"
+fi
+
+# The guard on the last line keeps a cut extraction from passing the check.
+if [[ $(tail -n 1 <<<"$lh_cmd") == *'>/dev/null' ]] \
+  && grep -Fq -- '--supernode' <<<"$lh_cmd" \
+  && ! grep -Fq -- '--disable-deposit-contract-sync' "$script"; then
+  ok "the script does not pass --disable-deposit-contract-sync to Lighthouse"
+else
+  bad "the script does not pass --disable-deposit-contract-sync to Lighthouse" "$lh_cmd"
+fi
+
+# Run the health wait of the script with a Lighthouse that never answers.
+health_wait=$(awk '
+  /^sync_api=/ {keep=1}
+  /^echo "waiting until Lighthouse imports the range"/ {exit}
+  keep {print}
+' "$script")
+health_out="$tmp/health"
+mkdir -p "$health_out"
+out=$(HEALTH_WAIT=$health_wait out=$health_out /bin/bash -euo pipefail -c '
+  curl() { return 7; }
+  sleep() { :; }
+  docker() {
+    [[ $* == "logs range-sync-lh" ]] || return 1
+    echo "lighthouse stdout"
+    echo "lighthouse stderr" >&2
+  }
+  eval "$HEALTH_WAIT"
+  echo "passed the health wait"
+' 2>&1) && rc=0 || rc=$?
+if [[ -n $health_wait && $rc -ne 0 ]] && ! grep -Fq 'passed the health wait' <<<"$out" \
+  && grep -Fq 'lighthouse stdout' "$health_out/lighthouse.log" 2>/dev/null \
+  && grep -Fq 'lighthouse stderr' "$health_out/lighthouse.log"; then
+  ok "a failed Lighthouse health check saves lighthouse.log and fails the run"
+else
+  bad "a failed Lighthouse health check saves lighthouse.log and fails the run" \
+    "exit $rc"$'\n'"$out"
 fi
 
 # shellcheck source=testing/kurtosis/tests/el-boot-cases.sh

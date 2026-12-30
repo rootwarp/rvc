@@ -644,7 +644,6 @@ docker run -d --name range-sync-lh --network host \
   --discovery-port "$LH_SYNC_DISC_PORT" \
   --quic-port "$LH_SYNC_QUIC_PORT" \
   --supernode \
-  --disable-deposit-contract-sync \
   >/dev/null
 
 sync_api=http://127.0.0.1:5053
@@ -652,7 +651,11 @@ for _ in $(seq 1 90); do
   curl -sf "$sync_api/eth/v1/node/health" >/dev/null && break
   sleep 2
 done
-curl -sf "$sync_api/eth/v1/node/health" >/dev/null
+if ! curl -sf "$sync_api/eth/v1/node/health" >/dev/null; then
+  echo "Lighthouse did not pass the health check" >&2
+  docker logs range-sync-lh >"$out/lighthouse.log" 2>&1 || true
+  exit 1
+fi
 
 echo "waiting until Lighthouse imports the range" | tee -a "$log"
 synced=0
