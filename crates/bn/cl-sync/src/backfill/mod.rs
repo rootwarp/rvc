@@ -14,6 +14,9 @@
 //! and `ImportBatch` accepted those sidecars (`backfill` set, no blocks). [`Progress::earliest_available_slot`]
 //! starts at the slot after the newest block and steps down only through complete slots. A slot
 //! with no block is complete. A missing column leaves the claim at the slot after the hole.
+//!
+//! A Gloas bid commits to blobs before the payload is revealed. When a child shows that the block is
+//! EMPTY, no peer has its columns, and its slot is complete without them (#2074).
 
 pub mod blocks;
 mod column;
@@ -28,6 +31,7 @@ pub use blocks::Backfill;
 use column::Bad;
 use consensus_types::caps::NetworkCaps;
 use consensus_types::das::NUMBER_OF_COLUMNS;
+use consensus_types::primitives::Root;
 use consensus_types::EthSpec;
 use ethswarm_proto::common::ErrorCode;
 use ipc::{ContractError, Link};
@@ -56,6 +60,8 @@ pub struct KnownBlock {
     pub commitments: Vec<[u8; 48]>,
     /// Signature of the stored block. A Fulu sidecar header must carry the same bytes.
     pub signature: [u8; 96],
+    /// `block_hash` and `parent_block_hash` of a Gloas bid. `None` for a Fulu block.
+    pub gloas_hashes: Option<(Root, Root)>,
 }
 
 /// The slots to fill: `checkpoint` through the newest block, for `columns`.
@@ -67,7 +73,8 @@ pub struct Job {
 }
 
 impl Job {
-    /// `columns` are the custody indexes, each below `NUMBER_OF_COLUMNS` and unique.
+    /// `columns` are the custody indexes, each below `NUMBER_OF_COLUMNS` and unique. A block that its
+    /// child in `blocks` shows to be EMPTY needs no column.
     ///
     /// # Errors
     ///
@@ -75,7 +82,7 @@ impl Job {
     pub fn new(
         checkpoint: u64,
         columns: impl IntoIterator<Item = u64>,
-        blocks: BTreeMap<u64, KnownBlock>,
+        mut blocks: BTreeMap<u64, KnownBlock>,
     ) -> Result<Self, Error> {
         let mut columns: Vec<u64> = columns.into_iter().collect();
         columns.sort_unstable();
@@ -89,6 +96,7 @@ impl Job {
         if let Some(&index) = columns.iter().find(|index| **index >= NUMBER_OF_COLUMNS) {
             return Err(Error::Custody(index));
         }
+        clear_empty(&mut blocks);
         Ok(Self {
             checkpoint,
             columns,
@@ -117,6 +125,32 @@ impl Job {
         plan::batches(self.checkpoint, through, &self.columns, |slot| {
             self.block(slot).is_some() && !done.contains(&slot)
         })
+    }
+}
+
+/// Clears the commitments of each EMPTY Gloas block: it has a Gloas child in `blocks`, and no child
+/// builds on its payload. The child names its root, so a block after a hole proves nothing. The newest
+/// block has no child yet, and it keeps its commitments.
+fn clear_empty(blocks: &mut BTreeMap<u64, KnownBlock>) {
+    let mut built_on: BTreeMap<[u8; 32], BTreeSet<Root>> = BTreeMap::new();
+    for child in blocks.values() {
+        if let Some((_, parent_hash)) = child.gloas_hashes {
+            built_on
+                .entry(child.parent)
+                .or_default()
+                .insert(parent_hash);
+        }
+    }
+    for block in blocks.values_mut() {
+        let Some((hash, _)) = block.gloas_hashes else {
+            continue;
+        };
+        if built_on
+            .get(&block.root)
+            .is_some_and(|hashes| !hashes.contains(&hash))
+        {
+            block.commitments.clear();
+        }
     }
 }
 
@@ -206,7 +240,8 @@ impl Progress {
 
     /// Keeps imported columns. A saved complete slot stays complete when its columns are in, or
     /// when it still has no blob block. A slot that now has a blob block, and lacks a column,
-    /// does not stay complete.
+    /// does not stay complete. A saved slot that waited for the columns of an EMPTY block is complete
+    /// by the census, once `job` has the child.
     pub(crate) fn merge(job: &Job, saved: Self, trust_gaps: bool) -> Self {
         let mut next = Self::census(job, trust_gaps);
         let through = job.through().unwrap_or(job.checkpoint.saturating_sub(1));

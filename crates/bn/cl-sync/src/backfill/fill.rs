@@ -912,7 +912,7 @@ fn envelope_matches<E: EthSpec>(envelope: &Envelope, blocks: &[Envelope]) -> boo
         && message.execution_requests.tree_hash_root() == bid.execution_requests_root
 }
 
-/// The root and the blob commitments of one Fulu or Gloas block.
+/// The root, the blob commitments and the bid hashes of one Fulu or Gloas block.
 fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
     let copy = |commitment: &[u8]| {
         let mut bytes = [0u8; 48];
@@ -926,11 +926,8 @@ fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
     if let Ok(SignedBeaconBlock::Gloas(block)) =
         SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&envelope.ssz, ForkName::Gloas)
     {
-        let commitments = block
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message
+        let bid = &block.message.body.signed_execution_payload_bid.message;
+        let commitments = bid
             .blob_kzg_commitments
             .iter()
             .map(|commitment| copy(commitment.as_ref()))
@@ -940,6 +937,7 @@ fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
             parent: block.message.parent_root.0,
             commitments,
             signature: block.signature,
+            gloas_hashes: Some((bid.block_hash, bid.parent_block_hash)),
         });
     }
     let SignedBeaconBlock::Fulu(block) =
@@ -959,6 +957,7 @@ fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
         parent: block.message.parent_root.0,
         commitments,
         signature: block.signature,
+        gloas_hashes: None,
     })
 }
 
@@ -1117,6 +1116,7 @@ mod tests {
             parent: [0; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1164,12 +1164,14 @@ mod tests {
             parent: [0; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let high = KnownBlock {
             root: [4; 32],
             parent: [9; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1209,6 +1211,7 @@ mod tests {
                     parent: [0; 32],
                     commitments: vec![[2; 48]],
                     signature: [0; 96],
+                    gloas_hashes: None,
                 },
             )]),
         )
@@ -1250,12 +1253,14 @@ mod tests {
             parent: [8; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let blocks = BTreeMap::from([(11, first), (14, head)]);
@@ -1285,12 +1290,14 @@ mod tests {
             parent: [0; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1311,18 +1318,21 @@ mod tests {
             parent: [0; 32],
             commitments: vec![],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let first = KnownBlock {
             root: [1; 32],
             parent: [8; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1346,24 +1356,28 @@ mod tests {
             parent: [0; 32],
             commitments: vec![],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let nearer = KnownBlock {
             root: [9; 32],
             parent: [8; 32],
             commitments: vec![],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let first = KnownBlock {
             root: [1; 32],
             parent: [8; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1387,12 +1401,14 @@ mod tests {
             parent: [8; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let blocks = BTreeMap::from([(40, first), (48, head)]);
         let mut hold = ColumnHold::default();
@@ -1416,12 +1432,14 @@ mod tests {
             parent: [7; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let head = KnownBlock {
             root: [5; 32],
             parent: [4; 32],
             commitments: vec![[2; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(

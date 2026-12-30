@@ -43,9 +43,9 @@ const COLUMNS: [u64; 2] = [1, 2];
 const HOLE: u64 = CHECKPOINT + 10;
 const MISSING: u64 = 2;
 
-struct Seen {
-    start: u64,
-    count: u64,
+pub(super) struct Seen {
+    pub(super) start: u64,
+    pub(super) count: u64,
     columns: Vec<u64>,
 }
 
@@ -64,11 +64,11 @@ pub(super) struct State {
     pub(super) chain: Mutex<BTreeMap<u64, gloas::SignedBeaconBlock<Mainnet>>>,
     /// The peer of each block request.
     pub(super) blocks_asked: Mutex<Vec<String>>,
-    omit: Mutex<HashSet<(u64, u64)>>,
+    pub(super) omit: Mutex<HashSet<(u64, u64)>>,
     reject_all: AtomicBool,
-    requests: Mutex<Vec<Seen>>,
+    pub(super) requests: Mutex<Vec<Seen>>,
     verified: Mutex<Vec<u64>>,
-    imported: Mutex<Vec<(u64, u64)>>,
+    pub(super) imported: Mutex<Vec<(u64, u64)>>,
     clean_import: AtomicBool,
     reports: Mutex<Vec<(String, i32, String)>>,
     /// When set, a peer returns only these column indexes.
@@ -692,6 +692,7 @@ fn window() -> Result<Job, Error> {
                     parent: [0; 32],
                     commitments: vec![commitment],
                     signature: [0; 96],
+                    gloas_hashes: None,
                 },
             )
         })
@@ -917,6 +918,7 @@ async fn a_failed_round_keeps_the_imported_columns() {
         parent: [0; 32],
         commitments: vec![[0x11; 48]],
         signature: [0; 96],
+        gloas_hashes: None,
     };
     let blocks = BTreeMap::from([(CHECKPOINT, block.clone()), (CHECKPOINT + 2, block)]);
     let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
@@ -1024,6 +1026,7 @@ fn resumed_progress_keeps_a_new_head_slot_incomplete() {
         parent: [0; 32],
         commitments: vec![[0x11; 48]],
         signature: [0; 96],
+        gloas_hashes: None,
     };
     let next = Job::new(
         CHECKPOINT,
@@ -1072,6 +1075,7 @@ fn one_block_map() -> BTreeMap<u64, KnownBlock> {
             parent: [0; 32],
             commitments: vec![[0x11; 48]],
             signature: [0; 96],
+            gloas_hashes: None,
         },
     )])
 }
@@ -1112,6 +1116,7 @@ async fn a_missed_slot_does_not_freeze_the_claim() {
         parent: [0; 32],
         commitments: vec![[0x11; 48]],
         signature: [0; 96],
+        gloas_hashes: None,
     };
     let blocks = BTreeMap::from([0u64, 1, 2, 4, 5].map(|n| (CHECKPOINT + n, block.clone())));
     let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
@@ -1206,6 +1211,7 @@ async fn a_backfill_round_crosses_the_fulu_gloas_boundary() {
                 parent: [0; 32],
                 commitments: vec![commitment],
                 signature: fulu.signature,
+                gloas_hashes: None,
             },
         ),
         (
@@ -1215,6 +1221,7 @@ async fn a_backfill_round_crosses_the_fulu_gloas_boundary() {
                 parent: fulu_root,
                 commitments: vec![commitment],
                 signature: [0; 96],
+                gloas_hashes: None,
             },
         ),
     ]);
@@ -1244,4 +1251,77 @@ async fn a_backfill_round_crosses_the_fulu_gloas_boundary() {
             );
         }
     }
+}
+
+/// Three slots with a blob block each: the middle one names the first, and the last one the middle.
+fn gloas_chain(hashes: [Option<(u8, u8)>; 3]) -> BTreeMap<u64, KnownBlock> {
+    (1u8..)
+        .zip(hashes)
+        .map(|(n, hashes)| {
+            let block = KnownBlock {
+                root: [n; 32],
+                parent: [n - 1; 32],
+                commitments: vec![[0x11; 48]],
+                signature: [0; 96],
+                gloas_hashes: hashes
+                    .map(|(own, parent)| (Root::repeat_byte(own), Root::repeat_byte(parent))),
+            };
+            (CHECKPOINT + u64::from(n) - 1, block)
+        })
+        .collect()
+}
+
+/// The slots of `blocks` that need columns, from the checkpoint on.
+fn wanted(blocks: BTreeMap<u64, KnownBlock>) -> Vec<u64> {
+    let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
+    let offsets = (0..4).filter(|n| job.block(CHECKPOINT + n).is_some());
+    offsets.collect()
+}
+
+#[test]
+fn only_a_linked_child_proves_a_block_empty() {
+    let full = Some((0xa1, 0xa0));
+    let on_first = Some((0xa2, 0xa1));
+    assert_eq!(
+        wanted(gloas_chain([full, on_first, Some((0xa3, 0xa2))])),
+        [0, 1, 2]
+    );
+    // The last block builds on the payload of the first one.
+    let empty = gloas_chain([full, on_first, Some((0xa3, 0xa1))]);
+    assert_eq!(wanted(empty.clone()), [0, 2]);
+    // A hole: the last block says nothing about the first one.
+    let mut hole = empty.clone();
+    hole.remove(&(CHECKPOINT + 1));
+    assert_eq!(wanted(hole), [0, 2]);
+    // Two children, and one of them builds on the payload.
+    let mut fork = empty;
+    let mut child = fork[&(CHECKPOINT + 2)].clone();
+    child.gloas_hashes = Some((Root::repeat_byte(0xa4), Root::repeat_byte(0xa2)));
+    fork.insert(CHECKPOINT + 3, child);
+    assert_eq!(wanted(fork), [0, 1, 2, 3]);
+    // A Fulu block has no bid.
+    assert_eq!(wanted(gloas_chain([None, full, on_first])), [0, 1, 2]);
+}
+
+#[test]
+fn a_saved_wait_on_an_empty_block_ends_with_its_child() {
+    let mut blocks = gloas_chain([Some((0xa1, 0xa0)), Some((0xa2, 0xa1)), Some((0xa3, 0xa1))]);
+    let child = blocks.pop_last().unwrap().1;
+    let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks.clone()).unwrap();
+    let mut saved = Progress::start(&job);
+    saved.imported.insert((CHECKPOINT, COLUMNS[0]));
+    saved.complete.insert(CHECKPOINT);
+    assert_eq!(saved.earliest_available_slot, CHECKPOINT + 2);
+    let still = Progress::on_job(&job, saved.clone());
+    assert_eq!(still, saved);
+    blocks.insert(CHECKPOINT + 2, child);
+    let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
+    let mut merged = Progress::on_job(&job, saved);
+    assert!(merged.complete.contains(&(CHECKPOINT + 1)));
+    assert_eq!(merged.earliest_available_slot, CHECKPOINT + 3);
+    // Only the columns of the child are left.
+    merged.imported.insert((CHECKPOINT + 2, COLUMNS[0]));
+    merged.complete.insert(CHECKPOINT + 2);
+    let done = Progress::on_job(&job, merged);
+    assert_eq!(done.earliest_available_slot, CHECKPOINT);
 }
