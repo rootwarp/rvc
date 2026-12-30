@@ -1,5 +1,5 @@
-//! The SSZ of a state, written in pieces. A state of mainnet has hundreds of megabytes, and the chain
-//! core has no room for a second one.
+//! The SSZ of a state, written in pieces, and its `validators` without the other fields. A state of
+//! mainnet has hundreds of megabytes, and the chain core has no room for a second one.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use consensus_types::gloas::BeaconState;
 use consensus_types::EthSpec;
 use ssz::{Encode, BYTES_PER_LENGTH_OFFSET};
+
+/// The place of `validators` in [`fields`].
+const VALIDATORS: usize = 11;
 
 /// Writes `state` to `out` as `as_ssz_bytes` encodes it: one list item or one small field at a time.
 /// Once `stop` is set, it fails.
@@ -17,14 +20,7 @@ pub(crate) fn write_state<E: EthSpec>(
 ) -> io::Result<()> {
     let out = &mut Stoppable { out, stop };
     let fields = fields(state);
-    let in_place = |field: &Field<'_>| {
-        if field.fixed {
-            field.len
-        } else {
-            BYTES_PER_LENGTH_OFFSET
-        }
-    };
-    let mut offset: usize = fields.iter().map(in_place).sum();
+    let mut offset: usize = fields.iter().map(Field::in_place).sum();
     for field in &fields {
         if field.fixed {
             (field.write)(out)?;
@@ -38,6 +34,42 @@ pub(crate) fn write_state<E: EthSpec>(
         (field.write)(out)?;
     }
     Ok(())
+}
+
+/// The bytes of `validators` in `ssz`, the SSZ of a state. Each offset is checked as a decode does it,
+/// but no other field is read.
+///
+/// # Errors
+///
+/// An offset is cut off, is not in order, or is past the end.
+pub(crate) fn validators_ssz<E: EthSpec>(ssz: &[u8]) -> Result<&[u8], String> {
+    let state = BeaconState::<E>::default();
+    let fields = fields(&state);
+    let fixed_part: usize = fields.iter().map(Field::in_place).sum();
+    let (mut at, mut last) = (0, None);
+    let (mut start, mut end) = (None, None);
+    for (place, field) in fields.iter().enumerate() {
+        if !field.fixed {
+            let bytes = ssz.get(at..).and_then(<[u8]>::first_chunk);
+            let bytes = bytes.ok_or_else(|| format!("{} bytes have no offset {at}", ssz.len()))?;
+            let offset = u32::from_le_bytes(*bytes) as usize;
+            let is_next = last.map_or(offset == fixed_part, |last| offset >= last);
+            if !is_next || offset > ssz.len() {
+                return Err(format!("bad offset {offset} at {at}"));
+            }
+            if place == VALIDATORS {
+                start = Some(offset);
+            } else if start.is_some() {
+                end = end.or(Some(offset));
+            }
+            last = Some(offset);
+        }
+        at += field.in_place();
+    }
+    let range = start.zip(end).map(|(start, end)| start..end);
+    range
+        .and_then(|range| ssz.get(range))
+        .ok_or_else(|| "no validators".to_owned())
 }
 
 struct Stoppable<'a> {
@@ -67,6 +99,17 @@ struct Field<'a> {
     fixed: bool,
     len: usize,
     write: WriteTo<'a>,
+}
+
+impl Field<'_> {
+    /// Its length in the fixed part.
+    fn in_place(&self) -> usize {
+        if self.fixed {
+            self.len
+        } else {
+            BYTES_PER_LENGTH_OFFSET
+        }
+    }
 }
 
 fn whole<T: Encode>(value: &T) -> Field<'_> {
@@ -288,6 +331,23 @@ mod tests {
     fn the_pieces_are_the_ssz_of_the_state() {
         the_pieces_are_the_ssz::<Minimal>();
         the_pieces_are_the_ssz::<Mainnet>();
+    }
+
+    fn the_validators_are_found<E: Preset>(offset_at: usize) {
+        let state = filled::<E>();
+        let ssz = state.as_ssz_bytes();
+        let validators = validators_ssz::<E>(&ssz).unwrap();
+        assert!(validators == state.validators.as_ssz_bytes());
+        let offset = validators.as_ptr().addr() - ssz.as_ptr().addr();
+        let stored = ssz[offset_at..offset_at + 4].try_into().unwrap();
+        assert_eq!(u32::from_le_bytes(stored) as usize, offset);
+    }
+
+    /// The offset is after 264 bytes and the two vectors of `SLOTS_PER_HISTORICAL_ROOT` roots.
+    #[test]
+    fn the_validators_of_the_ssz_are_found_in_both_presets() {
+        the_validators_are_found::<Minimal>(264 + 2 * 64 * 32);
+        the_validators_are_found::<Mainnet>(264 + 2 * 8192 * 32);
     }
 
     #[test]

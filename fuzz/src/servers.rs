@@ -255,6 +255,7 @@ fn chain_view() -> ChainView {
         anchor_slot: chain_slot(1),
         finalized: checkpoint.clone(),
         finalized_slot: chain_slot(1),
+        finalized_validators: None,
         fork: Fork {
             previous_version: [0; 4],
             current_version: [1; 4],

@@ -16,6 +16,8 @@
 //! not drop it. The durable anchor file is untouched.
 //!
 //! [`decode()`] reads a row back. The root of the decoded state must be the root in the key.
+//! [`effective_balances()`] reads only the effective balances of a row. It builds no state, so it
+//! checks no root.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -29,6 +31,7 @@ use store_schema::txn::RwTxn;
 use tree_hash::TreeHash;
 
 use crate::persist::budget::{stored, Branch, Budget, Kind};
+use crate::persist::state_file::validators_ssz;
 use consensus_types::gloas::BeaconState;
 use consensus_types::EthSpec;
 
@@ -67,6 +70,11 @@ const MAX_SNAPPY_RATIO: usize = 22;
 /// The most bytes of SSZ that a stored state has \[est\]: four times a Hoodi state of 234,500,681
 /// bytes. The cap of the type is 4 GiB, which one flipped byte of a large row can declare.
 const MAX_STATE_BYTES: usize = 1 << 30;
+
+/// The SSZ length of a `Validator`. Each of its fields has a fixed length.
+const VALIDATOR_LEN: usize = 121;
+/// `effective_balance` in that SSZ, after `pubkey` and `withdrawal_credentials`.
+const EFFECTIVE_BALANCE_AT: usize = 48 + 32;
 
 /// Why a stored state was refused. The row, or the file, is corrupt.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -291,6 +299,39 @@ pub fn decode<E: EthSpec>(
     state_root: &[u8; 32],
     value: &[u8],
 ) -> Result<BeaconState<E>, DecodeError> {
+    decode_ssz(state_root, &inflate(value)?)
+}
+
+/// The `effective_balance` of each validator in one `states` row, by validator index.
+///
+/// Peak memory: the SSZ of the state and 8 bytes for each validator. The state is not decoded and its
+/// root is not checked: only the snappy block, the offsets and the length of `validators` are.
+///
+/// # Errors
+///
+/// `value` is corrupt: see [`DecodeError`].
+pub fn effective_balances<E: EthSpec>(value: &[u8]) -> Result<Vec<u64>, DecodeError> {
+    effective_balances_ssz::<E>(&inflate(value)?)
+}
+
+/// [`effective_balances()`] of the SSZ of a state.
+pub(crate) fn effective_balances_ssz<E: EthSpec>(ssz: &[u8]) -> Result<Vec<u64>, DecodeError> {
+    let validators = validators_ssz::<E>(ssz).map_err(DecodeError::Ssz)?;
+    let (validators, rest) = validators.as_chunks::<VALIDATOR_LEN>();
+    if !rest.is_empty() {
+        let why = format!("{} bytes after the last validator", rest.len());
+        return Err(DecodeError::Ssz(why));
+    }
+    let balance = |validator: &[u8; VALIDATOR_LEN]| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&validator[EFFECTIVE_BALANCE_AT..EFFECTIVE_BALANCE_AT + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    Ok(validators.iter().map(balance).collect())
+}
+
+/// The SSZ in one `states` row.
+fn inflate(value: &[u8]) -> Result<Vec<u8>, DecodeError> {
     let snappy = |err: snap::Error| DecodeError::Snappy(err.to_string());
     let declared = snap::raw::decompress_len(value).map_err(snappy)?;
     let limit = MAX_STATE_BYTES.min(value.len().saturating_mul(MAX_SNAPPY_RATIO));
@@ -304,7 +345,7 @@ pub fn decode<E: EthSpec>(
     snap::raw::Decoder::new()
         .decompress(value, &mut ssz)
         .map_err(snappy)?;
-    decode_ssz(state_root, &ssz)
+    Ok(ssz)
 }
 
 /// The state in `ssz`, whose root must be `state_root`.
@@ -514,7 +555,8 @@ mod tests {
     use libmdbx::WriteFlags;
     use network_config::ChainConfig;
     use ssz::Encode;
-    use state_transition::testing::{genesis_state, signed_block};
+    use state_transition::testing::{genesis_state, registry_state, signed_block};
+    use state_transition::Preset;
     use store_schema::budget::stored;
     use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
     use store_schema::keys::{decode_epoch_state_key, epoch_state_key};
@@ -536,7 +578,7 @@ mod tests {
     use crate::testing::{self, Spec};
     use crate::verify::pubkey_feed::test_state::state_with_builders;
     use consensus_types::primitives::Root;
-    use consensus_types::EthSpec;
+    use consensus_types::{EthSpec, Mainnet, Minimal};
 
     #[test]
     fn kept_epochs_match_the_disk_budget() {
@@ -1710,6 +1752,77 @@ mod tests {
         )
         .unwrap();
         txn::commit(txn, Update::Carry).unwrap();
+    }
+
+    /// A state with an own effective balance for each of `count` validators.
+    fn state_of<E: Preset>(count: u64) -> BeaconState<E> {
+        let balances: Vec<u64> = (0..count).map(|at| (at + 1) * 1_000_000_007).collect();
+        registry_state::<E>(&balances, Root::ZERO)
+    }
+
+    fn balances_are_those_of_the_state<E: Preset>() {
+        for count in [0, 1, 70] {
+            let mut state = state_of::<E>(count);
+            super::hashed(&mut state).unwrap();
+            let want: Vec<u64> = state
+                .validators
+                .iter()
+                .map(|validator| validator.effective_balance)
+                .collect();
+            assert_eq!(want.len() as u64, count);
+            let row = super::compress(&state).unwrap();
+            assert_eq!(effective_balances::<E>(&row).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn the_effective_balances_of_a_row_are_those_of_its_state() {
+        balances_are_those_of_the_state::<Minimal>();
+        balances_are_those_of_the_state::<Mainnet>();
+    }
+
+    /// A cut state, a bad offset and a part of a validator are errors, as they are for a decode.
+    #[test]
+    fn a_malformed_state_gives_no_effective_balances() {
+        let refused = |ssz: &[u8]| {
+            assert!(BeaconState::<Minimal>::from_ssz_bytes(ssz).is_err());
+            let got = super::effective_balances_ssz::<Minimal>(ssz);
+            assert!(matches!(got, Err(DecodeError::Ssz(_))), "{got:?}");
+        };
+        let ssz = state_of::<Minimal>(3).as_ssz_bytes();
+        for len in (0..ssz.len()).step_by(97).chain([ssz.len() - 1]) {
+            refused(&ssz[..len]);
+        }
+
+        // `validators`, and `balances` after it.
+        let at = 264 + 2 * 64 * 32;
+        let offset = |at: usize| u32::from_le_bytes(ssz[at..at + 4].try_into().unwrap());
+        let (start, end) = (offset(at), offset(at + 4));
+        assert_eq!(end - start, 3 * 121);
+        for (at, bad) in [
+            (at, 0),
+            (at, start - 1),
+            (at, start + 1),
+            (at, end + 1),
+            (at, u32::MAX),
+            (at + 4, start - 1),
+            (at + 4, end - 1),
+            (at + 4, u32::MAX),
+        ] {
+            let mut ssz = ssz.clone();
+            ssz[at..at + 4].copy_from_slice(&bad.to_le_bytes());
+            refused(&ssz);
+        }
+
+        assert!(matches!(
+            effective_balances::<Minimal>(b"not-a-snapshot"),
+            Err(DecodeError::Snappy(_) | DecodeError::TooLong { .. })
+        ));
+        // The SSZ of a state of the other preset.
+        assert!(
+            effective_balances::<Mainnet>(&super::compress(&state_of::<Minimal>(3)).unwrap())
+                .is_err()
+        );
     }
 
     fn state_at(mark: u64) -> BeaconState<Spec> {

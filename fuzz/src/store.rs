@@ -386,11 +386,15 @@ impl Store {
                 let decoded = decode_epoch_state_key(key);
                 let root = decoded.map_or(self.chain.epoch_state, |(_, root)| root);
                 let chain = state_snapshot::decode::<Minimal>(&root, value);
+                let balances = state_snapshot::effective_balances::<Minimal>(value);
                 if let Ok(state) = &chain {
                     assert!(
                         state.as_ssz_bytes() == inflate(value),
                         "the state re-encodes"
                     );
+                    let of_state = state.validators.iter().map(|v| v.effective_balance);
+                    let balances = balances.expect("the balances of a state");
+                    assert!(balances.into_iter().eq(of_state), "other balances");
                 }
                 let [by_root, justified, finalized] = self.chain.finality(root, &deadline());
                 served(&justified);

@@ -46,6 +46,9 @@ pub struct ChainView {
     pub finalized: Checkpoint,
     /// The slot of the block of that checkpoint.
     pub finalized_slot: Slot,
+    /// The length of the validator registry in the post-state of that block. `None` if fork choice
+    /// does not have that state.
+    pub finalized_validators: Option<u64>,
     /// `fork` of the head state.
     pub fork: Fork,
     /// `previous_justified_checkpoint` of the head state.
@@ -139,6 +142,9 @@ impl Publisher {
         let finalized = store
             .block_or_dropped(checkpoint.root)
             .ok_or_else(|| format!("no finalized block {}", checkpoint.root))?;
+        let finalized_validators = store
+            .block_state_or_dropped(checkpoint.root)
+            .map(|state| state.validators.len() as u64);
         let dependent = |epoch| dependent_root(state, node.block_root, epoch);
         let epoch = E::epoch_at_slot(node.slot);
         let head = events::Head {
@@ -167,6 +173,7 @@ impl Publisher {
                 anchor_slot: turn.anchor_slot,
                 finalized: checkpoint.clone(),
                 finalized_slot: finalized.slot,
+                finalized_validators,
                 fork: state.fork.clone(),
                 state_previous_justified: state.previous_justified_checkpoint.clone(),
                 state_justified: state.current_justified_checkpoint.clone(),
@@ -410,6 +417,17 @@ mod tests {
         assert_eq!(summary.finalized, wire(3));
         let anchor = &chain.anchor.message;
         assert_eq!(summary.state_root, anchor.state_root.to_vec());
+    }
+
+    /// The view has the registry length of the finalized state, so its reader decodes no state.
+    #[test]
+    fn the_view_has_the_registry_length_of_the_finalized_state() {
+        let chain = Chain::new();
+        chain.store_anchor();
+        let (publisher, views) = Publisher::new(ChainEvents::new(8));
+        let _core = chain.core.with_publisher(publisher).unwrap();
+        let view = views.borrow().clone().expect("a view");
+        assert_eq!(view.finalized_validators, Some(64));
     }
 
     /// The view is always a head that was stamped, so its root is the head at its `seq`. A stamp that

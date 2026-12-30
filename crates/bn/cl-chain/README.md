@@ -92,7 +92,8 @@ Status claims no slot before the head of that start, because the older blocks do
 The proposer preparation and the committee subscriptions of the Beacon API name the validators of this
 node. cl-chain takes their effective balances from the latest finalized state and raises the count to
 the larger of `custody_groups` and `get_validators_custody_requirement` (`fulu/validator.md`). A
-validator that leaves does not lower the count.
+validator that leaves does not lower the count. cl-chain reads only the balances of that state from the
+disk, and with no validator it reads nothing.
 
 Before an update, remove `cgc` from `/etc/ethswarm/cl-discv5.toml`, because cl-discv5 refuses it now. If it
 was more than 4, write that value in `custody_groups`. Update cl-p2p and cl-discv5 together.

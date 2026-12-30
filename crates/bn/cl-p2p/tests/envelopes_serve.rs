@@ -172,6 +172,7 @@ fn view(root: [u8; 32], payload_status: PayloadStatus) -> ChainView {
         anchor_slot: 31,
         finalized: checkpoint.clone(),
         finalized_slot: 0,
+        finalized_validators: None,
         fork: Fork {
             previous_version: [0; 4],
             current_version: [0; 4],

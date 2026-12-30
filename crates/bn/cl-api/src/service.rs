@@ -1448,6 +1448,7 @@ mod tests {
             anchor_slot: 0,
             finalized: checkpoint(0),
             finalized_slot: 0,
+            finalized_validators: None,
             fork: consensus_types::common::Fork {
                 previous_version: [1, 2, 3, 4],
                 current_version: [5, 6, 7, 8],

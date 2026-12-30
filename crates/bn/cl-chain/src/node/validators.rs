@@ -3,15 +3,18 @@
 //! The beacon node learns an index from the proposer preparation and from the committee
 //! subscriptions of the Beacon API. Each index stays. The balances come from the latest
 //! finalized state (`fulu/validator.md`). An index that is not in that state adds no balance.
+//! A `BeaconState` of its own has more than 1 GiB on Hoodi, so none is decoded: only the effective
+//! balances are read from the SSZ. A node with no validator reads no state at all. The registry length
+//! is then the one in the chain view.
 //! [`NodeCustody::raise`] takes the larger of `[chain] custody_groups` and
 //! `get_validators_custody_requirement`. The count never goes down, also when a validator leaves.
 
 use super::custody::NodeCustody;
 use crate::persist::state_snapshot;
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
-use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::Slot;
 use consensus_types::EthSpec;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -115,10 +118,11 @@ impl Default for NodeValidators {
 /// With no validator, the setting counts. With a validator, the result is the larger of the
 /// setting and `get_validators_custody_requirement`. An index that is not in `state` adds no
 /// balance.
+#[cfg(test)]
 pub(crate) fn wanted_groups<E: EthSpec>(
     setting: u64,
     indices: &BTreeSet<u64>,
-    state: &BeaconState<E>,
+    state: &consensus_types::gloas::BeaconState<E>,
 ) -> u64 {
     if indices.is_empty() {
         return setting.max(CUSTODY_REQUIREMENT);
@@ -162,24 +166,6 @@ pub(crate) struct BalanceCache {
     balances: Vec<u64>,
 }
 
-impl BalanceCache {
-    fn from_state<E: EthSpec>(finalized_root: [u8; 32], state: &BeaconState<E>) -> Self {
-        let mut balances = Vec::with_capacity(state.validators.len());
-        for index in 0..state.validators.len() {
-            let balance = state
-                .validators
-                .get(index)
-                .map(|validator| validator.effective_balance)
-                .unwrap_or(0);
-            balances.push(balance);
-        }
-        Self {
-            finalized_root,
-            balances,
-        }
-    }
-}
-
 /// The result of one raise from the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Raise {
@@ -212,31 +198,16 @@ impl LoadFail {
     }
 }
 
-/// The latest finalized state of `env`, or `None` when no snapshot and no durable state is there.
+/// The effective balances of the latest finalized state of `env`, or `None` when no snapshot and no
+/// durable state is there.
 ///
 /// A `STATES` row is written only for a block that opens its epoch. The load walks the canonical
 /// chain from the finalized block and takes the newest row at or before it. If no row is there,
 /// it reads the restart base or the operator anchor under `data_dir`.
-#[cfg(test)]
-pub(crate) fn load_finalized_state<E: EthSpec>(
-    env: &WriterEnv,
-    data_dir: Option<&Path>,
-) -> Result<Option<BeaconState<E>>, String> {
-    load_finalized::<E>(env, data_dir)
-        .map(|loaded| loaded.map(|loaded| loaded.state))
-        .map_err(LoadFail::into_string)
-}
-
-/// The finalized root and the state that the custody count uses.
-struct FinalizedState<E: EthSpec> {
-    root: [u8; 32],
-    state: BeaconState<E>,
-}
-
 fn load_finalized<E: EthSpec>(
     env: &WriterEnv,
     data_dir: Option<&Path>,
-) -> Result<Option<FinalizedState<E>>, LoadFail> {
+) -> Result<Option<BalanceCache>, LoadFail> {
     let txn = env.begin_ro_txn().map_err(LoadFail::Store)?;
     let Some(stamp) = stamp::read(&txn)? else {
         return Ok(None);
@@ -254,37 +225,34 @@ fn load_finalized<E: EthSpec>(
         };
         let epoch = slot / E::slots_per_epoch().max(1);
         let key = epoch_state_key(epoch, &state_root);
+        // Borrowed from the map: a copy of the row would be on the heap next to its SSZ.
         if let Some(value) = txn
-            .get::<Vec<u8>>(&table, &key)
+            .get::<Cow<'_, [u8]>>(&table, &key)
             .map_err(|err| LoadFail::Store(store_schema::Error::from(err)))?
         {
-            let state = state_snapshot::decode::<E>(&state_root, &value)
+            let balances = state_snapshot::effective_balances::<E>(&value)
                 .map_err(|err| LoadFail::Other(err.to_string()))?;
-            found = Some(FinalizedState {
-                root: stamp.finalized_root,
-                state,
-            });
+            found = Some(balances);
             return Ok(ControlFlow::Break(()));
         }
         if let Some(data_dir) = data_dir {
-            if let Some(state) = durable_state::<E>(data_dir, &root, &state_root)? {
-                found = Some(FinalizedState {
-                    root: stamp.finalized_root,
-                    state,
-                });
+            if let Some(balances) = durable_balances::<E>(data_dir, &root)? {
+                found = Some(balances);
                 return Ok(ControlFlow::Break(()));
             }
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(found)
+    Ok(found.map(|balances| BalanceCache {
+        finalized_root: stamp.finalized_root,
+        balances,
+    }))
 }
 
-fn durable_state<E: EthSpec>(
+fn durable_balances<E: EthSpec>(
     data_dir: &Path,
     block_root: &[u8; 32],
-    state_root: &[u8; 32],
-) -> Result<Option<BeaconState<E>>, LoadFail> {
+) -> Result<Option<Vec<u64>>, LoadFail> {
     let durable = data_dir.join("durable");
     let hex = hex::encode(block_root);
     for kind in ["finalized", "anchor"] {
@@ -292,7 +260,7 @@ fn durable_state<E: EthSpec>(
         let Ok(ssz) = std::fs::read(&path) else {
             continue;
         };
-        return state_snapshot::decode_ssz::<E>(state_root, &ssz)
+        return state_snapshot::effective_balances_ssz::<E>(&ssz)
             .map(Some)
             .map_err(|err| LoadFail::Other(err.to_string()));
     }
@@ -310,7 +278,8 @@ fn finalized_root(env: &WriterEnv) -> Result<Option<[u8; 32]>, String> {
         .map(|stamp| stamp.finalized_root))
 }
 
-/// Loads the finalized balances and raises `custody`. A miss does not raise the count.
+/// Loads the finalized balances and raises `custody`. A miss does not raise the count. With no index,
+/// it reads nothing from `env` or `data_dir`, and `cache` stays.
 pub(in crate::node) fn raise_from_store<E: EthSpec>(
     custody: &NodeCustody,
     setting: u64,
@@ -323,6 +292,9 @@ pub(in crate::node) fn raise_from_store<E: EthSpec>(
     if custody.now().cgc() >= NUMBER_OF_CUSTODY_GROUPS {
         return Ok(Raise::Unchanged);
     }
+    if indices.is_empty() {
+        return raise_to(custody, wanted_from_balances(setting, indices, &[]), slot);
+    }
     let root = finalized_root(env)?;
     if let (Some(cache), Some(root)) = (cache.as_ref(), root) {
         if let Some(hit) = cache.as_ref().filter(|hit| hit.finalized_root == root) {
@@ -331,11 +303,11 @@ pub(in crate::node) fn raise_from_store<E: EthSpec>(
         }
     }
     match load_finalized::<E>(env, data_dir).map_err(LoadFail::into_string)? {
-        Some(FinalizedState { root, state }) => {
+        Some(loaded) => {
+            let groups = wanted_from_balances(setting, indices, &loaded.balances);
             if let Some(cache) = cache {
-                *cache = Some(BalanceCache::from_state(root, &state));
+                *cache = Some(loaded);
             }
-            let groups = wanted_groups(setting, indices, &state);
             raise_to(custody, groups, slot)
         }
         None => {
@@ -377,6 +349,7 @@ pub(in crate::node) async fn follow<E: EthSpec>(
                 let view = views.borrow().clone();
                 if let Some(view) = view {
                     let indices = validators.indices();
+                    let has_no_index = indices.is_empty();
                     let slot = view.head.slot;
                     let env = Arc::clone(&env);
                     let custody = Arc::clone(&custody);
@@ -403,10 +376,15 @@ pub(in crate::node) async fn follow<E: EthSpec>(
                         }
                         Ok(Ok((_, kept))) => {
                             cache = kept;
-                            missed = false;
                             last_finalized = Some(view.finalized.root);
-                            if let Some(hit) = &cache {
-                                validators.bound_registry(hit.balances.len() as u64);
+                            let registry = if has_no_index {
+                                view.finalized_validators
+                            } else {
+                                cache.as_ref().map(|hit| hit.balances.len() as u64)
+                            };
+                            missed = registry.is_none();
+                            if let Some(len) = registry {
+                                validators.bound_registry(len);
                             }
                         }
                         Ok(Err(err)) => {
@@ -454,16 +432,20 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::core::publish::ChainView;
+    use crate::core::Head;
     use crate::network::testkit::devnet;
     use crate::persist::budget::{Branch, Budget, Caps};
+    use crate::persist::durable::PayloadStatus;
     use crate::persist::state_snapshot;
     use crate::store_dir::{stamp_from_anchor, Anchor};
     use cl_chain_columns::ColumnWriter;
-    use consensus_types::common::Validator;
+    use consensus_types::common::{Fork, Validator};
     use consensus_types::das::{
         get_validators_custody_requirement, BALANCE_PER_ADDITIONAL_CUSTODY_GROUP,
         NUMBER_OF_CUSTODY_GROUPS, VALIDATOR_CUSTODY_REQUIREMENT,
     };
+    use consensus_types::gloas::{BeaconState, Checkpoint};
     use consensus_types::primitives::U256;
     use consensus_types::Minimal;
     use ssz::Encode as _;
@@ -592,19 +574,20 @@ mod tests {
         let env = store_schema::env::test_writer(dir.path()).unwrap();
         let mut state = state_with(&[ETH; 9]);
         seed_finalized(&env, &mut state);
-        let loaded = load_finalized_state::<Minimal>(&env, None)
+        let loaded = load_finalized::<Minimal>(&env, None)
             .unwrap()
-            .expect("the finalized snapshot");
+            .expect("the finalized snapshot")
+            .balances;
         let attached = indices(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(wanted_groups(4, &attached, &loaded), 9);
+        assert_eq!(wanted_from_balances(4, &attached, &loaded), 9);
         assert_eq!(
-            wanted_groups(4, &indices(&[0, 99]), &loaded),
+            wanted_from_balances(4, &indices(&[0, 99]), &loaded),
             VALIDATOR_CUSTODY_REQUIREMENT
         );
         let empty = tempfile::tempdir().unwrap();
         let empty_env = store_schema::env::test_writer(empty.path()).unwrap();
         assert!(
-            load_finalized_state::<Minimal>(&empty_env, None)
+            load_finalized::<Minimal>(&empty_env, None)
                 .unwrap()
                 .is_none(),
             "a store with no stamp has no finalized state"
@@ -734,11 +717,11 @@ mod tests {
         let later_root = put_block(&txn, 9, open_root, &mut later);
         stamp_finalized(txn, later_root, 9);
 
-        let loaded = load_finalized_state::<Minimal>(&env, None)
+        let loaded = load_finalized::<Minimal>(&env, None)
             .unwrap()
             .expect("the snapshot of the epoch open");
         let attached = indices(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(wanted_groups(4, &attached, &loaded), 9);
+        assert_eq!(wanted_from_balances(4, &attached, &loaded.balances), 9);
     }
 
     fn write_anchor_state(
@@ -766,11 +749,33 @@ mod tests {
 
         let data = tempfile::tempdir().unwrap();
         write_anchor_state(data.path(), root, &state);
-        let loaded = load_finalized_state::<Minimal>(&env, Some(data.path()))
+        let loaded = load_finalized::<Minimal>(&env, Some(data.path()))
             .unwrap()
             .expect("the durable state of the anchor");
         let attached = indices(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(wanted_groups(4, &attached, &loaded), 9);
+        assert_eq!(wanted_from_balances(4, &attached, &loaded.balances), 9);
+    }
+
+    /// The balances of the row, and the count of each set of indices, are those of the state.
+    #[test]
+    fn the_loaded_balances_want_the_groups_of_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = store_schema::env::test_writer(dir.path()).unwrap();
+        let balances: Vec<u64> = (1..=20).map(|at| at * ETH / 2 + at).collect();
+        let mut state = state_with(&balances);
+        seed_finalized(&env, &mut state);
+        let loaded = load_finalized::<Minimal>(&env, None).unwrap().unwrap();
+        assert_eq!(loaded.balances, balances);
+        for noted in [vec![], vec![0], vec![19], vec![3, 99], (0..20).collect()] {
+            let noted = indices(&noted);
+            for setting in [0, 4, 16, 128] {
+                assert_eq!(
+                    wanted_from_balances(setting, &noted, &loaded.balances),
+                    wanted_groups(setting, &noted, &state),
+                    "{setting} {noted:?}"
+                );
+            }
+        }
     }
 
     /// A miss does not raise the count to 8. The caller tries again later.
@@ -802,13 +807,11 @@ mod tests {
         assert_eq!(validators.indices().len(), 3);
     }
 
-    /// At 128 groups the raise does not decode the finalized state.
-    #[test]
-    fn a_count_of_128_does_not_decode_the_finalized_state() {
+    /// A store whose finalized state has nine validators and a row that is corrupt.
+    fn corrupt_store() -> (tempfile::TempDir, WriterEnv) {
         let store = tempfile::tempdir().unwrap();
         let env = store_schema::env::test_writer(store.path()).unwrap();
-        let mut state = state_with(&[ETH; 9]);
-        seed_finalized(&env, &mut state);
+        seed_finalized(&env, &mut state_with(&[ETH; 9]));
         let txn = txn::begin(&env).unwrap();
         let table = txn.open_table(Some(store_schema::tables::STATES)).unwrap();
         let checkpoint = store_schema::stamp::read(&txn).unwrap().unwrap();
@@ -823,7 +826,119 @@ mod tests {
         txn.put(&table, key, b"not-a-snapshot", libmdbx::WriteFlags::UPSERT)
             .unwrap();
         txn::commit(txn, Update::Carry).unwrap();
+        (store, env)
+    }
 
+    /// With no validator, the raise reads no state: not a corrupt row, and not a missing one.
+    #[test]
+    fn no_validator_raises_to_the_setting_without_a_state() {
+        let (_store, corrupt) = corrupt_store();
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing = store_schema::env::test_writer(missing_dir.path()).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Arc::new(ColumnWriter::open(dir.path()).unwrap());
+        let custody = NodeCustody::open(Arc::clone(&writer), U256::from(7u64)).unwrap();
+        stamp(&writer);
+        custody.write(4, 8).unwrap();
+
+        let raise = |env, setting, noted: &[u64]| {
+            let mut cache = None;
+            let noted = indices(noted);
+            let cache_in = Some(&mut cache);
+            let raised =
+                raise_from_store::<Minimal>(&custody, setting, &noted, env, None, 16, cache_in);
+            assert!(cache.is_none(), "no balances were loaded");
+            raised
+        };
+        assert!(raise(&corrupt, 6, &[0]).is_err(), "the row is corrupt");
+        assert_eq!(raise(&corrupt, 0, &[]), Ok(Raise::Unchanged));
+        assert_eq!(custody.now().cgc(), CUSTODY_REQUIREMENT);
+        assert_eq!(raise(&corrupt, 6, &[]), Ok(Raise::Raised));
+        assert_eq!(custody.now().cgc(), 6);
+        assert_eq!(raise(&missing, 7, &[]), Ok(Raise::Raised));
+        assert_eq!(custody.now().cgc(), 7);
+    }
+
+    fn view(epoch: u8, finalized_validators: Option<u64>) -> ChainView {
+        let checkpoint = Checkpoint {
+            epoch: epoch.into(),
+            root: [epoch; 32].into(),
+        };
+        ChainView {
+            head: Head {
+                block_root: [0xbb; 32].into(),
+                slot: 16,
+                state_root: [0xcc; 32].into(),
+                payload_status: PayloadStatus::Empty,
+            },
+            optimistic: false,
+            anchor_slot: 8,
+            finalized: checkpoint.clone(),
+            finalized_slot: 8,
+            finalized_validators,
+            fork: Fork {
+                previous_version: [0; 4],
+                current_version: [0; 4],
+                epoch: 0,
+            },
+            state_previous_justified: checkpoint.clone(),
+            state_justified: checkpoint.clone(),
+            state_finalized: checkpoint,
+            seq: 1,
+        }
+    }
+
+    /// With no validator, the start and each finality take the registry length from the view. The
+    /// `STATES` row is corrupt, so a read of it gives no length.
+    #[tokio::test]
+    async fn no_validator_bounds_the_registry_from_the_view() {
+        let (store, env) = corrupt_store();
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Arc::new(ColumnWriter::open(dir.path()).unwrap());
+        let custody = Arc::new(NodeCustody::open(Arc::clone(&writer), U256::from(7u64)).unwrap());
+        stamp(&writer);
+        custody.write(4, 8).unwrap();
+
+        let validators = Arc::new(NodeValidators::new());
+        let (views, seen) = watch::channel(Some(view(1, Some(3))));
+        let (stop, stopped) = watch::channel(false);
+        let follower = tokio::spawn(follow::<Minimal>(
+            Arc::new(env),
+            Arc::clone(&custody),
+            Arc::clone(&validators),
+            6,
+            store.path().to_path_buf(),
+            seen,
+            stopped,
+        ));
+        let bounded = |len| {
+            let validators = Arc::clone(&validators);
+            let wait = async move {
+                while validators.registry_limit.load(Ordering::Relaxed) != len {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        };
+        bounded(3).await.expect("the length at the start");
+        assert_eq!(custody.now().cgc(), 6);
+
+        // A view without the length keeps the bound. The next view of that finality has it.
+        views.send_replace(Some(view(2, None)));
+        views.send_replace(Some(view(2, Some(5))));
+        bounded(5).await.expect("the length at the next finality");
+
+        assert!(validators.note([4, 5]));
+        assert_eq!(validators.indices(), indices(&[4]));
+        stop.send_replace(true);
+        follower.await.unwrap();
+    }
+
+    /// At 128 groups the raise does not read the finalized state.
+    #[test]
+    fn a_count_of_128_does_not_read_the_finalized_state() {
+        let (_store, env) = corrupt_store();
         let dir = tempfile::tempdir().unwrap();
         let writer = Arc::new(ColumnWriter::open(dir.path()).unwrap());
         let custody = NodeCustody::open(Arc::clone(&writer), U256::from(7u64)).unwrap();
@@ -856,13 +971,13 @@ mod tests {
             raise_from_store::<Minimal>(
                 &custody,
                 4,
-                &BTreeSet::new(),
+                &indices(&[0]),
                 &env,
                 None,
                 16,
                 Some(&mut cache)
             ),
-            Ok(Raise::Unchanged)
+            Ok(Raise::Raised)
         ));
         assert!(cache.is_some(), "the first load fills the cache");
 

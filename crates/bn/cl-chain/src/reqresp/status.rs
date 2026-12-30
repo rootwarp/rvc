@@ -192,6 +192,7 @@ pub(super) mod tests {
             anchor_slot,
             finalized: checkpoint.clone(),
             finalized_slot: anchor_slot,
+            finalized_validators: None,
             fork: Fork {
                 previous_version: [0; 4],
                 current_version: [0; 4],
