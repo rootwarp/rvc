@@ -87,7 +87,8 @@ pub trait PeerSource: Send + Sync + 'static {
     /// Whether `node` is banned now.
     fn is_banned(&self, node: &NodeId) -> bool;
     /// A lookup for at most `max` records that pass the IP rules, have our exact `eth2` fork
-    /// digest and that `wanted` matches.
+    /// digest and that `wanted` matches, and every such record of the routing table: the answer,
+    /// in no order of rank, can have more than `max`.
     fn find_matching(
         &self,
         wanted: Wanted,

@@ -18,7 +18,10 @@
 //!   rules as `table_filter`, then `start` and the event stream ([`Events`]). A lookup
 //!   ([`Discovery::find_peers`], or [`Discovery::find_peers_matching`] with its own predicate)
 //!   runs its filter and then checks every returned record against it again
-//!   ([`PeerFilter::retain`], [`PeerFilter::retain_exact`]). Events go through
+//!   ([`PeerFilter::retain`], [`PeerFilter::retain_exact`]). It ends at
+//!   [`DiscoveryConfig::query_timeout`] with the peers it has by then. discv5 returns only peers
+//!   that answered the lookup itself, so [`Discovery::find_peers_matching`] adds the matching
+//!   records of the routing table to them. Events go through
 //!   [`Events::next`], which applies the [`PeerFilter`] to every record and, for a session,
 //!   the IP rules to its source address too.
 //! - **Table eviction** ([`EvictionReason`]): discv5 0.12 does not run `table_filter` on every
@@ -265,7 +268,13 @@ pub const FORK_GRACE: Duration = Duration::from_secs(384);
 /// fails the rules and raised no event stays in the table.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Where the service listens, which addresses it accepts and how often it sweeps the table.
+/// How long a lookup runs at most by default. discv5's own default, 60 s, is
+/// [`MAX_REQUEST_TIME`](crate::subnet_query::MAX_REQUEST_TIME): a `FindPeers` request, whose time
+/// starts before that of its lookup, then always ended first and lost the peers found.
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Where the service listens, which addresses it accepts, how often it sweeps the table and how
+/// long a lookup runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryConfig {
     /// The UDP listen address.
@@ -276,17 +285,32 @@ pub struct DiscoveryConfig {
     pub mode: NetworkMode,
     /// The period of the routing-table sweep ([`SWEEP_INTERVAL`]); never zero.
     pub sweep_interval: Duration,
+    /// When a lookup ends with the peers it has ([`DEFAULT_QUERY_TIMEOUT`]); never zero. Keep it
+    /// below [`MAX_REQUEST_TIME`](crate::subnet_query::MAX_REQUEST_TIME), or `FindPeers` requests
+    /// end before their lookups.
+    pub query_timeout: Duration,
 }
 
 impl DiscoveryConfig {
-    /// `listen_ip` on [`DEFAULT_PORT`], swept every [`SWEEP_INTERVAL`].
+    /// `listen_ip` on [`DEFAULT_PORT`], swept every [`SWEEP_INTERVAL`], with lookups of at most
+    /// [`DEFAULT_QUERY_TIMEOUT`].
     pub const fn new(listen_ip: IpAddr, mode: NetworkMode) -> Self {
         Self {
             listen_ip,
             udp_port: DEFAULT_PORT,
             mode,
             sweep_interval: SWEEP_INTERVAL,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
         }
+    }
+
+    /// The discv5 configuration of these settings.
+    fn discv5(&self) -> discv5::Config {
+        let listen = ListenConfig::from_ip(self.listen_ip, self.udp_port);
+        ConfigBuilder::new(listen)
+            .query_timeout(self.query_timeout)
+            .table_filter(table_filter(self.mode))
+            .build()
     }
 }
 
@@ -297,7 +321,7 @@ pub enum ServiceError {
     #[error("local ENR: {0}")]
     LocalEnr(FieldError),
     /// discv5 refused the record and key (the key did not sign the record), or the
-    /// configuration is unusable (a zero sweep interval).
+    /// configuration is unusable (a zero sweep interval or query timeout).
     #[error("discv5: {0}")]
     Setup(&'static str),
     /// The UDP socket or the service task did not start.
@@ -537,15 +561,14 @@ impl Discovery {
         if config.sweep_interval.is_zero() {
             return Err(ServiceError::Setup("the table sweep interval is zero"));
         }
-        let listen = ListenConfig::from_ip(config.listen_ip, config.udp_port);
-        let discv5_config = ConfigBuilder::new(listen)
-            .table_filter(table_filter(config.mode))
-            .build();
+        if config.query_timeout.is_zero() {
+            return Err(ServiceError::Setup("the lookup query timeout is zero"));
+        }
         let own_key = match &key {
             CombinedKey::Secp256k1(key) => CombinedKey::Secp256k1(key.clone()),
             CombinedKey::Ed25519(key) => CombinedKey::Ed25519(key.clone()),
         };
-        let discv5 = Discv5::new(enr, key, discv5_config).map_err(ServiceError::Setup)?;
+        let discv5 = Discv5::new(enr, key, config.discv5()).map_err(ServiceError::Setup)?;
         Ok(Self {
             discv5: Arc::new(discv5),
             key: own_key,
@@ -734,9 +757,13 @@ impl Discovery {
     }
 
     /// As [`Self::find_peers`], for `FindPeers`: every peer has our exact `eth2.fork_digest`
-    /// and passes `predicate` ([`lookup_predicate`]). Every record the lookup returns is checked
-    /// again ([`PeerFilter::retain_exact`], then `predicate`), on the filter as it is when the
+    /// and passes `predicate` ([`lookup_predicate`]). The peers of the lookup come first, then
+    /// the others of the routing table that match, one record for each node. Every record is
+    /// checked ([`PeerFilter::retain_exact`], then `predicate`), on the filter as it is when the
     /// lookup ends.
+    ///
+    /// `max_peers` bounds the lookup only: the caller ranks all the peers that match before it
+    /// takes the best ones, so none is left out here.
     pub async fn find_peers_matching<P>(
         &self,
         target: NodeId,
@@ -748,8 +775,14 @@ impl Discovery {
     {
         let wanted = lookup_predicate(self.filter(), predicate.clone());
         let found = self.lookup(target, wanted, max_peers).await?;
-        let mut found = self.filter().retain_exact(found);
+        let table = self.discv5.table_entries_enr();
+        let mut found = self
+            .filter()
+            .retain_exact(found.into_iter().chain(table).collect());
         found.retain(|enr| predicate(enr));
+        // After the checks: a refused copy of a record does not hide one that passes.
+        let mut seen = HashSet::with_capacity(found.len());
+        found.retain(|enr| seen.insert(enr.node_id()));
         Ok(self.guard.retain_unbanned(found))
     }
 
@@ -1233,6 +1266,7 @@ mod tests {
             udp_port: port,
             mode,
             sweep_interval,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
         };
         let mut discovery = Discovery::new(enr, key, &config).unwrap();
         let events = discovery.start().await?;
@@ -1969,6 +2003,7 @@ mod tests {
                 udp_port: port,
                 mode: NetworkMode::Devnet,
                 sweep_interval: SWEEP_INTERVAL,
+                query_timeout: DEFAULT_QUERY_TIMEOUT,
             };
             let mut discovery = Discovery::new(enr, key, &config)
                 .unwrap()
@@ -2343,7 +2378,8 @@ mod tests {
 
     /// As above, for a lookup with a predicate of its own: the stale copy is on our fork but
     /// lacks what the predicate wants (attestation subnet 0), so only the check of every
-    /// result against the predicate again keeps it out.
+    /// result against the predicate again keeps it out. The fresh one comes from the table, where
+    /// the lookup put it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn find_peers_matching_checks_every_result_against_the_predicate_again() {
         let ours = sepolia_fields(274_175);
@@ -2361,11 +2397,19 @@ mod tests {
             verdict
         };
         let found = a.find_peers_matching(target, wanted.clone(), 1).await;
-        assert_eq!(found.unwrap(), []);
+        assert_eq!(found.unwrap(), std::slice::from_ref(&nodes.fresh));
         {
+            // The lookup: the stale copy of the table, then the fresh one of `x`. Then the
+            // checks: the stale copy that discv5 gave, and the fresh one that is in the table now.
             let verdicts = verdicts.lock().unwrap();
-            assert!(verdicts.contains(&true), "`x` gave no fresh copy");
-            assert_eq!(verdicts.last(), Some(&false), "discv5 gave no stale copy");
+            assert!(
+                verdicts[..verdicts.len() - 2].contains(&true),
+                "`x` gave no fresh copy: {verdicts:?}"
+            );
+            assert!(
+                verdicts.ends_with(&[false, true]),
+                "discv5 gave no stale copy: {verdicts:?}"
+            );
         }
         let found = a.find_peers_matching(target, wanted, 1).await.unwrap();
         assert_eq!(found, std::slice::from_ref(&nodes.fresh));
@@ -2389,8 +2433,68 @@ mod tests {
         let filter = a.filter();
         assert!(filter.accepts(&nodes.stale) && !filter.accepts_exact(&nodes.stale));
         let find = async || a.find_peers_matching(target, wants_subnet_0, 1).await;
-        assert_eq!(find().await.unwrap(), []);
+        // The table has the fresh one once the lookup ends.
         assert_eq!(find().await.unwrap(), std::slice::from_ref(&nodes.fresh));
+        assert_eq!(find().await.unwrap(), std::slice::from_ref(&nodes.fresh));
+    }
+
+    /// discv5 returns only the peers that answered the lookup. The other records of the routing
+    /// table that match come after them, more than `max_peers` too, and a node that is in both
+    /// comes once. A banned node, one on another fork and one that does not match stay out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn find_peers_matching_adds_the_matching_peers_of_the_table() {
+        let ours = sepolia_fields(274_175);
+        let other = sepolia_fields(274_176);
+        let (a, _a_events) = node(&ours).await;
+        let (live, _live_events) = node(&ours).await;
+        live.set_attnets_and_cgc(1, None).unwrap();
+        // The port of every other record: bound, and nothing answers on it.
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let record = |fork: &ForkFields, attnets: u64| {
+            let key = CombinedKey::generate_secp256k1();
+            let mut enr = loopback_enr(&key, fork, port);
+            crate::enr::set_attnets(&mut enr, &key, attnets).unwrap();
+            enr
+        };
+        let known = [record(&ours, 0b01), record(&ours, 0b11)];
+        let unwanted = record(&ours, 0b10);
+        let off_fork = record(&other, 0b01);
+        let banned = record(&ours, 0b01);
+        let live = live.local_enr();
+        a.set_banned(&[(banned.node_id(), Duration::from_secs(3600))]);
+        for enr in known.iter().chain([&live, &unwanted, &off_fork]) {
+            a.add_enr(enr.clone()).unwrap();
+        }
+        // discv5 can add the record of a banned node again.
+        let _ = insert_unchecked(&a, &banned);
+        for enr in [&unwanted, &off_fork, &banned] {
+            assert!(
+                in_table(&a, &enr.node_id()),
+                "the control: it is in the table"
+            );
+        }
+
+        // Towards `live`, for one peer: the lookup asks `live` alone.
+        let found = a.find_peers_matching(live.node_id(), wants_subnet_0, 1);
+        let found = found.await.unwrap();
+        assert_eq!(found[0], live, "the peer of the lookup comes first");
+        assert_eq!(found.len(), 1 + known.len(), "{found:?}");
+        assert_eq!(ids(&found[1..]), ids(&known));
+    }
+
+    /// A lookup ends before the longest `FindPeers` request does, so its peers are not lost, and
+    /// discv5 gets the timeout of the configuration.
+    #[test]
+    fn a_lookup_ends_before_its_request() {
+        assert!(DEFAULT_QUERY_TIMEOUT < crate::subnet_query::MAX_REQUEST_TIME);
+        let config = DiscoveryConfig::new(Ipv4Addr::LOCALHOST.into(), NetworkMode::Public);
+        assert_eq!(config.discv5().query_timeout, DEFAULT_QUERY_TIMEOUT);
+        let config = DiscoveryConfig {
+            query_timeout: Duration::from_secs(3),
+            ..config
+        };
+        assert_eq!(config.discv5().query_timeout, Duration::from_secs(3));
     }
 
     /// The lookup predicate passes a record only when the filter (fork digest, IP rules) and
@@ -2703,6 +2807,18 @@ mod tests {
         assert_eq!(
             err,
             Some(ServiceError::Setup("the table sweep interval is zero"))
+        );
+
+        // So is a query timeout of zero.
+        let zero = DiscoveryConfig {
+            query_timeout: Duration::ZERO,
+            ..config
+        };
+        let key = CombinedKey::generate_secp256k1();
+        let err = Discovery::new(loopback_enr(&key, &fields, 9), key, &zero).err();
+        assert_eq!(
+            err,
+            Some(ServiceError::Setup("the lookup query timeout is zero"))
         );
 
         // Public mode: a loopback record never enters the routing table.

@@ -94,7 +94,11 @@ rules are discv5's `table_filter`, a bare `fn` pointer, so it cannot hold the fo
 
 - **Lookups** (`Discovery::find_peers_matching`, `Discovery::find_peers` for any peer) run
   `find_node_predicate` with the fork digest, the IP rules and the lookup's own predicate, and
-  check every returned record against them again (`FindPeers` wants our exact digest).
+  check every returned record against them again (`FindPeers` wants our exact digest). A lookup
+  ends after `DiscoveryConfig::query_timeout` (`DEFAULT_QUERY_TIMEOUT`, 15 s) with the peers it
+  has, before the 60 s limit of a `FindPeers` request (`MAX_REQUEST_TIME`). discv5 returns only
+  peers that answered the lookup, so `find_peers_matching` adds the other matching records of the
+  routing table, without banned nodes, one record for each node.
 - **Events** (`Events::next`) surface `Discovered` and `SessionEstablished` only for records
   on our fork digest within the IP rules, and a session only from a source address within the
   IP rules.

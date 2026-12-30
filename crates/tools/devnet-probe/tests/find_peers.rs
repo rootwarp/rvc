@@ -5,16 +5,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use cl_discv5::enr::{
-    build_local_enr, set_attnets, set_cgc, CombinedKey, Enr, LocalAddr, DEFAULT_QUIC_PORT,
+    build_local_enr, fork_id, set_attnets, set_cgc, CombinedKey, Enr, LocalAddr, NodeId,
+    DEFAULT_QUIC_PORT,
 };
-use cl_discv5::server::{DiscoveryServer, PeerFeed};
+use cl_discv5::server::{DiscoveryServer, PeerFeed, PeerSource};
 use cl_discv5::service::{Discovery, DiscoveryConfig, Events, NetworkMode, ServiceError};
+use cl_discv5::subnet_query::{Wanted, MAX_CONCURRENT_LOOKUPS};
 use consensus_types::das;
 use consensus_types::primitives::U256;
 use devnet_probe::fixtures::{devnet, now_ms, on_free_udp_port, FixtureChain, SPEC};
 use p2p_wire::enr::ForkFields;
+use p2p_wire::rpc::messages::ForkDigest;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A running node with these `attnets`; without a `cgc`, its record has no such field.
 async fn node(attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
@@ -188,16 +192,16 @@ async fn columns_give_only_matching_peers_by_overlap() {
     assert_eq!(out.lines().filter(met).count(), 4, "{out}");
 }
 
-/// `--discv5-socket`: a cl-discv5 server that runs, on the network of `--api`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_running_cl_discv5_is_asked_over_its_socket() {
-    let net = net().await;
-    let (own, _events) = node(0, Some(4)).await;
-    own.add_enr(net.boot.clone()).unwrap();
+/// Runs the binary against a cl-discv5 server over `source` (`--discv5-socket`), on the network of
+/// `--api`.
+async fn probe_running<S: PeerSource>(
+    source: S,
+    args: &[&str],
+) -> (Option<i32>, String, Vec<String>) {
     let link = ipc::Link::network(Arc::clone(devnet().network()), 1).unwrap();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let slots = Arc::new(|| u64::try_from(now_ms() / 1000).unwrap());
-    let server = DiscoveryServer::new(link, Arc::new(own), PeerFeed::default(), stopped, slots);
+    let server = DiscoveryServer::new(link, Arc::new(source), PeerFeed::default(), stopped, slots);
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cl-discv5.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -213,21 +217,72 @@ async fn a_running_cl_discv5_is_asked_over_its_socket() {
         s.spec = Some(SPEC.into());
     });
     let api = format!("http://{}", chain.serve().await.addr);
-    let socket = socket.to_str().unwrap();
-    let (code, out, ids) = probe(&[
-        "--discv5-socket",
-        socket,
-        "--api",
-        &api,
-        "--attnets",
-        "1,2",
-        "--min-peers",
-        "2",
-    ])
-    .await;
+    let server = ["--discv5-socket", socket.to_str().unwrap(), "--api", &api];
+    probe(&[&server[..], args].concat()).await
+}
+
+/// `--discv5-socket`: a cl-discv5 server that runs, on the network of `--api`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_cl_discv5_is_asked_over_its_socket() {
+    let net = net().await;
+    let (own, _events) = node(0, Some(4)).await;
+    own.add_enr(net.boot.clone()).unwrap();
+    let (code, out, ids) = probe_running(own, &["--attnets", "1,2", "--min-peers", "2"]).await;
     assert_eq!(code, Some(0), "{out}");
     let want: Vec<String> = net.records[..2].iter().map(id).collect();
     assert_eq!(ids[ids.len() - 2..], want, "{out}");
+}
+
+/// Lookups that end only in groups of [`MAX_CONCURRENT_LOOKUPS`], each with the one record.
+struct Together {
+    record: Enr,
+    group: tokio::sync::Barrier,
+}
+
+impl PeerSource for Together {
+    fn local_enr(&self) -> Enr {
+        self.record.clone()
+    }
+
+    fn table_records(&self) -> Vec<Enr> {
+        Vec::new()
+    }
+
+    fn fork_digest(&self) -> ForkDigest {
+        fork_id(&self.record).unwrap().fork_digest
+    }
+
+    fn set_attnets_and_cgc(&self, _: u64, _: Option<u64>) -> Result<bool, ServiceError> {
+        unreachable!("no UpdateEnr in these tests")
+    }
+
+    fn set_banned(&self, _: &[(NodeId, Duration)]) {}
+
+    fn is_banned(&self, _: &NodeId) -> bool {
+        false
+    }
+
+    async fn find_matching(&self, _: Wanted, _: usize) -> Result<Vec<Enr>, ServiceError> {
+        self.group.wait().await;
+        Ok(vec![self.record.clone()])
+    }
+}
+
+/// `--each-column` asks for [`MAX_CONCURRENT_LOOKUPS`] columns at once: one at a time, no lookup
+/// here would end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_column_runs_its_lookups_together() {
+    let (supernode, _events) = node(0, Some(128)).await;
+    let source = Together {
+        record: supernode.local_enr(),
+        group: tokio::sync::Barrier::new(MAX_CONCURRENT_LOOKUPS),
+    };
+    let each = ["--each-column", "0,1,2,3,4,5,6,7", "--min-per-column", "1"];
+    let args = [&each[..], &["--deadline", "20"]].concat();
+    let (code, out, _) = probe_running(source, &args).await;
+    assert_eq!(code, Some(0), "{out}");
+    let met = |l: &&str| l.contains("PASS") && l.contains("minimum: 1 distinct");
+    assert_eq!(out.lines().filter(met).count(), 8, "{out}");
 }
 
 #[tokio::test]

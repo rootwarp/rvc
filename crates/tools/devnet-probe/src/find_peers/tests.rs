@@ -243,6 +243,35 @@ fn arguments() {
     }
 }
 
+/// Every query of a run has a lookup, [`MAX_CONCURRENT_LOOKUPS`] at once, before the deadline, with
+/// time left: 8 sampling columns too. A run with few queries has the default.
+#[test]
+fn the_lookups_of_all_queries_fit_in_the_deadline() {
+    let run = |columns: usize, rest: &str| {
+        let csv: Vec<String> = (0..columns).map(|c| c.to_string()).collect();
+        let boot = record(0, None).to_base64();
+        let text = format!("--bootnode {boot} --each-column {} {rest}", csv.join(","));
+        parse(&args(&text)).unwrap()
+    };
+    for (columns, rest) in [
+        (1, ""),
+        (8, ""),
+        (8, "--deadline 60"),
+        (9, "--deadline 10"),
+        (128, ""),
+        (128, "--deadline 1"),
+    ] {
+        let args = run(columns, rest);
+        assert_eq!(args.queries.len(), columns);
+        let rounds = u32::try_from(columns.div_ceil(MAX_CONCURRENT_LOOKUPS)).unwrap();
+        let lookups = args.query_timeout() * rounds;
+        assert!(!lookups.is_zero(), "{columns} {rest}");
+        assert!(lookups < args.deadline, "{columns} {rest}: {lookups:?}");
+    }
+    assert_eq!(run(8, "").query_timeout(), Duration::from_secs(12));
+    assert_eq!(run(2, "").query_timeout(), DEFAULT_QUERY_TIMEOUT);
+}
+
 /// The bootnodes give the fork if nothing else does, so they must agree on it.
 #[test]
 fn bootnodes_on_two_forks_give_none() {

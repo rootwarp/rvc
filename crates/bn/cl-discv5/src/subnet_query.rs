@@ -26,11 +26,13 @@
 //!   lookup ends, whatever becomes of the request (discv5 cannot cancel a lookup it started; it
 //!   ends at its query timeout). So the deadline bounds the request, not its lookup, and a request
 //!   cancelled while it waits leaves the queue without starting one. Each lookup asks for
-//!   [`MAX_TARGET`] peers whatever the request's `target`, and its ranked peers are cached by
-//!   query for the rest of the slot ([`SlotClock`]) at our fork digest: a hit runs no lookup. A
-//!   new slot or fork digest empties the cache; it holds at most [`MAX_CACHE_ENTRIES`] queries and
-//!   drops the oldest first (a hit does not refresh one). A failed lookup, one that ends in a
-//!   later slot, or one whose request is gone (its peers are dropped) is not cached.
+//!   [`MAX_TARGET`] peers whatever the request's `target`, and the matching peers of the routing
+//!   table come with them. All of them are ranked, so the best come first wherever they are from,
+//!   and are cached by query for the rest of the slot ([`SlotClock`]) at our fork digest: a hit
+//!   runs no lookup. A new slot or fork digest empties the cache; it holds at most
+//!   [`MAX_CACHE_ENTRIES`] queries and drops the oldest first (a hit does not refresh one). A
+//!   failed lookup, one that ends in a later slot, or one whose request is gone (its peers are
+//!   dropped) is not cached.
 
 use crate::enr::{Enr, EnrFields, NodeId};
 use crate::service::ServiceError;
@@ -57,8 +59,9 @@ pub const MAX_TARGET: usize = 16;
 pub const MAX_CONCURRENT_LOOKUPS: usize = 2;
 /// The most `FindPeers` requests that wait or run at once \[est\].
 pub const MAX_PENDING_REQUESTS: usize = 16;
-/// The longest that a `FindPeers` request waits for its peers, whatever its `grpc-timeout`:
-/// discv5's own `query_timeout`, after which a lookup ends.
+/// The longest that a `FindPeers` request waits for its peers, whatever its `grpc-timeout`. A
+/// lookup ends well before it
+/// ([`DEFAULT_QUERY_TIMEOUT`](crate::service::DEFAULT_QUERY_TIMEOUT)).
 pub const MAX_REQUEST_TIME: Duration = Duration::from_secs(60);
 /// The most queries whose peers the cache holds within a slot.
 pub const MAX_CACHE_ENTRIES: usize = 64;

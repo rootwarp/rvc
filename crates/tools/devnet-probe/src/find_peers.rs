@@ -16,8 +16,9 @@
 //!   an empty one is 0.
 //! - **Rounds**: a query with fewer distinct matching candidates than it needs is asked again until
 //!   the deadline, which all queries share. Every answer that differs from the one before is
-//!   judged. At most [`MAX_CONCURRENT_LOOKUPS`] queries run at once, as the server allows. The
-//!   server caches an answer for the rest of its slot; ours counts a second as a slot, so that each
+//!   judged. At most [`MAX_CONCURRENT_LOOKUPS`] queries run at once, as the server allows. A
+//!   lookup of our own server ends in time for each query to have one before the deadline
+//!   ([`FindPeersArgs::query_timeout`]). The server caches an answer for the rest of its slot; ours counts a second as a slot, so that each
 //!   round is a new lookup.
 
 use crate::api::{hex0x, ProbeApi, DEFAULT_API_TIMEOUT};
@@ -26,7 +27,7 @@ use crate::devnet::Devnet;
 use crate::report::Check;
 use cl_discv5::enr::{build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr, DEFAULT_QUIC_PORT};
 use cl_discv5::server::{DiscoveryServer, PeerFeed};
-use cl_discv5::service::{Discovery, DiscoveryConfig, Events, NetworkMode};
+use cl_discv5::service::{Discovery, DiscoveryConfig, Events, NetworkMode, DEFAULT_QUERY_TIMEOUT};
 use cl_discv5::subnet_query::{MAX_CONCURRENT_LOOKUPS, MAX_TARGET};
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS};
 use consensus_types::primitives::U256;
@@ -120,6 +121,19 @@ pub struct FindPeersArgs {
     pub target: usize,
     /// How long all queries together may take.
     pub deadline: Duration,
+}
+
+impl FindPeersArgs {
+    /// How long a lookup of our own cl-discv5 runs at most: [`DEFAULT_QUERY_TIMEOUT`], or less if
+    /// the queries, [`MAX_CONCURRENT_LOOKUPS`] at once, would not all have one within the
+    /// deadline. The share of one more lookup stays free: 8 columns in 60 s get 12 s each, as 4
+    /// times 15 s would leave the last two no time to answer.
+    #[must_use]
+    pub fn query_timeout(&self) -> Duration {
+        let rounds = self.queries.len().div_ceil(MAX_CONCURRENT_LOOKUPS);
+        let shares = u32::try_from(rounds + 1).unwrap_or(u32::MAX);
+        DEFAULT_QUERY_TIMEOUT.min(self.deadline / shares)
+    }
 }
 
 /// The number `text`, from `min` to `max`.
@@ -473,12 +487,9 @@ async fn connect(socket: &Path, uid: u32) -> Result<DiscoveryServiceClient<Chann
     Ok(DiscoveryServiceClient::new(channel))
 }
 
-/// Our discv5 on `listen`, or on a free port of its IP if the port is 0.
-async fn discv5(
-    listen: SocketAddr,
-    mode: NetworkMode,
-    fork: &ForkFields,
-) -> Result<(Discovery, Events), String> {
+/// Our discv5 on the listen address of `args`, or on a free port of its IP if the port is 0.
+async fn discv5(args: &FindPeersArgs, fork: &ForkFields) -> Result<(Discovery, Events), String> {
+    let listen = args.listen;
     let ip = match listen.ip() {
         IpAddr::V4(ip) => ip,
         IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
@@ -500,8 +511,9 @@ async fn discv5(
             quic_port: DEFAULT_QUIC_PORT,
         };
         let enr = build_local_enr(&key, fork, CUSTODY_REQUIREMENT, &addr);
-        let mut config = DiscoveryConfig::new(listen.ip(), mode);
+        let mut config = DiscoveryConfig::new(listen.ip(), args.mode);
         config.udp_port = port;
+        config.query_timeout = args.query_timeout();
         let discovery = Discovery::new(enr.map_err(|e| e.to_string())?, key, &config);
         let mut discovery = discovery.map_err(|e| e.to_string())?;
         match discovery.start().await {
@@ -519,7 +531,7 @@ async fn serve(
     records: &[Enr],
     check: &mut Check,
 ) -> Result<Server, String> {
-    let (discovery, mut events) = discv5(args.listen, args.mode, &net.fork).await?;
+    let (discovery, mut events) = discv5(args, &net.fork).await?;
     let mut refused = String::new();
     let mut added = 0;
     for enr in records {

@@ -748,3 +748,24 @@ async fn results_ranked_by_coverage() {
     );
     assert_eq!(lookups.started(), 1);
 }
+
+/// The peers can be more than [`MAX_TARGET`], as those of the routing table come with those of the
+/// lookup: all are ranked before the target takes the first ones, so the best peer is first
+/// although it came last.
+#[tokio::test(start_paused = true)]
+async fn every_peer_is_ranked_before_the_target_is_taken() {
+    let attnets = |bits: u64| record(Some(&fork()), &[("attnets", &bits.to_le_bytes())]);
+    let mut records: Vec<Enr> = (0..2 * MAX_TARGET).map(|_| attnets(0b01)).collect();
+    let best = attnets(0b11);
+    records.push(best.clone());
+    let (_open, gate) = watch::channel(usize::MAX);
+    let lookups = Lookups::new(records, gate);
+    let slot = Arc::new(AtomicU64::new(1));
+    let (server, link, _stop) = serve(&lookups, &slot);
+    for target in [1, MAX_TARGET] {
+        let wanted = find(&[0, 1], &[], target as u32, &link);
+        let found = candidates(&mut opened(&server, wanted).await).await;
+        assert_eq!(found.len(), target);
+        assert_eq!(found[0], best.to_base64());
+    }
+}

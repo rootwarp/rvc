@@ -1102,7 +1102,10 @@ then:
 - `predicate`: every candidate serves at least one wanted subnet or column.
 - `ranking`: the overlap never increases from one candidate to the next.
 - `minimum`: at least `--min-peers` (default 1) or `--min-per-column` (default 3) distinct candidates
-  match within `--deadline` (default 60 s). All queries share the deadline.
+  match within `--deadline` (default 60 s). All queries share the deadline, and two run at once.
+  A lookup of its own server takes at most 15 s, or less if all queries need it: 12 s for 8
+  columns in 60 s. The server at `--discv5-socket` keeps its 15 s, so give 8 columns there
+  `--deadline 75` or more.
 
 It exits 0 on a pass, 1 on a failure and 64 on a usage error.
 

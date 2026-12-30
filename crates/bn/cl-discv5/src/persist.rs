@@ -165,7 +165,7 @@ fn with_seq(template: &Enr, key: &CombinedKey, seq: u64) -> Option<Enr> {
 mod tests {
     use super::*;
     use crate::enr::{build_local_enr, CombinedKey, LocalAddr};
-    use crate::service::{Discovery, DiscoveryConfig, NetworkMode};
+    use crate::service::{Discovery, DiscoveryConfig, NetworkMode, DEFAULT_QUERY_TIMEOUT};
     use p2p_wire::enr::ForkFields;
     use std::net::Ipv4Addr;
 
@@ -207,6 +207,7 @@ mod tests {
             udp_port: 0,
             mode: NetworkMode::Local,
             sweep_interval: std::time::Duration::from_secs(3600),
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
         };
         let discovery = Discovery::new(local, local_key, &config).unwrap();
         discovery.add_enr(a.clone()).unwrap();
