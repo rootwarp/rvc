@@ -95,12 +95,11 @@ impl Candidate {
     #[must_use]
     pub fn from_wire(wire: &pb::PeerCandidate, mode: NetworkMode) -> Option<Self> {
         let peer: PeerId = wire.peer_id.parse().ok()?;
-        let allowed = ip_rule(mode);
         let addrs: Vec<Multiaddr> = crate::transport::order_dials(
             wire.multiaddrs
                 .iter()
                 .filter_map(|a| a.parse::<Multiaddr>().ok())
-                .filter(|a| dial_ip(a).is_some_and(allowed))
+                .filter(|a| may_dial(a, mode))
                 .collect(),
         )
         .into_iter()
@@ -111,6 +110,11 @@ impl Candidate {
         let enr = enr.map(Arc::from);
         (!addrs.is_empty()).then_some(Self { peer, addrs, enr })
     }
+}
+
+/// Whether `addr` is a dialable address whose IP passes the rule of `mode`.
+fn may_dial(addr: &Multiaddr, mode: NetworkMode) -> bool {
+    dial_ip(addr).is_some_and(ip_rule(mode))
 }
 
 /// The IP of a dialable `/ip4|ip6/<addr>/tcp/<port>` or `/udp/<port>/quic-v1` address.
@@ -161,8 +165,8 @@ struct Slot {
 pub struct Dialer {
     target: usize,
     statics: Vec<PinnedPeer>,
-    /// Whether subnets are counted: on a public network.
-    per_subnet: bool,
+    /// The IP rule of the addresses. Subnets are counted on a public network.
+    mode: NetworkMode,
     candidates: HashMap<PeerId, Known>,
     /// Candidates, oldest first.
     order: VecDeque<PeerId>,
@@ -184,7 +188,7 @@ impl Dialer {
         Self {
             target,
             statics,
-            per_subnet: mode == NetworkMode::Public,
+            mode,
             candidates: HashMap::new(),
             order: VecDeque::new(),
             connected: HashSet::new(),
@@ -205,10 +209,20 @@ impl Dialer {
         self.target = target;
     }
 
+    /// `addr` of `peer` as it may be dialled, without the `/p2p/<peer>` that the swarm adds to the
+    /// address of a dial. `None` for an address that the IP rule of the mode or its form refuses.
+    #[must_use]
+    pub(crate) fn dialable(&self, peer: &PeerId, mut addr: Multiaddr) -> Option<Multiaddr> {
+        if matches!(addr.iter().last(), Some(Protocol::P2p(id)) if id == *peer) {
+            addr.pop();
+        }
+        may_dial(&addr, self.mode).then_some(addr)
+    }
+
     /// The subnets that a peer at `addrs` counts in, each once.
     fn subnets(&self, addrs: &[Multiaddr]) -> Vec<AnswerBucket> {
         let mut subnets = Vec::new();
-        if self.per_subnet {
+        if self.mode == NetworkMode::Public {
             for subnet in addrs.iter().filter_map(|a| AnswerPrefixes::default().of(a)) {
                 if !subnets.contains(&subnet) {
                     subnets.push(subnet);

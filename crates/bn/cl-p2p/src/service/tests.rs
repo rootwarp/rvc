@@ -16,6 +16,8 @@ use p2p_wire::rpc::messages::{
 use p2p_wire::rpc::protocols::{Request, ResponseChunk, ResultCode};
 use prometheus_client::registry::Registry;
 
+mod peer_db;
+
 pub(super) fn body(columns: Vec<u64>, digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
     pb::WatchSubscriptionsResponseBody {
         custody_columns: columns,

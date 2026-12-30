@@ -50,8 +50,11 @@
 //!   reads it before the swarm is built, so the bans hold from the first dial and the first
 //!   accept. cl-discv5 gets the list too.
 //! - **The peer DB** ([`crate::persist::PeerDb`]): peers, addresses, last-seen, score and bans,
-//!   written every 30 s and on SIGTERM. After the first subscriptions, the start dials the
-//!   best known peers.
+//!   written every 30 s and on SIGTERM. It has the addresses of the connections that pass the
+//!   `mode`'s IP rule, and never the ones that a peer advertises in identify. It has at most
+//!   [`crate::persist::MAX_PEERS`] peers: the connected ones, then the best scores. After the first
+//!   subscriptions, the start dials the best known peers, under the bans, the IP rule and the caps
+//!   that hold for the candidates of cl-discv5.
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction,transport}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
@@ -118,7 +121,7 @@ use ipc::hello::{NetworkHello, Preset};
 use ipc::Link;
 use libp2p::identity::Keypair;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{identify, PeerId, Swarm};
+use libp2p::{identify, Multiaddr, PeerId, Swarm};
 use p2p_wire::ip::NetworkMode;
 use pb::gossip_service_client::GossipServiceClient;
 use std::path::Path;
@@ -805,6 +808,11 @@ fn current_slot(network: &NetworkHello) -> impl Fn() -> u64 + Send + 'static {
     }
 }
 
+/// The wall clock in Unix milliseconds.
+fn unix_ms() -> u64 {
+    u64::try_from(ipc::hello::system_ms()).unwrap_or(u64::MAX)
+}
+
 /// Runs `task`; its fault goes to `fatal`, which stops the process (the first fault wins).
 async fn fail_on(
     fatal: mpsc::Sender<ServeError>,
@@ -1046,7 +1054,7 @@ pub struct Owner<E: EthSpec> {
     verdicts: mpsc::UnboundedReceiver<validate::lanes::Judged>,
     /// The peer DB; `None` in a test owner that has no state directory.
     peer_db: Option<crate::persist::PeerDb>,
-    /// Peers seen this run, for the peer DB.
+    /// Peers seen this run, for the peer DB: at most [`crate::persist::MAX_PEERS`].
     known: std::collections::HashMap<PeerId, crate::persist::PeerRecord>,
     /// chain.v1 health and the AC8 grace.
     health: Arc<crate::chain_link::Health>,
@@ -1140,7 +1148,9 @@ impl<E: EthSpec> Owner<E> {
         ended
     }
 
-    /// Dials the best known peers from the peer DB, after subscriptions are restored.
+    /// Gives the best known peers of the peer DB to the dialer, after subscriptions are restored.
+    /// The file is no authority: the bans, the IP rule and the caps of a candidate hold for each
+    /// peer in it. The bans of the swarm are the newer ones, from `bans.json`.
     fn restore_peers(&mut self) {
         let Some(db) = &self.peer_db else {
             return;
@@ -1148,11 +1158,20 @@ impl<E: EthSpec> Owner<E> {
         let Ok(snapshot) = db.load() else {
             return;
         };
-        for record in crate::persist::best_peers(&snapshot.peers, self.target_peers) {
-            if snapshot.bans.iter().any(|ban| ban.peer == record.peer) || record.addrs.is_empty() {
-                continue;
-            }
-            self.dialer.add(peers::Candidate {
+        let bans = &self.swarm.behaviour().bans;
+        let mut known = snapshot.peers;
+        known.retain_mut(|record| {
+            let peer = record.peer;
+            record.addrs = std::mem::take(&mut record.addrs)
+                .into_iter()
+                .filter_map(|addr| self.dialer.dialable(&peer, addr))
+                .take(peers::MAX_ADDRS)
+                .collect();
+            let banned = bans.is_banned(&peer) || snapshot.bans.iter().any(|ban| ban.peer == peer);
+            !banned && !record.addrs.is_empty()
+        });
+        for record in crate::persist::best_peers(&known, self.target_peers) {
+            self.add_candidate(peers::Candidate {
                 peer: record.peer,
                 addrs: record.addrs,
                 enr: None,
@@ -1160,13 +1179,71 @@ impl<E: EthSpec> Owner<E> {
         }
     }
 
-    /// Writes the peer DB.
-    fn save_peers(&self) {
+    /// The score of `peer` in gossipsub now: 0 for a peer that it does not know.
+    fn live_score(&self, peer: &PeerId) -> f64 {
+        let gossip = self.swarm.behaviour().gossipsub.as_ref();
+        gossip
+            .and_then(|g| g.gossipsub().peer_score(peer))
+            .unwrap_or(0.0)
+    }
+
+    /// Brings the known peers to now: a connected peer is seen now and has its live score. After a
+    /// peer left, gossipsub keeps only a score that is not above 0, so its last score stays unless
+    /// the live one is below 0.
+    fn refresh_known(&mut self) {
+        let now = unix_ms();
+        let mut known = std::mem::take(&mut self.known);
+        for (peer, record) in &mut known {
+            let live = self.live_score(peer);
+            let connected = self.connected.contains(peer);
+            if connected {
+                record.last_seen_unix_ms = now;
+            }
+            if connected || live < 0.0 {
+                record.score = live;
+            }
+        }
+        self.known = known;
+    }
+
+    /// `peer` connected at `address`, which was `dialled` by us or is where it came from.
+    fn seen(&mut self, peer: PeerId, address: Multiaddr, dialled: bool) {
+        let score = self.live_score(&peer);
+        let address = self.dialer.dialable(&peer, address);
+        if !self.known.contains_key(&peer) {
+            crate::persist::make_room(&mut self.known, |p| self.connected.contains(p));
+        }
+        let record = self
+            .known
+            .entry(peer)
+            .or_insert_with(|| crate::persist::PeerRecord {
+                peer,
+                addrs: Vec::new(),
+                last_seen_unix_ms: 0,
+                score,
+            });
+        record.last_seen_unix_ms = unix_ms();
+        record.score = score;
+        // The port of an inbound connection is seldom one that the peer listens on, so its address
+        // counts only while there is no other.
+        if let Some(address) = address.filter(|_| dialled || record.addrs.is_empty()) {
+            record.addrs.retain(|known| *known != address);
+            record.addrs.insert(0, address);
+            record.addrs.truncate(peers::MAX_ADDRS);
+        }
+    }
+
+    /// Writes the peer DB, with the live scores.
+    fn save_peers(&mut self) {
+        if self.peer_db.is_none() {
+            return;
+        }
+        self.refresh_known();
         let Some(db) = &self.peer_db else {
             return;
         };
         let snapshot = crate::persist::PeerSnapshot {
-            peers: self.known.values().cloned().collect(),
+            peers: crate::persist::ranked(&self.known, |peer| self.connected.contains(peer)),
             bans: self.swarm.behaviour().bans.active(),
         };
         if let Err(e) = db.save(&snapshot) {
@@ -1346,23 +1423,7 @@ impl<E: EthSpec> Owner<E> {
                 let enr = self.dialer.enr(&peer_id).cloned();
                 self.connected
                     .opened(peer_id, address.clone(), direction, enr);
-                let score = self
-                    .swarm
-                    .behaviour()
-                    .gossipsub
-                    .as_ref()
-                    .and_then(|g| g.gossipsub().peer_score(&peer_id))
-                    .unwrap_or(0.0);
-                self.known.insert(
-                    peer_id,
-                    crate::persist::PeerRecord {
-                        peer: peer_id,
-                        addrs: vec![address],
-                        last_seen_unix_ms: u64::try_from(ipc::hello::system_ms())
-                            .unwrap_or(u64::MAX),
-                        score,
-                    },
-                );
+                self.seen(peer_id, address, endpoint.is_dialer());
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
@@ -1384,12 +1445,10 @@ impl<E: EthSpec> Owner<E> {
             SwarmEvent::Behaviour(SpecBehaviourEvent::Identify(event)) => {
                 log_identify(&event);
                 if let identify::Event::Received { peer_id, info, .. } = event {
+                    // Not `info.listen_addrs`: a peer can advertise any address, also one of our
+                    // own network or of somebody else.
                     if let Some(record) = self.known.get_mut(&peer_id) {
-                        if !info.listen_addrs.is_empty() {
-                            record.addrs = info.listen_addrs.clone();
-                        }
-                        record.last_seen_unix_ms =
-                            u64::try_from(ipc::hello::system_ms()).unwrap_or(u64::MAX);
+                        record.last_seen_unix_ms = unix_ms();
                     }
                     self.feed.identified(peer_id, info.agent_version);
                 }

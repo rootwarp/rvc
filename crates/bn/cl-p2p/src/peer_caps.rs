@@ -14,7 +14,8 @@
 //! - **Established inbound, per IP** ([`PeerCapsConfig::max_established_incoming_per_ip`], 8
 //!   by default \[est\]), checked in `handle_established_inbound_connection`. An IPv4 address
 //!   counts on its own and an IPv6 address by its /58, the buckets `connection_limits` uses for
-//!   its pending cap, so rotating through one allocation buys nothing. A remote address without
+//!   its pending cap, so rotating through one allocation buys nothing. An IPv4-mapped IPv6 address
+//!   (a peer on a dual-stack listener) counts as its IPv4 address. A remote address without
 //!   an IP (a relay, `/memory`) has no per-IP count. Our own dials are never counted.
 //! - **Established inbound, per subnet** ([`PeerCapsConfig::max_established_incoming_per_subnet`],
 //!   16 by default \[est\]): one IPv4 /24 or IPv6 /48. One subnet cannot take every inbound slot.
@@ -26,10 +27,9 @@
 //!
 //! A denial is a [`CapExceeded`] inside the swarm's `ConnectionDenied`.
 
-use crate::rpc::answer_bucket::{AnswerBucket, AnswerPrefixes};
+use crate::rpc::answer_bucket::{remote_ip, AnswerBucket, AnswerPrefixes};
 use libp2p::core::transport::PortUse;
 use libp2p::core::{ConnectedPoint, Endpoint};
-use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{
     dummy, ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
     THandlerOutEvent, ToSwarm,
@@ -38,7 +38,7 @@ use libp2p::{Multiaddr, PeerId};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::task::{Context, Poll};
 
 /// The caps [`PeerCaps`] enforces.
@@ -120,17 +120,16 @@ pub(crate) enum IpBucket {
 }
 
 impl IpBucket {
-    /// The bucket of `remote`, `None` if it starts with no IP.
+    /// The bucket of the IP `remote` starts with ([`remote_ip`]), `None` if it starts with no IP.
     pub(crate) fn of(remote: &Multiaddr) -> Option<Self> {
-        match remote.iter().next()? {
-            Protocol::Ip4(ip) => Some(Self::V4(ip)),
-            Protocol::Ip6(ip) => {
+        Some(match remote_ip(remote)?.to_canonical() {
+            IpAddr::V4(ip) => Self::V4(ip),
+            IpAddr::V6(ip) => {
                 let mut prefix = [0u8; 8];
                 prefix.copy_from_slice(&ip.octets()[..8]);
-                Some(Self::V6(u64::from_be_bytes(prefix) & !0x3f))
+                Self::V6(u64::from_be_bytes(prefix) & !0x3f)
             }
-            _ => None,
-        }
+        })
     }
 }
 
@@ -436,6 +435,27 @@ mod tests {
         assert!(inbound(&mut caps, 2, PeerId::random(), addr("2001:db8:0:3f::9", 1)).is_err());
         // The next /58: its own count.
         inbound(&mut caps, 3, PeerId::random(), addr("2001:db8:0:40::1", 1)).unwrap();
+    }
+
+    /// An IPv4 peer on a dual-stack listener has an IPv4-mapped address. It counts as its IPv4
+    /// address, together with the connections of an IPv4 listener, and not with every other one.
+    #[test]
+    fn an_ipv4_mapped_address_counts_as_its_ipv4_address() {
+        let bucket = |ip| IpBucket::of(&addr(ip, 1)).unwrap();
+        assert_eq!(
+            bucket("::ffff:1.2.3.4"),
+            IpBucket::V4(Ipv4Addr::new(1, 2, 3, 4))
+        );
+        assert_eq!(bucket("::ffff:1.2.3.4"), bucket("1.2.3.4"));
+        assert_ne!(bucket("::ffff:1.2.3.4"), bucket("::ffff:5.6.7.8"));
+        // A zone names the interface: the address after it counts.
+        let zoned: Multiaddr = "/ip6zone/eth0/ip6/fe80::1/tcp/1".parse().unwrap();
+        assert_eq!(IpBucket::of(&zoned), Some(bucket("fe80::1")));
+
+        let mut caps = caps(64, 1);
+        inbound(&mut caps, 1, PeerId::random(), addr("::ffff:1.2.3.4", 1)).unwrap();
+        inbound(&mut caps, 2, PeerId::random(), addr("::ffff:5.6.7.8", 1)).unwrap();
+        assert!(inbound(&mut caps, 3, PeerId::random(), addr("1.2.3.4", 2)).is_err());
     }
 
     #[test]

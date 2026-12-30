@@ -52,6 +52,7 @@ After a restart, cl-p2p loads the same node key from the systemd credential. The
 `state_dir` keeps `peers.json`: peer IDs, addresses, last-seen times, scores, and bans.
 The file is written every 30 s and on SIGTERM, through a temporary file and a rename.
 After the first subscriptions, the start dials the recent high-score peers from that file.
+The file has at most 1,024 peers, with the addresses of their connections and never the ones that a peer advertises. The bans, the IP rule and the AS cap hold for the peers that the start dials (#2068).
 cl-discv5 keeps `table.enrs` and `local.enr` in its `state_dir`. On start it adds each saved record before discv5 starts.
 The local ENR `seq` stays the same when the record content stays the same. A content change bumps `seq` by one.
 While chain.v1 is down, gossip IGNOREs without a Validate call, Status answers from the cache, and no peer is penalised.

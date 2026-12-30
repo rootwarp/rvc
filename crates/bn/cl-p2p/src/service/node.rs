@@ -214,6 +214,12 @@ impl ConnectedPeers {
         }
     }
 
+    /// Whether `peer` is connected.
+    #[must_use]
+    pub fn contains(&self, peer: &PeerId) -> bool {
+        self.0.contains_key(peer)
+    }
+
     /// The last connection of `peer` closed.
     pub fn closed(&mut self, peer: &PeerId) {
         self.0.remove(peer);

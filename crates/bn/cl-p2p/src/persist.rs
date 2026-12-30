@@ -4,6 +4,9 @@
 //! the target, and the directory is fsync'd. A crash at any point leaves the old content or the
 //! new one, never a mix.
 
+use libp2p::PeerId;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -85,15 +88,15 @@ pub const PEER_DB_EVERY: std::time::Duration = std::time::Duration::from_secs(30
 /// The most peers the DB keeps \[est\].
 pub const MAX_PEERS: usize = 1024;
 
-/// The longest [`PEER_DB_FILE`] read.
+/// The longest [`PEER_DB_FILE`] read or written.
 const MAX_PEER_DB_BYTES: u64 = 4 << 20;
 
 /// One known peer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerRecord {
     /// Its libp2p ID.
-    pub peer: libp2p::PeerId,
-    /// The addresses we last saw it at.
+    pub peer: PeerId,
+    /// The addresses of its connections that may be dialled, never the ones that it advertises.
     pub addrs: Vec<libp2p::Multiaddr>,
     /// When we last saw it, Unix milliseconds.
     pub last_seen_unix_ms: u64,
@@ -141,9 +144,15 @@ impl PeerDb {
     ///
     /// # Errors
     ///
-    /// The file could not be written; the one before is still there.
+    /// The file could not be written, or would be too long for [`Self::load`]
+    /// ([`io::ErrorKind::InvalidData`]); the one before is still there.
     pub fn save(&self, snapshot: &PeerSnapshot) -> io::Result<()> {
-        self.0.write(&encode(snapshot)?)
+        let bytes = encode(snapshot)?;
+        if bytes.len() as u64 > MAX_PEER_DB_BYTES {
+            let why = format!("{} bytes, more than {MAX_PEER_DB_BYTES}", bytes.len());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        self.0.write(&bytes)
     }
 }
 
@@ -266,6 +275,43 @@ fn decode(bytes: &[u8]) -> io::Result<PeerSnapshot> {
     Ok(PeerSnapshot { peers, bans })
 }
 
+/// The order in which peers are kept: the higher score, then the later last-seen time, then the
+/// peer ID, so that no two peers are equal.
+fn keep_order(a: &PeerRecord, b: &PeerRecord) -> Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms))
+        .then_with(|| a.peer.cmp(&b.peer))
+}
+
+/// The best [`MAX_PEERS`] of `known`, the best first: the `connected` peers, then the higher score,
+/// then the later last-seen time.
+#[must_use]
+pub fn ranked(
+    known: &HashMap<PeerId, PeerRecord>,
+    connected: impl Fn(&PeerId) -> bool,
+) -> Vec<PeerRecord> {
+    let mut peers: Vec<(bool, &PeerRecord)> = known
+        .values()
+        .map(|record| (connected(&record.peer), record))
+        .collect();
+    peers.sort_by(|(a_up, a), (b_up, b)| b_up.cmp(a_up).then_with(|| keep_order(a, b)));
+    let best = peers.into_iter().take(MAX_PEERS);
+    best.map(|(_, record)| record.clone()).collect()
+}
+
+/// Drops the last peers of [`ranked`] that are not `connected`, until `known` has room for one more
+/// within [`MAX_PEERS`].
+pub fn make_room(known: &mut HashMap<PeerId, PeerRecord>, connected: impl Fn(&PeerId) -> bool) {
+    while known.len() >= MAX_PEERS {
+        let idle = known.values().filter(|record| !connected(&record.peer));
+        let Some(last) = idle.max_by(|a, b| keep_order(a, b)).map(|r| r.peer) else {
+            return;
+        };
+        known.remove(&last);
+    }
+}
+
 /// The peers to dial first: recent, then high score, at most `slots`.
 #[must_use]
 pub fn best_peers(peers: &[PeerRecord], slots: usize) -> Vec<PeerRecord> {
@@ -291,7 +337,6 @@ pub fn mesh_ready(mesh_counts: impl IntoIterator<Item = usize>) -> bool {
 mod tests {
     use super::*;
     use crate::peers::bans::{Ban, BAN_DURATION};
-    use libp2p::PeerId;
     use tokio::time::Instant;
 
     fn peer(score: f64, seen: u64) -> PeerRecord {
@@ -375,6 +420,39 @@ mod tests {
             !tmp.exists(),
             "A successful save must remove the temporary file."
         );
+    }
+
+    /// The largest DB that the service writes is read again. A larger one, which the next start
+    /// would refuse, is not written, and the one before stays.
+    #[test]
+    fn a_save_stays_within_the_limit_of_a_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = PeerDb::new(dir.path());
+        let long = "/ip6/2001:db8:1111:2222:3333:4444:5555:6666/udp/65535/quic-v1";
+        let full = |addrs| PeerRecord {
+            addrs: vec![long.parse().unwrap(); addrs],
+            ..peer(-12_345.678_901_234_5, u64::MAX)
+        };
+        let longest = || Ban {
+            ip: Some("2001:db8:1111:2222:3333:4444:5555:6666".parse().unwrap()),
+            reason: "\u{1}".repeat(crate::peers::bans::MAX_REASON_BYTES),
+            ..ban()
+        };
+        let mut snapshot = PeerSnapshot {
+            peers: (0..MAX_PEERS)
+                .map(|_| full(crate::service::peers::MAX_ADDRS))
+                .collect(),
+            bans: (0..crate::peers::bans::MAX_BANS)
+                .map(|_| longest())
+                .collect(),
+        };
+        db.save(&snapshot).unwrap();
+        assert_eq!(db.load().unwrap().peers, snapshot.peers);
+
+        snapshot.peers = vec![full(100_000)];
+        let refused = db.save(&snapshot).map_err(|e| e.kind());
+        assert_eq!(refused, Err(io::ErrorKind::InvalidData));
+        assert_eq!(db.load().unwrap().peers.len(), MAX_PEERS);
     }
 
     /// Recent peers come before older ones. A higher score breaks a tie. The list stops at
