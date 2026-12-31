@@ -75,7 +75,7 @@ use store_schema::txn::RwTxn;
 use store_schema::Error;
 
 pub use store_schema::budget::{
-    decide, stored, Branch, Budget, Caps, Decision, Kind, Observer, Usage, KINDS,
+    decide, stored, Branch, Budget, Caps, Decision, Kind, Observer, Refusal, Usage, KINDS,
 };
 
 /// A mebibyte.

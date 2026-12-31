@@ -3,6 +3,14 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## Store schema 4: update cl-store before cl-chain, or all services together
+
+cl-chain now stores a large state snapshot in parts, and upgrades the store to schema 4 when it starts. Restart all services together, or cl-store first and then cl-chain. A new cl-store answers `UNAVAILABLE` until cl-chain has upgraded the store, and then opens it. An old cl-store that stays open during the upgrade answers `INTERNAL` for each new state snapshot until you restart it with the new binary. An older cl-chain or cl-store refuses a store of schema 4. See "Update to a new store schema" in `crates/bn/cl-chain/README.md` (#1602, #2109).
+
+## cl-store: a validator list opens faster
+
+The root of a `Validator` is computed with fewer steps. On an Apple M5 Pro under load, the open of a state with 1,664,885 validators went from about 2.3 s to 1.5 s with one hash thread, and from 1.4 s to 1.0 s with two. The deadline of the open stays 2 s, and the memory is the same. A host with one slow core can still answer 503. The measurement is `measures_the_open_of_a_hoodi_sized_state` in `crates/bn/cl-store/src/state.rs` (#2109).
+
 ## cl-verify: pubkey feed lag metrics and JSON logs
 
 `/metrics` of cl-verify now shows `verify_pubkey_feed_lag_epochs` and `verify_pubkey_feed_lag_alert` with the memory series. The process writes JSON log lines on stderr, as the other services do.

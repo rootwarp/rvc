@@ -714,6 +714,31 @@ mod tests {
         assert_eq!(wanted_from_balances(4, &attached, &loaded.balances), 9);
     }
 
+    /// cl-chain stores a large state in parts. Before its record is there, the parts are no state.
+    #[test]
+    fn a_state_in_parts_gives_its_balances() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = store_schema::env::test_writer(dir.path()).unwrap();
+        let balances: Vec<u64> = (1..=200).map(|at| at * ETH / 2 + at).collect();
+        let mut state = state_with(&balances);
+        let txn = txn::begin(&env).unwrap();
+        let root = put_block(&txn, 8, [0; 32], &mut state);
+        stamp_finalized(txn, root, 8);
+        let budget = Budget::new(Caps::unlimited());
+        let mut parts = 0;
+        let (branch, epoch) = (Branch::Canonical, 8 / Minimal::slots_per_epoch());
+        let count = |_| parts += 1;
+        let ready =
+            state_snapshot::prepare(&env, epoch, &mut state, branch, &budget, 8 << 10, count);
+        assert!(parts > 1, "{parts} parts");
+        let load = || load_finalized::<Minimal>(&env, None).unwrap();
+        assert!(load().is_none());
+        let txn = txn::begin(&env).unwrap();
+        let _ = ready.unwrap().put(&txn, &budget).unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        assert_eq!(load().expect("the state in parts").balances, balances);
+    }
+
     fn write_anchor_state(
         data_dir: &std::path::Path,
         root: [u8; 32],

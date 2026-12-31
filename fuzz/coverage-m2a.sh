@@ -136,7 +136,7 @@ if [[ $gate == store ]]; then
     "states: cl-store decode|$reads/state.rs|let state = BeaconState::<E>::from_ssz_bytes_by_slot(&raw, schedule)|0|store_values"
     "states: cl-chain decode|$persist/state_snapshot.rs|None => BeaconState::<E>::from_ssz_bytes(ssz),|0|store_values"
     "states: cl-chain balances|$persist/state_snapshot.rs|let (validators, rest) = validators.as_chunks::<VALIDATOR_LEN>();|0|store_values"
-    "state_parts|$schema/states.rs|if bytes != record.bytes {|0|store_values"
+    "state_parts|$schema/states.rs|parts.push(value);|2|store_values"
     "fc_snapshot: body|$choice/persist.rs|let slot_duration_ms = NonZeroU64::new(cur.u64()?).ok_or(PersistError::SlotDuration)?;|0|store_values"
     "fc_snapshot: last section|$choice/persist.rs|skip_checkpoint_keys(&mut cur)?;|0|store_values"
     "deposit_verdicts|$persist/deposit_verdicts.rs|if value == VALID {|0|store_values"

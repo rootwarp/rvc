@@ -79,15 +79,6 @@ pub enum StoreError {
 #[cfg(feature = "test-hooks")]
 type BeforeCommit = Box<dyn Fn() -> bool + Send>;
 
-/// One fork-choice snapshot for the epoch that just ended.
-#[derive(Clone, Copy)]
-pub(crate) struct FcSnap<'a> {
-    /// The boundary epoch (`block_epoch - 1`).
-    pub epoch: u64,
-    /// [`fork_choice::persist::encode_snapshot`], with the header epoch set to [`Self::epoch`].
-    pub bytes: &'a [u8],
-}
-
 /// The post-state of one import, when the core has a disk budget.
 ///
 /// `None` on [`ImportStore::write_block_with`] writes the block only.
@@ -109,11 +100,11 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     /// Below `finalized_epoch` when that epoch's boundary slot, or the whole epoch, is empty.
     /// Prune keeps the newest stored snapshot at or before this epoch.
     pub checkpoint_epoch: u64,
-    /// The fork-choice snapshot of the epoch that just ended.
+    /// The fork-choice snapshot of the epoch that just ended (`block_epoch - 1`).
     ///
     /// `None` when this block stays in its parent's epoch. The fork-choice prune still runs
     /// when the core passed a budget.
-    pub fc: Option<FcSnap<'a>>,
+    pub fc: Option<fc_snapshot::Checked<'a>>,
     /// Fork-choice anchor `(epoch, state_root)` that state prune must keep.
     ///
     /// Finality can move the kept epochs past that anchor. `None` keeps no extra key.
@@ -438,10 +429,7 @@ impl ImportStore {
         let Some(disk) = &mut self.disk else {
             return Ok(times);
         };
-        // The hashes and the compression need no write lock, and they take most of the time.
-        let fc = snap.as_ref().and_then(|snap| snap.fc);
-        let fc = fc.map(|fc| fc_snapshot::check(fc.epoch, fc.bytes));
-        let fc = fc.transpose()?;
+        // The hash and the compression need no write lock, and they take most of the time.
         let mut prepared = None;
         if let Some(snap) = snap.as_mut() {
             let (parent, slot) = (snap.parent_slot, block.message.slot);
@@ -480,7 +468,7 @@ impl ImportStore {
                 let mut stored_snapshot = false;
                 if let Some(prepared) = prepared {
                     // Stored and Ignored both keep the block. Only an env error aborts.
-                    let outcome = prepared.put(&txn, snap.branch, snap.budget)?;
+                    let outcome = prepared.put(&txn, snap.budget)?;
                     stored_snapshot = matches!(outcome, state_snapshot::Outcome::Stored { .. });
                 }
                 let finality_moved = snap.finalized_epoch > disk.pruned_through;
@@ -512,7 +500,7 @@ impl ImportStore {
             }
             if let Some(snap) = &snap {
                 let (budget, finalized) = (snap.budget, snap.finalized_epoch);
-                if let Some(fc) = fc {
+                if let Some(fc) = snap.fc {
                     // Stored and Ignored both keep the block.
                     let _outcome = fc_snapshot::put(&txn, fc, snap.branch, budget, finalized)?;
                 }

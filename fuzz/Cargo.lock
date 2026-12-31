@@ -1160,6 +1160,7 @@ name = "consensus-types"
 version = "0.9.0"
 dependencies = [
  "alloy-primitives",
+ "ethereum_hashing",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "milhouse",

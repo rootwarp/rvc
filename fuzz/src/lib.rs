@@ -84,7 +84,7 @@ pub use record::{
 };
 pub use responder::{responder, responder_selector, BACKENDS};
 pub use store::{
-    store_kind, store_rows, store_values, STORE_KINDS, STORE_PATCH_BIT, STORE_RAW_KEY_BIT,
+    store_kind, store_rows, store_value, store_values, STORE_KINDS, STORE_PATCH_BIT, STORE_RAW_KEY_BIT,
     STORE_REOPEN_BIT, STORE_SEAL_BIT,
 };
 

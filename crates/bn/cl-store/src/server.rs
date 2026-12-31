@@ -192,6 +192,10 @@ pub fn store_acl(callers: Callers) -> Result<MethodAcl, AclError> {
 
 /// How long one call's reads may take, unless [`StoreServer::with_timeout`] says otherwise or the
 /// caller's `grpc-timeout` is sooner.
+///
+/// The longest is the open of a Hoodi state for a validator list. On an Apple M5 Pro under load it takes
+/// 1.0 s with two hash threads and 1.5 s with one. Most of that is the state root, and it uses each core.
+/// `measures_the_open_of_a_hoodi_sized_state` measures a host.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a `GetBlocksByHead` stream may run \[est\]: 10 s, past the 9.5 s cl-p2p's

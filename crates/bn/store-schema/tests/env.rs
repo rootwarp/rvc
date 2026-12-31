@@ -37,10 +37,11 @@ use store_schema::{
     env::{self, WriterOptions, DEFAULT_MAX_SIZE, MIN_MAX_SIZE},
     finalized,
     keys::{
-        decode_slot_root_key, slot_root_key, Root, CONTIGUOUS_FROM_KEY, SCHEMA_VERSION_KEY,
-        STAMP_KEY,
+        decode_slot_root_key, epoch_state_key, slot_root_key, state_part_key, Root,
+        CONTIGUOUS_FROM_KEY, SCHEMA_VERSION_KEY, STAMP_KEY,
     },
     stamp::{self, Stamp},
+    states::{self, Record, RECORD_LEN},
     tables::{
         BLOCKS, BLOCK_INDEX, COLUMNS, COLUMN_LINKS, COLUMN_ROOTS, DEPOSIT_VERDICTS, ENVELOPES,
         FC_SNAPSHOT, FINALIZED_SLOTS, MAX_TABLES, META, STATES, STATE_PARTS, TABLES,
@@ -54,6 +55,9 @@ const CHILD_MODE: &str = "STORE_SCHEMA_CHILD_MODE";
 const CHILD_PATH: &str = "STORE_SCHEMA_CHILD_PATH";
 const READY: &str = "STORE_SCHEMA_CHILD_READY";
 const CHILD_DEADLINE: Duration = Duration::from_secs(60);
+
+const STATE_ROOT: Root = [7; 32];
+const WHOLE_STATE: &[u8] = b"a state in one value";
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -163,6 +167,26 @@ fn child_entry() {
                 stamped += u64::from(stamp_agrees_with_blocks(&txn).is_some());
             }
             assert!(stamped > 0, "the reader never saw a stamp");
+        }
+        // cl-store of schema 3, which checked the version when it opened the env: from before the
+        // upgrade until the next snapshot is stored.
+        "schema-3-reader" => {
+            let reader = raw_reader(Path::new(&path));
+            assert_eq!(meta_row(&reader, SCHEMA_VERSION_KEY), Some(3u64.to_be_bytes().to_vec()));
+            let state = |epoch| {
+                let txn = reader.begin_ro_txn().unwrap();
+                let table = txn.open_table(Some(STATES)).unwrap();
+                txn.get::<Vec<u8>>(&table, &epoch_state_key(epoch, &STATE_ROOT)).unwrap()
+            };
+            assert_eq!(state(1).as_deref(), Some(WHOLE_STATE));
+            hold();
+            // Nothing tells it of the upgrade: its reads go on, and the old rows are the same.
+            assert_eq!(meta_row(&reader, SCHEMA_VERSION_KEY), Some(4u64.to_be_bytes().to_vec()));
+            assert_eq!(state(1).as_deref(), Some(WHOLE_STATE));
+            // It takes the record for a snappy value. The length in that is 0 and bytes follow, so it
+            // is refused and never served as a state.
+            let record = state(2).unwrap();
+            assert_eq!((record[0], record.len()), (0, RECORD_LEN));
         }
         other => panic!("unknown child mode {other}"),
     }
@@ -423,15 +447,7 @@ fn version_mismatch_refuses() {
         let err = env::open_reader(dir.path()).unwrap_err();
         assert!(matches!(err, Error::SchemaVersion { found, .. } if found == stored), "{err:?}");
         // The refused writer wrote nothing.
-        let reader = Database::<NoWriteMap>::open_with_options(
-            dir.path(),
-            DatabaseOptions {
-                max_tables: Some(MAX_TABLES),
-                mode: Mode::ReadOnly,
-                ..DatabaseOptions::default()
-            },
-        )
-        .unwrap();
+        let reader = raw_reader(dir.path());
         assert_eq!(meta_row(&reader, SCHEMA_VERSION_KEY), Some(stored.to_be_bytes().to_vec()));
     }
 
@@ -649,6 +665,51 @@ fn a_v3_env_without_deposit_verdicts_gets_the_table() {
     assert_eq!(meta_row(db, SCHEMA_VERSION_KEY), Some(4u64.to_be_bytes().to_vec()));
     assert_eq!(meta_row(db, b"cgc"), Some(8u64.to_be_bytes().to_vec()));
     assert_eq!(rows(db, DEPOSIT_VERDICTS), vec![]);
+}
+
+/// The upgrade to schema 4 under a reader of schema 3 that stays open, in a process of its own. It does
+/// not stop the writer, and the reader goes on with the old rows, but it cannot read a new snapshot. A
+/// reader of schema 4 waits for the writer, and then reads both. So cl-store is updated first
+/// (`crates/bn/cl-chain/README.md`, "Update to a new store schema").
+#[test]
+fn a_v3_reader_stays_open_during_the_upgrade() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let writer = env::open_writer(dir.path(), opts()).unwrap();
+        let txn = writer.raw_env().begin_rw_txn().unwrap();
+        let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+        // SAFETY: the table handle is not used after the drop, and no other handle is open.
+        unsafe { txn.drop_table(table).unwrap() };
+        let table = txn.open_table(Some(STATES)).unwrap();
+        txn.put(&table, epoch_state_key(1, &STATE_ROOT), WHOLE_STATE, WriteFlags::UPSERT).unwrap();
+        let meta = txn.open_table(Some(META)).unwrap();
+        txn.put(&meta, SCHEMA_VERSION_KEY, 3u64.to_be_bytes(), WriteFlags::UPSERT).unwrap();
+        txn.commit().unwrap();
+    }
+    let old = Holder::start("schema-3-reader", dir.path());
+    let err = env::open_reader(dir.path()).unwrap_err();
+    assert!(matches!(err, Error::NeedsUpgrade { found: 3 }), "{err:?}");
+
+    let writer = env::open_writer(dir.path(), opts()).expect("an open reader stops no upgrade");
+    let parts: [&[u8]; 2] = [b"four", b"two"];
+    let record = Record { parts: 2, bytes: 7 }.encode();
+    let txn = writer.raw_env().begin_rw_txn().unwrap();
+    let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+    for (part, value) in (0..).zip(parts) {
+        txn.put(&table, state_part_key(2, &STATE_ROOT, part), value, WriteFlags::UPSERT).unwrap();
+    }
+    let table = txn.open_table(Some(STATES)).unwrap();
+    txn.put(&table, epoch_state_key(2, &STATE_ROOT), record, WriteFlags::UPSERT).unwrap();
+    txn.commit().unwrap();
+    assert!(old.release().success(), "what the reader of schema 3 saw");
+    drop(writer);
+
+    let reader = env::open_reader(dir.path()).expect("the env is upgraded");
+    let txn = env::begin_reader_txn(&reader).unwrap();
+    let state = |epoch| states::read(&txn, epoch, &STATE_ROOT).unwrap().unwrap();
+    assert_eq!(state(1), [WHOLE_STATE]);
+    assert_eq!(state(2), parts);
 }
 
 /// A2: a fresh env holds exactly the schema's tables, and the reader opens each of them.

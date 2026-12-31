@@ -15,6 +15,10 @@
 //!   never opens a newer env, so it never downgrades one.
 //! - Not 8 bytes: [`Error::MalformedSchemaVersion`], nothing written.
 //!
+//! A reader looks at the version only when it opens the env. One that stays open during an upgrade
+//! does not see it, and cannot read a row of the new layout. So a reader is updated before the writer, or
+//! together with it: "Update to a new store schema" in `crates/bn/cl-chain/README.md`.
+//!
 //! Only this row is read here: another `meta` row needs no migration.
 //!
 //! `deposit_verdicts` is newer than version 3 and did not change it. The writer's open creates the

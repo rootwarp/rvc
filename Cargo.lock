@@ -1402,6 +1402,7 @@ dependencies = [
  "ipc",
  "libmdbx",
  "mdbx-sys",
+ "milhouse",
  "network-config",
  "p2p-wire",
  "prometheus-client",
@@ -1616,6 +1617,7 @@ name = "consensus-types"
 version = "0.9.0"
 dependencies = [
  "alloy-primitives",
+ "ethereum_hashing",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "milhouse",

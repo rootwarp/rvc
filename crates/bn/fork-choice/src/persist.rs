@@ -109,11 +109,44 @@ pub enum PersistError {
 /// The caller retags a boundary with [`set_header_epoch`]. Block states are not encoded.
 #[must_use]
 pub fn encode_snapshot<E: Preset>(store: &Store<E>) -> Vec<u8> {
+    encode_at(store, get_current_store_epoch(store))
+}
+
+/// A snapshot that this process encoded. Its header is right and its hash is the one of its body, so a
+/// writer does not hash it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoded {
+    epoch: u64,
+    bytes: Vec<u8>,
+}
+
+impl Encoded {
+    /// Encodes `store` and tags the header with `epoch`. Block states are not encoded.
+    #[must_use]
+    pub fn new<E: Preset>(store: &Store<E>, epoch: u64) -> Self {
+        let bytes = encode_at(store, epoch);
+        Self { epoch, bytes }
+    }
+
+    /// The epoch in the header.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The header and the body.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn encode_at<E: Preset>(store: &Store<E>, epoch: u64) -> Vec<u8> {
     let body = encode_body(store);
     let digest = Sha256::digest(&body);
     let mut out = Vec::with_capacity(HEADER_LEN + body.len());
     put_u64(&mut out, SCHEMA_VERSION);
-    put_u64(&mut out, get_current_store_epoch(store));
+    put_u64(&mut out, epoch);
     put_root(&mut out, &store.anchor_root);
     out.extend_from_slice(&digest);
     out.extend(body);
@@ -1080,6 +1113,8 @@ mod tests {
         let retagged_header = read_header(&retagged).unwrap();
         assert_eq!(retagged_header.epoch, 9);
         assert_eq!(retagged_header.body_sha256, header.body_sha256);
+        let encoded = Encoded::new(&store, 9);
+        assert_eq!((encoded.epoch(), encoded.bytes()), (9, &retagged[..]));
 
         let mut bad_hash = bytes.clone();
         let last = bad_hash.len() - 1;

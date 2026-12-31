@@ -86,6 +86,7 @@ network-config = { workspace = true }
 store-schema = { workspace = true, features = ["test-hooks"] }
 # Same crate libmdbx links; `cannot_write` tries writes straight through the C API.
 mdbx-sys = { workspace = true }
+milhouse = { workspace = true }
 tempfile = { workspace = true }
 # The follower's log test reads this thread's log. Already in Cargo.lock.
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }

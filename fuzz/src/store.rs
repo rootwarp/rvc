@@ -112,6 +112,31 @@ pub fn store_rows(table: &str) -> usize {
     STORE.with(|store| store.rows(table).len())
 }
 
+/// The row of `kind` that `rest`, the input after its selector, makes. `None` without a key byte.
+fn row_of(store: &Store, kind: &'static str, selector: u8, rest: &[u8]) -> Option<Row> {
+    let (&key_byte, rest) = rest.split_first()?;
+    let rows = store.rows(kind);
+    let at = usize::from(key_byte & !STORE_RAW_KEY_BIT);
+    let (key, stored, body) = if key_byte & STORE_RAW_KEY_BIT == 0 {
+        let (key, value) = &rows[at % rows.len()];
+        (key.as_slice(), value, rest)
+    } else {
+        let (key, body) = rest.split_at((at + 1).min(rest.len()));
+        (key, &rows[0].1, body)
+    };
+    Some((key.to_vec(), value_of(kind, selector, stored, body)))
+}
+
+/// The value that the readers of a table get for `data`; `None` for the other inputs.
+pub fn store_value(data: &[u8]) -> Option<Vec<u8>> {
+    let (&selector, rest) = data.split_first()?;
+    let kind = store_kind(selector);
+    if !TABLES.contains(&kind) {
+        return None;
+    }
+    STORE.with(|store| Some(row_of(store, kind, selector, rest)?.1))
+}
+
 /// `store_values`: see the module docs. Returns whether the readers of the row accepted it; `None`
 /// for an input with no selector or no key byte.
 pub fn store_values(data: &[u8]) -> Option<bool> {
@@ -121,17 +146,8 @@ pub fn store_values(data: &[u8]) -> Option<bool> {
         if kind == IMPORT_LOG || kind == ANCHOR {
             return Some(store.files.read(kind, selector, rest));
         }
-        let (&key_byte, rest) = rest.split_first()?;
-        let rows = store.rows(kind);
-        let at = usize::from(key_byte & !STORE_RAW_KEY_BIT);
-        let (key, stored, body) = if key_byte & STORE_RAW_KEY_BIT == 0 {
-            let (key, value) = &rows[at % rows.len()];
-            (key.as_slice(), value, rest)
-        } else {
-            let (key, body) = rest.split_at((at + 1).min(rest.len()));
-            (key, &rows[0].1, body)
-        };
-        let value = value_of(kind, selector, stored, body);
+        let (key, value) = row_of(store, kind, selector, rest)?;
+        let key = key.as_slice();
         let reopen = selector & STORE_REOPEN_BIT != 0 || store.needs_reopen(kind, key);
         Some(if reopen {
             store.reopen(kind, key, &value)

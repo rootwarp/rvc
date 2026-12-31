@@ -596,7 +596,7 @@ use crate::import::block::{
     check_proposer_signature, check_proposer_signature_in, import_block, permit,
     process_empty_slots, schedule_proposer_domain, Imported, NotImported, PayloadImportGate,
 };
-use crate::import::store::{EpochSnap, FcSnap, ImportStore, StoreError};
+use crate::import::store::{EpochSnap, ImportStore, StoreError};
 use crate::persist::budget::{
     Branch as DiskBranch, Budget as DiskAccount, EnvelopeWindow, FloorWatcher,
 };
@@ -4689,13 +4689,9 @@ impl<E: Preset> ChainCore<E> {
             });
         // Encode before `imports` is borrowed. No disk budget means no fork-choice snapshot.
         // `fail_before_commit` arms the hook that runs after these rows and before the commit.
-        let fc_bytes = budget.as_ref().and_then(|_| {
-            fc_snapshot::boundary_epoch(parent_slot / spe, block.message.slot / spe).map(|epoch| {
-                let mut bytes = fork_choice::persist::encode_snapshot(&self.store);
-                fork_choice::persist::set_header_epoch(&mut bytes, epoch)
-                    .expect("encoded snapshot has a header");
-                (epoch, bytes)
-            })
+        let encoded = budget.as_ref().and_then(|_| {
+            fc_snapshot::boundary_epoch(parent_slot / spe, block.message.slot / spe)
+                .map(|epoch| fork_choice::persist::Encoded::new(&self.store, epoch))
         });
         let imports = self.imports.as_mut().ok_or(NO_IMPORT_STORE)?;
         let Some(budget) = budget else {
@@ -4709,10 +4705,7 @@ impl<E: Preset> ChainCore<E> {
         } else {
             DiskBranch::Side
         };
-        let fc = fc_bytes.as_ref().map(|(epoch, bytes)| FcSnap {
-            epoch: *epoch,
-            bytes,
-        });
+        let fc = encoded.as_ref().map(fc_snapshot::Checked::from);
         let opens_epoch =
             state_snapshot::opens_epoch(Some(parent_slot), block.message.slot, spe).is_some();
         let finality_moved = finalized_epoch > imports.pruned_through();

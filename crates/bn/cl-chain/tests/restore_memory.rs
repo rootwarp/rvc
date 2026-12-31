@@ -359,7 +359,7 @@ fn a_snapshot_in_parts_holds_its_pieces_once() {
     let (ready, peak) = peak_of(&mut prepare);
 
     let txn = txn::begin(&env).unwrap();
-    let (outcome, in_import) = peak_of(|| ready.unwrap().put(&txn, Branch::Canonical, &budget));
+    let (outcome, in_import) = peak_of(|| ready.unwrap().put(&txn, &budget));
     let state_snapshot::Outcome::Stored { bytes, .. } = outcome.unwrap() else {
         panic!("the snapshot was refused");
     };

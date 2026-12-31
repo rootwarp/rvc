@@ -257,6 +257,23 @@ file can grow to. It reserves address space, not disk.
 - **A change of the value.** Stop cl-store first. MDBX cannot change the size while another process
   has the file open, and then cl-chain does not start. cl-store takes the size from the file.
 
+## Update to a new store schema
+
+cl-chain upgrades the store in place when it starts. Install the new binaries, and then restart the services
+in one of these orders:
+
+1. All services together: `systemctl restart ethswarm.target`.
+2. cl-store first, then cl-chain.
+
+- **cl-store first.** The new cl-store does not open a store of the old schema. Its reads answer
+  `UNAVAILABLE`, and its log says `env schema version 3 needs a writer upgrade`. It tries again, at the
+  latest after 8 s, and opens the store when cl-chain has upgraded it. It needs no second restart.
+- **Not cl-chain first.** The old cl-store has the store open, and it looks at the schema only when it opens
+  it. So it does not see the upgrade, and cl-chain starts. The old cl-store serves blocks and the old state
+  snapshots. For each state snapshot that cl-chain writes after the upgrade to schema 4, it answers
+  `INTERNAL`. Restart cl-store with the new binary to end this. No data is lost.
+- **No way back.** An older cl-chain or cl-store refuses a store of a newer schema.
+
 ## Fast confirmation
 
 `fast_confirmation` in `[chain]`, default `false`. It chooses the safe block that the

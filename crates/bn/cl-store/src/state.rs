@@ -898,6 +898,8 @@ mod tests {
     use crate::fixture::Chain;
     use crate::reader::{BlockRef, Clock};
     use crate::testkit::deadline;
+    use store_schema::states;
+    use store_schema::txn::{self, Update};
 
     fn ask(id: StateRef, view: View) -> Ask {
         Ask {
@@ -1338,6 +1340,110 @@ mod tests {
             let body = fetch_view(&chain, StateRef::StateRoot(root), View::Root).expect("state");
             assert!(body.finalized);
             assert_eq!(json_root(&body), hex_bytes(&root));
+        }
+    }
+
+    /// cl-chain prunes the snapshot while a read transaction is open. That read still has each part.
+    #[test]
+    fn a_prune_during_a_read_leaves_the_parts_of_that_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = Chain::open(dir.path(), true);
+        let root = chain.epoch_state;
+        let reader = chain.reader();
+        let by = deadline();
+        let parts = |snap: &Snapshot<'_>| Ok(snap.state_bytes(1, &root)?.expect("a state"));
+        let before = reader.read(&by, |snap, _| parts(snap)).unwrap().value;
+        assert_eq!(before.len(), 3);
+        let during = reader.read(&by, |snap, _| {
+            let txn = txn::begin(chain.writer()).unwrap();
+            assert!(states::delete(&txn, 1, &root).unwrap());
+            txn::commit(txn, Update::Carry).unwrap();
+            // This write must not take the pages of the parts.
+            let txn = txn::begin(chain.writer()).unwrap();
+            for part in 0..8 {
+                states::put_part(&txn, 9, &root, part, &[0xff; 9_000]).unwrap();
+            }
+            txn::commit(txn, Update::Carry).unwrap();
+            parts(snap)
+        });
+        assert!(during.unwrap().value == before);
+        let after = fetch_view(&chain, StateRef::StateRoot(root), View::Root);
+        assert_eq!(after.unwrap_err(), ReadError::NotFound);
+    }
+
+    /// Where the time of an open goes, for a state of the size of the Hoodi one: 1,664,885 validators,
+    /// about 234 MB of SSZ, in parts of 16 MiB.
+    #[test]
+    #[ignore = "measures the open of a 234 MB state; run it by name, optimized"]
+    fn measures_the_open_of_a_hoodi_sized_state() {
+        const COUNT: u64 = 1_664_885;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut state = consensus_types::fulu::BeaconState::<Mainnet>::default();
+        let mut validators = Vec::new();
+        for index in 0..COUNT {
+            let mut pubkey = [0; 48];
+            for word in pubkey.as_chunks_mut::<8>().0 {
+                *word = random().to_le_bytes();
+            }
+            let mut credentials = [0; 32];
+            credentials[0] = 1;
+            credentials[12..20].copy_from_slice(&(index / 100).to_le_bytes());
+            validators.push(Validator {
+                pubkey,
+                withdrawal_credentials: credentials.into(),
+                effective_balance: 32_000_000_000,
+                slashed: false,
+                activation_eligibility_epoch: index / 1_000,
+                activation_epoch: index / 1_000 + 5,
+                exit_epoch: u64::MAX,
+                withdrawable_epoch: u64::MAX,
+            });
+        }
+        state.validators = milhouse::List::new(validators).unwrap();
+        let balances = (0..COUNT).map(|_| 32_000_000_000 + random() % 20_000_000);
+        state.balances = milhouse::List::try_from_iter(balances).unwrap();
+        state.previous_epoch_participation =
+            milhouse::List::try_from_iter((0..COUNT).map(|_| 7)).unwrap();
+        state.current_epoch_participation =
+            milhouse::List::try_from_iter((0..COUNT).map(|_| 7)).unwrap();
+        state.inactivity_scores =
+            milhouse::List::try_from_iter((0..COUNT).map(|index| index % 3)).unwrap();
+        let root = state.tree_hash_root().0;
+        let ssz = ssz::Encode::as_ssz_bytes(&state);
+        drop(state);
+        let parts: Vec<Vec<u8>> = ssz
+            .chunks(16 << 20)
+            .map(|piece| snap::raw::Encoder::new().compress_vec(piece).unwrap())
+            .collect();
+        let stored: usize = parts.iter().map(Vec::len).sum();
+        println!("ssz {} parts {} stored {stored}", ssz.len(), parts.len());
+        drop(ssz);
+        let schedule = *crate::fixture::minimal_link().schedule();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let copied = parts.clone();
+            let copy = start.elapsed();
+            let raw = inflate(&copied, &deadline()).unwrap();
+            let inflated = start.elapsed();
+            drop(copied);
+            let state = BeaconState::<Mainnet>::from_ssz_bytes_by_slot(&raw, &schedule).unwrap();
+            let decoded = start.elapsed();
+            drop(raw);
+            let state = verified(state, root, &deadline()).unwrap();
+            let hashed = start.elapsed();
+            println!(
+                "copy {copy:?} inflate {:?} decode {:?} hash {:?} all {hashed:?}",
+                inflated - copy,
+                decoded - inflated,
+                hashed - decoded
+            );
+            drop(state);
         }
     }
 }

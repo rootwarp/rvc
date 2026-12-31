@@ -2,8 +2,9 @@
 //!
 //! The bytes come from [`fork_choice::persist`]. This module writes them.
 //! [`super::fc_restore`] decodes the newest good row back into a store.
-//! [`fork_choice::persist::read_header`] refuses a bad schema version or a bad body hash
-//! before any row changes, so a bad snapshot aborts the import.
+//! An import takes them as [`Encoded`], which has the right header and hash. [`write()`] takes any
+//! bytes: [`fork_choice::persist::read_header`] refuses a bad schema version or a bad body hash
+//! before any row changes.
 //!
 //! The tag is the epoch that just ended (`block_epoch - 1`), written by the first import of
 //! the next epoch. A gap writes one row, for the epoch immediately before the new block.
@@ -23,7 +24,7 @@ use store_schema::tables::FC_SNAPSHOT;
 use store_schema::txn::RwTxn;
 
 use crate::persist::budget::{stored, Branch, Budget, Kind};
-use fork_choice::persist::{self, PersistError};
+use fork_choice::persist::{self, Encoded, PersistError};
 
 /// How many epochs above finality a prune keeps, besides the finalized epoch.
 ///
@@ -86,20 +87,29 @@ pub fn keep_newest(budget: &Budget) -> u64 {
     budget.caps().items[Kind::FcSnapshots as usize].unwrap_or(KEPT_EPOCHS)
 }
 
-/// The bytes of one snapshot whose header and body hash are checked ([`check`]).
+/// The bytes of one snapshot whose header and body hash are right: [`check`] looked at them, or they are
+/// [`Encoded`]. The hash of the body takes about 40 ms on Hoodi, so an import does it one time (#2109).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Checked<'a> {
     epoch: u64,
     bytes: &'a [u8],
 }
 
-/// Checks `bytes` for the row of `epoch`. It hashes the whole body, about 40 ms on Hoodi, so an import
-/// calls it before it has the write lock (#1602).
+impl<'a> From<&'a Encoded> for Checked<'a> {
+    fn from(encoded: &'a Encoded) -> Self {
+        Self {
+            epoch: encoded.epoch(),
+            bytes: encoded.bytes(),
+        }
+    }
+}
+
+/// Checks `bytes` for the row of `epoch`.
 ///
 /// # Errors
 ///
 /// A bad header, or a header epoch that is not `epoch`.
-pub(crate) fn check(epoch: u64, bytes: &[u8]) -> Result<Checked<'_>, Error> {
+fn check(epoch: u64, bytes: &[u8]) -> Result<Checked<'_>, Error> {
     let header = persist::read_header(bytes)?;
     if header.epoch != epoch {
         return Err(Error::Epoch {

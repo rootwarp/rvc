@@ -47,7 +47,7 @@ use store_schema::tables::STATES;
 use store_schema::txn::{self, RwTxn, Update};
 use tree_hash::TreeHash;
 
-use crate::persist::budget::{stored, Branch, Budget, Kind};
+use crate::persist::budget::{stored, Branch, Budget, Kind, Refusal};
 use crate::persist::raw_snappy::Pieces;
 use crate::persist::state_file::{validators_ssz, write_state};
 use consensus_types::gloas::BeaconState;
@@ -293,10 +293,11 @@ pub fn write<E: EthSpec>(
     let prepared = Prepared {
         epoch,
         state_root,
+        branch,
         bytes,
         value,
     };
-    prepared.put(txn, branch, budget)
+    prepared.put(txn, budget)
 }
 
 /// A snapshot that needs only [`Prepared::put`], in the import transaction.
@@ -305,6 +306,8 @@ pub fn write<E: EthSpec>(
 pub struct Prepared {
     epoch: u64,
     state_root: [u8; 32],
+    /// The one that the budget was asked for.
+    branch: Branch,
     /// Compressed length.
     bytes: u64,
     value: Value,
@@ -319,7 +322,7 @@ enum Value {
     /// The parts are committed. The row counts them.
     Parts(Record),
     /// The budget refused it. Nothing was written.
-    Refused,
+    Refused(Refusal),
 }
 
 /// The first step of a snapshot of an import: all that needs no import transaction. `committed` gets the
@@ -343,6 +346,7 @@ pub fn prepare<E: EthSpec>(
     let prepared = |bytes, value| Prepared {
         epoch,
         state_root,
+        branch,
         bytes,
         value,
     };
@@ -357,9 +361,9 @@ pub fn prepare<E: EthSpec>(
     }
     // Only this import moves the counters, and it charges its block first. So the budget cannot admit in
     // the import transaction what it refuses here.
-    let decision = budget.decide(&env.begin_ro_txn()?, Kind::States, branch, bytes, 1)?;
-    if !decision.admitted() {
-        return Ok(prepared(bytes, Value::Refused));
+    let refusal = budget.refusal(&env.begin_ro_txn()?, Kind::States, branch, bytes, 1)?;
+    if let Some(refusal) = refusal {
+        return Ok(prepared(bytes, Value::Refused(refusal)));
     }
     let mut parts = 0;
     for piece in pieces {
@@ -379,10 +383,11 @@ impl Prepared {
     /// # Errors
     ///
     /// The env failed.
-    pub fn put(self, txn: &RwTxn<'_>, branch: Branch, budget: &Budget) -> Result<Outcome, Error> {
+    pub fn put(self, txn: &RwTxn<'_>, budget: &Budget) -> Result<Outcome, Error> {
         let Self {
             epoch,
             state_root,
+            branch,
             bytes,
             value,
         } = self;
@@ -395,8 +400,8 @@ impl Prepared {
                     charged: false,
                 })
             }
-            Value::Refused => {
-                budget.refuse(Kind::States, branch);
+            Value::Refused(refusal) => {
+                budget.refuse(refusal);
                 (Vec::new(), false)
             }
             Value::Whole(whole) => (whole, admit()?.admitted()),
@@ -507,6 +512,10 @@ fn inflate(pieces: &[impl AsRef<[u8]>]) -> Result<Vec<u8>, DecodeError> {
         at += snap::raw::Decoder::new()
             .decompress(piece.as_ref(), &mut ssz[at..])
             .map_err(snappy)?;
+    }
+    // A short output would leave zero bytes at the end of the state.
+    if at != ssz.len() {
+        return Err(DecodeError::Parts);
     }
     Ok(ssz)
 }
@@ -1637,6 +1646,23 @@ mod tests {
         assert_eq!(Some(head_state(&restored)), live);
     }
 
+    /// The start reads the state of slot 16 from its parts, and replays the blocks after it.
+    #[test]
+    fn a_replay_starts_on_a_state_in_parts() {
+        let slots: Vec<u64> = (1..=20).collect();
+        let mut live = None;
+        let chain = drive_and(chained(&slots, true, None), |core, _, _| {
+            live = Some(head_state(core));
+        });
+        assert!(parts_at(&chain.env, 2).1.len() > 1);
+        let restored = restart(&chain);
+        let stats = restored.restore_stats();
+        assert_eq!((stats.fallbacks, stats.corrupt_states), (0, 0));
+        assert_eq!(stats.replayed_from_slot, Some(17));
+        assert_eq!(stats.replayed_to_slot, Some(20));
+        assert_eq!(Some(head_state(&restored)), live);
+    }
+
     /// A row whose last part is not there is a corrupt state, as one with a flipped byte is.
     #[test]
     fn a_missing_part_falls_back() {
@@ -1744,6 +1770,46 @@ mod tests {
         assert_eq!(counter(&env), Usage { bytes, items: 1 });
     }
 
+    /// Two forks open the same epoch. The import of the second stops before its commit. It takes its own
+    /// parts with it, and the snapshot of the first stays.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_fork_that_fails_leaves_the_parts_of_the_other_fork() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let files = FileSet::open(dir.path()).unwrap().0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let mut store = ImportStore::new(Arc::clone(&env), files, testing::schedule())
+            .unwrap()
+            .with_state_part_len(PART)
+            .with_before_commit(move || stopped.load(Ordering::Relaxed));
+        let mut import = |slot, post: &mut BeaconState<Spec>| {
+            let (block, _, root) = testing::gloas_block(slot, &[]);
+            let snap = snap_of(post, Some(8), &budget, 0);
+            store.write_block_with(&block, Root::from(root), &[], Some(snap))
+        };
+        let (mut first, mut second) = (state_at(2), state_at(2));
+        second.genesis_time += 1;
+        let _ = import(16, &mut first).unwrap();
+        let (rows, parts) = (state_rows(&env), stored_parts(&env));
+        stop.store(true, Ordering::Relaxed);
+        import(17, &mut second).unwrap_err();
+        assert_eq!((state_rows(&env), stored_parts(&env)), (rows, parts));
+        let (root, pieces) = parts_at(&env, 2);
+        assert_eq!(decode_on::<Spec>(&root, &pieces, None).unwrap(), first);
+
+        stop.store(false, Ordering::Relaxed);
+        let _ = import(17, &mut second).unwrap();
+        for state in [&mut first, &mut second] {
+            let root = hashed(state).unwrap();
+            let txn = env.begin_ro_txn().unwrap();
+            let pieces = states::read(&txn, 2, &root).unwrap().unwrap();
+            assert!(pieces.len() > 1);
+            assert_eq!(decode_on::<Spec>(&root, &pieces, None).unwrap(), *state);
+        }
+    }
+
     /// A state over the budget writes no part. One that the block of its own import displaces loses its
     /// parts in the transaction of that import. Each is one refusal.
     #[test]
@@ -1759,12 +1825,12 @@ mod tests {
                 ..Caps::unlimited()
             });
             let ready = prepare_in_parts(&env, 2, Branch::Side, &budget);
-            assert_eq!(matches!(ready.value, Value::Refused), early);
+            assert_eq!(matches!(ready.value, Value::Refused(_)), early);
             assert_eq!(stored_parts(&env) == 0, early);
             assert_eq!(budget.refusals(Kind::States, Branch::Side), 0);
             let txn = txn::begin(&env).unwrap();
             budget.charge(&txn, Kind::Blocks, 1, 1).unwrap();
-            let outcome = ready.put(&txn, Branch::Side, &budget).unwrap();
+            let outcome = ready.put(&txn, &budget).unwrap();
             assert!(matches!(outcome, Outcome::Ignored { .. }), "{outcome:?}");
             budget.release(&txn, Kind::Blocks, 1, 1).unwrap();
             txn::commit(txn, Update::Carry).unwrap();
@@ -1784,7 +1850,7 @@ mod tests {
         for epoch in 3..=6 {
             let ready = prepare_in_parts(&env, epoch, Branch::Canonical, &budget);
             let txn = txn::begin(&env).unwrap();
-            let outcome = ready.put(&txn, Branch::Canonical, &budget).unwrap();
+            let outcome = ready.put(&txn, &budget).unwrap();
             let Outcome::Stored {
                 state_root, bytes, ..
             } = outcome

@@ -72,7 +72,7 @@ pub const STORE_CASES: &[StoreCase] = &[
     ("record-other-length", "states", PATCH, Some(1), b"\x0c\0\x01", false),
     ("record-for-a-whole-state", "states", 0, Some(0), b"\0\0\0\0\x01\0\0\0\0\0\0\0\x01", false),
     ("part-empty", "state_parts", 0, Some(0), b"", false),
-    ("part-length-1-gib", "state_parts", PATCH, Some(1), b"\0\0\xff\xff\xff\xff\x07", false),
+    ("part-length-1-gib", "state_parts", PATCH, Some(1), b"\0\0\x06\x9d\x80\x80\xfa", false),
     ("part-edited", "state_parts", PATCH | SEAL, Some(0), b"\x28\0\xff", false),
     ("part-of-no-state", "state_parts", PATCH, Some(RAW_4), b"\0\0\0\0", false),
     ("index-7-bytes", "block_index", 0, Some(0), &[0; 7], false),

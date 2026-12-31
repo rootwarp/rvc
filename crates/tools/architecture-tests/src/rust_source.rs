@@ -1266,6 +1266,8 @@ fn normalize_type(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
 
     fn at(src: &str, needle: &str) -> usize {
@@ -1804,7 +1806,10 @@ mod tests {
     }
 
     fn rustc_lib(src: &str) -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("rvc-hdr-{}", std::process::id()));
+        // The tests of one process call this at the same time.
+        static CASE: AtomicU32 = AtomicU32::new(0);
+        let case = CASE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rvc-hdr-{}-{case}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rs = dir.join("case.rs");
         std::fs::write(&rs, src).unwrap();
@@ -1815,10 +1820,28 @@ mod tests {
             .arg(dir.join("case.rlib"))
             .output()
             .expect("spawn rustc");
+        let _ = std::fs::remove_dir_all(&dir);
         if out.status.success() {
             Ok(())
         } else {
             Err(String::from_utf8_lossy(&out.stderr).to_string())
+        }
+    }
+
+    #[test]
+    fn two_rustc_runs_at_the_same_time_keep_their_sources_apart() {
+        let start = std::sync::Barrier::new(2);
+        let accepted = |src: &str| {
+            start.wait();
+            rustc_lib(src).is_ok()
+        };
+        for _ in 0..5 {
+            std::thread::scope(|scope| {
+                let good = scope.spawn(|| accepted("pub fn f() {}\n"));
+                let bad = scope.spawn(|| accepted("pub fn f( {}\n"));
+                assert!(good.join().unwrap());
+                assert!(!bad.join().unwrap());
+            });
         }
     }
 

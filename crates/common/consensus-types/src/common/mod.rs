@@ -7,8 +7,10 @@
 use crate::macros::container;
 use crate::preset::{DepositProofLength, EthSpec};
 use crate::primitives::*;
+use ethereum_hashing::hash_fixed;
 use ssz::BitVector;
 use ssz_types::{FixedVector, VariableList};
+use tree_hash::{Hash256, PackedEncoding, TreeHash, TreeHashType};
 
 /// `Cell` (`fulu/das-core.md`): `ByteVector[BYTES_PER_FIELD_ELEMENT * FIELD_ELEMENTS_PER_CELL]`.
 pub type Cell<E> = FixedVector<u8, <E as EthSpec>::BytesPerCell>;
@@ -251,18 +253,63 @@ container! {
     }
 }
 
-container! {
-    /// `Validator`.
-    Validator {
-        pubkey: BLSPubkey,
-        withdrawal_credentials: Bytes32,
-        effective_balance: Gwei,
-        slashed: bool,
-        activation_eligibility_epoch: Epoch,
-        activation_epoch: Epoch,
-        exit_epoch: Epoch,
-        withdrawable_epoch: Epoch,
+/// `Validator`. A state has more than a million of these, and their roots are most of the time of a state
+/// root, so [`TreeHash`] is written out here.
+#[derive(Debug, Clone, PartialEq, ssz_derive::Encode, ssz_derive::Decode)]
+pub struct Validator {
+    pub pubkey: BLSPubkey,
+    pub withdrawal_credentials: Bytes32,
+    pub effective_balance: Gwei,
+    pub slashed: bool,
+    pub activation_eligibility_epoch: Epoch,
+    pub activation_epoch: Epoch,
+    pub exit_epoch: Epoch,
+    pub withdrawable_epoch: Epoch,
+}
+
+impl crate::caps::SszMaxLen for Validator {
+    fn ssz_max_len() -> u64 {
+        <Self as ssz::Decode>::ssz_fixed_len() as u64
     }
+}
+
+impl TreeHash for Validator {
+    fn tree_hash_type() -> TreeHashType {
+        TreeHashType::Container
+    }
+
+    fn tree_hash_packed_encoding(&self) -> PackedEncoding {
+        unreachable!("a container is never packed")
+    }
+
+    fn tree_hash_packing_factor() -> usize {
+        unreachable!("a container is never packed")
+    }
+
+    /// The root of the 8 fields, each pair of nodes hashed as one input of 64 bytes.
+    fn tree_hash_root(&self) -> Hash256 {
+        let mut pubkey = [0; 64];
+        pubkey[..48].copy_from_slice(&self.pubkey);
+        let keys = pair(&hash_fixed(&pubkey), &self.withdrawal_credentials.0);
+        let balance = pair(&leaf(self.effective_balance), &leaf(self.slashed.into()));
+        let activation =
+            pair(&leaf(self.activation_eligibility_epoch), &leaf(self.activation_epoch));
+        let exit = pair(&leaf(self.exit_epoch), &leaf(self.withdrawable_epoch));
+        pair(&pair(&keys, &balance), &pair(&activation, &exit)).into()
+    }
+}
+
+fn leaf(value: u64) -> [u8; 32] {
+    let mut leaf = [0; 32];
+    leaf[..8].copy_from_slice(&value.to_le_bytes());
+    leaf
+}
+
+fn pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut nodes = [0; 64];
+    nodes[..32].copy_from_slice(left);
+    nodes[32..].copy_from_slice(right);
+    hash_fixed(&nodes)
 }
 
 container! {
@@ -305,4 +352,57 @@ container! {
 container! {
     /// `DataColumnsByRootIdentifier` (`fulu/p2p-interface.md`).
     DataColumnsByRootIdentifier<E> { block_root: Root, columns: DataColumnIndices<E> }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::hex;
+
+    use super::*;
+
+    /// consensus-specs v1.7.0-beta.4, `minimal/fulu/ssz_static/Validator/ssz_random`, cases 0 and 1.
+    const SPEC_VALIDATORS: [(Validator, [u8; 32]); 2] = [
+        (
+            Validator {
+                pubkey: hex!("6ad06994ccba01180b8c7c907cc065115513f4216b65347f28071c3368749941ecd495a4ece01ecf65325c1dd1b792ce"),
+                withdrawal_credentials: Hash256::new(hex!(
+                    "9b18f3510a91ec4d367159fae74fb2ef7aeab6cbedb820d2bf54ec19e4a4c051"
+                )),
+                effective_balance: 7231636064706412340,
+                slashed: false,
+                activation_eligibility_epoch: 15927225508770137464,
+                activation_epoch: 9680140811723515770,
+                exit_epoch: 17585035653615245019,
+                withdrawable_epoch: 17004975317523177704,
+            },
+            hex!("0ed377e4a4bb20f4f8cf04db07d326d6890fc92b7aeb22618df584becb40ab2e"),
+        ),
+        (
+            Validator {
+                pubkey: hex!("2d4846a96084176bac00955fef8912e83553a473ea9e7234e6025b078e35af398173359589fe72d751e0b07ce5a1bb04"),
+                withdrawal_credentials: Hash256::new(hex!(
+                    "07c82453b205a56cf1c0c803bd73f9985a90f60566365b346cb177b2609e010a"
+                )),
+                effective_balance: 14117173469115429128,
+                slashed: true,
+                activation_eligibility_epoch: 223536839534470034,
+                activation_epoch: 18099427764700042212,
+                exit_epoch: 7144587401915150474,
+                withdrawable_epoch: 3815833315809320689,
+            },
+            hex!("f0f28cc28b578de00e7959e99418c45a180a305434c11865fd7c8dd6f7391e4a"),
+        ),
+    ];
+
+    #[test]
+    fn a_validator_has_the_root_of_the_spec_vector() {
+        for (validator, root) in SPEC_VALIDATORS {
+            assert_eq!(validator.tree_hash_root().0, root);
+        }
+    }
+
+    #[test]
+    fn a_validator_has_one_length() {
+        assert_eq!(<Validator as crate::caps::SszMaxLen>::ssz_max_len(), 121);
+    }
 }

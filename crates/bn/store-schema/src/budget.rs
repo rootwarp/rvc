@@ -231,6 +231,15 @@ pub fn stored(txn: &impl ReadTxn, kind: Kind) -> Result<Option<Usage>> {
     }
 }
 
+/// A write that the budget refused and did not count yet ([`Budget::refusal`]). Its branch is never
+/// [`Branch::Finalized`], because [`decide`] admits each finalized write.
+#[derive(Debug)]
+#[must_use]
+pub struct Refusal {
+    kind: Kind,
+    branch: Branch,
+}
+
 /// Called with `(reached, kind, branch)` each time the budget is reached or left
 /// ([`Budget::on_transition`]).
 pub type Observer = Box<dyn Fn(bool, Kind, Branch) + Send + Sync>;
@@ -328,12 +337,26 @@ impl Budget {
         Ok(())
     }
 
-    /// [`decide`] against the counters `txn` holds. It charges and counts nothing.
+    /// The refusal of `bytes` and `items` more of `kind` on `branch`, if [`decide`] ignores them against
+    /// the counters `txn` holds. It charges nothing, and counts nothing before [`Self::refuse`].
     ///
     /// # Errors
     ///
     /// As [`stored`].
-    pub fn decide(
+    pub fn refusal(
+        &self,
+        txn: &impl ReadTxn,
+        kind: Kind,
+        branch: Branch,
+        bytes: u64,
+        items: u64,
+    ) -> Result<Option<Refusal>> {
+        let decision = self.decide(txn, kind, branch, bytes, items)?;
+        Ok((!decision.admitted()).then_some(Refusal { kind, branch }))
+    }
+
+    /// [`decide`] against the counters `txn` holds.
+    fn decide(
         &self,
         txn: &impl ReadTxn,
         kind: Kind,
@@ -348,8 +371,8 @@ impl Budget {
         Ok(decide(&self.caps, &used, kind, branch, bytes, items))
     }
 
-    /// Counts a refusal, and marks the budget reached: a write that [`Self::decide`] refused.
-    pub fn refuse(&self, kind: Kind, branch: Branch) {
+    /// Counts a refusal, and marks the budget reached.
+    pub fn refuse(&self, Refusal { kind, branch }: Refusal) {
         let side = usize::from(branch == Branch::Side);
         self.refusals[kind as usize][side].fetch_add(1, Ordering::Relaxed);
         self.mark(true, kind, branch);
@@ -375,7 +398,7 @@ impl Budget {
         }
         let decision = self.decide(txn, kind, branch, bytes, items)?;
         match decision {
-            Decision::Ignore => self.refuse(kind, branch),
+            Decision::Ignore => self.refuse(Refusal { kind, branch }),
             Decision::Admit | Decision::Headroom => {
                 if decision == Decision::Admit {
                     self.mark(false, kind, branch);

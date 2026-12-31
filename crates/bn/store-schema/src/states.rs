@@ -65,7 +65,8 @@ impl Record {
 ///
 /// # Errors
 ///
-/// [`Error::Corrupt`] of `state_parts` if the parts are not the ones that the record counts.
+/// [`Error::Corrupt`] of `state_parts` if the parts are not the ones that the record counts, or if it
+/// counts none.
 pub fn read<'t, T: ReadTxn>(
     txn: &'t T,
     epoch: u64,
@@ -88,7 +89,7 @@ pub fn read<'t, T: ReadTxn>(
         bytes = bytes.saturating_add(value.len() as u64);
         parts.push(value);
     }
-    if bytes != record.bytes {
+    if parts.is_empty() || bytes != record.bytes {
         return Err(corrupt());
     }
     Ok(Some(parts))
@@ -300,7 +301,8 @@ mod tests {
             assert_eq!(len(&txn, 5, &ROOT).unwrap(), None);
         }
 
-        for record in [Record { parts: 3, bytes: 7 }, Record { parts: 2, bytes: 8 }] {
+        for (parts, bytes) in [(3, 7), (2, 8), (0, 0), (0, 7)] {
+            let record = Record { parts, bytes };
             put(&writer, 4, &[], Some(&record.encode()));
             let refused = pieces(&writer, 4);
             assert!(matches!(refused, Err(Error::Corrupt { table: STATE_PARTS })), "{refused:?}");

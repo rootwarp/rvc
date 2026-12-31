@@ -8,7 +8,7 @@ use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
     api_params, contexts, gossip_check, gossip_digests, open_envelope, prefilter_message,
     proto_request, proto_rpcs, proto_targets, responder, rpc_chunk, split_message, store_kind,
-    store_rows, store_values, structured_record, topic_caps, E, PREFILTER_TOPICS,
+    store_rows, store_value, store_values, structured_record, topic_caps, E, PREFILTER_TOPICS,
     PROTO_GENERATION_BIT, PROTO_GIVEN_BIT, PROTO_RAW_BIT, REQUEST_SELECTOR, ROUTES, STORE_KINDS,
     STORE_PATCH_BIT,
 };
@@ -1597,6 +1597,17 @@ fn store_values_seeds() {
     }
     assert_eq!(store_values(&[]), None);
     assert_eq!(store_values(&[0]), None, "a table needs a key byte");
+}
+
+/// Each seed that is named for a length of 1 GiB declares it. The one of a part is a patch, so that the
+/// bytes of the parts stay the ones of the record.
+#[test]
+fn the_length_seeds_declare_1_gib() {
+    for name in ["state-length-1-gib", "part-length-1-gib"] {
+        let value = store_value(&seed("store_values", name)).unwrap();
+        let declared = snap::raw::decompress_len(&value).unwrap();
+        assert_eq!(declared, 1 << 30, "{name}: {:02x?}", &value[..5]);
+    }
 }
 
 /// The selector names the tables of the schema, then the files, and the seeds hold each valid row.
