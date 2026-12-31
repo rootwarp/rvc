@@ -1,4 +1,4 @@
-//! `devnet-probe find-peers`, the binary, against five cl-discv5 nodes on loopback UDP with other
+//! `devnet-probe find-peers`, the binary, against six cl-discv5 nodes on loopback UDP with other
 //! `attnets` and custody each: `FindPeers` returns only the nodes that serve what is wanted,
 //! ranked by overlap, and the exit code says so.
 
@@ -20,11 +20,12 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A running node with these `attnets`; without a `cgc`, its record has no such field.
-async fn node(attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
+/// A running node with these `attnets`, its secret key filled with the byte `secret`; without a
+/// `cgc`, its record has no such field.
+async fn node(secret: u8, attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
     let fork: ForkFields = devnet().fork_fields(now_ms()).unwrap();
     on_free_udp_port(|port| async move {
-        let key = CombinedKey::generate_secp256k1();
+        let key = CombinedKey::secp256k1_from_bytes(&mut [secret; 32]).unwrap();
         let addr = LocalAddr {
             ip: Ipv4Addr::LOCALHOST,
             tcp_port: port,
@@ -50,32 +51,47 @@ async fn node(attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
     .await
 }
 
+/// The nodes: the arguments of [`node`]. The last two, which serve nothing, are the bootnodes. The
+/// keys are fixed for the node IDs that [`net`] checks, and so that each of the first four serves
+/// some of the fourth one's columns.
+const NODES: [(u8, u64, Option<u64>); 6] = [
+    (18, 0b0111, Some(4)),
+    (23, 0b0011, Some(8)),
+    (1, 0b0001, Some(128)),
+    (10, 0b1000, None),
+    (6, 0, Some(0)),
+    (7, 0, Some(0)),
+];
+
 struct Net {
-    /// The node that knows all others: its record is the bootnode.
-    boot: Enr,
-    /// Every record: `cgc` 4, 8, 128, none (4) and empty (0).
+    /// The two nodes that know the four others, as text.
+    boots: [String; 2],
+    /// The records of the four others: `cgc` 4, 8, 128 and none (4).
     records: Vec<Enr>,
     _nodes: Vec<(Discovery, Events)>,
 }
 
+/// Starts [`NODES`]. Every lookup finds the four that serve something, whatever its random target:
+/// discv5 asks a node only for the three log2 distances next to the one from it to the target. The
+/// bootnodes are in opposite halves of the ID space, so one of them is at distance 256 from the
+/// target and is asked for 256, 255 and 254. The four others are at one of these from both.
 async fn net() -> Net {
     let mut nodes = Vec::new();
-    for (attnets, cgc) in [
-        (0b0111, Some(4)),
-        (0b0011, Some(8)),
-        (0b0001, Some(128)),
-        (0b1000, None),
-        (0, Some(0)),
-    ] {
-        nodes.push(node(attnets, cgc).await);
+    for (secret, attnets, cgc) in NODES {
+        nodes.push(node(secret, attnets, cgc).await);
     }
-    let records: Vec<Enr> = nodes.iter().map(|(node, _)| node.local_enr()).collect();
-    for enr in &records[..4] {
-        // The last node, which serves nothing, is the bootnode.
-        nodes[4].0.add_enr(enr.clone()).unwrap();
+    let mut records: Vec<Enr> = nodes.iter().map(|(node, _)| node.local_enr()).collect();
+    let boots = records.split_off(4);
+    let xor = |a: &Enr, b: &Enr| a.node_id().raw()[0] ^ b.node_id().raw()[0];
+    assert!(xor(&boots[0], &boots[1]) >= 0x80, "distance 256");
+    for (boot, (node, _)) in boots.iter().zip(&nodes[4..]) {
+        for enr in &records {
+            assert!(xor(boot, enr) >= 0x20, "distance 254 or more");
+            node.add_enr(enr.clone()).unwrap();
+        }
     }
     Net {
-        boot: records[4].clone(),
+        boots: [boots[0].to_base64(), boots[1].to_base64()],
         records,
         _nodes: nodes,
     }
@@ -102,10 +118,11 @@ async fn probe(args: &[&str]) -> (Option<i32>, String, Vec<String>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attnets_give_only_matching_peers_by_overlap() {
     let net = net().await;
-    let boot = net.boot.to_base64();
     let query = [
         "--bootnode",
-        &boot,
+        &net.boots[0],
+        "--bootnode",
+        &net.boots[1],
         "--listen",
         "127.0.0.1:0",
         "--attnets",
@@ -141,7 +158,7 @@ async fn attnets_give_only_matching_peers_by_overlap() {
 }
 
 /// The wanted columns are the four of the node without a `cgc`; the overlaps of the others follow
-/// from their node IDs. The node with an empty `cgc` serves none.
+/// from their node IDs. The bootnodes, with an empty `cgc`, serve none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn columns_give_only_matching_peers_by_overlap() {
     let net = net().await;
@@ -157,20 +174,21 @@ async fn columns_give_only_matching_peers_by_overlap() {
             let overlap = wanted.iter().filter(|c| mine.contains(c)).count();
             (overlap, id(&net.records[n]))
         })
-        .filter(|(overlap, _)| *overlap > 0)
         .collect();
     want.sort_by_key(|(overlap, node)| (std::cmp::Reverse(*overlap), node.clone()));
-    assert!(want.len() >= 2, "the supernode and the node itself");
+    let overlaps: Vec<usize> = want.iter().map(|(overlap, _)| *overlap).collect();
+    assert_eq!(overlaps, [4, 4, 2, 1], "all four serve some");
     let csv = wanted
         .iter()
         .map(u64::to_string)
         .collect::<Vec<_>>()
         .join(",");
     let min = want.len().to_string();
-    let boot = net.boot.to_base64();
     let common = [
         "--bootnode",
-        &boot,
+        &net.boots[0],
+        "--bootnode",
+        &net.boots[1],
         "--listen",
         "127.0.0.1:0",
         "--deadline",
@@ -182,7 +200,9 @@ async fn columns_give_only_matching_peers_by_overlap() {
     let want: Vec<String> = want.into_iter().map(|(_, node)| node).collect();
     assert_eq!(ids[ids.len() - want.len()..], want, "{out}");
     assert!(out.contains("cgc 4 (no field)"), "{out}");
-    assert!(!ids.contains(&id(&net.boot)), "{out}");
+    for boot in &net.boots {
+        assert!(!ids.contains(&id(&boot.parse().unwrap())), "{out}");
+    }
 
     // Each column has two peers at least: the supernode and the node without a cgc.
     let each = ["--each-column", &csv, "--min-per-column", "2"];
@@ -225,8 +245,10 @@ async fn probe_running<S: PeerSource>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_cl_discv5_is_asked_over_its_socket() {
     let net = net().await;
-    let (own, _events) = node(0, Some(4)).await;
-    own.add_enr(net.boot.clone()).unwrap();
+    let (own, _events) = node(2, 0, Some(4)).await;
+    for boot in &net.boots {
+        own.add_enr(boot.parse().unwrap()).unwrap();
+    }
     let (code, out, ids) = probe_running(own, &["--attnets", "1,2", "--min-peers", "2"]).await;
     assert_eq!(code, Some(0), "{out}");
     let want: Vec<String> = net.records[..2].iter().map(id).collect();
@@ -272,7 +294,7 @@ impl PeerSource for Together {
 /// here would end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_column_runs_its_lookups_together() {
-    let (supernode, _events) = node(0, Some(128)).await;
+    let (supernode, _events) = node(2, 0, Some(128)).await;
     let source = Together {
         record: supernode.local_enr(),
         group: tokio::sync::Barrier::new(MAX_CONCURRENT_LOOKUPS),
