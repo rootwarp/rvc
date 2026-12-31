@@ -480,7 +480,8 @@ mod tests {
             let line = format!("{name}_count {count}\n");
             assert!(text.contains(&line), "{line} is missing:\n{text}");
         }
-        // A commit of 0.2 ms is not in the first bucket, and each `le` is a short number.
+        // A commit of 0.2 ms is not in the first bucket. Each second limit is a whole factor of 2
+        // above the first one, and only the `le` of such a limit is a short number.
         let chunk = "chain_column_chunk_commit_seconds_bucket";
         for bucket in ["0.000125\"} 0", "0.00025\"} 100", "8.192\"} 100"] {
             let line = format!("{chunk}{{le=\"{bucket}\n");

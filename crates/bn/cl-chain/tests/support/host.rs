@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +30,8 @@ pub fn mkdir(path: &Path, mode: u32) {
 /// A child that is killed and reaped however the test ends; its stderr is read as it comes.
 pub struct Owned {
     child: Child,
+    /// Whether [`Self::exit`] took the exit of the child. Its pid can then be another process.
+    reaped: bool,
     stderr: Arc<Mutex<Vec<u8>>>,
     reader: JoinHandle<()>,
 }
@@ -56,6 +58,7 @@ impl Owned {
         });
         Self {
             child,
+            reaped: false,
             stderr,
             reader,
         }
@@ -65,13 +68,20 @@ impl Owned {
         String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
     }
 
+    /// The exit of the child, if it has ended.
+    fn exit(&mut self) -> Option<ExitStatus> {
+        let status = self.child.try_wait().unwrap();
+        self.reaped |= status.is_some();
+        status
+    }
+
     /// The exit code within [`WAIT`], once the reader has read the child's stderr to its end:
     /// the child can exit before the reader has its last lines, and [`Self::log`] then misses
     /// them.
     pub fn wait(&mut self) -> Option<i32> {
         let by = Instant::now() + WAIT;
         while Instant::now() < by {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.exit() {
                 while !self.reader.is_finished() {
                     assert!(
                         Instant::now() < by,
@@ -87,14 +97,30 @@ impl Owned {
         panic!("the child did not exit in time:\n{}", self.log());
     }
 
-    /// As `kill -9`.
+    /// As `kill -9`. It returns after the end of the child, within [`WAIT`]: a child that only has
+    /// the signal can still answer a call.
     pub fn kill(&mut self) {
         self.child.kill().unwrap();
+        let by = Instant::now() + WAIT;
+        while self.exit().is_none() {
+            assert!(
+                Instant::now() < by,
+                "the child did not exit in time:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
+    pub fn pid(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_child(&self.child)
+    }
+
+    /// SIGTERM. A child whose exit [`Self::wait`] or [`Self::kill`] took gets no signal.
     pub fn terminate(&self) {
-        let pid = rustix::process::Pid::from_child(&self.child);
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        if !self.reaped {
+            rustix::process::kill_process(self.pid(), rustix::process::Signal::TERM).unwrap();
+        }
     }
 }
 
@@ -196,14 +222,10 @@ impl Host {
         self.start_notifying(Path::new(""))
     }
 
-    /// Under the umask of the units, with the socket of the service manager at `notify`.
+    /// With the socket of the service manager at `notify`.
     pub fn start_notifying(&self, notify: &Path) -> Owned {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "umask 077 && exec \"$0\"", crate::CL_CHAIN]);
-        command.env(cl_chain::service::TEST_CONFIG_ENV, &self.config);
+        let mut command = self.command([]);
         command.env("NOTIFY_SOCKET", notify);
-        // A supernode start needs 16 cores. The tests mock that count.
-        command.env("CL_CHAIN_TEST_CORES", "16");
         Owned::spawn(command)
     }
 
@@ -214,11 +236,20 @@ impl Host {
 
     /// As [`Self::start`], with these variables of the test binary.
     pub fn start_with<const N: usize>(&self, variables: [(&str, String); N]) -> Owned {
+        Owned::spawn(self.command(variables))
+    }
+
+    /// The command of each start: the test binary under the umask of the units, with no socket of a
+    /// service manager. `variables` come last, so one of them replaces a variable of this command.
+    pub fn command<const N: usize>(&self, variables: [(&str, String); N]) -> Command {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "umask 077 && exec \"$0\"", crate::CL_CHAIN]);
         command.env(cl_chain::service::TEST_CONFIG_ENV, &self.config);
+        command.env("NOTIFY_SOCKET", "");
+        // A supernode start needs 16 cores. The tests mock that count.
+        command.env("CL_CHAIN_TEST_CORES", "16");
         command.envs(variables);
-        Owned::spawn(command)
+        command
     }
 }
 

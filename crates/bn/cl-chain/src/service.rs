@@ -198,7 +198,8 @@ pub const TEST_RAW_SAMPLES_ENV: &str = "CL_CHAIN_TEST_RAW_SAMPLES";
 
 /// How many milliseconds the clock of `cl-chain-test` is behind the system clock, for a replay of old
 /// blocks. No key of the config gives it, the `cl-chain` binary never reads the variable, and only
-/// a build with the feature `test-hooks` has the code that sets the clock.
+/// a build with the feature `test-hooks` has the code that sets the clock. `cl-chain-test` without
+/// that feature refuses the variable.
 pub const TEST_CLOCK_BEHIND_ENV: &str = "CL_CHAIN_TEST_CLOCK_BEHIND_MS";
 
 /// The least core count of a supernode (ARCH §9).
@@ -775,22 +776,33 @@ pub fn load(build: Build) -> Result<(Config, ChainSettings), SettingsError> {
     check_supernode_host(settings.custody_groups, host_cores(build))?;
     if build == Build::Test {
         settings.raw_samples = std::env::var_os(TEST_RAW_SAMPLES_ENV).is_some();
+        let behind = std::env::var_os(TEST_CLOCK_BEHIND_ENV);
         #[cfg(feature = "test-hooks")]
-        if let Some(behind) = std::env::var_os(TEST_CLOCK_BEHIND_ENV) {
-            crate::core::clock::set_behind(clock_behind(&behind)?);
+        if let Some(behind) = clock_behind(behind.as_deref(), true)? {
+            crate::core::clock::set_behind(behind);
         }
+        #[cfg(not(feature = "test-hooks"))]
+        clock_behind(behind.as_deref(), false)?;
     }
     Ok((config, settings))
 }
 
-/// The milliseconds of [`TEST_CLOCK_BEHIND_ENV`].
-#[cfg(feature = "test-hooks")]
-fn clock_behind(text: &std::ffi::OsStr) -> Result<u64, SettingsError> {
-    let ms = text.to_str().and_then(|text| text.parse().ok());
-    ms.ok_or_else(|| SettingsError::Key {
+/// The milliseconds of [`TEST_CLOCK_BEHIND_ENV`], if it is set. `hooks` tells if this build has the
+/// feature `test-hooks`. A build without it cannot set the clock, so it refuses the variable.
+fn clock_behind(text: Option<&std::ffi::OsStr>, hooks: bool) -> Result<Option<u64>, SettingsError> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let refused = |why: &str| SettingsError::Key {
         key: "clock",
-        why: format!("{TEST_CLOCK_BEHIND_ENV} is not a number of milliseconds"),
-    })
+        why: format!("{TEST_CLOCK_BEHIND_ENV} {why}"),
+    };
+    if !hooks {
+        return Err(refused("needs a build with the feature test-hooks"));
+    }
+    let ms = text.to_str().and_then(|text| text.parse().ok());
+    ms.map(Some)
+        .ok_or_else(|| refused("is not a number of milliseconds"))
 }
 
 /// The process: no argument, the config of `build`, the logs, the runtime; the exit code.
@@ -942,13 +954,30 @@ mod tests {
 
     /// A clock that the replay did not write as a number stops the start. The system clock in its place
     /// would lose the columns of an old slice.
-    #[cfg(feature = "test-hooks")]
     #[test]
     fn the_clock_of_a_replay_is_a_number() {
-        assert_eq!(clock_behind("1500".as_ref()).unwrap(), 1500);
+        assert_eq!(clock_behind(None, true).unwrap(), None);
+        let behind = clock_behind(Some("1500".as_ref()), true);
+        assert_eq!(behind.unwrap(), Some(1500));
         for text in ["", "-1", "1 day"] {
-            let err = clock_behind(text.as_ref()).unwrap_err();
+            let err = clock_behind(Some(text.as_ref()), true).unwrap_err();
             assert!(err.to_string().contains(TEST_CLOCK_BEHIND_ENV), "{err}");
+        }
+    }
+
+    /// A test binary without the feature `test-hooks` has no code that sets the clock. It refuses the
+    /// variable, because a replay that got the system clock in silence would lose its columns too.
+    #[test]
+    fn a_build_without_the_clock_of_a_replay_refuses_it() {
+        assert_eq!(clock_behind(None, false).unwrap(), None);
+        for text in ["1500", "0", ""] {
+            let err = clock_behind(Some(text.as_ref()), false).unwrap_err();
+            assert!(
+                matches!(err, SettingsError::Key { key: "clock", .. }),
+                "{err}"
+            );
+            let want = format!("{TEST_CLOCK_BEHIND_ENV} needs a build with the feature test-hooks");
+            assert!(err.to_string().contains(&want), "{err}");
         }
     }
 

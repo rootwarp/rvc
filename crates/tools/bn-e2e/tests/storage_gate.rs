@@ -39,6 +39,7 @@ use serde_json::{json, Value};
 use slice::{check, read_pins, Entry, PINS};
 use ssz::{Decode, Encode};
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use testkit::archive::{open_verified, Capture, CaptureConfig, ChainParams, Writer};
@@ -333,22 +334,81 @@ fn the_column_load_goes_on_without_blobs() {
     assert_eq!(written(), last);
 }
 
-/// A load with no time between two writes would fill the disk.
+/// A load with no time between two writes would fill the disk. A time below 1 ms is no time for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_column_load_with_no_pause_is_refused() {
     let network = Net::new();
-    let (slice, out) = (directory(), directory());
-    let anchor = Anchor {
-        slot: 0,
-        root: network.anchor_root(),
-        block: Vec::new(),
-        state: Vec::new(),
-        validators: 0,
+    for every in [Duration::ZERO, Duration::from_micros(999)] {
+        let (slice, out) = (directory(), directory());
+        let anchor = Anchor {
+            slot: 0,
+            root: network.anchor_root(),
+            block: Vec::new(),
+            state: Vec::new(),
+            validators: 0,
+        };
+        let mut plan = plan(&network, anchor, slice.path(), out.path());
+        plan.column_load = Some(every);
+        let why = driver::run::<Minimal>(plan).await.unwrap_err();
+        assert!(why.contains("want 1 ms or more"), "{every:?}: {why}");
+        assert!(!out.path().join("cl-chain.log").exists(), "{every:?}");
+    }
+}
+
+/// A child that goes on until a signal ends it.
+fn sleeper() -> host::Owned {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 600"]);
+    host::Owned::spawn(command)
+}
+
+/// `kill` gives the control back only after the end of the child, so the child answers nothing after
+/// it. The helper has taken the exit of the child then: the system has no status of it any more.
+#[test]
+fn a_killed_child_has_ended() {
+    use rustix::process::{waitpid, WaitOptions};
+    let mut child = sleeper();
+    let pid = child.pid();
+    child.kill();
+    let status = waitpid(Some(pid), WaitOptions::NOHANG);
+    assert_eq!(status.unwrap_err(), rustix::io::Errno::CHILD);
+    // The pid can be the one of another process now, so `terminate` sends no signal.
+    child.terminate();
+    assert_eq!(child.wait(), None, "ended by a signal");
+}
+
+/// `terminate` accepts a child that ended without a signal and whose exit `wait` took.
+#[test]
+fn terminate_accepts_a_child_that_has_ended() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exit 3"]);
+    let mut child = host::Owned::spawn(command);
+    assert_eq!(child.wait(), Some(3));
+    child.terminate();
+    assert_eq!(child.wait(), Some(3));
+
+    // One that has not ended gets the signal.
+    let mut child = sleeper();
+    child.terminate();
+    assert_eq!(child.wait(), None, "ended by a signal");
+}
+
+/// Each start of a host mocks the 16 cores of a supernode, with the variables of a replay too. A core
+/// count of the caller replaces that one.
+#[test]
+fn each_start_mocks_the_cores_of_a_supernode() {
+    let network = Net::new();
+    let host = node::host(&network, "");
+    let cores = |command: Command| {
+        let mut set = command.get_envs();
+        let cores = set.find(|(name, _)| *name == "CL_CHAIN_TEST_CORES");
+        cores.and_then(|(_, value)| value.map(|value| value.to_str().unwrap().to_owned()))
     };
-    let mut plan = plan(&network, anchor, slice.path(), out.path());
-    plan.column_load = Some(Duration::ZERO);
-    let why = driver::run::<Minimal>(plan).await.unwrap_err();
-    assert!(why.contains("want 1 ms or more"), "{why}");
+    let replay = [(cl_chain::service::TEST_RAW_SAMPLES_ENV, "1".to_owned())];
+    assert_eq!(cores(host.command(replay)).as_deref(), Some("16"));
+    assert_eq!(cores(host.command([])).as_deref(), Some("16"));
+    let eight = [("CL_CHAIN_TEST_CORES", "8".to_owned())];
+    assert_eq!(cores(host.command(eight)).as_deref(), Some("8"));
 }
 
 /// A segment is the pinned one, of this network, with the slots of its pin only. Each object has its

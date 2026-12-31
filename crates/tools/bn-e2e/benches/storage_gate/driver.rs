@@ -76,7 +76,7 @@ pub struct Plan {
     /// The data directory, the samples and the report go here.
     pub out: PathBuf,
     pub node_id: U256,
-    /// The time between two writes of [`ColumnLoad`], over all the replay.
+    /// The time between two writes of [`ColumnLoad`], over all the replay: 1 ms or more.
     pub column_load: Option<Duration>,
     /// Called after the block of each slot, with its columns and its envelope, is in.
     pub after_block: fn(Slot, &mut Owned),
@@ -118,7 +118,8 @@ async fn caught<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, S
 /// Replays `plan`, writes `report.json` into its `out`, and gives the report. `cl-chain.log` is there
 /// after an error too.
 pub async fn run<E: EthSpec>(plan: Plan) -> Result<Value, String> {
-    if plan.column_load == Some(Duration::ZERO) {
+    let least = Duration::from_millis(1);
+    if plan.column_load.is_some_and(|every| every < least) {
         return Err("the column load: want 1 ms or more between two writes".into());
     }
     let data = plan.out.join("data");
