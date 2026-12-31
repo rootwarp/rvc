@@ -106,6 +106,9 @@ pub enum NotImported {
     /// late answer, `UNKNOWN_INDEX`, an overload, a stream error), a signer with no key in the
     /// pre-state, or a transition error that is not a proof. Why, for the log.
     Ignored(String),
+    /// The transition needs the verdict of a deposit that cl-verify did not give (IGNORE). Why, for the
+    /// log.
+    NoDepositVerdict(String),
 }
 
 /// Imports `block` on `pre`, the post-state of its parent or that state after
@@ -129,6 +132,9 @@ pub fn import_block<E: Preset>(
     match applied {
         Ok(()) => {}
         Err(e) if e.proves_invalid() => return Err(NotImported::Invalid(e)),
+        Err(e @ StfError::MissingVerdict(_)) => {
+            return Err(NotImported::NoDepositVerdict(e.to_string()))
+        }
         Err(e) => return Err(NotImported::Ignored(e.to_string())),
     }
     let computed = state_root(&mut post).map_err(|e| NotImported::Ignored(e.to_string()))?;

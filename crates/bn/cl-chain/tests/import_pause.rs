@@ -27,6 +27,8 @@ use fork_choice::testing::{
 };
 use fork_choice::DataAvailability;
 use network_config::ChainConfig;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::registry::Registry;
 use ssz::Encode;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +41,7 @@ use support::{
 use tokio::runtime::Handle;
 use tokio::sync::oneshot::{error::TryRecvError, Receiver};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 type Core = ChainCore<Minimal>;
 
@@ -333,8 +336,11 @@ async fn a_finality_that_moves_in_the_pause_stops_the_import() {
         waits(&mut import, "the import");
 
         live.verify.go.notify_one();
-        let outcome = served(import).await.outcome;
+        let Served {
+            outcome, try_again, ..
+        } = served(import).await;
         assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+        assert!(!try_again, "finality does not go back");
         let core = live.stop().await;
         assert_eq!(*core.fork_choice().finalized_checkpoint(), finalized);
         assert!(core.fork_choice().block(root(&parent)).is_none());
@@ -379,8 +385,11 @@ async fn an_el_contradiction_in_the_pause_stops_the_import() {
     served(b).await;
     waits(&mut import, "the import");
     live.verify.go.notify_one();
-    let outcome = served(import).await.outcome;
+    let Served {
+        outcome, try_again, ..
+    } = served(import).await;
     assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(!try_again, "a halted core imports nothing");
     let core = live.stop().await;
     assert!(core.execution_statuses().el_contradiction());
     assert!(!core.is_committed(&root(&block)));
@@ -410,7 +419,9 @@ async fn a_payload_gate_that_closes_in_the_pause_stops_the_import() {
     live.is_free().await;
     is_open.store(false, Ordering::SeqCst);
     live.verify.go.notify_one();
-    let Outcome::Ignored(why) = served(import).await.outcome else {
+    let served = served(import).await;
+    assert!(!served.try_again, "cl-verify gave its verdict");
+    let Outcome::Ignored(why) = served.outcome else {
         panic!("a closed gate is IGNORE");
     };
     assert!(why.contains("payload gate"), "{why}");
@@ -490,13 +501,150 @@ async fn an_import_without_an_answer_ends_at_its_deadline() {
         live.is_free().await;
         waits(&mut import, "1 ms before the deadline");
         tokio::time::advance(Duration::from_millis(1)).await;
-        let Outcome::Ignored(why) = served(import).await.outcome else {
+        let served = served(import).await;
+        let Outcome::Ignored(why) = served.outcome else {
             panic!("no verdict is IGNORE");
         };
         assert!(why.contains("no verdict by the deadline"), "{why}");
+        assert!(served.try_again, "a new import can have a verdict");
         let core = live.stop().await;
         assert!(core.fork_choice().block(root(&block)).is_none());
         assert!(!core.is_refused(&root(&block)));
         commit_all(core, &[&block], &FakeVerify::new(Answer::Valid)).await;
+    }
+}
+
+/// The time from the import of [`cut_at_slot_2`] to the start of slot 2.
+const LEFT: Duration = Duration::from_millis(46);
+
+/// The wait before the first new try, and before the second one.
+const TRY_WAITS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)];
+
+/// A core at the start of slot 2 that had no verdict on the block sets of `block`, an accepted gossip block of
+/// slot 1. Its proposer set was VALID. `answers` are of the later calls to cl-verify.
+async fn cut_at_slot_2(f: Fixture, block: &Block, answers: &[Answer]) -> Live {
+    let next = slot_start(&f, 2);
+    let clock = SetClock::at(next - LEFT.as_millis());
+    let core = f.core.with_clock(clock.clock()).with_verify_timeout(LONG);
+    let live = Live::start(core, [&[Answer::Valid, Answer::Never], answers].concat());
+    let (wire, why) = soon(verdict(&live, &f.config, block), "no verdict of gossip")
+        .await
+        .unwrap();
+    assert_eq!(wire, Verdict::Accept, "{why}");
+    live.has_calls(2).await;
+    let cut = live.verify.called()[1];
+    assert_eq!(
+        cut.deadline - cut.at,
+        LEFT,
+        "the slot start ends the import"
+    );
+    clock.set(next);
+    tokio::time::advance(LEFT).await;
+    live
+}
+
+/// Moves the time until cl-verify has call `call`, of a new try. The try comes `wait` after now, or later: the
+/// time goes on in small steps, as its wait starts only once its task has the answer of the core.
+async fn next_try(live: &Live, wait: Duration, call: usize) {
+    let begin = Instant::now();
+    let tried = async {
+        while live.verify.calls().len() < call {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            live.sender.gossip().unwrap().await.unwrap();
+        }
+    };
+    soon(tried, "no new try").await;
+    let at = live.verify.called()[call - 1].at;
+    assert!(at >= begin + wait, "a try came too early");
+}
+
+/// The samples of the import time in the metrics of the core.
+fn import_samples(live: &Live) -> u64 {
+    let mut registry = Registry::default();
+    live.sender.metrics().register_in(&mut registry);
+    let mut text = String::new();
+    encode(&mut text, &registry).unwrap();
+    let count = text
+        .lines()
+        .find_map(|line| line.strip_prefix("chain_block_import_seconds_count "));
+    count.expect("the histogram").parse().unwrap()
+}
+
+/// Waits until the core has block `block`, with no move of the time.
+async fn has_block(live: &Live, block: &Block) {
+    let known = async {
+        while !matches!(
+            served(live.import(block)).await.outcome,
+            Outcome::AlreadyImported { .. }
+        ) {}
+    };
+    soon(known, "the block is not imported").await;
+}
+
+/// #2113: gossip accepts a block just before a slot start, which ends its import before the verdict of
+/// cl-verify. A later copy is IGNORE, so the block has a new try after the slot start.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_block_that_the_slot_start_cut_is_imported_after_it() {
+    let f = fixture();
+    let block = payload_block(&f, 0x1b, 1).0;
+    let live = cut_at_slot_2(f, &block, &[Answer::Valid]).await;
+    next_try(&live, TRY_WAITS[0], 3).await;
+    live.has_calls(4).await;
+    has_block(&live, &block).await;
+    assert_eq!(live.verify.calls().len(), 4, "one try is enough");
+    assert!(live.stop().await.is_committed(&root(&block)));
+}
+
+/// A new try waits for cl-verify. A new head block ends that try and is imported at once, and then the first
+/// block has its next try.
+#[tokio::test(start_paused = true)]
+async fn a_new_block_does_not_wait_behind_a_new_try() {
+    let f = fixture();
+    let [block, head] = [1, 2].map(|graffiti| payload_block(&f, 0x1c, graffiti).0);
+    let live = cut_at_slot_2(f, &block, &[Answer::Never, Answer::Valid]).await;
+    next_try(&live, TRY_WAITS[0], 3).await;
+    live.is_free().await;
+    assert_eq!(live.verify.calls_out(), 1, "the try waits");
+
+    assert_eq!(
+        import_samples(&live),
+        1,
+        "the import that the slot start cut"
+    );
+    let import = live.import(&head);
+    assert_eq!(served(import).await.outcome, committed(&head));
+    assert_eq!(import_samples(&live), 2, "the try that it ended has none");
+    assert_eq!(live.verify.calls().len(), 5);
+    assert_eq!(live.verify.calls_out(), 0, "the call of the try is over");
+
+    next_try(&live, TRY_WAITS[1], 6).await;
+    live.has_calls(7).await;
+    has_block(&live, &block).await;
+    live.stop().await;
+}
+
+/// A block that is too old for the head has no new try. The wall clock does not count: the chain can be far
+/// behind it.
+#[tokio::test(start_paused = true)]
+async fn a_block_far_behind_the_head_is_not_tried_again() {
+    for (head_slot, try_again) in [(None, true), (Some(3), true), (Some(4), false)] {
+        let f = fixture();
+        let block = payload_block(&f, 0x1d, 1).0;
+        let (kept, post) = payload_block(&f, 0x1e, 2);
+        let head = head_slot.map(|slot| empty_child(&f.config, &kept, &post, slot, 0x1f).0);
+        let clock = clock_at(slot_start(&f, 7));
+        let mut core = f.core.with_clock(clock);
+        if let Some(head) = &head {
+            core = commit_all(core, &[&kept, head], &FakeVerify::new(Answer::Valid)).await;
+            assert_eq!(core.head().block_root, root(head));
+        }
+        let core = core.with_verify_timeout(VERIFY_TIMEOUT);
+        let live = Live::start(core, vec![Answer::Never]);
+        let import = live.import(&block);
+        live.has_calls(1).await;
+        tokio::time::advance(VERIFY_TIMEOUT).await;
+        let served = served(import).await;
+        assert_eq!(served.try_again, try_again, "{head_slot:?}: {served:?}");
+        live.stop().await;
     }
 }

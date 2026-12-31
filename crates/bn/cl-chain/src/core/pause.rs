@@ -79,6 +79,8 @@ pub(super) struct Steps<E: Preset> {
     pub(super) walked: Cell<Option<BeaconState<E>>>,
     transition: Cell<Option<Result<Imported<E>, NotImported>>>,
     block: Cell<Option<BlsOutcome>>,
+    /// The import ends because cl-verify gave no verdict.
+    no_verdict: Cell<bool>,
     /// The call that is out.
     call: RefCell<Option<CallOut>>,
 }
@@ -95,12 +97,25 @@ impl<E: Preset> Steps<E> {
             walked: Cell::new(None),
             transition: Cell::new(None),
             block: Cell::new(None),
+            no_verdict: Cell::new(false),
             call: RefCell::new(None),
         }
     }
 
     pub(super) fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// `true` if the import ended because cl-verify gave no verdict in its time, not because of a check.
+    pub(super) fn has_no_verdict(&self) -> bool {
+        self.no_verdict.get()
+    }
+
+    /// Notes if `failed`, the end of this import, is a deposit without a verdict.
+    fn note_deposit(&self, failed: &NotImported) {
+        if matches!(failed, NotImported::NoDepositVerdict(_)) {
+            self.no_verdict.set(true);
+        }
     }
 
     /// The root of `block`, the block of this import.
@@ -134,6 +149,9 @@ impl<E: Preset> Steps<E> {
     ) -> BlsOutcome {
         let known = self.proposer.borrow();
         if let Some((_, outcome)) = known.iter().find(|(asked, _)| *asked == sets) {
+            // The import stops at this answer.
+            self.no_verdict
+                .set(matches!(outcome, BlsOutcome::NoVerdict(_)));
             return outcome.clone();
         }
         let (verifier, deadline) = (Arc::clone(verifier), self.deadline);
@@ -157,6 +175,7 @@ impl<E: Preset> Steps<E> {
             return BlsOutcome::NoVerdict("a second batch of sets in one transition".into());
         }
         if now_on(runtime) >= self.deadline {
+            self.no_verdict.set(true);
             return BlsOutcome::NoVerdict(format!("{NO_VERDICT_IN_TIME}: no time left"));
         }
         let (verifier, deadline) = (Arc::clone(verifier), self.deadline);
@@ -176,9 +195,11 @@ impl<E: Preset> Steps<E> {
             self.transition.set(Some(imported));
             return None;
         }
-        Some(imported.err().unwrap_or_else(|| {
+        let failed = imported.err().unwrap_or_else(|| {
             NotImported::Ignored("the transition sent no signature set to cl-verify".into())
-        }))
+        });
+        self.note_deposit(&failed);
+        Some(failed)
     }
 
     pub(super) fn add_proposer(&self, sets: Vec<BlsSet>, outcome: BlsOutcome) {
@@ -195,9 +216,12 @@ impl<E: Preset> Steps<E> {
         let outcome = self.block.take()?;
         let imported = self.transition.take()?;
         Some(match outcome {
-            BlsOutcome::Valid => imported,
+            BlsOutcome::Valid => imported.inspect_err(|failed| self.note_deposit(failed)),
             BlsOutcome::Invalid => Err(NotImported::Invalid(StfError::InvalidBlockSignature)),
-            BlsOutcome::NoVerdict(why) => Err(NotImported::Ignored(why)),
+            BlsOutcome::NoVerdict(why) => {
+                self.no_verdict.set(true);
+                Err(NotImported::Ignored(why))
+            }
         })
     }
 }

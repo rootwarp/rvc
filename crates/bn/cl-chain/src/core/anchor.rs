@@ -314,7 +314,14 @@ mod tests {
         assert!(!anchor.has_place(b, &second), "its import is out");
         for one in released {
             let outcome = Outcome::AlreadyImported { block_root: a };
-            assert!(one.reply.send(Served { turn: 1, outcome }).is_ok());
+            assert!(one
+                .reply
+                .send(Served {
+                    turn: 1,
+                    outcome,
+                    try_again: false
+                })
+                .is_ok());
         }
         anchor.take_answers(0);
         assert!(anchor.has_place(b, &second));

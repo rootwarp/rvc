@@ -14,14 +14,14 @@ mod el;
 mod support;
 
 use cl_chain::core::publish::Publisher;
-use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome};
+use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome, Served};
 
 use cl_chain::da::fetch::{FetchResult, Fetcher, Inputs};
 use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::events::ChainEvents;
-use cl_chain::import::block::PermitAll;
+use cl_chain::import::block::{PayloadImportGate, PermitAll};
 use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{arm_core, Installer, Parts};
 use cl_chain::import::service::{ImportServer, MAX_BATCH_BLOCKS};
@@ -42,7 +42,7 @@ use consensus_types::gloas::{
     BeaconState, BuilderDepositRequest, Checkpoint, ExecutionRequests, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope,
 };
-use consensus_types::primitives::{BLSPubkey, BLSSignature, Bytes32, Root};
+use consensus_types::primitives::{BLSPubkey, BLSSignature, Bytes32, Hash32, Root};
 use consensus_types::{EthSpec, Minimal};
 use crypto_bls::{Error as BlsError, PublicKey, Signature};
 use el::{
@@ -606,6 +606,134 @@ async fn a_bad_deposit_key_or_signature_is_skipped_with_no_request() {
         let post = core.state(&block.message.tree_hash_root()).unwrap();
         assert!(post.builders.is_empty(), "{what}");
     }
+}
+
+/// A cl-verify that gives these answers to the deposit sets of a block, or none at all.
+struct DepositAnswers {
+    answers: Option<Vec<BlsOutcome>>,
+    called: Notify,
+}
+
+impl DepositVerifier for DepositAnswers {
+    fn verify_deposits(&self, sets: Vec<SignatureSet>, _: Instant) -> DepositVerdictsFuture<'_> {
+        self.called.notify_one();
+        Box::pin(async move {
+            let Some(answers) = self.answers.clone() else {
+                return std::future::pending().await;
+            };
+            assert_eq!(answers.len(), sets.len());
+            answers
+        })
+    }
+}
+
+/// What the core says to an import of `block`, where cl-verify gives `sets` to its VerifyBls calls and
+/// `answers` to its deposits. Without `answers`, the time goes on to the deadline of the import.
+async fn import_with_deposits(
+    core: Core,
+    block: &Block,
+    sets: Vec<Answer>,
+    answers: Option<Vec<BlsOutcome>>,
+) -> Served {
+    let is_late = answers.is_none();
+    let deposits = Arc::new(DepositAnswers {
+        answers,
+        called: Notify::new(),
+    });
+    let core = core.with_deposit_verifier(Arc::clone(&deposits) as Arc<dyn DepositVerifier>);
+    let _frozen = el::freeze();
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let writer = core
+        .spawn(queue, FakeVerify::answers(sets), Handle::current())
+        .unwrap();
+    let answer = sender.import(block.clone()).unwrap();
+    let called = el::within_wall(deposits.called.notified(), el::WALL_LIMIT).await;
+    called.expect("no call for the deposits");
+    if is_late {
+        tokio::time::advance(VERIFY_TIMEOUT).await;
+    }
+    let served = el::within_wall(answer, el::WALL_LIMIT).await;
+    let served = served.expect("no answer of the core").unwrap();
+    drop(sender);
+    writer.join().unwrap();
+    served
+}
+
+/// No verdict on a deposit: cl-verify says so at once, or gives no answer by the deadline.
+fn no_verdicts() -> [Option<Vec<BlsOutcome>>; 2] {
+    [Some(vec![BlsOutcome::NoVerdict("overload".into())]), None]
+}
+
+/// #2113: a block that needs the verdict of a pending deposit at an epoch boundary, and does not get it, can
+/// come again.
+#[tokio::test(start_paused = true)]
+async fn a_block_without_the_verdict_of_a_pending_deposit_can_come_again() {
+    for answers in no_verdicts() {
+        let chain = chain_with_pending_deposit();
+        let block = chain.block(8, requests(vec![]), true);
+        let core = chain.core(ImportStore::memory_only(), &Verify::new(Deposit::Valid));
+        let served = import_with_deposits(core, &block, vec![Answer::Valid], answers.clone()).await;
+        assert!(matches!(served.outcome, Outcome::Ignored(_)), "{served:?}");
+        assert!(served.try_again, "{answers:?}: {served:?}");
+    }
+}
+
+/// #2113: the same for a builder deposit. The transition needs it only after the call for the block sets
+/// started, and these are VALID.
+#[tokio::test(start_paused = true)]
+async fn a_block_without_the_verdict_of_a_builder_deposit_can_come_again() {
+    for answers in no_verdicts() {
+        let (chain, requests) = chain_with(vec![builder_deposit(new_key(), 5, some_signature())]);
+        let block = chain.block(1, requests, true);
+        let core = chain.core(ImportStore::memory_only(), &Verify::new(Deposit::Valid));
+        let served = import_with_deposits(core, &block, vec![Answer::Valid], answers.clone()).await;
+        assert!(matches!(served.outcome, Outcome::Ignored(_)), "{served:?}");
+        assert!(served.try_again, "{answers:?}: {served:?}");
+    }
+}
+
+/// A payload gate that refuses each block.
+struct Closed;
+
+impl PayloadImportGate for Closed {
+    fn permits(&self, _: &Hash32, _: &Hash32) -> bool {
+        false
+    }
+}
+
+/// A block that has another refusal has no new try, whatever the verdicts of its deposits are.
+#[tokio::test(start_paused = true)]
+async fn a_permanent_refusal_of_a_block_with_deposits_is_not_tried_again() {
+    let late = || BlsOutcome::NoVerdict("overload".into());
+    let [one, two] = [5, 7].map(|amount| builder_deposit(new_key(), amount, some_signature()));
+
+    // The second deposit adds to the builder of the first one, so the transition needs no verdict of it.
+    let (chain, requests) = chain_with(vec![one.clone(), two]);
+    let block = chain.block(1, requests, true);
+    let core = chain.core(ImportStore::memory_only(), &Verify::new(Deposit::Valid));
+    let answers = Some(vec![BlsOutcome::Valid, late()]);
+    let core = core.with_payload_gate(Closed);
+    let served = import_with_deposits(core, &block, vec![Answer::Valid], answers).await;
+    assert!(matches!(&served.outcome, Outcome::Ignored(why) if why.contains("payload gate")));
+    assert!(!served.try_again, "a closed gate and a late deposit");
+
+    // An INVALID deposit is skipped.
+    let (chain, requests) = chain_with(vec![one]);
+    let block = chain.block(1, requests.clone(), false);
+    let core = chain.core(ImportStore::memory_only(), &Verify::new(Deposit::Valid));
+    let answers = Some(vec![BlsOutcome::Invalid]);
+    let core = core.with_payload_gate(Closed);
+    let served = import_with_deposits(core, &block, vec![Answer::Valid], answers).await;
+    assert!(matches!(&served.outcome, Outcome::Ignored(why) if why.contains("payload gate")));
+    assert!(!served.try_again, "a closed gate and an INVALID deposit");
+
+    // The block sets are INVALID: a proof, also without the verdict of the deposit.
+    let block = chain.block(1, requests, true);
+    let core = chain.core(ImportStore::memory_only(), &Verify::new(Deposit::Valid));
+    let sets = vec![Answer::Valid, Answer::Invalid];
+    let served = import_with_deposits(core, &block, sets, Some(vec![late()])).await;
+    assert!(matches!(served.outcome, Outcome::Invalid(_)), "{served:?}");
+    assert!(!served.try_again, "INVALID block sets and a late deposit");
 }
 
 /// Keeps the forkchoiceUpdated arguments of the core and its halt, and gives it `answer` once.

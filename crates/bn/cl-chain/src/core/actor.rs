@@ -165,6 +165,9 @@
 //! - the parts of a backfill go on. They are finalized blocks below the anchor;
 //! - the update of the fast confirmation waits for the end of the import, as for each block that waits.
 //!
+//! A new try of an accepted gossip block (`CoreSender::import_again`) does not hold the others back: the
+//! next block or envelope to import ends its pause at once, and goes first.
+//!
 //! A pause ends at the deadline of the import with no verdict (IGNORE), and at once when the caller drops
 //! the receiver. Then the call to cl-verify ends too, before the next import starts. The stop of the core
 //! drops the imports that have no caller. The signature of a direct envelope import, and the one of the
@@ -709,6 +712,10 @@ pub const MAX_NEW_PAYLOAD_CALLS: usize = 32;
 /// time of the store is ahead of the wall clock.
 pub const MAX_FUTURE_SLOTS: u64 = 1;
 
+/// The most slots that the head is after the slot of a block that is worth a new try \[est\]. After them the
+/// block is of another branch, and a child brings it. The wall clock says nothing: a chain can be far behind it.
+const MAX_TRY_AGE_SLOTS: u64 = 2;
+
 /// The most slots that one turn of the core ticks the fork choice store forward \[est\]: one day of
 /// 12 s slots. Fork choice ticks once for each slot, so without it a wall clock that is far ahead
 /// holds the core in one turn. A restart after some hours ticks to the wall clock in one turn. A
@@ -820,6 +827,9 @@ pub struct Served {
     pub turn: u64,
     /// What the core did.
     pub outcome: Outcome,
+    /// The outcome is IGNORE only because an import of a block had no verdict of cl-verify in its time, and
+    /// the block is new enough for the head. A new import of it can have another outcome.
+    pub try_again: bool,
 }
 
 /// Why the core did not take an item. The caller IGNOREs it.
@@ -1013,6 +1023,8 @@ struct ImportItem<E: Preset> {
     reply: Reply,
     /// The time the item entered the import queue.
     submitted: Instant,
+    /// A new try after no verdict. Each other import goes before it.
+    again: bool,
 }
 
 /// A block with a place in the import queue ([`CoreSender::reserve_import`]). It holds a sender of the
@@ -1139,6 +1151,14 @@ impl<E: Preset> CoreQueue<E> {
         self.import.recv().await.expect("an import").source
     }
 
+    /// Answers each import with what `serve` says for its slot.
+    #[cfg(test)]
+    pub(crate) async fn serve_imports(mut self, mut serve: impl FnMut(Slot) -> Served) {
+        while let Some(item) = self.import.recv().await {
+            let _ = item.reply.send(serve(item.block.message.slot));
+        }
+    }
+
     /// The same queues, once `ready` resolves, for the time before a core serves them. Until then each
     /// item gets its answer at once: IGNORE, because of `why`.
     pub async fn ignore_until(mut self, ready: impl Future<Output = ()>, why: &str) -> Self {
@@ -1220,6 +1240,23 @@ impl<E: Preset> CoreSender<E> {
             source: Source::Sync,
             reply,
             submitted: Instant::now(),
+            again: false,
+        })
+    }
+
+    /// Queues `block` from `source` again, after an answer with [`Served::try_again`]. Another import that
+    /// comes before the end of this one ends it, with that answer again.
+    pub(crate) fn import_again(
+        &self,
+        block: Arc<SignedBeaconBlock<E>>,
+        source: Source,
+    ) -> Result<oneshot::Receiver<Served>, SubmitError> {
+        submit(&self.import, |reply| ImportItem {
+            block,
+            source,
+            reply,
+            submitted: Instant::now(),
+            again: true,
         })
     }
 
@@ -1241,6 +1278,7 @@ impl<E: Preset> CoreSender<E> {
             source,
             reply,
             submitted: Instant::now(),
+            again: false,
         };
         Ok((ReservedImport { place, item }, answer))
     }
@@ -3032,6 +3070,12 @@ impl<E: Preset> ChainCore<E> {
                 Event::Item(_) | Event::Backfill(_) => item_first = false,
                 _ => {}
             }
+            if matches!(
+                event,
+                Event::Item(Item::Import(_)) | Event::Item(Item::Envelope(_))
+            ) {
+                self.end_try(turn, runtime);
+            }
             match event {
                 Event::Resume(answer) => self.resume(answer, turn, verifier, runtime),
                 Event::Landed(landed) => {
@@ -3166,6 +3210,26 @@ impl<E: Preset> ChainCore<E> {
         self.run_import(item, steps, waiting, turn, verifier, runtime);
     }
 
+    /// Ends the paused import, if there is one, before another import. Only a new try is paused then: the
+    /// queues of the imports are closed during each other pause. It is no sample of the import time.
+    fn end_try(&mut self, turn: u64, runtime: &Handle) {
+        let Some(mut paused) = self.paused.take() else {
+            return;
+        };
+        runtime.block_on(paused.call.end());
+        self.freed.extend(paused.waiting);
+        let _ = paused.item.reply.send(Served {
+            turn,
+            outcome: Outcome::Ignored(TRY_ENDED.into()),
+            try_again: self.is_new(paused.item.block.message.slot),
+        });
+    }
+
+    /// `true` if a block at `slot` is new enough for the head, and so for another try.
+    fn is_new(&self, slot: Slot) -> bool {
+        self.head.slot <= slot.saturating_add(MAX_TRY_AGE_SLOTS)
+    }
+
     /// Runs the import of `item` from its first check, with what `steps` has. If it needs an answer of
     /// cl-verify, it pauses, and `waiting` stays with it. Else, or if the caller is gone, it answers or
     /// holds the block.
@@ -3204,7 +3268,14 @@ impl<E: Preset> ChainCore<E> {
                 self.need_payload(*parent_root);
             }
             self.gossip_metrics.imported(item.submitted.elapsed());
-            answer(item.reply, turn, outcome);
+            let try_again = steps.has_no_verdict()
+                && matches!(outcome, Outcome::Ignored(_))
+                && self.is_new(item.block.message.slot);
+            let _ = item.reply.send(Served {
+                turn,
+                outcome,
+                try_again,
+            });
         }
     }
 
@@ -3261,6 +3332,7 @@ impl<E: Preset> ChainCore<E> {
                 source: released.source,
                 reply: released.reply,
                 submitted: Instant::now(),
+                again: false,
             }));
         }
     }
@@ -3819,6 +3891,7 @@ impl<E: Preset> ChainCore<E> {
             source,
             reply,
             submitted: _,
+            again: _,
         } = item;
         let deadline = steps.deadline();
         if let Some(why) = self.halted() {
@@ -4221,7 +4294,9 @@ impl<E: Preset> ChainCore<E> {
             Err(NotImported::Invalid(e)) => {
                 self.refused.refuse(block_root, None, Outcome::Invalid(e))
             }
-            Err(NotImported::Ignored(why)) => Outcome::Ignored(why),
+            Err(NotImported::Ignored(why) | NotImported::NoDepositVerdict(why)) => {
+                Outcome::Ignored(why)
+            }
         }
     }
 
@@ -6022,7 +6097,9 @@ fn signature_stop<E: Preset>(
         Err(NotImported::Invalid(e)) => {
             Some(refused.refuse(block_root, Some(block.signature), Outcome::Invalid(e)))
         }
-        Err(NotImported::Ignored(why)) => Some(Outcome::Ignored(why)),
+        Err(NotImported::Ignored(why) | NotImported::NoDepositVerdict(why)) => {
+            Some(Outcome::Ignored(why))
+        }
     }
 }
 
@@ -6056,7 +6133,7 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
 
 /// The queues the core polls besides the three item queues.
 struct Waits<'a, E: Preset> {
-    /// While an import is paused, no other one starts.
+    /// While an import is paused, no other one starts, unless the paused one is a new try.
     paused: Option<&'a mut Paused<E>>,
     retry: &'a mut VecDeque<ImportItem<E>>,
     freed: &'a mut VecDeque<GossipItem<E>>,
@@ -6074,7 +6151,7 @@ struct Waits<'a, E: Preset> {
 /// - the verdict of a newPayload call;
 /// - `slot_start`, if it passed;
 /// - the answer to the paused import;
-/// - a block of `retry`, unless an import is paused;
+/// - a block of `retry`, unless an import is paused that is not a new try;
 /// - an accepted envelope, unless an item goes first;
 /// - a data-availability wake;
 /// - a gossip item of `freed`;
@@ -6093,7 +6170,7 @@ async fn next_event<'a, E: Preset>(
     slot_start: Instant,
     behind: bool,
 ) -> Option<Event<E>> {
-    let imports = waits.paused.is_none();
+    let imports = waits.paused.as_ref().is_none_or(|it| it.item.again);
     let passed = poll_fn(|_| {
         if Instant::now() < slot_start {
             Poll::Pending
@@ -6291,7 +6368,11 @@ async fn wake_at(at: Instant) -> Option<()> {
 /// Sends `outcome` on `reply` as the answer of turn `turn`. A caller that stopped waiting has
 /// nothing to answer.
 fn answer(reply: Reply, turn: u64, outcome: Outcome) {
-    let _ = reply.send(Served { turn, outcome });
+    let _ = reply.send(Served {
+        turn,
+        outcome,
+        try_again: false,
+    });
 }
 
 /// The verdict of `verifier` on `sets`, or none by `deadline` ([`verdict_by`]): for an envelope import.
@@ -6368,6 +6449,9 @@ const IMPORT_LOST: &str = "an import did not reach the disk: no import until a r
 
 /// The IGNORE reason of an import whose caller dropped the receiver of the answer.
 const CALLER_GONE: &str = "the caller stopped waiting for the answer";
+
+/// The IGNORE reason of a new try that another import ended.
+const TRY_ENDED: &str = "another import goes before this new try";
 
 /// The IGNORE reason of an envelope whose newPayload call cl-engine could not send before the
 /// next slot start: no call is made, and the envelope can come again.
@@ -6671,6 +6755,7 @@ mod tests {
                 source: Source::Sync,
                 reply: oneshot::channel().0,
                 submitted: Instant::now(),
+                again: false,
             },
             root,
             steps,

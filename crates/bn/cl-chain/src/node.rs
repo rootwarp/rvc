@@ -98,8 +98,8 @@
 //!
 //! - Gossip brings the custody columns only. The other sampling columns come by root.
 //! - A peer that sends a block that is not valid is only logged, and not asked again for that block.
-//! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
-//!   again. A later copy is IGNORE, so it comes from cl-sync.
+//! - A block that gossip accepted, and whose import had no verdict of cl-verify in its time, has some new
+//!   tries. A later copy is IGNORE, so after them it comes from cl-sync or as the parent of another block.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
 //!   `WatchSubscriptions`, `WatchPublish`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`,
 //!   `PayloadEnvelopesByRange`, `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot`,
@@ -181,11 +181,11 @@ pub const STORE_DIR: &str = "store";
 pub const DATA_DIR_MODE: u32 = 0o700;
 
 /// The room in each queue of the core \[est\]. Each import stream waits for its block, so more than
-/// the streams of cl-sync and the blocks of gossip together is enough. The blocks of gossip have a queue
-/// of their own, where [`MAX_GOSSIP_IMPORTS`] places are for the commits. A queue that is full is an
-/// overload: IGNORE.
+/// the streams of cl-sync, the blocks of gossip and their one new try together is enough. The
+/// blocks of gossip have a queue of their own, where [`MAX_GOSSIP_IMPORTS`] places are for the
+/// commits. A queue that is full is an overload: IGNORE.
 const CORE_QUEUE: usize = 64;
-const _: () = assert!(MAX_GOSSIP_IMPORTS + MAX_IMPORT_STREAMS < CORE_QUEUE);
+const _: () = assert!(MAX_GOSSIP_IMPORTS + MAX_IMPORT_STREAMS + 1 < CORE_QUEUE);
 const _: () = assert!(MAX_GOSSIP_IMPORTS <= CORE_QUEUE / 2);
 const _: () = assert!(8 * MAX_BLOCK_CHECKS_PER_PEER <= CORE_QUEUE - MAX_GOSSIP_IMPORTS);
 

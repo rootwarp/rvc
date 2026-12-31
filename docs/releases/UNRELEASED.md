@@ -1241,3 +1241,9 @@ Operator action: none.
 ## cl-p2p: a budget for our own range requests
 
 cl-p2p asks one peer for at most 128 blocks by range in 11 s, and for as many payload envelopes. A call over that waits. Before, the second request of a column backfill went out at once, and Lodestar refused it and disconnected us. The answer to a range request has up to 20 s, so a Lighthouse peer that paces 128 blocks over 10 s no longer times out. The backfill of cl-sync asks for at most 96 slots at a time, and a request at the head goes before it. Upgrade cl-p2p and cl-sync together: an older cl-sync does not say that a request is of the backfill.
+
+## cl-chain: a gossip block that gets no signature verdict in time is imported later
+
+An import has until the next slot start for its signature checks. A block that gossip accepted just before a slot start, or on a slow host, could miss that time. cl-chain then never imported it by itself, and its head stayed behind until a later block or cl-sync brought it. cl-chain now tries such a block again up to three times, after waits of 0.5, 1 and 2 s. At most 4 blocks have tries at once, none more than 2 slots behind the head, and each other import goes before a try. An import that ends as IGNORE for another reason has no new try. The log line is `a block of gossip is tried again` (#2113).
+
+Operator action: none.
