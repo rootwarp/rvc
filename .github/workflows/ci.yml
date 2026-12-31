@@ -975,10 +975,12 @@ jobs:
           shellcheck scripts/check-release-inputs.sh scripts/check-release-strings.sh scripts/release-repro-build.sh scripts/source-date-epoch.sh
           shellcheck scripts/compare-build-artifacts.sh
           shellcheck scripts/double-build-one.sh
+          shellcheck scripts/release-manifest.sh scripts/verify-release-manifest.sh scripts/check-release-kzg-pin.sh
           shellcheck scripts/tests/check-locked.test.sh
           shellcheck scripts/tests/check-release-inputs.test.sh scripts/tests/check-release-strings.test.sh
           shellcheck scripts/tests/compare-build-artifacts.test.sh
           shellcheck scripts/tests/double-build-one.test.sh
+          shellcheck scripts/tests/release-manifest.test.sh scripts/tests/check-release-kzg-pin.test.sh
           shellcheck scripts/check-fuzz-lock.sh scripts/fuzz-ci-build.sh
           shellcheck scripts/tests/check-fuzz-lock.test.sh
           shellcheck scripts/tests/fuzz-gate-fixture.sh
@@ -995,8 +997,8 @@ jobs:
           shellcheck -x testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh testing/kurtosis/tests/chaos.test.sh testing/kurtosis/tests/fulu-to-gloas.test.sh testing/kurtosis/tests/exit9.test.sh testing/kurtosis/tests/exit1e.test.sh testing/kurtosis/tests/memload.test.sh testing/kurtosis/tests/exit7.test.sh testing/kurtosis/tests/run-node.test.sh testing/kurtosis/tests/range-sync.test.sh testing/kurtosis/tests/el-boot-cases.sh testing/kurtosis/tests/service-user-cases.sh testing/kurtosis/tests/finality-cases.sh
 
       # The reference node (Sepolia, Hoodi), the arrival collector, the early-exit
-      # pipe guard, the Kurtosis devnet checker and pair runner, and the
-      # double-build comparison. All are offline with stub commands, and each has
+      # pipe guard, the Kurtosis devnet checker and pair runner, the double-build
+      # comparison, and the release manifest. All are offline with stub commands, and each has
       # its own temporary directory.
       - name: Ops, Kurtosis devnet and double-build suites (offline, stub commands)
         run: >-
@@ -1017,6 +1019,8 @@ jobs:
           ops/tests/early-exit-guard.test.sh
           scripts/tests/compare-build-artifacts.test.sh
           scripts/tests/double-build-one.test.sh
+          scripts/tests/release-manifest.test.sh
+          scripts/tests/check-release-kzg-pin.test.sh
 
       - name: Exit 9 ARCH §7a config check
         run: python3 -I testing/kurtosis/lib/exit9.py check-config testing/kurtosis/arch-7a.toml

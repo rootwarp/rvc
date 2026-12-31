@@ -156,6 +156,7 @@ NOT_ON_A_PULL_REQUEST = {
     ("release.yml", "double-build-left"),
     ("release.yml", "double-build-right"),
     ("release.yml", "double-build-compare"),
+    ("release.yml", "release-manifest"),
 }
 
 
@@ -316,6 +317,8 @@ PARALLEL = {
         "testing/kurtosis/tests/range-sync.test.sh",
         "scripts/tests/compare-build-artifacts.test.sh",
         "scripts/tests/double-build-one.test.sh",
+        "scripts/tests/release-manifest.test.sh",
+        "scripts/tests/check-release-kzg-pin.test.sh",
     },
     "fuzz-build": {
         f"scripts/tests/{kind}-{gate}.test.sh"

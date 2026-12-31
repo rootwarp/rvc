@@ -72,6 +72,8 @@ jobs:
     if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    outputs:
+      commit: ${{ steps.commit.outputs.value }}
     env:
       BUILD_HOME: /var/lib/double-build-left
       BUILD_USER: builder-left
@@ -86,6 +88,14 @@ jobs:
           ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
           path: src
 
+      # The manifest names this commit. The tag or develop can move during the build.
+      - name: Commit
+        id: commit
+        working-directory: src
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "value=$commit" >> "$GITHUB_OUTPUT"
+
       - name: Commit time
         id: epoch
         working-directory: src
@@ -98,13 +108,15 @@ jobs:
           OUT_DIR: ${{ runner.temp }}/double-build-left
         run: bash scripts/double-build-one.sh
 
+      # A person signs after the build, and the re-run of release-manifest reads
+      # these files. GitHub allows a re-run for 30 days.
       - name: Upload the binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: double-build-left
           path: ${{ runner.temp }}/double-build-left
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 30 || 7 }}
 
   # The same commit, on another runner, as builder-right, at another path.
   double-build-right:
@@ -157,7 +169,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          ref: ${{ needs.double-build-left.outputs.commit }}
           path: src
 
       - name: Download the left binaries
@@ -179,6 +191,22 @@ jobs:
         working-directory: src
         run: bash scripts/compare-build-artifacts.sh --require-files --report ../mismatch/diffoscope.txt ../left ../right
 
+      - name: The release cl-verify refuses a changed trusted setup
+        working-directory: src
+        run: bash scripts/check-release-kzg-pin.sh ../left/cl-verify
+
+      - name: Write the release manifest
+        working-directory: src
+        run: bash scripts/release-manifest.sh ../left > ../release-manifest.txt
+
+      - name: Upload the release manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manifest
+          path: release-manifest.txt
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload both binaries and the diffoscope report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -190,3 +218,40 @@ jobs:
             mismatch/diffoscope.txt
           if-no-files-found: error
           retention-days: 14
+
+  # A person signs the manifest of this run with the release key and publishes it
+  # on develop (release/README.md). Until then this job fails. Then re-run it.
+  # The key comes from the built commit. This job has no secret.
+  release-manifest:
+    name: Signed release manifest
+    needs: [double-build-left, double-build-compare]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.double-build-left.outputs.commit }}
+          path: src
+
+      - name: Checkout the published manifests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: develop
+          path: published
+          sparse-checkout: release/manifests
+
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: double-build-left
+          path: left
+
+      - name: Verify the signature and the binaries
+        working-directory: src
+        env:
+          RELEASE_MANIFEST: ../published/release/manifests/${{ github.ref_name }}.txt
+        run: bash scripts/verify-release-manifest.sh ../left

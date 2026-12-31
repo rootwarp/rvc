@@ -15,6 +15,8 @@ WHEN = (
     "|| startsWith(github.ref, 'refs/tags/v') "
     "|| (github.event_name == 'workflow_dispatch' && inputs.double_build)"
 )
+# The commit that the left builder built. A tag or develop can move after that.
+BUILT_COMMIT = "${{ needs.double-build-left.outputs.commit }}"
 CHECKOUT_REF = "${{ github.event_name == 'schedule' && 'develop' || github.ref }}"
 
 
@@ -102,7 +104,11 @@ def test_double_build_runs_on_tags_and_the_develop_nightly() -> None:
     assert left["env"]["BUILD_USER"] != right["env"]["BUILD_USER"]
 
     compare_checkout = _checkout(compare)
-    assert compare_checkout["with"]["ref"] == CHECKOUT_REF
+    assert left["outputs"] == {"commit": "${{ steps.commit.outputs.value }}"}
+    commit = next(step for step in left["steps"] if step.get("id") == "commit")
+    assert commit["working-directory"] == "src"
+    assert "git rev-parse HEAD" in commit["run"]
+    assert compare_checkout["with"]["ref"] == BUILT_COMMIT
     assert compare_checkout["with"]["persist-credentials"] is False
     names = [action_name(step["uses"]) for step in iter_use_steps(compare)]
     assert names.count("actions/download-artifact") == 2
@@ -128,6 +134,56 @@ def test_double_build_runs_on_tags_and_the_develop_nightly() -> None:
     assert failed_upload[0]["with"]["if-no-files-found"] == "error"
 
 
+def test_the_compared_binaries_get_a_manifest_and_the_setup_check() -> None:
+    _text, doc = _load(RELEASE)
+    steps = doc["jobs"]["double-build-compare"]["steps"]
+    runs = [str(step.get("run", "")) for step in steps]
+    compare = next(i for i, run in enumerate(runs) if "compare-build-artifacts.sh" in run)
+    kzg = runs.index("bash scripts/check-release-kzg-pin.sh ../left/cl-verify")
+    write = runs.index("bash scripts/release-manifest.sh ../left > ../release-manifest.txt")
+    upload = next(i for i, step in enumerate(steps) if (step.get("with") or {}).get("name") == "release-manifest")
+    assert compare < kzg < write < upload
+    for index in (compare, kzg, write, upload):
+        assert "if" not in steps[index]
+        assert "continue-on-error" not in steps[index]
+    assert steps[upload]["with"]["path"] == "release-manifest.txt"
+    assert steps[upload]["with"]["if-no-files-found"] == "error"
+
+
+def test_a_tag_needs_a_signed_manifest() -> None:
+    _text, doc = _load(RELEASE)
+    jobs = doc["jobs"]
+    job = jobs["release-manifest"]
+    assert job["if"] == "startsWith(github.ref, 'refs/tags/v')"
+    assert job["needs"] == ["double-build-left", "double-build-compare"]
+    assert "permissions" not in job
+    assert "continue-on-error" not in job
+    assert not any("if" in step or "continue-on-error" in step for step in job["steps"])
+
+    tag, published = (
+        step["with"] for step in iter_use_steps(job) if action_name(step["uses"]) == "actions/checkout"
+    )
+    # The key comes from the built commit. Only the manifest and its signature come from develop.
+    assert tag == {"persist-credentials": False, "ref": BUILT_COMMIT, "path": "src"}
+    assert published == {
+        "persist-credentials": False,
+        "ref": "develop",
+        "path": "published",
+        "sparse-checkout": "release/manifests",
+    }
+    verify = job["steps"][-1]
+    assert verify["working-directory"] == "src"
+    assert verify["env"] == {"RELEASE_MANIFEST": "../published/release/manifests/${{ github.ref_name }}.txt"}
+    assert verify["run"] == "bash scripts/verify-release-manifest.sh ../left"
+    # A person signs after the build. The signed files must still be there for the re-run.
+    upload = next(
+        step
+        for step in iter_use_steps(jobs["double-build-left"])
+        if action_name(step["uses"]) == "actions/upload-artifact"
+    )
+    assert upload["with"]["retention-days"] == "${{ startsWith(github.ref, 'refs/tags/v') && 30 || 7 }}"
+
+
 def test_scripts_job_runs_the_double_build_tests() -> None:
     _text, doc = _load(CI)
     commands = _runs(doc["jobs"]["scripts"])
@@ -137,7 +193,13 @@ def test_scripts_job_runs_the_double_build_tests() -> None:
     suites = parallel[0][3:]
     assert suites.count("scripts/tests/compare-build-artifacts.test.sh") == 1
     assert suites.count("scripts/tests/double-build-one.test.sh") == 1
+    assert suites.count("scripts/tests/release-manifest.test.sh") == 1
+    assert suites.count("scripts/tests/check-release-kzg-pin.test.sh") == 1
     runs = "\n".join(commands)
+    for name in ("release-manifest", "check-release-kzg-pin"):
+        assert f"scripts/{name}.sh" in runs
+        assert f"scripts/tests/{name}.test.sh" in runs
+    assert "scripts/verify-release-manifest.sh" in runs
     assert "shellcheck scripts/compare-build-artifacts.sh" in runs
     assert "shellcheck scripts/double-build-one.sh" in runs
     assert "shellcheck scripts/tests/compare-build-artifacts.test.sh" in runs
