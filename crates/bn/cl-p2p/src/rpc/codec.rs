@@ -20,7 +20,8 @@
 //!   empty MetaData request, to the end of the stream);
 //! - `per_chunk` ([`super::PER_CHUNK_TIMEOUT`], 5 s): for each chunk, from its first read to its
 //!   last byte, and for the end of the stream after the last chunk;
-//! - `total` ([`super::RESP_TIMEOUT`], 10 s): for the whole response or request.
+//! - `total` ([`super::RESP_TIMEOUT`], 10 s): for the whole response or request. The answer to a
+//!   blocks-by-range request of the service has 78 ms more for each slot ([`answer_time`]).
 //!
 //! An inbound stream that stays silent therefore fails at 5 s and is dropped; until then it
 //! holds one of the behaviour's `max_concurrent_streams` slots.
@@ -85,6 +86,7 @@
 //! tokens of a written answer stay spent, used or not. A ByHead booking dropped unsettled
 //! keeps cancel debt only up to [`super::limits::MAX_BYHEAD_CANCEL_DEBT`].
 
+use super::ask_budget::answer_time;
 use super::by_range::RangeRequest;
 use super::by_root::{
     block_fits, BlockAnswerError, BlocksCheck, BlocksRequest, ColumnsCheck, ColumnsError,
@@ -121,7 +123,8 @@ use std::time::Duration;
 pub struct Deadlines {
     /// From the start of the read to the first response byte.
     pub ttfb: Duration,
-    /// For the whole response.
+    /// For the whole response. The answer to a range request of the service has more
+    /// ([`answer_time`]).
     pub total: Duration,
     /// For each response chunk.
     pub per_chunk: Duration,
@@ -1264,9 +1267,12 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
         } else {
             MAX_RESPONSE_BYTES.into()
         };
+        let mut deadlines = self.deadlines;
+        if let Some(range) = &range {
+            deadlines.total = answer_time(deadlines.total, range.request.count);
+        }
         let read =
-            read_response_within(io, *protocol, max_chunks, &contexts, self.deadlines, budget)
-                .await;
+            read_response_within(io, *protocol, max_chunks, &contexts, deadlines, budget).await;
         drop(range);
         self.count(&read);
         Ok(read?)

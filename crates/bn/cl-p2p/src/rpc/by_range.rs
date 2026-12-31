@@ -6,6 +6,10 @@
 //! [`MAX_RESPONSE_BYTES`], so the two of them are the 384 MiB
 //! row of the req/resp memory table. A third call is refused before a peer is asked.
 //!
+//! A call over the budget of its peer ([`super::ask_budget`]) is not sent, and takes no permit. It gets
+//! the time to ask again ([`RangeNotAsked::Later`]). A background call leaves one of the two answers to
+//! the others.
+//!
 //! The permit stays with the answer until the caller drops it, including when the caller never
 //! reads. A declared length that does not fit one block share is refused before the body is read
 //! and is not a fault of the peer. The same for an answer past the byte budget.
@@ -27,6 +31,7 @@ use p2p_wire::rpc::messages::{BlocksByRangeV2Request, ForkDigest};
 use p2p_wire::rpc::protocols::{Response, ResponseChunk};
 use std::sync::Arc;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 /// Open range answers, over every peer. The same number as the probe's range lane
 /// ([`MAX_CONCURRENT_REQUESTS`]): two streams of [`MAX_RESPONSE_BYTES`].
@@ -45,6 +50,11 @@ impl RangePool {
         Self {
             free: Arc::new(Semaphore::new(MAX_RANGE_STREAMS)),
         }
+    }
+
+    /// Whether a background answer may open: it leaves one permit free.
+    pub(crate) fn has_spare(&self) -> bool {
+        self.free.available_permits() > 1
     }
 
     /// One answer's permit, or [`None`] when both are held.
@@ -89,6 +99,8 @@ pub struct RangeAsk {
     pub start_slot: Slot,
     /// How many slots the range covers.
     pub count: u64,
+    /// It gives way to the requests that are not in the background.
+    pub background: bool,
 }
 
 /// How a range request ended: the chunks, or why there are none.
@@ -123,6 +135,10 @@ pub enum RangeNotAsked {
     /// [`MAX_RANGE_STREAMS`] already has an answer open, or the range lane is full.
     #[error("too many open range requests")]
     Overloaded,
+    /// The peer was asked for too much already, or a background request found an answer open. The
+    /// same call can go out then, if nothing goes before it.
+    #[error("the range must wait for the budget of the peer")]
+    Later(Instant),
 }
 
 /// One block of a range answer that passed [`accept_range`].

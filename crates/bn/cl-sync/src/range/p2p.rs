@@ -102,6 +102,7 @@ where
             start_slot: batch.start_slot(),
             count: batch.count(),
             hello: Some(self.link.local()),
+            background: batch.is_background(),
         };
         let mut client = self.client.clone();
         let answer = client.request_blocks_by_range(request).await;

@@ -22,7 +22,8 @@ use tonic::codegen::tokio_stream::{Stream, StreamExt};
 use tonic::codegen::{Body, Bytes, StdError};
 
 /// The time for one whole answer \[est\]. The timers for the peer are in the codec of cl-p2p. This one
-/// is for a peer that sends each chunk just in time, and for a cl-p2p that says nothing.
+/// is for a peer that sends each chunk just in time, and for a cl-p2p that says nothing. It has room for
+/// 20 s, which cl-p2p gives an answer of 128 blocks, and for the 30 s that a request can wait there before.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How time passes. [`download`] has no other source of time.

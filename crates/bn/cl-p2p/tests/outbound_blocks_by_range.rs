@@ -264,6 +264,7 @@ impl Node {
             start_slot: start,
             count,
             hello: Some(self.link.local()),
+            background: false,
         }
     }
 
@@ -463,6 +464,9 @@ async fn a_bad_request_is_a_contract_violation_and_asks_nobody() {
     zero.count = 0;
     let mut too_many = good.clone();
     too_many.count = 129;
+    let mut large_background = good.clone();
+    large_background.count = 97;
+    large_background.background = true;
     let mut overflow = good.clone();
     overflow.start_slot = u64::MAX;
     overflow.count = 2;
@@ -471,7 +475,14 @@ async fn a_bad_request_is_a_contract_violation_and_asks_nobody() {
         peer: Some(Default::default()),
         ..Default::default()
     });
-    for request in [no_peer, zero, too_many, overflow, bad_peer] {
+    for request in [
+        no_peer,
+        zero,
+        too_many,
+        large_background,
+        overflow,
+        bad_peer,
+    ] {
         let got = node.call(request).await;
         assert!(got.chunks.is_empty());
         let (who, code, _) = got.error.unwrap();

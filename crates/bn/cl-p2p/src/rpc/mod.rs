@@ -9,6 +9,8 @@
 //!
 //! - [`answer_bucket`]: the address block (IPv4 /24, IPv6 /48) a peer's column answer places
 //!   are counted against.
+//! - [`ask_budget`]: how much our own range requests ask of one peer in 10 s, and the time of their
+//!   answers.
 //! - [`blocks`]: BeaconBlocksByRange v2 answers ([`blocks::ByRangeResponder`]) over a
 //!   [`blocks::BlockSource`]: cl-store's finalized blocks, then cl-chain's.
 //! - [`blocks_head`]: BeaconBlocksByHead v1 answers ([`blocks_head::ByHeadResponder`]) over the
@@ -63,6 +65,7 @@
 //!   and the count of peers' proposals of them.
 
 pub mod answer_bucket;
+pub mod ask_budget;
 pub mod blocks;
 pub mod blocks_head;
 pub mod blocks_ipc;
@@ -103,7 +106,8 @@ pub const MAX_CONCURRENT_REQUESTS: usize = 2;
 
 /// `request_response`'s own deadline for one exchange: the same 10 s \[est\] as
 /// [`codec::Deadlines::total`], as a backstop. It is the only deadline `request_response` has,
-/// so the first-byte and per-chunk deadlines live in the codec.
+/// so the first-byte and per-chunk deadlines live in the codec. Our own BeaconBlocksByRange requests
+/// have the [`ask_budget::answer_time`] of the largest one.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time to the first response byte.
@@ -117,7 +121,8 @@ pub const TTFB_TIMEOUT: Duration = Duration::from_secs(5);
 /// Consensus-specs v1.7.0-beta.4 defines no `RESP_TIMEOUT` and leaves the timeout to the
 /// client. Phase0 (<= v1.4) defined `RESP_TIMEOUT` as the time allowed per subsequent response
 /// chunk, not for the whole response. 10 s is this client's own policy for the whole response,
-/// the same span as [`REQUEST_TIMEOUT`], taken from that historical phase0 number.
+/// the same span as [`REQUEST_TIMEOUT`], taken from that historical phase0 number. The answer to a
+/// range request of ours has more ([`ask_budget::answer_time`]).
 pub const RESP_TIMEOUT: Duration = REQUEST_TIMEOUT;
 
 /// Per-chunk ceiling. The pinned spec names no separate per-chunk timeout. 5 s is this

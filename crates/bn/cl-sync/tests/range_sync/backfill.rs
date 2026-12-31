@@ -89,7 +89,7 @@ impl Sync {
 /// With a complete window nothing more is asked, also in the next epoch.
 #[tokio::test]
 async fn the_blocks_below_the_anchor_come_newest_first() {
-    let all = [(256, 320), (128, 256), (32, 128)];
+    let all = [(224, 320), (128, 224), (32, 128)];
     for (lowest, want) in [(320, &all[..]), (128, &all[2..])] {
         TIME.set(CLOCK);
         let setup = |script: &Script| anchored(script, 10, lowest);
@@ -255,10 +255,17 @@ async fn the_backfill_gives_way() {
         assert_eq!(state.asked[asked..].iter().filter(old).count(), 0);
     }
     sync.state().head = HEAD;
-    // Slots 128 to 255, again, then those below them.
-    sync.batches(4).await;
+    // Slots 160 to 255, again, then those below them.
+    sync.batches(5).await;
     let state = sync.state();
-    let batches = [batch(128..256), batch(128..256), batch(32..128), Vec::new()];
+    let newest = batch(160..256);
+    let batches = [
+        newest.clone(),
+        newest,
+        batch(64..160),
+        batch(32..64),
+        Vec::new(),
+    ];
     assert_eq!(state.below.batches, batches);
 }
 

@@ -380,7 +380,10 @@ unless `serve_envelopes = false` (see
   byte, 5 s per chunk, 10 s in total. Those are this client's own policy \[est\], taken from
   the historical phase0 values; v1.7.0-beta.4 does not define them. Phase0 (<= v1.4) allowed
   10 s per subsequent response chunk; 10 s here is the total-response ceiling.
-  `request_response`'s own 10 s request timeout is only the backstop. A silent inbound stream
+  The answer to a range request of ours (blocks, envelopes) has 78 ms more for each slot of `count`, 20 s
+  for 128, because a peer that spreads its quota evenly needs 10 s for them. The 5 s stay.
+  `request_response`'s own 10 s request timeout (20 s for our BeaconBlocksByRange, 40 s for our envelope
+  requests) is only the backstop. A silent inbound stream
   is dropped at 5 s and holds one of the 2 stream slots until then.
 - **Rate limits** (`rpc::limits::RateLimiter`, `ControlConfig::limits`): a token bucket per
   peer and protocol, counted in response chunks \[est\]: Status 5 at once then one per 2 s,
@@ -395,6 +398,20 @@ unless `serve_envelopes = false` (see
   withheld but never sent (the peer left) is refunded; a sent one stays charged, so
   reconnecting does not refill the bucket. A block request books the blocks it asks for when
   it arrives (`rpc::responder::Responder::cost`) and gets none of those tokens back.
+- **Outbound range budget** (`rpc::ask_budget`): over all calls of `RequestBlocksByRange`, one peer is
+  asked for at most 128 slots in 11 s, and the same for `RequestPayloadEnvelopesByRange` with a count of
+  its own. The `count` of a request is what counts, not the blocks that come. 128 in 10 s is the default
+  quota of Lighthouse v8.3.0-rc.0 (`lighthouse_network/src/rpc/config.rs`,
+  `DEFAULT_BLOCKS_BY_RANGE_QUOTA`, `DEFAULT_PAYLOAD_ENVELOPES_BY_RANGE_QUOTA`) and of Lodestar v1.50.0
+  (`beacon-node/src/network/reqresp/rateLimit.ts`), which refuses a request over it and takes score. The
+  other second \[est\] is for requests that take unequal times on their way. A call over the budget waits
+  in cl-p2p, with no place in the two open answers, and the time of its answer begins when it goes out.
+  After 30 s \[est\] in all it ends with `OVERLOADED`, and no peer was asked. A
+  call that is cancelled while it waits asks nobody. The budget of a peer stays when the peer
+  reconnects and when cl-sync restarts, not when cl-p2p does. A call with `background` (the backfill of
+  cl-sync, at most 96 slots) leaves 32 slots \[est\] and one open answer to the others, and waits 1 s
+  longer, so a request at the head goes first. Requests by root are of other protocols and do not count.
+  The m2a session has no budget.
 - **Outbound requests** (`rpc::limits::OutboundSemaphore`): at most 2 in flight per protocol
   across the probe (`MAX_CONCURRENT_REQUESTS`, `phase0` L309, L1228); the rest wait in a
   bounded queue per protocol (256), and a full queue IGNOREs the request (an IGNOREd Goodbye

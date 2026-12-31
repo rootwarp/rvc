@@ -10,6 +10,10 @@ use p2p_wire::rpc::protocols::MAX_REQUEST_BLOCKS_DENEB;
 /// the batch.
 pub const MAX_ATTEMPTS: usize = 5;
 
+/// The most slots of a request of the backfill. cl-p2p asks one peer for at most 128 slots in 10 s, and
+/// keeps 32 of them for the requests at the head. So a larger request of the backfill would hold those up.
+pub(crate) const BACKFILL_SLOTS: u64 = 96;
+
 /// Where a batch is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchState {
@@ -57,6 +61,8 @@ pub struct Batch {
     may_repeat: bool,
     /// The peer of each answer that was cut to get this batch: one for each cut, so a few at most.
     cut_at: Vec<PeerId>,
+    /// It is of the backfill, and the requests at the head go before it.
+    background: bool,
 }
 
 impl Batch {
@@ -77,9 +83,9 @@ impl Batch {
         Some(Self::pending(start_slot, last.min(target)))
     }
 
-    /// Slots `start..=last`. `None` if `last` is before `start`.
+    /// Slots `start..=last` of the backfill. `None` if `last` is before `start`.
     pub(crate) fn from_slots(start: Slot, last: Slot) -> Option<Self> {
-        (last >= start).then(|| Self::pending(start, last))
+        (last >= start).then(|| Self::pending(start, last).in_background())
     }
 
     /// The slots after `after`, at most `count` of them and none after `target`. It has no edges, so one
@@ -91,12 +97,14 @@ impl Batch {
     }
 
     /// The batch that ends just before slot `before`, or `None` if `lowest` is `before` or later. This is
-    /// [`after`](Self::after) in reverse: it begins at the edge before, or at `lowest`.
+    /// [`after`](Self::after) in reverse, for the backfill, with no edges: it has the epoch of its last slot
+    /// and the epochs before that one which fit in [`BACKFILL_SLOTS`], or it begins at `lowest`.
     pub(crate) fn before(before: Slot, lowest: Slot, slots_per_epoch: u64) -> Option<Self> {
         let last = before.checked_sub(1).filter(|last| *last >= lowest)?;
-        let epoch = slots_per_epoch.clamp(1, MAX_REQUEST_BLOCKS_DENEB);
-        let edge = MAX_REQUEST_BLOCKS_DENEB / epoch * epoch;
-        Some(Self::pending((last - last % edge).max(lowest), last))
+        let epoch = slots_per_epoch.clamp(1, BACKFILL_SLOTS);
+        let before = (BACKFILL_SLOTS / epoch - 1) * epoch;
+        let start = (last - last % epoch).saturating_sub(before);
+        Some(Self::pending(start.max(lowest), last).in_background())
     }
 
     /// The slots before `end`, held as an answer of the same peer. `None` if there is none.
@@ -104,6 +112,7 @@ impl Batch {
         let last = end.checked_sub(1).filter(|last| *last >= self.start_slot)?;
         let mut rest = Self::pending(self.start_slot, last.min(self.last_slot()));
         rest.state = self.state.clone();
+        rest.background = self.background;
         Some(rest)
     }
 
@@ -128,7 +137,18 @@ impl Batch {
             ambiguous: 0,
             may_repeat: false,
             cut_at: Vec::new(),
+            background: false,
         }
+    }
+
+    fn in_background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
+    /// It is of the backfill.
+    pub(crate) fn is_background(&self) -> bool {
+        self.background
     }
 
     /// The first slot.
@@ -277,5 +297,25 @@ impl Batch {
         }
         self.may_repeat = true;
         self.excluded.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a batch of the backfill is in the background, and all that is made of it is too.
+    #[test]
+    fn a_batch_of_the_backfill_is_small_and_in_the_background() {
+        for (before, start) in [(320, 224), (300, 224), (40, 1)] {
+            let mut batch = Batch::before(before, 1, 32).unwrap();
+            assert_eq!((batch.start_slot(), batch.last_slot()), (start, before - 1));
+            assert!(batch.count() <= BACKFILL_SLOTS && batch.is_background());
+            assert!(batch.until(before - 1).unwrap().is_background());
+            assert!(batch.cut().unwrap().is_background());
+        }
+        assert!(Batch::from_slots(1, 9).unwrap().is_background());
+        assert!(!Batch::after(0, 200, 32).unwrap().is_background());
+        assert!(!Batch::span(0, 200, 128).unwrap().is_background());
     }
 }

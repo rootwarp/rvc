@@ -31,7 +31,8 @@
 //! The first byte has [`Deadlines::ttfb`]. A chunk has [`Deadlines::per_chunk`], and more time as its
 //! bytes come: one second for each [`MIN_CHUNK_RATE`]. So an envelope of any size comes from a peer
 //! that sends that fast, and a peer that sends nothing has no more time for a large length prefix.
-//! [`Deadlines::total`] ends the answer when an envelope came. No exchange takes longer than
+//! [`Deadlines::total`] ends the answer when an envelope came; by range it has more time for each slot
+//! ([`answer_time`](super::ask_budget::answer_time)). No exchange takes longer than
 //! [`ENVELOPE_REQUEST_TIME`].
 //!
 //! # Faults

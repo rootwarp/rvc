@@ -54,6 +54,11 @@ message ListPeersResponse {
 }
 
 // count <= MAX_REQUEST_BLOCKS_DENEB = 128.
+//
+// p2p asks one peer for at most 128 slots in 11 s, over all calls, and counts `count`. A call over
+// that waits, and `timeout_ms` begins when it goes out. After 30 s of waiting it ends with
+// ERROR_CODE_OVERLOADED, and no peer was asked. To cancel the call while it waits asks nobody.
+// The payload envelopes by range have the same limit, counted apart.
 message RequestBlocksByRangeRequest {
   PeerTarget target = 1;
   uint64 start_slot = 2;
@@ -61,6 +66,9 @@ message RequestBlocksByRangeRequest {
   // Required: the client's handshake. This server-streaming request is the client's only frame,
   // so it carries hello in-line; missing hello is ERROR_CODE_CONTRACT_VIOLATION.
   ethswarm.common.v1.Hello hello = 4;
+  // The call can wait, such as one of the backfill. It leaves 32 of the 128 slots and one of the two
+  // open answers to the other calls, so its count is at most 96.
+  bool background = 5;
 }
 
 message RequestBlocksByRangeResponse {
@@ -94,12 +102,15 @@ message RequestBlocksByRangeResponse {
 // The answer is an error, and no block is given, when it cannot be used:
 // - ERROR_CODE_RESOURCE_UNAVAILABLE: the peer cannot be asked, it left, the exchange failed,
 //   the peer sent an error chunk, or the answer does not fit. This proves nothing against the peer.
-// - ERROR_CODE_DEADLINE_EXCEEDED: no answer within timeout_ms (at most 10 s, which 0 means too).
+// - ERROR_CODE_DEADLINE_EXCEEDED: no answer within timeout_ms, at most 10 s and 78 ms for each slot
+//   of count (20 s for 128), which 0 means too. A silent peer has 5 s for the first byte, and for
+//   each chunk.
 // - ERROR_CODE_INVALID: the answer broke a rule that p2p checks. No chunk of it is given.
-// - ERROR_CODE_OVERLOADED: two range answers are already open, or the call queue is full.
-//   No peer was asked.
+// - ERROR_CODE_OVERLOADED: two range answers are already open, the call queue is full, or other
+//   calls to the same peer went first for 30 s. No peer was asked.
 // - ERROR_CODE_CONTRACT_VIOLATION: the request has no named peer, a bad peer id, or a count
-//   outside 1..=128. The stream still opens with hello. A missing hello fails the call.
+//   outside 1..=128, or 1..=96 with `background`. The stream still opens with hello. A missing
+//   hello fails the call.
 message RequestBlocksByRangeResponseBody {
   ResponseChunk item = 1;
 }

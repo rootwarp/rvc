@@ -246,22 +246,22 @@ fn wrong_parent(peer: &str) -> (String, i32, String) {
 /// is refused, its peer is reported, and another peer gets the same batch.
 #[tokio::test(start_paused = true)]
 async fn chains_to_anchor() {
-    let blocks = chain([0, 127, 128, 255, 256, 383].map(|n| GLOAS + n));
-    let anchor = GLOAS + 384;
+    let blocks = chain([0, 95, 96, 191, 192, 287].map(|n| GLOAS + n));
+    let anchor = GLOAS + 288;
     let mut fill = Fill::start(anchor, blocks[5].root, GLOAS).await;
     fill.update(vec![full("a"), full("b")]).await;
 
     let call = fill.call().await;
-    assert_eq!((call.start, call.count), (GLOAS + 256, 128));
+    assert_eq!((call.start, call.count), (GLOAS + 192, 96));
     let liar = call.peer.clone();
-    let mut other = vec![block(GLOAS + 256, B256::repeat_byte(0x22))];
-    other.push(block(GLOAS + 383, other[0].root));
+    let mut other = vec![block(GLOAS + 192, B256::repeat_byte(0x22))];
+    other.push(block(GLOAS + 287, other[0].root));
     send(call, other).await;
 
-    for (n, first) in [(256, 4), (128, 2), (0, 0)] {
+    for (n, first) in [(192, 4), (96, 2), (0, 0)] {
         let call = fill.call().await;
-        assert_eq!((call.start, call.count), (GLOAS + n, 128));
-        if n == 256 {
+        assert_eq!((call.start, call.count), (GLOAS + n, 96));
+        if n == 192 {
             assert_ne!(call.peer, liar, "the batch goes to another peer");
             // No other block can be in the slot just below the anchor, so no second answer is needed.
             assert_eq!(fill.reports(), [wrong_parent(&liar)]);
@@ -269,7 +269,7 @@ async fn chains_to_anchor() {
         let peer = call.peer.clone();
         answer(call, &blocks).await;
         let got = fill.linked().await;
-        assert_eq!(slots(&got), [GLOAS + n, GLOAS + n + 127]);
+        assert_eq!(slots(&got), [GLOAS + n, GLOAS + n + 95]);
         assert_eq!(got.peer.to_string(), peer);
         assert_eq!(got.lowest, lowest(&blocks[first]));
     }
@@ -306,8 +306,8 @@ async fn window_from_config() {
 /// No request goes out while range sync runs, or if the head is more than 2 slots behind the clock.
 #[tokio::test(start_paused = true)]
 async fn yields_to_head() {
-    let blocks = chain([GLOAS, GLOAS + 127, GLOAS + 128, GLOAS + 255]);
-    let mut fill = Fill::start(GLOAS + 256, blocks[3].root, GLOAS).await;
+    let blocks = chain([GLOAS, GLOAS + 95, GLOAS + 96, GLOAS + 191]);
+    let mut fill = Fill::start(GLOAS + 192, blocks[3].root, GLOAS).await;
     let now = fill.time.slot();
     fill.set_load(true, now);
     fill.update(vec![full("a")]).await;
@@ -317,7 +317,7 @@ async fn yields_to_head() {
 
     fill.set_load(false, now - 2);
     let call = fill.call().await;
-    assert_eq!(call.start, GLOAS + 128);
+    assert_eq!(call.start, GLOAS + 96);
     fill.quiet("one request is open").await;
 
     // Range sync needs the peer: the open request ends, and it is no failure of the peer.
@@ -326,31 +326,31 @@ async fn yields_to_head() {
     assert!(call.frames.is_closed(), "the open request ends");
     fill.set_load(false, now);
     let call = fill.call().await;
-    assert_eq!((call.peer.as_str(), call.start), ("a", GLOAS + 128));
+    assert_eq!((call.peer.as_str(), call.start), ("a", GLOAS + 96));
 
     // The clock goes on while the request is open, and the head does not.
     fill.time.slot.store(now + 3, Ordering::Relaxed);
     answer(call, &blocks).await;
-    assert_eq!(slots(&fill.linked().await), [GLOAS + 128, GLOAS + 255]);
+    assert_eq!(slots(&fill.linked().await), [GLOAS + 96, GLOAS + 191]);
     fill.quiet("the clock is 3 slots ahead").await;
     fill.set_load(false, now + 1);
     let call = fill.call().await;
     assert_eq!(call.start, GLOAS);
     answer(call, &blocks).await;
-    assert_eq!(slots(&fill.linked().await), [GLOAS, GLOAS + 127]);
+    assert_eq!(slots(&fill.linked().await), [GLOAS, GLOAS + 95]);
     assert!(fill.reports().is_empty());
     assert!(fill.end().await.is_ok());
 }
 
-/// The fork is an edge of the batches. The first batch has Gloas blocks only, the two below it have Fulu
-/// blocks only, and the parent roots link through the fork.
+/// The first batch has the first Gloas blocks and the last Fulu blocks, the one below it has Fulu blocks
+/// only, and the parent roots link through the fork.
 #[tokio::test(start_paused = true)]
 async fn fulu_blocks_decode() {
-    let blocks = chain([-256, -129, -128, -3, -1, 0, 4].map(|n| GLOAS.wrapping_add_signed(n)));
-    let mut fill = Fill::start(GLOAS + 5, blocks[6].root, GLOAS - 256).await;
+    let blocks = chain([-160, -65, -64, -3, -1, 0, 4].map(|n| GLOAS.wrapping_add_signed(n)));
+    let mut fill = Fill::start(GLOAS + 5, blocks[6].root, GLOAS - 160).await;
     fill.update(vec![full("a")]).await;
     let mut got = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         let call = fill.call().await;
         answer(call, &blocks).await;
         let linked = fill.linked().await;
@@ -361,7 +361,7 @@ async fn fulu_blocks_decode() {
                 .collect::<Vec<_>>(),
         );
     }
-    assert_eq!(got, [vec![0, 4], vec![-128, -3, -1], vec![-256, -129]]);
+    assert_eq!(got, [vec![-64, -3, -1, 0, 4], vec![-160, -65]]);
     assert!(fill.reports().is_empty());
     assert_eq!(fill.end().await.unwrap().lowest, lowest(&blocks[0]));
 }
@@ -370,13 +370,13 @@ async fn fulu_blocks_decode() {
 /// again, each at the other peer, and only `a` is reported, once the chain shows the block.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_block_is_found_and_its_peer_is_reported() {
-    let blocks = chain([GLOAS + 100, GLOAS + 130, GLOAS + 200]);
-    let mut fill = Fill::start(GLOAS + 256, blocks[2].root, GLOAS).await;
+    let blocks = chain([GLOAS + 75, GLOAS + 100, GLOAS + 150]);
+    let mut fill = Fill::start(GLOAS + 192, blocks[2].root, GLOAS).await;
     fill.update(vec![full("a"), full("b")]).await;
     let call = fill.call().await;
     assert_eq!(call.peer, "a");
     send(call, vec![blocks[2].clone()]).await;
-    assert_eq!(slots(&fill.linked().await), [GLOAS + 200]);
+    assert_eq!(slots(&fill.linked().await), [GLOAS + 150]);
     let call = fill.call().await;
     assert_eq!((call.peer.as_str(), call.start), ("b", GLOAS));
     answer(call, &blocks).await;
@@ -384,43 +384,43 @@ async fn an_omitted_block_is_found_and_its_peer_is_reported() {
     let call = fill.call().await;
     assert_eq!(
         (call.peer.as_str(), call.start, call.count),
-        ("b", GLOAS + 128, 72)
+        ("b", GLOAS + 96, 54)
     );
     assert!(fill.reports().is_empty(), "nobody is proven wrong yet");
     answer(call, &blocks).await;
-    assert_eq!(slots(&fill.linked().await), [GLOAS + 130]);
+    assert_eq!(slots(&fill.linked().await), [GLOAS + 100]);
     assert_eq!(fill.reports(), [wrong_parent("a")]);
     let call = fill.call().await;
     assert_eq!(
         (call.peer.as_str(), call.start, call.count),
-        ("a", GLOAS, 128)
+        ("a", GLOAS, 96)
     );
     answer(call, &blocks).await;
-    assert_eq!(slots(&fill.linked().await), [GLOAS + 100]);
-    // Nothing below proves that the last 100 slots are empty. The other peer says so too.
+    assert_eq!(slots(&fill.linked().await), [GLOAS + 75]);
+    // Nothing below proves that the last 75 slots are empty. The other peer says so too.
     let call = fill.call().await;
     assert_eq!(
         (call.peer.as_str(), call.start, call.count),
-        ("b", GLOAS, 100)
+        ("b", GLOAS, 75)
     );
     answer(call, &blocks).await;
     assert_eq!(fill.reports().len(), 1);
     let filled = fill.end().await.unwrap();
-    assert_eq!((filled.lowest.slot, filled.stop), (GLOAS + 100, GLOAS));
+    assert_eq!((filled.lowest.slot, filled.stop), (GLOAS + 75, GLOAS));
 }
 
 /// Empty batches are kept back until a block below them links. At the stop slot nothing can prove them:
 /// the end says so.
 #[tokio::test(start_paused = true)]
 async fn empty_batches_wait_for_a_block_that_links() {
-    let blocks = chain([GLOAS + 200, GLOAS + 600]);
-    let mut fill = Fill::start(GLOAS + 640, blocks[1].root, GLOAS).await;
+    let blocks = chain([GLOAS + 150, GLOAS + 450]);
+    let mut fill = Fill::start(GLOAS + 480, blocks[1].root, GLOAS).await;
     fill.update(vec![full("a")]).await;
     for (start, linked) in [
-        (512, Some(600)),
-        (384, None),
-        (256, None),
-        (128, Some(200)),
+        (384, Some(450)),
+        (288, None),
+        (192, None),
+        (96, Some(150)),
         (0, None),
     ] {
         let call = fill.call().await;
@@ -432,7 +432,7 @@ async fn empty_batches_wait_for_a_block_that_links() {
     }
     assert!(fill.reports().is_empty());
     let filled = fill.end().await.unwrap();
-    assert_eq!((filled.lowest.slot, filled.stop), (GLOAS + 200, GLOAS));
+    assert_eq!((filled.lowest.slot, filled.stop), (GLOAS + 150, GLOAS));
 }
 
 /// Each case is a failed answer, and what cl-p2p is told of the peer.
@@ -556,10 +556,10 @@ async fn the_window_moves_while_a_batch_waits() {
 /// An answer over our byte limit is cut. The newer half is next, as only that one can link.
 #[tokio::test(start_paused = true)]
 async fn a_large_answer_is_cut() {
-    let mut fill = Fill::start(GLOAS + 128, B256::ZERO, GLOAS).await;
+    let mut fill = Fill::start(GLOAS + 96, B256::ZERO, GLOAS).await;
     fill.update(vec![full("a")]).await;
     let call = fill.call().await;
-    assert_eq!((call.start, call.count), (GLOAS, 128));
+    assert_eq!((call.start, call.count), (GLOAS, 96));
     let mut fat = Chain::new(GLOAS - 1);
     for n in 0..7 {
         let mut block = fat.stable(GLOAS + n, true);
@@ -567,10 +567,10 @@ async fn a_large_answer_is_cut() {
         call.send("a", Item::Chunk(block)).await;
     }
     let call = fill.call().await;
-    assert_eq!((call.start, call.count), (GLOAS + 64, 64));
+    assert_eq!((call.start, call.count), (GLOAS + 48, 48));
     answer(call, &[]).await;
     let call = fill.call().await;
-    assert_eq!((call.start, call.count), (GLOAS, 64));
+    assert_eq!((call.start, call.count), (GLOAS, 48));
     assert!(fill.reports().is_empty());
 }
 
@@ -580,7 +580,7 @@ async fn a_large_answer_is_cut() {
 async fn a_receiver_that_keeps_the_blocks_stops_the_requests() {
     let mut parent = B256::repeat_byte(0x11);
     let mut blocks = Vec::new();
-    for slot in [128, 256]
+    for slot in [96, 192]
         .iter()
         .flat_map(|n| (0..6).map(move |i| GLOAS + n + i))
     {
@@ -593,10 +593,10 @@ async fn a_receiver_that_keeps_the_blocks_stops_the_requests() {
         });
         parent = root;
     }
-    let mut fill = Fill::start(GLOAS + 384, parent, GLOAS).await;
+    let mut fill = Fill::start(GLOAS + 288, parent, GLOAS).await;
     fill.update(vec![full("a")]).await;
     let mut kept = Vec::new();
-    for n in [256, 128] {
+    for n in [192, 96] {
         let call = fill.call().await;
         assert_eq!(call.start, GLOAS + n);
         answer(call, &blocks).await;
@@ -610,8 +610,8 @@ async fn a_receiver_that_keeps_the_blocks_stops_the_requests() {
 /// The next request waits until the receiver took the blocks.
 #[tokio::test(start_paused = true)]
 async fn a_slow_receiver_stops_the_requests() {
-    let blocks = chain([0, 127, 128, 255, 256, 383, 384, 511].map(|n| GLOAS + n));
-    let mut fill = Fill::start(GLOAS + 512, blocks[7].root, GLOAS).await;
+    let blocks = chain([0, 95, 96, 191, 192, 287, 288, 383].map(|n| GLOAS + n));
+    let mut fill = Fill::start(GLOAS + 384, blocks[7].root, GLOAS).await;
     fill.update(vec![full("a")]).await;
     for _ in 0..2 {
         let call = fill.call().await;
@@ -620,18 +620,18 @@ async fn a_slow_receiver_stops_the_requests() {
     fill.quiet("the channel has one, and the next one waits")
         .await;
     fill.linked().await;
-    assert_eq!(fill.call().await.start, GLOAS + 128);
+    assert_eq!(fill.call().await.start, GLOAS + 96);
 }
 
 /// A shutdown in the middle. Nobody reads the channel, which is full, and there is more to fill.
 #[tokio::test(start_paused = true)]
 async fn a_full_channel_does_not_hide_the_end_of_an_input() {
-    let blocks = chain([0, 127, 128, 255, 256, 383].map(|n| GLOAS + n));
+    let blocks = chain([0, 95, 96, 191, 192, 287].map(|n| GLOAS + n));
     for (input, error) in [
         ("views", "Err(Download(StatusEnded))"),
         ("load", "Err(LoadEnded)"),
     ] {
-        let mut fill = Fill::start(GLOAS + 384, blocks[5].root, GLOAS).await;
+        let mut fill = Fill::start(GLOAS + 288, blocks[5].root, GLOAS).await;
         fill.update(vec![full("a")]).await;
         for _ in 0..2 {
             let call = fill.call().await;
@@ -661,10 +661,10 @@ async fn a_full_channel_does_not_hide_the_end_of_an_input() {
 /// are the last ones from the start, or because the window moved while they waited.
 #[tokio::test(start_paused = true)]
 async fn the_last_blocks_are_not_lost_at_the_end() {
-    for moved in [0, 128] {
+    for moved in [0, 96] {
         let stop = GLOAS + moved;
-        let blocks = chain([stop, stop + 128]);
-        let mut fill = Fill::start(stop + 129, blocks[1].root, GLOAS).await;
+        let blocks = chain([stop, stop + 96]);
+        let mut fill = Fill::start(stop + 97, blocks[1].root, GLOAS).await;
         fill.update(vec![full("a")]).await;
         for _ in 0..2 {
             let call = fill.call().await;
@@ -681,7 +681,7 @@ async fn the_last_blocks_are_not_lost_at_the_end() {
         } = fill;
         drop((views, load));
         tokio::time::sleep(IDLE).await;
-        assert_eq!(slots(&linked.recv().await.unwrap()), [stop + 128]);
+        assert_eq!(slots(&linked.recv().await.unwrap()), [stop + 96]);
         assert_eq!(
             slots(&linked.recv().await.expect("the last blocks")),
             [stop]

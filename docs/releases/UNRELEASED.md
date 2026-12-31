@@ -1225,3 +1225,7 @@ Operator action: none.
   answer then still ends at a whole block.
 
 Operator action: none.
+
+## cl-p2p: a budget for our own range requests
+
+cl-p2p asks one peer for at most 128 blocks by range in 11 s, and for as many payload envelopes. A call over that waits. Before, the second request of a column backfill went out at once, and Lodestar refused it and disconnected us. The answer to a range request has up to 20 s, so a Lighthouse peer that paces 128 blocks over 10 s no longer times out. The backfill of cl-sync asks for at most 96 slots at a time, and a request at the head goes before it. Upgrade cl-p2p and cl-sync together: an older cl-sync does not say that a request is of the backfill.

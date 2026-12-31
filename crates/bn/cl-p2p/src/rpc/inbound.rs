@@ -297,6 +297,7 @@
 //! until then it holds one of the protocol's [`MAX_CONCURRENT_REQUESTS`] stream slots on its
 //! connection. Every passed deadline counts in `rpc_timeouts_total{kind}`.
 
+use super::ask_budget::{answer_time, AskBudget, BACKGROUND_LAG, MAX_BACKGROUND};
 use super::blocks_head::NoBlocks;
 use super::by_range::{
     accept_range, OpenRange, RangeAsk, RangeAsked, RangeNotAsked, RangePool, RangeRequest,
@@ -839,21 +840,25 @@ impl<E: EthSpec> Duplex<E> {
 
     /// [`Self::new`], listening for `served` only: with `None` a peer's proposal is refused.
     fn listening(served: Option<Protocol>, protocol: Protocol, codec: &RpcCodec<E>) -> Self {
-        let config = || {
+        let config = |timeout| {
             request_response::Config::default()
-                .with_request_timeout(REQUEST_TIMEOUT)
+                .with_request_timeout(timeout)
                 .with_max_concurrent_streams(MAX_CONCURRENT_REQUESTS)
+        };
+        let outbound_timeout = match protocol {
+            Protocol::BlocksByRangeV2 => answer_time(REQUEST_TIMEOUT, MAX_REQUEST_BLOCKS_DENEB),
+            _ => REQUEST_TIMEOUT,
         };
         Self {
             inbound: request_response::Behaviour::with_codec(
                 InboundCodec::new(codec.clone()),
                 served.map(|p| (p, ProtocolSupport::Inbound)),
-                config(),
+                config(REQUEST_TIMEOUT),
             ),
             outbound: request_response::Behaviour::with_codec(
                 codec.clone(),
                 [(protocol, ProtocolSupport::Outbound)],
-                config(),
+                config(outbound_timeout),
             ),
         }
     }
@@ -1216,6 +1221,11 @@ pub struct Control<E: EthSpec> {
     range_in_flight: HashMap<OutboundRequestId, OpenRange<E>>,
     /// The two range answers.
     range_pool: RangePool,
+    /// What our range requests asked of each peer. Apart from [`Self::peers`]: it stays when a peer
+    /// reconnects.
+    range_budget: AskBudget,
+    /// The same for our envelope-range requests.
+    envelopes_range_budget: AskBudget,
     /// Every peer's response quota, shared with the inbound streams' writers.
     limiter: SharedLimiter,
     /// Wakes the behaviour when the next Ping or Goodbye close is due; `None` with neither.
@@ -1376,6 +1386,8 @@ impl<E: EthSpec> Control<E> {
             envelopes_range_in_flight: HashMap::new(),
             envelope_range_pool: EnvelopePool::new(),
             range_pool: RangePool::new(),
+            range_budget: AskBudget::default(),
+            envelopes_range_budget: AskBudget::default(),
             range_in_flight: HashMap::new(),
             cfg,
             metrics,
@@ -2444,8 +2456,8 @@ impl<E: EthSpec> Control<E> {
 
     /// Asks `ask.peer` for the envelopes of `[start_slot, start_slot + count)`.
     ///
-    /// Nothing is sent when the peer cannot serve the range, or when two answers are already
-    /// open. A missing envelope is legal. Inbound stays unregistered without a responder.
+    /// Nothing is sent when the peer cannot serve the range, when two answers are already open, or
+    /// when the peer was asked for too much already ([`super::ask_budget`]). A missing envelope is legal. Inbound stays unregistered without a responder.
     ///
     /// # Errors
     ///
@@ -2469,10 +2481,15 @@ impl<E: EthSpec> Control<E> {
             Some(status) if ask.start_slot >= status.earliest_available_slot => {}
             _ => return Err(EnvelopeRangeNotAsked::NoPeer),
         }
+        let budget = &self.envelopes_range_budget;
+        if let Some(at) = budget.wait(&ask.peer, ask.count, false) {
+            return Err(EnvelopeRangeNotAsked::Later(at));
+        }
         let place = self
             .envelope_range_pool
             .reserve()
             .ok_or(EnvelopeRangeNotAsked::Overloaded)?;
+        self.envelopes_range_budget.charge(ask.peer, ask.count);
         let request = EnvelopesByRangeV1Request {
             start_slot: ask.start_slot,
             count: ask.count,
@@ -2525,7 +2542,8 @@ impl<E: EthSpec> Control<E> {
     /// Asks `ask.peer` for the blocks of `[start_slot, start_slot + count)`.
     ///
     /// Nothing is sent when the peer cannot serve the range, when the probe's range lane is
-    /// already full, or when [`MAX_RANGE_STREAMS`] answers are open. Nothing is queued. The
+    /// already full, when [`MAX_RANGE_STREAMS`] answers are open, or when the peer was asked for too
+    /// much already ([`super::ask_budget`]). Nothing is queued. The
     /// request id is not recorded with the probe's in-flight set: finishing that set would
     /// release a semaphore slot, and this request did not take one. Its permit stays until the
     /// caller drops the answer.
@@ -2540,16 +2558,25 @@ impl<E: EthSpec> Control<E> {
             step: 1,
         };
         if check_request(&request).is_err()
+            || (ask.background && ask.count > MAX_BACKGROUND)
             || self.leaving(ask.peer)
             || self.servable(ask.peer, &request).is_err()
         {
             return Err(RangeNotAsked::NoPeer);
+        }
+        let budget = &self.range_budget;
+        if let Some(at) = budget.wait(&ask.peer, ask.count, ask.background) {
+            return Err(RangeNotAsked::Later(at));
+        }
+        if ask.background && !self.range_pool.has_spare() {
+            return Err(RangeNotAsked::Later(Instant::now() + BACKGROUND_LAG));
         }
         let protocol = Protocol::BlocksByRangeV2;
         if self.outbound.in_flight(protocol) >= MAX_RANGE_STREAMS {
             return Err(RangeNotAsked::Overloaded);
         }
         let bytes = self.range_pool.reserve().ok_or(RangeNotAsked::Overloaded)?;
+        self.range_budget.charge(ask.peer, ask.count);
         let id = self.inner.of(protocol).send_request(
             &ask.peer,
             RpcRequest::Range(RangeRequest {

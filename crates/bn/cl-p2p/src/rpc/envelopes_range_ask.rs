@@ -2,6 +2,7 @@
 //! [`super::envelopes_range`] answers peers when the service has a store and `serve_envelopes` is
 //! not false.
 
+use super::ask_budget::answer_time;
 use super::codec::{Deadline, Deadlines, ReadError};
 use super::envelopes::{
     finish, read_chunks, ChunkRead, EnvelopePlace, FetchedEnvelopes, ENVELOPE_REQUEST_TIME,
@@ -71,6 +72,9 @@ pub enum EnvelopeRangeNotAsked {
     /// The count does not fit one request of 128, or two answers are already open.
     #[error("the range does not fit one envelope request")]
     Overloaded,
+    /// The peer was asked for too much already ([`super::ask_budget`]). The same call can go out then.
+    #[error("the envelope range must wait for the budget of the peer")]
+    Later(Instant),
 }
 
 /// The codec of one outbound stream. Clones share [`MAX_ENVELOPE_BYTES`].
@@ -160,7 +164,7 @@ impl<E: EthSpec> request_response::Codec for EnvelopeRangeCodec<E> {
         let deadlines = self.deadlines;
         let contexts = Arc::clone(&self.contexts);
         let pool = Arc::clone(&self.bytes);
-        let until = Instant::now() + deadlines.total;
+        let until = Instant::now() + answer_time(deadlines.total, request.count);
         let mut first = [0u8; 1];
         let n = tokio::time::timeout(deadlines.ttfb, io.read(&mut first))
             .await

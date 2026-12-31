@@ -44,7 +44,7 @@
 use super::blocks::{stop_slot, Backfill, BackfillError, Linked, Load, Lowest, SlotClock};
 use super::{run_on_chain_custody, Job, KnownBlock, Progress, Sources};
 use crate::import::ImportStream;
-use crate::range::batch::Batch;
+use crate::range::batch::{Batch, BACKFILL_SLOTS};
 use crate::range::budget::Budget;
 use crate::range::coupling::custody_indices;
 use crate::range::download::{report, Clock};
@@ -691,7 +691,7 @@ where
         let mut known = BTreeMap::new();
         let mut start = checkpoint;
         while start <= head {
-            let last = start.saturating_add(127).min(head);
+            let last = start.saturating_add(BACKFILL_SLOTS - 1).min(head);
             let batch = Batch::from_slots(start, last)
                 .ok_or_else(|| "a block batch with no slot".to_owned())?;
             self.take_blocks::<E>(peer, &batch, &budget, &mut known)

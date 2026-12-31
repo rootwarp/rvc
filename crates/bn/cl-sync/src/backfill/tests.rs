@@ -250,6 +250,11 @@ impl NetworkService for Net {
         let id = request.target.and_then(|target| target.peer);
         let id = id.map(|peer| peer.id).unwrap_or_default();
         self.0.blocks_asked.lock().unwrap().push(id.clone());
+        assert!(
+            request.background && request.count <= 96,
+            "{}",
+            request.count
+        );
         let served = self.0.served.lock().unwrap();
         let last = served.iter().find(|p| p.id == id).map_or(0, |p| p.last);
         let end = (request.start_slot + request.count).min(last + 1);

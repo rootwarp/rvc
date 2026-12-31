@@ -391,20 +391,20 @@ mod tests {
     /// Each batch goes to a peer that said nothing about it, also after a Status update.
     #[test]
     fn a_dispute_asks_each_peer_about_other_slots() {
-        let mut walk = walk(384, 9, &["a", "b", "c"]);
-        assert_eq!(ask(&mut walk), asked("a", 256, 383));
+        let mut walk = walk(288, 9, &["a", "b", "c"]);
+        assert_eq!(ask(&mut walk), asked("a", 192, 287));
         walk.answered(&[]);
-        assert_eq!(ask(&mut walk), asked("b", 128, 255));
+        assert_eq!(ask(&mut walk), asked("b", 96, 191));
         walk.answered(&[]);
-        assert_eq!(ask(&mut walk), asked("c", 1, 127));
+        assert_eq!(ask(&mut walk), asked("c", 1, 95));
         let below = block(100, 7, 8);
         assert_eq!(walk.answered(&[below]), Step::Open);
         walk.set_peers(view(&["a", "b", "c"]));
 
-        assert_eq!(ask(&mut walk), asked("b", 256, 383));
+        assert_eq!(ask(&mut walk), asked("b", 192, 287));
         walk.answered(&[]);
-        assert_eq!(ask(&mut walk), asked("a", 128, 255));
-        let linked = walk.answered(&[block(200, 8, 9)]);
+        assert_eq!(ask(&mut walk), asked("a", 96, 191));
+        let linked = walk.answered(&[block(150, 8, 9)]);
         assert_eq!(
             linked,
             Step::Linked {
@@ -414,12 +414,12 @@ mod tests {
         assert_eq!(
             walk.lowest(),
             Lowest {
-                slot: 200,
+                slot: 150,
                 parent_root: root(8)
             }
         );
-        // The slots 128 to 199 are an empty answer of `a` now. `c` is at the end of the line below them.
-        assert_eq!(ask(&mut walk), asked("a", 1, 127));
+        // The slots 96 to 149 are an empty answer of `a` now. `c` is at the end of the line below them.
+        assert_eq!(ask(&mut walk), asked("a", 1, 95));
         assert_eq!(walk.answered(&[below]), Step::Linked { liars: vec![] });
         assert!(walk.claims.is_empty(), "{:?}", walk.claims);
     }
@@ -430,10 +430,10 @@ mod tests {
     fn only_a_claim_of_another_block_is_refuted() {
         let lies = [block(50, 1, 2), block(90, 1, 2), block(40, 1, 2)].map(|lie| (lie, true));
         for (tip, is_lie) in lies.into_iter().chain([(block(30, 6, 7), false)]) {
-            let mut walk = walk(128, 9, &["a", "b"]);
-            assert_eq!(ask(&mut walk), asked("a", 1, 127));
+            let mut walk = walk(96, 9, &["a", "b"]);
+            assert_eq!(ask(&mut walk), asked("a", 1, 95));
             assert_eq!(walk.answered(&[tip]), Step::Open);
-            assert_eq!(ask(&mut walk), asked("b", 1, 127));
+            assert_eq!(ask(&mut walk), asked("b", 1, 95));
             let linked = walk.answered(&[block(30, 6, 7), block(50, 7, 8), block(60, 8, 9)]);
             let liars = is_lie.then(|| PeerId::new("a")).into_iter().collect();
             assert_eq!(linked, Step::Linked { liars }, "{tip:?}");
@@ -444,32 +444,32 @@ mod tests {
     /// and `b` gets it when `a` does not give it.
     #[test]
     fn a_peer_whose_answer_was_cut_is_last_in_the_line() {
-        let mut walk = walk(128, 9, &["a", "b"]);
-        assert_eq!(ask(&mut walk), asked("a", 1, 127));
+        let mut walk = walk(96, 9, &["a", "b"]);
+        assert_eq!(ask(&mut walk), asked("a", 1, 95));
         walk.fail();
-        assert_eq!(ask(&mut walk), asked("b", 1, 127));
+        assert_eq!(ask(&mut walk), asked("b", 1, 95));
         walk.cut();
         walk.set_peers(view(&["a", "b"]));
-        assert_eq!(ask(&mut walk), asked("a", 64, 127));
+        assert_eq!(ask(&mut walk), asked("a", 48, 95));
         walk.fail();
-        assert_eq!(ask(&mut walk), asked("b", 64, 127));
+        assert_eq!(ask(&mut walk), asked("b", 48, 95));
     }
 
-    /// The chain has a block in slot 300 and one in slot 200. `h` is honest. The others fail for the empty
-    /// slots between them, and give a block that does not exist below. `true` if slot 200 links before no
+    /// The chain has a block in slot 250 and one in slot 150. `h` is honest. The others fail for the empty
+    /// slots between them, and give a block that does not exist below. `true` if slot 150 links before no
     /// peer is left to ask.
     fn round(walk: &mut Walk) -> bool {
         while let Some((peer, start, _)) = ask(walk) {
             match (peer.as_str(), start) {
-                ("h", 256) if walk.lowest().slot == 384 => {
-                    walk.answered(&[block(300, 8, 9)]);
+                ("h", 192) if walk.lowest().slot == 288 => {
+                    walk.answered(&[block(250, 8, 9)]);
                 }
-                ("h", 128) => {
-                    let linked = walk.answered(&[block(200, 7, 8)]);
+                ("h", 96) => {
+                    let linked = walk.answered(&[block(150, 7, 8)]);
                     return matches!(linked, Step::Linked { .. });
                 }
                 ("h", _) => drop(walk.answered(&[])),
-                (_, 128) => drop(walk.answered(&[block(128, 1, 2)])),
+                (_, 96) => drop(walk.answered(&[block(96, 1, 2)])),
                 _ => walk.fail(),
             }
         }
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn malicious_peers_do_not_lock_out_an_honest_one() {
         for peers in [&["h", "m1", "m2"][..], &["h", "m1", "m2", "m3", "m4"]] {
-            let mut walk = walk(384, 9, peers);
+            let mut walk = walk(288, 9, peers);
             let links = (0..9).any(|_| {
                 let links = round(&mut walk);
                 walk.set_peers(view(peers));
@@ -493,7 +493,7 @@ mod tests {
     /// Four peers use up the attempts before the next Status update, and then they are gone.
     #[test]
     fn the_walk_goes_on_when_the_malicious_peers_leave() {
-        let mut walk = walk(384, 9, &["h", "m1", "m2", "m3", "m4"]);
+        let mut walk = walk(288, 9, &["h", "m1", "m2", "m3", "m4"]);
         assert!(!round(&mut walk));
         walk.set_peers(view(&["h"]));
         assert!(round(&mut walk));
@@ -502,7 +502,7 @@ mod tests {
     /// Peers with new ids come before each request. They stand behind `h` in the line.
     #[test]
     fn new_peers_do_not_pass_a_peer_that_waits() {
-        let mut walk = walk(384, 9, &["h", "m"]);
+        let mut walk = walk(288, 9, &["h", "m"]);
         round(&mut walk);
         let links = (0..9).any(|n| {
             walk.set_peers(view(&["h", &format!("new {n}")]));
@@ -514,12 +514,12 @@ mod tests {
     /// At the stop slot no block below can prove an empty answer, so a second peer is asked.
     #[test]
     fn the_last_empty_answer_needs_a_second_peer() {
-        let mut walk = walk(128, 9, &["a", "b", "c"]);
-        assert_eq!(ask(&mut walk), asked("a", 1, 127));
+        let mut walk = walk(96, 9, &["a", "b", "c"]);
+        assert_eq!(ask(&mut walk), asked("a", 1, 95));
         walk.answered(&[]);
-        assert_eq!(ask(&mut walk), asked("b", 1, 127));
+        assert_eq!(ask(&mut walk), asked("b", 1, 95));
         walk.fail();
-        assert_eq!(ask(&mut walk), asked("c", 1, 127));
+        assert_eq!(ask(&mut walk), asked("c", 1, 95));
         let linked = walk.answered(&[block(1, 8, 9)]);
         assert_eq!(
             linked,
@@ -533,16 +533,16 @@ mod tests {
     #[test]
     fn a_second_peer_is_enough() {
         for (peers, answers) in [(&["a", "b", "c"][..], true), (&["a", "b"], false)] {
-            let mut walk = walk(128, 9, peers);
+            let mut walk = walk(96, 9, peers);
             ask(&mut walk).unwrap();
             walk.answered(&[]);
-            assert_eq!(ask(&mut walk), asked("b", 1, 127));
+            assert_eq!(ask(&mut walk), asked("b", 1, 95));
             if answers {
                 walk.answered(&[]);
             } else {
                 walk.fail();
                 walk.set_peers(view(peers));
-                assert_eq!(ask(&mut walk), asked("a", 1, 127));
+                assert_eq!(ask(&mut walk), asked("a", 1, 95));
                 walk.answered(&[]);
             }
             assert!(walk.plan(1).is_none(), "{peers:?}");
@@ -551,23 +551,23 @@ mod tests {
 
     #[test]
     fn a_batch_below_the_window_is_dropped() {
-        let mut walk = walk(300, 9, &["a"]);
-        assert_eq!(walk.plan(1).unwrap().start_slot(), 256);
-        let batch = walk.plan(280).unwrap();
-        assert_eq!((batch.start_slot(), batch.count()), (280, 20));
-        assert!(walk.plan(299).is_some());
-        assert!(walk.plan(300).is_none());
+        let mut walk = walk(250, 9, &["a"]);
+        assert_eq!(walk.plan(1).unwrap().start_slot(), 160);
+        let batch = walk.plan(210).unwrap();
+        assert_eq!((batch.start_slot(), batch.count()), (210, 40));
+        assert!(walk.plan(249).is_some());
+        assert!(walk.plan(250).is_none());
     }
 
     /// The window moved over empty answers that are held. The second peer is asked for the slots that are
     /// still in it, if it has older blocks or not.
     #[test]
     fn a_held_answer_moves_with_the_window() {
-        for earliest_available_slot in [0, 450] {
-            let mut walk = walk(512, 9, &["a", "b"]);
-            assert_eq!(ask_above(&mut walk, 300), asked("a", 384, 511));
+        for earliest_available_slot in [0, 350] {
+            let mut walk = walk(384, 9, &["a", "b"]);
+            assert_eq!(ask_above(&mut walk, 250), asked("a", 288, 383));
             walk.answered(&[]);
-            assert_eq!(ask_above(&mut walk, 300), asked("b", 300, 383));
+            assert_eq!(ask_above(&mut walk, 250), asked("b", 250, 287));
             walk.answered(&[]);
             let peers = view(&["a", "b"]).into_peers().into_iter();
             let moved = |(id, status)| {
@@ -578,9 +578,9 @@ mod tests {
                 (id, status)
             };
             walk.set_peers(peers.map(moved).collect());
-            assert_eq!(ask_above(&mut walk, 450), asked("b", 450, 511));
+            assert_eq!(ask_above(&mut walk, 350), asked("b", 350, 383));
             walk.answered(&[]);
-            assert!(walk.plan(450).is_none());
+            assert!(walk.plan(350).is_none());
         }
     }
 }

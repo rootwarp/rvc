@@ -21,6 +21,7 @@
 //! Every other RPC is a stub: it runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
 
 use crate::gossip::IgnoreAll;
+use crate::rpc::ask_budget::{answer_time, MAX_ASK_WAIT, MAX_BACKGROUND};
 use crate::rpc::by_range::{fetched_range, RangeAsk, RangeAsked, RangeBytes, RangeNotAsked};
 use crate::rpc::by_root::{
     fetched, fetched_blocks, unique_roots, Asked, BlockBytes, BlockNotAsked, BlocksAsk,
@@ -65,6 +66,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::error::Elapsed;
+use tokio::time::{sleep_until, timeout_at, Instant};
 use tonic::codegen::{BoxFuture, Service};
 use tonic::server::NamedService;
 use tonic::{Request, Response, Status};
@@ -677,12 +680,46 @@ impl<E: EthSpec> NetworkServer<E> {
 
 /// The envelopes of one range answer. A missing envelope is legal: a short or empty answer that
 /// ends between chunks is kept. A cut, a fault, a refusal, our memory limit or the time adds an error.
+///
+/// A call over the budget of the peer waits for it, and then asks again. `wait` begins when the call
+/// that goes out is made. After [`MAX_ASK_WAIT`] in all it ends, and no peer was asked. A caller that
+/// goes away while it waits asks nobody.
 async fn envelopes_range_answer<E: EthSpec>(
     calls: &mpsc::Sender<OutboundCall<E>>,
     ask: EnvelopesRangeAsk,
     wait: Duration,
 ) -> (Vec<pb::ResponseChunk>, Option<HeldEnvelopes>) {
+    let end = Instant::now() + MAX_ASK_WAIT;
+    loop {
+        match try_envelopes_range(calls, ask, wait).await {
+            Ok(answer) => return answer,
+            Err(at) if turn(at, end).await => {}
+            Err(_) => return (vec![no_turn(ask.peer)], None),
+        }
+    }
+}
+
+/// Waits until `at`, when a range call can ask again, but not after `end`. `false` if `end` is first.
+async fn turn(at: Instant, end: Instant) -> bool {
+    sleep_until(at.min(end)).await;
+    at <= end
+}
+
+/// The end of a range call that had no turn in [`MAX_ASK_WAIT`]. This is no fault of `peer`.
+fn no_turn(peer: PeerId) -> pb::ResponseChunk {
+    let why = format!("no turn at the peer in {MAX_ASK_WAIT:?}: no peer was asked");
+    tracing::debug!(%peer, %why, "a range request ends");
+    error(Some(peer), ErrorCode::Overloaded, &why)
+}
+
+/// One try of [`envelopes_range_answer`]. `Err` is when to ask again.
+async fn try_envelopes_range<E: EthSpec>(
+    calls: &mpsc::Sender<OutboundCall<E>>,
+    ask: EnvelopesRangeAsk,
+    wait: Duration,
+) -> Result<(Vec<pb::ResponseChunk>, Option<HeldEnvelopes>), Instant> {
     let peer = ask.peer;
+    let until = Instant::now() + wait;
     let (tx, reply) = oneshot::channel();
     if let Err(e) = calls.try_send(OutboundCall::EnvelopesRange(EnvelopesRangeCall {
         ask,
@@ -692,42 +729,42 @@ async fn envelopes_range_answer<E: EthSpec>(
             TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
             TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
         };
-        return (vec![error(Some(peer), code, why)], None);
+        return Ok((vec![error(Some(peer), code, why)], None));
+    }
+    let asked = timeout_at(until, reply).await;
+    if let Ok(Ok(Err(EnvelopeRangeNotAsked::Later(at)))) = asked {
+        return Err(at);
     }
     let mut place = None;
     let exchange = async {
-        let asked = match reply.await {
+        let asked = match asked? {
             Ok(Ok(asked)) => asked,
             Ok(Err(e @ EnvelopeRangeNotAsked::NoPeer)) => {
-                return Err((ErrorCode::ResourceUnavailable, e.to_string()))
+                return Ok(Err((ErrorCode::ResourceUnavailable, e.to_string())))
             }
-            Ok(Err(e @ EnvelopeRangeNotAsked::Overloaded)) => {
-                return Err((ErrorCode::Overloaded, e.to_string()))
-            }
-            Err(_) => return Err((ErrorCode::ResourceUnavailable, "stopping".into())),
+            Ok(Err(e)) => return Ok(Err((ErrorCode::Overloaded, e.to_string()))),
+            Err(_) => return Ok(Err((ErrorCode::ResourceUnavailable, "stopping".into()))),
         };
         place = Some(asked.place);
-        asked
-            .answer
-            .await
-            .unwrap_or(Err(OutboundError::Disconnected))
-            .map_err(|e| {
-                let code = if e.is_peer_fault() {
-                    ErrorCode::Invalid
-                } else {
-                    ErrorCode::ResourceUnavailable
-                };
-                (code, e.to_string())
-            })
+        let answer = timeout_at(until, asked.answer).await?;
+        let answer = answer.unwrap_or(Err(OutboundError::Disconnected));
+        Ok(answer.map_err(|e| {
+            let code = if e.is_peer_fault() {
+                ErrorCode::Invalid
+            } else {
+                ErrorCode::ResourceUnavailable
+            };
+            (code, e.to_string())
+        }))
     };
-    let fetched = tokio::time::timeout(wait, exchange)
+    let fetched = exchange
         .await
-        .unwrap_or_else(|_| Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"))));
+        .unwrap_or_else(|_: Elapsed| Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"))));
     let fetched = match fetched {
         Ok(fetched) => fetched,
         Err((code, why)) => {
             tracing::debug!(?peer, ?code, %why, "no envelopes by range");
-            return (vec![error(Some(peer), code, &why)], None);
+            return Ok((vec![error(Some(peer), code, &why)], None));
         }
     };
     let FetchedEnvelopes {
@@ -767,7 +804,7 @@ async fn envelopes_range_answer<E: EthSpec>(
             ));
         }
     }
-    (items, place.map(|place| (place, bytes)))
+    Ok((items, place.map(|place| (place, bytes))))
 }
 
 /// One frame per envelope, `seq` from 1.
@@ -1182,17 +1219,25 @@ async fn columns_range_answer<E: EthSpec>(
 /// # Errors
 ///
 /// A contract violation: no named peer, a peer ID that is none, a count outside
-/// `1..=MAX_REQUEST_BLOCKS_DENEB`, or `start_slot + count` overflowing.
+/// `1..=MAX_REQUEST_BLOCKS_DENEB` or above [`MAX_BACKGROUND`] in the background, or
+/// `start_slot + count` overflowing.
 fn parse_range(
     request: &pb::RequestBlocksByRangeRequest,
 ) -> Result<(RangeAsk, Duration), ContractError> {
-    let (peer, _, wait) = peer_target(request.target.as_ref(), REQUEST_TIMEOUT)?;
+    let most = answer_time(REQUEST_TIMEOUT, request.count);
+    let (peer, _, wait) = peer_target(request.target.as_ref(), most)?;
     let Some(peer) = peer else {
         return Err(ContractError::violation("a range request names its peer"));
     };
     if !(1..=MAX_REQUEST_BLOCKS_DENEB).contains(&request.count) {
         return Err(ContractError::violation(format!(
             "count {} is not in 1..={MAX_REQUEST_BLOCKS_DENEB}",
+            request.count
+        )));
+    }
+    if request.background && request.count > MAX_BACKGROUND {
+        return Err(ContractError::violation(format!(
+            "count {} is above {MAX_BACKGROUND} in the background",
             request.count
         )));
     }
@@ -1207,6 +1252,7 @@ fn parse_range(
             peer,
             start_slot: request.start_slot,
             count: request.count,
+            background: request.background,
         },
         wait,
     ))
@@ -1248,12 +1294,33 @@ fn deadline_text(text: &str) -> bool {
 ///
 /// A short or empty answer is returned with no error. The first chunk that breaks a rule of the
 /// range drops every block. Nothing is queued behind the two open answers.
+///
+/// A call over the budget of the peer waits for it, and then asks again. `wait` begins when the call
+/// that goes out is made. After [`MAX_ASK_WAIT`] in all it ends, and no peer was asked. A caller that
+/// goes away while it waits asks nobody.
 async fn range_answer<E: EthSpec>(
     calls: &mpsc::Sender<OutboundCall<E>>,
     ask: RangeAsk,
     wait: Duration,
 ) -> (Vec<pb::ResponseChunk>, Option<RangeBytes>) {
+    let end = Instant::now() + MAX_ASK_WAIT;
+    loop {
+        match try_range(calls, ask, wait).await {
+            Ok(answer) => return answer,
+            Err(at) if turn(at, end).await => {}
+            Err(_) => return (vec![no_turn(ask.peer)], None),
+        }
+    }
+}
+
+/// One try of [`range_answer`]. `Err` is when to ask again.
+async fn try_range<E: EthSpec>(
+    calls: &mpsc::Sender<OutboundCall<E>>,
+    ask: RangeAsk,
+    wait: Duration,
+) -> Result<(Vec<pb::ResponseChunk>, Option<RangeBytes>), Instant> {
     let peer = ask.peer;
+    let until = Instant::now() + wait;
     let (tx, reply) = oneshot::channel();
     if let Err(e) = calls.try_send(OutboundCall::Range(RangeCall { ask, asked: tx })) {
         let (code, why) = match e {
@@ -1262,61 +1329,37 @@ async fn range_answer<E: EthSpec>(
         };
         // cl-sync rejects a chunk whose peer is not the one it asked, before it reads the
         // result, and that rejection aborts range sync. Every error names this peer.
-        return (vec![error(Some(peer), code, why)], None);
+        return Ok((vec![error(Some(peer), code, why)], None));
+    }
+    let asked = timeout_at(until, reply).await;
+    if let Ok(Ok(Err(RangeNotAsked::Later(at)))) = asked {
+        return Err(at);
     }
     let exchange = async {
-        let asked = match reply.await {
+        let asked = match asked? {
             Ok(Ok(asked)) => asked,
-            Ok(Err(RangeNotAsked::NoPeer)) => {
-                return Err((
-                    ErrorCode::ResourceUnavailable,
-                    RangeNotAsked::NoPeer.to_string(),
-                    Some(peer),
-                ))
+            Ok(Err(e @ RangeNotAsked::NoPeer)) => {
+                return Ok(Err((ErrorCode::ResourceUnavailable, e.to_string())))
             }
-            Ok(Err(RangeNotAsked::Overloaded)) => {
-                return Err((
-                    ErrorCode::Overloaded,
-                    RangeNotAsked::Overloaded.to_string(),
-                    Some(peer),
-                ))
-            }
-            Err(_) => {
-                return Err((
-                    ErrorCode::ResourceUnavailable,
-                    "stopping".into(),
-                    Some(peer),
-                ))
-            }
+            Ok(Err(e)) => return Ok(Err((ErrorCode::Overloaded, e.to_string()))),
+            Err(_) => return Ok(Err((ErrorCode::ResourceUnavailable, "stopping".into()))),
         };
-        let bytes = asked.bytes;
-        let outcome = asked
-            .answer
-            .await
-            .unwrap_or(Err(OutboundError::Disconnected));
-        match outcome {
-            Ok(chunks) => Ok((fetched_range(chunks), bytes)),
-            Err(e) => {
-                let (code, why) = range_fault(&e);
-                Err((code, why, Some(peer)))
-            }
-        }
+        let answer = timeout_at(until, asked.answer).await?;
+        let answer = answer.unwrap_or(Err(OutboundError::Disconnected));
+        Ok(answer
+            .map(|chunks| (fetched_range(chunks), asked.bytes))
+            .map_err(|e| range_fault(&e)))
     };
-    match tokio::time::timeout(wait, exchange).await {
-        Ok(Ok((blocks, bytes))) => (range_items(peer, blocks), Some(bytes)),
-        Ok(Err((code, why, who))) => {
-            tracing::debug!(?who, ?code, %why, "no blocks by range");
-            (vec![error(who, code, &why)], None)
+    let answer = exchange
+        .await
+        .unwrap_or_else(|_: Elapsed| Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"))));
+    Ok(match answer {
+        Ok((blocks, bytes)) => (range_items(peer, blocks), Some(bytes)),
+        Err((code, why)) => {
+            tracing::debug!(?peer, ?code, %why, "no blocks by range");
+            (vec![error(Some(peer), code, &why)], None)
         }
-        Err(_) => (
-            vec![error(
-                Some(peer),
-                ErrorCode::DeadlineExceeded,
-                &format!("after {wait:?}"),
-            )],
-            None,
-        ),
-    }
+    })
 }
 
 /// One frame per block, `seq` from 1.
@@ -1733,6 +1776,9 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
 }
 
 #[cfg(test)]
+mod range_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rpc::by_root::{ColumnPool, MAX_COLUMN_BYTES};
@@ -1831,6 +1877,7 @@ mod tests {
             peer,
             start_slot: 1,
             count: 1,
+            background: false,
         };
         let asked = peer.to_base58();
         let check = |chunks: Vec<pb::ResponseChunk>, code: ErrorCode, detail: &str| {
@@ -1886,6 +1933,7 @@ mod tests {
                 peer: PeerId::random(),
                 start_slot: 0,
                 count: 1,
+                background: false,
             },
             asked,
         })
