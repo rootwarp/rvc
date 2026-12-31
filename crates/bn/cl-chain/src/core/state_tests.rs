@@ -218,6 +218,34 @@ fn gossip_rebuilds_one_evicted_state_in_a_slot() {
     });
 }
 
+/// A rebuild off the core gets a state of the store, so each state of its walk shares the trees of the
+/// store. That is the finalized state, so a walk down to the restart base does not read the file of its
+/// state, which is damaged here.
+#[test]
+fn a_rebuild_off_the_core_shares_the_trees_of_the_store() {
+    let slots: Vec<u64> = (1..=16).collect();
+    let chain = drive_and(chained(&slots, false, None), |_, _, _| ());
+    let mut core = restart(&chain);
+    let anchor = core.store.anchor_root();
+    let base = format!("durable/anchor-{}/state.ssz", hex::encode(anchor.0));
+    std::fs::write(chain.dir.path().join(base), b"damaged").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let done = core.watch_rebuilds_for_test();
+    // From the row of slot 8, and from the base.
+    for walk in [9..=11, 1..=6] {
+        let roots: Vec<Root> = walk.map(|slot| root_at(&core.store, slot)).collect();
+        assert!(roots.iter().all(|at| core.store.block_state(*at).is_none()));
+        core.ask_rebuild(*roots.last().unwrap(), runtime.handle());
+        done.recv().unwrap();
+        core.install_rebuilds_for_test(runtime.handle());
+        let held = registry(core.store.block_state(anchor).unwrap());
+        for root in roots {
+            let state = core.store.block_state(root).expect("a rebuilt state");
+            assert_eq!(registry(state), held, "slot {}", state.slot);
+        }
+    }
+}
+
 /// A core whose chain has a block at each slot of 1..=26, after a refresh. The states of slots 8 and 17
 /// are evicted, and the one of slot 16, the block of the checkpoint of epoch 2, is in memory.
 fn at_26(and: impl FnOnce(&mut ChainCore<Spec>, &AtomicU64)) {

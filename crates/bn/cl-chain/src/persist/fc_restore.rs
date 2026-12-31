@@ -46,7 +46,8 @@
 //!
 //! **The memory.** A state of a large network is hundreds of megabytes, and the caller has one already: the
 //! state of the restart base. Each state from the disk is decoded onto that one, so the restore holds one
-//! whole state and what the others change.
+//! whole state and what the others change. A rebuild after the start does the same with a state that the
+//! core holds. The file of the restart base is read only for a state that nobody holds.
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
@@ -84,12 +85,16 @@ use tree_hash::TreeHash;
 use crate::core::{Committees, Votes};
 use crate::import::block::Aggregator;
 use crate::persist::deposit_verdicts;
-use crate::persist::durable::{Base, BaseKind, ElStatus, FileReads, FileSet, ImportRecord};
+use crate::persist::durable::{BaseKind, BaseMeta, ElStatus, FileReads, FileSet, ImportRecord};
 
 /// The durable files a state rebuild reads. The core does not open a second [`FileSet`].
 pub(crate) trait StateFiles {
-    /// The base CURRENT names, or `None` before the first anchor.
-    fn current_base(&self) -> Result<Option<Base>, crate::persist::durable::Error>;
+    /// The base CURRENT names, without its block and its state. `None` before the first anchor.
+    fn current_base(&self) -> Result<Option<BaseMeta>, crate::persist::durable::Error>;
+    /// The SSZ of the state of `base`: hundreds of megabytes, so only a walk that ends there reads it.
+    fn base_state(&self, base: &BaseMeta) -> Result<Vec<u8>, crate::persist::durable::Error> {
+        base.read_state()
+    }
     /// The SSZ of the state in `anchor-<root>/`.
     fn anchor_state(
         &self,
@@ -98,7 +103,7 @@ pub(crate) trait StateFiles {
 }
 
 impl StateFiles for FileSet {
-    fn current_base(&self) -> Result<Option<Base>, crate::persist::durable::Error> {
+    fn current_base(&self) -> Result<Option<BaseMeta>, crate::persist::durable::Error> {
         FileSet::current_base(self)
     }
 
@@ -111,7 +116,7 @@ impl StateFiles for FileSet {
 }
 
 impl StateFiles for FileReads {
-    fn current_base(&self) -> Result<Option<Base>, crate::persist::durable::Error> {
+    fn current_base(&self) -> Result<Option<BaseMeta>, crate::persist::durable::Error> {
         FileReads::current_base(self)
     }
 
@@ -249,17 +254,9 @@ pub fn restore_latest<E: Preset>(
     held: Option<&BeaconState<E>>,
     progress: &dyn Fn(),
 ) -> Result<Outcome<E>, Error> {
-    let Some(mut base) = files.current_base()? else {
+    let Some(base) = files.current_base()? else {
         return Err(Error::NoAnchor);
     };
-    let shared = shared_with(held);
-    if shared
-        .get()
-        .is_some_and(|held| is_state_of(held, &base, schedule))
-    {
-        // [`Disk::state`] gives the held one. The bytes are hundreds of megabytes.
-        base.state = Vec::new();
-    }
     let rows = snapshot_rows(env)?;
     let records = files.read_imports()?;
     let mut fallbacks = 0u64;
@@ -273,7 +270,7 @@ pub fn restore_latest<E: Preset>(
         operator: Root::from(base.anchor.root),
         before: Root::from(base.before),
         base: Some(&base),
-        shared,
+        shared: shared_with(held),
         progress,
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
@@ -418,7 +415,7 @@ pub(crate) fn rebuild_missing_state<E: Preset>(
         operator: Root::from(base.anchor.root),
         before: Root::from(base.before),
         base: Some(&base),
-        shared: OnceCell::new(),
+        shared: shared_with(live_base(store)),
         progress: &|| (),
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
@@ -433,6 +430,10 @@ pub(crate) fn rebuild_missing_state<E: Preset>(
 
 /// The post-states of the walk to `root`, from the nearest stored state. The core installs them.
 ///
+/// `live` is a state that the core holds ([`live_base`]). Each state of the result shares its equal
+/// subtrees with it. The file of the restart base is read only if the walk ends at that base and `live` is
+/// not its state.
+///
 /// # Errors
 ///
 /// The disk could not be read, a stored state is corrupt, or a stored block did not replay.
@@ -441,6 +442,7 @@ pub(crate) fn rebuild_walk<E: Preset>(
     files: &dyn StateFiles,
     schedule: &ForkSchedule,
     config: &ChainConfig,
+    live: Option<&BeaconState<E>>,
     root: Root,
 ) -> Result<Vec<(Root, BeaconState<E>)>, String> {
     let Some(base) = files.current_base().map_err(|err| err.to_string())? else {
@@ -455,7 +457,7 @@ pub(crate) fn rebuild_walk<E: Preset>(
         operator: Root::from(base.anchor.root),
         before: Root::from(base.before),
         base: Some(&base),
-        shared: OnceCell::new(),
+        shared: shared_with(live),
         progress: &|| (),
         rebuilt: Cell::new(0),
         transitions: Cell::new(0),
@@ -490,7 +492,7 @@ pub(crate) fn descends<E: Preset>(store: &Store<E>, mut current: Root, ancestor:
 fn is_on_chain_of<E: Preset>(
     disk: &Disk<'_, impl ReadTxn, E>,
     store: &Store<E>,
-    base: &Base,
+    base: &BaseMeta,
 ) -> Result<bool, Error> {
     let (base, anchor) = (Root::from(base.root), store.anchor_root());
     let (Some((base_slot, _)), Some(block)) = (disk.header(base)?, store.block(anchor)) else {
@@ -619,7 +621,7 @@ struct Disk<'a, T, E: Preset> {
     /// The base before the restart base, where each walk ends. Of an operator anchor: itself.
     before: Root,
     /// The restart base: its state is a file, not a `states` row. `None` if the store has it already.
-    base: Option<&'a Base>,
+    base: Option<&'a BaseMeta>,
     /// Each state from the disk is decoded onto this one, so the restore holds one full state and what the
     /// others change. The state that the caller holds, or else the first one from the disk.
     shared: OnceCell<BeaconState<E>>,
@@ -639,15 +641,20 @@ fn shared_with<E: Preset>(held: Option<&BeaconState<E>>) -> OnceCell<BeaconState
     held.map_or_else(OnceCell::new, OnceCell::from)
 }
 
-/// `held` is the post-state of the block of `base`.
-fn is_state_of<E: Preset>(held: &BeaconState<E>, base: &Base, schedule: &ForkSchedule) -> bool {
-    match ForkedBlock::<E>::from_ssz_bytes_by_slot(&base.block, schedule) {
-        Ok(ForkedBlock::Gloas(signed)) => {
-            signed.message.tree_hash_root().0 == base.root
-                && signed.message.state_root == held.tree_hash_root()
-        }
-        _ => false,
-    }
+/// The state of `store` that a rebuild decodes onto: the one of the finalized block, or else of the anchor
+/// or of the justified block.
+///
+/// The core pins these states. The finalized one is mostly that of the restart base, so its file is not
+/// read. It is an ancestor of each block that is rebuilt, so no list of a registry is longer in it, and
+/// each of them can be patched.
+pub(crate) fn live_base<E: Preset>(store: &Store<E>) -> Option<&BeaconState<E>> {
+    [
+        store.finalized_checkpoint().root,
+        store.anchor_root(),
+        store.justified_checkpoint().root,
+    ]
+    .into_iter()
+    .find_map(|root| store.block_state(root))
 }
 
 /// How [`Disk::walk_down`] ends.
@@ -705,7 +712,7 @@ impl<T: ReadTxn, E: Preset> Disk<'_, T, E> {
 
     /// The stored blocks lead from `base` to the base before it. The anchor of the operator is the first
     /// base.
-    fn check_base(&self, base: &Base) -> Result<(), Error> {
+    fn check_base(&self, base: &BaseMeta) -> Result<(), Error> {
         if base.kind == BaseKind::Anchor {
             return Ok(());
         }
@@ -774,7 +781,7 @@ impl<T: ReadTxn, E: Preset> Disk<'_, T, E> {
             if base.root == root.0 {
                 return match shared.filter(|held| held.tree_hash_root() == block.state_root) {
                     Some(held) => Ok(Some(held.clone())),
-                    None => decoded(&base.state),
+                    None => decoded(&self.files.base_state(base)?),
                 };
             }
             if self.operator == root {
@@ -879,6 +886,7 @@ impl<T: ReadTxn, E: Preset> Disk<'_, T, E> {
             let deposits = Stored::new(self.txn);
             transition(self.config, &deposits, &mut state, &block, &mut caches)
                 .map_err(|err| deposits.not_replayed(block.message.slot, root, &err))?;
+            self.share(&mut state);
             states.push((root, state.clone()));
         }
         Ok(states)
@@ -1794,6 +1802,105 @@ mod tests {
         assert_eq!((rebuilt.slot, written(rebuilt, 6)), (7, written(&held, 6)));
         let state = store.checkpoint_state(justified).unwrap();
         assert_eq!((state.slot, written(state, 7)), (8, written(&held, 7)));
+    }
+
+    /// The files of a chain, with a count of the reads of the state of the base.
+    struct Counted {
+        files: FileSet,
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl super::StateFiles for Counted {
+        fn current_base(&self) -> durable::Result<Option<durable::BaseMeta>> {
+            self.files.current_base()
+        }
+
+        fn base_state(&self, base: &durable::BaseMeta) -> durable::Result<Vec<u8>> {
+            self.reads.set(self.reads.get() + 1);
+            base.read_state()
+        }
+
+        fn anchor_state(&self, root: [u8; 32]) -> durable::Result<Option<Vec<u8>>> {
+            self.files.anchor_state(root)
+        }
+    }
+
+    /// [`super::rebuild_walk`] to the block at `slot` of `chain`. Gives the states, each checked against
+    /// its block, and how often it read the state of the base.
+    fn walk_to(
+        chain: &Driven,
+        live: Option<&BeaconState<Spec>>,
+        slot: u64,
+    ) -> (Vec<BeaconState<Spec>>, u32) {
+        let files = Counted {
+            files: FileSet::open(chain.dir.path()).unwrap().0,
+            reads: std::cell::Cell::new(0),
+        };
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let schedule = gloas_at_genesis(&config);
+        let root = root_at(&chain.live, slot);
+        let walked = super::rebuild_walk(&chain.env, &files, &schedule, &config, live, root);
+        let states = walked.unwrap().into_iter().map(|(root, state)| {
+            let again = BeaconState::<Spec>::from_ssz_bytes(&state.as_ssz_bytes()).unwrap();
+            let want = chain.live.block(root).unwrap().state_root;
+            assert_eq!(again.tree_hash_root(), want, "slot {}", state.slot);
+            state
+        });
+        (states.collect(), files.reads.get())
+    }
+
+    /// A walk that ends at a `states` row, here the one of slot 8, does not read the state of the base. One
+    /// that ends at the base reads it, but not if the caller holds that state.
+    #[test]
+    fn a_rebuild_reads_the_state_of_the_base_only_if_it_needs_it() {
+        let slots: Vec<u64> = (1..=26).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let base = held(&chain).0;
+        let other = chain.live.block_state(root_at(&chain.live, 26)).unwrap();
+        for (live, slot, walked, reads) in [
+            (None, 12, 4, 0),
+            (Some(&base), 12, 4, 0),
+            (None, 5, 5, 1),
+            (Some(other), 5, 5, 1),
+            (Some(&base), 5, 5, 0),
+            (None, 0, 1, 1),
+            (Some(&base), 0, 1, 0),
+        ] {
+            let (states, read) = walk_to(&chain, live, slot);
+            let case = format!("slot {slot}, live {:?}", live.map(|state| state.slot));
+            assert_eq!((states.len(), read), (walked, reads), "{case}");
+            assert_eq!(states.last().unwrap().slot, slot, "{case}");
+        }
+    }
+
+    /// Each state of a walk shares its trees with the state that the caller holds: the one from a row, and
+    /// the ones after it. A walk over the start of an epoch, whose row is lost, writes a new participation
+    /// list with equal values, and shares that one too.
+    #[test]
+    fn each_rebuilt_state_shares_its_memory_with_the_live_state() {
+        let slots: Vec<u64> = (1..=26).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let live = held(&chain).0;
+        let flags = |state: &BeaconState<Spec>| {
+            std::ptr::from_ref(state.current_epoch_participation.get(0).unwrap())
+        };
+        let shared = |slot, walked| {
+            let states = walk_to(&chain, Some(&live), slot).0;
+            assert_eq!(states.len(), walked);
+            for state in &states {
+                assert_eq!(registry(state), registry(&live), "slot {}", state.slot);
+                assert_eq!(flags(state), flags(&live), "slot {}", state.slot);
+            }
+        };
+        shared(12, 4);
+
+        let first = chain.live.block(root_at(&chain.live, 8)).unwrap();
+        let txn = txn::begin(&chain.env).unwrap();
+        let table = txn.open_table(Some(STATES)).unwrap();
+        let key = epoch_state_key(1, &first.state_root.0);
+        assert!(txn.del(&table, key, None).unwrap());
+        txn::commit(txn, Update::Carry).unwrap();
+        shared(12, 12);
     }
 
     /// The core of a start gives its anchor state to the restore, so its store after the start shares the

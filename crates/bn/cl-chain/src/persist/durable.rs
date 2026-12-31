@@ -112,7 +112,7 @@
 use std::{
     fmt,
     fs::{self, File},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -560,8 +560,8 @@ impl FileSet {
             .write_file(VERSION, format!("{FORMAT_VERSION}\n").as_bytes())
     }
 
-    /// The base CURRENT names, or `None` before the first anchor.
-    pub(crate) fn current_base(&self) -> Result<Option<Base>> {
+    /// The base CURRENT names, without its block and its state. `None` before the first anchor.
+    pub(crate) fn current_base(&self) -> Result<Option<BaseMeta>> {
         current_base_in(self.durable())
     }
 
@@ -661,8 +661,8 @@ pub(crate) struct FileReads {
 }
 
 impl FileReads {
-    /// The base CURRENT names, or `None` before the first anchor.
-    pub(crate) fn current_base(&self) -> Result<Option<Base>> {
+    /// The base CURRENT names, without its block and its state. `None` before the first anchor.
+    pub(crate) fn current_base(&self) -> Result<Option<BaseMeta>> {
         current_base_in(&self.dir.dir)
     }
 
@@ -672,11 +672,48 @@ impl FileReads {
     }
 }
 
+/// A [`Base`] whose block and state stay on disk: a state is hundreds of megabytes.
+#[derive(Debug)]
+pub(crate) struct BaseMeta {
+    /// Anchor or finalized.
+    pub(crate) kind: BaseKind,
+    /// The block root its dir is named by.
+    pub(crate) root: [u8; 32],
+    /// The operator anchor, carried from the anchor dir.
+    pub(crate) anchor: Checkpoint,
+    /// The base before this one. Of an operator anchor: itself.
+    pub(crate) before: [u8; 32],
+    /// The open `state.ssz`. The core can replace the base and remove its dir while a rebuild runs, and
+    /// an open file stays readable.
+    state: File,
+}
+
+impl BaseMeta {
+    /// Reads the SSZ of its state.
+    pub(crate) fn read_state(&self) -> Result<Vec<u8>> {
+        let mut file = &self.state;
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
 /// The base CURRENT names in `dir`, or `None` before the first anchor.
-fn current_base_in(dir: &Dir) -> Result<Option<Base>> {
-    current_in(dir)?
-        .map(|name| read_base_in(dir, name))
-        .transpose()
+fn current_base_in(dir: &Dir) -> Result<Option<BaseMeta>> {
+    let Some(name) = current_in(dir)? else {
+        return Ok(None);
+    };
+    let dir = dir.dir(name.to_string())?;
+    let (anchor, before) = read_anchor_in(&dir, name)?;
+    let state = optional(dir.open(STATE, OFlags::RDONLY))?.ok_or_else(|| bad_base(name, STATE))?;
+    Ok(Some(BaseMeta {
+        kind: name.kind,
+        root: name.root,
+        anchor,
+        before,
+        state,
+    }))
 }
 
 /// The base CURRENT names, `None` without a CURRENT.
@@ -1002,5 +1039,53 @@ mod tests {
         assert_eq!(fs::read(&state).unwrap(), b"state");
         let mode = fs::metadata(&state).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// The core can move the base while a rebuild runs. The state of the old base stays readable then,
+    /// also after its dir is gone.
+    #[test]
+    fn the_state_of_a_replaced_base_is_still_read() {
+        let files = |state| BaseFiles {
+            block: b"block",
+            state,
+            envelope: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (mut set, _) = FileSet::open(temp.path()).unwrap();
+        assert!(set.current_base().unwrap().is_none());
+        let anchor = Checkpoint {
+            root: [0xa; 32],
+            epoch: 1,
+        };
+        set.install_anchor(anchor, &files(b"state a")).unwrap();
+        set.advance_finality([0xb; 32], &files(b"state b")).unwrap();
+        let base = set.reads().current_base().unwrap().unwrap();
+        assert_eq!((base.kind, base.root), (BaseKind::Finalized, [0xb; 32]));
+        assert_eq!((base.anchor, base.before), (anchor, [0xa; 32]));
+        set.advance_finality([0xc; 32], &files(b"state c")).unwrap();
+        let dir = format!("finalized-{}", hex::encode([0xb; 32]));
+        assert!(!temp.path().join(DIR).join(dir).exists());
+        for _ in 0..2 {
+            assert_eq!(base.read_state().unwrap(), b"state b");
+        }
+    }
+
+    /// A base without its state is refused before anything reads the state.
+    #[test]
+    fn a_base_without_a_state_is_refused() {
+        let files = BaseFiles {
+            block: b"block",
+            state: b"state",
+            envelope: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (mut set, _) = FileSet::open(temp.path()).unwrap();
+        let root = [0xa; 32];
+        let anchor = Checkpoint { root, epoch: 1 };
+        set.install_anchor(anchor, &files).unwrap();
+        let dir = format!("anchor-{}", hex::encode(root));
+        fs::remove_file(temp.path().join(DIR).join(dir).join(STATE)).unwrap();
+        let err = set.current_base().unwrap_err();
+        assert!(matches!(err, Error::BadBase { file: STATE, .. }), "{err:?}");
     }
 }

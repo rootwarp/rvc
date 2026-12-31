@@ -1,9 +1,10 @@
-//! The heap that a restore takes next to the anchor state that the core already holds (#2091).
+//! The heap that a restore takes next to the anchor state that the core already holds (#2091), and the heap
+//! of a state snapshot and of its prune (#2097).
 
 // Counting GlobalAlloc. Test file only.
 #![allow(unsafe_code, clippy::unwrap_used)]
 
-use cl_chain::persist::budget::{Branch, Budget, Caps};
+use cl_chain::persist::budget::{Branch, Budget, Caps, Kind, Usage};
 use cl_chain::persist::durable::{BaseFiles, Checkpoint, FileSet};
 use cl_chain::persist::fc_restore::restore_latest;
 use cl_chain::persist::{fc_snapshot, state_snapshot};
@@ -19,6 +20,7 @@ use state_transition::{state_root, Preset, StfError};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Mutex, PoisonError};
 use store_schema::blocks;
 use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
 use store_schema::stamp::Stamp;
@@ -30,6 +32,8 @@ struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// `cargo test` runs the tests of this file in one process, and the counters are of the process.
+static ALONE: Mutex<()> = Mutex::new(());
 
 fn took(bytes: usize) {
     let live = LIVE.fetch_add(bytes, SeqCst) + bytes;
@@ -109,16 +113,30 @@ fn next_epoch<E: Preset>(state: &mut BeaconState<E>, epoch: u64) {
     state.validators.get_mut(leaves).unwrap().exit_epoch = epoch + 5;
 }
 
-/// Restores a chain of one block at the start of each of `epochs` epochs after the anchor. Each block
-/// has its `states` row.
-fn restore<E: Preset>(validators: usize, epochs: u64) -> Cost {
-    let config = ChainConfig::load(Network::Sepolia).unwrap();
+fn gloas_at_genesis(config: &ChainConfig) -> ForkSchedule {
     let at_genesis = |fork| ScheduledFork {
         version: config.fork_schedule().fork_version(fork),
         epoch: 0,
     };
-    let schedule =
-        ForkSchedule::new(at_genesis(ForkName::Fulu), at_genesis(ForkName::Gloas)).unwrap();
+    ForkSchedule::new(at_genesis(ForkName::Fulu), at_genesis(ForkName::Gloas)).unwrap()
+}
+
+/// The stamp of a chain whose head is its genesis block `root`.
+fn first_stamp(root: Root) -> Update {
+    Update::New(Stamp {
+        head_seq: 1,
+        head_root: root.0,
+        head_slot: 0,
+        finalized_root: root.0,
+        finalized_slot: 0,
+    })
+}
+
+/// Restores a chain of one block at the start of each of `epochs` epochs after the anchor. Each block
+/// has its `states` row.
+fn restore<E: Preset>(validators: usize, epochs: u64) -> Cost {
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let schedule = gloas_at_genesis(&config);
     let slot_ms = NonZeroU64::new(config.slot_duration_ms()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let max_size = MIN_MAX_SIZE;
@@ -169,14 +187,7 @@ fn restore<E: Preset>(validators: usize, epochs: u64) -> Cost {
         let snapshot = encode_snapshot(&store);
         let _ = fc_snapshot::write(&txn, epochs, &snapshot, Branch::Canonical, &budget, 0).unwrap();
     }
-    let stamp = Stamp {
-        head_seq: 1,
-        head_root: root.0,
-        head_slot: 0,
-        finalized_root: root.0,
-        finalized_slot: 0,
-    };
-    txn::commit(txn, Update::New(stamp)).unwrap();
+    txn::commit(txn, first_stamp(root)).unwrap();
 
     let held = LIVE.load(SeqCst);
     PEAK.store(held, SeqCst);
@@ -213,9 +224,111 @@ fn restore<E: Preset>(validators: usize, epochs: u64) -> Cost {
 /// about 680 MB of heap, so three more of them were over the memory limit of the service.
 #[test]
 fn a_restore_holds_no_second_whole_state() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let cost = restore::<Minimal>(20_000, 3);
     // A tree is some times larger than its SSZ, so the bounds below tell one more from none.
     assert!(cost.anchor > 2 * cost.ssz, "{cost:?}");
     assert!(cost.kept < cost.anchor / 2, "{cost:?}");
     assert!(cost.peak - cost.kept < cost.ssz * 3 / 2, "{cost:?}");
+}
+
+/// The most heap above the live bytes that `run` takes.
+fn peak_of<R>(run: impl FnOnce() -> R) -> (R, usize) {
+    let held = LIVE.load(SeqCst);
+    PEAK.store(held, SeqCst);
+    let done = run();
+    (done, PEAK.load(SeqCst) - held)
+}
+
+/// A state whose keys and balances are noise, as those of a real network: its SSZ compresses to about a half.
+fn noisy<E: Preset>(validators: usize, seed: u64) -> BeaconState<E> {
+    let mut state = genesis_state::<E>(&vec![32_000_000_000; validators]);
+    let mut x = seed;
+    let mut noise = || {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        x.to_be_bytes()[0]
+    };
+    for index in 0..validators {
+        let validator = state.validators.get_mut(index).unwrap();
+        validator.pubkey = std::array::from_fn(|_| noise());
+        *state.balances.get_mut(index).unwrap() += u64::from(noise()) << 8 | u64::from(noise());
+    }
+    state_root(&mut state).unwrap();
+    state
+}
+
+/// A snapshot takes the memory of its compressed value, and not the one of the SSZ too. The prune of the
+/// same transaction, and one of a later transaction, copy no value: they read the lengths, and the counter
+/// of the budget is the sum of the ones that stay.
+#[test]
+fn a_snapshot_and_its_prune_hold_no_whole_state() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let max_size = MIN_MAX_SIZE;
+    let env = open_writer(&dir.path().join("env"), WriterOptions { max_size }).unwrap();
+    let budget = Budget::new(Caps::unlimited());
+    let schedule = gloas_at_genesis(&ChainConfig::load(Network::Sepolia).unwrap());
+    let block = signed_block::<Minimal>(0, 0);
+
+    let txn = txn::begin(&env).unwrap();
+    blocks::put::<Minimal>(&txn, &schedule, &block.as_ssz_bytes()).unwrap();
+    let mut rows = Vec::new();
+    for epoch in 1..=4 {
+        let mut state = noisy::<Minimal>(20_000, epoch);
+        let ssz = state.ssz_bytes_len();
+        let write = || state_snapshot::write(&txn, epoch, &mut state, Branch::Canonical, &budget);
+        let (outcome, peak) = peak_of(write);
+        let state_snapshot::Outcome::Stored {
+            state_root, bytes, ..
+        } = outcome.unwrap()
+        else {
+            panic!("epoch {epoch} was refused");
+        };
+        let row = usize::try_from(bytes).unwrap();
+        assert!(ssz > 40 << 16 && row > ssz / 3, "{row} of {ssz} bytes");
+        // The value grows in steps of ssz / 8, and a step counts the old and the new buffer. A whole SSZ
+        // and a buffer for its worst compression are 13 / 6 of the SSZ.
+        let most = 2 * row + ssz / 8 + (256 << 10);
+        assert!(peak < most, "peak {peak}, {row} of {ssz} bytes");
+        let again = || state_snapshot::write(&txn, epoch, &mut state, Branch::Canonical, &budget);
+        let (_, peak) = peak_of(again);
+        assert!(
+            peak < row / 10,
+            "peak {peak} for a stored row of {row} bytes"
+        );
+        rows.push((epoch, state_root, bytes));
+    }
+
+    let leaf: Vec<_> = rows
+        .iter()
+        .map(|(epoch, root, _)| (*epoch, *root))
+        .collect();
+    let leaves = [leaf];
+    let retain = |finalized_epoch| state_snapshot::Retain {
+        finalized_epoch,
+        checkpoint_epoch: finalized_epoch,
+        keep_newest: state_snapshot::KEPT_EPOCHS,
+        trusted: None,
+        leaves: &leaves,
+    };
+    let used = |kept: &[(u64, [u8; 32], u64)]| Usage {
+        bytes: kept.iter().map(|row| row.2).sum(),
+        items: kept.len() as u64,
+    };
+    let least = usize::try_from(rows[0].2).unwrap();
+    // The rows are of this transaction. Epoch 1 is not one of the newest 3.
+    let (pruned, peak) = peak_of(|| state_snapshot::prune(&txn, &budget, &retain(0)));
+    pruned.unwrap();
+    assert!(peak < least / 10, "peak {peak}, a row has {least} bytes");
+    txn::commit(txn, first_stamp(block.message.tree_hash_root())).unwrap();
+    assert_eq!(budget.used(Kind::States), used(&rows[1..]));
+
+    let txn = txn::begin(&env).unwrap();
+    let (pruned, peak) = peak_of(|| state_snapshot::prune(&txn, &budget, &retain(3)));
+    pruned.unwrap();
+    assert!(peak < least / 10, "peak {peak}, a row has {least} bytes");
+    txn::commit(txn, Update::Carry).unwrap();
+    assert_eq!(budget.used(Kind::States), used(&rows[3..]));
 }

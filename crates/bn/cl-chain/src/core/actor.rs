@@ -303,7 +303,8 @@
 //! in a slot, because the message has no checked signature. A core without a disk keeps every state.
 //!
 //! The post-state of a block is rebased onto the one of its parent before the store and the LRU get it, so
-//! the states in memory share each subtree that did not change.
+//! the states in memory share each subtree that did not change. A rebuild decodes the stored state onto the
+//! finalized one of the store, so it makes no second whole state either.
 //!
 //! # Seen roots
 //!
@@ -2358,6 +2359,8 @@ impl<E: Preset> ChainCore<E> {
             return;
         };
         let config = self.config.clone();
+        // The trees of a clone are those of the store: it takes no memory of its own.
+        let live = fc_restore::live_base(&self.store).cloned();
         let tx = self.rebuild_tx.clone();
         #[cfg(test)]
         let gate = Arc::clone(&self.rebuild_gate);
@@ -2371,7 +2374,8 @@ impl<E: Preset> ChainCore<E> {
         runtime.spawn_blocking(move || {
             #[cfg(test)]
             gate.wait();
-            let states = fc_restore::rebuild_walk::<E>(&env, &reads, &schedule, &config, root);
+            let live = live.as_ref();
+            let states = fc_restore::rebuild_walk(&env, &reads, &schedule, &config, live, root);
             let _ = tx.blocking_send(Rebuilt { root, states });
             #[cfg(test)]
             if let Some(watch) = watch {

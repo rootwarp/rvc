@@ -4,9 +4,9 @@
 //! milhouse, then owns one compressed `Vec` until the put. A lookup is one `states` get by
 //! [`epoch_state_key`], or a cursor over the table (big-endian epoch, so epoch order).
 //!
-//! Peak memory on a new snapshot: the live state, one SSZ `Vec`, and the snappy output inside
-//! `Encoder::compress_vec`. The SSZ `Vec` is dropped before the put. The value is written whole.
-//! The state is not cloned. An import whose key is already stored does not compress again.
+//! Peak memory on a new snapshot: the live state and the compressed value, which grows as the SSZ goes
+//! through one block of 64 KiB (`raw_snappy`). The whole SSZ is never in memory. The value is written
+//! whole. The state is not cloned. An import whose key is already stored does not compress again.
 //!
 //! The stamp of that transaction stays `Update::Carry`. Finality is whatever the caller passes
 //! to [`prune`]. The import store runs [`prune`] in the same transaction when the fork-choice
@@ -19,11 +19,13 @@
 //! [`effective_balances()`] reads only the effective balances of a row. It builds no state, so it
 //! checks no root.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use libmdbx::WriteFlags;
+use libmdbx::{ObjectLength, WriteFlags};
 use ssz::{Decode, Encode};
 use store_schema::keys::{decode_epoch_state_key, epoch_state_key};
 use store_schema::tables::STATES;
@@ -31,7 +33,8 @@ use store_schema::txn::RwTxn;
 use tree_hash::TreeHash;
 
 use crate::persist::budget::{stored, Branch, Budget, Kind};
-use crate::persist::state_file::validators_ssz;
+use crate::persist::raw_snappy::RawSnappy;
+use crate::persist::state_file::{validators_ssz, write_state};
 use consensus_types::gloas::BeaconState;
 use consensus_types::EthSpec;
 
@@ -257,9 +260,8 @@ pub fn write<E: EthSpec>(
     let state_root = hashed(state)?;
     let key = epoch_state_key(epoch, &state_root);
     let table = txn.open_table(Some(STATES)).map_err(db)?;
-    if let Some(existing) = txn.get::<Vec<u8>>(&table, &key).map_err(db)? {
-        let bytes = len_u64(existing.len());
-        drop(existing);
+    if let Some(existing) = txn.get::<ObjectLength>(&table, &key).map_err(db)? {
+        let bytes = len_u64(*existing);
         return Ok(Outcome::Stored {
             state_root,
             bytes,
@@ -384,8 +386,8 @@ pub(crate) fn decode_ssz_on<E: EthSpec>(
 /// A charged row is one above `finalized_epoch` that is not the trusted key. Finalized rows, the
 /// snapshot at or before the checkpoint block, and the trusted key stay stored and leave the
 /// counter. Each kept leaf also keeps its newest [`Retain::keep_newest`] snapshots above
-/// finality. Rows are not deleted while the cursor is open. The value bytes are dropped as each
-/// key is read.
+/// finality. Rows are not deleted while the cursor is open. Only the length of a value is read: a
+/// `Cow` would copy the row that this transaction wrote.
 ///
 /// # Errors
 ///
@@ -394,13 +396,14 @@ pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain<'_>) -> Result<()
     let table = txn.open_table(Some(STATES)).map_err(db)?;
     let rows = {
         let mut found = Vec::new();
-        for row in txn.cursor(&table).map_err(db)?.iter::<Vec<u8>, Vec<u8>>() {
-            let (key, value) = row.map_err(db)?;
+        let mut cursor = txn.cursor(&table).map_err(db)?;
+        for row in cursor.iter::<Cow<'_, [u8]>, ObjectLength>() {
+            let (key, len) = row.map_err(db)?;
             let (epoch, root) = decode_epoch_state_key(&key).ok_or_else(corrupt)?;
             found.push(Row {
                 epoch,
                 root,
-                len: len_u64(value.len()),
+                len: len_u64(*len),
             });
         }
         found
@@ -441,13 +444,12 @@ fn hashed<E: EthSpec>(state: &mut BeaconState<E>) -> Result<[u8; 32], Error> {
     Ok(state.tree_hash_root().0)
 }
 
+/// The raw snappy of the SSZ of `state`, which is never whole in memory.
 fn compress<E: EthSpec>(state: &BeaconState<E>) -> Result<Vec<u8>, Error> {
-    let ssz = state.as_ssz_bytes();
-    let compressed = snap::raw::Encoder::new()
-        .compress_vec(&ssz)
-        .map_err(|err| Error::Snappy(err.to_string()))?;
-    drop(ssz);
-    Ok(compressed)
+    let snappy = |err: std::io::Error| Error::Snappy(err.to_string());
+    let mut out = RawSnappy::new(state.ssz_bytes_len()).map_err(snappy)?;
+    write_state(state, &AtomicBool::new(false), &mut out).map_err(snappy)?;
+    out.finish().map_err(snappy)
 }
 
 fn kept_keys(rows: &[Row], retain: &Retain<'_>) -> HashSet<(u64, [u8; 32])> {
@@ -1820,6 +1822,27 @@ mod tests {
     fn the_effective_balances_of_a_row_are_those_of_its_state() {
         balances_are_those_of_the_state::<Minimal>();
         balances_are_those_of_the_state::<Mainnet>();
+    }
+
+    /// The value of a state of more than 4 snappy blocks is the one that the encoder gives for the whole
+    /// SSZ, so a row has the same bytes as before. It reads back as the same state.
+    fn a_state_of_many_blocks_is_one_snappy_value<E: Preset>() {
+        let mut state = state_of::<E>(3_000);
+        let root = super::hashed(&mut state).unwrap();
+        let ssz = state.as_ssz_bytes();
+        assert!(ssz.len() > 5 << 16, "{} bytes", ssz.len());
+        let row = super::compress(&state).unwrap();
+        assert!(row == snap::raw::Encoder::new().compress_vec(&ssz).unwrap());
+        assert!(snap::raw::Decoder::new().decompress_vec(&row).unwrap() == ssz);
+        assert!(decode::<E>(&root, &row).unwrap() == state);
+        let balances = state.validators.iter().map(|v| v.effective_balance);
+        assert!(effective_balances::<E>(&row).unwrap() == balances.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_row_of_a_state_of_many_blocks_is_one_snappy_value() {
+        a_state_of_many_blocks_is_one_snappy_value::<Minimal>();
+        a_state_of_many_blocks_is_one_snappy_value::<Mainnet>();
     }
 
     /// A cut state, a bad offset and a part of a validator are errors, as they are for a decode.

@@ -28,6 +28,7 @@ pub mod envelopes;
 pub mod fc_restore;
 pub mod fc_snapshot;
 mod import_log;
+mod raw_snappy;
 pub(crate) mod state_file;
 pub mod state_snapshot;
 #[cfg(test)]
