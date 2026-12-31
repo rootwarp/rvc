@@ -1,0 +1,79 @@
+# Findings of the 24 h runs (rootwarp/rvc#1611), one [[finding]] per root cause.
+# crates/tools/ci-checks/tests/findings_24h.rs checks this file.
+#
+# - Sepolia [5.5b] (#1504) has no entry: the lead skipped that run, because Hoodi is already
+#   Gloas-forked.
+# - The entries come from the live Hoodi runs on `ethswarm-linux` (#1570, #1544, #1534, #1613).
+#   The continuous 24 h Hoodi soak (#1534, #1613) is deferred to the pre-release. Append each
+#   further finding of that soak here.
+#
+# Each entry has id, run, slot_range ("first..last"), symptom, root_cause, status and evidence.
+# `issue` and `pr` are links. The status adds these fields:
+#   fixed    issue, pr, fix_commit (40 hex digits), test ("<file>::<test function>")
+#   waived   risk, owner, revisit ("YYYY-MM-DD"), acceptance (link to the acceptance)
+#   tracked  issue (the issue where the fix lands)
+
+[[finding]]
+id         = "hoodi-chain-state-retention"
+run        = "Hoodi bring-up for [5.34] (#1570)"
+slot_range = "4704000..4705200"
+symptom    = "cl-chain anon memory grew with each block and did not drop at finality: 2.01 GiB after 29 blocks, 5.58 GiB after 128, over MemoryMax=3G. More than 351,630 memory.high events stopped its threads long enough to time out cl-verify and cl-engine."
+root_cause = "Fork choice kept the post-state of each block until finality, and the states of the dropped blocks for two more epochs. The pre-states of the core did not leave at finality. The copies in the store and in the core shared no trees."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2089"
+pr         = "https://github.com/rootwarp/rvc/pull/2092"
+fix_commit = "6b4a3605278fad56dfc525a8af0f8c05521d7981"
+test       = "crates/bn/cl-chain/src/core/state_tests.rs::a_core_with_a_disk_keeps_the_pinned_states_and_rebuilds_the_others"
+evidence   = "Live Hoodi, 1.74M validators, cl-chain anon: 5.58 GiB and growing before; flat at 2.43 GiB over more than 20 consecutive epochs after, with 0 OOM kills and 0 restarts."
+
+[[finding]]
+id         = "hoodi-verify-snapshot-clone"
+run        = "Hoodi bring-up for [5.34] (#1570)"
+slot_range = "4704800..4705400"
+symptom    = "The kernel stopped cl-verify at MemoryMax=512M (anon-rss 521,288 kB) when a newly finalized validator started a save of pubkeys.bin."
+root_cause = "Each snapshot save cloned the full PubkeyCache, about 167 MiB with 1,738,395 validators, next to the live cache. A rebuild also grew the cache by doubling."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2090"
+pr         = "https://github.com/rootwarp/rvc/pull/2093"
+fix_commit = "3ebfe1052543b76054e72dbbade536aef642eb76"
+test       = "crates/bn/cl-verify/src/feed.rs::a_save_reads_the_cache_chunk_by_chunk"
+evidence   = "Live Hoodi, 1.74M validators, cl-verify anon: 521 MiB and an OOM kill before; 183 to 194 MiB after, through snapshot saves and reloads, with 0 OOM kills."
+
+[[finding]]
+id         = "hoodi-chain-restore-oom"
+run        = "Hoodi bring-up for [5.34] (#1570)"
+slot_range = "4704799..4705400"
+symptom    = "Each restart of cl-chain from the 768 MiB MDBX store passed MemoryMax=3G before READY=1, so the service was in an OOM restart loop."
+root_cause = "The core held its anchor state, about 1.61 GiB, while fc_restore::restore_latest decoded each stored epoch state as a whole new state next to it. The states shared their trees only after the restore."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2091"
+pr         = "https://github.com/rootwarp/rvc/pull/2095"
+fix_commit = "ba366630ce33308ca228e1988f80e1e45d7a84b6"
+test       = "crates/bn/cl-chain/tests/restore_memory.rs::a_restore_holds_no_second_whole_state"
+evidence   = "Live Hoodi restart from the 768 MiB store: OOM kill at 3.0 GiB before; READY=1 in 12 to 13 s at 1.45 to 1.70 GiB anon after, with 0 OOM kills and lag 0. Heap of a restore of three epoch states with 1,738,395 validators: 3.23 GB before, 0.55 GB after."
+
+[[finding]]
+id         = "hoodi-validators-follow-decode"
+run        = "Hoodi bring-up for [5.34] (#1570)"
+slot_range = "4705200..4705400"
+symptom    = "cl-chain anon memory rose by 1.1 to 1.4 GiB immediately after READY=1 and again at each finalized epoch, also on a node with no validator. That caused memory.high throttling and OOM kills."
+root_cause = "node::validators::follow decoded and hashed the whole finalized BeaconState, only to read the effective balances and the length of the registry."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2094"
+pr         = "https://github.com/rootwarp/rvc/pull/2096"
+fix_commit = "c27ebbaedcd6dfb68da3f1fb68314e508aa2c65e"
+test       = "crates/bn/cl-chain/src/node/validators.rs::no_validator_bounds_the_registry_from_the_view"
+evidence   = "With no validator the follower reads no state: +1.1 to 1.4 GiB before, 0 MB after. With validators, the peak for one Mainnet row of 1,738,395 validators in its own process is 1,058 MB before and 303 MB after. Live Hoodi: cl-chain anon flat at 2.40 GiB over more than 15 finalized epochs, with 0 OOM kills and 0 restarts."
+
+[[finding]]
+id         = "hoodi-chain-rebuild-compress-spike"
+run        = "Hoodi soak [5.34] (#1534, #1613)"
+slot_range = "4705840..4705884"
+symptom    = "cl-chain anon memory rose by about 475 MiB at slot 4705840, from 2,507.6 to 2,980.5 MiB. It hit memory.high and stalled for more than 44 slots behind the head."
+root_cause = "fc_restore::rebuild_walk read the 237 MiB state.ssz of the restart base before it needed it, next to the SSZ of a states row, and decoded with no shared base. state_snapshot::compress held the whole SSZ and a worst-case output buffer (about 514 MiB), and state_snapshot::prune copied each row of about 80 MiB."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2097"
+pr         = "https://github.com/rootwarp/rvc/pull/2098"
+fix_commit = "54ab87a363ad690abd6f1671712099e79e9dc684"
+test       = "crates/bn/cl-chain/src/core/state_tests.rs::a_rebuild_off_the_core_shares_the_trees_of_the_store"
+evidence   = "Live Hoodi, 1.74M validators, cl-chain anon: a 2.98 GiB spike and a stall before; flat at 1.99 GiB after, over slots 4706071..4706269 with lag p99 1, 0 alerts, 0 restarts and 7 of 7 epoch-root-diff matches. Heap with 20,000 validators: snapshot 10.05 MB before, 2.54 MB after; prune 1.22 MB before, 740 bytes after (a_snapshot_and_its_prune_hold_no_whole_state in crates/bn/cl-chain/tests/restore_memory.rs)."
