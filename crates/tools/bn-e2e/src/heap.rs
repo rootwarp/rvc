@@ -181,6 +181,7 @@ unsafe impl GlobalAlloc for Counting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicPtr;
 
     /// The start of [`Counting::describe`] for a heap that never had a block.
     const EMPTY: &str = "asked 0 peak 0 musl_slots 0 musl_slots_most 0 musl_mapped 0 in 0 [";
@@ -251,6 +252,41 @@ mod tests {
             heap.dealloc(block, small);
         }
         assert_eq!(heap.live(), 0);
+    }
+
+    /// #2125: the threads of the binary share the heap. A block that another thread gives back
+    /// leaves each counter, also the one of its slot size and the one of the mappings.
+    #[test]
+    fn a_block_that_another_thread_gives_back_is_in_no_counter() {
+        let heap = Counting::new();
+        let small = Layout::from_size_align(100, 8).expect("a valid layout");
+        let large = Layout::from_size_align(200_000, 8).expect("a valid layout");
+        // SAFETY: layouts with a size.
+        let blocks = unsafe { [small, large].map(|layout| AtomicPtr::new(heap.alloc(layout))) };
+        let both = "asked 200100 peak 200100 musl_slots 112 musl_slots_most 112";
+        assert_eq!(
+            heap.describe(),
+            format!("{both} musl_mapped 200704 in 1 []")
+        );
+
+        let heap = &heap;
+        let other = std::thread::scope(|threads| {
+            let gives_back = move || {
+                let [first, second] = blocks.map(AtomicPtr::into_inner);
+                assert!(!first.is_null() && !second.is_null());
+                // SAFETY: each block goes back once, with the layout that it has.
+                unsafe {
+                    heap.dealloc(first, small);
+                    heap.dealloc(second, large);
+                }
+                std::thread::current().id()
+            };
+            threads.spawn(gives_back).join().expect("the other thread")
+        });
+        assert_ne!(other, std::thread::current().id());
+        assert_eq!(heap.live(), 0);
+        let end = "asked 0 peak 200100 musl_slots 0 musl_slots_most 112 musl_mapped 0 in 0 [";
+        assert!(heap.describe().starts_with(end), "{}", heap.describe());
     }
 
     /// #2125: the sums of a size near `usize::MAX` went over it.

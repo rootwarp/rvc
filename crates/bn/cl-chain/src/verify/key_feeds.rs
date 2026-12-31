@@ -687,15 +687,15 @@ impl Feed for Builders {
 
     async fn run(&self, feeds: &KeyFeeds) -> Result<Infallible, FeedError> {
         let mut watch = feeds.registry.subscribe();
-        let mut registry = feeds.latest(&mut watch).await?;
+        // Not the registry: the open, the first reply and each frame can wait for [`STEP_TIMEOUT`].
+        let mut part = feeds.latest(&mut watch).await?.builder_part();
         let mut stream: Exchange<BuilderKeyFeedRequest, _> = feeds
             .open(|mut client, frames| async move { client.builder_key_feed(frames).await })
             .await?;
         let mut feed = BuilderFeed::new();
         feed.start(Some(&stream.reply().await?))?;
         loop {
-            // Not the registry: each frame can wait for [`STEP_TIMEOUT`].
-            let (epoch, builders) = registry.builder_part();
+            let (epoch, builders) = part;
             let epochs = FeedEpochs {
                 feed_finalized_epoch: epoch,
                 chain_finalized_epoch: epoch,
@@ -705,7 +705,7 @@ impl Feed for Builders {
                 feed.on_reply(&frame, Some(&reply))?;
             }
             feeds.set_held::<Self>(true);
-            registry = stream.idle(&mut watch).await?;
+            part = stream.idle(&mut watch).await?.builder_part();
         }
     }
 }
@@ -717,6 +717,9 @@ mod tests {
     use consensus_types::common::Validator;
     use consensus_types::Minimal;
     use ipc::fence::item_hash;
+    use ipc::testkit::fixture::v1_link;
+    use ipc::uds::{Ownership, PeerCheckedConnector};
+    use tonic::transport::Endpoint;
 
     /// verify.v1: in a restore each frame has the epoch of the announced registry. After it, a frame
     /// has the epoch of the registry that cl-verify holds with that frame.
@@ -754,7 +757,7 @@ mod tests {
 
     /// verify.v1: the announced hash is SHA-256 of the keys in order, and a frame has the keys from
     /// its start, at most [`VALIDATOR_CHUNK_ENTRIES`]. The registry reads them from the list of the state.
-    /// `tests/restore_memory.rs` shows that it keeps no copy of them.
+    /// `tests/key_feeds_memory.rs` shows that it keeps no copy of them.
     #[test]
     fn the_registry_announces_and_frames_the_keys_of_the_state() {
         const LEN: u64 = VALIDATOR_CHUNK_ENTRIES + 3;
@@ -812,6 +815,36 @@ mod tests {
         assert!(kept.upgrade().is_none(), "the registry is still held");
         assert_eq!((epoch, builders.to_vec()), (5, entries_of(&state).unwrap()));
         assert_eq!(builders.len(), 2);
+    }
+
+    /// The builder feed holds no registry while its stream opens (#2125). This cl-verify takes the
+    /// connection and never answers, so the feed waits in the open. A later finality then leaves
+    /// nothing that keeps the first registry, with the validators of its state.
+    #[tokio::test]
+    async fn the_builder_feed_holds_no_registry_while_its_stream_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("verify.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let connector = PeerCheckedConnector::new(&socket, Ownership::current().uid);
+        let channel =
+            Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector);
+        let (_stop, stopped) = watch::channel(false);
+        let feeds = KeyFeeds::new(VerifyServiceClient::new(channel), v1_link(), stopped);
+        feeds.finalized(state_with_builders::<Minimal>(&[3, 4]), 5);
+        let first = feeds.registry.borrow().as_ref().map(Arc::downgrade);
+        let first = first.unwrap();
+
+        let run = {
+            let feeds = feeds.clone();
+            tokio::spawn(async move { Builders.run(&feeds).await })
+        };
+        let _open = listener.accept().await.unwrap();
+        feeds.finalized(state_with_builders::<Minimal>(&[3, 4, 5]), 6);
+        assert!(
+            first.upgrade().is_none(),
+            "the feed holds the registry in the open"
+        );
+        run.abort();
     }
 
     /// A covering range waits until the matching response arrives.

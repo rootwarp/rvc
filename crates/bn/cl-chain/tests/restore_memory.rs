@@ -8,15 +8,12 @@ use cl_chain::persist::budget::{Branch, Budget, Caps, Kind, Usage};
 use cl_chain::persist::durable::{BaseFiles, Checkpoint, FileSet};
 use cl_chain::persist::fc_restore::restore_latest;
 use cl_chain::persist::{fc_snapshot, state_snapshot};
-use cl_chain::verify::key_feeds::KeyFeeds;
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::{ForkName, ForkSchedule, Minimal};
-use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use fork_choice::census::{census, Census};
 use fork_choice::persist::encode_snapshot;
 use fork_choice::{get_forkchoice_store, on_block, on_tick, StateProvider, Store};
-use ipc::testkit::fixture::v1_link;
 use network_config::{ChainConfig, Network, ScheduledFork};
 use ssz::Encode;
 use state_transition::testing::{genesis_state, signed_block};
@@ -30,8 +27,6 @@ use store_schema::blocks;
 use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
 use store_schema::stamp::Stamp;
 use store_schema::txn::{self, Update};
-use tokio::sync::watch;
-use tonic::transport::Endpoint;
 use tree_hash::TreeHash;
 
 /// Counts the live bytes of the process, and their peak. A `realloc` counts both buffers.
@@ -43,39 +38,25 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static ALONE: Mutex<()> = Mutex::new(());
 
 thread_local! {
-    /// The bytes that this thread took and did not give back, and the most of them. No other thread
-    /// changes them. The cell has no destructor and no lazy start, so the allocator can use it.
-    static MINE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    /// The bytes that this thread took and did not give back. No other thread changes them. The cell
+    /// has no destructor and no lazy start, so the allocator can use it.
+    static MINE: Cell<isize> = const { Cell::new(0) };
 }
 
 fn took(bytes: usize) {
     let live = LIVE.fetch_add(bytes, SeqCst) + bytes;
     PEAK.fetch_max(live, SeqCst);
-    let (mine, most) = MINE.get();
-    let mine = mine.saturating_add_unsigned(bytes);
-    MINE.set((mine, most.max(mine)));
+    MINE.set(MINE.get().saturating_add_unsigned(bytes));
 }
 
 fn gave(bytes: usize) {
     LIVE.fetch_sub(bytes, SeqCst);
-    let (mine, most) = MINE.get();
-    MINE.set((mine.saturating_sub_unsigned(bytes), most));
+    MINE.set(MINE.get().saturating_sub_unsigned(bytes));
 }
 
 /// The bytes of the heap that this thread holds.
 fn mine() -> usize {
-    usize::try_from(MINE.get().0).unwrap_or(0)
-}
-
-/// What `run` keeps, and the most that it takes: the bytes of the heap of this thread above the start.
-/// What another thread takes or gives back at the same time is not in them.
-fn on_this_thread<R>(run: impl FnOnce() -> R) -> (R, usize, usize) {
-    let (start, _) = MINE.get();
-    MINE.set((start, start));
-    let done = run();
-    let (end, most) = MINE.get();
-    let above = |bytes: isize| usize::try_from(bytes.saturating_sub(start)).unwrap_or(0);
-    (done, above(end), above(most))
+    usize::try_from(MINE.get()).unwrap_or(0)
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -438,44 +419,6 @@ fn a_snapshot_in_parts_holds_its_pieces_once() {
     let _stored = again.unwrap();
     assert!(peak < row / 10, "peak {peak} for a stored row");
     assert!((8..=9).contains(&commits), "{commits} parts");
-}
-
-/// The key feeds read the validator keys from the registry of the finalized state, whose tree the states
-/// of the core share (#2114). They keep no copy of the keys, and a new finalized state makes none.
-///
-/// The runtime has no worker thread, so nothing runs the task of the lazy channel. The test counts
-/// the heap of its own thread, so no other thread of the process can change what it reads.
-#[test]
-fn the_key_feeds_keep_no_copy_of_the_validator_keys() {
-    const VALIDATORS: usize = 20_000;
-    const KEYS: usize = VALIDATORS * 48;
-    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _on = runtime.enter();
-    let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
-    let (_stop, stopped) = watch::channel(false);
-    let feeds = KeyFeeds::new(VerifyServiceClient::new(nowhere), v1_link(), stopped);
-    let state = noisy::<Minimal>(VALIDATORS, 7);
-
-    let ((), kept, peak) = on_this_thread(|| feeds.finalized(state.clone(), 1));
-    assert!(
-        kept < KEYS / 8,
-        "the first registry keeps {kept} bytes for {KEYS} bytes of keys"
-    );
-    assert!(
-        peak < KEYS / 8,
-        "the first registry takes {peak} bytes for {KEYS} bytes of keys"
-    );
-
-    let ((), _, peak) = on_this_thread(|| feeds.finalized(state.clone(), 2));
-    assert!(
-        peak < KEYS / 8,
-        "the next registry takes {peak} bytes for {KEYS} bytes of keys"
-    );
-    assert_eq!(feeds.status().borrow().validators, VALIDATORS as u64);
 }
 
 /// The census of fork choice drops the states in the order of their slots, from lists that it makes.
