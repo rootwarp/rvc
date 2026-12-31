@@ -104,6 +104,21 @@ run_check 1 "not a regular file" "a directory" bash "$write" --repo "$repo" "$tm
 run_check 1 "file name" "a file name with a space" bash "$write" --repo "$repo" "$tmp/name"
 run_check 2 "usage" "the writer without a directory" bash "$write" --repo "$repo"
 
+# sha256sum and shasum read stdin for the name "-", also after "--".
+for name in - -n --help; do
+  rm -rf "$tmp/dash"
+  mkdir "$tmp/dash"
+  printf 'x\n' > "$tmp/dash/$name"
+  run_check 1 "starts with -" "a file with the name $name" bash "$write" --repo "$repo" "$tmp/dash"
+done
+
+# CDPATH has a directory with the same relative name and other files.
+mkdir -p "$tmp/cdpath/files"
+printf 'other\n' > "$tmp/cdpath/files/cl-node"
+(cd "$tmp" && CDPATH=$tmp/cdpath bash "$write" --repo "$repo" files) > "$tmp/cdpath.txt" 2>&1 || true
+report "$(cmp -s "$manifest" "$tmp/cdpath.txt" && [[ -s $manifest ]] && echo 0 || echo 1)" \
+  "CDPATH does not change the directory of the writer" "$(cat "$tmp/cdpath.txt")"
+
 # ---- the verifier ----
 
 check() {
@@ -135,6 +150,14 @@ run_check 0 "verified" "a signed manifest and its files" check "$files"
 run_check 0 "verified" "a manifest from the environment" \
   env RELEASE_MANIFEST="$manifest" bash "$verify" --repo "$repo" "$files"
 
+# A relative script path and a relative DIR, with the same names below CDPATH.
+scripts=$(cd "$here/.." && pwd)
+mkdir -p "$tmp/cdpath/$(basename "$scripts")"
+# shellcheck disable=SC2016 # the inner bash expands its own arguments
+run_check 0 "verified" "CDPATH does not change the directories of the verifier" \
+  env CDPATH="$tmp/cdpath" bash -c 'cd "$1" && bash "$2/verify-release-manifest.sh" --repo "$3" --manifest "$4" "$5"' \
+  _ "$(dirname "$scripts")" "$(basename "$scripts")" "$repo" "$manifest" "$files"
+
 mv "$manifest.sig" "$tmp/kept.sig"
 run_check 1 "no signature" "no signature" check "$files"
 : > "$manifest.sig"
@@ -144,6 +167,50 @@ run_check 1 "signature is not valid" "another key" check "$files"
 sign release git "$manifest"
 run_check 1 "signature is not valid" "a signature for another use" check "$files"
 cp "$tmp/kept.sig" "$manifest.sig"
+
+# ssh-keygen reads the first signature block and accepts each of these files.
+# more TEXT DESCRIPTION: the file is refused with TEXT.
+more() {
+  run_check 1 "$1" "a signature file with $2" check "$files"
+  cp "$tmp/kept.sig" "$manifest.sig"
+}
+block="one signature block"
+sign other rvc-release-manifest "$manifest"
+cp "$manifest.sig" "$tmp/other.sig"
+cat "$tmp/kept.sig" "$tmp/other.sig" > "$manifest.sig"
+more "$block" "a second signature block"
+{
+  cat "$tmp/kept.sig"
+  echo "a line"
+} > "$manifest.sig"
+more "$block" "a line after the block"
+{
+  cat "$tmp/kept.sig"
+  echo
+} > "$manifest.sig"
+more "$block" "an empty line after the block"
+{
+  cat "$tmp/kept.sig"
+  printf 'x'
+} > "$manifest.sig"
+more "$block" "a byte without a newline after the block"
+{
+  cat "$tmp/kept.sig"
+  printf '\0\n'
+} > "$manifest.sig"
+more "$block" "a NUL byte after the block"
+{
+  printf '%s' "$(cat "$tmp/kept.sig")"
+  printf ' more\n'
+} > "$manifest.sig"
+more "$block" "text on the last line"
+sed '$d' "$tmp/kept.sig" > "$manifest.sig"
+printf -- '-----END SSH SIGNATURE-----\0\n' >> "$manifest.sig"
+more "$block" "a NUL byte on the last line"
+sed "s/\$/$(printf '\r')/" "$tmp/kept.sig" > "$manifest.sig"
+# An ssh-keygen that refuses this file gives the other message.
+more "ERROR: " "a carriage return on each line"
+run_check 0 "verified" "the signature block alone, after those files" check "$files"
 
 cp "$manifest" "$tmp/kept.txt"
 sed 's/^toolchain: .*/toolchain: 9.9.9/' "$tmp/kept.txt" > "$manifest"

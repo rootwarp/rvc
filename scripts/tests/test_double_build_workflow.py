@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
+import pytest
 from test_workflow_hardening import action_name, iter_use_steps, load_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,6 +20,7 @@ WHEN = (
 )
 # The commit that the left builder built. A tag or develop can move after that.
 BUILT_COMMIT = "${{ needs.double-build-left.outputs.commit }}"
+RIGHT_COMMIT = "${{ needs.double-build-right.outputs.commit }}"
 CHECKOUT_REF = "${{ github.event_name == 'schedule' && 'develop' || github.ref }}"
 
 
@@ -134,6 +138,69 @@ def test_double_build_runs_on_tags_and_the_develop_nightly() -> None:
     assert failed_upload[0]["with"]["if-no-files-found"] == "error"
 
 
+def _same_commit_step() -> dict:
+    _text, doc = _load(RELEASE)
+    return doc["jobs"]["double-build-compare"]["steps"][0]
+
+
+def test_each_builder_gives_its_commit_and_the_compare_job_reads_both() -> None:
+    _text, doc = _load(RELEASE)
+    jobs = doc["jobs"]
+    for side in ("left", "right"):
+        job = jobs[f"double-build-{side}"]
+        # Each side has its own checkout, and develop can move between the two.
+        assert job["outputs"] == {"commit": "${{ steps.commit.outputs.value }}"}
+        assert "needs" not in job
+        steps = job["steps"]
+        checkout = steps.index(_checkout(job))
+        commit = next(i for i, step in enumerate(steps) if step.get("id") == "commit")
+        build = next(i for i, step in enumerate(steps) if step.get("run") == "bash scripts/double-build-one.sh")
+        assert checkout < commit < build
+        assert steps[commit]["working-directory"] == "src"
+        assert steps[commit]["run"] == jobs["double-build-left"]["steps"][commit]["run"]
+        assert "git rev-parse HEAD" in steps[commit]["run"]
+        assert "if" not in steps[commit]
+        assert "continue-on-error" not in steps[commit]
+
+    # The first step: a difference fails before a checkout, a download or the manifest.
+    step = _same_commit_step()
+    assert step["env"] == {"LEFT": BUILT_COMMIT, "RIGHT": RIGHT_COMMIT}
+    assert "${{" not in step["run"]
+    assert not {"if", "continue-on-error", "shell", "uses"} & set(step)
+
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "code"),
+    [
+        (SHA, SHA, 0),
+        (SHA, "f" * 40, 1),
+        # A job that gives no output gives two equal empty strings.
+        ("", "", 1),
+        (SHA, "", 1),
+        ("", SHA, 1),
+        ("develop", "develop", 1),
+        (SHA[:39], SHA[:39], 1),
+        ("z" * 40, "z" * 40, 1),
+        (SHA + "\n" + SHA, SHA + "\n" + SHA, 1),
+    ],
+)
+def test_the_compare_job_refuses_two_different_commits(left: str, right: str, code: int) -> None:
+    # GitHub runs a step without `shell` as `bash -e {0}`.
+    done = subprocess.run(
+        ["bash", "-e", "-c", _same_commit_step()["run"]],
+        env={"PATH": os.environ["PATH"], "LEFT": left, "RIGHT": right},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == code, done.stdout + done.stderr
+    if code:
+        assert "ERROR" in done.stderr
+
+
 def test_the_compared_binaries_get_a_manifest_and_the_setup_check() -> None:
     _text, doc = _load(RELEASE)
     steps = doc["jobs"]["double-build-compare"]["steps"]
@@ -142,7 +209,7 @@ def test_the_compared_binaries_get_a_manifest_and_the_setup_check() -> None:
     kzg = runs.index("bash scripts/check-release-kzg-pin.sh ../left/cl-verify")
     write = runs.index("bash scripts/release-manifest.sh ../left > ../release-manifest.txt")
     upload = next(i for i, step in enumerate(steps) if (step.get("with") or {}).get("name") == "release-manifest")
-    assert compare < kzg < write < upload
+    assert 0 < compare < kzg < write < upload
     for index in (compare, kzg, write, upload):
         assert "if" not in steps[index]
         assert "continue-on-error" not in steps[index]

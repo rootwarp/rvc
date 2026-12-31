@@ -7,11 +7,16 @@
 # release-manifest.sh writes for this commit and DIR. Thus a changed, missing or
 # extra file, another commit and another pin all fail, and nothing parses the manifest.
 #
+# ssh-keygen reads the first signature block of FILE.sig and accepts all bytes
+# after it. FILE.sig must be that block and nothing else.
+#
 # Usage: verify-release-manifest.sh [--repo REPO] --manifest FILE DIR
 # Env: RELEASE_MANIFEST is FILE when --manifest is not given.
 # Exit: 0 verified, 1 refused, 2 usage, 3 ssh-keygen is missing.
 # Works on bash 3.2.
 set -euo pipefail
+# With CDPATH, cd can go to another directory and print its path.
+unset CDPATH
 
 usage() {
   echo "usage: verify-release-manifest.sh [--repo REPO] --manifest FILE DIR" >&2
@@ -53,9 +58,20 @@ git -C "$repo" show "$commit:release/allowed_signers" > "$tmp/signers" 2> /dev/n
 
 # The signature and the comparison read the same copy.
 cat -- "$manifest" > "$tmp/signed"
+cat -- "$manifest.sig" > "$tmp/sig"
 if ! ssh-keygen -Y verify -f "$tmp/signers" -I release -n rvc-release-manifest \
-  -s "$manifest.sig" < "$tmp/signed" >&2; then
+  -s "$tmp/sig" < "$tmp/signed" >&2; then
   refuse "the signature is not valid for $manifest and the release key of $commit"
+fi
+
+# Write the block again from its base64 lines. Each other byte makes a difference.
+{
+  echo "-----BEGIN SSH SIGNATURE-----"
+  sed '1d;$d' "$tmp/sig" | LC_ALL=C grep -x '[A-Za-z0-9+/=][A-Za-z0-9+/=]*' || true
+  echo "-----END SSH SIGNATURE-----"
+} > "$tmp/block"
+if ! cmp -s "$tmp/sig" "$tmp/block"; then
+  refuse "$manifest.sig has bytes that are not part of one signature block"
 fi
 
 bash "$here/release-manifest.sh" --repo "$repo" "$dir" > "$tmp/built"

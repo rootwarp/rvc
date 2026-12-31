@@ -6,6 +6,8 @@
 # Exit: 0 written, 1 a pin or a file is refused, 2 usage.
 # Works on bash 3.2.
 set -euo pipefail
+# With CDPATH, cd can go to another directory and print its path.
+unset CDPATH
 
 usage() {
   echo "usage: release-manifest.sh [--repo REPO] DIR" >&2
@@ -39,6 +41,9 @@ other=$(find "$dir/." -mindepth 1 ! -type f)
 [[ -z $other ]] || refuse "not a regular file: $other"
 odd=$(find "$dir/." -mindepth 1 -name '*[!A-Za-z0-9._-]*')
 [[ -z $odd ]] || refuse "a file name has a character other than A-Z a-z 0-9 . _ -: $odd"
+# sha256sum and shasum read stdin for the name "-", also after "--".
+dash=$(find "$dir/." -mindepth 1 -name '-*')
+[[ -z $dash ]] || refuse "a file name starts with -: $dash"
 names=$(cd "$dir" && find . -type f | sed 's|^\./||' | sort)
 [[ -n $names ]] || refuse "no files in $dir"
 

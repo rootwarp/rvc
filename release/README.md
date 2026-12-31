@@ -32,34 +32,67 @@ One person holds the private key. Do not put it in this repository, in a GitHub 
 ## Sign a release
 
 1. Push the tag. `release.yml` builds the commit on two clean runners, compares the binaries, checks that `cl-verify` refuses a changed trusted setup, and uploads the artifact `release-manifest`. The job `Signed release manifest` then fails, because there is no signature.
-2. Download the manifest. `RUN_ID` is the number of the tag run.
+2. Find the tag run. `RUN_ID` is the `databaseId` of its row. It is also the number at the end of the address of the run page (`.../actions/runs/<RUN_ID>`). `headSha` must be the commit of the tag. When there is more than one row, use the newest row.
 
    ```bash
    tag=v1.0.0
+   git rev-parse "$tag^{commit}"
+   gh run list --workflow release.yml --branch "$tag" --json databaseId,event,headSha,createdAt
+   RUN_ID=12345678901 # the databaseId of that row
+   ```
+
+3. Download the manifest.
+
+   ```bash
    mkdir -p release/manifests
    gh run download "$RUN_ID" --name release-manifest --dir release/manifests
    mv release/manifests/release-manifest.txt "release/manifests/$tag.txt"
    ```
 
-3. Compare the `commit:` line with the commit of the tag. Do not sign when they are different.
+4. Compare the `commit:` line with the commit of the tag. Do not sign when they are different.
 
    ```bash
    git rev-parse "$tag^{commit}"
    cat "release/manifests/$tag.txt"
    ```
 
-4. Sign the manifest. This writes `release/manifests/$tag.txt.sig`.
+5. Sign the manifest. This writes `release/manifests/$tag.txt.sig`. Publish that file as `ssh-keygen` wrote it. The check refuses a signature file with other bytes before or after the signature block.
 
    ```bash
    ssh-keygen -Y sign -f ~/.ssh/rvc-release -n rvc-release-manifest "release/manifests/$tag.txt"
    ```
 
-5. Merge the two files into `develop`.
-6. In the tag run, select **Re-run failed jobs**. The job `Signed release manifest` must pass. GitHub permits this for 30 days after the run. After that, start the workflow again on the tag. The manifest has the same bytes, so the signature stays valid.
+6. Merge the two files into `develop`.
+7. In the tag run, select **Re-run failed jobs**. The job `Signed release manifest` must pass. GitHub permits this for 30 days after the run. After that, start the workflow again on the tag. The manifest has the same bytes, so the signature stays valid.
+
+Each of the two builders checks out the tag. The job `Compare double build` fails when they built different commits. That occurs only when the tag moved between the two checkouts. Then start the workflow again.
+
+## Get the binaries
+
+The check needs a directory, for example `dist`, that contains the release binaries and no other file. There are two sources.
+
+- The tag run keeps the binaries of its left builder for 30 days, as the artifact `double-build-left`. Find `RUN_ID` as in step 2 of "Sign a release". The download needs a GitHub login.
+
+  ```bash
+  gh run download "$RUN_ID" --name double-build-left --dir dist
+  ```
+
+- Build them again from the tag. This needs a `linux/amd64` host with Docker and `sudo`. The script makes the user `BUILD_USER`, builds the `builder` stage of `Dockerfile` without a layer cache, and writes the binaries to `OUT_DIR`. `BUILD_HOME` and `OUT_DIR` are absolute paths outside the checkout.
+
+  ```bash
+  git checkout "$tag"
+  SOURCE_DATE_EPOCH=$(bash scripts/source-date-epoch.sh) \
+    BUILD_HOME=/var/lib/rvc-rebuild BUILD_USER=rvc-rebuild \
+    OUT_DIR=/var/tmp/rvc-rebuild/dist bash scripts/double-build-one.sh
+  ```
+
+  Then use `/var/tmp/rvc-rebuild/dist` as the directory.
+
+A build that is done a long time after the release can differ. The digest of the builder image pins the compiler and the base packages. But the `cook` stage, from which the `builder` stage starts, installs `clang-dev` and `protoc` with `apk add` and without a version. When Alpine publishes a newer package, a later build uses it, and the binaries can change. Thus a failed check of an old tag with new binaries does not show that the release is wrong. Build again soon after the release, or use the artifact of the tag run.
 
 ## Verify a release
 
-Put only the release binaries in a directory, for example `dist`. Then use a checkout of the tag:
+Use the directory from "Get the binaries" (`dist` here) and a checkout of the tag:
 
 ```bash
 tag=v1.0.0
@@ -71,7 +104,7 @@ git checkout "$tag"
 bash scripts/verify-release-manifest.sh --manifest "/tmp/$tag.txt" dist
 ```
 
-The command fails when there is no key or no signature, when another key signed, and when the manifest, a file, or the commit is different. A missing file and an extra file fail too.
+The command fails when there is no key or no signature, when another key signed, and when the manifest, a file, or the commit is different. A missing file and an extra file fail too. A file name that starts with `-` fails. A signature file that has bytes other than one signature block fails.
 
 ## Replace the key
 

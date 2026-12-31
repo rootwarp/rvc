@@ -124,6 +124,8 @@ jobs:
     if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    outputs:
+      commit: ${{ steps.commit.outputs.value }}
     env:
       BUILD_HOME: /var/lib/double-build-right
       BUILD_USER: builder-right
@@ -137,6 +139,14 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
           path: src
+
+      # This checkout is not the checkout of the left side. The compare job reads both commits.
+      - name: Commit
+        id: commit
+        working-directory: src
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "value=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Commit time
         id: epoch
@@ -165,6 +175,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # The tag or develop can move between the two checkouts. The manifest names
+      # the left commit, so the right side must have built that commit too.
+      # Two jobs without an output give two equal empty strings.
+      - name: Both builders built the same commit
+        env:
+          LEFT: ${{ needs.double-build-left.outputs.commit }}
+          RIGHT: ${{ needs.double-build-right.outputs.commit }}
+        run: |
+          other=$(printf %s "$LEFT" | tr -d 0-9a-f)
+          if test "${#LEFT}" -ne 40 || test -n "$other" || test "$LEFT" != "$RIGHT"; then
+            echo "ERROR: the left side built '$LEFT' and the right side built '$RIGHT'. Start the workflow again." >&2
+            exit 1
+          fi
+          echo "Both sides built $LEFT."
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
