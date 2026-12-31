@@ -332,3 +332,50 @@ fn a_snapshot_and_its_prune_hold_no_whole_state() {
     txn::commit(txn, Update::Carry).unwrap();
     assert_eq!(budget.used(Kind::States), used(&rows[3..]));
 }
+
+/// The two steps of an import: the first holds the compressed pieces once, and the second one row. The
+/// pages of an open transaction are not in this heap: they are of one part, and not of the whole value.
+#[test]
+fn a_snapshot_in_parts_holds_its_pieces_once() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let max_size = MIN_MAX_SIZE;
+    let env = open_writer(&dir.path().join("env"), WriterOptions { max_size }).unwrap();
+    let budget = Budget::new(Caps::unlimited());
+    let schedule = gloas_at_genesis(&ChainConfig::load(Network::Sepolia).unwrap());
+    let block = signed_block::<Minimal>(0, 0);
+    let txn = txn::begin(&env).unwrap();
+    blocks::put::<Minimal>(&txn, &schedule, &block.as_ssz_bytes()).unwrap();
+    txn::commit(txn, first_stamp(block.message.tree_hash_root())).unwrap();
+
+    let mut state = noisy::<Minimal>(20_000, 1);
+    let ssz = state.ssz_bytes_len();
+    let part = ssz / 8;
+    let mut commits = 0;
+    let mut prepare = || {
+        let branch = Branch::Canonical;
+        state_snapshot::prepare(&env, 1, &mut state, branch, &budget, part, |_| commits += 1)
+    };
+    let (ready, peak) = peak_of(&mut prepare);
+
+    let txn = txn::begin(&env).unwrap();
+    let (outcome, in_import) = peak_of(|| ready.unwrap().put(&txn, Branch::Canonical, &budget));
+    let state_snapshot::Outcome::Stored { bytes, .. } = outcome.unwrap() else {
+        panic!("the snapshot was refused");
+    };
+    txn::commit(txn, Update::Carry).unwrap();
+    let row = usize::try_from(bytes).unwrap();
+    assert!(peak > row, "peak {peak}, {row} of {ssz} bytes");
+    // A piece grows in steps too, so each can have a step that it did not fill.
+    let most = row + part + (256 << 10);
+    assert!(peak < most, "peak {peak}, {row} of {ssz} bytes");
+    assert!(
+        in_import < 16 << 10,
+        "{in_import} in the import transaction"
+    );
+
+    let (again, peak) = peak_of(prepare);
+    let _stored = again.unwrap();
+    assert!(peak < row / 10, "peak {peak} for a stored row");
+    assert!((8..=9).contains(&commits), "{commits} parts");
+}

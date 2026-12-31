@@ -20,6 +20,7 @@ use store_schema::blocks;
 use store_schema::env::{Env, WriterEnv};
 use store_schema::keys::{epoch_state_key, Root as BlockRoot};
 use store_schema::stamp::Stamp;
+use store_schema::states::{self, Record};
 use store_schema::tables::STATES;
 use store_schema::txn::{self, Update};
 use tree_hash::TreeHash;
@@ -178,7 +179,7 @@ impl Chain {
             blocks::put::<Minimal>(&txn, &schedule(), &tail_ssz).expect("tail block");
         assert_eq!(tail_slot, SPE + 1);
         put_state(&txn, 0, &genesis_state, &genesis_bytes);
-        put_state(&txn, 1, &epoch_state, &epoch_bytes);
+        put_state_in_parts(&txn, 1, &epoch_state, &epoch_bytes);
         let (head_slot, head_block) = if head_on_epoch {
             (SPE, epoch_block)
         } else {
@@ -303,6 +304,29 @@ fn put_state(txn: &store_schema::txn::RwTxn<'_>, epoch: u64, root: &BlockRoot, b
         libmdbx::WriteFlags::UPSERT,
     )
     .expect("state row");
+}
+
+/// The state of the snappy value `bytes` as cl-chain stores a large one: three parts, and their record.
+fn put_state_in_parts(
+    txn: &store_schema::txn::RwTxn<'_>,
+    epoch: u64,
+    root: &BlockRoot,
+    bytes: &[u8],
+) {
+    let ssz = snap::raw::Decoder::new()
+        .decompress_vec(bytes)
+        .expect("snappy");
+    let mut record = Record { parts: 0, bytes: 0 };
+    for piece in ssz.chunks(ssz.len().div_ceil(3)) {
+        let value = snap::raw::Encoder::new()
+            .compress_vec(piece)
+            .expect("snappy");
+        states::put_part(txn, epoch, root, record.parts, &value).expect("a part");
+        record.parts += 1;
+        record.bytes += value.len() as u64;
+    }
+    assert_eq!(record.parts, 3);
+    put_state(txn, epoch, root, &record.encode());
 }
 
 struct Seed {

@@ -11,7 +11,7 @@
 use crate::el::El;
 use crate::host::{connect, stop, Host, Owned, WAIT};
 use crate::node::{bootstrap_on, import_batch_on, metrics, wire, ClVerify, OnePeer};
-use crate::report::{commit, host, Samples, CHUNK, IMPORT, WRITE};
+use crate::report::{commit, host, Samples, CHUNK, IMPORT, PART, WRITE};
 use crate::slice::{load, read_pins, Chain, Entry, Pin};
 use cl_chain::da::sampling::sampling_columns;
 use cl_chain_columns::{Column, ColumnWriter};
@@ -125,7 +125,7 @@ pub async fn run<E: EthSpec>(plan: Plan) -> Result<Value, String> {
         envelopes: 0,
         columns: 0,
         retries: 0,
-        samples: [IMPORT, WRITE, CHUNK].map(Samples::new),
+        samples: [IMPORT, WRITE, PART, CHUNK].map(Samples::new),
         load: Arc::new(Mutex::new(Samples::new("the column load"))),
         snapshots: Default::default(),
         of_anchor: [0; 2],
@@ -167,7 +167,7 @@ struct Replay<'a> {
     columns: u64,
     /// The answers with no verdict, after which the object went again.
     retries: u64,
-    samples: [Samples; 3],
+    samples: [Samples; 4],
     load: Arc<Mutex<Samples>>,
     /// The keys seen in the tables of the states and of the fork choice, and how many the anchor has.
     snapshots: [BTreeSet<Vec<u8>>; 2],
@@ -354,6 +354,7 @@ impl Replay<'_> {
 
     fn report(&self) -> Value {
         let plan = self.plan;
+        let [import, write, part, chunk] = self.samples.each_ref().map(Samples::summary);
         let archives = self.archives.iter().map(
             |pin| json!({ "first": pin.first, "last": pin.last, "archive_sha256": pin.sha256 }),
         );
@@ -363,10 +364,11 @@ impl Replay<'_> {
         json!({
             "complete": false,
             "last_block": tip,
-            "whole_import": self.samples[0].summary(),
+            "whole_import": import,
             "whole_import_samples_taken_out": self.samples[0].seen - self.samples[0].nanos.len(),
-            "import_write_transaction": self.samples[1].summary(),
-            "column_chunk_commit": self.samples[2].summary(),
+            "import_write_transaction": write,
+            "state_part_commit": part,
+            "column_chunk_commit": chunk,
             "until_slot": plan.until,
             "slots": self.current.lock().unwrap().slot.saturating_sub(plan.anchor.slot),
             "blocks": self.blocks,

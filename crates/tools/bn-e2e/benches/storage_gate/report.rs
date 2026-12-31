@@ -8,6 +8,8 @@ use std::process::Command;
 pub const IMPORT: &str = "chain_block_import_duration_nanoseconds";
 /// The write transaction of an import, from the call to the return of the commit.
 pub const WRITE: &str = "chain_block_import_write_nanoseconds";
+/// The commit of one part of a state snapshot, before the write transaction of its import.
+pub const PART: &str = "chain_state_part_commit_nanoseconds";
 /// The commit of one chunk of at most 16 columns.
 pub const CHUNK: &str = "chain_column_chunk_commit_nanoseconds";
 

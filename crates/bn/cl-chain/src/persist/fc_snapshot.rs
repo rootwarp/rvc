@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 
-use libmdbx::WriteFlags;
+use libmdbx::{ObjectLength, WriteFlags};
 use store_schema::keys::{decode_epoch_key, epoch_key};
 use store_schema::tables::FC_SNAPSHOT;
 use store_schema::txn::RwTxn;
@@ -86,6 +86,30 @@ pub fn keep_newest(budget: &Budget) -> u64 {
     budget.caps().items[Kind::FcSnapshots as usize].unwrap_or(KEPT_EPOCHS)
 }
 
+/// The bytes of one snapshot whose header and body hash are checked ([`check`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checked<'a> {
+    epoch: u64,
+    bytes: &'a [u8],
+}
+
+/// Checks `bytes` for the row of `epoch`. It hashes the whole body, about 40 ms on Hoodi, so an import
+/// calls it before it has the write lock (#1602).
+///
+/// # Errors
+///
+/// A bad header, or a header epoch that is not `epoch`.
+pub(crate) fn check(epoch: u64, bytes: &[u8]) -> Result<Checked<'_>, Error> {
+    let header = persist::read_header(bytes)?;
+    if header.epoch != epoch {
+        return Err(Error::Epoch {
+            header: header.epoch,
+            key: epoch,
+        });
+    }
+    Ok(Checked { epoch, bytes })
+}
+
 /// Stores `bytes` at `epoch` in this transaction, or refuses them at the budget.
 ///
 /// `epoch` must be the header epoch. A finalized epoch (`epoch <= finalized_epoch`) is stored
@@ -104,13 +128,17 @@ pub fn write(
     budget: &Budget,
     finalized_epoch: u64,
 ) -> Result<Outcome, Error> {
-    let header = persist::read_header(bytes)?;
-    if header.epoch != epoch {
-        return Err(Error::Epoch {
-            header: header.epoch,
-            key: epoch,
-        });
-    }
+    put(txn, check(epoch, bytes)?, branch, budget, finalized_epoch)
+}
+
+/// [`write()`] of bytes that are checked.
+pub(crate) fn put(
+    txn: &RwTxn<'_>,
+    Checked { epoch, bytes }: Checked<'_>,
+    branch: Branch,
+    budget: &Budget,
+    finalized_epoch: u64,
+) -> Result<Outcome, Error> {
     let existing = rows(txn)?;
     let mut epochs: Vec<u64> = existing.iter().map(|row| row.epoch).collect();
     epochs.push(epoch);
@@ -196,15 +224,20 @@ struct Row {
     len: u64,
 }
 
+/// The epoch and the length of each row. It copies no value: the prune of each import calls it.
 fn rows(txn: &RwTxn<'_>) -> Result<Vec<Row>, Error> {
     let table = txn.open_table(Some(FC_SNAPSHOT)).map_err(db)?;
     let mut found = Vec::new();
-    for row in txn.cursor(&table).map_err(db)?.iter::<Vec<u8>, Vec<u8>>() {
-        let (key, value) = row.map_err(db)?;
+    for row in txn
+        .cursor(&table)
+        .map_err(db)?
+        .iter::<Vec<u8>, ObjectLength>()
+    {
+        let (key, len) = row.map_err(db)?;
         let epoch = decode_epoch_key(&key).ok_or_else(corrupt)?;
         found.push(Row {
             epoch,
-            len: len_u64(value.len()),
+            len: len_u64(*len),
         });
     }
     Ok(found)
@@ -310,9 +343,11 @@ mod tests {
         );
     }
 
+    /// Store schema 4 changed the `states` rows only. The rows of a store of schema 3 must still restore.
     #[test]
-    fn schema_version_is_the_store_schema() {
-        assert_eq!(persist::SCHEMA_VERSION, version::SCHEMA_VERSION);
+    fn the_layout_is_the_one_of_store_schema_3() {
+        assert_eq!(persist::SCHEMA_VERSION, 3);
+        assert_eq!(version::SCHEMA_VERSION, 4);
     }
 
     #[test]

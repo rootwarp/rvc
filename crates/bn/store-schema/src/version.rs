@@ -1,10 +1,12 @@
 //! The schema version: a `u64 BE` row under [`SCHEMA_VERSION_KEY`] in `meta`, checked on every
 //! open, writer and reader.
 //!
-//! - [`SCHEMA_VERSION`] (3): opens.
-//! - 2 (no `finalized_slots`): the writer upgrades it in place, creating the table empty and
-//!   writing 3 in its open transaction, rewriting no other row. The open does not fill the index
-//!   ([`crate::finalized`]). A reader refuses the env ([`Error::NeedsUpgrade`]) until then.
+//! - [`SCHEMA_VERSION`] (4): opens.
+//! - 3 (no `state_parts`, and each `states` row is a whole state): the writer upgrades it in place,
+//!   creating the table empty and writing 4. The rows stay as they are and stay valid
+//!   ([`crate::states`]). A reader refuses the env ([`Error::NeedsUpgrade`]) until then.
+//! - 2 (no `finalized_slots`): the same, creating that table empty too, and rewriting no other
+//!   row. The open does not fill the index ([`crate::finalized`]).
 //! - 1, #291's layout (no `block_index`, `envelopes`, `fc_snapshot` either): the same, and
 //!   `block_index` is filled from `blocks` in that transaction.
 //! - Absent: a fresh env, or one cl-chain-columns wrote before this crate (its four tables
@@ -24,10 +26,10 @@ use libmdbx::{NoWriteMap, Transaction, TransactionKind, WriteFlags, RW};
 use crate::{keys::SCHEMA_VERSION_KEY, tables::META, Error, Result};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: u64 = 3;
+pub const SCHEMA_VERSION: u64 = 4;
 
 /// The older versions the writer upgrades in place.
-const UPGRADED_FROM: [u64; 2] = [1, 2];
+const UPGRADED_FROM: [u64; 3] = [1, 2, 3];
 
 /// The stored version, `None` if there is none (no row, or no `meta` table yet).
 fn stored<K: TransactionKind>(txn: &Transaction<'_, K, NoWriteMap>) -> Result<Option<u64>> {
@@ -48,8 +50,8 @@ fn newer_or_unknown(found: u64) -> Error {
     Error::SchemaVersion { found, supported: SCHEMA_VERSION }
 }
 
-/// The writer's check: whether the env needs the upgrade to [`SCHEMA_VERSION`] (absent, 1 or
-/// 2); an error for any other version.
+/// The writer's check: whether the env needs the upgrade to [`SCHEMA_VERSION`] (absent, 1, 2
+/// or 3); an error for any other version.
 pub(crate) fn check_writer<K: TransactionKind>(
     txn: &Transaction<'_, K, NoWriteMap>,
 ) -> Result<bool> {
@@ -61,7 +63,7 @@ pub(crate) fn check_writer<K: TransactionKind>(
     }
 }
 
-/// The reader's check: [`SCHEMA_VERSION`] or absent opens; 1 and 2 wait for the writer.
+/// The reader's check: [`SCHEMA_VERSION`] or absent opens; 1 to 3 wait for the writer.
 pub(crate) fn check_reader<K: TransactionKind>(txn: &Transaction<'_, K, NoWriteMap>) -> Result<()> {
     match stored(txn)? {
         None | Some(SCHEMA_VERSION) => Ok(()),

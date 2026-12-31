@@ -43,7 +43,7 @@ use store_schema::{
     stamp::{self, Stamp},
     tables::{
         BLOCKS, BLOCK_INDEX, COLUMNS, COLUMN_LINKS, COLUMN_ROOTS, DEPOSIT_VERDICTS, ENVELOPES,
-        FC_SNAPSHOT, FINALIZED_SLOTS, MAX_TABLES, META, STATES, TABLES,
+        FC_SNAPSHOT, FINALIZED_SLOTS, MAX_TABLES, META, STATES, STATE_PARTS, TABLES,
     },
     txn::{self, Update},
     version::SCHEMA_VERSION,
@@ -334,7 +334,8 @@ fn max_tables_before_create() {
             "envelopes",
             "fc_snapshot",
             "finalized_slots",
-            "deposit_verdicts"
+            "deposit_verdicts",
+            "state_parts"
         ]
     );
     assert_eq!(
@@ -349,7 +350,8 @@ fn max_tables_before_create() {
             ENVELOPES,
             FC_SNAPSHOT,
             FINALIZED_SLOTS,
-            DEPOSIT_VERDICTS
+            DEPOSIT_VERDICTS,
+            STATE_PARTS
         ],
         TABLES
     );
@@ -522,7 +524,16 @@ fn a_legacy_column_env_is_upgraded_in_place() {
     .unwrap();
     assert_eq!(
         created,
-        [BLOCKS, STATES, BLOCK_INDEX, ENVELOPES, FC_SNAPSHOT, FINALIZED_SLOTS, DEPOSIT_VERDICTS]
+        [
+            BLOCKS,
+            STATES,
+            BLOCK_INDEX,
+            ENVELOPES,
+            FC_SNAPSHOT,
+            FINALIZED_SLOTS,
+            DEPOSIT_VERDICTS,
+            STATE_PARTS
+        ]
     );
     assert_eq!(
         meta_row(writer.raw_env(), SCHEMA_VERSION_KEY),
@@ -605,8 +616,8 @@ fn the_meta_table_has_room_for_the_stamp_row() {
     assert!(matches!(err, Error::MalformedStamp { len: 80 }), "{err:?}");
 }
 
-/// A version-3 env from before `deposit_verdicts`: a reader opens it as it is, and the writer's
-/// open adds the empty table and leaves the version and each other row.
+/// A version-3 env from before `deposit_verdicts`: the writer's open adds the empty table with the one of
+/// version 4, and leaves each other row.
 #[test]
 fn a_v3_env_without_deposit_verdicts_gets_the_table() {
     let _serial = serial();
@@ -614,16 +625,18 @@ fn a_v3_env_without_deposit_verdicts_gets_the_table() {
     {
         let writer = env::open_writer(dir.path(), opts()).unwrap();
         let txn = writer.raw_env().begin_rw_txn().unwrap();
-        let table = txn.open_table(Some(DEPOSIT_VERDICTS)).unwrap();
-        // SAFETY: the table handle is not used after the drop, and no other handle is open.
-        unsafe { txn.drop_table(table).unwrap() };
+        for table in [DEPOSIT_VERDICTS, STATE_PARTS] {
+            let table = txn.open_table(Some(table)).unwrap();
+            // SAFETY: the table handle is not used after the drop, and no other handle is open.
+            unsafe { txn.drop_table(table).unwrap() };
+        }
         let meta = txn.open_table(Some(META)).unwrap();
         txn.put(&meta, b"cgc", 8u64.to_be_bytes(), WriteFlags::UPSERT).unwrap();
+        txn.put(&meta, SCHEMA_VERSION_KEY, 3u64.to_be_bytes(), WriteFlags::UPSERT).unwrap();
         txn.commit().unwrap();
     }
-    let reader = env::open_reader(dir.path()).expect("no reader needs the table");
-    assert!(!table_names(&reader).contains(DEPOSIT_VERDICTS));
-    drop(reader);
+    let err = env::open_reader(dir.path()).unwrap_err();
+    assert!(matches!(err, Error::NeedsUpgrade { found: 3 }), "{err:?}");
 
     let mut created = Vec::new();
     let writer = env::open_writer_with(dir.path(), opts(), |_, new: &[&'static str]| {
@@ -631,9 +644,9 @@ fn a_v3_env_without_deposit_verdicts_gets_the_table() {
         Ok::<_, Error>(())
     })
     .unwrap();
-    assert_eq!(created, [DEPOSIT_VERDICTS]);
+    assert_eq!(created, [DEPOSIT_VERDICTS, STATE_PARTS]);
     let db = writer.raw_env();
-    assert_eq!(meta_row(db, SCHEMA_VERSION_KEY), Some(3u64.to_be_bytes().to_vec()));
+    assert_eq!(meta_row(db, SCHEMA_VERSION_KEY), Some(4u64.to_be_bytes().to_vec()));
     assert_eq!(meta_row(db, b"cgc"), Some(8u64.to_be_bytes().to_vec()));
     assert_eq!(rows(db, DEPOSIT_VERDICTS), vec![]);
 }
@@ -656,6 +669,7 @@ fn all_tables_created() {
         COLUMN_LINKS,
         FINALIZED_SLOTS,
         DEPOSIT_VERDICTS,
+        STATE_PARTS,
     ]
     .map(String::from)
     .into();
@@ -735,7 +749,7 @@ fn meta_row_in_commit() {
 
 /// C1: a #291-era env (schema version 1, rows in every table) is upgraded in place by the
 /// first writer open: the new tables are created, `block_index` is filled from `blocks` in
-/// the same txn, the version row goes 1 → 2, the stamp is carried, and every old row reads
+/// the same txn, the version row goes to this version, the stamp is carried, and every old row reads
 /// back byte-identical. A reader refuses the env until then.
 #[test]
 fn a_v1_env_is_upgraded_in_place_rows_identical() {
@@ -797,10 +811,13 @@ fn a_v1_env_is_upgraded_in_place_rows_identical() {
         Ok::<_, Error>(())
     })
     .unwrap();
-    assert_eq!(created, [BLOCK_INDEX, ENVELOPES, FC_SNAPSHOT, FINALIZED_SLOTS, DEPOSIT_VERDICTS]);
+    assert_eq!(
+        created,
+        [BLOCK_INDEX, ENVELOPES, FC_SNAPSHOT, FINALIZED_SLOTS, DEPOSIT_VERDICTS, STATE_PARTS]
+    );
     let db = writer.raw_env();
     assert_eq!(meta_row(db, SCHEMA_VERSION_KEY), Some(SCHEMA_VERSION.to_be_bytes().to_vec()));
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
     for (table, old) in v1_tables.iter().zip(&before) {
         let mut new = rows(db, table);
         let mut old = old.clone();
@@ -824,7 +841,7 @@ fn a_v1_env_is_upgraded_in_place_rows_identical() {
     assert_eq!((stamp.head_slot, stamp.finalized_slot), (9, 3));
     drop(writer);
 
-    let reader = env::open_reader(dir.path()).expect("a v3 env opens");
+    let reader = env::open_reader(dir.path()).expect("an upgraded env opens");
     drop(reader);
     let mut created = vec!["sentinel"];
     let writer = env::open_writer_with(dir.path(), opts(), |_, new: &[&'static str]| {
@@ -900,7 +917,10 @@ fn an_empty_unstamped_v1_store_upgrades() {
         Ok::<_, Error>(())
     })
     .unwrap();
-    assert_eq!(created, [BLOCK_INDEX, ENVELOPES, FC_SNAPSHOT, FINALIZED_SLOTS, DEPOSIT_VERDICTS]);
+    assert_eq!(
+        created,
+        [BLOCK_INDEX, ENVELOPES, FC_SNAPSHOT, FINALIZED_SLOTS, DEPOSIT_VERDICTS, STATE_PARTS]
+    );
     let db = writer.raw_env();
     assert_eq!(meta_row(db, SCHEMA_VERSION_KEY), Some(SCHEMA_VERSION.to_be_bytes().to_vec()));
     assert_eq!(table_names(db), TABLES.map(String::from).into_iter().collect::<BTreeSet<_>>());
@@ -992,7 +1012,7 @@ fn an_unstamped_open_adds_no_row_from_its_upgrade() {
     let slot = 5u64.to_be_bytes();
     let cgc = 8u64.to_be_bytes();
     // One row of each table: `(table, key, value)`.
-    let rows: [(&str, &[u8], &[u8]); 12] = [
+    let rows: [(&str, &[u8], &[u8]); 13] = [
         (COLUMNS, &column, b"column"),
         (COLUMN_ROOTS, &root, &slot),
         (META, b"cgc", &cgc),
@@ -1005,6 +1025,7 @@ fn an_unstamped_open_adds_no_row_from_its_upgrade() {
         (FC_SNAPSHOT, b"fc", b"snapshot"),
         (FINALIZED_SLOTS, &slot, &root),
         (DEPOSIT_VERDICTS, b"deposit", b"verdict"),
+        (STATE_PARTS, b"part", b"piece"),
     ];
     for table in TABLES {
         assert!(rows.iter().any(|(t, ..)| *t == table), "no row of {table}");

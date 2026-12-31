@@ -1,6 +1,6 @@
 //! Beacon state sub-resources from the `states` table cl-chain writes (#1539).
 //!
-//! A row is one snappy SSZ `BeaconState`, keyed by `epoch ‖ state_root`, written when a block
+//! A row is one snappy SSZ `BeaconState`, or the record of the parts of one, keyed by `epoch ‖ state_root`, written when a block
 //! opens an epoch. It is decoded as the fork of its slot. A slot is answered only when its
 //! canonical block is stored and that block's `state_root` is a row. A non-epoch slot has no
 //! snapshot, and neither does an epoch whose row was not written: both are
@@ -97,7 +97,7 @@ pub(crate) struct StateBody {
 /// One stored row, copied out of its read transaction.
 struct Loaded {
     key: RowKey,
-    compressed: Vec<u8>,
+    compressed: Vec<Vec<u8>>,
 }
 
 /// What a row was found by, for the checks once its state is decoded.
@@ -380,14 +380,25 @@ fn inflated_len(compressed: &[u8]) -> Result<usize, ReadError> {
     Ok(len)
 }
 
-fn inflate(compressed: &[u8], deadline: &Deadline) -> Result<Vec<u8>, ReadError> {
-    deadline.check()?;
-    let mut ssz = zeroed(inflated_len(compressed)?)?;
-    let len = snap::raw::Decoder::new()
-        .decompress(compressed, &mut ssz)
-        .map_err(|_| ReadError::Internal)?;
+/// The SSZ whose pieces are in the values `compressed`.
+fn inflate(compressed: &[Vec<u8>], deadline: &Deadline) -> Result<Vec<u8>, ReadError> {
+    let mut len = 0;
+    for piece in compressed {
+        len += inflated_len(piece)?;
+        if len > MAX_STATE_SSZ {
+            return Err(ReadError::Internal);
+        }
+    }
+    let mut ssz = zeroed(len)?;
+    let mut at = 0;
+    for piece in compressed {
+        deadline.check()?;
+        at += snap::raw::Decoder::new()
+            .decompress(piece, &mut ssz[at..])
+            .map_err(|_| ReadError::Internal)?;
+    }
     // A short output would leave zero bytes at the end of the state.
-    if len != ssz.len() {
+    if at != ssz.len() {
         return Err(ReadError::Internal);
     }
     Ok(ssz)
@@ -942,7 +953,7 @@ mod tests {
             .compress_vec(&zeros)
             .expect("snappy");
         assert_eq!(inflated_len(&dense), Ok(zeros.len()));
-        assert_eq!(inflate(&dense, &deadline()), Ok(zeros));
+        assert_eq!(inflate(&[dense], &deadline()), Ok(zeros));
     }
 
     fn fetch_view(chain: &Chain, id: StateRef, view: View) -> Result<StateBody, ReadError> {
@@ -1276,27 +1287,28 @@ mod tests {
     }
 
     /// A read transaction looks at the deadline as it opens and before it ends (`RR`). The looks
-    /// before the inflate, after the decode, after the hash and in the render find none open.
+    /// before the inflate of each of the three parts, after the decode, after the hash and in the render find none open.
     #[test]
     fn no_read_transaction_is_open_while_a_state_is_decoded_or_rendered() {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), true);
         let get = |id, view| looks(&chain, |reader, by| read(reader, &ask(id, view), by));
-        assert_eq!(get(StateRef::Slot(8), View::Root), "RR----");
-        assert_eq!(get(StateRef::Head, View::Validators), "RR-----");
-        // The justified block is in the head state, which has a transaction of its own.
-        assert_eq!(get(StateRef::Justified, View::Root), "RR---RR----");
+        assert_eq!(get(StateRef::Slot(8), View::Root), "RR------");
+        assert_eq!(get(StateRef::Head, View::Validators), "RR-------");
+        // The justified block is in the head state, which has a transaction of its own. Its state, the one of
+        // the genesis block, is whole in its row.
+        assert_eq!(get(StateRef::Justified, View::Root), "RR-----RR----");
         // Only the state has the slot, so the proof is read after the decode.
         let by_state = StateRef::StateRoot(chain.epoch_state);
-        assert_eq!(get(by_state, View::Root), "RR---RR-");
+        assert_eq!(get(by_state, View::Root), "RR-----RR-");
         let slot = || ask(StateRef::Slot(8), View::Validators);
         assert_eq!(
             looks(&chain, |reader, by| read_ssz(reader, &slot(), by)),
-            "RR---"
+            "RR-----"
         );
         assert_eq!(
             looks(&chain, |reader, by| open_validators(reader, &slot(), by)),
-            "RR---"
+            "RR-----"
         );
     }
 
@@ -1305,7 +1317,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), true);
         // The two looks of the read transaction, then each one of the decode and the render.
-        for passed in 2..7 {
+        for passed in 2..9 {
             let by = passes_after(passed);
             let ask = ask(StateRef::Slot(8), View::Validators);
             assert_eq!(
@@ -1315,7 +1327,7 @@ mod tests {
             );
         }
         let ask = ask(StateRef::Slot(8), View::Validators);
-        assert!(read(&chain.reader(), &ask, &passes_after(7)).is_ok());
+        assert!(read(&chain.reader(), &ask, &passes_after(9)).is_ok());
     }
 
     #[test]

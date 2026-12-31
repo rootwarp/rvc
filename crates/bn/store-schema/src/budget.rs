@@ -328,6 +328,33 @@ impl Budget {
         Ok(())
     }
 
+    /// [`decide`] against the counters `txn` holds. It charges and counts nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`stored`].
+    pub fn decide(
+        &self,
+        txn: &impl ReadTxn,
+        kind: Kind,
+        branch: Branch,
+        bytes: u64,
+        items: u64,
+    ) -> Result<Decision> {
+        let mut used = [Usage::default(); KINDS];
+        for kind in Kind::ALL {
+            used[kind as usize] = stored(txn, kind)?.unwrap_or_default();
+        }
+        Ok(decide(&self.caps, &used, kind, branch, bytes, items))
+    }
+
+    /// Counts a refusal, and marks the budget reached: a write that [`Self::decide`] refused.
+    pub fn refuse(&self, kind: Kind, branch: Branch) {
+        let side = usize::from(branch == Branch::Side);
+        self.refusals[kind as usize][side].fetch_add(1, Ordering::Relaxed);
+        self.mark(true, kind, branch);
+    }
+
     /// Decides `bytes` and `items` more of `kind` on `branch` against the counters `txn` holds
     /// ([`decide`]) and, if admitted on a branch above finality, charges them in `txn`. A
     /// refusal is counted, and may mark the budget reached.
@@ -346,17 +373,9 @@ impl Budget {
         if branch == Branch::Finalized {
             return Ok(Decision::Admit);
         }
-        let mut used = [Usage::default(); KINDS];
-        for kind in Kind::ALL {
-            used[kind as usize] = stored(txn, kind)?.unwrap_or_default();
-        }
-        let decision = decide(&self.caps, &used, kind, branch, bytes, items);
+        let decision = self.decide(txn, kind, branch, bytes, items)?;
         match decision {
-            Decision::Ignore => {
-                let side = usize::from(branch == Branch::Side);
-                self.refusals[kind as usize][side].fetch_add(1, Ordering::Relaxed);
-                self.mark(true, kind, branch);
-            }
+            Decision::Ignore => self.refuse(kind, branch),
             Decision::Admit | Decision::Headroom => {
                 if decision == Decision::Admit {
                     self.mark(false, kind, branch);

@@ -15,9 +15,10 @@ use libmdbx::WriteFlags;
 use store_schema::{
     env::{self, WriterEnv, WriterOptions, MIN_MAX_SIZE},
     finalized,
-    keys::{Root, FINALIZED_INDEX_FROM_KEY, SCHEMA_VERSION_KEY},
+    keys::{epoch_state_key, Root, FINALIZED_INDEX_FROM_KEY, SCHEMA_VERSION_KEY},
     stamp::{self, Stamp},
-    tables::{FINALIZED_SLOTS, META},
+    states,
+    tables::{FINALIZED_SLOTS, META, STATES, STATE_PARTS},
     txn::{self, Update},
     version::SCHEMA_VERSION,
     Error,
@@ -195,18 +196,58 @@ fn rows_of_another_chain_are_deleted_in_batches() {
     }
 }
 
-/// Turns the env at `path` into the version-2 layout this index came with: no
-/// `finalized_slots` table, no from row, version 2. Raw, as no writer path may.
-fn downgrade_to_v2(writer: WriterEnv) {
+/// Turns the env into the layout of `version`, which has not `tables` and, before version 3, no from
+/// row. Raw, as no writer path may.
+fn downgrade(writer: WriterEnv, version: u64, tables: &[&str]) {
     let db = writer.raw_env();
     let txn = db.begin_rw_txn().unwrap();
-    let table = txn.open_table(Some(FINALIZED_SLOTS)).unwrap();
-    // SAFETY: the table handle is not used after the drop, and no other handle is open.
-    unsafe { txn.drop_table(table).unwrap() };
+    for table in tables {
+        let table = txn.open_table(Some(table)).unwrap();
+        // SAFETY: the table handle is not used after the drop, and no other handle is open.
+        unsafe { txn.drop_table(table).unwrap() };
+    }
     let meta = txn.open_table(Some(META)).unwrap();
-    txn.del(&meta, FINALIZED_INDEX_FROM_KEY, None).unwrap();
-    txn.put(&meta, SCHEMA_VERSION_KEY, 2u64.to_be_bytes(), WriteFlags::UPSERT).unwrap();
+    if version < 3 {
+        txn.del(&meta, FINALIZED_INDEX_FROM_KEY, None).unwrap();
+    }
+    txn.put(&meta, SCHEMA_VERSION_KEY, version.to_be_bytes(), WriteFlags::UPSERT).unwrap();
     txn.commit().unwrap();
+}
+
+/// Version 4 adds `state_parts`. The state rows of version 3, each with the state in the value, stay as
+/// they are, and a reader refuses the env until a writer opened it.
+#[test]
+fn a_v3_env_keeps_its_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = env::open_writer(dir.path(), opts()).unwrap();
+    let blocks = canonical();
+    import(&writer, &blocks, stamp(4, at(&blocks, 40), at(&blocks, 30))).unwrap();
+    let states = [(1, [0xa1; 32], vec![1u8; 13]), (2, [0xb2; 32], vec![7; 9000])];
+    for (epoch, root, value) in &states {
+        let key = epoch_state_key(*epoch, root);
+        txn::seed_unstamped(&writer, STATES, &[(&key, value)]).unwrap();
+    }
+    let before = index(&writer);
+    downgrade(writer, 3, &[STATE_PARTS]);
+
+    let err = env::open_reader(dir.path()).unwrap_err();
+    assert!(matches!(err, Error::NeedsUpgrade { found: 3 }), "{err:?}");
+    let mut created = Vec::new();
+    let writer = env::open_writer_with(dir.path(), opts(), |_, new: &[&'static str]| {
+        created = new.to_vec();
+        Ok::<_, Error>(())
+    })
+    .unwrap();
+    assert_eq!(created, [STATE_PARTS]);
+    assert_eq!(index(&writer), before);
+    drop(writer);
+
+    let reader = env::open_reader(dir.path()).unwrap();
+    let txn = env::begin_reader_txn(&reader).unwrap();
+    for (epoch, root, value) in &states {
+        let stored = states::read(&txn, *epoch, root).unwrap().unwrap();
+        assert_eq!(stored, [value.as_slice()], "epoch {epoch}");
+    }
 }
 
 /// A version-2 env holding [`canonical`], head 40, finalized 30.
@@ -214,7 +255,7 @@ fn v2_env(path: &std::path::Path) -> Vec<Block> {
     let writer = env::open_writer(path, opts()).unwrap();
     let blocks = canonical();
     import(&writer, &blocks, stamp(4, at(&blocks, 40), at(&blocks, 30))).unwrap();
-    downgrade_to_v2(writer);
+    downgrade(writer, 2, &[FINALIZED_SLOTS, STATE_PARTS]);
     blocks
 }
 
@@ -227,7 +268,7 @@ fn batch(writer: &WriterEnv, floor: u64, slots: u64) -> Option<u64> {
     Some(from)
 }
 
-/// Upgrading a version-2 env creates the empty table and writes version 3, nothing else; a
+/// Upgrading a version-2 env creates the empty table and writes this version, nothing else; a
 /// reader waits for that. Backfill then indexes it down from the finalized block, at most
 /// `slots` slots per batch, each batch its own commit with the stamp carried unchanged, and
 /// stops at the bottom of the stored chain (from 0).
@@ -244,8 +285,8 @@ fn backfill_on_reopen_of_a_v2_env() {
         Ok::<_, Error>(())
     })
     .unwrap();
-    assert_eq!(SCHEMA_VERSION, 3);
-    assert_eq!(created, [FINALIZED_SLOTS]);
+    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(created, [FINALIZED_SLOTS, STATE_PARTS]);
     assert_eq!(index(&writer), (BTreeMap::new(), None), "nothing indexed yet");
     let stamped = stored_stamp(&writer).unwrap();
     assert_eq!(stamped, stamp(4, at(&blocks, 40), at(&blocks, 30)));
@@ -260,7 +301,7 @@ fn backfill_on_reopen_of_a_v2_env() {
     assert_eq!(froms, [23, 15, 7, 0]);
     assert_eq!(index(&writer), (want(&blocks, 0, 30), Some(0)));
     drop(writer);
-    env::open_reader(dir.path()).expect("a v3 env opens");
+    env::open_reader(dir.path()).expect("an upgraded env opens");
 }
 
 /// A crash between batches loses nothing committed and writes nothing uncommitted: the next

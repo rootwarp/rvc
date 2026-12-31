@@ -102,6 +102,71 @@ impl Write for RawSnappy {
     }
 }
 
+/// A [`Write`] that cuts what it gets into pieces of `part` bytes, and gives the raw snappy of each piece.
+pub(crate) struct Pieces {
+    part: usize,
+    /// The input after the piece that is written now.
+    left: usize,
+    now: RawSnappy,
+    done: Vec<Vec<u8>>,
+}
+
+impl Pieces {
+    /// For an input of `len` bytes.
+    ///
+    /// # Errors
+    ///
+    /// `part` is 0, or is over the 32 bits of the format.
+    pub(crate) fn new(len: usize, part: usize) -> io::Result<Self> {
+        if part == 0 {
+            return Err(io::Error::other("a piece of no bytes"));
+        }
+        let first = len.min(part);
+        Ok(Self {
+            part,
+            left: len - first,
+            now: RawSnappy::new(first)?,
+            done: Vec::new(),
+        })
+    }
+
+    /// The value of each piece, in order. An empty input has one piece.
+    ///
+    /// # Errors
+    ///
+    /// The input was shorter than its length.
+    pub(crate) fn finish(mut self) -> io::Result<Vec<Vec<u8>>> {
+        if self.left > 0 {
+            let why = format!("{} bytes of the input are missing", self.left);
+            return Err(io::Error::other(why));
+        }
+        self.done.push(self.now.finish()?);
+        Ok(self.done)
+    }
+}
+
+impl Write for Pieces {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.now.left == 0 && self.left > 0 {
+            let next = self.left.min(self.part);
+            self.left -= next;
+            let full = std::mem::replace(&mut self.now, RawSnappy::new(next)?);
+            self.done.push(full.finish()?);
+        }
+        // An input that is too long goes to the last piece, which refuses it.
+        let most = if self.left > 0 {
+            self.now.left
+        } else {
+            bytes.len()
+        };
+        self.now.write(&bytes[..bytes.len().min(most)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -149,6 +214,37 @@ mod tests {
                 assert!(back == input, "{len} bytes in pieces of {piece}");
             }
         }
+    }
+
+    /// Each piece but the last has `part` bytes, and its value is the one of the encoder of that piece.
+    #[test]
+    fn the_pieces_are_the_input_cut_at_each_part() {
+        let part = BLOCK + 5;
+        for len in [0, 1, part - 1, part, part + 1, 3 * part, 3 * part + 77] {
+            let input = input(len);
+            for step in [977, BLOCK, len.max(1)] {
+                let mut out = Pieces::new(len, part).unwrap();
+                for bytes in input.chunks(step) {
+                    out.write_all(bytes).unwrap();
+                }
+                let want: Vec<_> = if len == 0 {
+                    vec![vec![0]]
+                } else {
+                    let encode = |piece| Encoder::new().compress_vec(piece).unwrap();
+                    input.chunks(part).map(encode).collect()
+                };
+                assert!(
+                    out.finish().unwrap() == want,
+                    "{len} bytes in steps of {step}"
+                );
+            }
+        }
+        for given in [part, part + 1, 2 * part + 1] {
+            let mut out = Pieces::new(2 * part, part).unwrap();
+            let wrote = out.write_all(&input(given));
+            assert!(wrote.is_err() || out.finish().is_err(), "{given} bytes");
+        }
+        assert!(Pieces::new(1, 0).is_err());
     }
 
     /// The header comes first, so an input of another length than that is an error.

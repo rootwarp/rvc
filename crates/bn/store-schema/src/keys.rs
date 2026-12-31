@@ -45,6 +45,27 @@ pub fn decode_epoch_state_key(key: &[u8]) -> Option<(u64, Root)> {
     Some((u64::from_be_bytes(epoch.try_into().ok()?), root.try_into().ok()?))
 }
 
+/// Length of a [`state_part_key`].
+pub const STATE_PART_KEY_LEN: usize = EPOCH_STATE_KEY_LEN + 4;
+
+/// `epoch (u64 BE) ‖ state_root ‖ part (u32 BE)`: the key of `state_parts`, so the parts of a state are
+/// in order after its [`epoch_state_key`].
+#[must_use]
+pub fn state_part_key(epoch: u64, state_root: &Root, part: u32) -> [u8; STATE_PART_KEY_LEN] {
+    let mut key = [0u8; STATE_PART_KEY_LEN];
+    key[..EPOCH_STATE_KEY_LEN].copy_from_slice(&epoch_state_key(epoch, state_root));
+    key[EPOCH_STATE_KEY_LEN..].copy_from_slice(&part.to_be_bytes());
+    key
+}
+
+/// `(epoch, state_root, part)` of a [`state_part_key`]; `None` for any other length.
+#[must_use]
+pub fn decode_state_part_key(key: &[u8]) -> Option<(u64, Root, u32)> {
+    let (state, part) = key.split_at_checked(EPOCH_STATE_KEY_LEN)?;
+    let (epoch, root) = decode_epoch_state_key(state)?;
+    Some((epoch, root, u32::from_be_bytes(part.try_into().ok()?)))
+}
+
 /// Length of an [`epoch_key`].
 pub const EPOCH_KEY_LEN: usize = 8;
 
@@ -145,6 +166,20 @@ mod tests {
         assert_eq!(decode_epoch_state_key(&key), Some((0x0102_0304_0506_0708, root)));
         assert_eq!(decode_epoch_state_key(&key[..39]), None);
         assert_eq!(decode_epoch_state_key(&[0; 41]), None);
+    }
+
+    #[test]
+    fn a_state_part_key_is_the_key_of_its_state_then_the_part() {
+        let root: Root = std::array::from_fn(|i| i as u8);
+        let key = state_part_key(9, &root, 0x0102_0304);
+        assert_eq!(key.len(), 44);
+        assert_eq!(key[..40], epoch_state_key(9, &root));
+        assert_eq!(key[40..], [1, 2, 3, 4]);
+        assert_eq!(decode_state_part_key(&key), Some((9, root, 0x0102_0304)));
+        for len in [0, 39, 40, 43] {
+            assert_eq!(decode_state_part_key(&key[..len]), None);
+        }
+        assert_eq!(decode_state_part_key(&[0; 45]), None);
     }
 
     #[test]

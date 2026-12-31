@@ -14,16 +14,13 @@ use crate::persist::state_snapshot;
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::Slot;
 use consensus_types::EthSpec;
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use store_schema::env::WriterEnv;
-use store_schema::keys::epoch_state_key;
-use store_schema::tables::STATES;
-use store_schema::{blocks, stamp};
+use store_schema::{blocks, stamp, states};
 use tokio::sync::watch;
 
 /// `state_root` of a signed beacon block, in its SSZ.
@@ -212,9 +209,6 @@ fn load_finalized<E: EthSpec>(
     let Some(stamp) = stamp::read(&txn)? else {
         return Ok(None);
     };
-    let table = txn
-        .open_table(Some(STATES))
-        .map_err(|err| LoadFail::Store(store_schema::Error::from(err)))?;
     let mut found = None;
     blocks::walk::<_, LoadFail>(&txn, stamp.finalized_root, 0, |slot, root, ssz| {
         if found.is_some() {
@@ -224,13 +218,9 @@ fn load_finalized<E: EthSpec>(
             return Ok(ControlFlow::Continue(()));
         };
         let epoch = slot / E::slots_per_epoch().max(1);
-        let key = epoch_state_key(epoch, &state_root);
-        // Borrowed from the map: a copy of the row would be on the heap next to its SSZ.
-        if let Some(value) = txn
-            .get::<Cow<'_, [u8]>>(&table, &key)
-            .map_err(|err| LoadFail::Store(store_schema::Error::from(err)))?
-        {
-            let balances = state_snapshot::effective_balances::<E>(&value)
+        // Borrowed from the map: a copy of the values would be on the heap next to their SSZ.
+        if let Some(pieces) = states::read(&txn, epoch, &state_root)? {
+            let balances = state_snapshot::effective_balances_in::<E>(&pieces)
                 .map_err(|err| LoadFail::Other(err.to_string()))?;
             found = Some(balances);
             return Ok(ControlFlow::Break(()));

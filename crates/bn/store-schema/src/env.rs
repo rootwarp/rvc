@@ -87,6 +87,9 @@ impl RoTxn<'_> {
 /// 12 s slots without finality, nearer 2.7 after MDBX free-page overhead, less with more blobs.
 /// Past that, writes fail with `MDBX_MAP_FULL`; raise [`WriterOptions::max_size`] for longer
 /// non-finality.
+///
+/// The run that this geometry, 16 columns in a transaction and 16 MiB of a state in a part pass the
+/// 50 ms gate of the import transaction with (#1568, #1602): not recorded yet.
 pub const DEFAULT_MAX_SIZE: usize = 256 << 30;
 const GROWTH_STEP: usize = 256 << 20;
 
@@ -571,6 +574,26 @@ mod tests {
 
     fn pace() -> WriterLockPace {
         WriterLockPace { attempts: WRITER_LOCK_ATTEMPTS, interval: Duration::ZERO }
+    }
+
+    /// The parts of a state must be on the disk before the row that makes them valid (#1602).
+    /// `tests/env.rs` checks the flags that MDBX has.
+    #[test]
+    fn durable_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = Vec::new();
+        let opts = WriterOptions { max_size: MIN_MAX_SIZE };
+        open_rw_with(dir.path(), opts, pace(), |path, options| {
+            let Mode::ReadWrite(write) = &options.mode else { panic!("a writer") };
+            opened.push(write.sync_mode);
+            Env::open_with_options(path, options)
+        })
+        .unwrap();
+        assert_eq!(opened.len(), 1);
+        for mode in opened {
+            assert!(!matches!(mode, SyncMode::SafeNoSync | SyncMode::UtterlyNoSync));
+            assert!(matches!(mode, SyncMode::Durable));
+        }
     }
 
     /// A deleted row goes to the free pages, and the file keeps its size.

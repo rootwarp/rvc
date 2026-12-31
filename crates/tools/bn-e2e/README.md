@@ -21,6 +21,7 @@ RAYON_NUM_THREADS=2 cargo bench --locked -p bn-e2e --bench storage-gate -- \
 - `report.json` and `samples.txt` come after each 32 blocks. `complete` is `true` only at the end.
 - `whole_import`: the whole block import, from the queue of the core to the answer. A block that got no verdict goes again. Only its last import is a sample, and `whole_import_samples_taken_out` counts the other ones.
 - `import_write_transaction`: only the MDBX write transaction of the import, from the call to the return of the commit. The wait for the write lock is in it. The fsync of `import.log` is not. The run fails if a block does not have exactly one sample of each of the two.
+- `state_part_commit`: one write transaction of a part of a state snapshot. The first import of an epoch commits the 16 MiB parts of the state before its own transaction (#1602). They are in `whole_import`, and not in `import_write_transaction`.
 - `column_chunk_commit`: one write transaction of at most 16 columns. The chunk of the anchor is in it.
 - `last_block`: no block is on it. So if it has no envelope, or if `until_slot` is after it, nothing proves that the slice has all.
 - `a_commit_flushes_the_drive`: `false` on macOS, because the libmdbx of this tree calls `F_FULLFSYNC` in no commit of `SyncMode::Durable`. So each commit is faster than on Linux.

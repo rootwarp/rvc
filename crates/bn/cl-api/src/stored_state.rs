@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -648,22 +648,27 @@ async fn a_validator_stream_that_ends_after_hello_is_503() {
     let _ = served.done.await;
 }
 
-/// The open deadline is 2 s. A Hoodi list runs longer than that. The clock jumps past 2 s
-/// once the snapshot is open, which is what streaming 1,664,885 rows does, and the list
-/// still arrives. `HoodiRows` does not apply this deadline.
+/// The open deadline is 2 s. A Hoodi list runs longer than that. The clock goes past 2 s once the
+/// 200 is there, so the snapshot is open, and the list still arrives. The test does not depend on how
+/// often the store looks at the clock. `HoodiRows` does not apply this deadline.
 #[tokio::test]
 async fn a_store_list_outlives_the_open_deadline() {
+    // More rows than the client's 2 MiB window takes, so the store makes the others after the jump.
+    const ROWS: usize = 8_000;
     let dir = tempfile::tempdir().expect("dir");
-    let chain = Chain::open_with(dir.path(), false, 64);
+    let chain = Chain::open_with(dir.path(), false, ROWS);
     let link = minimal_link();
-    let server = StoreServer::new(link.clone(), Arc::new(chain.reader())).with_clock(jump_clock());
+    let (clock, late) = late_clock();
+    let server = StoreServer::new(link.clone(), Arc::new(chain.reader())).with_clock(clock);
     let served = listen(server.routes(), link, Some(chain.head_slot)).await;
-    let app = &served.app;
 
-    let (status, body) = get(app, "/eth/v1/beacon/states/8/validators").await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let rows = testing::json(&body);
-    assert_eq!(rows["data"].as_array().map(Vec::len), Some(64));
+    let list = Request::get("/eth/v1/beacon/states/8/validators").body(Body::empty());
+    let response = served.app.clone().oneshot(list.unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    late.store(true, Ordering::SeqCst);
+    let body = response.into_body().collect().await.expect("a whole list");
+    let rows = testing::json(&body.to_bytes());
+    assert_eq!(rows["data"].as_array().map(Vec::len), Some(ROWS));
 
     drop(served.stop);
     let _ = served.done.await;
@@ -748,20 +753,14 @@ async fn a_stalled_chunk_reader_does_not_finish_json() {
     let _ = served.done.await;
 }
 
-/// `t0` for the deadline arm, the read's two checks and the three of the decode (before the
-/// inflate, after the decode, after the hash). Every later sample is 3 s on, past
+/// A clock that stands, and that is 3 s on once the flag is set: past
 /// [`cl_store::server::DEFAULT_TIMEOUT`] and inside the stream bound.
-fn jump_clock() -> cl_store::reader::Clock {
-    let t0 = Instant::now();
-    let calls = Arc::new(AtomicU64::new(0));
-    Arc::new(move || {
-        let n = calls.fetch_add(1, Ordering::SeqCst);
-        if n < 6 {
-            t0
-        } else {
-            t0 + Duration::from_secs(3)
-        }
-    })
+fn late_clock() -> (cl_store::reader::Clock, Arc<AtomicBool>) {
+    let (t0, late) = (Instant::now(), Arc::new(AtomicBool::new(false)));
+    let is_late = Arc::clone(&late);
+    let clock =
+        move || t0 + Duration::from_secs(if is_late.load(Ordering::SeqCst) { 3 } else { 0 });
+    (Arc::new(clock), late)
 }
 
 /// Hoodi-scale rows from a scripted store. `ru_maxrss` is sampled before oneshot and does not

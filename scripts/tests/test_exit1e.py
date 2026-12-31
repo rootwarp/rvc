@@ -29,6 +29,7 @@ KINDS = ("blocks", "states", "fc_snapshots", "columns", "envelopes", "pending")
 TABLES = (
     "blocks",
     "states",
+    "state_parts",
     "fc_snapshot",
     "envelopes",
     "columns",

@@ -2,7 +2,8 @@
 //!
 //! The layout is little-endian and fixed. The 80-byte header is `schema_version`, `epoch`,
 //! `anchor_root`, `body_sha256`. The hash covers the body only, so a writer can retag the epoch
-//! after encoding. [`SCHEMA_VERSION`] is the store schema version the bytes belong to.
+//! after encoding. [`SCHEMA_VERSION`] is the store schema that gave the bytes this layout. A later
+//! store schema that does not change the layout keeps it.
 //!
 //! The body has no block states and no block bodies. Those live in the `states` and `blocks`
 //! tables. Votes are a dense length-prefixed array over the registry: each latest message is a
@@ -32,7 +33,8 @@ use crate::store::{
 };
 use crate::{ForkChoiceNode, LatestMessage, Store};
 
-/// The store schema these bytes belong to. [`read_header`] refuses any other value.
+/// The store schema that gave the bytes this layout. Store schema 4 did not change it.
+/// [`read_header`] refuses any other value.
 pub const SCHEMA_VERSION: u64 = 3;
 
 /// Bytes of the header: two `u64`s and two 32-byte roots.

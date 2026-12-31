@@ -8,10 +8,12 @@
 //! 65,536 durations. `chain_block_import_samples_dropped_total` counts the durations that
 //! left the log.
 //!
-//! Two more logs keep the newest 4,096 raw durations of a write transaction, from the call to the
-//! return of the commit: `chain_block_import_write_nanoseconds{n}` of an import, and
-//! `chain_column_chunk_commit_nanoseconds{n}` of a chunk of columns.
+//! Three more logs keep the newest 4,096 raw durations of a write transaction, from the call to the
+//! return of the commit: `chain_block_import_write_nanoseconds{n}` of an import,
+//! `chain_state_part_commit_nanoseconds{n}` of one part of a state snapshot, which an import commits
+//! before that, and `chain_column_chunk_commit_nanoseconds{n}` of a chunk of columns.
 
+use crate::import::store::WriteTimes;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::counter::{ConstCounter, Counter};
@@ -29,7 +31,8 @@ use std::time::Duration;
 /// nine days. Older samples leave first.
 const MAX_IMPORT_SAMPLES: usize = 65_536;
 
-/// How many durations of the import transaction, and of the column chunks, their logs keep.
+/// How many durations of the import transaction, of the state parts, and of the column chunks, their
+/// logs keep.
 const MAX_WRITE_SAMPLES: usize = 4_096;
 
 /// Buckets of the import histogram for each factor of 2.
@@ -59,6 +62,8 @@ pub struct GossipMetrics {
     samples: Arc<Mutex<ImportSampleLog>>,
     /// Raw durations of the import write transaction.
     writes: Arc<Mutex<ImportSampleLog>>,
+    /// Raw durations of the commits of state parts.
+    state_parts: Arc<Mutex<ImportSampleLog>>,
     /// Raw durations of the commits of column chunks.
     chunks: Arc<Mutex<ImportSampleLog>>,
 }
@@ -82,6 +87,7 @@ impl Default for GossipMetrics {
             import: Histogram::new(import_buckets()),
             samples: Arc::new(Mutex::new(ImportSampleLog::default())),
             writes: Arc::default(),
+            state_parts: Arc::default(),
             chunks: Arc::default(),
         }
     }
@@ -116,6 +122,7 @@ impl GossipMetrics {
         registry.register_collector(Box::new(ImportDurations {
             samples: Arc::clone(&self.samples),
             writes: Arc::clone(&self.writes),
+            state_parts: Arc::clone(&self.state_parts),
             chunks: Arc::clone(&self.chunks),
         }));
     }
@@ -141,9 +148,12 @@ impl GossipMetrics {
         Self::record(&self.samples, MAX_IMPORT_SAMPLES, elapsed);
     }
 
-    /// The write transaction of one import took `elapsed`, from the call to the return of the commit.
-    pub(crate) fn import_written(&self, elapsed: Duration) {
-        Self::record(&self.writes, MAX_WRITE_SAMPLES, elapsed);
+    /// The write transactions of one import took `times`.
+    pub(crate) fn import_written(&self, times: &WriteTimes) {
+        Self::record(&self.writes, MAX_WRITE_SAMPLES, times.import);
+        for part in &times.state_parts {
+            Self::record(&self.state_parts, MAX_WRITE_SAMPLES, *part);
+        }
     }
 
     /// The commit of one chunk of columns took `elapsed`.
@@ -182,6 +192,7 @@ impl GossipMetrics {
 struct ImportDurations {
     samples: Arc<Mutex<ImportSampleLog>>,
     writes: Arc<Mutex<ImportSampleLog>>,
+    state_parts: Arc<Mutex<ImportSampleLog>>,
     chunks: Arc<Mutex<ImportSampleLog>>,
 }
 
@@ -218,6 +229,11 @@ impl Collector for ImportDurations {
                 "chain_block_import_write_nanoseconds",
                 "Duration of the write transaction of one block import, the wait for its lock included",
                 &self.writes,
+            ),
+            (
+                "chain_state_part_commit_nanoseconds",
+                "Duration of the write transaction of one part of a state snapshot, the wait for its lock included",
+                &self.state_parts,
             ),
             (
                 "chain_column_chunk_commit_nanoseconds",
@@ -403,13 +419,16 @@ mod tests {
         }
     }
 
-    /// The whole import, its write transaction and a column chunk are three logs. A full log keeps
+    /// The whole import, its write transaction, a state part and a column chunk are four logs. A full log keeps
     /// the index of each sample, so a reader sees the gap.
     #[test]
     fn write_and_chunk_durations_have_their_own_logs() {
         let metrics = GossipMetrics::default();
         for i in 0..=MAX_WRITE_SAMPLES {
-            metrics.import_written(Duration::from_nanos(i as u64));
+            metrics.import_written(&WriteTimes {
+                import: Duration::from_nanos(i as u64),
+                state_parts: vec![Duration::from_millis(2); usize::from(i < 2)],
+            });
         }
         metrics.column_chunk_written(Duration::from_millis(3));
         let text = encode_metrics(&metrics);
@@ -420,6 +439,8 @@ mod tests {
         assert_eq!(writes, MAX_WRITE_SAMPLES);
         assert!(!text.contains("chain_block_import_write_nanoseconds{n=\"0\"}"));
         assert!(text.contains("chain_block_import_write_nanoseconds{n=\"4096\"} 4096\n"));
+        assert!(text.contains("chain_state_part_commit_nanoseconds{n=\"1\"} 2000000\n"));
+        assert!(!text.contains("chain_state_part_commit_nanoseconds{n=\"2\"}"));
         assert!(text.contains("chain_column_chunk_commit_nanoseconds{n=\"0\"} 3000000\n"));
     }
 

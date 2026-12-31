@@ -12,7 +12,8 @@
 //! | `meta`              | ASCII name                                      | per row, below              |
 //! | `blocks`            | [`keys::slot_root_key`]: `slot (u64 BE) ‖ block_root (32)` | SSZ `SignedBeaconBlock` ([`blocks::put`]) |
 //! | `block_index`       | `block_root (32)`                               | `slot (u64 BE)` ([`blocks::put`]) |
-//! | `states`            | [`keys::epoch_state_key`]: `epoch (u64 BE) ‖ state_root (32)` | snappy-compressed SSZ `BeaconState` |
+//! | `states`            | [`keys::epoch_state_key`]: `epoch (u64 BE) ‖ state_root (32)` | snappy-compressed SSZ `BeaconState`, or the record of its parts ([`states`]) |
+//! | `state_parts`       | [`keys::state_part_key`]: `epoch (u64 BE) ‖ state_root (32) ‖ part (u32 BE)` | one snappy-compressed piece of that SSZ |
 //! | `envelopes`         | [`keys::slot_root_key`] of its block            | SSZ `SignedExecutionPayloadEnvelope` ([`envelopes::put`]) |
 //! | `fc_snapshot`       | [`keys::epoch_key`]: `epoch (u64 BE)`           | header and body, one row per epoch boundary |
 //! | `finalized_slots`   | `slot (u64 BE)`                                 | the root of the stamp's finalized chain's block there ([`finalized`]) |
@@ -48,14 +49,14 @@
 //!   `MDBX_EXCLUSIVE`; a live holder is [`Error::WriterHeld`]), opens the env read-write with
 //!   `SyncMode::Durable` and `max_tables` = [`tables::MAX_TABLES`] set before any table is
 //!   created, checks the requested geometry, then in one write transaction checks the schema
-//!   version and the table names, creates every missing table (upgrading a version-1 or -2 env
+//!   version and the table names, creates every missing table (upgrading an env of version 1 to 3
 //!   in place) and writes the version row. It does not fill the finalized slot index of an
 //!   upgraded env ([`finalized`]). It owns the env's layout on disk:
 //!   the directory 0750 (a setgid bit kept), `mdbx.dat` 0640, `mdbx.lck` 0660, whatever the
 //!   umask, on every open; the deployment gives the directory its group ([`mod@env`]).
 //! - [`env::open_reader`]: `MDBX_RDONLY` with the same options; it never opens or creates the
 //!   writer guard, and refuses a version or a table name it does not know, as the writer does,
-//!   and a version-1 or -2 env the writer has not upgraded yet.
+//!   and an env of version 1 to 3 that the writer has not upgraded yet.
 
 pub mod backfill;
 pub mod blocks;
@@ -66,6 +67,7 @@ mod error;
 pub mod finalized;
 pub mod keys;
 pub mod stamp;
+pub mod states;
 pub mod tables;
 pub mod txn;
 pub mod version;

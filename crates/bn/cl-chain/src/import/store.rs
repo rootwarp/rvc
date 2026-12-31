@@ -21,6 +21,7 @@ use store_schema::backfill::{self, HashedBlock};
 use store_schema::blocks;
 use store_schema::env::WriterEnv;
 use store_schema::stamp::{self, Stamp};
+use store_schema::states;
 use store_schema::tables::BLOCKS;
 use store_schema::txn::{self, Update};
 
@@ -143,6 +144,8 @@ struct Disk {
     stamped: Option<Stamp>,
     /// The restart base, once this store wrote it or found it.
     base: Option<[u8; 32]>,
+    /// The SSZ in one part of a state snapshot.
+    state_part_len: usize,
     /// The next one, while its write runs.
     base_writer: Option<BaseWriter>,
     /// The time before which no write of a base starts, in Unix milliseconds.
@@ -166,6 +169,13 @@ impl Disk {
             }
         }
     }
+
+    /// Deletes the state parts of an import that failed. If that fails too, the next start does it.
+    fn drop_state_parts(&self) {
+        if let Err(error) = states::drop_orphans(&self.env) {
+            tracing::warn!(%error, "the state parts of a failed import stay until the next start");
+        }
+    }
 }
 
 impl fmt::Debug for ImportStore {
@@ -180,6 +190,8 @@ impl ImportStore {
     /// Keeps the blocks in `env`, decoded with `schedule`, and their records in `files`. The env
     /// is shared for its readers in this process, which cannot open it again.
     ///
+    /// It deletes the parts of a state snapshot whose import did not commit before the restart.
+    ///
     /// # Errors
     ///
     /// [`StoreError::NoStamp`] if the anchor is not stored in `env`.
@@ -189,6 +201,13 @@ impl ImportStore {
         schedule: ForkSchedule,
     ) -> Result<Self, StoreError> {
         stamp::read(&env.begin_ro_txn()?)?.ok_or(StoreError::NoStamp)?;
+        let parts = states::drop_orphans(&env)?;
+        if parts > 0 {
+            tracing::info!(
+                parts,
+                "deleted the state parts of an import that did not commit"
+            );
+        }
         Ok(Self {
             disk: Some(Disk {
                 env,
@@ -197,6 +216,7 @@ impl ImportStore {
                 pruned_through: 0,
                 stamped: None,
                 base: None,
+                state_part_len: state_snapshot::PART_LEN,
                 base_writer: None,
                 base_not_before: 0,
                 #[cfg(feature = "test-hooks")]
@@ -204,6 +224,16 @@ impl ImportStore {
                 metrics: envelopes::EnvelopeMetrics::default(),
             }),
         })
+    }
+
+    /// The same store with state parts of at most `len` bytes of SSZ.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_state_part_len(mut self, len: usize) -> Self {
+        if let Some(disk) = &mut self.disk {
+            disk.state_part_len = len;
+        }
+        self
     }
 
     /// Finalized epoch of the last committed finality prune. `0` when this store has no disk.
@@ -374,7 +404,7 @@ impl ImportStore {
         block: &SignedBeaconBlock<E>,
         block_root: Root,
         deposits: &[(SignatureSet, bool)],
-    ) -> Result<Duration, StoreError> {
+    ) -> Result<WriteTimes, StoreError> {
         self.write_block_with(block, block_root, deposits, None)
     }
 
@@ -383,7 +413,9 @@ impl ImportStore {
     /// `deposits` are the deposit verdicts that the transition of the block can have read. A restart
     /// replays the block with them ([`deposit_verdicts`]).
     ///
-    /// The verdicts, the snapshot and the block share one transaction. A budget IGNORE skips the
+    /// The verdicts, the snapshot and the block share one transaction. The hash and the compression of
+    /// the state come before it, and so do the commits of the parts of a large state. Only the row in the
+    /// shared transaction makes the parts a snapshot ([`state_snapshot`]). A budget IGNORE skips the
     /// snapshot and still commits the block, which is charged and never refused. Dropping the
     /// transaction, or the test hook stopping it, leaves neither. The stamp stays `Update::Carry`.
     ///
@@ -393,18 +425,39 @@ impl ImportStore {
     /// snapshot at or before the block named by `snap.checkpoint_epoch`, which is earlier than the
     /// checkpoint epoch when that epoch is empty.
     ///
-    /// Returns the time of the transaction, from the call to the return of the commit. The import
-    /// record is not in it.
+    /// Returns the time of the transaction, from its begin to the return of the commit, and the ones of
+    /// the parts. The import record is in neither.
     pub(crate) fn write_block_with<E: EthSpec>(
         &mut self,
         block: &SignedBeaconBlock<E>,
         block_root: Root,
         deposits: &[(SignatureSet, bool)],
         mut snap: Option<EpochSnap<'_, E>>,
-    ) -> Result<Duration, StoreError> {
+    ) -> Result<WriteTimes, StoreError> {
+        let mut times = WriteTimes::default();
         let Some(disk) = &mut self.disk else {
-            return Ok(Duration::ZERO);
+            return Ok(times);
         };
+        // The hashes and the compression need no write lock, and they take most of the time.
+        let fc = snap.as_ref().and_then(|snap| snap.fc);
+        let fc = fc.map(|fc| fc_snapshot::check(fc.epoch, fc.bytes));
+        let fc = fc.transpose()?;
+        let mut prepared = None;
+        if let Some(snap) = snap.as_mut() {
+            let (parent, slot) = (snap.parent_slot, block.message.slot);
+            if let Some(epoch) = state_snapshot::opens_epoch(parent, slot, snap.slots_per_epoch) {
+                let ready = state_snapshot::prepare(
+                    &disk.env,
+                    epoch,
+                    snap.state,
+                    snap.branch,
+                    snap.budget,
+                    disk.state_part_len,
+                    |took| times.state_parts.push(took),
+                );
+                prepared = Some(ready.inspect_err(|_| disk.drop_state_parts())?);
+            }
+        }
         let start = Instant::now();
         let wrote = (|| -> Result<Wrote, StoreError> {
             // Each row of the import goes into this one transaction.
@@ -425,14 +478,9 @@ impl ImportStore {
             let mut prune_at = None;
             if let Some(snap) = snap.as_mut() {
                 let mut stored_snapshot = false;
-                if let Some(epoch) = state_snapshot::opens_epoch(
-                    snap.parent_slot,
-                    block.message.slot,
-                    snap.slots_per_epoch,
-                ) {
-                    // Stored and Ignored both keep the block. Only an encode or env error aborts.
-                    let outcome =
-                        state_snapshot::write(&txn, epoch, snap.state, snap.branch, snap.budget)?;
+                if let Some(prepared) = prepared {
+                    // Stored and Ignored both keep the block. Only an env error aborts.
+                    let outcome = prepared.put(&txn, snap.branch, snap.budget)?;
                     stored_snapshot = matches!(outcome, state_snapshot::Outcome::Stored { .. });
                 }
                 let finality_moved = snap.finalized_epoch > disk.pruned_through;
@@ -462,23 +510,13 @@ impl ImportStore {
                     envelopes::prune::<E>(&txn, schedule, budget, retain, finality_moved)?;
                 }
             }
-            // Copied out of `snap`: the bytes and the budget outlive this borrow.
-            let fc = snap
-                .as_ref()
-                .map(|snap| (snap.fc, snap.branch, snap.budget, snap.finalized_epoch));
-            if let Some((incoming, branch, budget, finalized_epoch)) = fc {
-                if let Some(incoming) = incoming {
-                    // Stored and Ignored both keep the block. A bad header aborts the import.
-                    let _outcome = fc_snapshot::write(
-                        &txn,
-                        incoming.epoch,
-                        incoming.bytes,
-                        branch,
-                        budget,
-                        finalized_epoch,
-                    )?;
+            if let Some(snap) = &snap {
+                let (budget, finalized) = (snap.budget, snap.finalized_epoch);
+                if let Some(fc) = fc {
+                    // Stored and Ignored both keep the block.
+                    let _outcome = fc_snapshot::put(&txn, fc, snap.branch, budget, finalized)?;
                 }
-                fc_snapshot::prune(&txn, budget, finalized_epoch)?;
+                fc_snapshot::prune(&txn, budget, finalized)?;
             }
             #[cfg(feature = "test-hooks")]
             if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
@@ -497,10 +535,13 @@ impl ImportStore {
                 if let Some(snap) = snap.as_ref() {
                     disk.reload(snap.budget);
                 }
+                if !times.state_parts.is_empty() {
+                    disk.drop_state_parts();
+                }
                 return Err(error);
             }
         };
-        let took = start.elapsed();
+        times.import = start.elapsed();
         if let Some(epoch) = wrote.prune_at {
             disk.pruned_through = epoch;
         }
@@ -512,7 +553,7 @@ impl ImportStore {
             payload_status: PayloadStatus::Pending,
             el_status: ElStatus::NotVerified,
         })?;
-        Ok(took)
+        Ok(times)
     }
 
     /// Stores the envelope `ssz`, whose payload the EL permits, in a transaction of its own. It is
@@ -653,6 +694,15 @@ impl ImportStore {
             None => Ok(()),
         }
     }
+}
+
+/// How long the write transactions of one import took, each from its begin to the return of its commit.
+#[derive(Debug, Default)]
+pub(crate) struct WriteTimes {
+    /// The one that has the block.
+    pub import: Duration,
+    /// The ones before it that each stored a part of the state.
+    pub state_parts: Vec<Duration>,
 }
 
 /// What one committed import wrote.

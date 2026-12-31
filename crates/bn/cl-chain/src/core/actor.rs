@@ -4701,7 +4701,7 @@ impl<E: Preset> ChainCore<E> {
         let Some(budget) = budget else {
             return imports
                 .write_block(block, block_root, &deposits)
-                .map(|took| self.gossip_metrics.import_written(took))
+                .map(|times| self.gossip_metrics.import_written(&times))
                 .map_err(|e| e.to_string());
         };
         let branch = if canonical {
@@ -4751,7 +4751,7 @@ impl<E: Preset> ChainCore<E> {
                     leaves,
                 }),
             )
-            .map(|took| self.gossip_metrics.import_written(took))
+            .map(|times| self.gossip_metrics.import_written(&times))
             .map_err(|e| e.to_string())
     }
 

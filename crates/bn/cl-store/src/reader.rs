@@ -31,7 +31,7 @@
 //! `GetBlocksByHead` stream does.
 
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     cell::Cell,
     ops::ControlFlow,
     path::Path,
@@ -45,7 +45,7 @@ use std::{
 use store_schema::{
     blocks::{self, Stored},
     env::{self, Env, RoTxn},
-    envelopes, finalized, keys, stamp, tables,
+    envelopes, finalized, keys, stamp, states, tables,
 };
 pub use store_schema::{keys::Root, stamp::Stamp};
 
@@ -409,16 +409,15 @@ impl Snapshot<'_> {
         Ok(found)
     }
 
-    /// The snappy bytes of the `states` row `(epoch, root)`, or none when it is absent.
+    /// The snappy values of the state `(epoch, root)` ([`states::read`]), or none when it is absent.
     pub(crate) fn state_bytes(
         &self,
         epoch: u64,
         root: &Root,
-    ) -> Result<Option<Vec<u8>>, ReadError> {
+    ) -> Result<Option<Vec<Vec<u8>>>, ReadError> {
         self.step()?;
-        let table = self.txn.open_table(Some(tables::STATES))?;
-        let key = keys::epoch_state_key(epoch, root);
-        Ok(self.txn.get(&table, &key)?)
+        let pieces = states::read(&self.txn, epoch, root)?;
+        Ok(pieces.map(|pieces| pieces.into_iter().map(Cow::into_owned).collect()))
     }
 
     /// The finalized slot index's block root at `slot`.

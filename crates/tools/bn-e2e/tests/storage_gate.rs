@@ -172,6 +172,8 @@ async fn a_replay_reports_each_write_of_the_slice() {
     assert!(0.0 < max(write) && max(write) < max(whole), "{report:#}");
     assert_eq!(report["last_block"]["slot"], LAST);
     assert_eq!(report["last_block"]["has_envelope"], false);
+    // A state of this network has one piece, so it goes into the transaction of its import.
+    assert_eq!(samples("state_part_commit"), 0);
     // The chunks of the anchor and of slot 10. Those of the column load are not in them.
     assert_eq!(samples("column_chunk_commit"), 2);
     assert!(samples("column_load_chunk_commit") > 0, "{report:#}");

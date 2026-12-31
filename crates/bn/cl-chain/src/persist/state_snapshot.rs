@@ -1,12 +1,25 @@
-//! One post-state per epoch in the MDBX `states` table, written in the import transaction.
+//! One post-state per epoch in the MDBX `states` table, which becomes valid in the import transaction.
 //!
-//! The caller owns the [`BeaconState`]. There is no queue. [`write()`] borrows it to flush
-//! milhouse, then owns one compressed `Vec` until the put. A lookup is one `states` get by
-//! [`epoch_state_key`], or a cursor over the table (big-endian epoch, so epoch order).
+//! The caller owns the [`BeaconState`]. There is no queue. An import takes two steps (#1602):
 //!
-//! Peak memory on a new snapshot: the live state and the compressed value, which grows as the SSZ goes
-//! through one block of 64 KiB (`raw_snappy`). The whole SSZ is never in memory. The value is written
-//! whole. The state is not cloned. An import whose key is already stored does not compress again.
+//! 1. [`prepare`], before the import transaction. It borrows the state to flush milhouse, hashes it, and
+//!    looks for its row. If there is none, it compresses the SSZ in pieces of [`PART_LEN`]. When there
+//!    are two or more, and the budget admits them, it commits each one in a transaction of its own.
+//! 2. [`Prepared::put`], in the import transaction. It charges the budget and puts one small row, the
+//!    record of the parts. A state of one piece has no parts: its value goes into the row.
+//!
+//! So the write lock is not held for the hash, the encode, the compression or a large put, and the block
+//! and its snapshot are still atomic: a part that no record counts is no snapshot
+//! ([`store_schema::states`]). A crash between the steps leaves such parts, and the next start deletes
+//! them. The import store deletes the ones of an import that failed.
+//!
+//! [`write()`] does the same in one transaction of the caller, with the whole value in the row. Rows
+//! of that form are also the ones of a store of schema 3, so each reader takes both.
+//!
+//! Peak memory on a new snapshot: the live state and the compressed pieces, which grow as the SSZ goes
+//! through one block of 64 KiB (`raw_snappy`), and then the dirty pages of one part. A piece is dropped
+//! after its commit. The whole SSZ is never in memory. The state is not cloned. An import whose key is
+//! already stored does not compress again.
 //!
 //! The stamp of that transaction stays `Update::Carry`. Finality is whatever the caller passes
 //! to [`prune`]. The import store runs [`prune`] in the same transaction when the fork-choice
@@ -19,21 +32,23 @@
 //! [`effective_balances()`] reads only the effective balances of a row. It builds no state, so it
 //! checks no root.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use libmdbx::{ObjectLength, WriteFlags};
+use libmdbx::WriteFlags;
 use ssz::{Decode, Encode};
-use store_schema::keys::{decode_epoch_state_key, epoch_state_key};
+use store_schema::env::WriterEnv;
+use store_schema::keys::epoch_state_key;
+use store_schema::states::{self, Record};
 use store_schema::tables::STATES;
-use store_schema::txn::RwTxn;
+use store_schema::txn::{self, RwTxn, Update};
 use tree_hash::TreeHash;
 
 use crate::persist::budget::{stored, Branch, Budget, Kind};
-use crate::persist::raw_snappy::RawSnappy;
+use crate::persist::raw_snappy::Pieces;
 use crate::persist::state_file::{validators_ssz, write_state};
 use consensus_types::gloas::BeaconState;
 use consensus_types::EthSpec;
@@ -50,6 +65,13 @@ pub const KEPT_EPOCHS: u64 = 3;
 /// Each kept leaf holds at most [`KEPT_EPOCHS`] charged snapshots. The bound stops many small
 /// forks from filling the 8 GiB states cap. Leaves with the newest tip stay first.
 pub const KEPT_LEAVES: usize = 16;
+
+/// The SSZ in one part of a stored state, but the last \[est\]. A Hoodi state has 14 or 15 parts, each about
+/// half of this once it is compressed.
+///
+/// A larger part holds the write lock for longer, and has more dirty pages. A smaller one adds a sync of
+/// the disk for each part.
+pub const PART_LEN: usize = 16 << 20;
 
 /// Why a snapshot was not stored. A budget refusal is not an error: it is [`Outcome::Ignored`].
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +124,9 @@ pub enum DecodeError {
     /// The decoded state could not be hashed.
     #[error("state: {0}")]
     State(String),
+    /// The parts are not the ones that the row counts.
+    #[error("a part of the state is missing or has another length")]
+    Parts,
     /// The state has another root than the one it was stored under.
     #[error("state root {}, stored as {}", hex::encode(.computed), hex::encode(.stored))]
     Root {
@@ -258,35 +283,145 @@ pub fn write<E: EthSpec>(
     budget: &Budget,
 ) -> Result<Outcome, Error> {
     let state_root = hashed(state)?;
-    let key = epoch_state_key(epoch, &state_root);
-    let table = txn.open_table(Some(STATES)).map_err(db)?;
-    if let Some(existing) = txn.get::<ObjectLength>(&table, &key).map_err(db)? {
-        let bytes = len_u64(*existing);
-        return Ok(Outcome::Stored {
-            state_root,
-            bytes,
-            charged: false,
-        });
-    }
-    let compressed = compress(state)?;
-    let bytes = len_u64(compressed.len());
-    let decision = budget.admit(txn, Kind::States, branch, bytes, 1)?;
-    if !decision.admitted() {
-        tracing::warn!(
-            epoch,
-            branch = branch.name(),
-            bytes,
-            "state snapshot ignored: disk budget"
-        );
-        return Ok(Outcome::Ignored { state_root });
-    }
-    txn.put(&table, key, &compressed, WriteFlags::UPSERT)
-        .map_err(db)?;
-    Ok(Outcome::Stored {
+    let (bytes, value) = match states::len(txn, epoch, &state_root)? {
+        Some(bytes) => (bytes, Value::Stored),
+        None => {
+            let value = compress(state)?;
+            (len_u64(value.len()), Value::Whole(value))
+        }
+    };
+    let prepared = Prepared {
+        epoch,
         state_root,
         bytes,
-        charged: branch != Branch::Finalized,
-    })
+        value,
+    };
+    prepared.put(txn, branch, budget)
+}
+
+/// A snapshot that needs only [`Prepared::put`], in the import transaction.
+#[derive(Debug)]
+#[must_use]
+pub struct Prepared {
+    epoch: u64,
+    state_root: [u8; 32],
+    /// Compressed length.
+    bytes: u64,
+    value: Value,
+}
+
+#[derive(Debug)]
+enum Value {
+    /// The row is there already.
+    Stored,
+    /// The state has one piece, which goes into the row.
+    Whole(Vec<u8>),
+    /// The parts are committed. The row counts them.
+    Parts(Record),
+    /// The budget refused it. Nothing was written.
+    Refused,
+}
+
+/// The first step of a snapshot of an import: all that needs no import transaction. `committed` gets the
+/// time of each transaction that stored a part of at most `part_len` bytes of SSZ.
+///
+/// No other write of a snapshot may run between this and [`Prepared::put`].
+///
+/// # Errors
+///
+/// Those of [`write()`]. Parts of the state can then be stored: [`states::drop_orphans`] deletes them.
+pub fn prepare<E: EthSpec>(
+    env: &WriterEnv,
+    epoch: u64,
+    state: &mut BeaconState<E>,
+    branch: Branch,
+    budget: &Budget,
+    part_len: usize,
+    mut committed: impl FnMut(Duration),
+) -> Result<Prepared, Error> {
+    let state_root = hashed(state)?;
+    let prepared = |bytes, value| Prepared {
+        epoch,
+        state_root,
+        bytes,
+        value,
+    };
+    if let Some(bytes) = states::len(&env.begin_ro_txn()?, epoch, &state_root)? {
+        return Ok(prepared(bytes, Value::Stored));
+    }
+    let mut pieces = compress_in(state, part_len)?;
+    let bytes = pieces.iter().map(|piece| len_u64(piece.len())).sum();
+    if pieces.len() < 2 {
+        let whole = pieces.pop().unwrap_or_default();
+        return Ok(prepared(bytes, Value::Whole(whole)));
+    }
+    // Only this import moves the counters, and it charges its block first. So the budget cannot admit in
+    // the import transaction what it refuses here.
+    let decision = budget.decide(&env.begin_ro_txn()?, Kind::States, branch, bytes, 1)?;
+    if !decision.admitted() {
+        return Ok(prepared(bytes, Value::Refused));
+    }
+    let mut parts = 0;
+    for piece in pieces {
+        let start = Instant::now();
+        let txn = txn::begin(env)?;
+        states::put_part(&txn, epoch, &state_root, parts, &piece)?;
+        txn::commit(txn, Update::Carry)?;
+        committed(start.elapsed());
+        parts += 1;
+    }
+    Ok(prepared(bytes, Value::Parts(Record { parts, bytes })))
+}
+
+impl Prepared {
+    /// Puts the row in `txn`, or refuses it at the budget as [`write()`] does.
+    ///
+    /// # Errors
+    ///
+    /// The env failed.
+    pub fn put(self, txn: &RwTxn<'_>, branch: Branch, budget: &Budget) -> Result<Outcome, Error> {
+        let Self {
+            epoch,
+            state_root,
+            bytes,
+            value,
+        } = self;
+        let admit = || budget.admit(txn, Kind::States, branch, bytes, 1);
+        let (row, admitted) = match value {
+            Value::Stored => {
+                return Ok(Outcome::Stored {
+                    state_root,
+                    bytes,
+                    charged: false,
+                })
+            }
+            Value::Refused => {
+                budget.refuse(Kind::States, branch);
+                (Vec::new(), false)
+            }
+            Value::Whole(whole) => (whole, admit()?.admitted()),
+            Value::Parts(record) => (record.encode().to_vec(), admit()?.admitted()),
+        };
+        if !admitted {
+            tracing::warn!(
+                epoch,
+                branch = branch.name(),
+                bytes,
+                "state snapshot ignored: disk budget"
+            );
+            // The parts, if the block of this import took the last of the budget.
+            states::delete(txn, epoch, &state_root)?;
+            return Ok(Outcome::Ignored { state_root });
+        }
+        let table = txn.open_table(Some(STATES)).map_err(db)?;
+        let key = epoch_state_key(epoch, &state_root);
+        txn.put(&table, key, row, WriteFlags::UPSERT).map_err(db)?;
+        Ok(Outcome::Stored {
+            state_root,
+            bytes,
+            charged: branch != Branch::Finalized,
+        })
+    }
 }
 
 /// The state of one `states` row: `value` is stored under `state_root`.
@@ -301,16 +436,17 @@ pub fn decode<E: EthSpec>(
     state_root: &[u8; 32],
     value: &[u8],
 ) -> Result<BeaconState<E>, DecodeError> {
-    decode_on(state_root, value, None)
+    decode_on(state_root, &[value], None)
 }
 
-/// [`decode()`] of a state that shares its equal subtrees with `base`.
+/// [`decode()`] of the values that [`states::read`] gives, for a state that shares its equal subtrees with
+/// `base`.
 pub(crate) fn decode_on<E: EthSpec>(
     state_root: &[u8; 32],
-    value: &[u8],
+    pieces: &[impl AsRef<[u8]>],
     base: Option<&BeaconState<E>>,
 ) -> Result<BeaconState<E>, DecodeError> {
-    decode_ssz_on(state_root, &inflate(value)?, base)
+    decode_ssz_on(state_root, &inflate(pieces)?, base)
 }
 
 /// The `effective_balance` of each validator in one `states` row, by validator index.
@@ -322,7 +458,14 @@ pub(crate) fn decode_on<E: EthSpec>(
 ///
 /// `value` is corrupt: see [`DecodeError`].
 pub fn effective_balances<E: EthSpec>(value: &[u8]) -> Result<Vec<u64>, DecodeError> {
-    effective_balances_ssz::<E>(&inflate(value)?)
+    effective_balances_in::<E>(&[value])
+}
+
+/// [`effective_balances()`] of the values that [`states::read`] gives.
+pub(crate) fn effective_balances_in<E: EthSpec>(
+    pieces: &[impl AsRef<[u8]>],
+) -> Result<Vec<u64>, DecodeError> {
+    effective_balances_ssz::<E>(&inflate(pieces)?)
 }
 
 /// [`effective_balances()`] of the SSZ of a state.
@@ -341,21 +484,30 @@ pub(crate) fn effective_balances_ssz<E: EthSpec>(ssz: &[u8]) -> Result<Vec<u64>,
     Ok(validators.iter().map(balance).collect())
 }
 
-/// The SSZ in one `states` row.
-fn inflate(value: &[u8]) -> Result<Vec<u8>, DecodeError> {
+/// The SSZ in the values of one state. It holds no copy of a value.
+fn inflate(pieces: &[impl AsRef<[u8]>]) -> Result<Vec<u8>, DecodeError> {
     let snappy = |err: snap::Error| DecodeError::Snappy(err.to_string());
-    let declared = snap::raw::decompress_len(value).map_err(snappy)?;
-    let limit = MAX_STATE_BYTES.min(value.len().saturating_mul(MAX_SNAPPY_RATIO));
-    if declared > limit {
-        return Err(DecodeError::TooLong { declared, limit });
+    let mut declared = 0;
+    for piece in pieces {
+        let piece = piece.as_ref();
+        let len = snap::raw::decompress_len(piece).map_err(snappy)?;
+        let limit = (MAX_STATE_BYTES - declared).min(piece.len().saturating_mul(MAX_SNAPPY_RATIO));
+        if len > limit {
+            let declared = len;
+            return Err(DecodeError::TooLong { declared, limit });
+        }
+        declared += len;
     }
     let mut ssz = Vec::new();
     ssz.try_reserve_exact(declared)
         .map_err(|_| DecodeError::Memory(declared))?;
     ssz.resize(declared, 0);
-    snap::raw::Decoder::new()
-        .decompress(value, &mut ssz)
-        .map_err(snappy)?;
+    let mut at = 0;
+    for piece in pieces {
+        at += snap::raw::Decoder::new()
+            .decompress(piece.as_ref(), &mut ssz[at..])
+            .map_err(snappy)?;
+    }
     Ok(ssz)
 }
 
@@ -386,36 +538,24 @@ pub(crate) fn decode_ssz_on<E: EthSpec>(
 /// A charged row is one above `finalized_epoch` that is not the trusted key. Finalized rows, the
 /// snapshot at or before the checkpoint block, and the trusted key stay stored and leave the
 /// counter. Each kept leaf also keeps its newest [`Retain::keep_newest`] snapshots above
-/// finality. Rows are not deleted while the cursor is open. Only the length of a value is read: a
-/// `Cow` would copy the row that this transaction wrote.
+/// finality. The parts of a row go with it. Rows are not deleted while a cursor is open. Only the length
+/// of a large value is read: a `Cow` would copy the one that this transaction wrote.
 ///
 /// # Errors
 ///
 /// A key is not an [`epoch_state_key`], or the env failed.
 pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain<'_>) -> Result<(), Error> {
-    let table = txn.open_table(Some(STATES)).map_err(db)?;
-    let rows = {
-        let mut found = Vec::new();
-        let mut cursor = txn.cursor(&table).map_err(db)?;
-        for row in cursor.iter::<Cow<'_, [u8]>, ObjectLength>() {
-            let (key, len) = row.map_err(db)?;
-            let (epoch, root) = decode_epoch_state_key(&key).ok_or_else(corrupt)?;
-            found.push(Row {
-                epoch,
-                root,
-                len: len_u64(*len),
-            });
-        }
-        found
-    };
+    let rows: Vec<Row> = states::rows(txn)?
+        .into_iter()
+        .map(|(epoch, root, len)| Row { epoch, root, len })
+        .collect();
     let keep = kept_keys(&rows, retain);
     let floor = checkpoint_floor(&rows, retain);
     for row in &rows {
         if keep_row(row, retain, &keep, floor) {
             continue;
         }
-        let key = epoch_state_key(row.epoch, &row.root);
-        if !txn.del(&table, key, None).map_err(db)? {
+        if !states::delete(txn, row.epoch, &row.root)? {
             return Err(corrupt());
         }
     }
@@ -446,8 +586,14 @@ fn hashed<E: EthSpec>(state: &mut BeaconState<E>) -> Result<[u8; 32], Error> {
 
 /// The raw snappy of the SSZ of `state`, which is never whole in memory.
 fn compress<E: EthSpec>(state: &BeaconState<E>) -> Result<Vec<u8>, Error> {
+    let pieces = compress_in(state, usize::MAX)?;
+    Ok(pieces.into_iter().next().unwrap_or_default())
+}
+
+/// The raw snappy of each piece of `part_len` bytes of the SSZ of `state`.
+fn compress_in<E: EthSpec>(state: &BeaconState<E>, part_len: usize) -> Result<Vec<Vec<u8>>, Error> {
     let snappy = |err: std::io::Error| Error::Snappy(err.to_string());
-    let mut out = RawSnappy::new(state.ssz_bytes_len()).map_err(snappy)?;
+    let mut out = Pieces::new(state.ssz_bytes_len(), part_len).map_err(snappy)?;
     write_state(state, &AtomicBool::new(false), &mut out).map_err(snappy)?;
     out.finish().map_err(snappy)
 }
@@ -574,9 +720,9 @@ mod tests {
     use state_transition::Preset;
     use store_schema::budget::stored;
     use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
-    use store_schema::keys::{decode_epoch_state_key, epoch_state_key};
+    use store_schema::keys::{decode_epoch_state_key, epoch_state_key, state_part_key};
     use store_schema::stamp::Stamp;
-    use store_schema::tables::STATES;
+    use store_schema::tables::{STATES, STATE_PARTS};
     use store_schema::txn::{self, Update};
     use store_schema::{blocks, env::WriterEnv};
     use tree_hash::TreeHash;
@@ -587,8 +733,8 @@ mod tests {
     use crate::persist::budget::{Branch, Budget, Caps, Kind, Usage};
     use crate::persist::durable::{BaseFiles, Checkpoint, FileSet};
     use crate::persist::verdict_frame::{
-        apply_block, bind_anchor_bid, chained, child, clock_at, clock_of, drive_and,
-        gloas_at_genesis, produce, restart, Drive, BALANCE, GENESIS_TIME, VALIDATORS,
+        apply_block, arm_at, bind_anchor_bid, chained, child, clock_at, clock_of, drive_and,
+        gloas_at_genesis, produce, restart, Drive, BALANCE, GENESIS_TIME, PART, VALIDATORS,
     };
     use crate::testing::{self, Spec};
     use crate::verify::pubkey_feed::test_state::state_with_builders;
@@ -1491,6 +1637,196 @@ mod tests {
         assert_eq!(Some(head_state(&restored)), live);
     }
 
+    /// A row whose last part is not there is a corrupt state, as one with a flipped byte is.
+    #[test]
+    fn a_missing_part_falls_back() {
+        let slots: Vec<u64> = (1..=20).collect();
+        let chain = drive_and(chained(&slots, true, None), |_, _, _| ());
+        let (root, parts) = parts_at(&chain.env, 2);
+        let txn = txn::begin(&chain.env).unwrap();
+        let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+        let last = state_part_key(2, &root, parts.len() as u32 - 1);
+        assert!(txn.del(&table, last, None).unwrap());
+        txn::commit(txn, Update::Carry).unwrap();
+
+        let stats = restart(&chain).restore_stats();
+        assert_eq!(stats.snapshot_epoch, Some(0));
+        assert_eq!((stats.fallbacks, stats.corrupt_states), (1, 1));
+        assert_eq!(stats.replayed_to_slot, Some(20));
+    }
+
+    /// A kill after some parts of the next snapshot, or after all of them, and before the transaction of
+    /// their import. No reader sees a snapshot, the restart is the one of a store without the parts, and it
+    /// deletes them. The import then runs again.
+    #[test]
+    fn a_kill_before_the_import_leaves_no_snapshot() {
+        let slots: Vec<u64> = (1..=15).collect();
+        for all in [false, true] {
+            let mut next = None;
+            let chain = drive_and(chained(&slots, false, None), |core, millis, _| {
+                let config = clock_at(millis, 16);
+                next = Some((child(core, 16, 15, &config), head_state(core)));
+            });
+            let ((block, mut post), live) = next.unwrap();
+            let (rows, kept) = (state_rows(&chain.env), stored_parts(&chain.env));
+            let budget = Budget::new(Caps::unlimited());
+            let root = hashed(&mut post).unwrap();
+            if all {
+                let branch = Branch::Canonical;
+                let ready = prepare(&chain.env, 2, &mut post, branch, &budget, PART, |_| ());
+                assert!(matches!(ready.unwrap().value, Value::Parts(_)));
+            } else {
+                let parts = compress_in(&post, PART).unwrap();
+                let txn = txn::begin(&chain.env).unwrap();
+                states::put_part(&txn, 2, &root, 0, &parts[0]).unwrap();
+                txn::commit(txn, Update::Carry).unwrap();
+            }
+            assert!(stored_parts(&chain.env) > kept);
+            assert_eq!(state_rows(&chain.env), rows);
+            let seen = states::len(&chain.env.begin_ro_txn().unwrap(), 2, &root);
+            assert_eq!(seen.unwrap(), None);
+
+            let mut restored = arm_at(&chain, 16).unwrap();
+            assert_eq!(head_state(&restored), live);
+            let stats = restored.restore_stats();
+            assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(0), 0));
+            assert_eq!(stored_parts(&chain.env), kept, "all parts: {all}");
+            assert_eq!(state_rows(&chain.env), rows);
+
+            restored
+                .import_prepared_for_test(&block, &post, 15, None)
+                .unwrap();
+            let (stored, parts) = parts_at(&chain.env, 2);
+            assert_eq!(stored, root.to_owned());
+            assert_eq!(decode_on::<Spec>(&root, &parts, None).unwrap(), post);
+        }
+    }
+
+    /// The parts are committed before the import transaction and are no snapshot there. When that
+    /// transaction stops, they go.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_import_transaction_has_no_part_of_the_state() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let files = FileSet::open(dir.path()).unwrap().0;
+        let (seen, stop) = (Arc::clone(&env), Arc::new(AtomicBool::new(true)));
+        let stopped = Arc::clone(&stop);
+        let mut store = ImportStore::new(Arc::clone(&env), files, testing::schedule())
+            .unwrap()
+            .with_state_part_len(PART)
+            .with_before_commit(move || {
+                assert!(stored_parts(&seen) > 1, "the parts wait for the import");
+                assert!(state_rows(&seen).is_empty());
+                stopped.load(Ordering::Relaxed)
+            });
+        let (block, _, root) = testing::gloas_block(16, &[]);
+        let mut post = state_at(2);
+        let mut write = || {
+            let snap = snap_of(&mut post, Some(8), &budget, 0);
+            store.write_block_with(&block, Root::from(root), &[], Some(snap))
+        };
+        write().unwrap_err();
+        assert!(stored_block(&env, &root).is_none());
+        assert_eq!((stored_parts(&env), state_rows(&env).len()), (0, 0));
+        assert_eq!(budget.used(Kind::States), counter(&env));
+
+        stop.store(false, Ordering::Relaxed);
+        let times = write().unwrap();
+        assert!(stored_block(&env, &root).is_some());
+        assert_eq!(times.state_parts.len(), stored_parts(&env));
+        let (state_root, parts) = parts_at(&env, 2);
+        assert_eq!(times.state_parts.len(), parts.len());
+        assert_eq!(decode_on::<Spec>(&state_root, &parts, None).unwrap(), post);
+        // The bytes of the parts, and not the ones of the row, are charged.
+        let bytes = parts.iter().map(|part| len_u64(part.len())).sum();
+        assert_eq!(state_rows(&env), [(2, state_root, bytes)]);
+        assert_eq!(counter(&env), Usage { bytes, items: 1 });
+    }
+
+    /// A state over the budget writes no part. One that the block of its own import displaces loses its
+    /// parts in the transaction of that import. Each is one refusal.
+    #[test]
+    fn a_refused_state_leaves_no_part() {
+        let (_dir, env) = open_stamped(MIN_MAX_SIZE);
+        let probe = Budget::new(Caps::unlimited());
+        let bytes = prepare_in_parts(&env, 2, Branch::Side, &probe).bytes;
+        assert!(states::drop_orphans(&env).unwrap() > 1);
+
+        for (aggregate, early) in [(bytes - 1, true), (bytes, false)] {
+            let budget = Budget::new(Caps {
+                aggregate,
+                ..Caps::unlimited()
+            });
+            let ready = prepare_in_parts(&env, 2, Branch::Side, &budget);
+            assert_eq!(matches!(ready.value, Value::Refused), early);
+            assert_eq!(stored_parts(&env) == 0, early);
+            assert_eq!(budget.refusals(Kind::States, Branch::Side), 0);
+            let txn = txn::begin(&env).unwrap();
+            budget.charge(&txn, Kind::Blocks, 1, 1).unwrap();
+            let outcome = ready.put(&txn, Branch::Side, &budget).unwrap();
+            assert!(matches!(outcome, Outcome::Ignored { .. }), "{outcome:?}");
+            budget.release(&txn, Kind::Blocks, 1, 1).unwrap();
+            txn::commit(txn, Update::Carry).unwrap();
+            assert_eq!(budget.refusals(Kind::States, Branch::Side), 1);
+            assert_eq!((stored_parts(&env), state_rows(&env).len()), (0, 0));
+            assert_eq!(counter(&env), Usage::default());
+        }
+    }
+
+    /// A store has rows of schema 3, with the state in the value, next to rows with parts. A prune keeps
+    /// and drops both, the parts too, and charges each for its compressed bytes.
+    #[test]
+    fn a_prune_takes_whole_rows_and_the_parts_of_a_row() {
+        let (_dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let mut written = write_epochs(&env, &budget, 1..=2, Branch::Canonical);
+        for epoch in 3..=6 {
+            let ready = prepare_in_parts(&env, epoch, Branch::Canonical, &budget);
+            let txn = txn::begin(&env).unwrap();
+            let outcome = ready.put(&txn, Branch::Canonical, &budget).unwrap();
+            let Outcome::Stored {
+                state_root, bytes, ..
+            } = outcome
+            else {
+                panic!("epoch {epoch} was refused");
+            };
+            txn::commit(txn, Update::Carry).unwrap();
+            written.push((epoch, state_root, bytes));
+            // The same state again is there already, whole or in parts.
+            let kept = stored_parts(&env);
+            let again = prepare_in_parts(&env, epoch, Branch::Canonical, &budget);
+            assert!(matches!(again.value, Value::Stored) && again.bytes == bytes);
+            assert_eq!(stored_parts(&env), kept);
+        }
+        assert_eq!(state_rows(&env), written);
+        let leaves = [chain_of(&written)];
+        for (finalized_epoch, kept) in [(2, vec![2, 4, 5, 6]), (5, vec![5, 6])] {
+            let txn = txn::begin(&env).unwrap();
+            let retain = Retain {
+                finalized_epoch,
+                checkpoint_epoch: finalized_epoch,
+                keep_newest: KEPT_EPOCHS,
+                trusted: None,
+                leaves: &leaves,
+            };
+            prune(&txn, &budget, &retain).unwrap();
+            txn::commit(txn, Update::Carry).unwrap();
+            written.retain(|row| kept.contains(&row.0));
+            assert_eq!(state_rows(&env), written);
+            let in_parts = kept.iter().filter(|epoch| **epoch > 2);
+            let parts = in_parts.map(|epoch| parts_at(&env, *epoch).1.len());
+            assert_eq!(stored_parts(&env), parts.sum::<usize>());
+            let charged = written.iter().filter(|row| row.0 > finalized_epoch);
+            let usage = charged.fold(Usage::default(), |sum, row| Usage {
+                bytes: sum.bytes + row.2,
+                items: sum.items + 1,
+            });
+            assert_eq!(counter(&env), usage);
+        }
+        assert_eq!(states::drop_orphans(&env).unwrap(), 0);
+    }
+
     /// The base of a decode does not hide a corrupt row: the values that it lends are the ones in the row, and
     /// the root covers all of them.
     #[test]
@@ -1502,11 +1838,11 @@ mod tests {
         let stored = hashed(&mut state).unwrap();
 
         let row = compress(&state).unwrap();
-        assert_eq!(decode_on(&stored, &row, Some(&base)).unwrap(), state);
+        assert_eq!(decode_on(&stored, &[&row], Some(&base)).unwrap(), state);
         // The row of another state, which is the one of the base.
         let computed = held;
         assert_eq!(
-            decode_on(&stored, &compress(&base).unwrap(), Some(&base)),
+            decode_on(&stored, &[compress(&base).unwrap()], Some(&base)),
             Err(DecodeError::Root { computed, stored })
         );
         let ssz = state.as_ssz_bytes();
@@ -1761,40 +2097,60 @@ mod tests {
         (head, state.tree_hash_root())
     }
 
-    /// Flips the first byte of the epoch's row that still decompresses to a state.
+    /// The root and the parts of the one snapshot of `epoch`, which has more than one.
+    fn parts_at(env: &WriterEnv, epoch: u64) -> ([u8; 32], Vec<Vec<u8>>) {
+        let rows = state_rows(env);
+        let root = rows.iter().find(|row| row.0 == epoch).expect("a row").1;
+        let txn = env.begin_ro_txn().unwrap();
+        let parts = states::read(&txn, epoch, &root).unwrap().unwrap();
+        assert!(parts.len() > 1, "epoch {epoch} is in one value");
+        (
+            root,
+            parts.into_iter().map(|part| part.into_owned()).collect(),
+        )
+    }
+
+    /// Flips the first byte of a part of the epoch that still decompresses to a state.
     fn flip_a_quiet_byte(env: &WriterEnv, epoch: u64) {
-        let mut value = value_at(env, epoch);
-        let quiet = (8..value.len())
-            .find(|at| {
-                value[*at] ^= 1;
-                let decodes = snap::raw::Decoder::new()
-                    .decompress_vec(&value)
+        let (root, mut parts) = parts_at(env, epoch);
+        let places =
+            (0..parts.len()).flat_map(|part| (8..parts[part].len()).map(move |at| (part, at)));
+        let (part, at) = places
+            .collect::<Vec<_>>()
+            .into_iter()
+            .find(|(part, at)| {
+                parts[*part][*at] ^= 1;
+                let decodes = inflate(&parts)
                     .is_ok_and(|raw| BeaconState::<Spec>::from_ssz_bytes(&raw).is_ok());
-                value[*at] ^= 1;
+                parts[*part][*at] ^= 1;
                 decodes
             })
             .expect("a byte that only the root covers");
-        value[quiet] ^= 1;
-        put_value(env, epoch, &value);
+        parts[part][at] ^= 1;
+        let txn = txn::begin(env).unwrap();
+        states::put_part(&txn, epoch, &root, part as u32, &parts[part]).unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
     }
 
-    /// Replaces the value of the one row of `epoch`.
-    fn put_value(env: &WriterEnv, epoch: u64, value: &[u8]) {
-        let root = state_rows(env)
-            .into_iter()
-            .find(|row| row.0 == epoch)
-            .expect("a row")
-            .1;
-        let txn = txn::begin(env).unwrap();
-        let table = txn.open_table(Some(STATES)).unwrap();
-        txn.put(
-            &table,
-            epoch_state_key(epoch, &root),
-            value,
-            WriteFlags::UPSERT,
+    /// How many parts are in the store, of a snapshot or not.
+    fn stored_parts(env: &WriterEnv) -> usize {
+        let txn = env.begin_ro_txn().unwrap();
+        let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+        let count = txn.cursor(&table).unwrap().iter::<Vec<u8>, ()>().count();
+        count
+    }
+
+    fn prepare_in_parts(env: &WriterEnv, epoch: u64, branch: Branch, budget: &Budget) -> Prepared {
+        prepare(
+            env,
+            epoch,
+            &mut state_at(epoch),
+            branch,
+            budget,
+            PART,
+            |_| (),
         )
-        .unwrap();
-        txn::commit(txn, Update::Carry).unwrap();
+        .unwrap()
     }
 
     /// A state with an own effective balance for each of `count` validators.
@@ -1974,15 +2330,7 @@ mod tests {
 
     fn state_rows(env: &WriterEnv) -> Vec<(u64, [u8; 32], u64)> {
         let txn = env.begin_ro_txn().unwrap();
-        let table = txn.open_table(Some(STATES)).unwrap();
-        let mut rows = Vec::new();
-        for row in txn.cursor(&table).unwrap().iter::<Vec<u8>, Vec<u8>>() {
-            let (key, value) = row.unwrap();
-            let (epoch, root) = decode_epoch_state_key(&key).unwrap();
-            rows.push((epoch, root, len_u64(value.len())));
-        }
-        rows.sort_unstable();
-        rows
+        states::rows(&txn).unwrap()
     }
 
     fn value_at(env: &WriterEnv, epoch: u64) -> Vec<u8> {

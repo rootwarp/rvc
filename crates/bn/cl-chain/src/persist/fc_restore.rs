@@ -49,7 +49,6 @@
 //! whole state and what the others change. A rebuild after the start does the same with a state that the
 //! core holds. The file of the restart base is read only for a state that nobody holds.
 
-use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::fmt::Display;
@@ -77,8 +76,9 @@ use state_transition::{
     SignerRef, StfError,
 };
 use store_schema::env::WriterEnv;
-use store_schema::keys::{decode_epoch_key, epoch_state_key};
-use store_schema::tables::{FC_SNAPSHOT, STATES};
+use store_schema::keys::decode_epoch_key;
+use store_schema::states;
+use store_schema::tables::{FC_SNAPSHOT, STATE_PARTS};
 use store_schema::txn::ReadTxn;
 use tree_hash::TreeHash;
 
@@ -790,16 +790,15 @@ impl<T: ReadTxn, E: Preset> Disk<'_, T, E> {
                 }
             }
         }
-        let table = self
-            .txn
-            .open_table(Some(STATES))
-            .map_err(store_schema::Error::from)?;
-        let key = epoch_state_key(E::epoch_at_slot(block.slot), state_root);
-        // Borrowed from the map: a copy of the row would be over a hundred megabytes of heap.
-        self.txn
-            .get::<Cow<'_, [u8]>>(&table, &key)
-            .map_err(store_schema::Error::from)?
-            .map(|value| state_snapshot::decode_on(state_root, &value, shared))
+        // Borrowed from the map: a copy of the values would be over a hundred megabytes of heap.
+        let pieces = match states::read(self.txn, E::epoch_at_slot(block.slot), state_root) {
+            Err(store_schema::Error::Corrupt { table: STATE_PARTS }) => {
+                return Err(Refusal::CorruptState(DecodeError::Parts));
+            }
+            pieces => pieces?,
+        };
+        pieces
+            .map(|pieces| state_snapshot::decode_on(state_root, &pieces, shared))
             .transpose()
             .map_err(Refusal::CorruptState)
     }

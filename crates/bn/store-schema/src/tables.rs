@@ -15,8 +15,9 @@ pub const COLUMN_LINKS: &str = "column_links";
 pub const META: &str = "meta";
 /// Imported blocks by [`crate::keys::slot_root_key`].
 pub const BLOCKS: &str = "blocks";
-/// Post-states by [`crate::keys::epoch_state_key`] (`epoch (u64 BE) ‖ state_root`). The value
-/// is snappy-compressed SSZ of that post-state, written by cl-chain in the import transaction.
+/// Post-states by [`crate::keys::epoch_state_key`] (`epoch (u64 BE) ‖ state_root`), written by
+/// cl-chain in the import transaction. The value is the snappy-compressed SSZ of that post-state, or
+/// the record of its [`STATE_PARTS`] ([`crate::states`]).
 pub const STATES: &str = "states";
 /// Block root → its slot (`u64 BE`), written with its `blocks` row ([`crate::blocks::put`]).
 pub const BLOCK_INDEX: &str = "block_index";
@@ -33,12 +34,15 @@ pub const FINALIZED_SLOTS: &str = "finalized_slots";
 /// The verdict of one deposit signature by [`crate::keys::deposit_verdict_key`], one byte (1
 /// valid, 0 invalid), written by cl-chain in the import transaction. Only cl-chain reads it.
 pub const DEPOSIT_VERDICTS: &str = "deposit_verdicts";
+/// The parts of a large post-state by [`crate::keys::state_part_key`], written by cl-chain before the
+/// import transaction. Only the record in [`STATES`] makes them valid ([`crate::states`]).
+pub const STATE_PARTS: &str = "state_parts";
 
 /// Every table, in creation order: the four cl-chain-columns tables of before, then schema 1's,
 /// then schema 2's, then schema 3's, then `deposit_verdicts`, which came with no new version
-/// ([`crate::version`]). Any other named table in the env refuses every open
+/// ([`crate::version`]), then schema 4's. Any other named table in the env refuses every open
 /// ([`Error::UnknownTable`]).
-pub const TABLES: [&str; 11] = [
+pub const TABLES: [&str; 12] = [
     COLUMNS,
     COLUMN_ROOTS,
     META,
@@ -50,6 +54,7 @@ pub const TABLES: [&str; 11] = [
     FC_SNAPSHOT,
     FINALIZED_SLOTS,
     DEPOSIT_VERDICTS,
+    STATE_PARTS,
 ];
 
 /// `max_tables` of every open, set before any table is created or opened (`None` makes every

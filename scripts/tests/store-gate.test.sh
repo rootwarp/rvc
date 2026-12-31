@@ -102,7 +102,7 @@ while IFS='|' read -r label path text offset target extra; do
   lines=$((lines + 1))
   [[ $n == 1 ]] || bad "coverage line of $label: found $n times in $path" "$text"
 done < <(grep -E '^    "[^"|]*[|][$](schema|reads|cols|persist|choice)/' "$repo/fuzz/coverage-m2a.sh" | sed 's/^    "//; s/"$//')
-((lines == 26)) && ok "the coverage report names 26 source lines" || bad "coverage lines: $lines"
+((lines == 27)) && ok "the coverage report names 27 source lines" || bad "coverage lines: $lines"
 
 # Each table of the store has a line: a new table needs a reader in the target, and a line here.
 tables=$(sed -n 's/^pub const [A-Z_]*: &str = "\([a-z_]*\)";$/\1/p' "$repo/crates/bn/store-schema/src/tables.rs")
@@ -110,7 +110,7 @@ for table in $tables; do
   [[ $table == meta ]] || grep -qE "^    \"([^|]*, )?${table}[,:|]" "$repo/fuzz/coverage-m2a.sh" \
     || bad "no coverage line of the table $table"
 done
-[[ $(wc -w <<<"$tables" | tr -d ' ') == 11 ]] && ok "the report has a line for each of the 11 tables" || bad "tables" "$tables"
+[[ $(wc -w <<<"$tables" | tr -d ' ') == 12 ]] && ok "the report has a line for each of the 12 tables" || bad "tables" "$tables"
 
 echo "# $passed passed, $failed failed"
 ((failed == 0))

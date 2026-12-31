@@ -254,7 +254,7 @@ def _db_sizes() -> dict[str, int]:
     ):
         sizes[name] = path.stat().st_size if path.is_file() else 0
     return sizes
-STORE_TABLES = ("blocks", "states", "fc_snapshot", "envelopes", "block_index", "meta")
+STORE_TABLES = ("blocks", "states", "state_parts", "fc_snapshot", "envelopes", "block_index", "meta")
 COLUMN_TABLES = ("columns", "column_roots", "column_links", "meta")
 def _mdbx_stat() -> str:
     env = os.environ.get("MDBX_STAT")

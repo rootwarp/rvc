@@ -207,6 +207,9 @@ fn off_chain_verdict_is_not_durable() {
     assert!(chain.live.block(chain.live.anchor_root()).is_some());
 }
 
+/// The SSZ in one part of a state snapshot here, so that a state of this preset has some parts.
+pub(crate) const PART: usize = 4 << 10;
+
 pub(crate) struct Drive<'a> {
     pub(crate) slots: &'a [u64],
     pub(crate) skip_last: bool,
@@ -382,7 +385,9 @@ pub(crate) fn drive_with_deposits(
             },
         )
         .unwrap();
-    let imports = ImportStore::new(Arc::clone(&env), files, schedule).unwrap();
+    let imports = ImportStore::new(Arc::clone(&env), files, schedule)
+        .unwrap()
+        .with_state_part_len(PART);
     let genesis_ms = GENESIS_TIME.saturating_mul(1000);
     let slot_ms = config.slot_duration_ms();
     let millis = Arc::new(AtomicU64::new(genesis_ms));
@@ -474,7 +479,9 @@ pub(crate) fn arm_with(
     let base = loaded.base.expect("anchor base");
     let anchor = SignedBeaconBlock::<Spec>::from_ssz_bytes(&base.block).expect("anchor block");
     let state = BeaconState::<Spec>::from_ssz_bytes(&base.state).expect("anchor state");
-    let imports = ImportStore::new(Arc::clone(&chain.env), files, schedule).unwrap();
+    let imports = ImportStore::new(Arc::clone(&chain.env), files, schedule)
+        .unwrap()
+        .with_state_part_len(PART);
     let core = ChainCore::from_anchor(state, anchor, config)
         .unwrap()
         .with_restore_progress(progress)

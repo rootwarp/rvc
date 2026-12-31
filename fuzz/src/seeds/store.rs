@@ -15,7 +15,7 @@ const REOPEN: u8 = STORE_REOPEN_BIT;
 const RAW_4: u8 = STORE_RAW_KEY_BIT | 3;
 
 /// The number of valid rows of each kind, in selector order. A file has no row.
-pub const STORE_ROWS: [u8; STORE_KINDS] = [2, 2, 23, 2, 3, 3, 3, 1, 1, 2, 1, 0, 0];
+pub const STORE_ROWS: [u8; STORE_KINDS] = [2, 2, 23, 2, 3, 3, 3, 1, 1, 2, 1, 3, 0, 0];
 
 /// `(name, kind, bits, key byte, the rest, accepted)`. A file has no key byte.
 type StoreCase = (
@@ -33,7 +33,8 @@ pub const STORE_CASES: &[StoreCase] = &[
     ("column-short-key", "columns", 0, Some(RAW_4), b"\x01\x01\x01\x01x", false),
     ("column-root-7-bytes", "column_roots", 0, Some(0), &[0; 7], false),
     ("schema-version-2", "meta", 0, Some(0), b"\0\0\0\0\0\0\0\x02", false),
-    ("schema-version-4", "meta", 0, Some(0), b"\0\0\0\0\0\0\0\x04", false),
+    ("schema-version-3", "meta", 0, Some(0), b"\0\0\0\0\0\0\0\x03", false),
+    ("schema-version-5", "meta", 0, Some(0), b"\0\0\0\0\0\0\0\x05", false),
     ("schema-version-7-bytes", "meta", 0, Some(0), &[0; 7], false),
     ("stamp-87-bytes", "meta", 0, Some(1), &[0; 87], false),
     ("stamp-of-no-block", "meta", PATCH, Some(1), b"\x08\0\x01", false),
@@ -64,6 +65,16 @@ pub const STORE_CASES: &[StoreCase] = &[
     ("state-edited", "states", PATCH | SEAL, Some(0), b"\0\0\x01", false),
     ("state-edited-slot", "states", PATCH | SEAL, Some(0), b"\x28\0\xff\xff\xff\xff\xff\xff\xff\xff", false),
     ("state-short-key", "states", PATCH, Some(RAW_4), b"\0\0\0\0", false),
+    ("record-12-bytes", "states", 0, Some(1), &[0; 12], false),
+    ("record-no-part", "states", 0, Some(1), &[0; 13], false),
+    ("record-one-part-more", "states", PATCH, Some(1), b"\x04\0\x07", false),
+    ("record-parts-u32", "states", PATCH, Some(1), b"\x01\0\xff\xff\xff\xff", false),
+    ("record-other-length", "states", PATCH, Some(1), b"\x0c\0\x01", false),
+    ("record-for-a-whole-state", "states", 0, Some(0), b"\0\0\0\0\x01\0\0\0\0\0\0\0\x01", false),
+    ("part-empty", "state_parts", 0, Some(0), b"", false),
+    ("part-length-1-gib", "state_parts", PATCH, Some(1), b"\0\0\xff\xff\xff\xff\x07", false),
+    ("part-edited", "state_parts", PATCH | SEAL, Some(0), b"\x28\0\xff", false),
+    ("part-of-no-state", "state_parts", PATCH, Some(RAW_4), b"\0\0\0\0", false),
     ("index-7-bytes", "block_index", 0, Some(0), &[0; 7], false),
     ("index-of-no-block", "block_index", 0, Some(0), &[0xff; 8], false),
     ("envelope-empty", "envelopes", 0, Some(0), b"", false),

@@ -7,7 +7,7 @@
 //! - [`STORE_PATCH_BIT`]: the valid value, XORed with the input from an offset (`u16 LE`) on. Clear:
 //!   the input is the value.
 //! - [`STORE_SEAL_BIT`]: what protects the value is made again, so an edit gets past it: the snappy
-//!   block of a state (the input edits its SSZ), the SHA-256 of a fork-choice snapshot, the length
+//!   block of a state or of a part of one (the input edits its SSZ), the SHA-256 of a fork-choice snapshot, the length
 //!   and the CRC of each `import.log` frame.
 //! - [`STORE_REOPEN_BIT`]: the row is in an env of its own, which a reader and the writer then open.
 //!   The column tables and `schema_version` are always read that way.
@@ -51,17 +51,17 @@ use std::time::Duration;
 use store_schema::budget::{self, Budget, Caps, Kind};
 use store_schema::env::{self, WriterEnv};
 use store_schema::keys::{
-    decode_epoch_key, decode_epoch_state_key, decode_slot_root_key, epoch_key, epoch_state_key,
-    slot_root_key, CONFIRMED_ROOT_KEY, ENVELOPES_SETTLED_KEY, FINALIZED_INDEX_FROM_KEY,
-    SCHEMA_VERSION_KEY, STAMP_KEY,
+    decode_epoch_key, decode_epoch_state_key, decode_slot_root_key, decode_state_part_key,
+    epoch_key, epoch_state_key, slot_root_key, state_part_key, CONFIRMED_ROOT_KEY,
+    ENVELOPES_SETTLED_KEY, FINALIZED_INDEX_FROM_KEY, SCHEMA_VERSION_KEY, STAMP_KEY,
 };
 use store_schema::tables::{
     BLOCKS, BLOCK_INDEX, COLUMNS, COLUMN_LINKS, COLUMN_ROOTS, DEPOSIT_VERDICTS, ENVELOPES,
-    FC_SNAPSHOT, FINALIZED_SLOTS, META, STATES, TABLES,
+    FC_SNAPSHOT, FINALIZED_SLOTS, META, STATES, STATE_PARTS, TABLES,
 };
 use store_schema::txn::{self, seed_unstamped, seed_unstamped_rows, ReadTxn, Update};
 use store_schema::version::SCHEMA_VERSION;
-use store_schema::{blocks, envelopes, finalized, stamp, Error as SchemaError};
+use store_schema::{blocks, envelopes, finalized, stamp, states, Error as SchemaError};
 use tempfile::TempDir;
 
 /// The value is the valid one with the input XORed into it.
@@ -146,8 +146,9 @@ fn value_of(kind: &str, selector: u8, stored: &[u8], body: &[u8]) -> Vec<u8> {
     let seal = selector & STORE_SEAL_BIT != 0;
     let mut value = if selector & STORE_PATCH_BIT == 0 {
         body.to_vec()
-    } else if seal && kind == STATES {
-        inflate(stored)
+    } else if seal && matches!(kind, STATES | STATE_PARTS) {
+        // The record of a state in parts has no snappy block.
+        inflate(stored).unwrap_or_else(|| stored.to_vec())
     } else {
         stored.to_vec()
     };
@@ -162,7 +163,7 @@ fn value_of(kind: &str, selector: u8, stored: &[u8], body: &[u8]) -> Vec<u8> {
         return value;
     }
     match kind {
-        STATES => {
+        STATES | STATE_PARTS => {
             let mut encoder = snap::raw::Encoder::new();
             return encoder.compress_vec(&value).expect("under 4 GiB");
         }
@@ -196,10 +197,16 @@ fn crc32c(bytes: &[u8]) -> u32 {
     })
 }
 
-/// The SSZ in a `states` row that a reader took.
-fn inflate(row: &[u8]) -> Vec<u8> {
-    let mut decoder = snap::raw::Decoder::new();
-    decoder.decompress_vec(row).expect("an accepted state row")
+/// The input of the snappy block `value`.
+fn inflate(value: &[u8]) -> Option<Vec<u8>> {
+    snap::raw::Decoder::new().decompress_vec(value).ok()
+}
+
+/// The SSZ of the state `(epoch, root)`, whole or in parts, if each value is there and is snappy.
+fn state_ssz(txn: &impl ReadTxn, epoch: u64, root: &[u8; 32]) -> Option<Vec<u8>> {
+    let pieces = states::read(txn, epoch, root).ok()??;
+    let pieces: Option<Vec<_>> = pieces.iter().map(|piece| inflate(piece)).collect();
+    Some(pieces?.concat())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -389,7 +396,7 @@ impl Store {
                 let balances = state_snapshot::effective_balances::<Minimal>(value);
                 if let Ok(state) = &chain {
                     assert!(
-                        state.as_ssz_bytes() == inflate(value),
+                        Some(state.as_ssz_bytes()) == inflate(value),
                         "the state re-encodes"
                     );
                     let of_state = state.validators.iter().map(|v| v.effective_balance);
@@ -401,15 +408,30 @@ impl Store {
                 served(&finalized);
                 // With the same root under another epoch, the answer can be of that other row.
                 let mut others = self.rows(STATES).iter().filter(|(other, _)| other != key);
-                let only = decoded.is_some() && !others.any(|(other, _)| other.ends_with(&root));
-                if let Some(json) = by_root.as_ref().ok().filter(|_| only) {
-                    self.check_state(value, json);
+                let only = !others.any(|(other, _)| other.ends_with(&root));
+                if let (Ok(json), Some((epoch, _)), true) = (&by_root, decoded, only) {
+                    let ssz = state_ssz(&ro(), epoch, &root).expect("an accepted state");
+                    self.check_state(&ssz, json);
                 }
                 let accepted = served(&by_root) || chain.is_ok();
                 decoded.is_some_and(|(epoch, root)| {
                     assert_eq!(epoch_state_key(epoch, &root)[..], *key);
                     accepted
                 })
+            }
+            STATE_PARTS => {
+                let Some((epoch, root, part)) = decode_state_part_key(key) else {
+                    return false;
+                };
+                assert_eq!(state_part_key(epoch, &root, part)[..], *key);
+                let ssz = state_ssz(&ro(), epoch, &root);
+                let [by_root, justified, finalized] = self.chain.finality(root, &deadline());
+                served(&justified);
+                served(&finalized);
+                if let (Ok(json), Some(ssz)) = (&by_root, &ssz) {
+                    self.check_state(ssz, json);
+                }
+                served(&by_root)
             }
             BLOCK_INDEX => key.try_into().is_ok_and(|root| {
                 let reader = self.chain.reader();
@@ -515,9 +537,8 @@ impl Store {
     }
 
     /// cl-store took the state: it encodes to the stored bytes, and the answer has its checkpoints.
-    fn check_state(&self, value: &[u8], json: &[u8]) {
-        let ssz = inflate(value);
-        let state = BeaconState::<Minimal>::from_ssz_bytes_by_slot(&ssz, &self.schedule)
+    fn check_state(&self, ssz: &[u8], json: &[u8]) {
+        let state = BeaconState::<Minimal>::from_ssz_bytes_by_slot(ssz, &self.schedule)
             .expect("an accepted state");
         let (encoded, checkpoints) = match &state {
             BeaconState::Fulu(state) => (
@@ -597,6 +618,7 @@ impl Store {
         let pruned =
             chain_envelopes::prune::<Minimal>(&txn, &self.schedule, &budget, &retain, true);
         let settled = pruned.map(|()| get_in(&txn, META, ENVELOPES_SETTLED_KEY));
+        let _ = states::rows(&txn);
         let _ = fc_snapshot::prune(&txn, &budget, 1);
         let retain = state_snapshot::Retain {
             finalized_epoch: 1,
