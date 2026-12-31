@@ -35,12 +35,22 @@
 //! The peer that sent such a block is asked for it first, for [`SENDER_TIME`] at most: few other peers can
 //! have the block before the payload of its parent is there. If that peer left, another one is asked.
 //!
+//! # A sender that does not have its block yet
+//!
+//! A node forwards a gossip block after its checks and stores it after the import. So the sender of a
+//! gossip block can answer at first that it has nothing. That uses no attempt. Other peers are asked at
+//! once, without the sender, and the sender is asked again after [`Limits::retry_every`], twice as long
+//! after each such answer. After [`SENDER_RETRIES`] of these it counts as any other peer. The lookup of an
+//! ancestor has the same sender, and it stays when import needs the block. The lookup does not end before
+//! the next turn of its sender, unless its time is over. Any other peer that had nothing is not asked again.
+//!
 //! # Bounds
 //!
 //! cl-p2p's blocks are checked again here and imported through [`submit_import`] once the parent
 //! is known. [`MAX_PENDING_BYTES`] is 32 MiB of SSZ held while a parent is missing. A block that
-//! does not fit is not a peer fault. Each lookup asks at most [`MAX_ATTEMPTS`] peers. Depth
-//! [`MAX_DEPTH`] and a parent at or below the finalized slot end the walk.
+//! does not fit is not a peer fault. Each lookup has [`MAX_ATTEMPTS`] attempts. The sender of its block
+//! can use one more after them, and has [`SENDER_RETRIES`] early answers that use none. So a made-up root
+//! costs 7 requests at most. Depth [`MAX_DEPTH`] and a parent at or below the finalized slot end the walk.
 //! `chain_parent_fetch_range_sync` is only a count. Nothing reads it, and range sync does not start.
 //!
 //! Missing execution payload envelopes are [`envelopes`].
@@ -82,8 +92,11 @@ pub const MAX_PENDING: usize = 256;
 /// The deepest parent requested by root. The next one is a [`RangeGap`].
 pub const MAX_DEPTH: u32 = 32;
 
-/// Peers asked for one root.
+/// Attempts for one root. An early answer of the sender uses none: [`SENDER_RETRIES`].
 pub const MAX_ATTEMPTS: u8 = 3;
+
+/// How often the sender of a gossip block that had nothing is asked again \[est\].
+pub const SENDER_RETRIES: u8 = 3;
 
 /// Lookups for the blocks of gossip at once \[est\]: half of the table.
 pub const MAX_GOSSIP_LOOKUPS: usize = MAX_PENDING / 2;
@@ -390,8 +403,14 @@ struct Lookup {
     anchored: bool,
     /// The gossip peer whose block it is, or an ancestor of it. `None` for import.
     from: Option<PeerKey>,
-    /// The peer to ask first, until it was asked.
+    /// The peer to ask next, until it was asked.
     sender: Option<String>,
+    /// The peer that sent the gossip block, and can store it later than that.
+    origin: Option<String>,
+    /// How often `origin` had nothing and got another turn.
+    turns: u8,
+    /// The next turn of `origin`, which is in `excluded` until then.
+    turn_at: Option<Instant>,
     attempts: u8,
     excluded: Vec<String>,
     inflight: bool,
@@ -524,6 +543,7 @@ impl<E: EthSpec> ParentFetch<E> {
             return;
         }
         let mut look = self.open(1, false, now);
+        look.origin = peer.id().map(str::to_owned);
         look.from = Some(peer);
         look.sender = sender;
         let _ = self.insert(root, look);
@@ -595,6 +615,7 @@ impl<E: EthSpec> ParentFetch<E> {
             return None;
         }
         self.expire(now);
+        self.give_turns(now);
         let mut due: Vec<Root> = self
             .pending
             .iter()
@@ -607,7 +628,8 @@ impl<E: EthSpec> ParentFetch<E> {
         }
         due.sort_by_key(|root| {
             let look = &self.pending[root];
-            (look.from.is_some(), look.attempts, look.born)
+            let asked = look.attempts.saturating_add(look.turns);
+            (look.from.is_some(), asked, look.born)
         });
         let of_gossip = |root: &Root| self.pending[root].from.is_some();
         if let Some(at) = due.iter().position(of_gossip).filter(|_| self.gossip_turn) {
@@ -631,7 +653,6 @@ impl<E: EthSpec> ParentFetch<E> {
         for root in &roots {
             if let Some(look) = self.pending.get_mut(root) {
                 look.inflight = true;
-                look.sender = None;
             }
         }
         let time = self.limits.request_time;
@@ -815,8 +836,8 @@ impl<E: EthSpec> ParentFetch<E> {
     #[must_use]
     pub fn next_wake(&self, now: Instant) -> Option<Instant> {
         let waits = self.pending.values();
-        let waits = waits.flat_map(|look| [look.retry_at, look.deadline]);
-        waits.filter(|at| *at > now).min()
+        let waits = waits.flat_map(|look| [Some(look.retry_at), Some(look.deadline), look.turn_at]);
+        waits.flatten().filter(|at| *at > now).min()
     }
 
     /// Drives the lookups of `wanted`: `ask` sends a request, and `import` gives a block to the core and
@@ -947,6 +968,9 @@ impl<E: EthSpec> ParentFetch<E> {
             anchored,
             from: None,
             sender: None,
+            origin: None,
+            turns: 0,
+            turn_at: None,
             attempts: 0,
             excluded: Vec::new(),
             inflight: false,
@@ -1000,7 +1024,7 @@ impl<E: EthSpec> ParentFetch<E> {
     fn due(look: &Lookup, max_attempts: u8, now: Instant) -> bool {
         !look.inflight
             && look.held.is_none()
-            && look.attempts < max_attempts
+            && (look.attempts < max_attempts || look.sender.is_some())
             && look.retry_at <= now
             && now < look.deadline
     }
@@ -1020,7 +1044,7 @@ impl<E: EthSpec> ParentFetch<E> {
                 // First the roots that did not come: an ancestor of a block can take their place.
                 let (came, missed): (Vec<Root>, Vec<Root>) =
                     asked.iter().partition(|root| by_root.contains_key(*root));
-                self.finish_attempt(&missed, now, true, peer);
+                self.had_nothing(&missed, now, peer);
                 for root in came {
                     if let Some(block) = by_root.remove(&root) {
                         self.hold(root, block, now);
@@ -1065,7 +1089,7 @@ impl<E: EthSpec> ParentFetch<E> {
         let Some(look) = self.pending.get(&root) else {
             return;
         };
-        let (depth, from) = (look.depth, look.from.clone());
+        let (depth, from, origin) = (look.depth, look.from.clone(), look.origin.clone());
         let finalized = (self.view.finalized)();
         if block.slot <= finalized {
             self.drop_lookup(root, Some(FetchEnd::Finalized(root)));
@@ -1094,11 +1118,18 @@ impl<E: EthSpec> ParentFetch<E> {
             self.drop_lookup(root, Some(FetchEnd::Finalized(root)));
             return;
         }
-        self.note_parent(parent, depth.saturating_add(1), from, now);
+        self.note_parent(parent, depth.saturating_add(1), from, origin, now);
     }
 
-    /// Queues `parent`, the ancestor at `depth` of a block of `from`.
-    fn note_parent(&mut self, parent: Root, depth: u32, from: Option<PeerKey>, now: Instant) {
+    /// Queues `parent`, the ancestor at `depth` of a block of `from`, which `origin` sent.
+    fn note_parent(
+        &mut self,
+        parent: Root,
+        depth: u32,
+        from: Option<PeerKey>,
+        origin: Option<String>,
+        now: Instant,
+    ) {
         if self.is_known(parent) || self.pending.contains_key(&parent) {
             return;
         }
@@ -1114,6 +1145,7 @@ impl<E: EthSpec> ParentFetch<E> {
         }
         let mut look = self.open(depth, false, now);
         look.from = from;
+        look.origin = origin;
         if !self.insert(parent, look) {
             self.abandon_children(parent);
         }
@@ -1146,6 +1178,42 @@ impl<E: EthSpec> ParentFetch<E> {
         }
     }
 
+    /// `peer` answered without `roots`. The sender of a block gets another turn, and an attempt of each
+    /// other root is used.
+    fn had_nothing(&mut self, roots: &[Root], now: Instant, peer: Option<String>) {
+        let retry_every = self.limits.retry_every;
+        let mut used = Vec::new();
+        for root in roots {
+            let look = self.pending.get_mut(root).filter(|look| {
+                peer.is_some() && look.origin == peer && look.turns < SENDER_RETRIES
+            });
+            let (Some(look), Some(peer)) = (look, &peer) else {
+                used.push(*root);
+                continue;
+            };
+            look.inflight = false;
+            look.sender = None;
+            look.excluded.push(peer.clone());
+            look.turn_at = Some(now + retry_every.saturating_mul(1 << look.turns));
+            look.turns += 1;
+        }
+        self.finish_attempt(&used, now, true, peer);
+    }
+
+    /// The sender of each block whose turn has come is the next peer to ask.
+    fn give_turns(&mut self, now: Instant) {
+        for look in self.pending.values_mut() {
+            let is_open = !look.inflight && look.held.is_none();
+            if is_open && look.turn_at.is_some_and(|at| at <= now) {
+                look.turn_at = None;
+                look.excluded
+                    .retain(|peer| Some(peer) != look.origin.as_ref());
+                look.sender.clone_from(&look.origin);
+                look.retry_at = now;
+            }
+        }
+    }
+
     fn finish_attempt(&mut self, roots: &[Root], now: Instant, count: bool, peer: Option<String>) {
         let mut done = Vec::new();
         for root in roots {
@@ -1153,6 +1221,7 @@ impl<E: EthSpec> ParentFetch<E> {
                 continue;
             };
             look.inflight = false;
+            look.sender = None;
             if count {
                 if let Some(peer) = peer.clone() {
                     if !look.excluded.contains(&peer) && look.excluded.len() < MAX_EXCLUDED {
@@ -1163,7 +1232,8 @@ impl<E: EthSpec> ParentFetch<E> {
             } else {
                 look.retry_at = now + self.limits.retry_every;
             }
-            if look.attempts >= self.limits.max_attempts || now >= look.deadline {
+            let is_used_up = look.attempts >= self.limits.max_attempts && look.turn_at.is_none();
+            if is_used_up || now >= look.deadline {
                 done.push(*root);
             }
         }

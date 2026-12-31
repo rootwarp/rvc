@@ -8,8 +8,9 @@
 use cl_chain::core::PeerKey;
 use cl_chain::fetch::{
     wanted_parents, AnswerEnd, BlocksGot, BlocksQuery, ChainView, FetchEnd, GapWhy, GotBlock,
-    HeldBlock, ImportRefusal, Limits, ParentFetch, RangeGap, MAX_DEPTH, MAX_GOSSIP_LOOKUPS,
-    MAX_LOOKUPS_PER_PEER, MAX_PENDING_BYTES, MAX_ROOTS_PER_REQUEST, SENDER_TIME,
+    HeldBlock, ImportRefusal, Limits, ParentFetch, RangeGap, MAX_ATTEMPTS, MAX_DEPTH,
+    MAX_GOSSIP_LOOKUPS, MAX_LOOKUPS_PER_PEER, MAX_PENDING_BYTES, MAX_ROOTS_PER_REQUEST,
+    SENDER_RETRIES, SENDER_TIME,
 };
 use consensus_types::fulu;
 use consensus_types::primitives::{Root, Slot};
@@ -905,19 +906,191 @@ fn the_sender_of_a_block_that_waits_for_a_payload_is_asked_first() {
         assert_eq!((others.roots.len(), others.peer), (2, None));
         fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
 
-        now += Limits::default().retry_every;
-        let rest: Vec<BlocksQuery> = std::iter::from_fn(|| {
-            let query = fetch.next_query(now)?;
-            fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
-            Some(query)
-        })
-        .collect();
-        let again = rest.iter().find(|query| query.roots.contains(&root_n(3)));
-        let again = again.expect("another peer is asked");
-        assert_eq!(again.peer, None);
-        let is_asked = end == AnswerEnd::Done;
-        assert_eq!(again.exclude.contains(&"a".to_owned()), is_asked);
+        let other = |fetch: &mut ParentFetch<E>, now| {
+            let rest: Vec<BlocksQuery> = std::iter::from_fn(|| {
+                let query = fetch.next_query(now)?;
+                fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
+                Some(query)
+            })
+            .collect();
+            let again = rest.iter().find(|query| query.roots.contains(&root_n(3)));
+            let again = again.expect("another peer is asked");
+            assert_eq!(again.peer, None);
+            again.exclude.clone()
+        };
+        if end == AnswerEnd::Done {
+            assert_eq!(other(&mut fetch, now), ["a"], "at once");
+        } else {
+            now += Limits::default().retry_every;
+            assert!(other(&mut fetch, now).is_empty());
+        }
     }
+}
+
+/// The sender of a gossip block does not have it yet. Another peer is asked at once, and the sender again
+/// after a wait, also when the other peers used each attempt or import needs the block by then.
+#[test]
+fn a_sender_that_had_nothing_is_asked_again() {
+    let (root, ssz) = chain(1, 24).remove(0);
+    for is_of_import in [false, true] {
+        let mut fetch = machine(root_n(1), 0);
+        let now = Instant::now();
+        fetch.want_block(root, 24, PeerKey::new("a"), now);
+        let mut asked: Vec<String> = Vec::new();
+        for peer in ["a", "b", "c", "d"] {
+            let query = fetch.next_query(now).expect("no wait for another peer");
+            assert_eq!((query.peer, &query.exclude), (None, &asked));
+            fetch.on_answer(got(peer, vec![], AnswerEnd::Done), now);
+            asked.push(peer.to_owned());
+        }
+        if is_of_import {
+            fetch.want(root_n(9), root, 48, now);
+        }
+        assert!(fetch.next_query(now).is_none(), "each attempt is used");
+        let later = fetch.next_wake(now).expect("the sender has a turn");
+        assert_eq!(later - now, Limits::default().retry_every);
+        let query = fetch.next_query(later).unwrap();
+        assert_eq!(query.peer.as_deref(), Some("a"));
+        assert_eq!(query.exclude, ["b", "c", "d"]);
+        assert_eq!(query.time, SENDER_TIME);
+        fetch.on_answer(got("a", vec![ssz.clone()], AnswerEnd::Done), later);
+        assert_eq!(fetch.next_import(later).unwrap().root, root);
+        assert!(fetch.ends().is_empty() && fetch.faults().is_empty());
+    }
+}
+
+/// The sender of a block can store the ancestors late too. So it gets another turn for them, also when
+/// import took the walk over.
+#[test]
+fn the_ancestor_of_a_gossip_block_has_the_same_sender() {
+    let blocks = chain(2, 24);
+    for is_of_import in [false, true] {
+        let mut fetch = machine(root_n(1), 0);
+        let now = Instant::now();
+        fetch.want_block(blocks[1].0, 24, PeerKey::new("a"), now);
+        if is_of_import {
+            fetch.want(root_n(9), blocks[1].0, 48, now);
+        }
+        deliver(&mut fetch, blocks[1].1.clone(), "p", now);
+        assert_eq!(fetch.next_query(now).unwrap().roots, [blocks[0].0]);
+        fetch.on_answer(got("a", vec![], AnswerEnd::Done), now);
+        assert_eq!(fetch.next_query(now).unwrap().exclude, ["a"]);
+        fetch.on_answer(got("b", vec![], AnswerEnd::Done), now);
+        let query = fetch.next_query(now + Limits::default().retry_every);
+        assert_eq!(query.unwrap().peer.as_deref(), Some("a"));
+    }
+}
+
+/// Nobody has a made-up block. It costs the same few requests with one peer and with many, and its lookup
+/// ends at its time at the latest.
+#[test]
+fn a_made_up_block_costs_a_fixed_number_of_requests() {
+    let of_sender = usize::from(SENDER_RETRIES) + 1;
+    let of_others = usize::from(MAX_ATTEMPTS);
+    for (peers, want) in [
+        (&["a"][..], of_sender),
+        (&["a", "b", "c", "d", "e", "f"], of_sender + of_others),
+        (&["b", "c", "d", "a"], of_others),
+    ] {
+        let start = Instant::now();
+        let end = start + Limits::default().job_time;
+        let (mut fetch, mut now) = (machine(root_n(1), 0), start);
+        fetch.want_block(root_n(5), 24, PeerKey::new("a"), now);
+        let (mut requests, mut of_sender) = (0, Vec::new());
+        while !fetch.is_empty() {
+            assert!(now <= end, "the lookup is past its time");
+            while let Some(query) = fetch.next_query(now) {
+                let can = |peer: &&&str| !query.exclude.iter().any(|left| left == **peer);
+                let named = query.peer.as_deref();
+                let peer = named.or_else(|| peers.iter().find(can).copied());
+                let answer = match peer {
+                    Some(peer) => got(peer, vec![], AnswerEnd::Done),
+                    None => BlocksGot {
+                        peer: None,
+                        blocks: vec![],
+                        end: AnswerEnd::Retry,
+                    },
+                };
+                requests += usize::from(peer.is_some());
+                if peer == Some("a") {
+                    of_sender.push((now - start).as_millis());
+                }
+                fetch.on_answer(answer, now);
+            }
+            now = fetch.next_wake(now).unwrap_or(now);
+        }
+        assert_eq!(fetch.ends(), [FetchEnd::GaveUp(root_n(5))]);
+        assert!(fetch.faults().is_empty());
+        assert_eq!(requests, want);
+        let times = [0, 500, 1500, 3500];
+        assert_eq!(of_sender, times[..of_sender.len()]);
+    }
+}
+
+/// cl-p2p asks the sender for the first roots only. The others still go to the sender next.
+#[test]
+fn a_root_that_was_not_asked_keeps_its_sender() {
+    let mut fetch = machine(root_n(1), 0);
+    let now = Instant::now();
+    for n in [2, 3, 4] {
+        fetch.want_after_payload(root_n(n), 24, PeerKey::new("a"), now);
+    }
+    assert_eq!(fetch.next_query(now).unwrap().roots.len(), 3);
+    fetch.on_answer(got("a", vec![], AnswerEnd::Cut { asked: 2 }), now);
+    let sender = std::iter::from_fn(|| {
+        let query = fetch.next_query(now)?;
+        fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
+        Some(query)
+    });
+    let sender = sender.collect::<Vec<_>>();
+    let rest = sender.iter().find(|query| query.roots == [root_n(4)]);
+    assert_eq!(rest.unwrap().peer.as_deref(), Some("a"));
+}
+
+/// The only peer sends a block by gossip and stores it some ms later. The lookup ends with the block, and
+/// its ancestors are asked for and imported first.
+#[tokio::test(start_paused = true)]
+async fn the_driver_gets_a_block_that_its_only_peer_stores_after_its_gossip() {
+    let blocks = chain(3, 24);
+    let has: HashMap<Root, Vec<u8>> = blocks.iter().cloned().collect();
+    let last = blocks[2].0;
+    let stored_at = tokio::time::Instant::now() + Duration::from_millis(10);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let ask = move |query: BlocksQuery| {
+        let is_out = query.exclude.contains(&"a".to_owned());
+        std::future::ready(if is_out {
+            BlocksGot {
+                peer: None,
+                blocks: vec![],
+                end: AnswerEnd::Retry,
+            }
+        } else {
+            seen.lock().unwrap().extend(query.roots.iter().copied());
+            let is_stored = tokio::time::Instant::now() >= stored_at;
+            let found = query
+                .roots
+                .iter()
+                .filter(|root| is_stored || **root != last);
+            let found = found.filter_map(|root| has.get(root).cloned());
+            got("a", found.collect(), AnswerEnd::Done)
+        })
+    };
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let import = move |block: HeldBlock| {
+        tell.send(block.root).unwrap();
+        std::future::ready((block, Ok(())))
+    };
+    let (parents, wanted) = wanted_parents();
+    let run = tokio::spawn(machine(root_n(1), 0).run(ask, import, wanted));
+    parents.want_block(last, 24, PeerKey::new("a"));
+    for (root, _) in &blocks {
+        let next = tokio::time::timeout(Duration::from_secs(2), told.recv());
+        assert_eq!(next.await.expect("the walk goes on"), Some(*root));
+    }
+    let asked = [last, last, blocks[1].0, blocks[0].0];
+    assert_eq!(*requests.lock().unwrap(), asked);
+    run.abort();
 }
 
 /// The driver asks for a gossip block and then for its parent, and imports the parent first. A refusal
