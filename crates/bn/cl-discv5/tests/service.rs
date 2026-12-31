@@ -12,7 +12,8 @@
 //!   and its local record is the one that `UpdateEnr` gave before the stop, with the raised `seq`.
 //! - The lookup targets (#2135): a peer that only the boot node of the config knows, at log2
 //!   distance 242 from it, comes in an answer of `FindPeers` within two rounds of its lookups, and
-//!   to a watcher of the peers through the periodic lookups.
+//!   to a watcher of the peers through the periodic lookups. A `FindPeers` of these tests that
+//!   fails shows the log of the process.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -513,14 +514,17 @@ async fn a_restart_keeps_the_routing_table_and_the_record_of_the_state_directory
     let saved: Vec<String> = saved.iter().map(Enr::to_base64).collect();
     assert!(saved.contains(&node), "the table file: {saved:?}");
 
-    // The node is gone: only the state directory names it.
+    // The node is gone: only the state directory names it. The reads have a deadline of their
+    // own: a start that waited for its UDP port takes none of their time.
+    let (child, channel) = restarted(&host, tokio::time::Instant::now() + WAIT).await;
     let by = tokio::time::Instant::now() + WAIT;
-    let (child, channel) = restarted(&host, by).await;
     let mut records = watch(channel.clone(), by).await;
     let loaded = gives(&mut records, &node, by).await;
     assert!(loaded, "the table was not loaded:\n{}", child.log());
     let mut client = DiscoveryServiceClient::new(channel);
-    let again = client.get_local_enr(pb::GetLocalEnrRequest {}).await;
+    let again = client.get_local_enr(pb::GetLocalEnrRequest {});
+    let again = tokio::time::timeout_at(by, again).await;
+    let again = again.unwrap_or_else(|_| panic!("no record in time:\n{}", child.log()));
     let again = again.unwrap().into_inner().enr.unwrap().text;
     assert_eq!(again, ours, "the record of before the stop, with its seq");
 }
@@ -600,9 +604,11 @@ async fn near_the_boot_node(discv5: &str) -> NearTheBootNode {
     }
 }
 
-/// The records of the answer to a `FindPeers` for the attestation subnets `attnets`, as text.
+/// The records of the answer of `child` to a `FindPeers` for the attestation subnets `attnets`,
+/// as text. A call that fails, or that has no answer at `by`, panics with the log of `child`.
 async fn find_peers(
     channel: tonic::transport::Channel,
+    child: &Owned,
     attnets: Vec<u32>,
     by: tokio::time::Instant,
 ) -> Vec<String> {
@@ -615,17 +621,34 @@ async fn find_peers(
     };
     let mut client = DiscoveryServiceClient::new(channel);
     let answer = async {
-        let mut stream = client.find_peers(request).await.unwrap().into_inner();
+        let mut stream = client.find_peers(request).await?.into_inner();
         let mut records = Vec::new();
-        while let Some(response) = stream.message().await.unwrap() {
+        while let Some(response) = stream.message().await? {
             if let Some(pb::find_peers_response::Frame::Body(body)) = response.frame {
                 records.extend(body.candidate.and_then(|c| c.enr).map(|enr| enr.text));
             }
         }
-        records
+        Ok::<_, tonic::Status>(records)
     };
-    let answer = tokio::time::timeout_at(by, answer).await;
-    answer.expect("the answer in time")
+    match tokio::time::timeout_at(by, answer).await {
+        Ok(Ok(records)) => records,
+        Ok(Err(status)) => panic!("FindPeers failed: {status:?}\n{}", child.log()),
+        Err(_) => panic!("no answer of FindPeers in time:\n{}", child.log()),
+    }
+}
+
+/// A `FindPeers` that fails shows the log of the child: the service has stopped, so the call
+/// has no server, and the panic of [`find_peers`] has the last line of the stopped process.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = r#""message":"stopped""#)]
+async fn a_find_peers_that_fails_shows_the_log_of_the_child() {
+    let (_host, mut child, channel) = started().await;
+    child.terminate();
+    let code = tokio::task::block_in_place(|| child.wait());
+    // No log here: this panic must not look like the one of `find_peers`.
+    assert_eq!(code, Some(0), "the service ends cleanly");
+    let by = tokio::time::Instant::now() + WAIT;
+    find_peers(channel, &child, vec![0], by).await;
 }
 
 /// #2135: `FindPeers` of the running process finds a peer that only the boot node of its config
@@ -648,7 +671,7 @@ async fn find_peers_finds_a_peer_close_to_the_boot_node_of_the_config() {
     let by = tokio::time::Instant::now() + 2 * WAIT;
     let mut found = None;
     for lookup in 1..=32 {
-        let answer = find_peers(net.channel.clone(), vec![0, lookup], by).await;
+        let answer = find_peers(net.channel.clone(), &net.child, vec![0, lookup], by).await;
         if answer.contains(&net.near_text) {
             found = Some(lookup);
             break;

@@ -5,20 +5,34 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "End-to-end tests of the beacon node services: the real cl-p2p and the loop of cl-sync, with the real cl-verify and a cl-chain process."
+description = "End-to-end tests of the beacon node services: the real cl-p2p and the loop of cl-sync, with the real cl-verify and a cl-chain process, and the restart of the cl-p2p and cl-discv5 processes together."
 
 [lints]
 workspace = true
 
 [features]
-# Builds the test binary bn-e2e-cl-chain (below). Only this crate's own dev-dependency turns it on, so
-# `cargo build --workspace` does not build the binary.
+# Builds the test binaries bn-e2e-cl-chain, bn-e2e-cl-p2p and bn-e2e-cl-discv5 (below). Only this crate's
+# own dev-dependency turns it on, so `cargo build --workspace` does not build them.
 test-config = []
 
 # cl-chain for the tests of this crate, with a config that the test user owns. Never deploy it.
 [[bin]]
 name = "bn-e2e-cl-chain"
 path = "src/bin/bn-e2e-cl-chain.rs"
+required-features = ["test-config"]
+test = false
+
+# cl-p2p and cl-discv5 for tests/discovery_restart.rs, each with a config that the test user owns. Cargo
+# gives a test only the programs of its own crate, so cl-p2p cannot have that test. Never deploy them.
+[[bin]]
+name = "bn-e2e-cl-p2p"
+path = "src/bin/bn-e2e-cl-p2p.rs"
+required-features = ["test-config"]
+test = false
+
+[[bin]]
+name = "bn-e2e-cl-discv5"
+path = "src/bin/bn-e2e-cl-discv5.rs"
 required-features = ["test-config"]
 test = false
 
@@ -30,6 +44,8 @@ harness = false
 
 [dependencies]
 cl-chain = { workspace = true }
+cl-discv5 = { workspace = true }
+cl-p2p = { workspace = true }
 
 # cl-chain cannot have these tests: it would then depend on cl-p2p and on cl-sync, which depend on it
 # (scripts/check-dep-cycles.sh). The tests include the support modules of cl-chain by path
@@ -39,7 +55,8 @@ bn-e2e = { path = ".", features = ["test-config"] }
 cl-chain = { workspace = true, features = ["test-hooks"] }
 cl-chain-columns = { workspace = true, features = ["test-hooks"] }
 cl-engine = { workspace = true }
-cl-p2p = { workspace = true }
+# testkit: the req/resp side of the gossip peers of tests/discovery_restart.rs.
+cl-p2p = { workspace = true, features = ["testkit"] }
 cl-sync = { workspace = true }
 cl-verify = { workspace = true }
 consensus-types = { workspace = true }
@@ -48,6 +65,8 @@ ethswarm-proto = { workspace = true }
 fork-choice = { workspace = true, features = ["testing"] }
 ipc = { workspace = true, features = ["testkit"] }
 network-config = { workspace = true }
+# The names of the credential of the node key, for the two processes of tests/discovery_restart.rs.
+node-key = { workspace = true }
 p2p-wire = { workspace = true }
 state-transition = { workspace = true }
 store-schema = { workspace = true }

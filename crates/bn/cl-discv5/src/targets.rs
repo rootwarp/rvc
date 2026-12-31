@@ -395,18 +395,34 @@ mod tests {
         }
     }
 
+    /// How long the random turn of the lock test may take. It takes no lock, so it ends at once.
+    const NO_LOCK: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// A random turn takes no lock on the boot nodes, and a near turn has given the lock back
     /// when it reads the table, which takes the lock of the routing table.
+    ///
+    /// The random turn runs on a thread of its own while this thread holds the lock. A turn
+    /// that takes the lock waits for it there. This thread then gives the lock back after
+    /// [`NO_LOCK`], and the test fails: on one thread it would wait for itself and never end.
     #[test]
     fn the_lock_of_the_boot_nodes_is_not_held_over_the_table() {
         let boot = id(0x5a);
         let random = id(0xa5);
         let targets = targets_of(&[boot]);
         let held = targets.boot_nodes();
-        let no_table = || unreachable!("a random turn reads no table");
-        let target = targets.next_with(Lookup::Periodic, no_table, random);
-        assert_eq!(target, random, "a turn that took the lock would wait here");
-        drop(held);
+        let (done, turn) = std::sync::mpsc::channel();
+        let target = std::thread::scope(|scope| {
+            let targets = &targets;
+            scope.spawn(move || {
+                let no_table = || unreachable!("a random turn reads no table");
+                let _ = done.send(targets.next_with(Lookup::Periodic, no_table, random));
+            });
+            let target = turn.recv_timeout(NO_LOCK);
+            // The scope ends with its thread, and a turn that waits for the lock ends with it.
+            drop(held);
+            target
+        });
+        assert_eq!(target, Ok(random), "a random turn took the lock");
         let table = || {
             assert!(targets.boot_nodes.try_lock().is_ok(), "the lock is free");
             vec![boot]

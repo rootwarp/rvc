@@ -1081,16 +1081,31 @@ impl MeshPeer {
     }
 }
 
-/// The `/metrics` address of `child`, once it is ready.
-async fn ready(child: &Owned) -> String {
+/// The `/metrics` address of `child`, once it is ready. A child that ends before that is a
+/// failure at once, with its exit code and its log: no wait for a line that cannot come.
+async fn ready(child: &mut Owned) -> String {
     let by = Instant::now() + WAIT;
     loop {
         if let Some(addr) = metrics_addr(&child.log()) {
             return addr;
         }
+        if child.child.try_wait().unwrap().is_some() {
+            let code = child.wait();
+            panic!("ended with {code:?} before it was ready:\n{}", child.log());
+        }
         assert!(Instant::now() < by, "never ready:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// [`ready`] sees a child that ends at once: `cl-p2p` with an argument exits 64 and is never
+/// ready. Without the check of the exit this test waits [`WAIT`] and fails on another message.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "ended with Some(64) before it was ready")]
+async fn ready_sees_a_child_that_ends_at_once() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cl-p2p"));
+    command.arg("--listen");
+    ready(&mut Owned::spawn(command)).await;
 }
 
 /// Polls `/metrics` at `addr` until the mesh of each subscribed topic has [`MESH_N_LOW`] peers:
@@ -1135,13 +1150,21 @@ async fn connected_within(addr: &str, peers: u64, by: Instant) {
 /// The first run has its peers as `static_peers` and dials them. The later runs have no static
 /// peer, the peers dial nobody, and cl-discv5 is a fake that gives no candidate: only the peer
 /// DB that the process wrote at SIGTERM gives it their addresses. The restart of cl-discv5
-/// with its routing table is a test of that crate.
+/// with its routing table is a test of that crate, and the restart of the two processes
+/// together is `crates/tools/bn-e2e/tests/discovery_restart.rs`.
+///
+/// Each run needs the 5 s before the first heartbeat of gossipsub, so the seven runs take about
+/// 40 s. nextest stops a test after 300 s. So the waits for the meshes and the peers also end
+/// at `ENDS` from the start: on a runner that is too slow the test fails here, with the log.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warm_restart_is_back_in_every_mesh_within_60_s() {
     const PEERS: usize = 7;
     const RESTARTS: usize = 5;
     const LIMIT: Duration = Duration::from_secs(60);
+    const ENDS: Duration = Duration::from_secs(200);
 
+    let ends = Instant::now() + ENDS;
+    let within = |limit: Duration| ends.min(Instant::now() + limit);
     let host = Host::with_config("[p2p]\n", "[p2p]\nmode = \"local\"\n");
     let (chain, _) = host.chain_with_status(our_node_id(), Arc::new(AtGenesis));
     let discv5 = host.discv5(CUSTODY_REQUIREMENT);
@@ -1160,8 +1183,8 @@ async fn a_warm_restart_is_back_in_every_mesh_within_60_s() {
 
     // A run without a peer tells the topics of the service. The peers have these, and each
     // attestation subnet of its fork digest: the two subnets of a node change with the epoch.
-    let child = host.start();
-    let scraped = scrape(&ready(&child).await).await;
+    let mut child = host.start();
+    let scraped = scrape(&ready(&mut child).await).await;
     stopped(child).await;
     let mut topics: Vec<String> = meshes(&scraped)
         .iter()
@@ -1190,11 +1213,11 @@ async fn a_warm_restart_is_back_in_every_mesh_within_60_s() {
     let with_peers = format!("[p2p]\nstatic_peers = [{}]\n", pinned.join(", "));
     let first_config = host.config_with("cl-p2p-first.toml", "[p2p]\n", &with_peers);
     let mut child = host.start_from(&first_config);
-    let metrics = ready(&child).await;
+    let metrics = ready(&mut child).await;
     assert!(child.log().contains(&ours), "our peer ID:\n{}", child.log());
-    let first = mesh_within(&metrics, Instant::now() + WAIT).await;
+    let first = mesh_within(&metrics, within(WAIT)).await;
     let first = first.unwrap_or_else(|meshes| panic!("the first run never meshed: {meshes}"));
-    connected_within(&metrics, PEERS as u64, Instant::now() + WAIT).await;
+    connected_within(&metrics, PEERS as u64, within(WAIT)).await;
 
     for restart in 1..=RESTARTS {
         stopped(child).await;
@@ -1212,8 +1235,8 @@ async fn a_warm_restart_is_back_in_every_mesh_within_60_s() {
 
         let started = Instant::now();
         child = host.start();
-        let metrics = ready(&child).await;
-        let meshed = mesh_within(&metrics, started + LIMIT).await;
+        let metrics = ready(&mut child).await;
+        let meshed = mesh_within(&metrics, ends.min(started + LIMIT)).await;
         let took = started.elapsed();
         let meshed = meshed.unwrap_or_else(|meshes| {
             let log = child.log();
@@ -1229,8 +1252,10 @@ async fn a_warm_restart_is_back_in_every_mesh_within_60_s() {
             "restart {restart}: every mesh of {} topics after {took:?}",
             meshed.len()
         );
-        // The next stop writes the peers of this run only.
-        connected_within(&metrics, PEERS as u64, Instant::now() + WAIT).await;
+        // The next stop writes the peers of this run only. No stop follows the last run.
+        if restart < RESTARTS {
+            connected_within(&metrics, PEERS as u64, within(WAIT)).await;
+        }
     }
     for peer in peers {
         peer.task.abort();

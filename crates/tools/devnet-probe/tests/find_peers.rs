@@ -1,7 +1,8 @@
 //! `devnet-probe find-peers`, the binary, against six cl-discv5 nodes on loopback UDP with other
 //! `attnets` and custody each: `FindPeers` returns only the nodes that serve what is wanted,
 //! ranked by overlap, and the exit code says so. And against a bootnode that alone knows a node
-//! close to it: the bootnodes are the bases of the near targets of our own cl-discv5 (#2135).
+//! close to it: the bootnodes are the bases of the near targets of our own cl-discv5 (#2135),
+//! those of `--bootnode` and the node of each `--api`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -227,27 +228,76 @@ async fn columns_give_only_matching_peers_by_overlap() {
 /// our own cl-discv5 (`Discovery::add_boot_node`), so the tenth lookup has such a target. The eight
 /// columns are eight queries, and so eight lookups in a round of the probe.
 ///
-/// The secret keys are zero but for their last two bytes: 5 and 209 give that distance.
+/// The deadline is 60 s, which leaves each lookup 12 s. With 20 s a lookup has 4 s, and two or
+/// three slow ones on a loaded runner use the deadline up. A run ends when the node is found, so
+/// a good run takes no longer with the higher deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_close_to_the_bootnode_is_found() {
+    let [(boot, _boot_events), (near, _near_events)] = a_node_close_to_a_bootnode().await;
+    let boot = boot.local_enr().to_base64();
+    let common = ["--bootnode", &boot, "--listen", "127.0.0.1:0"];
+    let (code, out, ids) = probe(&[&common[..], &EACH_OF_EIGHT[..]].concat()).await;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(ids.contains(&id(&near.local_enr())), "{out}");
+}
+
+/// The queries of the tests of a node close to a bootnode: eight columns, so eight lookups in a
+/// round of the probe, and the deadline of [`a_node_close_to_the_bootnode_is_found`].
+const EACH_OF_EIGHT: [&str; 6] = [
+    "--each-column",
+    "0,1,2,3,4,5,6,7",
+    "--min-per-column",
+    "1",
+    "--deadline",
+    "60",
+];
+
+/// A bootnode that serves nothing, and a supernode at log2 distance 242 from it that only the
+/// bootnode knows. The secret keys are zero but for their last two bytes: 5 and 209 give that
+/// distance.
+async fn a_node_close_to_a_bootnode() -> [(Discovery, Events); 2] {
     let secret = |seed: u16| {
         let mut secret = [0u8; 32];
         secret[30..].copy_from_slice(&seed.to_be_bytes());
         secret
     };
-    let (boot, _boot_events) = node_with_key(secret(5), 0, Some(0)).await;
-    let (near, _near_events) = node_with_key(secret(209), 0, Some(128)).await;
-    let (boot_id, near_id) = (boot.local_enr().node_id(), near.local_enr().node_id());
+    let boot = node_with_key(secret(5), 0, Some(0)).await;
+    let near = node_with_key(secret(209), 0, Some(128)).await;
+    let (boot_id, near_id) = (boot.0.local_enr().node_id(), near.0.local_enr().node_id());
     let differ = U256::from_be_bytes(boot_id.raw()) ^ U256::from_be_bytes(near_id.raw());
     assert_eq!(256 - differ.leading_zeros(), 242, "the keys");
-    boot.add_enr(near.local_enr()).unwrap();
+    boot.0.add_enr(near.0.local_enr()).unwrap();
+    [boot, near]
+}
 
-    let boot = boot.local_enr().to_base64();
-    let each = ["--each-column", "0,1,2,3,4,5,6,7", "--min-per-column", "1"];
-    let common = ["--bootnode", &boot, "--listen", "127.0.0.1:0"];
-    let args = [&common[..], &each[..], &["--deadline", "20"]].concat();
-    let (code, out, ids) = probe(&args).await;
+/// The beacon API of a node on the fixture devnet whose `/eth/v1/node/identity` has `record`:
+/// its URL.
+async fn api_of_the_node_with(record: &Enr) -> String {
+    let chain = FixtureChain::default();
+    chain.with(|s| {
+        s.genesis = Some((devnet().genesis(), [0, 0, 0, 1]));
+        s.spec = Some(SPEC.into());
+        s.identity = Some(("16Uiu2HAmUnused".into(), record.to_base64()));
+    });
+    format!("http://{}", chain.serve().await.addr)
+}
+
+/// The node of an `--api` is a boot node as one of `--bootnode` is: a base of the near targets
+/// of our own cl-discv5. No `--bootnode` is given, so the record of the bootnode comes only from
+/// `/eth/v1/node/identity`, and the network from the spec and the genesis of that API. As a
+/// record that is only in the routing table (`Discovery::add_enr`), the bootnode gets random
+/// targets only, and one in about 9,000 finds the node close to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_close_to_the_node_of_an_api_is_found() {
+    let [(boot, _boot_events), (near, _near_events)] = a_node_close_to_a_bootnode().await;
+    let api = api_of_the_node_with(&boot.local_enr()).await;
+    let common = ["--api", &api, "--listen", "127.0.0.1:0"];
+    let (code, out, ids) = probe(&[&common[..], &EACH_OF_EIGHT[..]].concat()).await;
     assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("1 of 1 bootnodes in the routing table"),
+        "{out}"
+    );
     assert!(ids.contains(&id(&near.local_enr())), "{out}");
 }
 
