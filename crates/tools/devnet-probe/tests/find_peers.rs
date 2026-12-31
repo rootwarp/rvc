@@ -71,10 +71,12 @@ struct Net {
     _nodes: Vec<(Discovery, Events)>,
 }
 
-/// Starts [`NODES`]. Every lookup finds the four that serve something, whatever its random target:
+/// Starts [`NODES`]. Every lookup finds the four that serve something, whatever its target:
 /// discv5 asks a node only for the three log2 distances next to the one from it to the target. The
 /// bootnodes are in opposite halves of the ID space, so one of them is at distance 256 from the
-/// target and is asked for 256, 255 and 254. The four others are at one of these from both.
+/// target and is asked for 256, 255 and 254. That holds for a random target and for one near a
+/// bootnode (`cl_discv5::targets`), which is in the half of that bootnode. The four others are at
+/// one of these from both.
 async fn net() -> Net {
     let mut nodes = Vec::new();
     for (secret, attnets, cgc) in NODES {

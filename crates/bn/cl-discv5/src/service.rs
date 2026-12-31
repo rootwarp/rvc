@@ -73,6 +73,7 @@
 
 use crate::enr::{fork_id, value_eq, CombinedKey, Enr, FieldError, NodeId, DEFAULT_PORT};
 use crate::metrics::EvictionMetrics;
+use crate::targets::LookupTargets;
 use alloy_rlp::Bytes;
 use discv5::kbucket::{Entry, KBucketsTable, Key};
 use discv5::{ConfigBuilder, Discv5, Event, ListenConfig};
@@ -546,6 +547,8 @@ pub struct Discovery {
     /// Signs the local record, as the copy in `discv5` does.
     key: CombinedKey,
     guard: TableGuard,
+    /// The targets of the repeated lookups ([`Self::lookup_target`]).
+    targets: LookupTargets,
     sweep_interval: Duration,
     /// The routing-table sweep, from the moment discv5 runs; aborted when this is dropped.
     sweep: Option<AbortHandle>,
@@ -573,6 +576,7 @@ impl Discovery {
             discv5: Arc::new(discv5),
             key: own_key,
             guard: TableGuard::new(config.mode, fork_digest),
+            targets: LookupTargets::default(),
             sweep_interval: config.sweep_interval,
             sweep: None,
             events_open: false,
@@ -739,6 +743,23 @@ impl Discovery {
             }
             ServiceError::AddEnr(e)
         })
+    }
+
+    /// [`Self::add_enr`] for a boot node of our own config. Such a node is also a base of the
+    /// near targets of the repeated lookups ([`Self::lookup_target`]). A record of the saved
+    /// table, or one that a remote node gave, goes to [`Self::add_enr`] only.
+    pub fn add_boot_node(&self, enr: Enr) -> Result<(), ServiceError> {
+        let node_id = enr.node_id();
+        self.add_enr(enr)?;
+        self.targets.add_boot_node(node_id);
+        Ok(())
+    }
+
+    /// The target of the next repeated lookup (a periodic one, or one of `FindPeers`): a
+    /// random node ID, or for every second lookup of a small table an ID near a boot node
+    /// ([`crate::targets`]).
+    pub fn lookup_target(&self) -> NodeId {
+        self.targets.next(|| self.discv5.table_entries_id())
     }
 
     /// An iterative lookup towards `target` that returns at most `max_peers` peers, every one
@@ -2275,6 +2296,95 @@ mod tests {
         ping()
             .await
             .expect("not in the list, `c` gets an answer again");
+    }
+
+    /// The secret key whose last two bytes are `seed`; the others are zero.
+    fn seeded_key(seed: u16) -> CombinedKey {
+        let mut secret = [0u8; 32];
+        secret[30..].copy_from_slice(&seed.to_be_bytes());
+        CombinedKey::secp256k1_from_bytes(&mut secret).unwrap()
+    }
+
+    /// A started devnet node on loopback with the key [`seeded_key`] of `seed`.
+    async fn seeded_node(seed: u16, fork: &ForkFields) -> (Discovery, Events) {
+        start_on_free_port(|port| async move {
+            let key = seeded_key(seed);
+            let config = DiscoveryConfig {
+                udp_port: port,
+                ..DiscoveryConfig::new(Ipv4Addr::LOCALHOST.into(), NetworkMode::Devnet)
+            };
+            let mut node = Discovery::new(loopback_enr(&key, fork, port), key, &config).unwrap();
+            let events = node.start().await?;
+            Ok((node, events))
+        })
+        .await
+    }
+
+    /// #2103: `near` is at log2 distance 242 from `boot`, the only node that knows it. A lookup
+    /// asks `boot` for 242 only when its target is at 241, 242 or 243 from `boot`: one random
+    /// target in about 9,000. The near targets ask for it once in a round of 16 lookups.
+    ///
+    /// Found is what the watchers get: the record in a `Discovered` event, which discv5 sends
+    /// when `boot` hands the record out. The answer of `near` itself is not waited for, because
+    /// a first handshake on a slow runner can take longer than discv5 waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_close_to_its_only_boot_node_is_found_in_two_rounds_of_lookups() {
+        let ours = sepolia_fields(274_175);
+        let (a, mut a_events) = seeded_node(1, &ours).await;
+        let (boot, _boot_events) = seeded_node(5, &ours).await;
+        let (near, _near_events) = seeded_node(209, &ours).await;
+        let (boot_id, near_id) = (boot.local_enr().node_id(), near.local_enr().node_id());
+        let distance = Key::from(boot_id).log2_distance(&Key::from(near_id));
+        assert_eq!(distance, Some(242), "the keys give the distance of #2103");
+        boot.add_enr(near.local_enr()).unwrap();
+        a.add_boot_node(boot.local_enr()).unwrap();
+
+        // Two rounds: an answer of `boot` that a slow runner loses is asked for again in the
+        // second one.
+        let lookups = 2 * crate::targets::round(1);
+        let search = async {
+            for lookup in 1..=lookups {
+                a.find_peers(a.lookup_target(), 16).await.unwrap();
+                // discv5 sends the event before it ends the lookup: it is in the stream by now.
+                while let Ok(Some(event)) =
+                    tokio::time::timeout(Duration::ZERO, a_events.next()).await
+                {
+                    if matches!(&event, PeerEvent::Discovered(enr) if enr.node_id() == near_id) {
+                        return Some(lookup);
+                    }
+                }
+            }
+            None
+        };
+        let found = tokio::time::timeout(Duration::from_secs(120), search)
+            .await
+            .expect("the lookups end before the deadline");
+        assert!(found.is_some(), "not found in {lookups} lookups");
+    }
+
+    /// Only a boot node of the config is a base of the near targets. A record that
+    /// [`Discovery::add_enr`] got is none: the saved table and a remote node can be its source.
+    #[test]
+    fn only_a_boot_node_is_a_base_of_the_lookup_targets() {
+        let ours = sepolia_fields(274_175);
+        let node = idle_node(&ours, NetworkMode::Devnet);
+        let record = |seed| record_with(&seeded_key(seed), &ours, Ipv4Addr::LOCALHOST);
+        let (table_only, boot) = (record(1), record(2));
+        // How many of the next 32 targets differ from `id` in one bit, as a near target does.
+        let near = |id: NodeId| {
+            let one_bit = |target: NodeId| {
+                let bits =
+                    std::iter::zip(target.raw(), id.raw()).map(|(a, b)| (a ^ b).count_ones());
+                bits.sum::<u32>() == 1
+            };
+            (0..32).filter(|_| one_bit(node.lookup_target())).count()
+        };
+
+        node.add_enr(table_only.clone()).unwrap();
+        assert_eq!(near(table_only.node_id()), 0);
+        node.add_boot_node(boot.clone()).unwrap();
+        assert_eq!(near(table_only.node_id()), 0);
+        assert_eq!(near(boot.node_id()), 16, "every second target");
     }
 
     /// The values that a test puts in a record.

@@ -121,10 +121,10 @@ impl PeerSource for Discovery {
         Discovery::is_banned(self, node)
     }
 
-    /// Towards a random node ID, as the periodic lookups.
+    /// Towards [`Discovery::lookup_target`], as the periodic lookups.
     async fn find_matching(&self, wanted: Wanted, max: usize) -> Result<Vec<Enr>, ServiceError> {
         let wanted = move |enr: &Enr| wanted.matches(enr);
-        self.find_peers_matching(NodeId::random(), wanted, max)
+        self.find_peers_matching(self.lookup_target(), wanted, max)
             .await
     }
 }

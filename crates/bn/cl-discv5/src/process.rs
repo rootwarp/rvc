@@ -43,7 +43,8 @@
 //!   public.
 //! - **Bans** come from cl-p2p (`SetBannedNodes`) and are in memory only: none until the first
 //!   call after a start.
-//! - **Lookups** run every `lookup_interval_ms` towards a random node ID. Every record found,
+//! - **Lookups** run every `lookup_interval_ms` towards a random node ID, or near a boot node
+//!   of the config while the routing table is small ([`crate::targets`]). Every record found,
 //!   and every record discv5 reports, goes to the watchers ([`PeerFeed`]). `FindPeers` runs
 //!   lookups of its own ([`crate::subnet_query`]), cached by the wall-clock slot (`genesis_time`
 //!   and the slot duration of the network config; slot 0 before genesis).
@@ -56,8 +57,7 @@
 //! that a restart can fix; 71 no log writer.
 
 use crate::enr::{
-    build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr, NodeId, DEFAULT_PORT,
-    DEFAULT_QUIC_PORT,
+    build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr, DEFAULT_PORT, DEFAULT_QUIC_PORT,
 };
 use crate::metrics::EvictionMetrics;
 use crate::server::{DiscoveryServer, PeerFeed};
@@ -400,7 +400,7 @@ pub async fn serve(
         "discv5 started"
     );
     for boot in &settings.bootnodes {
-        if let Err(e) = discovery.add_enr(boot.clone()) {
+        if let Err(e) = discovery.add_boot_node(boot.clone()) {
             tracing::warn!(node_id = %hex(&boot.node_id().raw()), error = %e, "bootnode refused");
         }
     }
@@ -487,13 +487,13 @@ async fn report(mut events: Events, feed: PeerFeed) {
     }
 }
 
-/// A lookup towards a random node ID every `every`, its records to the watchers.
+/// A lookup every `every` towards [`Discovery::lookup_target`], its records to the watchers.
 async fn lookups(discovery: Arc<Discovery>, feed: PeerFeed, every: Duration, max: usize) {
     let mut ticks = tokio::time::interval(every);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        match discovery.find_peers(NodeId::random(), max).await {
+        match discovery.find_peers(discovery.lookup_target(), max).await {
             Ok(found) => {
                 tracing::debug!(found = found.len(), "lookup");
                 for enr in found {

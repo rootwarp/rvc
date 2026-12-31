@@ -68,6 +68,37 @@ nor one on our digest before a change while its grace lasts: the status handshak
 - **Custody.** The lookup, the check of its results and the ranking judge the same record, so the
   server remembers the columns of up to 1,024 node IDs at a `cgc` and computes them once.
 
+## Lookup targets
+
+discv5 asks a node only for three log2 distances: the one from it to the target of the lookup,
+one more and one less. From a random target that distance is 256 for half of the targets, 255
+for a quarter, and so on. A peer that only one node knows, and that is close to that node, is
+thus asked for rarely. With five local nodes, one of them the only one that knows the others,
+and a wanted node at distance 242 from it, 16 of 16 runs did not find that node in 60 s (#2101,
+#2103): one random target in about 9,000 asks for 242.
+
+`src/targets.rs` gives the repeated lookups their targets, the periodic ones and those of
+`FindPeers` in one count. Every second lookup keeps its random target, which gives the spread
+over the ID space. The other one gets a near target: the ID of a boot node of the config with
+one bit changed, at distance 255, 252, … 234 from it in turn. The boot node is then asked for
+every distance from 256 down to 233 once in 16 lookups (`targets::round`), and with `n` boot
+nodes in `16 × n`. No lookup is added, and a lookup with a near target sends what any lookup
+sends.
+
+- **Small tables only.** A near target needs a routing table of fewer than 16 records
+  (`SMALL_TABLE`) that holds the boot node. On a larger network more than one node knows a
+  peer, and every target is random, as before.
+- **Who picks a target.** Only the count of the lookups and the `bootnodes` of our own config
+  (`Discovery::add_boot_node`). A record of the saved table, or one that a remote node gave, is
+  never the base of a target (`Discovery::add_enr`), so a remote node cannot move a target
+  towards an ID that it chose. It can add records until the table is no longer small: then
+  every target is random. The tests of `src/targets.rs` and
+  `only_a_boot_node_is_a_base_of_the_lookup_targets` check this.
+- **What stays.** A peer at a distance below 233 from the only node that knows it (a
+  probability of 2^-24 for a pair of nodes), a peer that only a node outside the config knows,
+  and a table of 16 records or more are found by the random targets only. A node answers one
+  request with at most 16 records.
+
 ## Malformed records
 
 A record with one consensus field that does not decode (`eth2`, `cgc`, `nfd`, `attnets`,

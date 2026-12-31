@@ -9,6 +9,8 @@
 //!   `SetBannedNodes` on the running discv5, for cl-p2p.
 //! - [`subnet_query`]: `FindPeers`' query (attestation and sync-committee subnets, custody
 //!   columns), its ranking, the bound on its lookups and its per-slot cache.
+//! - [`targets`]: the targets of the repeated lookups: random ones, and near a boot node while
+//!   the routing table is small.
 //! - [`persist`]: the routing table and the local ENR, kept across a restart.
 //! - [`process`]: the `cl-discv5` process that `ethswarm-discv5.service` (`cl-node units`) runs.
 //!
@@ -24,6 +26,7 @@ pub mod process;
 pub mod server;
 pub mod service;
 pub mod subnet_query;
+pub mod targets;
 
 use ethswarm_proto::discv5 as pb;
 use ipc::Link;
