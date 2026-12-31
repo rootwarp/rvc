@@ -32,6 +32,8 @@ store-schema = { path = ".", features = ["test-hooks"] }
 # Same crate libmdbx links; tests read env flags and options straight from the C API.
 mdbx-sys.workspace = true
 proptest.workspace = true
+# tests/env.rs decodes a row as a reader of schema 3 does.
+snap.workspace = true
 tempfile.workspace = true
 # Test blocks (tests/common), built and encoded in code: no spec vectors.
 alloy-primitives.workspace = true

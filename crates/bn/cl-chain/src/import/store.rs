@@ -161,11 +161,18 @@ impl Disk {
         }
     }
 
-    /// Deletes the state parts of an import that failed. If that fails too, the next start does it.
-    fn drop_state_parts(&self) {
-        if let Err(error) = states::drop_orphans(&self.env) {
-            tracing::warn!(%error, "the state parts of a failed import stay until the next start");
-        }
+    /// Deletes the state parts of an import that failed, and gives the time of that, from the read of
+    /// their keys to the return of the commit. If it fails too, the next start does it.
+    fn drop_state_parts(&self) -> Option<Duration> {
+        let start = Instant::now();
+        let dropped = states::drop_orphans(&self.env);
+        let took = start.elapsed();
+        dropped
+            .inspect_err(|error| {
+                tracing::warn!(%error, "the state parts of a failed import stay until the next start");
+            })
+            .ok()
+            .map(|_| took)
     }
 }
 
@@ -397,6 +404,7 @@ impl ImportStore {
         deposits: &[(SignatureSet, bool)],
     ) -> Result<WriteTimes, StoreError> {
         self.write_block_with(block, block_root, deposits, None)
+            .map_err(|failed| failed.error)
     }
 
     /// [`Self::write_block`], and the epoch snapshot when `snap` says this block opens its epoch.
@@ -418,13 +426,18 @@ impl ImportStore {
     ///
     /// Returns the time of the transaction, from its begin to the return of the commit, and the ones of
     /// the parts. The import record is in neither.
+    ///
+    /// # Errors
+    ///
+    /// The import did not commit, or its record was not written. [`FailedWrite::parts`] has the parts
+    /// that it committed before, which are deleted again.
     pub(crate) fn write_block_with<E: EthSpec>(
         &mut self,
         block: &SignedBeaconBlock<E>,
         block_root: Root,
         deposits: &[(SignatureSet, bool)],
         mut snap: Option<EpochSnap<'_, E>>,
-    ) -> Result<WriteTimes, StoreError> {
+    ) -> Result<WriteTimes, FailedWrite> {
         let mut times = WriteTimes::default();
         let Some(disk) = &mut self.disk else {
             return Ok(times);
@@ -443,7 +456,14 @@ impl ImportStore {
                     disk.state_part_len,
                     |took| times.state_parts.push(took),
                 );
-                prepared = Some(ready.inspect_err(|_| disk.drop_state_parts())?);
+                match ready {
+                    Ok(ready) => prepared = Some(ready),
+                    Err(error) => {
+                        let delete = disk.drop_state_parts();
+                        let commits = times.state_parts.len();
+                        return Err(FailedWrite::new(error.into(), commits, delete));
+                    }
+                }
             }
         }
         let start = Instant::now();
@@ -523,10 +543,9 @@ impl ImportStore {
                 if let Some(snap) = snap.as_ref() {
                     disk.reload(snap.budget);
                 }
-                if !times.state_parts.is_empty() {
-                    disk.drop_state_parts();
-                }
-                return Err(error);
+                let commits = times.state_parts.len();
+                let delete = (commits > 0).then(|| disk.drop_state_parts()).flatten();
+                return Err(FailedWrite::new(error, commits, delete));
             }
         };
         times.import = start.elapsed();
@@ -535,12 +554,15 @@ impl ImportStore {
         }
         // The payload comes later, in its envelope. That verdict is a second frame
         // ([`Self::record_payload`]), after the row of the envelope ([`Self::write_envelope`]).
-        disk.files.record_import(&ImportRecord {
+        let record = ImportRecord {
             root: wrote.root,
             slot: wrote.slot,
             payload_status: PayloadStatus::Pending,
             el_status: ElStatus::NotVerified,
-        })?;
+        };
+        // The transaction is committed, so its parts are a snapshot.
+        let recorded = disk.files.record_import(&record);
+        recorded.map_err(|error| FailedWrite::new(error.into(), 0, None))?;
         Ok(times)
     }
 
@@ -691,6 +713,33 @@ pub(crate) struct WriteTimes {
     pub import: Duration,
     /// The ones before it that each stored a part of the state.
     pub state_parts: Vec<Duration>,
+}
+
+/// An import whose write failed.
+#[derive(Debug)]
+pub(crate) struct FailedWrite {
+    /// Why.
+    pub error: StoreError,
+    /// The parts of the state that it committed before. `None` if it committed none.
+    pub parts: Option<WastedParts>,
+}
+
+impl FailedWrite {
+    /// A failure with `error`, after `commits` part commits whose delete took `delete`.
+    fn new(error: StoreError, commits: usize, delete: Option<Duration>) -> Self {
+        let parts = (commits > 0).then_some(WastedParts { commits, delete });
+        Self { error, parts }
+    }
+}
+
+/// The parts of a state that an import committed before it failed. They are no snapshot.
+#[derive(Debug)]
+pub(crate) struct WastedParts {
+    /// How many commits stored them.
+    pub commits: usize,
+    /// How long their delete took, from the read of their keys to the return of the commit. `None` if
+    /// it failed: the parts then stay until the next start.
+    pub delete: Option<Duration>,
 }
 
 /// What one committed import wrote.

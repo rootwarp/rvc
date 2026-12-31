@@ -5,7 +5,11 @@ are folded into `docs/releases/vX.Y.Z.md` at release time.
 
 ## Store schema 4: update cl-store before cl-chain, or all services together
 
-cl-chain now stores a large state snapshot in parts, and upgrades the store to schema 4 when it starts. Restart all services together, or cl-store first and then cl-chain. A new cl-store answers `UNAVAILABLE` until cl-chain has upgraded the store, and then opens it. An old cl-store that stays open during the upgrade answers `INTERNAL` for each new state snapshot until you restart it with the new binary. An older cl-chain or cl-store refuses a store of schema 4. See "Update to a new store schema" in `crates/bn/cl-chain/README.md` (#1602, #2109).
+cl-chain now stores a large state snapshot in parts, and upgrades the store to schema 4 when it starts. Restart all services together, or cl-store first and then cl-chain. A new cl-store answers `UNAVAILABLE` until cl-chain has upgraded the store, and then opens it at a read. An old cl-store that stays open during the upgrade answers `INTERNAL` for each new snapshot of a state of more than 16 MiB of SSZ, which is in parts, until you restart it with the new binary. An older cl-chain or cl-store refuses a store of schema 4. See "Update to a new store schema" in `crates/bn/cl-chain/README.md` (#1602, #2109).
+
+## cl-chain: metrics of an import that fails after it stored parts of its state
+
+The first import of an epoch commits the parts of a large state before its own transaction. When that import then fails, cl-chain deletes the parts. `/metrics` of cl-chain now counts this: `chain_block_import_failed_after_state_parts_total` (these imports), `chain_state_part_wasted_commits_total` (their part commits) and the histogram `chain_state_part_delete_seconds` (the delete of the parts of one import, with the read of their keys). The three have no label, and an import that passes does not move them. The part commits of a failed import are not in `chain_state_part_commit_seconds` (#2109).
 
 ## cl-store: a validator list opens faster
 

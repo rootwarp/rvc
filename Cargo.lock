@@ -7605,6 +7605,7 @@ dependencies = [
  "mdbx-sys",
  "network-config",
  "proptest",
+ "snap",
  "ssz_types",
  "store-schema",
  "tempfile",

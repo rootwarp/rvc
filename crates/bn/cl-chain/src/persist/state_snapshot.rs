@@ -737,7 +737,7 @@ mod tests {
     use tree_hash::TreeHash;
 
     use super::*;
-    use crate::core::ChainCore;
+    use crate::core::{ChainCore, GossipMetrics};
     use crate::import::store::{EpochSnap, ImportStore};
     use crate::persist::budget::{Branch, Budget, Caps, Kind, Usage};
     use crate::persist::durable::{BaseFiles, Checkpoint, FileSet};
@@ -866,7 +866,12 @@ mod tests {
                     Some(snap_of(&mut post, Some(8), &budget, 0)),
                 )
                 .unwrap_err();
-            assert!(matches!(error, crate::import::store::StoreError::Stopped));
+            assert!(matches!(
+                error.error,
+                crate::import::store::StoreError::Stopped
+            ));
+            // The state is one piece: the import committed no part before.
+            assert!(error.parts.is_none());
             assert!(stored_block(&env, &blocked_root).is_none());
             assert!(state_rows(&env).iter().all(|row| row.0 != 6));
             assert_eq!(epochs_of(&state_rows(&env)), set_of(&[2, 5]));
@@ -1752,13 +1757,17 @@ mod tests {
             let snap = snap_of(&mut post, Some(8), &budget, 0);
             store.write_block_with(&block, Root::from(root), &[], Some(snap))
         };
-        write().unwrap_err();
+        let failed = write().unwrap_err();
         assert!(stored_block(&env, &root).is_none());
         assert_eq!((stored_parts(&env), state_rows(&env).len()), (0, 0));
         assert_eq!(budget.used(Kind::States), counter(&env));
+        // The failure tells its part commits, and the time of their delete.
+        let wasted = failed.parts.expect("the import committed parts");
+        assert!(wasted.delete.is_some());
 
         stop.store(false, Ordering::Relaxed);
         let times = write().unwrap();
+        assert_eq!(wasted.commits, times.state_parts.len());
         assert!(stored_block(&env, &root).is_some());
         assert_eq!(times.state_parts.len(), stored_parts(&env));
         let (state_root, parts) = parts_at(&env, 2);
@@ -1768,6 +1777,42 @@ mod tests {
         let bytes = parts.iter().map(|part| len_u64(part.len())).sum();
         assert_eq!(state_rows(&env), [(2, state_root, bytes)]);
         assert_eq!(counter(&env), Usage { bytes, items: 1 });
+    }
+
+    /// The core counts an import that fails after its parts: the import, its part commits, and one time of
+    /// their delete. The imports that pass, with parts or without, count nothing there, and the failed one
+    /// is no sample of a part commit.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_core_counts_an_import_that_fails_after_its_parts() {
+        let slots: Vec<u64> = (1..=15).collect();
+        let chain = drive_and(chained(&slots, false, None), |core, millis, _| {
+            let metrics = core.gossip_metrics_for_test().clone();
+            assert_eq!(metrics.failed_after_parts(), (0, 0, 0));
+            let part_commits = |metrics: &GossipMetrics| {
+                let mut registry = prometheus_client::registry::Registry::default();
+                metrics.register_in(&mut registry);
+                let mut text = String::new();
+                prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+                let count = "chain_state_part_commit_seconds_count ";
+                let line = text.lines().find_map(|line| line.strip_prefix(count));
+                line.unwrap().parse::<u64>().unwrap()
+            };
+            let passed = part_commits(&metrics);
+            assert!(passed > 1, "slot 8 opens an epoch with a state in parts");
+
+            let config = clock_at(millis, 16);
+            let (block, post) = child(core, 16, 15, &config);
+            let commits = compress_in(&post, PART).unwrap().len() as u64;
+            assert!(commits > 1);
+            core.fail_before_commit(|| true);
+            core.import_prepared_for_test(&block, &post, 15, None)
+                .unwrap_err();
+            assert_eq!(metrics.failed_after_parts(), (1, commits, 1));
+            assert_eq!(part_commits(&metrics), passed);
+        });
+        // The parts of the failed import are gone: only the snapshot of epoch 1 has parts.
+        assert_eq!(stored_parts(&chain.env), parts_at(&chain.env, 1).1.len());
     }
 
     /// Two forks open the same epoch. The import of the second stops before its commit. It takes its own

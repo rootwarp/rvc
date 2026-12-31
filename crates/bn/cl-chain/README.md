@@ -266,12 +266,15 @@ in one of these orders:
 2. cl-store first, then cl-chain.
 
 - **cl-store first.** The new cl-store does not open a store of the old schema. Its reads answer
-  `UNAVAILABLE`, and its log says `env schema version 3 needs a writer upgrade`. It tries again, at the
-  latest after 8 s, and opens the store when cl-chain has upgraded it. It needs no second restart.
+  `UNAVAILABLE`, and its log says `env schema version 3 needs a writer upgrade`. A read tries the open
+  again, and no timer does: the first read after a delay that grows from 250 ms to 8 s, or the first read
+  after cl-store subscribes to cl-chain. So cl-store opens the store at a read after cl-chain has upgraded
+  it. It needs no second restart.
 - **Not cl-chain first.** The old cl-store has the store open, and it looks at the schema only when it opens
   it. So it does not see the upgrade, and cl-chain starts. The old cl-store serves blocks and the old state
-  snapshots. For each state snapshot that cl-chain writes after the upgrade to schema 4, it answers
-  `INTERNAL`. Restart cl-store with the new binary to end this. No data is lost.
+  snapshots. It can also read a new snapshot of a state of at most 16 MiB of SSZ, which is still one value. A
+  larger state is stored in parts after the upgrade to schema 4, and for each such snapshot the old
+  cl-store answers `INTERNAL`. Restart cl-store with the new binary to end this. No data is lost.
 - **No way back.** An older cl-chain or cl-store refuses a store of a newer schema.
 
 ## Fast confirmation

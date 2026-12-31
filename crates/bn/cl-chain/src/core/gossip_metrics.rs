@@ -12,11 +12,19 @@
 //! The last three have two buckets for each factor of 2, and go from the call to the return of the
 //! commit.
 //!
+//! An import that fails after it committed parts of its state has no sample in these: its parts are no
+//! snapshot, and the core deletes them. Only such an import moves the three metrics of it:
+//!
+//! - `chain_block_import_failed_after_state_parts_total`: these imports.
+//! - `chain_state_part_wasted_commits_total`: the part commits of them.
+//! - `chain_state_part_delete_seconds`: the delete of the parts of one of them, from the read of their
+//!   keys to the return of the commit. Its buckets are the ones of a write.
+//!
 //! A bench needs the exact percentiles. For it, [`GossipMetrics::keep_raw_samples`] adds one series
 //! for each of the newest 4,096 raw durations of each time ([`RAW`]). `n` counts the durations from 0,
 //! so a reader sees a gap. A deployed cl-chain never calls it.
 
-use crate::import::store::WriteTimes;
+use crate::import::store::{WastedParts, WriteTimes};
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::counter::Counter;
@@ -96,6 +104,12 @@ pub struct GossipMetrics {
     state_part: Histogram,
     /// Time of the commit of a column chunk.
     column_chunk: Histogram,
+    /// Imports that failed after they committed parts of a state.
+    failed_after_parts: Counter,
+    /// The part commits of those imports.
+    wasted_parts: Counter,
+    /// Time of the delete of the parts of one of those imports.
+    part_delete: Histogram,
     /// The raw durations by [`Time`], if a bench asked for them.
     raw: Arc<OnceLock<RawLogs>>,
 }
@@ -120,6 +134,9 @@ impl Default for GossipMetrics {
             write: write_histogram(),
             state_part: write_histogram(),
             column_chunk: write_histogram(),
+            failed_after_parts: Counter::default(),
+            wasted_parts: Counter::default(),
+            part_delete: write_histogram(),
             raw: Arc::default(),
         }
     }
@@ -166,6 +183,21 @@ impl GossipMetrics {
             "Time of the write transaction of one chunk of columns, the wait for its lock included",
             self.column_chunk.clone(),
         );
+        registry.register(
+            "chain_block_import_failed_after_state_parts",
+            "Block imports that failed after they committed parts of a state snapshot",
+            self.failed_after_parts.clone(),
+        );
+        registry.register(
+            "chain_state_part_wasted_commits",
+            "Commits of one part of a state snapshot whose block import then failed",
+            self.wasted_parts.clone(),
+        );
+        registry.register(
+            "chain_state_part_delete_seconds",
+            "Time to delete the state parts of a block import that failed: the read of their keys and the write transaction, the wait for its lock included",
+            self.part_delete.clone(),
+        );
         registry.register_collector(Box::new(RawDurations(Arc::clone(&self.raw))));
     }
 
@@ -208,6 +240,15 @@ impl GossipMetrics {
         self.observe(&self.column_chunk, Time::ColumnChunk, elapsed);
     }
 
+    /// An import failed after it committed `parts`.
+    pub(crate) fn import_failed_after_parts(&self, parts: &WastedParts) {
+        self.failed_after_parts.inc();
+        self.wasted_parts.inc_by(parts.commits as u64);
+        if let Some(delete) = parts.delete {
+            self.part_delete.observe(delete.as_secs_f64());
+        }
+    }
+
     fn observe(&self, histogram: &Histogram, time: Time, elapsed: Duration) {
         histogram.observe(elapsed.as_secs_f64());
         let Some(raw) = self.raw.get() else { return };
@@ -233,6 +274,25 @@ impl GossipMetrics {
     #[cfg(test)]
     pub(crate) fn drops(&self, topic: &'static str) -> u64 {
         self.drops.get_or_create(&[("topic", topic)]).get()
+    }
+
+    /// The imports that failed after their parts, the part commits of them, and the deletes that have a
+    /// time, for a test.
+    #[cfg(test)]
+    pub(crate) fn failed_after_parts(&self) -> (u64, u64, u64) {
+        let mut registry = Registry::default();
+        registry.register("deletes", "", self.part_delete.clone());
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).expect("metrics encode");
+        let count = text
+            .lines()
+            .find_map(|line| line.strip_prefix("deletes_count "));
+        let deletes = count.and_then(|count| count.parse().ok()).expect("a count");
+        (
+            self.failed_after_parts.get(),
+            self.wasted_parts.get(),
+            deletes,
+        )
     }
 }
 
@@ -358,6 +418,40 @@ mod tests {
         metrics.column_chunk_written(Duration::from_micros(200));
     }
 
+    /// An import that failed after `commits` part commits. Their delete took 3 ms, or failed.
+    fn fail_after(metrics: &GossipMetrics, commits: usize, deleted: bool) {
+        metrics.import_failed_after_parts(&WastedParts {
+            commits,
+            delete: deleted.then_some(Duration::from_millis(3)),
+        });
+    }
+
+    /// Each import that fails after its parts counts itself and its part commits, and the delete of its
+    /// parts is one sample. A delete that failed has no time. The histograms of the imports that pass
+    /// get nothing.
+    #[test]
+    fn a_failed_import_counts_its_parts_and_their_delete() {
+        let metrics = raw_metrics();
+        assert_eq!(metrics.failed_after_parts(), (0, 0, 0));
+        fail_after(&metrics, 3, true);
+        fail_after(&metrics, 2, false);
+        assert_eq!(metrics.failed_after_parts(), (2, 5, 1));
+        let text = encode_metrics(&metrics);
+        for line in [
+            "chain_block_import_failed_after_state_parts_total 2\n",
+            "chain_state_part_wasted_commits_total 5\n",
+            "chain_state_part_delete_seconds_count 1\n",
+            "chain_state_part_delete_seconds_bucket{le=\"0.002\"} 0\n",
+            "chain_state_part_delete_seconds_bucket{le=\"0.004\"} 1\n",
+            "chain_block_import_seconds_count 0\n",
+            "chain_block_import_write_seconds_count 0\n",
+            "chain_state_part_commit_seconds_count 0\n",
+        ] {
+            assert!(text.contains(line), "{line} is missing:\n{text}");
+        }
+        assert!(!text.contains("_nanoseconds{"), "{text}");
+    }
+
     /// Without a bench, the series are the same ones after each import and each write.
     #[test]
     fn the_number_of_series_does_not_grow() {
@@ -370,6 +464,9 @@ mod tests {
         };
         let before = names(&encode_metrics(&metrics));
         (0..100).for_each(|_| observe_each(&metrics));
+        // The imports that pass leave the metrics of a failed import at 0.
+        assert_eq!(metrics.failed_after_parts(), (0, 0, 0));
+        (0..100).for_each(|_| fail_after(&metrics, 3, true));
         let text = encode_metrics(&metrics);
         assert_eq!(names(&text), before);
         assert!(!text.contains("_nanoseconds"), "{text}");
@@ -378,6 +475,7 @@ mod tests {
             ("chain_block_import_write_seconds", 100),
             ("chain_state_part_commit_seconds", 300),
             ("chain_column_chunk_commit_seconds", 100),
+            ("chain_state_part_delete_seconds", 100),
         ] {
             let line = format!("{name}_count {count}\n");
             assert!(text.contains(&line), "{line} is missing:\n{text}");

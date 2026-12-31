@@ -401,6 +401,46 @@ mod tests {
         }
     }
 
+    const KAT_PUBKEY: BLSPubkey = hex!("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30");
+
+    /// A validator of `KAT_PUBKEY` with the given balance, and activation and exit epochs.
+    fn kat_validator(effective_balance: Gwei, activation: Epoch, exit: Epoch) -> Validator {
+        Validator {
+            pubkey: KAT_PUBKEY,
+            withdrawal_credentials: Hash256::new(hex!(
+                "010000000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+            )),
+            effective_balance,
+            slashed: false,
+            activation_eligibility_epoch: activation,
+            activation_epoch: activation,
+            exit_epoch: exit,
+            withdrawable_epoch: exit,
+        }
+    }
+
+    /// remerkleable 0.1.28, whose `Validator` also gives the roots of `SPEC_VALIDATORS`: the validator
+    /// of only zeros, one whose four epochs are `FAR_FUTURE_EPOCH`, and an active one of genesis.
+    const KAT_ROOTS: [[u8; 32]; 3] = [
+        hex!("fa324a462bcb0f10c24c9e17c326a4e0ebad204feced523eccaf346c686f06ee"),
+        hex!("d01cae185a7f42300bab33704df98a0523247545f01b68dd2d67d3ab1ca655a1"),
+        hex!("ff0c3d101b3f2959a8782e8d2364af86162bb14d77f209350a301539577a56fd"),
+    ];
+
+    #[test]
+    fn a_validator_of_zeros_and_of_far_future_epochs_has_the_known_root() {
+        let zero = Validator {
+            pubkey: [0; 48],
+            withdrawal_credentials: Hash256::ZERO,
+            ..kat_validator(0, 0, 0)
+        };
+        let waits = kat_validator(0, FAR_FUTURE_EPOCH, FAR_FUTURE_EPOCH);
+        let active = kat_validator(32_000_000_000, 0, FAR_FUTURE_EPOCH);
+        for (validator, root) in [zero, waits, active].into_iter().zip(KAT_ROOTS) {
+            assert_eq!(validator.tree_hash_root().0, root, "{validator:?}");
+        }
+    }
+
     #[test]
     fn a_validator_has_one_length() {
         assert_eq!(<Validator as crate::caps::SszMaxLen>::ssz_max_len(), 121);

@@ -4820,7 +4820,12 @@ impl<E: Preset> ChainCore<E> {
                 }),
             )
             .map(|times| self.gossip_metrics.import_written(&times))
-            .map_err(|e| e.to_string())
+            .map_err(|failed| {
+                if let Some(parts) = &failed.parts {
+                    self.gossip_metrics.import_failed_after_parts(parts);
+                }
+                failed.error.to_string()
+            })
     }
 
     /// Arms `hook` so the next import stops after its rows are in the transaction and before
@@ -4897,6 +4902,12 @@ impl<E: Preset> ChainCore<E> {
         });
         let mut saved = post.clone();
         self.keep(block, root, &mut saved, parent_slot)
+    }
+
+    /// The metrics of the imports.
+    #[cfg(test)]
+    pub(crate) fn gossip_metrics_for_test(&self) -> &GossipMetrics {
+        &self.gossip_metrics
     }
 
     /// The account of [`Self::with_disk_budget`].

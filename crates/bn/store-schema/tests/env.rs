@@ -183,10 +183,13 @@ fn child_entry() {
             // Nothing tells it of the upgrade: its reads go on, and the old rows are the same.
             assert_eq!(meta_row(&reader, SCHEMA_VERSION_KEY), Some(4u64.to_be_bytes().to_vec()));
             assert_eq!(state(1).as_deref(), Some(WHOLE_STATE));
-            // It takes the record for a snappy value. The length in that is 0 and bytes follow, so it
-            // is refused and never served as a state.
+            // It takes the record for a snappy value. The length in that is 0 and bytes follow, so its
+            // decoder refuses it, and it is never served as a state.
             let record = state(2).unwrap();
             assert_eq!((record[0], record.len()), (0, RECORD_LEN));
+            assert_eq!(snap::raw::decompress_len(&record), Ok(0));
+            let inflated = snap::raw::Decoder::new().decompress(&record, &mut []);
+            assert!(inflated.is_err(), "{inflated:?}");
         }
         other => panic!("unknown child mode {other}"),
     }
