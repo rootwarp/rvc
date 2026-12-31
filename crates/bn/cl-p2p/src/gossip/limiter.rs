@@ -2,12 +2,19 @@
 //! in one slot than [`super::config::RateCaps`] allows is over the cap. The extra
 //! messages are IGNORE. They do not go to chain.v1 Validate. The sender takes an
 //! application-score penalty.
+//!
+//! [`ReceivedRates`] has the number that a cap must leave room for: the messages that one peer
+//! delivered on one topic in one slot, before any check.
 
 use super::config::RateCaps;
 use libp2p::gossipsub::TopicHash;
 use libp2p::PeerId;
-use prometheus_client::metrics::family::Family;
+use p2p_wire::gossip::{GossipKind, GossipTopic};
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::{Family, MetricConstructor};
+use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -172,7 +179,7 @@ pub struct TopicLimiter {
     buckets: HashMap<(PeerId, TopicHash), Bucket>,
     /// Oldest first.
     order: VecDeque<(PeerId, TopicHash)>,
-    exceeded: Family<TopicLabel, prometheus_client::metrics::counter::Counter>,
+    exceeded: Family<TopicLabel, Counter>,
 }
 
 /// The `topic` label of `topic_cap_exceeded_total`.
@@ -271,15 +278,167 @@ impl TopicLimiter {
     }
 
     fn slot_of(&self, now: SystemTime) -> u64 {
-        let now_ms = now
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        now_ms.saturating_sub(self.genesis_ms) / self.slot_ms
+        wall_slot(now, self.genesis_ms, self.slot_ms)
     }
 
     fn touch(&mut self, key: (PeerId, TopicHash)) {
         self.order.retain(|k| k != &key);
         self.order.push_back(key);
+    }
+}
+
+/// The slot of `now` on a network with slots of `slot_ms` from `genesis_ms`. 0 before genesis.
+fn wall_slot(now: SystemTime, genesis_ms: u64, slot_ms: u64) -> u64 {
+    let now_ms = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    now_ms.saturating_sub(genesis_ms) / slot_ms.max(1)
+}
+
+/// The `kind` label of `topic_peer_slot_received`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
+struct KindLabel {
+    kind: &'static str,
+}
+
+/// One topic of each kind, with the name of the kind: the series of `topic_peer_slot_received`.
+const KINDS: [(GossipKind, &str); 10] = [
+    (GossipKind::BeaconBlock, "beacon_block"),
+    (
+        GossipKind::BeaconAggregateAndProof,
+        "beacon_aggregate_and_proof",
+    ),
+    (
+        GossipKind::BeaconAttestation { subnet_id: 0 },
+        "beacon_attestation",
+    ),
+    (
+        GossipKind::DataColumnSidecar { subnet_id: 0 },
+        "data_column_sidecar",
+    ),
+    (GossipKind::ExecutionPayloadBid, "execution_payload_bid"),
+    (GossipKind::ExecutionPayload, "execution_payload"),
+    (
+        GossipKind::PayloadAttestationMessage,
+        "payload_attestation_message",
+    ),
+    (GossipKind::VoluntaryExit, "voluntary_exit"),
+    (GossipKind::ProposerSlashing, "proposer_slashing"),
+    (GossipKind::AttesterSlashing, "attester_slashing"),
+];
+
+/// The bounds of the buckets of `topic_peer_slot_received`: each cap of `caps`, and the powers of
+/// two up to twice the highest one. So the part of the samples over a cap can be read.
+fn received_bounds(caps: &RateCaps) -> Vec<f64> {
+    let caps = KINDS.map(|(kind, _)| caps.cap(kind));
+    let top = caps.iter().copied().max().unwrap_or(1).saturating_mul(2);
+    let powers = std::iter::successors(Some(1u32), |n| n.checked_mul(2));
+    let mut bounds: Vec<u32> = powers.take_while(|n| *n <= top).chain(caps).collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds.into_iter().map(f64::from).collect()
+}
+
+/// A histogram with the bounds of [`received_bounds`].
+#[derive(Clone, Debug)]
+struct ReceivedBuckets(Arc<[f64]>);
+
+impl MetricConstructor<Histogram> for ReceivedBuckets {
+    fn new_metric(&self) -> Histogram {
+        Histogram::new(self.0.iter().copied())
+    }
+}
+
+/// The messages that one peer delivered on one topic in one slot: the histogram
+/// `topic_peer_slot_received{kind}`.
+///
+/// It counts what gossipsub delivers, before the prefilter and the limiter: the first copy of each
+/// message of a subscribed topic, also one that ends in IGNORE or REJECT. A cap of [`RateCaps`]
+/// must leave room for that count of an honest peer.
+///
+/// At the end of a slot, each pair of a peer and a topic with a message in that slot gives one
+/// sample. So a peer that sends a burst is one sample, and it does not move the median. A slot
+/// ends with the first message of a later slot. The subnets of a kind share one series, and each
+/// subnet counts for itself, as it does for its cap. Each kind has its series from the start.
+///
+/// The table has the pairs of the current slot only, at most [`MAX_LIMITER_ENTRIES`]: less than
+/// 2 MiB. A message of a pair past that bound is not counted, and
+/// `topic_peer_slot_uncounted_total` counts it.
+///
+/// A wall clock that steps back by less than two slots keeps the counts: the message counts for
+/// the slot that the table has. A longer step ends that slot.
+#[derive(Debug)]
+pub struct ReceivedRates {
+    slot_ms: u64,
+    genesis_ms: u64,
+    slot: u64,
+    counts: HashMap<(PeerId, GossipTopic), u32>,
+    /// In the order of [`KINDS`].
+    samples: [Histogram; 10],
+    uncounted: Counter,
+}
+
+impl ReceivedRates {
+    /// The rates of a network with slots of `slot_ms` from `genesis_ms`, on `registry`. The caps
+    /// of `caps` are bounds of the buckets.
+    #[must_use]
+    pub fn new(caps: &RateCaps, slot_ms: u64, genesis_ms: u64, registry: &mut Registry) -> Self {
+        let buckets = ReceivedBuckets(received_bounds(caps).into());
+        let family = Family::<KindLabel, Histogram, _>::new_with_constructor(buckets);
+        registry.register(
+            "topic_peer_slot_received",
+            "The messages that one peer delivered on one topic of the kind in one slot",
+            family.clone(),
+        );
+        let uncounted = Counter::default();
+        registry.register(
+            "topic_peer_slot_uncounted",
+            "Messages that topic_peer_slot_received did not count, because its table was full",
+            uncounted.clone(),
+        );
+        Self {
+            slot_ms,
+            genesis_ms,
+            slot: 0,
+            counts: HashMap::new(),
+            samples: KINDS.map(|(_, kind)| family.get_or_create(&KindLabel { kind }).clone()),
+            uncounted,
+        }
+    }
+
+    /// Counts one message of `peer` on `topic` at `now`.
+    pub fn observe(&mut self, peer: PeerId, topic: &str, now: SystemTime) {
+        let Ok(topic) = GossipTopic::parse(topic) else {
+            return;
+        };
+        let slot = wall_slot(now, self.genesis_ms, self.slot_ms);
+        if slot > self.slot || slot.saturating_add(1) < self.slot {
+            self.end_slot();
+            self.slot = slot;
+        }
+        let full = self.counts.len() >= MAX_LIMITER_ENTRIES;
+        match self.counts.entry((peer, topic)) {
+            Entry::Occupied(mut held) => *held.get_mut() = held.get().saturating_add(1),
+            Entry::Vacant(_) if full => {
+                self.uncounted.inc();
+            }
+            Entry::Vacant(free) => {
+                free.insert(1);
+            }
+        }
+    }
+
+    /// Gives the histograms one sample for each pair of the table, and empties the table.
+    fn end_slot(&mut self) {
+        for ((_, topic), count) in self.counts.drain() {
+            let kind = std::mem::discriminant(&topic.kind);
+            let series = KINDS
+                .iter()
+                .position(|(k, _)| std::mem::discriminant(k) == kind);
+            if let Some(series) = series {
+                self.samples[series].observe(f64::from(count));
+            }
+        }
     }
 }
 
@@ -468,8 +627,8 @@ mod tests {
     /// the same caps to its limiter ([`RateCaps::ac7`] of the mainnet preset).
     ///
     /// This is not the rate that a node receives: a peer also forwards messages that the node
-    /// does not accept. The bid cap of 20 has room for one such message above the 19 accepted
-    /// bids of the busiest slot (issue 2122).
+    /// does not accept. `bridge::tests::an_honest_bid_peer_takes_no_penalty_in_an_epoch` has that
+    /// case for the bids (issue 2122), and [`ReceivedRates`] measures it on a network.
     #[test]
     fn hoodi_accepted_rates_stay_within_the_shipped_caps() {
         use consensus_types::Mainnet;
@@ -503,6 +662,149 @@ mod tests {
             .filter(|l| l.starts_with("topic_cap_exceeded_total{") && !l.ends_with(" 0"))
             .collect();
         assert!(hits.is_empty(), "the replay raised the metric: {hits:?}");
+    }
+
+    /// The rates of the caps that ship, and the registry with their metrics.
+    fn received() -> (ReceivedRates, Registry) {
+        let mut registry = Registry::default();
+        let caps = RateCaps::ac7::<consensus_types::Mainnet>();
+        let rates = ReceivedRates::new(&caps, SLOT_MS, GENESIS_MS, &mut registry);
+        (rates, registry)
+    }
+
+    /// The value of the line of `registry` that starts with `name` and has each of `labels`.
+    fn metric(registry: &Registry, name: &str, labels: &[String]) -> u64 {
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+        let ours = |l: &&str| l.starts_with(name) && labels.iter().all(|label| l.contains(label));
+        let value = text.lines().find(ours).and_then(|l| l.rsplit(' ').next());
+        let value = value.map(|v| v.trim_end_matches(".0"));
+        value.and_then(|v| v.parse().ok()).expect(name)
+    }
+
+    /// The samples of `kind` in `registry` that are at most `le`.
+    fn samples(registry: &Registry, kind: &str, le: &str) -> u64 {
+        let labels = [format!("kind=\"{kind}\""), format!("le=\"{le}\"")];
+        metric(registry, "topic_peer_slot_received_bucket{", &labels)
+    }
+
+    /// A slot gives one sample for each pair of a peer and a topic, when it ends. So the burst of
+    /// one peer is one sample of ten, and the others stay where they are.
+    #[test]
+    fn a_burst_of_one_peer_is_one_sample() {
+        let (mut rates, registry) = received();
+        let subnet = |n| subnet_topic(GossipKind::BeaconAttestation { subnet_id: 37 }, n);
+        let mut send = |peer, topic: &TopicHash, slot, count| {
+            for i in 0..count {
+                rates.observe(peer, topic.as_str(), at_slot(slot, i % SLOT_MS));
+            }
+        };
+        let honest = [(); 8].map(|()| PeerId::random());
+        for peer in honest {
+            send(peer, &subnet(0), 1, 5);
+        }
+        send(honest[0], &subnet(1), 1, 7);
+        send(PeerId::random(), &subnet(0), 1, 10_000);
+        assert_eq!(samples(&registry, "beacon_attestation", "+Inf"), 0);
+
+        send(honest[0], &topic(), 2, 1);
+        assert_eq!(samples(&registry, "beacon_attestation", "4.0"), 0);
+        assert_eq!(samples(&registry, "beacon_attestation", "8.0"), 9);
+        assert_eq!(samples(&registry, "beacon_attestation", "8192.0"), 9);
+        assert_eq!(samples(&registry, "beacon_attestation", "+Inf"), 10);
+        assert_eq!(samples(&registry, "beacon_block", "+Inf"), 0);
+        send(honest[0], &topic(), 3, 1);
+        assert_eq!(samples(&registry, "beacon_block", "1.0"), 1);
+        assert_eq!(samples(&registry, "beacon_attestation", "+Inf"), 10);
+    }
+
+    /// A wall clock that steps back over the start of the slot keeps the counts: the peer has one
+    /// sample of all its messages. A step back of two slots or more ends the slot.
+    #[test]
+    fn a_step_back_of_the_clock_keeps_the_counts() {
+        let (mut rates, registry) = received();
+        let (peer, block) = (PeerId::random(), topic());
+        let mut send = |slot, offset, count| {
+            for _ in 0..count {
+                rates.observe(peer, block.as_str(), at_slot(slot, offset));
+            }
+        };
+        send(5, 0, 10);
+        send(4, SLOT_MS - 100, 1);
+        send(5, 100, 12);
+        send(6, 0, 1);
+        assert_eq!(samples(&registry, "beacon_block", "+Inf"), 1);
+        let block = ["kind=\"beacon_block\"".to_owned()];
+        assert_eq!(
+            metric(&registry, "topic_peer_slot_received_sum{", &block),
+            23
+        );
+
+        send(2, 0, 1);
+        assert_eq!(samples(&registry, "beacon_block", "+Inf"), 2);
+    }
+
+    /// The histogram has the same series from the start, whatever the subnets, the fork digests
+    /// and the peers, and each cap that ships is the bound of a bucket.
+    #[test]
+    fn the_received_rates_have_a_fixed_number_of_series() {
+        let (mut rates, registry) = received();
+        let series = |registry: &Registry| {
+            let mut text = String::new();
+            prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+            let ours = |l: &&str| l.starts_with("topic_peer_slot_received_");
+            text.lines().filter(ours).count()
+        };
+        // 14 powers of two up to 8,192, the caps 3, 38 and 978, and +Inf, the sum and the count.
+        let at_start = series(&registry);
+        assert_eq!(at_start, 10 * (14 + 3 + 3));
+        let caps = RateCaps::ac7::<consensus_types::Mainnet>();
+        for (kind, name) in KINDS {
+            let le = format!("{}.0", caps.cap(kind));
+            assert_eq!(samples(&registry, name, &le), 0, "{name}");
+        }
+
+        let peer = PeerId::random();
+        let subnets = (0..64)
+            .map(|subnet_id| GossipKind::BeaconAttestation { subnet_id })
+            .chain((0..128).map(|subnet_id| GossipKind::DataColumnSidecar { subnet_id }));
+        let kinds = subnets.chain(KINDS.map(|(kind, _)| kind));
+        for (kind, digest) in kinds.flat_map(|kind| [(kind, [0; 4]), (kind, [1; 4])]) {
+            let topic = GossipTopic::new(digest, kind).to_string();
+            rates.observe(peer, &topic, at_slot(1, 0));
+        }
+        rates.observe(peer, "not a topic", at_slot(2, 0));
+        rates.observe(peer, topic().as_str(), at_slot(2, 0));
+        assert_eq!(series(&registry), at_start);
+        assert_eq!(samples(&registry, "beacon_attestation", "+Inf"), 2 * 64);
+        assert_eq!(samples(&registry, "data_column_sidecar", "+Inf"), 2 * 128);
+        assert_eq!(samples(&registry, "execution_payload_bid", "+Inf"), 2);
+    }
+
+    /// The table of a slot stays within [`MAX_LIMITER_ENTRIES`]. A message of a new pair past the
+    /// bound is not counted and raises `topic_peer_slot_uncounted_total`. A pair of the table
+    /// still counts.
+    #[test]
+    fn a_full_table_of_received_rates_is_visible() {
+        let (mut rates, registry) = received();
+        let (first, block) = (PeerId::random(), topic());
+        rates.observe(first, block.as_str(), at_slot(1, 0));
+        for _ in 0..MAX_LIMITER_ENTRIES + 4 {
+            rates.observe(PeerId::random(), block.as_str(), at_slot(1, 0));
+            assert!(rates.counts.len() <= MAX_LIMITER_ENTRIES);
+        }
+        assert_eq!(rates.counts.len(), MAX_LIMITER_ENTRIES);
+        assert_eq!(metric(&registry, "topic_peer_slot_uncounted_total", &[]), 5);
+        // A table of twice the bound, should the map keep that many places.
+        let place = std::mem::size_of::<((PeerId, GossipTopic), u32)>() + 1;
+        assert!(2 * MAX_LIMITER_ENTRIES * place < 2 << 20, "{place}");
+
+        rates.observe(first, block.as_str(), at_slot(1, 0));
+        rates.observe(first, block.as_str(), at_slot(2, 0));
+        assert_eq!(metric(&registry, "topic_peer_slot_uncounted_total", &[]), 5);
+        let all = samples(&registry, "beacon_block", "+Inf");
+        assert_eq!(all, MAX_LIMITER_ENTRIES as u64);
+        assert_eq!(samples(&registry, "beacon_block", "1.0"), all - 1);
     }
 
     /// The offense map stays within [`MAX_CAP_OFFENSE_PEERS`]. A later peer drops

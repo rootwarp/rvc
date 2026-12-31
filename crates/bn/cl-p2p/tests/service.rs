@@ -581,6 +581,9 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
         // The lanes to cl-chain's Validate, with no key for them, and the column answers to peers.
         "p2p_gossip_handoff_total{lane=\"blocks\",result=\"answered\"} 0",
         "# TYPE rpc_column_sidecars_answered counter",
+        // The messages of one peer on one topic in one slot, before the prefilter.
+        "topic_peer_slot_received_count{kind=\"beacon_block\"} 0",
+        "topic_peer_slot_uncounted_total 0",
     ] {
         assert!(metrics.contains(name), "{name}:\n{metrics}");
     }

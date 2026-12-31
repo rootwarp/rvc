@@ -352,6 +352,32 @@ pub struct GossipConfig {
 /// these operations, so the cap is above an honest burst and still bounds a flood.
 pub const OPERATION_FLOOD_CAP: u32 = 4_096;
 
+/// The most bids that the reference node accepted in one slot of the Hoodi capture of 2026-12-30
+/// (issue 1494): 2,971 slots of the wall clock, p50 4, p90 10, p99 15.
+///
+/// A node forwards a bid only after it accepted the bid itself: the first of a builder for a slot
+/// and a parent, and only above the best value that it saw for them
+/// (`validate_execution_payload_bid_gossip`, gloas/p2p-interface.md, consensus-specs
+/// v1.7.0-beta.4). So this is also the most bids that one honest mesh peer sent in one slot. The
+/// order of arrival at that peer is not ours, so our node ends some of them in IGNORE.
+///
+/// The specification has no bound: a slot has one such bid for each active builder, each parent
+/// and each of the two slots that a bid can name, when they arrive in the order of their values.
+pub const CAPTURED_BIDS_PER_SLOT: u32 = 19;
+
+/// The headroom of a cap that [`RateCaps::spec_derived`] takes from a count: twice that count.
+const HEADROOM: u32 = 2;
+
+/// Flood bound of one peer on `execution_payload_bid` in one slot: [`CAPTURED_BIDS_PER_SLOT`]
+/// times the `HEADROOM` of 2 of the other caps of [`RateCaps::spec_derived`]. The limiter counts
+/// a bid before its validation, so the cap has room for the bids of an honest peer that our node
+/// ends in IGNORE (issue 2122).
+///
+/// The service does not judge a bid: its prefilter ends each one in IGNORE before the limiter.
+/// This cap applies when bids have a decoder. A bid is then one message of the votes lane, where
+/// one peer has room for 2,048 messages, and the cap of a PTC message is 1,024.
+pub const BID_FLOOD_CAP: u32 = HEADROOM * CAPTURED_BIDS_PER_SLOT;
+
 /// The messages that one peer may send on one topic in one slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RateCaps {
@@ -394,12 +420,12 @@ impl RateCaps {
     /// Gossip has no per-slot inclusion limit on exits or slashings. Those three
     /// topics use [`OPERATION_FLOOD_CAP`], a flood bound that an honest burst does
     /// not hit. The block inclusion maxima stay on scoring, not on these caps.
+    ///
+    /// The specification has no maximum of bids either. Their cap is [`BID_FLOOD_CAP`].
     #[must_use]
     pub fn spec_derived<E: EthSpec>() -> Self {
         use typenum::Unsigned as _;
-        const HEADROOM: u32 = 2;
         const TARGET_AGGREGATORS_PER_COMMITTEE: u32 = 16;
-        const BIDS_PER_SLOT: u32 = 10;
         let attestations = 1_000_000u32 / u32::try_from(E::slots_per_epoch()).unwrap_or(32);
         let attestation_subnet = attestations
             .div_ceil(
@@ -419,7 +445,7 @@ impl RateCaps {
             per_kind: vec![
                 (GossipKind::BeaconBlock, HEADROOM),
                 (GossipKind::ExecutionPayload, HEADROOM),
-                (GossipKind::ExecutionPayloadBid, BIDS_PER_SLOT * HEADROOM),
+                (GossipKind::ExecutionPayloadBid, BID_FLOOD_CAP),
                 (
                     GossipKind::PayloadAttestationMessage,
                     u32::try_from(E::PtcSize::to_u64()).unwrap_or(512) * HEADROOM,
@@ -832,6 +858,31 @@ mod tests {
                 assert!(size.is_some_and(|cap| cap > 0), "{kind}: size");
             }
         }
+    }
+
+    /// Each cap of the table "Rate caps" of the README is the cap that the service gives its limiter
+    /// for the mainnet preset, and the table has every kind of topic.
+    #[test]
+    fn the_readme_has_the_shipped_rate_caps() {
+        let readme = include_str!("../../README.md");
+        let (_, section) = readme.split_once("### Rate caps\n").unwrap();
+        let (section, _) = section.split_once("\n### ").unwrap();
+        let shipped = RateCaps::ac7::<Mainnet>();
+        let mut kinds = Vec::new();
+        for row in section.lines().filter(|l| l.starts_with("| `")) {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let cap: u32 = cells[2].replace(',', "").parse().expect(row);
+            for name in cells[1].split(", ") {
+                let name = name.trim_matches('`').replace("{subnet_id}", "0");
+                let topic = GossipTopic::parse(&format!("/eth2/00000000/{name}/ssz_snappy"));
+                let kind = topic.expect(row).kind;
+                assert_eq!(cap, shipped.cap(kind), "{row}");
+                kinds.push(kind);
+            }
+        }
+        kinds.sort_by_key(ToString::to_string);
+        kinds.dedup();
+        assert_eq!(kinds.len(), shipped.per_kind.len(), "{kinds:?}");
     }
 
     fn config() -> GossipConfig {

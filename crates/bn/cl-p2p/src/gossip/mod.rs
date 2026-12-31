@@ -32,7 +32,9 @@ pub use config::{GossipConfig, RateCaps, TopicSet, WireTransform};
 pub use ignore_all::{
     Captured, Handled, Handler, IgnoreAll, IgnoreAllEvent, ProbeGossipsub, ValidationSink,
 };
-pub use limiter::{Admit, CapHits, TopicLimiter, MAX_CAP_OFFENSE_PEERS, MAX_LIMITER_ENTRIES};
+pub use limiter::{
+    Admit, CapHits, ReceivedRates, TopicLimiter, MAX_CAP_OFFENSE_PEERS, MAX_LIMITER_ENTRIES,
+};
 pub use topics::{ByteBudget, TopicList, TopicListError, MAX_FORK_DIGESTS};
 
 use libp2p::gossipsub::{ConfigBuilderError, SubscriptionError};

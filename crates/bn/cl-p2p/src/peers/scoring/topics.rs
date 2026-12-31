@@ -96,6 +96,10 @@ pub const ACTIVE_VALIDATORS: u64 = 1_000_000;
 /// The bids of a slot that are worth a forward \[est\]. The specification has no bound: each
 /// builder has one for a parent, if it is above the best one so far (gloas/p2p-interface.md,
 /// `execution_payload_bid`).
+///
+/// This is the rate that a first delivery is worth (P2), not a limit: the reference node of the
+/// Hoodi capture accepted 4 bids in the median slot and 10 in 9 slots of 10 (issue 1494). The
+/// limit of one peer is [`crate::gossip::config::BID_FLOOD_CAP`], from the busiest slot.
 const BIDS_PER_SLOT: f64 = 10.0;
 
 /// The weight of P3 and of P3b: off (see the module docs).

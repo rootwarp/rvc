@@ -6,7 +6,7 @@
 //! message that passed the prefilter is IGNORE and Validate is not called. The inner handler
 //! runs only while [`Health::may_validate`] is true.
 
-use super::limiter::{Admit, CapHits, TopicLimiter};
+use super::limiter::{Admit, CapHits, ReceivedRates, TopicLimiter};
 use super::{Captured, Handled, Handler};
 use crate::chain_link::Health;
 use consensus_types::EthSpec;
@@ -42,6 +42,29 @@ pub fn with_rate_limit(
     })
 }
 
+/// Counts each message on `rates`, then runs `inner`.
+pub fn with_received_rates(mut rates: ReceivedRates, mut inner: Handler) -> Handler {
+    Box::new(move |captured: Captured| {
+        rates.observe(captured.source, &captured.topic, captured.recv_wall);
+        inner(captured)
+    })
+}
+
+/// The gossip handler of the service, in its order: the count of `rates`, the prefilter, the rate
+/// limiter, the grace of `health`, then `inner`. So the count has every message that gossipsub
+/// delivers, and a message that the prefilter ends in IGNORE or REJECT does not spend a cap.
+pub fn service_chain<E: EthSpec>(
+    rates: ReceivedRates,
+    prefilter: Prefilter<E>,
+    limiter: Arc<Mutex<TopicLimiter>>,
+    hits: CapHits,
+    health: Arc<Health>,
+    inner: Handler,
+) -> Handler {
+    let limited = with_rate_limit(limiter, hits, with_grace(health, inner));
+    with_received_rates(rates, with_prefilter(prefilter, limited))
+}
+
 /// Wraps `inner` so that a down chain.v1 IGNOREs without a Validate call.
 pub fn with_grace(health: Arc<Health>, mut inner: Handler) -> Handler {
     Box::new(move |captured: Captured| {
@@ -75,6 +98,7 @@ fn unix_ms(at: SystemTime) -> u64 {
 mod tests {
     use super::*;
     use crate::chain_link::Health;
+    use crate::gossip::config::{BID_FLOOD_CAP, CAPTURED_BIDS_PER_SLOT as CAPTURED_BIDS};
     use consensus_types::Mainnet;
     use libp2p::PeerId;
     use network_config::{ChainConfig, Network};
@@ -357,6 +381,187 @@ mod tests {
         assert!(
             score > DEFAULT_GRAYLIST_THRESHOLD,
             "Two over-cap slots more than one epoch apart must stay above the graylist. Score: {score}."
+        );
+    }
+
+    /// Bid `n` of `peer` in the wall-clock slot `slot` of a network with genesis at 0.
+    fn bid(peer: PeerId, slot: u64, n: u32) -> Captured {
+        let at = Duration::from_millis(slot * 12_000 + u64::from(n));
+        Captured {
+            recv_mono: Instant::now(),
+            recv_wall: UNIX_EPOCH + at,
+            topic: GossipTopic::new([1, 2, 3, 4], GossipKind::ExecutionPayloadBid).to_string(),
+            message_id: [slot.to_le_bytes().as_slice(), n.to_le_bytes().as_slice()].concat(),
+            source: peer,
+            data: vec![0; 8],
+        }
+    }
+
+    /// The limiter of the service for the mainnet preset in front of a counting handler.
+    fn bid_bridge() -> (Handler, CapHits, Arc<AtomicU64>, u32) {
+        let caps = crate::gossip::RateCaps::ac7::<Mainnet>();
+        let cap = caps.cap(GossipKind::ExecutionPayloadBid);
+        let limiter = TopicLimiter::new(caps, 12_000, 0, &mut Registry::default());
+        let hits = CapHits::new(32);
+        let (inner, calls) = counting_inner();
+        let bridge = with_rate_limit(Arc::new(Mutex::new(limiter)), hits.clone(), inner);
+        (bridge, hits, calls, cap)
+    }
+
+    /// Issue 2122. A peer forwards only a bid that it accepted itself, so one honest mesh peer
+    /// sends in a slot at most what one node accepts in a slot. The limiter counts before the
+    /// validation, so it also counts the bids of that peer that our node ends in IGNORE. Such a
+    /// peer takes no penalty in any slot of an epoch: with the 19 bids of the busiest slot of the
+    /// capture, with 21 and 25, and with twice the 19.
+    #[test]
+    fn an_honest_bid_peer_takes_no_penalty_in_an_epoch() {
+        for in_slot in [CAPTURED_BIDS, 21, 25, 2 * CAPTURED_BIDS] {
+            let (mut bridge, hits, calls, cap) = bid_bridge();
+            let peer = PeerId::random();
+            for slot in 1..=32 {
+                for n in 0..in_slot {
+                    assert_eq!(
+                        bridge(bid(peer, slot, n)),
+                        Handled::Later,
+                        "bid {n} of {in_slot} in slot {slot} is over the cap of {cap}"
+                    );
+                }
+            }
+            assert!(hits.drain().is_empty(), "{in_slot} bids in a slot");
+            assert_eq!(calls.load(Ordering::SeqCst), 32 * u64::from(in_slot));
+        }
+        assert_eq!((CAPTURED_BIDS, BID_FLOOD_CAP), (19, 38));
+    }
+
+    /// A flood is still over the cap. The bids past the cap are IGNORE and do not go to Validate,
+    /// so a peer costs cl-chain at most the cap in a slot. Each one takes the mesh-eviction
+    /// penalty, and the second slot inside an epoch takes the peer below the graylist.
+    #[test]
+    fn a_bid_flood_is_ignored_and_penalised() {
+        use crate::peers::scoring::{
+            global_params, PeerPenalties, CAP_PENALTY_POINTS, DEFAULT_GRAYLIST_THRESHOLD,
+        };
+
+        let (mut bridge, hits, calls, cap) = bid_bridge();
+        let flood = 40;
+        assert!(
+            cap < flood,
+            "a flood of {flood} bids in a slot is within the cap of {cap}"
+        );
+        let over = f64::from(flood - cap);
+        let peer = PeerId::random();
+        let mut penalties = PeerPenalties::new(&global_params(12_000, 32));
+        let mut slot_of_flood = |slot: u64| {
+            let ignored = (0..flood)
+                .filter(|n| bridge(bid(peer, slot, *n)) == Handled::Ignore)
+                .count();
+            assert_eq!(ignored, (flood - cap) as usize, "slot {slot}");
+            // As the owner of the swarm applies them: once for each message past the cap.
+            let mut score = 0.0;
+            for hit in hits.drain() {
+                score = penalties.record(hit, hits.penalty_points(hit), None);
+            }
+            score
+        };
+        let first = slot_of_flood(1);
+        assert_eq!(first, -over * CAP_PENALTY_POINTS);
+        assert!(first > DEFAULT_GRAYLIST_THRESHOLD, "{first}");
+        let second = slot_of_flood(2);
+        assert!(second < DEFAULT_GRAYLIST_THRESHOLD, "{second}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2 * u64::from(cap));
+    }
+
+    /// The service does not judge a bid: the prefilter ends each one in IGNORE, before the
+    /// limiter. So no bid spends the cap or takes a penalty, however many a peer sends. The same
+    /// bids past the prefilter are over the cap, as they will be when bids have a decoder.
+    #[test]
+    fn a_bid_does_not_reach_the_limiter_of_the_service() {
+        let (_, prefilter, digest, slot) = sepolia();
+        let genesis_ms = Network::Sepolia.genesis().unwrap().genesis_time * 1000;
+        let sent = |peer: PeerId, slot: u64, n: u32| Captured {
+            recv_wall: UNIX_EPOCH + Duration::from_millis(genesis_ms + slot * 12_000),
+            topic: GossipTopic::new(digest, GossipKind::ExecutionPayloadBid).to_string(),
+            ..bid(peer, slot, n)
+        };
+        let chain = |service: bool| {
+            let mut registry = Registry::default();
+            let caps = crate::gossip::RateCaps::ac7::<Mainnet>();
+            let rates = ReceivedRates::new(&caps, 12_000, genesis_ms, &mut registry);
+            let limiter = TopicLimiter::new(caps, 12_000, genesis_ms, &mut registry);
+            let limiter = Arc::new(Mutex::new(limiter));
+            let hits = CapHits::new(32);
+            let (inner, calls) = counting_inner();
+            let bridge = if service {
+                let health = Arc::new(Health::new(Duration::from_secs(12), 32));
+                let prefilter = prefilter.clone();
+                service_chain(rates, prefilter, limiter, hits.clone(), health, inner)
+            } else {
+                with_rate_limit(limiter, hits.clone(), inner)
+            };
+            (bridge, hits, calls)
+        };
+        let peer = PeerId::random();
+        for in_slot in [21, 25, 40] {
+            let (mut bridge, hits, calls) = chain(true);
+            for slot in slot..slot + 3 {
+                for n in 0..in_slot {
+                    assert_eq!(bridge(sent(peer, slot, n)), Handled::Ignore);
+                }
+            }
+            assert!(hits.drain().is_empty(), "{in_slot} bids in a slot");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "no bid goes to Validate");
+        }
+        let (mut bridge, hits, _) = chain(false);
+        for n in 0..40 {
+            let _ = bridge(sent(peer, slot, n));
+        }
+        assert!(
+            !hits.drain().is_empty(),
+            "40 bids at the limiter are a flood"
+        );
+    }
+
+    /// The received rates of the service have the bids that the prefilter ends in IGNORE. So a
+    /// run of a node whose topic list names `execution_payload_bid` gives the bids of one peer in
+    /// one slot: here one sample of 25, which is over 16 and at most 32.
+    #[test]
+    fn the_received_rates_count_a_bid_that_the_prefilter_ignores() {
+        let (_, prefilter, digest, slot) = sepolia();
+        let genesis_ms = Network::Sepolia.genesis().unwrap().genesis_time * 1000;
+        let mut registry = Registry::default();
+        let caps = crate::gossip::RateCaps::ac7::<Mainnet>();
+        let rates = ReceivedRates::new(&caps, 12_000, genesis_ms, &mut registry);
+        let limiter = TopicLimiter::new(caps, 12_000, genesis_ms, &mut registry);
+        let limiter = Arc::new(Mutex::new(limiter));
+        let health = Arc::new(Health::new(Duration::from_secs(12), 32));
+        let (inner, calls) = counting_inner();
+        let mut bridge = service_chain(rates, prefilter, limiter, CapHits::new(32), health, inner);
+        let peer = PeerId::random();
+        let mut send = |slot: u64, n: u32| {
+            let sent = Captured {
+                recv_wall: UNIX_EPOCH + Duration::from_millis(genesis_ms + slot * 12_000),
+                topic: GossipTopic::new(digest, GossipKind::ExecutionPayloadBid).to_string(),
+                ..bid(peer, slot, n)
+            };
+            assert_eq!(bridge(sent), Handled::Ignore);
+        };
+        (0..25).for_each(|n| send(slot, n));
+        send(slot + 1, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let bids = |le: &str| {
+            let ours = |l: &&str| {
+                l.starts_with("topic_peer_slot_received_bucket{")
+                    && l.contains("kind=\"execution_payload_bid\"")
+                    && l.contains(&format!("le=\"{le}\""))
+            };
+            text.lines().find(ours).and_then(|l| l.rsplit(' ').next())
+        };
+        assert_eq!(
+            (bids("16.0"), bids("32.0")),
+            (Some("0"), Some("1")),
+            "{text}"
         );
     }
 

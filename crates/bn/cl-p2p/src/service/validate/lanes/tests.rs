@@ -342,6 +342,41 @@ fn a_peer_fills_only_its_share() {
     assert!(held.peers.is_empty());
 }
 
+/// A peer that sends bids at their cap in a slot stays inside its quarter of the votes room, with
+/// twice the bytes of bids of the busiest slot of the Hoodi capture (44,231 bytes, issue 1494). The
+/// cap is a 53rd of the messages of that quarter. Bids of the largest size fill the bytes of the
+/// quarter with 3, and the room refuses the next one: the room bounds the bytes, not the cap.
+#[test]
+fn a_bid_flood_at_the_cap_stays_within_the_share_of_one_peer() {
+    use crate::gossip::config::BID_FLOOD_CAP;
+    let cap = BID_FLOOD_CAP as usize;
+    let limit = Lane::of(GossipKind::ExecutionPayloadBid).limits();
+    assert_eq!(limit, Lane::Votes.limits());
+    assert_eq!(limit.messages / PEER_SHARE / cap, 53);
+
+    let room = Room::new(limit);
+    let [flood, other] = [(); 2].map(|()| PeerId::random());
+    let bid = 2 * 44_231 / cap;
+    let places: Vec<_> = (0..cap).map(|_| room.take(flood, bid)).collect();
+    assert!(
+        places.iter().all(Option::is_some),
+        "{cap} bids of {bid} bytes"
+    );
+    assert!(room.take(other, bid).is_some());
+    drop(places);
+
+    let caps =
+        p2p_wire::gossip::TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_blob_schedule(21, &[]));
+    let largest = caps.cap(GossipKind::ExecutionPayloadBid);
+    let places: Vec<_> = (0..cap).map(|_| room.take(flood, largest)).collect();
+    assert_eq!(
+        places.iter().flatten().count(),
+        3,
+        "bids of {largest} bytes"
+    );
+    assert!(room.take(other, largest).is_some());
+}
+
 /// Each message gets the verdict that cl-chain gives it, and is counted by it. An unknown one is
 /// IGNORE.
 #[tokio::test(flavor = "multi_thread")]

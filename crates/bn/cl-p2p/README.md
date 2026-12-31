@@ -675,6 +675,54 @@ What else moves a score:
 one per topic, with the thresholds as bounds and no peer label. `p2p_score_threshold{threshold}`
 gives each active threshold, and the start logs them in one `peer score thresholds` line.
 
+### Rate caps
+
+`gossip::limiter` holds one peer to a number of messages on one topic in one slot of the wall clock
+(`RateCaps::ac7`). gossipsub gives the service only the first copy of a message, so a peer is counted
+only for a message that it delivered first. The prefilter runs before the limiter: a message that it
+ends in IGNORE or REJECT is not counted. A message past the cap is IGNORE and does not go to
+cl-chain. Each one takes 51 points from its sender: the peer leaves every mesh, and the connection
+stays. A message past a cap in a second slot of one epoch takes the peer below the graylist. So do
+about 314 messages past a cap in one slot.
+
+The caps of the mainnet preset, and the most messages that the reference node accepted in one slot
+of the Hoodi capture (2,971 slots, 2026-12-30):
+
+| Topic | Cap | Source of the cap | Capture |
+|---|---|---|---|
+| `beacon_block` | 3 | `AC7_CAPTURE`: 1 in a slot of 1,024 slots, × 3 | 1 |
+| `execution_payload` | 2 | one for a block × 2 | 1 |
+| `execution_payload_bid` | 38 | the 19 of this capture × 2: the specification has no bound | 19 |
+| `payload_attestation_message` | 1,024 | `PTC_SIZE` × 2 | 498 |
+| `beacon_aggregate_and_proof` | 2,048 | `MAX_COMMITTEES_PER_SLOT` × 16 × 2 | 422 |
+| `beacon_attestation_{subnet_id}` | 978 | 1,000,000 validators / `SLOTS_PER_EPOCH` / 64, × 2 | 1,028 on 2 subnets |
+| `data_column_sidecar_{subnet_id}` | 3 | `AC7_CAPTURE`: 1 in a slot of 1,024 slots, × 3 | 8 on 8 subnets |
+| `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 4,096 | a flood bound: gossip has no limit | none |
+
+`AC7_CAPTURE` (`consensus-types`) is the output of `archiver caps 300` for blocks and data columns.
+Each other cap is a count times 2, the `HEADROOM` of `RateCaps::spec_derived`. A test of
+`gossip::config` reads this table and compares each cap with `RateCaps::ac7`.
+
+The capture has the messages that the reference node accepted. A node forwards only what it
+accepted, so one honest peer sends as many as one node accepts. The limiter counts before the
+validation of cl-chain, so the cap needs room for the messages of such a peer that this node ends in
+IGNORE. The cap of an attestation subnet is twice one committee of 1,000,000 validators, so one
+committee is over it above 2,000,000 active validators.
+
+The node does not subscribe `execution_payload_bid`. For a topic list that names it, the prefilter
+ends each bid in IGNORE before the limiter, so the bid cap applies only when bids have a decoder.
+
+`topic_cap_exceeded_total{topic}` counts the messages past a cap.
+`topic_peer_slot_received{kind}` is a histogram of the messages that one peer delivered first on one
+topic of a kind in one slot. Each peer and topic with a message in a slot gives one sample when the
+slot ends, so a burst of one peer is one sample. It counts before the prefilter, so it has the
+messages that end in IGNORE or REJECT too. The bounds of its buckets are the powers of two up to
+8,192 and each cap: `topic_peer_slot_received_bucket{kind,le="<cap>"}` divided by
+`topic_peer_slot_received_count{kind}` is the part of the samples within the cap. It has the same
+200 lines from the start, 20 for each of the 10 kinds of topic.
+`topic_peer_slot_uncounted_total` counts the messages that the histogram left out, because a slot had
+more than 8,192 pairs of a peer and a topic.
+
 ### Graylisted peers
 
 The service reads the score of each connected peer at each heartbeat interval of gossipsub, 700 ms

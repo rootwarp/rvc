@@ -606,21 +606,24 @@ pub async fn serve<E: EthSpec>(
     let cap_hits = crate::gossip::CapHits::new(E::slots_per_epoch());
     let slot_ms = network.config().slot_duration_ms();
     let genesis_ms = network.genesis().genesis_time.saturating_mul(1000);
+    let caps = crate::gossip::RateCaps::ac7::<E>();
+    let received =
+        crate::gossip::ReceivedRates::new(&caps, slot_ms, genesis_ms, &mut hooks.unprefixed);
     let limiter = std::sync::Arc::new(std::sync::Mutex::new(crate::gossip::TopicLimiter::new(
-        crate::gossip::RateCaps::ac7::<E>(),
+        caps,
         slot_ms,
         genesis_ms,
         &mut hooks.unprefixed,
     )));
     let gossip = swarm::Gossip {
         topics,
-        handler: Some(crate::gossip::bridge::with_prefilter(
+        handler: Some(crate::gossip::bridge::service_chain(
+            received,
             p2p_wire::gossip::Prefilter::<E>::new(network.config(), &network.genesis()),
-            crate::gossip::bridge::with_rate_limit(
-                limiter,
-                cap_hits.clone(),
-                crate::gossip::bridge::with_grace(Arc::clone(&health), handler),
-            ),
+            limiter,
+            cap_hits.clone(),
+            Arc::clone(&health),
+            handler,
         )),
         thresholds: settings.score_thresholds,
     };

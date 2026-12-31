@@ -839,6 +839,70 @@ async fn graylisted_peers_are_banned_with_their_address() {
     assert!(!banned.has_changed().unwrap());
 }
 
+/// What the messages past a topic cap cost their sender, as the owner applies it. Each one in the
+/// first slot takes the mesh-eviction penalty: the score is below 0, so gossipsub takes the peer out
+/// of every mesh, and the peer stays connected. One message in a second slot of the same epoch takes
+/// the peer below the graylist, and the next check bans it.
+///
+/// The counts are the messages past a cap of 20 for 21, 25 and 40 messages in one slot: 1, 5 and 20.
+#[tokio::test]
+async fn a_message_past_a_cap_costs_the_meshes_and_a_second_slot_the_connection() {
+    use crate::behaviour::GossipsubSlot;
+    use crate::gossip::IgnoreAll;
+    use crate::peers::scoring::{
+        tests as scored, ScoreThresholds, CAP_PENALTY_POINTS, DEFAULT_GRAYLIST_THRESHOLD,
+    };
+    use crate::testkit::StatusPeer;
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let cfg = scored::fast_config(32, &ScoreThresholds::default());
+    let gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
+    owner.swarm.behaviour_mut().gossipsub = GossipsubSlot::from(Some(gossip));
+    let pinned = StatusPeer::echoing(p2p_wire::testkit::status())
+        .await
+        .pinned();
+    owner.swarm.dial(pinned.addr).unwrap();
+    let peer = pinned.peer_id;
+    let connects = async {
+        while !owner.swarm.is_connected(&peer) {
+            owner.swarm.select_next_some().await;
+        }
+    };
+    let connected = tokio::time::timeout(Duration::from_secs(30), connects).await;
+    connected.expect("a connection");
+
+    let score = |owner: &Owner<Mainnet>| {
+        let gossip = owner.swarm.behaviour().gossipsub.as_ref().unwrap();
+        let points = gossip.gossipsub().peer_score(&peer).expect("scoring is on");
+        (points, gossip.is_graylisted(&peer))
+    };
+    let mut banned = owner.banned.subscribe();
+    for (more, past_the_cap) in [(1, 1), (4, 5), (15, 20)] {
+        for _ in 0..more {
+            owner.cap_hits.record(peer, 7);
+        }
+        owner.apply_cap_penalties();
+        let (points, graylisted) = score(&owner);
+        assert_eq!(points, -f64::from(past_the_cap) * CAP_PENALTY_POINTS);
+        assert!(
+            !graylisted,
+            "{past_the_cap} messages past the cap in one slot"
+        );
+        owner.cut_graylisted();
+        assert!(!banned.has_changed().unwrap(), "the peer stays connected");
+    }
+
+    owner.cap_hits.record(peer, 8);
+    owner.apply_cap_penalties();
+    let (points, graylisted) = score(&owner);
+    assert!(points < DEFAULT_GRAYLIST_THRESHOLD, "{points}");
+    assert!(graylisted);
+    owner.cut_graylisted();
+    let bans = banned.borrow_and_update().clone();
+    assert_eq!(bans.len(), 1, "{bans:?}");
+    assert_eq!((bans[0].peer, bans[0].reason.as_str()), (peer, GRAYLISTED));
+}
+
 /// The table of `text`.
 fn asn_table(text: &str) -> Arc<AsnTable> {
     let file = tempfile::NamedTempFile::new().unwrap();
