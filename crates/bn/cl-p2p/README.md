@@ -700,8 +700,10 @@ of the Hoodi capture (2,971 slots, 2026-12-30):
 | `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 4,096 | a flood bound: gossip has no limit | none |
 
 `AC7_CAPTURE` (`consensus-types`) is the output of `archiver caps 300` for blocks and data columns.
-Each other cap is a count times 2, the `HEADROOM` of `RateCaps::spec_derived`. A test of
-`gossip::config` reads this table and compares each cap with `RateCaps::ac7`.
+The caps of `voluntary_exit`, `proposer_slashing` and `attester_slashing` are one fixed number,
+`OPERATION_FLOOD_CAP`, and not a count times 2. Each other cap is a count times 2, the `HEADROOM`
+of `RateCaps::spec_derived`. A test of `gossip::config` reads this table and compares each cap with
+`RateCaps::ac7`.
 
 The capture has the messages that the reference node accepted. A node forwards only what it
 accepted, so one honest peer sends as many as one node accepts. The limiter counts before the
@@ -715,9 +717,10 @@ ends each bid in IGNORE before the limiter, so the bid cap applies only when bid
 `topic_cap_exceeded_total{topic}` counts the messages past a cap.
 `topic_peer_slot_received{kind}` is a histogram of the messages that one peer delivered first on one
 topic of a kind in one slot. Each peer and topic with a message in a slot gives one sample when the
-slot ends, so a burst of one peer is one sample. It counts before the prefilter, so it has the
-messages that end in IGNORE or REJECT too. The bounds of its buckets are the powers of two up to
-8,192 and each cap: `topic_peer_slot_received_bucket{kind,le="<cap>"}` divided by
+slot ends, so a burst of one peer is one sample. A slot ends with the first message of a later
+slot, so the last slot is counted only when a later message comes. It counts before the prefilter,
+so it has the messages that end in IGNORE or REJECT too. The bounds of its buckets are the powers of
+two up to 8,192 and each cap: `topic_peer_slot_received_bucket{kind,le="<cap>"}` divided by
 `topic_peer_slot_received_count{kind}` is the part of the samples within the cap. It has the same
 200 lines from the start, 20 for each of the 10 kinds of topic.
 `topic_peer_slot_uncounted_total` counts the messages that the histogram left out, because a slot had

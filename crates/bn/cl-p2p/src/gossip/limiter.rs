@@ -365,8 +365,8 @@ impl MetricConstructor<Histogram> for ReceivedBuckets {
 /// 2 MiB. A message of a pair past that bound is not counted, and
 /// `topic_peer_slot_uncounted_total` counts it.
 ///
-/// A wall clock that steps back by less than two slots keeps the counts: the message counts for
-/// the slot that the table has. A longer step ends that slot.
+/// A wall clock that steps back by one slot number keeps the counts: the message counts for the
+/// slot that the table has. A step back by two slot numbers or more ends that slot.
 #[derive(Debug)]
 pub struct ReceivedRates {
     slot_ms: u64,
@@ -431,14 +431,27 @@ impl ReceivedRates {
     /// Gives the histograms one sample for each pair of the table, and empties the table.
     fn end_slot(&mut self) {
         for ((_, topic), count) in self.counts.drain() {
-            let kind = std::mem::discriminant(&topic.kind);
-            let series = KINDS
-                .iter()
-                .position(|(k, _)| std::mem::discriminant(k) == kind);
-            if let Some(series) = series {
-                self.samples[series].observe(f64::from(count));
-            }
+            series(&self.samples, topic.kind).observe(f64::from(count));
         }
+    }
+}
+
+/// The series of `kind` in `samples`, by its row in [`KINDS`]. The `match` has no wildcard, so a
+/// new kind does not compile before it has an arm here. Each index is a literal, so a build
+/// refuses an arm past the last row of [`KINDS`] (the lint `unconditional_panic`, which
+/// `cargo check` does not run).
+fn series(samples: &[Histogram; 10], kind: GossipKind) -> &Histogram {
+    match kind {
+        GossipKind::BeaconBlock => &samples[0],
+        GossipKind::BeaconAggregateAndProof => &samples[1],
+        GossipKind::BeaconAttestation { .. } => &samples[2],
+        GossipKind::DataColumnSidecar { .. } => &samples[3],
+        GossipKind::ExecutionPayloadBid => &samples[4],
+        GossipKind::ExecutionPayload => &samples[5],
+        GossipKind::PayloadAttestationMessage => &samples[6],
+        GossipKind::VoluntaryExit => &samples[7],
+        GossipKind::ProposerSlashing => &samples[8],
+        GossipKind::AttesterSlashing => &samples[9],
     }
 }
 
@@ -718,8 +731,9 @@ mod tests {
         assert_eq!(samples(&registry, "beacon_attestation", "+Inf"), 10);
     }
 
-    /// A wall clock that steps back over the start of the slot keeps the counts: the peer has one
-    /// sample of all its messages. A step back of two slots or more ends the slot.
+    /// A wall clock that steps back by one slot number keeps the counts: the peer has one sample
+    /// of all its messages. A step back by two slot numbers ends the slot, also when it is less
+    /// than two slots of time.
     #[test]
     fn a_step_back_of_the_clock_keeps_the_counts() {
         let (mut rates, registry) = received();
@@ -740,8 +754,29 @@ mod tests {
             23
         );
 
-        send(2, 0, 1);
+        send(4, SLOT_MS - 100, 1);
         assert_eq!(samples(&registry, "beacon_block", "+Inf"), 2);
+    }
+
+    /// The messages of each kind are a sample of the series with the name of that kind, on any
+    /// subnet.
+    #[test]
+    fn each_kind_has_the_series_of_its_name() {
+        let (mut rates, registry) = received();
+        let peer = PeerId::random();
+        for (messages, (kind, _)) in (1..).zip(KINDS) {
+            let topic = subnet_topic(kind, 5);
+            for _ in 0..messages {
+                rates.observe(peer, topic.as_str(), at_slot(1, 0));
+            }
+        }
+        rates.observe(peer, topic().as_str(), at_slot(2, 0));
+        for (messages, (_, name)) in (1..).zip(KINDS) {
+            let kind = [format!("kind=\"{name}\"")];
+            let sum = metric(&registry, "topic_peer_slot_received_sum{", &kind);
+            assert_eq!(sum, messages, "{name}");
+            assert_eq!(samples(&registry, name, "+Inf"), 1, "{name}");
+        }
     }
 
     /// The histogram has the same series from the start, whatever the subnets, the fork digests
