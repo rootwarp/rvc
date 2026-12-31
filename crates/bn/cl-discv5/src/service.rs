@@ -73,7 +73,7 @@
 
 use crate::enr::{fork_id, value_eq, CombinedKey, Enr, FieldError, NodeId, DEFAULT_PORT};
 use crate::metrics::EvictionMetrics;
-use crate::targets::LookupTargets;
+use crate::targets::{Lookup, LookupTargets};
 use alloy_rlp::Bytes;
 use discv5::kbucket::{Entry, KBucketsTable, Key};
 use discv5::{ConfigBuilder, Discv5, Event, ListenConfig};
@@ -755,11 +755,11 @@ impl Discovery {
         Ok(())
     }
 
-    /// The target of the next repeated lookup (a periodic one, or one of `FindPeers`): a
-    /// random node ID, or for every second lookup of a small table an ID near a boot node
-    /// ([`crate::targets`]).
-    pub fn lookup_target(&self) -> NodeId {
-        self.targets.next(|| self.discv5.table_entries_id())
+    /// The target of the next repeated lookup of `lookup`: a random node ID, or for every
+    /// second one of its lookups of a small table an ID near a boot node ([`crate::targets`]).
+    /// The periodic lookups and those of `FindPeers` are counted apart.
+    pub fn lookup_target(&self, lookup: Lookup) -> NodeId {
+        self.targets.next(lookup, || self.discv5.table_entries_id())
     }
 
     /// An iterative lookup towards `target` that returns at most `max_peers` peers, every one
@@ -2344,7 +2344,8 @@ mod tests {
         let lookups = 2 * crate::targets::round(1);
         let search = async {
             for lookup in 1..=lookups {
-                a.find_peers(a.lookup_target(), 16).await.unwrap();
+                let target = a.lookup_target(Lookup::Periodic);
+                a.find_peers(target, 16).await.unwrap();
                 // discv5 sends the event before it ends the lookup: it is in the stream by now.
                 while let Ok(Some(event)) =
                     tokio::time::timeout(Duration::ZERO, a_events.next()).await
@@ -2362,29 +2363,128 @@ mod tests {
         assert!(found.is_some(), "not found in {lookups} lookups");
     }
 
-    /// Only a boot node of the config is a base of the near targets. A record that
-    /// [`Discovery::add_enr`] got is none: the saved table and a remote node can be its source.
+    /// The distance of the near target of each band from its boot node, in the order of the
+    /// lookups.
+    const BANDS: [u64; 8] = [255, 252, 249, 246, 243, 240, 237, 234];
+
+    /// The log2 distance from `a` to `b`, 0 for the same ID.
+    fn log2_distance(a: NodeId, b: NodeId) -> u64 {
+        Key::from(a).log2_distance(&Key::from(b)).unwrap_or(0)
+    }
+
+    /// The distances from `id` to the targets of the near turns of `targets`: every second
+    /// one, from the second. For a base of the near targets they are [`BANDS`], whatever the
+    /// lower bits of the targets. For another ID, eight random targets give them once in 2^100
+    /// rounds.
+    fn near_turn_distances(targets: &[NodeId], id: NodeId) -> Vec<u64> {
+        let near_turns = targets.iter().skip(1).step_by(2);
+        near_turns
+            .map(|target| log2_distance(id, *target))
+            .collect()
+    }
+
+    /// The targets of the next round of `lookup`: 16 lookups of a node with one boot node.
+    fn round_of_targets(node: &Discovery, lookup: Lookup) -> Vec<NodeId> {
+        let lookups = 0..crate::targets::round(1);
+        lookups.map(|_| node.lookup_target(lookup)).collect()
+    }
+
+    /// #2135: the lookups of `FindPeers` and the periodic ones take turns one to one,
+    /// `FindPeers` first, and a periodic lookup returns one peer (`lookup_peers = 1`). It can
+    /// then end when `boot` has answered, before it asks the peer that `boot` named. With one
+    /// count for both, every near target went to the periodic lookups, and `FindPeers` asked
+    /// `boot` with random targets only.
+    ///
+    /// Each of the two has its own count: the near turns of each are at the distances of the
+    /// bands from `boot`, and `FindPeers` finds `near` at distance 242 in two rounds of its
+    /// own lookups.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn find_peers_and_the_periodic_lookups_each_get_the_near_targets() {
+        let ours = sepolia_fields(274_175);
+        let (a, _a_events) = seeded_node(1, &ours).await;
+        let (boot, _boot_events) = seeded_node(5, &ours).await;
+        let (near, _near_events) = seeded_node(209, &ours).await;
+        let (boot_id, near_id) = (boot.local_enr().node_id(), near.local_enr().node_id());
+        assert_eq!(log2_distance(boot_id, near_id), 242);
+        boot.add_enr(near.local_enr()).unwrap();
+        a.add_boot_node(boot.local_enr()).unwrap();
+
+        // One round at least, so that each of the two has had every band. A second one for an
+        // answer that a slow runner loses in the first.
+        let round = crate::targets::round(1);
+        let (mut of_find_peers, mut of_periodic) = (Vec::new(), Vec::new());
+        let search = async {
+            let mut found = None;
+            for lookup in 1..=2 * round {
+                let target = a.lookup_target(Lookup::FindPeers);
+                of_find_peers.push(target);
+                let is_near = move |enr: &Enr| enr.node_id() == near_id;
+                let max = crate::subnet_query::MAX_TARGET;
+                let answer = a.find_peers_matching(target, is_near, max).await;
+                if !answer.unwrap().is_empty() {
+                    found = found.or(Some(lookup));
+                }
+                let target = a.lookup_target(Lookup::Periodic);
+                of_periodic.push(target);
+                a.find_peers(target, 1).await.unwrap();
+                if found.is_some() && lookup >= round {
+                    break;
+                }
+            }
+            found
+        };
+        let found = tokio::time::timeout(Duration::from_secs(120), search)
+            .await
+            .expect("the lookups end before the deadline");
+        assert!(found.is_some(), "FindPeers did not find it in two rounds");
+        for (targets, whose) in [(of_find_peers, "FindPeers"), (of_periodic, "periodic")] {
+            let distances = near_turn_distances(&targets, boot_id);
+            let bands = BANDS.iter().cycle().take(distances.len());
+            assert!(distances.len() >= BANDS.len(), "{whose}: {distances:?}");
+            assert!(distances.iter().eq(bands), "{whose}: {distances:?}");
+        }
+    }
+
+    /// Only a boot node of the config is a base of the near targets, for the periodic lookups
+    /// and for those of `FindPeers`. A record that [`Discovery::add_enr`] got is none: the
+    /// saved table and a remote node can be its source. Our own record is refused, and a boot
+    /// node that left the table is no base until it is back.
     #[test]
     fn only_a_boot_node_is_a_base_of_the_lookup_targets() {
         let ours = sepolia_fields(274_175);
         let node = idle_node(&ours, NetworkMode::Devnet);
         let record = |seed| record_with(&seeded_key(seed), &ours, Ipv4Addr::LOCALHOST);
         let (table_only, boot) = (record(1), record(2));
-        // How many of the next 32 targets differ from `id` in one bit, as a near target does.
-        let near = |id: NodeId| {
-            let one_bit = |target: NodeId| {
-                let bits =
-                    std::iter::zip(target.raw(), id.raw()).map(|(a, b)| (a ^ b).count_ones());
-                bits.sum::<u32>() == 1
-            };
-            (0..32).filter(|_| one_bit(node.lookup_target())).count()
-        };
+        let (table_only_id, boot_id) = (table_only.node_id(), boot.node_id());
+        // The distances from `id` to the near turns of the next round of `lookup`.
+        let near = |lookup, id| near_turn_distances(&round_of_targets(&node, lookup), id);
 
-        node.add_enr(table_only.clone()).unwrap();
-        assert_eq!(near(table_only.node_id()), 0);
+        node.add_enr(table_only).unwrap();
+        for lookup in [Lookup::Periodic, Lookup::FindPeers] {
+            assert_ne!(near(lookup, table_only_id), BANDS, "{lookup:?}");
+        }
         node.add_boot_node(boot.clone()).unwrap();
-        assert_eq!(near(table_only.node_id()), 0);
-        assert_eq!(near(boot.node_id()), 16, "every second target");
+        for lookup in [Lookup::Periodic, Lookup::FindPeers] {
+            assert_ne!(near(lookup, table_only_id), BANDS, "{lookup:?}");
+            assert_eq!(near(lookup, boot_id), BANDS, "{lookup:?}");
+        }
+
+        // Our own record in the list of boot nodes: discv5 refuses it, and it is no base. With
+        // a second base, `boot` would get every second near turn only.
+        let own = node.local_enr();
+        assert!(matches!(
+            node.add_boot_node(own.clone()),
+            Err(ServiceError::AddEnr(_))
+        ));
+        let targets = round_of_targets(&node, Lookup::Periodic);
+        assert_eq!(near_turn_distances(&targets, boot_id), BANDS);
+        assert_ne!(near_turn_distances(&targets, own.node_id()), BANDS);
+
+        // The boot node is not in the table: every target is random.
+        assert!(node.discv5.remove_node(&boot_id));
+        assert_ne!(near(Lookup::Periodic, boot_id), BANDS);
+        node.add_enr(boot).unwrap();
+        assert_eq!(near(Lookup::Periodic, boot_id), BANDS);
     }
 
     /// The values that a test puts in a record.

@@ -35,6 +35,7 @@
 use crate::enr::{quic4, quic6, CombinedPublicKey, Enr, EnrFields, NodeId};
 use crate::service::{Discovery, ServiceError};
 use crate::subnet_query::{Finder, SlotClock, SubnetQuery, Wanted, MAX_REQUEST_TIME, MAX_TARGET};
+use crate::targets::Lookup;
 use consensus_types::das::{CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use ethswarm_proto::discv5 as pb;
 use ipc::deadline::grpc_timeout;
@@ -121,11 +122,11 @@ impl PeerSource for Discovery {
         Discovery::is_banned(self, node)
     }
 
-    /// Towards [`Discovery::lookup_target`], as the periodic lookups.
+    /// Towards [`Discovery::lookup_target`], with a count of its own ([`Lookup::FindPeers`]).
     async fn find_matching(&self, wanted: Wanted, max: usize) -> Result<Vec<Enr>, ServiceError> {
         let wanted = move |enr: &Enr| wanted.matches(enr);
-        self.find_peers_matching(self.lookup_target(), wanted, max)
-            .await
+        let target = self.lookup_target(Lookup::FindPeers);
+        self.find_peers_matching(target, wanted, max).await
     }
 }
 

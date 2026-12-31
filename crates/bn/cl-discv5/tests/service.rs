@@ -10,6 +10,9 @@
 //!   key.
 //! - A restart on the same state directory: the new process has the routing table of the old one,
 //!   and its local record is the one that `UpdateEnr` gave before the stop, with the raised `seq`.
+//! - The lookup targets (#2135): a peer that only the boot node of the config knows, at log2
+//!   distance 242 from it, comes in an answer of `FindPeers` within two rounds of its lookups, and
+//!   to a watcher of the peers through the periodic lookups.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -27,6 +30,8 @@ use svc_runtime::owned::testkit::{config_root, write_read_only, Sealed};
 
 const SECRET: [u8; 32] = [0x42; 32];
 const WAIT: Duration = Duration::from_secs(60);
+/// The line of the `[discv5]` table that most hosts add: a lookup every 200 ms.
+const LOOKUPS: &str = "lookup_interval_ms = 200\n";
 
 fn me() -> (u32, u32) {
     let c = ipc::uds::Ownership::current();
@@ -135,7 +140,14 @@ fn free_udp_port() -> u16 {
 }
 
 impl Host {
+    /// A host with [`LOOKUPS`].
     fn new() -> Self {
+        Self::with_discv5(LOOKUPS)
+    }
+
+    /// A host with the lines `discv5` in the `[discv5]` table of its config, after the UDP
+    /// address and the state directory.
+    fn with_discv5(discv5: &str) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
@@ -161,8 +173,7 @@ impl Host {
              \"/ethswarm.discv5.v1.DiscoveryService/FindPeers\" = [\"cl-p2p\"]\n\
              \"/ethswarm.discv5.v1.DiscoveryService/UpdateEnr\" = [\"cl-p2p\"]\n\n\
              [discv5]\nmode = \"local\"\nlisten_ip = \"127.0.0.1\"\nudp_port = {}\n\
-             enr_ip = \"127.0.0.1\"\ntcp_port = 9000\nlookup_interval_ms = 200\n\
-             state_dir = \"{}\"\n",
+             enr_ip = \"127.0.0.1\"\ntcp_port = 9000\nstate_dir = \"{}\"\n{discv5}",
             net.display(),
             root.join("run").display(),
             free_udp_port(),
@@ -317,8 +328,13 @@ async fn served(socket: &Path, child: &mut Owned) -> Option<tonic::transport::Ch
 /// A cl-discv5 that serves, and its host. The config of a host names a UDP port that was free
 /// when the host was made. If another process has the port at the start, a new host is tried.
 async fn started() -> (Host, Owned, tonic::transport::Channel) {
+    started_with(LOOKUPS).await
+}
+
+/// [`started`] for a host with the lines `discv5` in its `[discv5]` table.
+async fn started_with(discv5: &str) -> (Host, Owned, tonic::transport::Channel) {
     for _ in 0..PORT_TRIES {
-        let host = Host::new();
+        let host = Host::with_discv5(discv5);
         let mut child = host.start();
         if let Some(channel) = served(&host.socket, &mut child).await {
             return (host, child, channel);
@@ -351,26 +367,43 @@ async fn node_on_the_fork_of(
     cl_discv5::service::Events,
     String,
 ) {
-    use cl_discv5::enr::{build_local_enr, CombinedKey, EnrFields, LocalAddr};
-    use cl_discv5::service::{Discovery, DiscoveryConfig};
-    use std::net::{IpAddr, Ipv4Addr};
-
-    let fields = EnrFields::read(service).unwrap();
+    let fields = cl_discv5::enr::EnrFields::read(service).unwrap();
     let fork = p2p_wire::enr::ForkFields {
         eth2: fields.eth2,
         nfd: fields.nfd.unwrap(),
     };
+    let key = cl_discv5::enr::CombinedKey::generate_secp256k1;
+    node_with(&fork, key, 0).await
+}
+
+/// A started discv5 node on `fork` with the key that `key` gives and the attestation subnets
+/// `attnets`, its events and its record text. Its UDP port is one that the system chose. If
+/// another process has the port at the start, a new port is tried.
+async fn node_with(
+    fork: &p2p_wire::enr::ForkFields,
+    key: impl Fn() -> cl_discv5::enr::CombinedKey,
+    attnets: u64,
+) -> (
+    cl_discv5::service::Discovery,
+    cl_discv5::service::Events,
+    String,
+) {
+    use cl_discv5::enr::{build_local_enr, set_attnets, LocalAddr};
+    use cl_discv5::service::{Discovery, DiscoveryConfig};
+    use std::net::{IpAddr, Ipv4Addr};
+
     let loopback = Ipv4Addr::LOCALHOST;
     let mut config = DiscoveryConfig::new(IpAddr::V4(loopback), p2p_wire::ip::NetworkMode::Local);
     let mut refused = String::new();
     for _ in 0..PORT_TRIES {
-        let key = CombinedKey::generate_secp256k1();
+        let key = key();
         config.udp_port = free_udp_port();
         let addr = LocalAddr {
             udp_port: config.udp_port,
             ..LocalAddr::new(loopback)
         };
-        let enr = build_local_enr(&key, &fork, 4, &addr).unwrap();
+        let mut enr = build_local_enr(&key, fork, 4, &addr).unwrap();
+        set_attnets(&mut enr, &key, attnets).unwrap();
         let text = enr.to_base64();
         let mut discovery = Discovery::new(enr, key, &config).unwrap();
         match discovery.start().await {
@@ -490,4 +523,150 @@ async fn a_restart_keeps_the_routing_table_and_the_record_of_the_state_directory
     let again = client.get_local_enr(pb::GetLocalEnrRequest {}).await;
     let again = again.unwrap().into_inner().enr.unwrap().text;
     assert_eq!(again, ours, "the record of before the stop, with its seq");
+}
+
+/// The key whose secret has `seed` in its last two bytes and zero in the others.
+fn seeded_key(seed: u16) -> cl_discv5::enr::CombinedKey {
+    let mut secret = [0u8; 32];
+    secret[30..].copy_from_slice(&seed.to_be_bytes());
+    cl_discv5::enr::CombinedKey::secp256k1_from_bytes(&mut secret).unwrap()
+}
+
+/// The log2 distance between two node IDs, 0 for the same ID.
+fn log2_distance(a: &cl_discv5::enr::NodeId, b: &cl_discv5::enr::NodeId) -> u32 {
+    let differ = std::iter::zip(a.raw(), b.raw()).map(|(a, b)| a ^ b);
+    let same_bits: u32 = differ
+        .scan(false, |ended, byte| {
+            let bits = (!*ended).then(|| byte.leading_zeros());
+            *ended |= byte != 0;
+            bits
+        })
+        .sum();
+    256 - same_bits
+}
+
+/// A cl-discv5 with one boot node in its config, and a peer that only that boot node knows.
+struct NearTheBootNode {
+    _host: Host,
+    child: Owned,
+    channel: tonic::transport::Channel,
+    boot: cl_discv5::service::Discovery,
+    /// The peer: on the fork of the service, on attestation subnet 0, at log2 distance 242
+    /// from the boot node. The boot node does not have its record yet.
+    near: cl_discv5::service::Discovery,
+    near_text: String,
+    _events: [cl_discv5::service::Events; 2],
+}
+
+/// Starts a boot node, a cl-discv5 with that boot node and the lines `discv5` in its config, and
+/// the peer of [`NearTheBootNode`]. The keys of the two nodes are fixed for their distance: a
+/// lookup asks the boot node for 242 only when its target is at 241, 242 or 243 from it, which is
+/// one random target in about 9,000.
+async fn near_the_boot_node(discv5: &str) -> NearTheBootNode {
+    use cl_discv5::enr::Enr;
+
+    // The boot node starts before the service, on the first Fulu epoch of the network. The
+    // service takes a boot node of its config whatever the fork of its record.
+    let network = ipc::testkit::devnet::kurtosis_hello("test");
+    let fulu = network_config::ForkName::Fulu;
+    let fulu = network.config().fork_schedule().fork_epoch(fulu);
+    let root = network.genesis().genesis_validators_root;
+    let fork = p2p_wire::enr::ForkFields::from_schedule(network.config(), &root, fulu.unwrap_or(0));
+    let (boot, boot_events, boot_text) = node_with(&fork.unwrap(), || seeded_key(5), 0).await;
+    let lines = format!("bootnodes = [\"{boot_text}\"]\n{discv5}");
+    let (host, child, channel) = started_with(&lines).await;
+
+    let mut client = DiscoveryServiceClient::new(channel.clone());
+    let service = client.get_local_enr(pb::GetLocalEnrRequest {}).await;
+    let service: Enr = (service.unwrap().into_inner().enr.unwrap().text)
+        .parse()
+        .unwrap();
+    let fields = cl_discv5::enr::EnrFields::read(&service).unwrap();
+    let fork = p2p_wire::enr::ForkFields {
+        eth2: fields.eth2,
+        nfd: fields.nfd.unwrap(),
+    };
+    let (near, near_events, near_text) = node_with(&fork, || seeded_key(209), 1).await;
+    let (boot_id, near_id) = (boot.local_enr().node_id(), near.local_enr().node_id());
+    assert_eq!(log2_distance(&boot_id, &near_id), 242, "the keys");
+    NearTheBootNode {
+        _host: host,
+        child,
+        channel,
+        boot,
+        near,
+        near_text,
+        _events: [boot_events, near_events],
+    }
+}
+
+/// The records of the answer to a `FindPeers` for the attestation subnets `attnets`, as text.
+async fn find_peers(
+    channel: tonic::transport::Channel,
+    attnets: Vec<u32>,
+    by: tokio::time::Instant,
+) -> Vec<String> {
+    let network = Arc::new(ipc::testkit::devnet::kurtosis_hello("test"));
+    let request = pb::FindPeersRequest {
+        attnets,
+        target: 16,
+        hello: Some(ipc::Link::network(network, 1).unwrap().local()),
+        ..Default::default()
+    };
+    let mut client = DiscoveryServiceClient::new(channel);
+    let answer = async {
+        let mut stream = client.find_peers(request).await.unwrap().into_inner();
+        let mut records = Vec::new();
+        while let Some(response) = stream.message().await.unwrap() {
+            if let Some(pb::find_peers_response::Frame::Body(body)) = response.frame {
+                records.extend(body.candidate.and_then(|c| c.enr).map(|enr| enr.text));
+            }
+        }
+        records
+    };
+    let answer = tokio::time::timeout_at(by, answer).await;
+    answer.expect("the answer in time")
+}
+
+/// #2135: `FindPeers` of the running process finds a peer that only the boot node of its config
+/// knows, at log2 distance 242 from that boot node, within two rounds of 16 lookups.
+///
+/// This holds only with both calls of the process: the boot nodes of the config are the bases
+/// of the near targets (`Discovery::add_boot_node`), and a lookup of `FindPeers` takes its
+/// target from them (`Discovery::lookup_target`). With `add_enr` or a random target in their
+/// place, a lookup finds the peer once in about 9,000.
+///
+/// The process runs one periodic lookup, at its start, and that one returns one peer. So the
+/// lookups of `FindPeers` count alone, and no other lookup brings the peer to the routing table.
+/// Each request wants another set of subnets, so that each is a new lookup: an answer is cached
+/// for its slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn find_peers_finds_a_peer_close_to_the_boot_node_of_the_config() {
+    let lines = "lookup_interval_ms = 3600000\nlookup_peers = 1\n";
+    let net = near_the_boot_node(lines).await;
+    net.boot.add_enr(net.near.local_enr()).unwrap();
+    let by = tokio::time::Instant::now() + 2 * WAIT;
+    let mut found = None;
+    for lookup in 1..=32 {
+        let answer = find_peers(net.channel.clone(), vec![0, lookup], by).await;
+        if answer.contains(&net.near_text) {
+            found = Some(lookup);
+            break;
+        }
+    }
+    let log = net.child.log();
+    assert!(found.is_some(), "not found in 32 lookups:\n{log}");
+}
+
+/// #2135: the periodic lookups of the running process have near targets too, with a count of
+/// their own. A watcher of the peers gets the peer of [`NearTheBootNode`] with no `FindPeers`
+/// call at all: the boot node names it to a periodic lookup once in 16.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_periodic_lookups_report_a_peer_close_to_the_boot_node_of_the_config() {
+    let net = near_the_boot_node(&format!("{LOOKUPS}lookup_peers = 1\n")).await;
+    let by = tokio::time::Instant::now() + WAIT;
+    let mut records = watch(net.channel.clone(), by).await;
+    net.boot.add_enr(net.near.local_enr()).unwrap();
+    let found = gives(&mut records, &net.near_text, by).await;
+    assert!(found, "no watcher got the peer:\n{}", net.child.log());
 }

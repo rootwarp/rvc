@@ -44,10 +44,11 @@
 //! - **Bans** come from cl-p2p (`SetBannedNodes`) and are in memory only: none until the first
 //!   call after a start.
 //! - **Lookups** run every `lookup_interval_ms` towards a random node ID, or near a boot node
-//!   of the config while the routing table is small ([`crate::targets`]). Every record found,
-//!   and every record discv5 reports, goes to the watchers ([`PeerFeed`]). `FindPeers` runs
-//!   lookups of its own ([`crate::subnet_query`]), cached by the wall-clock slot (`genesis_time`
-//!   and the slot duration of the network config; slot 0 before genesis).
+//!   of the config while the routing table is small ([`crate::targets`], with a count of their
+//!   own: [`Lookup::Periodic`]). Every record found, and every record discv5 reports, goes to
+//!   the watchers ([`PeerFeed`]). `FindPeers` runs lookups of its own ([`crate::subnet_query`]),
+//!   cached by the wall-clock slot (`genesis_time` and the slot duration of the network config;
+//!   slot 0 before genesis).
 //! - **The ACL** must be exactly [`discv5_acl`] of the `cl-p2p` caller. It may leave out
 //!   [`SET_BANNED_NODES`].
 //!
@@ -62,6 +63,7 @@ use crate::enr::{
 use crate::metrics::EvictionMetrics;
 use crate::server::{DiscoveryServer, PeerFeed};
 use crate::service::{Discovery, DiscoveryConfig, Events, NetworkMode, PeerEvent, SWEEP_INTERVAL};
+use crate::targets::Lookup;
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::hello::NetworkHello;
 use ipc::Link;
@@ -493,7 +495,8 @@ async fn lookups(discovery: Arc<Discovery>, feed: PeerFeed, every: Duration, max
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        match discovery.find_peers(discovery.lookup_target(), max).await {
+        let target = discovery.lookup_target(Lookup::Periodic);
+        match discovery.find_peers(target, max).await {
             Ok(found) => {
                 tracing::debug!(found = found.len(), "lookup");
                 for enr in found {

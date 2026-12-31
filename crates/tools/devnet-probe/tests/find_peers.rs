@@ -1,6 +1,7 @@
 //! `devnet-probe find-peers`, the binary, against six cl-discv5 nodes on loopback UDP with other
 //! `attnets` and custody each: `FindPeers` returns only the nodes that serve what is wanted,
-//! ranked by overlap, and the exit code says so.
+//! ranked by overlap, and the exit code says so. And against a bootnode that alone knows a node
+//! close to it: the bootnodes are the bases of the near targets of our own cl-discv5 (#2135).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -23,9 +24,14 @@ use std::time::Duration;
 /// A running node with these `attnets`, its secret key filled with the byte `secret`; without a
 /// `cgc`, its record has no such field.
 async fn node(secret: u8, attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
+    node_with_key([secret; 32], attnets, cgc).await
+}
+
+/// [`node`] with the secret key `secret`.
+async fn node_with_key(secret: [u8; 32], attnets: u64, cgc: Option<u64>) -> (Discovery, Events) {
     let fork: ForkFields = devnet().fork_fields(now_ms()).unwrap();
     on_free_udp_port(|port| async move {
-        let key = CombinedKey::secp256k1_from_bytes(&mut [secret; 32]).unwrap();
+        let key = CombinedKey::secp256k1_from_bytes(&mut secret.clone()).unwrap();
         let addr = LocalAddr {
             ip: Ipv4Addr::LOCALHOST,
             tcp_port: port,
@@ -75,8 +81,9 @@ struct Net {
 /// discv5 asks a node only for the three log2 distances next to the one from it to the target. The
 /// bootnodes are in opposite halves of the ID space, so one of them is at distance 256 from the
 /// target and is asked for 256, 255 and 254. That holds for a random target and for one near a
-/// bootnode (`cl_discv5::targets`), which is in the half of that bootnode. The four others are at
-/// one of these from both.
+/// bootnode (`cl_discv5::targets`): its distance from that bootnode is 255 at most, whatever its
+/// lower bits, so it is in the half of that bootnode. Our own cl-discv5 has both kinds, because
+/// `--bootnode` makes a base of the near targets. The four others are at one of these from both.
 async fn net() -> Net {
     let mut nodes = Vec::new();
     for (secret, attnets, cgc) in NODES {
@@ -212,6 +219,36 @@ async fn columns_give_only_matching_peers_by_overlap() {
     assert_eq!(code, Some(0), "{out}");
     let met = |l: &&str| l.contains("PASS") && l.contains("minimum: ");
     assert_eq!(out.lines().filter(met).count(), 4, "{out}");
+}
+
+/// #2135: a node that only the bootnode knows, at log2 distance 242 from it. A lookup asks the
+/// bootnode for 242 only when its target is at 241, 242 or 243 from it: one random target in about
+/// 9,000, and one near target in 8. `--bootnode` makes the bootnode a base of the near targets of
+/// our own cl-discv5 (`Discovery::add_boot_node`), so the tenth lookup has such a target. The eight
+/// columns are eight queries, and so eight lookups in a round of the probe.
+///
+/// The secret keys are zero but for their last two bytes: 5 and 209 give that distance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_close_to_the_bootnode_is_found() {
+    let secret = |seed: u16| {
+        let mut secret = [0u8; 32];
+        secret[30..].copy_from_slice(&seed.to_be_bytes());
+        secret
+    };
+    let (boot, _boot_events) = node_with_key(secret(5), 0, Some(0)).await;
+    let (near, _near_events) = node_with_key(secret(209), 0, Some(128)).await;
+    let (boot_id, near_id) = (boot.local_enr().node_id(), near.local_enr().node_id());
+    let differ = U256::from_be_bytes(boot_id.raw()) ^ U256::from_be_bytes(near_id.raw());
+    assert_eq!(256 - differ.leading_zeros(), 242, "the keys");
+    boot.add_enr(near.local_enr()).unwrap();
+
+    let boot = boot.local_enr().to_base64();
+    let each = ["--each-column", "0,1,2,3,4,5,6,7", "--min-per-column", "1"];
+    let common = ["--bootnode", &boot, "--listen", "127.0.0.1:0"];
+    let args = [&common[..], &each[..], &["--deadline", "20"]].concat();
+    let (code, out, ids) = probe(&args).await;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(ids.contains(&id(&near.local_enr())), "{out}");
 }
 
 /// Runs the binary against a cl-discv5 server over `source` (`--discv5-socket`), on the network of

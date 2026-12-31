@@ -3,7 +3,9 @@
 //!
 //! - **The server** is cl-discv5's own ([`cl_discv5::server::DiscoveryServer`] over a running
 //!   [`Discovery`]), in this process on a socket in a temp directory, with a fresh key and the
-//!   records of `--bootnode` and of every `--api`'s node in its routing table. With
+//!   records of `--bootnode` and of every `--api`'s node in its routing table. They are its boot
+//!   nodes, as the `bootnodes` of the config are for cl-discv5: every second lookup of `FindPeers`
+//!   has a target near one of them while the table is small ([`cl_discv5::targets`]). With
 //!   `--discv5-socket`, it is the cl-discv5 that runs there, with the peers that it has. Its ACL
 //!   must let our user call `FindPeers`.
 //! - **The network** is the pinned one of `--network`, or the one of the first `--api` (its spec and
@@ -524,7 +526,7 @@ async fn discv5(args: &FindPeersArgs, fork: &ForkFields) -> Result<(Discovery, E
     }
 }
 
-/// Starts our own server, its routing table seeded with `records`.
+/// Starts our own server, with `records` as its boot nodes ([`Discovery::add_boot_node`]).
 async fn serve(
     args: &FindPeersArgs,
     net: Net,
@@ -535,7 +537,7 @@ async fn serve(
     let mut refused = String::new();
     let mut added = 0;
     for enr in records {
-        match discovery.add_enr(enr.clone()) {
+        match discovery.add_boot_node(enr.clone()) {
             Ok(()) => added += 1,
             Err(e) => refused += &format!("; node {}: {e}", hex0x(&enr.node_id().raw())),
         }
