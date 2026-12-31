@@ -191,6 +191,16 @@ pub const DEFAULT_P2P_SOCKET: &str = "/run/ethswarm/cl-p2p/cl-p2p.sock";
 /// `cl-chain` binary never reads it.
 pub const TEST_CONFIG_ENV: &str = "CL_CHAIN_TEST_CONFIG";
 
+/// Set, `cl-chain-test` serves each raw duration of an import and of its writes too
+/// ([`GossipMetrics::keep_raw_samples`](crate::core::GossipMetrics::keep_raw_samples)). The
+/// `cl-chain` binary never reads the variable.
+pub const TEST_RAW_SAMPLES_ENV: &str = "CL_CHAIN_TEST_RAW_SAMPLES";
+
+/// How many milliseconds the clock of `cl-chain-test` is behind the system clock, for a replay of old
+/// blocks. No key of the config gives it, the `cl-chain` binary never reads the variable, and only
+/// a build with the feature `test-hooks` has the code that sets the clock.
+pub const TEST_CLOCK_BEHIND_ENV: &str = "CL_CHAIN_TEST_CLOCK_BEHIND_MS";
+
 /// The least core count of a supernode (ARCH §9).
 const SUPERNODE_MIN_CORES: usize = 16;
 
@@ -338,6 +348,9 @@ pub struct ChainSettings {
     pub engine_uid: u32,
     /// Memory and queue bounds of reconstruction (`[chain.reconstruct]`).
     pub reconstruct: crate::da::reconstruct::ReconstructBounds,
+    /// Whether `/metrics` has the raw durations of the imports ([`TEST_RAW_SAMPLES_ENV`]). Not a key
+    /// of the config.
+    pub raw_samples: bool,
 }
 
 /// Why the config was refused.
@@ -452,6 +465,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         engine_socket,
         engine_uid,
         reconstruct,
+        raw_samples: false,
     })
 }
 
@@ -757,9 +771,26 @@ pub fn load(build: Build) -> Result<(Config, ChainSettings), SettingsError> {
                 .with_ephemeral_metrics_port()
         }
     };
-    let settings = settings(&config)?;
+    let mut settings = settings(&config)?;
     check_supernode_host(settings.custody_groups, host_cores(build))?;
+    if build == Build::Test {
+        settings.raw_samples = std::env::var_os(TEST_RAW_SAMPLES_ENV).is_some();
+        #[cfg(feature = "test-hooks")]
+        if let Some(behind) = std::env::var_os(TEST_CLOCK_BEHIND_ENV) {
+            crate::core::clock::set_behind(clock_behind(&behind)?);
+        }
+    }
     Ok((config, settings))
+}
+
+/// The milliseconds of [`TEST_CLOCK_BEHIND_ENV`].
+#[cfg(feature = "test-hooks")]
+fn clock_behind(text: &std::ffi::OsStr) -> Result<u64, SettingsError> {
+    let ms = text.to_str().and_then(|text| text.parse().ok());
+    ms.ok_or_else(|| SettingsError::Key {
+        key: "clock",
+        why: format!("{TEST_CLOCK_BEHIND_ENV} is not a number of milliseconds"),
+    })
 }
 
 /// The process: no argument, the config of `build`, the logs, the runtime; the exit code.
@@ -892,6 +923,9 @@ mod tests {
             ("listen", "1"),
             ("reference_api_url", "\"http://127.0.0.1:5052\""),
             ("columns_dir", "\"/srv/columns\""),
+            // The clock and the raw samples are for a bench, and no config gives them.
+            ("clock_behind_ms", "1"),
+            ("raw_samples", "true"),
         ] {
             let err = parse(&node(&format!("{key} = {value}\n"))).unwrap_err();
             assert!(matches!(err, SettingsError::Config(_)), "{key}: {err}");
@@ -904,6 +938,18 @@ mod tests {
             assert_eq!(err.to_string(), want, "{mode}");
         }
         assert!(parse(&node("mode = \"node\"\n")).is_ok());
+    }
+
+    /// A clock that the replay did not write as a number stops the start. The system clock in its place
+    /// would lose the columns of an old slice.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_clock_of_a_replay_is_a_number() {
+        assert_eq!(clock_behind("1500".as_ref()).unwrap(), 1500);
+        for text in ["", "-1", "1 day"] {
+            let err = clock_behind(text.as_ref()).unwrap_err();
+            assert!(err.to_string().contains(TEST_CLOCK_BEHIND_ENV), "{err}");
+        }
     }
 
     /// `lane_threads` is 2 by default and 4 for a supernode. A bound of 0 is refused.

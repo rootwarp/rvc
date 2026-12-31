@@ -1,22 +1,25 @@
-//! The metrics of the gossip queues of the core, and of the time of a block import.
+//! The metrics of the gossip queues of the core, and of the time of a block import and of its writes.
 //!
-//! `chain_block_import_seconds` is a histogram with eight buckets for each factor of 2. A
-//! bucket is 9.05% wide, so a 10% change of import p99 always leaves its bucket. The histogram
-//! does not give the size of the change. For that, each import also keeps its raw duration in
-//! nanoseconds as `chain_block_import_duration_nanoseconds{n}`. A later scrape of `/metrics`
-//! can sort those samples and take nearest-rank p99. The log keeps the newest
-//! 65,536 durations. `chain_block_import_samples_dropped_total` counts the durations that
-//! left the log.
+//! Each time is a histogram, so the number of its series does not grow:
 //!
-//! Three more logs keep the newest 4,096 raw durations of a write transaction, from the call to the
-//! return of the commit: `chain_block_import_write_nanoseconds{n}` of an import,
-//! `chain_state_part_commit_nanoseconds{n}` of one part of a state snapshot, which an import commits
-//! before that, and `chain_column_chunk_commit_nanoseconds{n}` of a chunk of columns.
+//! - `chain_block_import_seconds`: one block import. It has eight buckets for each factor of 2. A
+//!   bucket is 9.05% wide, so a 10% change of import p99 always leaves its bucket.
+//! - `chain_block_import_write_seconds`: the write transaction of an import.
+//! - `chain_state_part_commit_seconds`: one part of a state snapshot, which an import commits before
+//!   that.
+//! - `chain_column_chunk_commit_seconds`: one chunk of columns.
+//!
+//! The last three have two buckets for each factor of 2, and go from the call to the return of the
+//! commit.
+//!
+//! A bench needs the exact percentiles. For it, [`GossipMetrics::keep_raw_samples`] adds one series
+//! for each of the newest 4,096 raw durations of each time ([`RAW`]). `n` counts the durations from 0,
+//! so a reader sees a gap. A deployed cl-chain never calls it.
 
 use crate::import::store::WriteTimes;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
-use prometheus_client::metrics::counter::{ConstCounter, Counter};
+use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::metrics::histogram::Histogram;
@@ -24,28 +27,57 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-/// How many raw import durations the log keeps. One import per 12 s fills this in about
-/// nine days. Older samples leave first.
-const MAX_IMPORT_SAMPLES: usize = 65_536;
+/// How many raw durations of one time are kept. Older ones leave first.
+const MAX_RAW_SAMPLES: usize = 4_096;
 
-/// How many durations of the import transaction, of the state parts, and of the column chunks, their
-/// logs keep.
-const MAX_WRITE_SAMPLES: usize = 4_096;
+/// The families of the raw durations, in nanoseconds, by [`Time`].
+const RAW: [(&str, &str); 4] = [
+    (
+        "chain_block_import_duration_nanoseconds",
+        "Duration of one block import, from the queue of the chain core to its answer",
+    ),
+    (
+        "chain_block_import_write_nanoseconds",
+        "Duration of the write transaction of one block import, the wait for its lock included",
+    ),
+    (
+        "chain_state_part_commit_nanoseconds",
+        "Duration of the write transaction of one part of a state snapshot, the wait for its lock included",
+    ),
+    (
+        "chain_column_chunk_commit_nanoseconds",
+        "Duration of the write transaction of one chunk of columns, the wait for its lock included",
+    ),
+];
 
-/// Buckets of the import histogram for each factor of 2.
-const IMPORT_BUCKETS_PER_DOUBLING: u16 = 8;
+/// A time that these metrics have: its place in [`RAW`].
+#[derive(Clone, Copy, Debug)]
+enum Time {
+    Import,
+    Write,
+    StatePart,
+    ColumnChunk,
+}
 
-/// Factors of 2 from the first bound of the import histogram, 1 ms, to its last, 8.192 s.
-const IMPORT_DOUBLINGS: u16 = 13;
+/// The upper bounds of a histogram, in seconds: `first`, then `per_doubling` for each of `doublings`
+/// factors of 2. Each bound comes from its index, not from the bound before it, so no rounding error
+/// collects and 0.064 is not 0.06400000000000006.
+fn buckets(first: f64, doublings: u16, per_doubling: u16) -> impl Iterator<Item = f64> {
+    (0..=doublings * per_doubling)
+        .map(move |i| first * (f64::from(i) / f64::from(per_doubling)).exp2())
+}
 
-/// The upper bounds of the import histogram, in seconds. Each bound comes from its index, not from
-/// the bound before it, so no rounding error collects and 0.064 is not 0.06400000000000006.
-fn import_buckets() -> impl Iterator<Item = f64> {
-    (0..=IMPORT_DOUBLINGS * IMPORT_BUCKETS_PER_DOUBLING)
-        .map(|i| 0.001 * (f64::from(i) / f64::from(IMPORT_BUCKETS_PER_DOUBLING)).exp2())
+/// From 1 ms to 8.192 s.
+fn import_histogram() -> Histogram {
+    Histogram::new(buckets(0.001, 13, 8))
+}
+
+/// From 0.125 ms to 8.192 s.
+fn write_histogram() -> Histogram {
+    Histogram::new(buckets(0.000_125, 16, 2))
 }
 
 /// The metrics of gossip queue depth, deadline drops, and import latency. A clone counts in the
@@ -58,25 +90,25 @@ pub struct GossipMetrics {
     drops: Family<[(&'static str, &'static str); 1], Counter>,
     /// Time of one block import, from the queue to the answer.
     import: Histogram,
-    /// Raw import durations, newest last. The mutex holds only this log.
-    samples: Arc<Mutex<ImportSampleLog>>,
-    /// Raw durations of the import write transaction.
-    writes: Arc<Mutex<ImportSampleLog>>,
-    /// Raw durations of the commits of state parts.
-    state_parts: Arc<Mutex<ImportSampleLog>>,
-    /// Raw durations of the commits of column chunks.
-    chunks: Arc<Mutex<ImportSampleLog>>,
+    /// Time of the write transaction of an import.
+    write: Histogram,
+    /// Time of the commit of a state part.
+    state_part: Histogram,
+    /// Time of the commit of a column chunk.
+    column_chunk: Histogram,
+    /// The raw durations by [`Time`], if a bench asked for them.
+    raw: Arc<OnceLock<RawLogs>>,
 }
 
-/// Raw durations of block import, and how many left the log.
+type RawLogs = [Mutex<RawLog>; RAW.len()];
+
+/// The newest raw durations of one time.
 #[derive(Debug, Default)]
-struct ImportSampleLog {
-    /// Observation index of the next sample.
+struct RawLog {
+    /// The index of the next one.
     next: u64,
-    /// Kept samples as `(n, nanoseconds)`, oldest first.
+    /// `(n, nanoseconds)`, oldest first.
     values: VecDeque<(u64, u64)>,
-    /// Samples that left the log because it was full.
-    dropped: u64,
 }
 
 impl Default for GossipMetrics {
@@ -84,18 +116,18 @@ impl Default for GossipMetrics {
         Self {
             depth: Gauge::default(),
             drops: Family::default(),
-            import: Histogram::new(import_buckets()),
-            samples: Arc::new(Mutex::new(ImportSampleLog::default())),
-            writes: Arc::default(),
-            state_parts: Arc::default(),
-            chunks: Arc::default(),
+            import: import_histogram(),
+            write: write_histogram(),
+            state_part: write_histogram(),
+            column_chunk: write_histogram(),
+            raw: Arc::default(),
         }
     }
 }
 
 impl GossipMetrics {
     /// Registers `chain_gossip_queue_depth`, `chain_gossip_deadline_drops_total{topic}`,
-    /// `chain_block_import_seconds` and the raw import durations in `registry`.
+    /// and the histograms of the module docs in `registry`.
     pub fn register(registry: &mut Registry) -> Self {
         let metrics = Self::default();
         metrics.register_in(registry);
@@ -119,12 +151,28 @@ impl GossipMetrics {
             "Time of one block import, from the queue of the chain core to its answer",
             self.import.clone(),
         );
-        registry.register_collector(Box::new(ImportDurations {
-            samples: Arc::clone(&self.samples),
-            writes: Arc::clone(&self.writes),
-            state_parts: Arc::clone(&self.state_parts),
-            chunks: Arc::clone(&self.chunks),
-        }));
+        registry.register(
+            "chain_block_import_write_seconds",
+            "Time of the write transaction of one block import, the wait for its lock included",
+            self.write.clone(),
+        );
+        registry.register(
+            "chain_state_part_commit_seconds",
+            "Time of the write transaction of one part of a state snapshot, the wait for its lock included",
+            self.state_part.clone(),
+        );
+        registry.register(
+            "chain_column_chunk_commit_seconds",
+            "Time of the write transaction of one chunk of columns, the wait for its lock included",
+            self.column_chunk.clone(),
+        );
+        registry.register_collector(Box::new(RawDurations(Arc::clone(&self.raw))));
+    }
+
+    /// From now on, `/metrics` has the raw durations too, with a new series for each one. Only for a
+    /// bench.
+    pub fn keep_raw_samples(&self) {
+        self.raw.get_or_init(RawLogs::default);
     }
 
     /// One more item is in a gossip queue.
@@ -144,33 +192,34 @@ impl GossipMetrics {
 
     /// One block import took `elapsed`.
     pub(crate) fn imported(&self, elapsed: Duration) {
-        self.import.observe(elapsed.as_secs_f64());
-        Self::record(&self.samples, MAX_IMPORT_SAMPLES, elapsed);
+        self.observe(&self.import, Time::Import, elapsed);
     }
 
     /// The write transactions of one import took `times`.
     pub(crate) fn import_written(&self, times: &WriteTimes) {
-        Self::record(&self.writes, MAX_WRITE_SAMPLES, times.import);
+        self.observe(&self.write, Time::Write, times.import);
         for part in &times.state_parts {
-            Self::record(&self.state_parts, MAX_WRITE_SAMPLES, *part);
+            self.observe(&self.state_part, Time::StatePart, *part);
         }
     }
 
     /// The commit of one chunk of columns took `elapsed`.
     pub(crate) fn column_chunk_written(&self, elapsed: Duration) {
-        Self::record(&self.chunks, MAX_WRITE_SAMPLES, elapsed);
+        self.observe(&self.column_chunk, Time::ColumnChunk, elapsed);
     }
 
-    /// Keep a raw duration in `log`, which holds `max` of them.
-    fn record(log: &Mutex<ImportSampleLog>, max: usize, elapsed: Duration) {
+    fn observe(&self, histogram: &Histogram, time: Time, elapsed: Duration) {
+        histogram.observe(elapsed.as_secs_f64());
+        let Some(raw) = self.raw.get() else { return };
         let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
-        if log.values.len() == max {
+        let mut log = raw[time as usize]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if log.values.len() == MAX_RAW_SAMPLES {
             log.values.pop_front();
-            log.dropped = log.dropped.saturating_add(1);
         }
         let n = log.next;
-        log.next = log.next.saturating_add(1);
+        log.next = n.saturating_add(1);
         log.values.push_back((n, nanos));
     }
 
@@ -187,61 +236,17 @@ impl GossipMetrics {
     }
 }
 
-/// Raw import durations, read at each scrape.
+/// The raw durations, read at each scrape.
 #[derive(Debug)]
-struct ImportDurations {
-    samples: Arc<Mutex<ImportSampleLog>>,
-    writes: Arc<Mutex<ImportSampleLog>>,
-    state_parts: Arc<Mutex<ImportSampleLog>>,
-    chunks: Arc<Mutex<ImportSampleLog>>,
-}
+struct RawDurations(Arc<OnceLock<RawLogs>>);
 
-impl Collector for ImportDurations {
+impl Collector for RawDurations {
     fn encode(&self, mut encoder: DescriptorEncoder) -> std::fmt::Result {
-        let (values, dropped) = {
-            let log = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
-            (log.values.iter().copied().collect::<Vec<_>>(), log.dropped)
-        };
-        ConstGauge::new(values.len() as u64).encode(encoder.encode_descriptor(
-            "chain_block_import_samples",
-            "Raw block-import durations kept for a p99 measurement",
-            None,
-            MetricType::Gauge,
-        )?)?;
-        ConstCounter::new(dropped).encode(encoder.encode_descriptor(
-            "chain_block_import_samples_dropped",
-            "Raw block-import durations that left the log because it was full",
-            None,
-            MetricType::Counter,
-        )?)?;
-        let mut metric = encoder.encode_descriptor(
-            "chain_block_import_duration_nanoseconds",
-            "Duration of one block import, in nanoseconds, from the queue of the chain core to its answer",
-            None,
-            MetricType::Gauge,
-        )?;
-        for (n, nanos) in values {
-            let label = n.to_string();
-            ConstGauge::new(nanos).encode(metric.encode_family(&[("n", label.as_str())])?)?;
-        }
-        for (name, help, log) in [
-            (
-                "chain_block_import_write_nanoseconds",
-                "Duration of the write transaction of one block import, the wait for its lock included",
-                &self.writes,
-            ),
-            (
-                "chain_state_part_commit_nanoseconds",
-                "Duration of the write transaction of one part of a state snapshot, the wait for its lock included",
-                &self.state_parts,
-            ),
-            (
-                "chain_column_chunk_commit_nanoseconds",
-                "Duration of the write transaction of one chunk of columns, the wait for its lock included",
-                &self.chunks,
-            ),
-        ] {
-            let values = log.lock().unwrap_or_else(PoisonError::into_inner).values.clone();
+        let logs = self.0.get().into_iter().flatten();
+        for ((name, help), log) in RAW.into_iter().zip(logs) {
+            let log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            let values = log.values.clone();
+            drop(log);
             let mut metric = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
             for (n, nanos) in values {
                 ConstGauge::new(nanos).encode(metric.encode_family(&[("n", n)])?)?;
@@ -336,41 +341,72 @@ mod tests {
         text
     }
 
-    fn metric_u64(text: &str, name: &str) -> u64 {
-        text.lines()
-            .find_map(|line| {
-                let rest = line.strip_prefix(name)?;
-                let value = rest.strip_prefix(' ').or_else(|| {
-                    rest.strip_prefix('{')
-                        .and_then(|labeled| labeled.rsplit_once(' ').map(|(_, value)| value))
-                })?;
-                value.parse().ok()
-            })
-            .unwrap_or_else(|| panic!("{name} is missing:\n{text}"))
+    /// Metrics that keep the raw durations.
+    fn raw_metrics() -> GossipMetrics {
+        let metrics = GossipMetrics::default();
+        metrics.keep_raw_samples();
+        metrics
     }
 
-    /// Each import keeps its raw duration, so a later scrape can compute p99.
-    #[test]
-    fn import_keeps_raw_duration_nanoseconds() {
-        let metrics = GossipMetrics::default();
+    /// One of each time.
+    fn observe_each(metrics: &GossipMetrics) {
         metrics.imported(Duration::from_millis(50));
-        metrics.imported(Duration::from_millis(55));
+        metrics.import_written(&WriteTimes {
+            import: Duration::from_millis(5),
+            state_parts: vec![Duration::from_millis(2); 3],
+        });
+        metrics.column_chunk_written(Duration::from_micros(200));
+    }
+
+    /// Without a bench, the series are the same ones after each import and each write.
+    #[test]
+    fn the_number_of_series_does_not_grow() {
+        let metrics = GossipMetrics::default();
+        let names = |text: &str| -> Vec<String> {
+            let series = text.lines().filter(|line| !line.starts_with('#'));
+            series
+                .map(|line| line.rsplit_once(' ').unwrap().0.to_owned())
+                .collect()
+        };
+        let before = names(&encode_metrics(&metrics));
+        (0..100).for_each(|_| observe_each(&metrics));
         let text = encode_metrics(&metrics);
-        assert_eq!(
-            raw_import_durations_ns(&text),
-            vec![50_000_000, 55_000_000],
-            "metrics must keep each raw import duration:\n{text}"
-        );
-        assert_eq!(metric_u64(&text, "chain_block_import_samples"), 2);
-        assert_eq!(
-            metric_u64(&text, "chain_block_import_samples_dropped_total"),
-            0
-        );
+        assert_eq!(names(&text), before);
+        assert!(!text.contains("_nanoseconds"), "{text}");
+        for (name, count) in [
+            ("chain_block_import_seconds", 100),
+            ("chain_block_import_write_seconds", 100),
+            ("chain_state_part_commit_seconds", 300),
+            ("chain_column_chunk_commit_seconds", 100),
+        ] {
+            let line = format!("{name}_count {count}\n");
+            assert!(text.contains(&line), "{line} is missing:\n{text}");
+        }
+        // A commit of 0.2 ms is not in the first bucket, and each `le` is a short number.
+        let chunk = "chain_column_chunk_commit_seconds_bucket";
+        for bucket in ["0.000125\"} 0", "0.00025\"} 100", "8.192\"} 100"] {
+            let line = format!("{chunk}{{le=\"{bucket}\n");
+            assert!(text.contains(&line), "{line} is missing:\n{text}");
+        }
+    }
+
+    /// Each import keeps its raw duration, so a later scrape can compute p99. A clone keeps it in the
+    /// same log, also if it is older than the request of the bench.
+    #[test]
+    fn a_bench_gets_the_raw_durations() {
+        let metrics = GossipMetrics::default();
+        let clone = metrics.clone();
+        metrics.keep_raw_samples();
+        metrics.imported(Duration::from_millis(50));
+        clone.keep_raw_samples();
+        clone.imported(Duration::from_millis(55));
+        let text = encode_metrics(&metrics);
+        assert_eq!(raw_import_durations_ns(&text), [50_000_000, 55_000_000]);
     }
 
     /// The `/metrics` body after 100 imports that each took `elapsed`.
     fn hundred_imports(elapsed: Duration) -> String {
-        let metrics = GossipMetrics::default();
+        let metrics = raw_metrics();
         for _ in 0..100 {
             metrics.imported(elapsed);
         }
@@ -419,12 +455,12 @@ mod tests {
         }
     }
 
-    /// The whole import, its write transaction, a state part and a column chunk are four logs. A full log keeps
-    /// the index of each sample, so a reader sees the gap.
+    /// The whole import, its write transaction, a state part and a column chunk are four logs. A full
+    /// log keeps the index of each sample, so a reader sees the gap.
     #[test]
-    fn write_and_chunk_durations_have_their_own_logs() {
-        let metrics = GossipMetrics::default();
-        for i in 0..=MAX_WRITE_SAMPLES {
+    fn each_time_has_a_raw_log_that_drops_the_oldest() {
+        let metrics = raw_metrics();
+        for i in 0..=MAX_RAW_SAMPLES {
             metrics.import_written(&WriteTimes {
                 import: Duration::from_nanos(i as u64),
                 state_parts: vec![Duration::from_millis(2); usize::from(i < 2)],
@@ -436,56 +472,11 @@ mod tests {
         let writes = text
             .matches("chain_block_import_write_nanoseconds{")
             .count();
-        assert_eq!(writes, MAX_WRITE_SAMPLES);
+        assert_eq!(writes, MAX_RAW_SAMPLES);
         assert!(!text.contains("chain_block_import_write_nanoseconds{n=\"0\"}"));
         assert!(text.contains("chain_block_import_write_nanoseconds{n=\"4096\"} 4096\n"));
         assert!(text.contains("chain_state_part_commit_nanoseconds{n=\"1\"} 2000000\n"));
         assert!(!text.contains("chain_state_part_commit_nanoseconds{n=\"2\"}"));
         assert!(text.contains("chain_column_chunk_commit_nanoseconds{n=\"0\"} 3000000\n"));
-    }
-
-    /// A clone records in the same log, so the sender and the core share the samples.
-    #[test]
-    fn clone_shares_raw_import_durations() {
-        let metrics = GossipMetrics::default();
-        let clone = metrics.clone();
-        metrics.imported(Duration::from_millis(50));
-        clone.imported(Duration::from_millis(55));
-        let text = encode_metrics(&metrics);
-        assert_eq!(
-            raw_import_durations_ns(&text),
-            vec![50_000_000, 55_000_000],
-            "a clone must keep the same raw durations:\n{text}"
-        );
-    }
-
-    /// When the log is full, the oldest duration leaves and the drop counter rises.
-    #[test]
-    fn full_sample_log_drops_the_oldest_duration() {
-        let metrics = GossipMetrics::default();
-        for i in 0..=MAX_IMPORT_SAMPLES {
-            metrics.imported(Duration::from_nanos(i as u64));
-        }
-        let text = encode_metrics(&metrics);
-        let samples = raw_import_durations_ns(&text);
-        assert_eq!(samples.len(), MAX_IMPORT_SAMPLES);
-        assert_eq!(samples[0], 1, "the first kept sample is the second import");
-        assert_eq!(
-            samples[MAX_IMPORT_SAMPLES - 1],
-            MAX_IMPORT_SAMPLES as u64,
-            "the last kept sample is the newest import"
-        );
-        assert_eq!(
-            metric_u64(&text, "chain_block_import_samples"),
-            MAX_IMPORT_SAMPLES as u64
-        );
-        assert_eq!(
-            metric_u64(&text, "chain_block_import_samples_dropped_total"),
-            1
-        );
-        assert!(
-            text.contains("chain_block_import_duration_nanoseconds{n=\"1\"} 1"),
-            "the observation index of a kept sample stays with it:\n{text}"
-        );
     }
 }

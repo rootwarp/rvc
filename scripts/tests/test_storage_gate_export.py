@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -144,13 +145,14 @@ def exported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     blocks = {slot: block(slot, slot - 1) for slot in range(1, 7)}
     node = Node(blocks, {slot: envelope(slot) for slot in blocks}, COLUMNS)
     calls = []
-    slots = iter(blocks)
 
     def archiver(_: str, *args: str) -> str:
         if args[0] == "verify":
             return f"{args[1]}: ok, archive_sha256 {'ab' * 32}\n"
         flags = dict(zip(args[1::2], args[2::2]))
         calls.append(sorted(p.name for p in Path(flags["--input"]).iterdir()))
+        # The first slot of the window. Each slot has a block.
+        slots = count(int(Path(flags["--input"]).parent.name.removeprefix(".work-")))
         segment = Path(flags["--out"]) / "hoodi" / f"segment-{len(calls)}"
         for file in calls[-1]:
             topic = file.split("_", 2)[2].removesuffix(".ssz_snappy")
@@ -174,6 +176,21 @@ def test_an_export_resumes_after_the_last_pin(tmp_path: Path, exported):
     assert pins == [f"{at} hoodi/segment-{n} {'ab' * 32}" for n, at in enumerate(slots, 1)]
     assert calls[3] == [f"{n:08}_5ad30129_{t}.ssz_snappy" for n, t in enumerate(TOPICS)]
     assert not list(tmp_path.glob(".work-*"))
+
+
+@pytest.mark.parametrize("cut", [1, 40, 75])
+def test_an_export_resumes_after_a_pin_that_is_cut_off(cut: int, tmp_path: Path, exported):
+    """A stop during the write of the last line: only its end, its digest, or nearly all is missing."""
+    _, calls, export = exported
+    assert export(5) == 0
+    pins = tmp_path / "pins.txt"
+    whole = pins.read_text(encoding="utf-8")
+    pins.write_text(whole[:-cut], encoding="utf-8")
+    assert export(5) == 0
+    lines, again = whole.splitlines(), pins.read_text(encoding="utf-8").splitlines()
+    assert again[:-1] == lines[:-1], "the whole lines stay"
+    assert again[-1] == lines[-1].replace("segment-3", "segment-4")
+    assert calls[3] == calls[2], "the segment of the cut line comes again"
 
 
 @pytest.mark.parametrize("hole", [1, 3])

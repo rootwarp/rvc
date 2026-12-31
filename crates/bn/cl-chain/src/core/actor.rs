@@ -6902,6 +6902,7 @@ mod tests {
     async fn import_latency_ns(flood: bool) -> u128 {
         let (sender, items) = queue::<Minimal>(GOSSIP_LOAD as usize);
         let mut registry = prometheus_client::registry::Registry::default();
+        sender.metrics().keep_raw_samples();
         sender.metrics().register_in(&mut registry);
         // Hold gossip before the core starts, so both samples wake the core the same way.
         sender.hold_gossip(true);
@@ -7123,23 +7124,14 @@ mod tests {
         for name in [
             "chain_gossip_queue_depth",
             "chain_gossip_deadline_drops_total",
-            "chain_block_import_seconds",
-            "chain_block_import_duration_nanoseconds",
+            "chain_block_import_seconds_count 1\n",
+            "chain_block_import_write_seconds_count 1\n",
         ] {
             assert!(text.contains(name), "metrics must export {name}: {text}");
         }
         assert!(
             text.contains("topic=\"voluntary_exit\""),
             "drops must carry the topic: {text}"
-        );
-        let raw: Vec<&str> = text
-            .lines()
-            .filter(|line| line.starts_with("chain_block_import_duration_nanoseconds{"))
-            .collect();
-        assert_eq!(
-            raw.len(),
-            1,
-            "the committed import must keep one raw duration: {text}"
         );
     }
 }

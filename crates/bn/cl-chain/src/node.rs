@@ -114,7 +114,7 @@ pub use columns::COLUMNS_DIR;
 
 use crate::canon::CanonicalChain;
 use crate::compiled_config::check_compiled_config;
-use crate::core::clock::steady;
+use crate::core::clock::{steady, wall_ms};
 use crate::core::publish::{ChainViews, Publisher};
 use crate::core::{
     queue, ChainCore, ConfirmMetrics, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER,
@@ -306,6 +306,9 @@ pub async fn serve<E: Preset>(
         .then(|| ConfirmMetrics::register(metrics));
 
     let runtime = Handle::current();
+    if settings.raw_samples {
+        core.metrics().keep_raw_samples();
+    }
     core.metrics().register_in(metrics);
     // Until the core serves them, each item is IGNORE.
     let (serving, served) = oneshot::channel::<()>();
@@ -484,7 +487,7 @@ pub async fn serve<E: Preset>(
     let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
         .with_subscriptions(
             subscriptions.with_backbone(Arc::new(backbone)),
-            Arc::new(system_ms),
+            Arc::new(wall_ms),
         )
         .with_publish(column_publish);
     let backfill = Backfill::new(
@@ -493,7 +496,7 @@ pub async fn serve<E: Preset>(
         net.params(),
         old_proposers,
         settings.verify_timeout,
-        Arc::new(system_ms),
+        Arc::new(wall_ms),
     );
     let imports = ImportServer::new(link.clone(), core, stopped.clone())
         .with_backfill(backfill)

@@ -6,15 +6,20 @@
 //! One block goes at a time: the block, then its columns, which cl-chain fetches after the import,
 //! then its envelope, then the next block. A block on the FULL payload of its parent needs that
 //! envelope, and the envelope needs the columns. So the columns of a block are never written at the
-//! same time as a block. [`load_columns`] adds writes that are.
+//! same time as a block. [`ColumnLoad`] adds writes that are.
+//!
+//! If the slice is old, the clock of cl-chain is behind ([`clock_behind`]). The clocks of the hellos
+//! are not.
 
 use crate::el::El;
-use crate::host::{connect, stop, Host, Owned, WAIT};
+use crate::host::{connect, ended, Host, Owned, WAIT};
+use crate::load::ColumnLoad;
 use crate::node::{bootstrap_on, import_batch_on, metrics, wire, ClVerify, OnePeer};
 use crate::report::{commit, host, Samples, CHUNK, IMPORT, PART, WRITE};
 use crate::slice::{load, read_pins, Chain, Entry, Pin};
 use cl_chain::da::sampling::sampling_columns;
-use cl_chain_columns::{Column, ColumnWriter};
+use cl_chain::network::system_ms;
+use cl_chain::service::{TEST_CLOCK_BEHIND_ENV, TEST_RAW_SAMPLES_ENV};
 use consensus_types::primitives::{Root, Slot, U256};
 use consensus_types::EthSpec;
 use ethswarm_proto::chain::ImportBatchRequestBody;
@@ -23,20 +28,22 @@ use ipc::Link;
 use network_config::{ChainConfig, Genesis};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::future::{poll_fn, Future};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use store_schema::env::{begin_reader_txn, open_reader};
 use store_schema::tables::{BLOCKS, COLUMNS, ENVELOPES, FC_SNAPSHOT, STATES};
-use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, Instant};
 use tonic::transport::Channel;
 
 /// The custody group count of the node, the least one.
 const CUSTODY_GROUPS: u64 = 4;
 
-/// The number of blocks between two reports. A log of cl-chain keeps 4,096 samples.
-const BLOCKS_PER_REPORT: u64 = 32;
 /// How long the exporter can take for the next segment.
 const NEXT_PIN: Duration = Duration::from_secs(3 * 3600);
 /// How long cl-verify can take to load the keys of the anchor state.
@@ -69,8 +76,10 @@ pub struct Plan {
     /// The data directory, the samples and the report go here.
     pub out: PathBuf,
     pub node_id: U256,
-    /// The time between two writes of [`load_columns`], over all the replay.
+    /// The time between two writes of [`ColumnLoad`], over all the replay.
     pub column_load: Option<Duration>,
+    /// Called after the block of each slot, with its columns and its envelope, is in.
+    pub after_block: fn(Slot, &mut Owned),
 }
 
 impl Plan {
@@ -79,8 +88,39 @@ impl Plan {
     }
 }
 
-/// Replays `plan`, writes `report.json` into its `out`, and gives the report.
+/// How many milliseconds the clock of cl-chain is behind the system clock. cl-chain stores no columns
+/// below its serve window, about 18 days on Hoodi, and the window moves with the clock. So for a slice
+/// that ended before now, the clock starts one epoch after the last slot.
+fn clock_behind<E: EthSpec>(plan: &Plan) -> u64 {
+    let (config, genesis) = &plan.network;
+    let end = plan.until.saturating_add(E::slots_per_epoch());
+    let end = end.saturating_mul(config.slot_duration_ms());
+    let end = end.saturating_add(genesis.genesis_time.saturating_mul(1000));
+    let now = u64::try_from(system_ms()).unwrap_or(u64::MAX);
+    now.saturating_sub(end)
+}
+
+/// The result of `work`. The support functions panic, for example when a stream or `/metrics` fails:
+/// that is an error here, so that the caller can still stop cl-chain and keep its log.
+async fn caught<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let mut work = pin!(work);
+    let poll = poll_fn(|cx| {
+        let polled = catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx)));
+        polled.unwrap_or_else(|panic| {
+            let text = panic.downcast_ref::<String>().map(String::as_str);
+            let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+            Poll::Ready(Err(text.unwrap_or("a panic with no text").into()))
+        })
+    });
+    poll.await
+}
+
+/// Replays `plan`, writes `report.json` into its `out`, and gives the report. `cl-chain.log` is there
+/// after an error too.
 pub async fn run<E: EthSpec>(plan: Plan) -> Result<Value, String> {
+    if plan.column_load == Some(Duration::ZERO) {
+        return Err("the column load: want 1 ms or more between two writes".into());
+    }
     let data = plan.out.join("data");
     if data.exists() {
         return Err(format!("{}: a replay starts with no data", data.display()));
@@ -111,33 +151,47 @@ pub async fn run<E: EthSpec>(plan: Plan) -> Result<Value, String> {
             .collect()
     });
     let confirmed = OnePeer::of_columns(&node, plan.link.clone(), columns);
-    let child = node.start();
-    let channel = connect(&node.socket, &child).await;
-    let anchor = plan.anchor.root;
-    let mut replay = Replay {
-        plan: &plan,
-        el: &el,
-        child: &child,
-        channel,
-        current,
-        confirmed,
-        blocks: 0,
-        envelopes: 0,
-        columns: 0,
-        retries: 0,
-        samples: [IMPORT, WRITE, PART, CHUNK].map(Samples::new),
-        load: Arc::new(Mutex::new(Samples::new("the column load"))),
-        snapshots: Default::default(),
-        of_anchor: [0; 2],
-        archives: Vec::new(),
-        chain: Chain { anchor, tip: None },
-        started: Instant::now(),
-    };
-    let replayed = replay.run::<E>(&verify).await;
-    let mut report = replay.report();
-    let (code, log) = stop(child).await;
-    plan.write("cl-chain.log", &log)?;
-    replayed?;
+    let clock_behind = clock_behind::<E>(&plan);
+    let mut child = node.start_with([
+        (TEST_RAW_SAMPLES_ENV, "1".into()),
+        (TEST_CLOCK_BEHIND_ENV, clock_behind.to_string()),
+    ]);
+    let replayed = caught(async {
+        let channel = connect(&node.socket, &child).await;
+        let anchor = plan.anchor.root;
+        let mut replay = Replay {
+            plan: &plan,
+            clock_behind,
+            el: &el,
+            child: &mut child,
+            channel,
+            current,
+            confirmed,
+            blocks: 0,
+            envelopes: 0,
+            columns: 0,
+            retries: 0,
+            samples: [IMPORT, WRITE, PART, CHUNK].map(Samples::new),
+            load: None,
+            load_samples: Arc::new(Mutex::new(Samples::new("the column load"))),
+            snapshots: Default::default(),
+            of_anchor: [0; 2],
+            archives: Vec::new(),
+            chain: Chain { anchor, tip: None },
+            started: Instant::now(),
+        };
+        replay.run::<E>(&verify).await?;
+        Ok(replay.report())
+    })
+    .await;
+    let code = caught(async {
+        child.terminate();
+        Ok(ended(&mut child).await.0)
+    })
+    .await;
+    plan.write("cl-chain.log", &child.log())?;
+    let mut report = replayed?;
+    let code = code?;
     if code != Some(0) {
         return Err(format!("cl-chain ended with {code:?}: see cl-chain.log"));
     }
@@ -156,8 +210,10 @@ type Served = (usize, Option<Vec<u8>>);
 
 struct Replay<'a> {
     plan: &'a Plan,
+    /// [`clock_behind`]
+    clock_behind: u64,
     el: &'a El,
-    child: &'a Owned,
+    child: &'a mut Owned,
     channel: Channel,
     current: Arc<Mutex<Entry>>,
     /// The columns that cl-chain stored since the last block.
@@ -168,7 +224,8 @@ struct Replay<'a> {
     /// The answers with no verdict, after which the object went again.
     retries: u64,
     samples: [Samples; 4],
-    load: Arc<Mutex<Samples>>,
+    load: Option<ColumnLoad>,
+    load_samples: Arc<Mutex<Samples>>,
     /// The keys seen in the tables of the states and of the fork choice, and how many the anchor has.
     snapshots: [BTreeSet<Vec<u8>>; 2],
     of_anchor: [usize; 2],
@@ -201,25 +258,30 @@ impl Replay<'_> {
         println!("the anchor is in after {:?}", self.started.elapsed());
 
         self.started = Instant::now();
-        let loading = plan.column_load.map(|every| {
-            let (current, load) = (Arc::clone(&self.current), Arc::clone(&self.load));
-            tokio::spawn(load_columns(plan.out.join("load"), every, current, load))
-        });
+        if let Some(every) = plan.column_load {
+            let samples = Arc::clone(&self.load_samples);
+            let load = ColumnLoad::start(plan.out.join("load"), every, samples)?;
+            load.see(&self.current.lock().unwrap());
+            self.load = Some(load);
+        }
+        let mut epoch = anchor.slot / E::slots_per_epoch();
         let mut next = anchor.slot + 1;
         while next <= plan.until {
             let entries = self.next::<E>(next).await?;
             next = self.archives.last().map_or(next, |pin| pin.last) + 1;
             for entry in entries {
+                let slot = entry.slot;
                 self.import(entry).await?;
-                if loading.as_ref().is_some_and(JoinHandle::is_finished) {
-                    return Err("the column load failed".into());
-                }
-                if self.blocks.is_multiple_of(BLOCKS_PER_REPORT) {
+                (plan.after_block)(slot, self.child);
+                self.load.as_mut().map_or(Ok(()), ColumnLoad::check)?;
+                // The first import of an epoch makes the snapshots, and finality removes them.
+                if slot / E::slots_per_epoch() > epoch {
+                    epoch = slot / E::slots_per_epoch();
                     self.collect().await?;
                 }
             }
         }
-        loading.inspect(JoinHandle::abort);
+        self.load.as_mut().map_or(Ok(()), ColumnLoad::end)?;
         self.collect().await
     }
 
@@ -273,6 +335,9 @@ impl Replay<'_> {
             wanted = sampling.len();
         }
         let envelope = entry.envelope.clone();
+        if let Some(load) = &self.load {
+            load.see(&entry);
+        }
         self.confirmed.lock().unwrap().clear();
         *self.current.lock().unwrap() = entry;
         Ok((wanted, envelope))
@@ -377,8 +442,9 @@ impl Replay<'_> {
             "answers_with_no_verdict": self.retries,
             "state_snapshots": self.snapshots[0].len() - self.of_anchor[0],
             "fork_choice_snapshots": self.snapshots[1].len() - self.of_anchor[1],
-            "column_load_chunk_commit": self.load.lock().unwrap().summary(),
+            "column_load_chunk_commit": self.load_samples.lock().unwrap().summary(),
             "column_load_every_ms": plan.column_load.map(|every| every.as_millis() as u64),
+            "clock_behind_s": self.clock_behind / 1000,
             "elapsed_s": self.started.elapsed().as_secs(),
             "anchor": { "slot": plan.anchor.slot, "root": plan.anchor.root.to_string() },
             "archives": archives.collect::<Vec<_>>(),
@@ -389,32 +455,6 @@ impl Replay<'_> {
             "a_commit_flushes_the_drive": !cfg!(target_os = "macos"),
             "signatures": "BLS and KZG verified by cl-verify",
         })
-    }
-}
-
-/// Writes the columns of the current block each `every` into a column store of its own in `dir`, so
-/// that real commits of columns share the disk with the imports. Each write has a new key, because
-/// MDBX does not write a value that it has. The time of each chunk goes into `load`.
-async fn load_columns(
-    dir: PathBuf,
-    every: Duration,
-    current: Arc<Mutex<Entry>>,
-    load: Arc<Mutex<Samples>>,
-) {
-    let observe = move |took: Duration| load.lock().unwrap().nanos.push(took.as_nanos() as u64);
-    let writer = ColumnWriter::open_seeded(dir).unwrap().on_chunk(observe);
-    let mut n = 0u64;
-    loop {
-        n += 1;
-        sleep(every).await;
-        let columns = current.lock().unwrap().columns.clone();
-        let columns = columns.iter().map(|(&index, ssz)| Column { index, ssz });
-        let root = U256::from(n).to_be_bytes();
-        let written = writer.write_columns(n, &root, &columns.collect::<Vec<_>>());
-        written.unwrap();
-        if n.is_multiple_of(256) {
-            writer.prune_before(n - 128).unwrap();
-        }
     }
 }
 

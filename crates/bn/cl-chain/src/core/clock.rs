@@ -12,6 +12,9 @@
 //! if the system clock steps on by more than [`MAX_CLOCK_STEP`] in that time, the time starts again.
 //!
 //! A step back is taken at once, because the store waits for it. The first read is taken as it is.
+//!
+//! A replay of old blocks needs an old time. [`set_behind`] gives it, and only a build with the feature
+//! `test-hooks` has that function.
 
 use crate::verify::client::UnixClock;
 use ipc::hello::system_ms;
@@ -26,15 +29,41 @@ const MAX_CLOCK_STEP: Duration = Duration::from_secs(24);
 /// 2^6 s), so a time source can correct it.
 const CLOCK_STEP_HOLD: Duration = Duration::from_secs(64);
 
-/// The system clock in Unix milliseconds, 0 before 1970, with the rules of the module docs. There is
-/// one for the process, so each reader gets the same time.
+/// How far [`wall_ms`] is behind the system clock.
+#[cfg(feature = "test-hooks")]
+static BEHIND_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Puts the clock of this process `behind_ms` behind the system clock, for a replay. Call it before
+/// the first read of [`steady`].
+#[cfg(feature = "test-hooks")]
+pub(crate) fn set_behind(behind_ms: u64) {
+    BEHIND_MS.store(behind_ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The time of the chain now, in Unix milliseconds: the system clock, without the rules of the module
+/// docs. The hellos and the deadlines of the calls do not use it, because their other end has the
+/// system clock.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn wall_ms() -> u128 {
+    system_ms()
+}
+
+/// The same, less the time of [`set_behind`].
+#[cfg(feature = "test-hooks")]
+pub(crate) fn wall_ms() -> u128 {
+    let behind = BEHIND_MS.load(std::sync::atomic::Ordering::Relaxed);
+    system_ms().saturating_sub(behind.into())
+}
+
+/// [`wall_ms`], with the rules of the module docs. There is one for the process, so each reader gets
+/// the same time.
 pub(crate) fn steady() -> UnixClock {
     static CLOCK: LazyLock<UnixClock> = LazyLock::new(|| {
         let start = Instant::now();
         let steady = Mutex::new(Steady::default());
         Arc::new(move || {
             let mut steady = steady.lock().unwrap_or_else(PoisonError::into_inner);
-            steady.read(start.elapsed(), system_ms())
+            steady.read(start.elapsed(), wall_ms())
         })
     });
     Arc::clone(&CLOCK)

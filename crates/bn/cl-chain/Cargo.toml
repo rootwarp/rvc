@@ -19,7 +19,8 @@ test-config = []
 # The crash-injection seam of persist::durable (`FileSet::open_crashing`, `Step`,
 # `Error::Crashed`): at a named step of a durable write an injected crash returns early and
 # leaves the disk as it is. Also the chain core's seams (`ChainCore::with_walk_hook`,
-# `with_advanced_state`, `with_fork_choice`) and `NewPayloadClient::with_checked_hook`. Only
+# `with_advanced_state`, `with_fork_choice`), `NewPayloadClient::with_checked_hook`, and the clock
+# of a replay (`core::clock::set_behind`, from $CL_CHAIN_TEST_CLOCK_BEHIND_MS). Only
 # dev-dependencies turn it on: the ones of cl-chain and of crates/tools/bn-e2e.
 test-hooks = []
 

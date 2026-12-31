@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -259,7 +260,12 @@ def seal(args: argparse.Namespace, source: Source, first: int, last: int) -> tup
 def export(args: argparse.Namespace) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     pins = args.out / "pins.txt"
-    done = pins.read_text(encoding="utf-8").splitlines() if pins.exists() else []
+    text = pins.read_text(encoding="utf-8") if pins.exists() else ""
+    if text and not text.endswith("\n"):
+        # A stop cut off the last line. The segment that it names is exported again.
+        text = text[: text.rfind("\n") + 1]
+        os.truncate(pins, len(text.encode()))
+    done = text.splitlines()
     first = int(done[-1].split(" ")[1]) + 1 if done else args.anchor
     local = Api(args.local)
     columns = [int(column) for column in args.columns.split(",")]

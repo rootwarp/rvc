@@ -11,6 +11,7 @@ mod el;
 #[allow(dead_code)]
 #[path = "../../../../bn/cl-chain/tests/support/host.rs"]
 mod host;
+mod load;
 #[allow(dead_code)]
 #[path = "../../../../bn/cl-chain/tests/support/node.rs"]
 mod node;
@@ -97,6 +98,7 @@ fn plan(args: &[String]) -> Result<Plan, String> {
         out: out.canonicalize().map_err(|e| format!("--out: {e}"))?,
         node_id: node_id.map_err(|e| format!("--node-id: {e}"))?,
         column_load: load.map(Duration::from_millis),
+        after_block: |_, _| (),
     })
 }
 

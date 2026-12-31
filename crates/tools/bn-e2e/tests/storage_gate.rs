@@ -11,6 +11,8 @@ mod el;
 #[allow(dead_code)]
 #[path = "../../../bn/cl-chain/tests/support/host.rs"]
 mod host;
+#[path = "../benches/storage_gate/load.rs"]
+mod load;
 #[allow(dead_code)]
 #[path = "../../../bn/cl-chain/tests/support/node.rs"]
 mod node;
@@ -23,19 +25,22 @@ mod slice;
 mod support;
 
 use cl_chain::da::sampling::sampling_columns;
+use cl_chain_columns::ColumnWriter;
 use consensus_types::caps::NetworkCaps;
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
 use driver::{Anchor, Plan};
+use load::ColumnLoad;
 use network_config::digest::digest_schedule;
 use network_config::Network;
 use node::Net;
 use report::{Samples, WRITE};
 use serde_json::{json, Value};
-use slice::{check, read_pins, PINS};
+use slice::{check, read_pins, Entry, PINS};
 use ssz::{Decode, Encode};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use testkit::archive::{open_verified, Capture, CaptureConfig, ChainParams, Writer};
 
 /// The program of a [`host::Host`].
@@ -128,6 +133,33 @@ fn directory() -> tempfile::TempDir {
     tempfile::Builder::new().tempdir_in(root).unwrap()
 }
 
+/// The plan of a replay of the slice in `slice`, up to [`LAST`].
+fn plan(network: &Net, anchor: Anchor, slice: &Path, out: &Path) -> Plan {
+    Plan {
+        network: (network.config(), network.times()),
+        link: network.link(),
+        files: (network.yaml.clone(), network.genesis.clone()),
+        edit: |text| text + "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n",
+        anchor,
+        slice: slice.into(),
+        until: LAST,
+        out: out.into(),
+        node_id: NODE_ID,
+        column_load: Some(Duration::from_millis(5)),
+        after_block: |_, _| (),
+    }
+}
+
+/// The report of `plan`, which must end well.
+async fn replayed(plan: Plan) -> Value {
+    let out = plan.out.clone();
+    let report = driver::run::<Minimal>(plan).await;
+    report.unwrap_or_else(|why| {
+        let log = std::fs::read_to_string(out.join("cl-chain.log"));
+        panic!("{why}\n{}", log.unwrap_or_default())
+    })
+}
+
 /// The replay goes over the anchor and two segments, a slot with no block and the start of an epoch.
 /// The report has one sample of the import and of the write transaction for each block, the counts of
 /// the slice, and what the tables have at the end. The last slots are not there yet at the start, so
@@ -141,23 +173,7 @@ async fn a_replay_reports_each_write_of_the_slice() {
     seal(slice.path(), &network, &slots[1..5], 9, 13);
     seal(slice.path(), &network, &slots[5..], 14, LAST);
 
-    let plan = Plan {
-        network: (network.config(), network.times()),
-        link: network.link(),
-        files: (network.yaml.clone(), network.genesis.clone()),
-        edit: |text| text + "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n",
-        anchor,
-        slice: slice.path().into(),
-        until: LAST,
-        out: out.path().into(),
-        node_id: NODE_ID,
-        column_load: Some(Duration::from_millis(5)),
-    };
-    let report = driver::run::<Minimal>(plan).await;
-    let report = report.unwrap_or_else(|why| {
-        let log = std::fs::read_to_string(out.path().join("cl-chain.log"));
-        panic!("{why}\n{}", log.unwrap_or_default())
-    });
+    let report = replayed(plan(&network, anchor, slice.path(), out.path())).await;
     // One slot has no block.
     let blocks = LAST - ANCHOR - 1;
     assert_eq!(report["complete"], true);
@@ -187,6 +203,152 @@ async fn a_replay_reports_each_write_of_the_slice() {
     assert_eq!(report["archives"][2]["archive_sha256"], last.sha256);
     let on_disk = std::fs::read_to_string(out.path().join("report.json")).unwrap();
     assert_eq!(on_disk.parse::<Value>().unwrap(), report);
+    assert_eq!(report["clock_behind_s"], 0, "the slice ends now");
+}
+
+/// The slice is older than the serve window of the columns. The clock of cl-chain starts at its end, so
+/// cl-chain still stores them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slice_below_the_serve_window_replays() {
+    const EPOCHS: u64 = 100;
+    let mut network = Net::begun(LAST + EPOCHS * 8);
+    let window = "MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: ";
+    let of_net = format!("{window}1000000000000");
+    assert!(network.yaml.contains(&of_net));
+    network.yaml = network.yaml.replace(&of_net, &format!("{window}4"));
+    let (slice, out) = (directory(), directory());
+    let (anchor, slots) = fixture(&network);
+    seal(slice.path(), &network, &slots[..1], ANCHOR, ANCHOR);
+    seal(slice.path(), &network, &slots[1..], 9, LAST);
+
+    let report = replayed(plan(&network, anchor, slice.path(), out.path())).await;
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["columns"], 8);
+    assert_eq!(report["rows_on_disk_at_the_end"]["columns"], 16);
+    // From one epoch after the last slot to now, in slots of 6 s. The test itself takes time.
+    let behind = report["clock_behind_s"].as_u64().unwrap();
+    let least = (EPOCHS - 1) * 8 * 6;
+    assert!((least - 6..least + 600).contains(&behind), "{behind}");
+}
+
+/// Replays the fixture after `edit`, which must fail. It gives the error and the `report.json` of the
+/// last epoch, if there is one. The log of cl-chain is there, and the column load has stopped.
+async fn failed(
+    edit: fn(&mut Vec<Slot>),
+    after_block: fn(u64, &mut host::Owned),
+) -> (String, Value) {
+    let network = Net::begun(LAST + 1);
+    let (slice, out) = (directory(), directory());
+    let (anchor, mut slots) = fixture(&network);
+    edit(&mut slots);
+    seal(slice.path(), &network, &slots[..1], ANCHOR, ANCHOR);
+    seal(slice.path(), &network, &slots[1..], 9, LAST);
+    let mut plan = plan(&network, anchor, slice.path(), out.path());
+    plan.after_block = after_block;
+    let why = driver::run::<Minimal>(plan).await.unwrap_err();
+    let log = std::fs::read_to_string(out.path().join("cl-chain.log")).unwrap();
+    assert!(log.contains("\"metrics\":"), "{why}\n{log}");
+    // MDBX refuses a second writer of one process.
+    ColumnWriter::open(out.path().join("load")).expect("the column load has stopped");
+    let report = std::fs::read_to_string(out.path().join("report.json"));
+    let report = report.map_or(Value::Null, |text| text.parse().unwrap());
+    assert_ne!(report["complete"], true, "{why}");
+    (why, report)
+}
+
+/// The envelope of slot 10 has the signature of the one of the anchor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_envelope_ends_the_replay() {
+    let of_other = |slots: &mut Vec<Slot>| {
+        let signed = |slot: &Slot| el::Envelope::from_ssz_bytes(&slot[1].1).unwrap();
+        let (other, mut wrong) = (signed(&slots[0]), signed(&slots[2]));
+        wrong.signature = other.signature;
+        slots[2][1].1 = wrong.as_ssz_bytes();
+    };
+    let (why, report) = failed(of_other, |_, _| ()).await;
+    assert!(why.starts_with("slot 10: "), "{why}");
+    assert_eq!(report, Value::Null, "no epoch began");
+}
+
+/// cl-chain dies after the block of slot 12, so the next stream fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_fails_ends_the_replay() {
+    let kill = |slot: u64, child: &mut host::Owned| {
+        if slot == 12 {
+            child.kill();
+        }
+    };
+    failed(|_| (), kill).await;
+}
+
+/// cl-chain dies after the block of slot 16, which begins an epoch, so the scrape of `/metrics` fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrape_that_fails_ends_the_replay() {
+    let at_16 = |slot: u64, child: &mut host::Owned| {
+        if slot == 16 {
+            child.kill();
+        }
+    };
+    assert_eq!(failed(|_| (), at_16).await.1, Value::Null);
+}
+
+/// The snapshots are counted after the first block of each epoch, and not only at the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshots_are_counted_at_each_epoch() {
+    let at_17 = |slot: u64, child: &mut host::Owned| {
+        if slot == 17 {
+            child.kill();
+        }
+    };
+    let (_, report) = failed(|_| (), at_17).await;
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["blocks"], 7, "to slot 16");
+    assert_eq!(report["state_snapshots"], 1);
+    assert_eq!(report["fork_choice_snapshots"], 1);
+}
+
+/// While the blocks have no blobs, the load goes on with the last columns.
+#[test]
+fn the_column_load_goes_on_without_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = Arc::new(Mutex::new(Samples::new("the column load")));
+    let every = Duration::from_millis(1);
+    let mut load = ColumnLoad::start(dir.path().into(), every, Arc::clone(&samples)).unwrap();
+    let written = || samples.lock().unwrap().nanos.len();
+    let columns = [(3, vec![7; 100])].into();
+    load.see(&Entry {
+        columns,
+        ..Entry::default()
+    });
+    load.see(&Entry::default());
+    let by = Instant::now() + Duration::from_secs(20);
+    while written() < 3 {
+        load.check().unwrap();
+        assert!(Instant::now() < by, "{} writes", written());
+        std::thread::sleep(every);
+    }
+    load.end().unwrap();
+    let last = written();
+    assert!(load.check().is_ok() && load.end().is_ok());
+    assert_eq!(written(), last);
+}
+
+/// A load with no time between two writes would fill the disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_load_with_no_pause_is_refused() {
+    let network = Net::new();
+    let (slice, out) = (directory(), directory());
+    let anchor = Anchor {
+        slot: 0,
+        root: network.anchor_root(),
+        block: Vec::new(),
+        state: Vec::new(),
+        validators: 0,
+    };
+    let mut plan = plan(&network, anchor, slice.path(), out.path());
+    plan.column_load = Some(Duration::ZERO);
+    let why = driver::run::<Minimal>(plan).await.unwrap_err();
+    assert!(why.contains("want 1 ms or more"), "{why}");
 }
 
 /// A segment is the pinned one, of this network, with the slots of its pin only. Each object has its

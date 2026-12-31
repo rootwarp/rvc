@@ -15,10 +15,12 @@ RAYON_NUM_THREADS=2 cargo bench --locked -p bn-e2e --bench storage-gate -- \
   --node-id 0x9748d46d774c019145e646c7f3eef88867134a021cf1142e5195b56b2bf36c6e
 ```
 
-- The export reads the local beacon node first, and then `--remote`. It waits for finality. After a stop, the same command goes on. Each window is one sealed `testkit` archive with a line in `pins.txt`. The anchor is alone in the first one. `--columns` are the 8 sampling columns of the node ID.
+- The export reads the local beacon node first, and then `--remote`. It waits for finality. After a stop, the same command goes on, also if the stop cut off the last line of `pins.txt`. Each window is one sealed `testkit` archive with a line in `pins.txt`. The anchor is alone in the first one. `--columns` are the 8 sampling columns of the node ID.
 - `check` reads each segment that is sealed now. It and the replay refuse a segment that is not the pinned one, an object outside its slots or with no block, and a hole in the chain of the blocks or of the payloads that they build on.
 - `--out` must be on the disk to measure, and must have no `data` directory. The replay can start before the export ends. It cannot resume: after a stop, start again with a new `--out`.
-- `report.json` and `samples.txt` come after each 32 blocks. `complete` is `true` only at the end.
+- A slice can be old. cl-chain stores no columns below its serve window (about 18 days on Hoodi), so if the slice ended before now, the clock of cl-chain starts one epoch after `--until`. `clock_behind_s` has the difference, 0 for a new slice. Only a build with the feature `test-hooks` can set that clock, and no config key does.
+- The percentiles are exact. The driver starts cl-chain with `CL_CHAIN_TEST_RAW_SAMPLES`, and `/metrics` then has the newest 4,096 raw durations of each time. A deployed cl-chain has only the histograms.
+- `report.json` and `samples.txt` come after the first block of each epoch, when the snapshots are counted. `complete` is `true` only at the end. `cl-chain.log` comes at the end, also after an error.
 - `whole_import`: the whole block import, from the queue of the core to the answer. A block that got no verdict goes again. Only its last import is a sample, and `whole_import_samples_taken_out` counts the other ones.
 - `import_write_transaction`: only the MDBX write transaction of the import, from the call to the return of the commit. The wait for the write lock is in it. The fsync of `import.log` is not. The run fails if a block does not have exactly one sample of each of the two.
 - `state_part_commit`: one write transaction of a part of a state snapshot. The first import of an epoch commits the 16 MiB parts of the state before its own transaction (#1602). They are in `whole_import`, and not in `import_write_transaction`.
@@ -27,4 +29,4 @@ RAYON_NUM_THREADS=2 cargo bench --locked -p bn-e2e --bench storage-gate -- \
 - `a_commit_flushes_the_drive`: `false` on macOS, because the libmdbx of this tree calls `F_FULLFSYNC` in no commit of `SyncMode::Durable`. So each commit is faster than on Linux.
 - The execution layer is a mock that permits each payload. BLS and KZG are verified.
 - `cl-chain` writes an envelope in its own transaction. It has the columns in an MDBX environment of their own, so a commit of columns shares the disk with the block import, and not the write lock.
-- A node with the least custody samples 8 columns, so each block gives one chunk of 8. They come after the import of the block and before the next one. `--column-load-ms N` writes the 8 columns of the current block each N ms into one more column store on the same disk, during the imports too. Their times are in `column_load_chunk_commit` only.
+- A node with the least custody samples 8 columns, so each block gives one chunk of 8. They come after the import of the block and before the next one. `--column-load-ms N`, 1 or more, writes the 8 columns of the last block with blobs each N ms into one more column store on the same disk, during the imports too. Their times are in `column_load_chunk_commit` only.
