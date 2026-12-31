@@ -46,6 +46,7 @@
 //! `phase0/fork-choice.md`, P0b `phase0/beacon-chain.md`.
 
 pub mod attestations;
+pub mod census;
 pub mod envelope;
 pub mod fcr;
 pub mod handlers;

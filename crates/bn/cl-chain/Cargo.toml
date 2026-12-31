@@ -79,6 +79,9 @@ serde_json = { workspace = true }
 hex = { workspace = true }
 # The metrics of /metrics; the version cl-verify and cl-p2p use.
 prometheus-client = { workspace = true }
+# verify::key_feeds: the hash of the validator keys without a buffer of them. The version ipc links;
+# it adds no crate to Cargo.lock.
+sha2 = { workspace = true }
 # persist::budget::Statvfs: the free space under the reserved floor. The workspace rustix
 # entry already enables `fs` and `process`.
 rustix = { workspace = true }
@@ -133,9 +136,8 @@ tokio-stream = { workspace = true, features = ["net"] }
 # consensus-types links.
 milhouse = { workspace = true }
 ssz_types = { workspace = true }
-# tests/sepolia_epoch.rs: the gzip files of its fixture, and their sha256.
+# tests/sepolia_epoch.rs: the gzip files of its fixture.
 flate2 = { workspace = true }
-sha2 = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.

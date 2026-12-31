@@ -8,11 +8,14 @@ use cl_chain::persist::budget::{Branch, Budget, Caps, Kind, Usage};
 use cl_chain::persist::durable::{BaseFiles, Checkpoint, FileSet};
 use cl_chain::persist::fc_restore::restore_latest;
 use cl_chain::persist::{fc_snapshot, state_snapshot};
+use cl_chain::verify::key_feeds::KeyFeeds;
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::{ForkName, ForkSchedule, Minimal};
+use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use fork_choice::persist::encode_snapshot;
 use fork_choice::{get_forkchoice_store, on_block, on_tick, StateProvider};
+use ipc::testkit::fixture::v1_link;
 use network_config::{ChainConfig, Network, ScheduledFork};
 use ssz::Encode;
 use state_transition::testing::{genesis_state, signed_block};
@@ -25,6 +28,8 @@ use store_schema::blocks;
 use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
 use store_schema::stamp::Stamp;
 use store_schema::txn::{self, Update};
+use tokio::sync::watch;
+use tonic::transport::Endpoint;
 use tree_hash::TreeHash;
 
 /// Counts the live bytes of the process, and their peak. A `realloc` counts both buffers.
@@ -378,4 +383,38 @@ fn a_snapshot_in_parts_holds_its_pieces_once() {
     let _stored = again.unwrap();
     assert!(peak < row / 10, "peak {peak} for a stored row");
     assert!((8..=9).contains(&commits), "{commits} parts");
+}
+
+/// The key feeds read the validator keys from the registry of the finalized state, whose tree the states
+/// of the core share (#2114). They keep no copy of the keys, and a new finalized state makes none.
+#[test]
+fn the_key_feeds_keep_no_copy_of_the_validator_keys() {
+    const VALIDATORS: usize = 20_000;
+    const KEYS: usize = VALIDATORS * 48;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
+    let (_stop, stopped) = watch::channel(false);
+    let feeds = KeyFeeds::new(VerifyServiceClient::new(nowhere), v1_link(), stopped);
+    let state = noisy::<Minimal>(VALIDATORS, 7);
+
+    let before = LIVE.load(SeqCst);
+    let ((), peak) = peak_of(|| feeds.finalized(state.clone(), 1));
+    let kept = LIVE.load(SeqCst) - before;
+    assert!(
+        kept < KEYS / 8,
+        "the first registry keeps {kept} bytes for {KEYS} bytes of keys"
+    );
+    assert!(
+        peak < KEYS / 8,
+        "the first registry takes {peak} bytes for {KEYS} bytes of keys"
+    );
+
+    let ((), peak) = peak_of(|| feeds.finalized(state.clone(), 2));
+    assert!(
+        peak < KEYS / 8,
+        "the next registry takes {peak} bytes for {KEYS} bytes of keys"
+    );
+    assert_eq!(feeds.status().borrow().validators, VALIDATORS as u64);
 }

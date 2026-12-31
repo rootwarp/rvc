@@ -117,7 +117,7 @@ use crate::compiled_config::check_compiled_config;
 use crate::core::clock::{steady, wall_ms};
 use crate::core::publish::{ChainViews, Publisher};
 use crate::core::{
-    queue, ChainCore, ConfirmMetrics, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER,
+    census, queue, ChainCore, ConfirmMetrics, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER,
 };
 use crate::da::fetch::CommittedBlock;
 use crate::da::source::P2pColumns;
@@ -352,7 +352,7 @@ pub async fn serve<E: Preset>(
                 let _ = serving.send(());
                 let items = runtime.block_on(idle).map_err(std::io::Error::other)?;
                 let thread = core.spawn(items, verifier, runtime)?;
-                let wait = move || tell_end(|| thread.join(), &end);
+                let wait = move || tell_end(|| thread.join().map(census::at_the_end), &end);
                 let waiter = std::thread::Builder::new().name("chain-core-end".into());
                 waiter.spawn(wait).map(drop)
             }

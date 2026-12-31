@@ -6492,6 +6492,8 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
     }
 }
 
+pub mod census;
+
 #[cfg(test)]
 #[path = "state_tests.rs"]
 mod state_tests;

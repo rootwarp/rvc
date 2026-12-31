@@ -24,6 +24,7 @@ mod shares;
 pub mod snapshot;
 mod votes;
 
+pub use actor::census;
 pub(crate) use actor::GossipAnswer;
 pub use actor::{
     queue, AnchorError, BadEnvelope, ChainCore, CoreQueue, CoreSender, Head, Outcome, Progress,

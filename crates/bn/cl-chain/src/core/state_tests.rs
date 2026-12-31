@@ -335,3 +335,58 @@ fn a_block_that_justifies_an_evicted_block_moves_the_head() {
         assert_eq!(core.head().slot, 27);
     });
 }
+
+/// The census drops each part one time, in the order of its docs: the states that only the LRU has, the
+/// block states of the store from the newest slot, and the anchor pre-state field by field at the end.
+#[test]
+fn the_census_drops_the_states_from_the_newest_and_the_base_state_last() {
+    let chain = on_empty(&[1]);
+    let core = import_to_20(arm_at(&chain, 20).unwrap(), &chain);
+    let [in_store, in_lru] = held(&core);
+    // A heap that loses 10 bytes at each drop.
+    let heap = Cell::new(10_000_usize);
+    let live = || heap.replace(heap.get() - 10);
+    let (rows, left) = core.census(&live);
+    assert!(rows.iter().all(|row| row.bytes == 10), "{rows:?}");
+    assert_eq!(left, 10_000 - 10 * rows.len());
+
+    let of = |owner: &str| {
+        let rows = rows.iter().filter(|row| row.owner == owner);
+        rows.map(|row| row.part.as_str()).collect::<Vec<_>>()
+    };
+    let slots = |parts: &[&str], kind: &str| -> Vec<u64> {
+        let parts = parts.iter().filter_map(|part| part.strip_prefix(kind));
+        parts.map(|slot| slot.parse().unwrap()).collect()
+    };
+    let core_states = of("core states");
+    assert_eq!(core_states[0], "0 walk states");
+    let mut lru = slots(&core_states, "pre-state at slot ");
+    lru.sort_unstable();
+    assert_eq!(lru, in_lru[1..], "each pre-state but the anchor one");
+    let states = of("fork choice states");
+    let blocks = states
+        .iter()
+        .position(|part| part.starts_with("block at slot "));
+    let (before, of_blocks) = states.split_at(blocks.unwrap());
+    assert!(
+        before
+            .iter()
+            .all(|part| part.starts_with("checkpoint of epoch ")),
+        "{before:?}"
+    );
+    let newest_first: Vec<u64> = in_store.iter().rev().copied().collect();
+    assert_eq!(slots(of_blocks, "block at slot "), newest_first);
+
+    let owners: Vec<&str> = rows.iter().map(|row| row.owner).collect();
+    let after = owners
+        .iter()
+        .rposition(|owner| *owner == "fork choice states");
+    let mut end = vec!["base state"; 6];
+    end.push("core");
+    assert_eq!(
+        owners[after.unwrap() + 1..],
+        end,
+        "the trees that all states share"
+    );
+    assert_eq!(of("base state")[0], "validators: 64 at slot 0");
+}

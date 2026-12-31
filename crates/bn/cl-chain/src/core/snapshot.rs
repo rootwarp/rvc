@@ -124,6 +124,12 @@ impl<S> Snapshots<S> {
         self.recent.retain(|(root, _)| keep(root));
     }
 
+    /// The anchor pre-state, and the other ones from the least recently used.
+    pub(super) fn into_parts(self) -> (S, Vec<S>) {
+        let recent = self.recent.into_iter().map(|(_, state)| state);
+        (self.anchor.1, recent.collect())
+    }
+
     fn keep(&mut self, root: Root, state: S) {
         if self.anchor.0 == root {
             return;

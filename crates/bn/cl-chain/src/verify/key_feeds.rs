@@ -40,10 +40,10 @@ use ethswarm_proto::verify::{
     BuilderKeyEntry, BuilderKeyFeedRequest, FinalizedRegistry, PubkeyFeedRequest,
     PubkeyFeedRequestBody, PubkeyFeedResponse, PubkeyFeedResponseBody,
 };
-use ipc::fence::item_hash;
 use ipc::frame::{InFrame, Inbound, OutFrame};
 use ipc::hello::negotiate;
 use ipc::{ContractError, Link};
+use sha2::{Digest, Sha256};
 use state_transition::Preset;
 use std::convert::Infallible;
 use std::future::Future;
@@ -131,7 +131,10 @@ pub(crate) struct InlineHold {
 /// The finalized registries that the feeds send.
 struct Registry {
     epoch: Epoch,
-    keys: Vec<[u8; 48]>,
+    /// The keys of at most `count` validators from `start`. It reads `validators` of the finalized
+    /// state, which shares its tree with the states of the core. So the feed has no copy of the keys:
+    /// 83 MB for the 1,738,186 validators of Hoodi.
+    keys: Box<dyn Fn(usize, usize) -> Vec<Vec<u8>> + Send + Sync>,
     announced: FinalizedRegistry,
     builders: Vec<BuilderKeyEntry>,
 }
@@ -334,20 +337,24 @@ impl KeyFeeds {
 impl Registry {
     /// The registries of `state` at `epoch`. `None` if a builder key version cannot be read.
     fn of<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Option<Self> {
-        let mut keys = Vec::with_capacity(state.validators.len() * 48);
-        let mut packed = Vec::with_capacity(state.validators.len());
+        let mut sha256 = Sha256::new();
         for validator in &state.validators {
-            keys.extend_from_slice(&validator.pubkey);
-            packed.push(validator.pubkey);
+            sha256.update(validator.pubkey);
         }
         let announced = FinalizedRegistry {
-            len: packed.len() as u64,
-            sha256: item_hash(&keys).to_vec(),
+            len: state.validators.len() as u64,
+            sha256: sha256.finalize().to_vec(),
         };
         let builders = entries_of(state).ok()?;
+        let validators = state.validators.clone();
+        let keys = move |start: usize, count: usize| {
+            let from = validators.iter_from(start).into_iter().flatten();
+            let keys = from.take(count).map(|validator| validator.pubkey.to_vec());
+            keys.collect()
+        };
         Some(Self {
             epoch,
-            keys: packed,
+            keys: Box::new(keys),
             announced,
             builders,
         })
@@ -358,10 +365,9 @@ impl Registry {
     /// one that this feed does not know, and the epoch is 0: that only raises the lag.
     fn frame(&self, start: u64, announce: bool, restored: bool) -> PubkeyFeedRequestBody {
         let end = self.announced.len.min(start + VALIDATOR_CHUNK_ENTRIES);
-        let pubkeys: Vec<_> = (start..end)
-            .map_while(|i| self.keys.get(usize::try_from(i).ok()?))
-            .map(|key| key.to_vec())
-            .collect();
+        let first = usize::try_from(start).unwrap_or(usize::MAX);
+        let count = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+        let pubkeys = (self.keys)(first, count);
         let whole = !restored || end == self.announced.len;
         PubkeyFeedRequestBody {
             start_index: start,
@@ -702,6 +708,7 @@ mod tests {
     use crate::verify::pubkey_feed::test_state::state_with_builders;
     use consensus_types::common::Validator;
     use consensus_types::Minimal;
+    use ipc::fence::item_hash;
 
     /// verify.v1: in a restore each frame has the epoch of the announced registry. After it, a frame
     /// has the epoch of the registry that cl-verify holds with that frame.
@@ -735,6 +742,53 @@ mod tests {
             let got = (frame.feed_finalized_epoch, frame.chain_finalized_epoch);
             assert_eq!(got, (epoch, 7), "from {start}, restored: {restored}");
         }
+    }
+
+    /// verify.v1: the announced hash is SHA-256 of the keys in order, and a frame has the keys from
+    /// its start, at most [`VALIDATOR_CHUNK_ENTRIES`]. The registry reads them from the list of the state.
+    /// `tests/restore_memory.rs` shows that it keeps no copy of them.
+    #[test]
+    fn the_registry_announces_and_frames_the_keys_of_the_state() {
+        const LEN: u64 = VALIDATOR_CHUNK_ENTRIES + 3;
+        let mut state = state_with_builders::<Minimal>(&[]);
+        let mut all = Vec::new();
+        for index in state.validators.len() as u64..LEN {
+            let mut pubkey = [7; 48];
+            pubkey[..8].copy_from_slice(&index.to_le_bytes());
+            let validator = Validator {
+                pubkey,
+                withdrawal_credentials: Default::default(),
+                effective_balance: 0,
+                slashed: false,
+                activation_eligibility_epoch: 0,
+                activation_epoch: 0,
+                exit_epoch: 0,
+                withdrawable_epoch: 0,
+            };
+            state.validators.push(validator).unwrap();
+        }
+        for validator in &state.validators {
+            all.push(validator.pubkey.to_vec());
+        }
+        let feed = Registry::of(&state, 3).unwrap();
+        assert_eq!(feed.announced.len, LEN);
+        assert_eq!(feed.announced.sha256, item_hash(&all.concat()).to_vec());
+        for (start, count) in [(0, VALIDATOR_CHUNK_ENTRIES), (5, VALIDATOR_CHUNK_ENTRIES)] {
+            let frame = feed.frame(start, true, false);
+            let (from, to) = (start as usize, (start + count).min(LEN) as usize);
+            assert_eq!(
+                (frame.start_index, frame.count),
+                (start, (to - from) as u64)
+            );
+            assert_eq!(frame.pubkeys, all[from..to]);
+            assert_eq!(frame.finalized_registry, Some(feed.announced.clone()));
+        }
+        let (last, past) = (
+            feed.frame(LEN - 1, false, false),
+            feed.frame(LEN, false, false),
+        );
+        assert_eq!(last.pubkeys, all[all.len() - 1..]);
+        assert!(past.pubkeys.is_empty() && past.count == 0);
     }
 
     /// A covering range waits until the matching response arrives.
