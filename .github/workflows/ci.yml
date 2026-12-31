@@ -1007,6 +1007,7 @@ jobs:
           shellcheck scripts/check-deny-negative.sh scripts/tests/check-deny-negative.test.sh
           shellcheck -x scripts/tests/check-m2a-deps.test.sh
           shellcheck testing/fetch-vectors.sh testing/generated-vectors.sh
+          shellcheck testing/asn/fetch-pfx2as.sh testing/asn/tests/fetch-pfx2as.test.sh
           shellcheck scripts/check-kurtosis-pins.sh
           shellcheck -x ops/ref-node/preflight.sh ops/ref-node/setup.sh ops/ref-node/collect-run-log.sh ops/ref-node/lib/common.sh
           shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh
@@ -1015,8 +1016,9 @@ jobs:
           shellcheck -x testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh testing/kurtosis/tests/chaos.test.sh testing/kurtosis/tests/fulu-to-gloas.test.sh testing/kurtosis/tests/exit9.test.sh testing/kurtosis/tests/exit1e.test.sh testing/kurtosis/tests/memload.test.sh testing/kurtosis/tests/exit7.test.sh testing/kurtosis/tests/run-node.test.sh testing/kurtosis/tests/range-sync.test.sh testing/kurtosis/tests/el-boot-cases.sh testing/kurtosis/tests/service-user-cases.sh testing/kurtosis/tests/finality-cases.sh
 
       # The reference node (Sepolia, Hoodi), the arrival collector, the early-exit
-      # pipe guard, the Kurtosis devnet checker and pair runner, the double-build
-      # comparison, and the release manifest. All are offline with stub commands, and each has
+      # pipe guard, the Kurtosis devnet checker and pair runner, the fetch of the
+      # prefix-to-AS table, the double-build comparison, and the release manifest. All are
+      # offline with stub commands, and each has
       # its own temporary directory.
       - name: Ops, Kurtosis devnet and double-build suites (offline, stub commands)
         run: >-
@@ -1035,6 +1037,7 @@ jobs:
           testing/kurtosis/tests/range-sync.test.sh
           ops/collector/tests/collector-unit.test.sh
           ops/tests/early-exit-guard.test.sh
+          testing/asn/tests/fetch-pfx2as.test.sh
           scripts/tests/compare-build-artifacts.test.sh
           scripts/tests/double-build-one.test.sh
           scripts/tests/release-manifest.test.sh
