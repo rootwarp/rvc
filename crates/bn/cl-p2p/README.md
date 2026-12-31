@@ -739,8 +739,9 @@ than 64 MiB, 1,830,000 IPv4 prefixes or 550,000 IPv6 prefixes is refused. The ta
 49 MiB, and 84 MiB while it is read, before the swarm starts (`rpc::by_root::MAX_COLUMN_BYTES`). Keep
 the file where only root can write: a user who can replace it can stop the start.
 An address without an AS counts in its own /24 or /48. Static peers are neither limited nor counted.
-The repository has no such file yet. The two keys need `mode = "public"`. Without them this cap is
-off, and on a public network the start logs one warning.
+The repository pins such a file but does not hold it, because the terms of CAIDA do not let us pass it
+on: `testing/asn/fetch-pfx2as.sh` fetches it (`testing/asn/README.md`). The two keys need
+`mode = "public"`. Without them this cap is off, and on a public network the start logs one warning.
 
 ## Deviations
 

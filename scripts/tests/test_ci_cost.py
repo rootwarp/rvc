@@ -303,6 +303,7 @@ PARALLEL = {
         "ops/ref-node/tests/ref-node.test.sh",
         "ops/collector/tests/collector-unit.test.sh",
         "ops/tests/early-exit-guard.test.sh",
+        "testing/asn/tests/fetch-pfx2as.test.sh",
         "testing/kurtosis/tests/check-devnet.test.sh",
         "testing/kurtosis/tests/run-pair.test.sh",
         "testing/kurtosis/tests/exit8.test.sh",

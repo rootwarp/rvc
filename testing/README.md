@@ -10,6 +10,7 @@
 | `generated.lock` | Checked-in pyspec artifacts (`[[generated]]`). `SPEC_TAG` matches the consensus-specs tag in `vectors.manifest.toml` |
 | `generated-vectors.sh` | `verify` and `regen` for `generated.lock`. Archive download stays in `fetch-vectors.sh` |
 | `findings/24h-runs.toml` | Findings of the 24 h runs: root cause, status and regression test of each. `crates/tools/ci-checks/tests/findings_24h.rs` checks it |
+| `asn/` | The pin of the prefix-to-AS table of cl-p2p, and its fetch script. Outside this spec-vector cache. See `asn/README.md` |
 | `kurtosis/` | Beacon-node Gloas devnet. Outside this spec-vector cache. See `kurtosis/README.md` and `docs/devnet-testbed.md` |
 
 The consensus-specs and ssz-specs sha256 values were verified on 2026-10-15 by download plus `sha256sum`. They matched GitHub's asset digests, and for ssz-specs they also matched the upstream `.sha256` file. The tag commits and the cryptography-specs and bls12-381-tests pins were verified the same way on 2026-10-17.
