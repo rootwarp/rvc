@@ -136,7 +136,7 @@ struct Registry {
     /// 83 MB for the 1,738,186 validators of Hoodi.
     keys: Box<dyn Fn(usize, usize) -> Vec<Vec<u8>> + Send + Sync>,
     announced: FinalizedRegistry,
-    builders: Vec<BuilderKeyEntry>,
+    builders: Arc<[BuilderKeyEntry]>,
 }
 
 /// Why a stream of a feed ended.
@@ -345,7 +345,7 @@ impl Registry {
             len: state.validators.len() as u64,
             sha256: sha256.finalize().to_vec(),
         };
-        let builders = entries_of(state).ok()?;
+        let builders = entries_of(state).ok()?.into();
         let validators = state.validators.clone();
         let keys = move |start: usize, count: usize| {
             let from = validators.iter_from(start).into_iter().flatten();
@@ -358,6 +358,12 @@ impl Registry {
             announced,
             builders,
         })
+    }
+
+    /// The epoch and the builder entries, for the builder feed. It takes the registry: `keys` has the
+    /// validators of a finalized state, and a feed that waits for cl-verify must not keep them.
+    fn builder_part(self: Arc<Self>) -> (Epoch, Arc<[BuilderKeyEntry]>) {
+        (self.epoch, Arc::clone(&self.builders))
     }
 
     /// The keys from `start` on, as many as one frame takes. At the end of the registry, none. A
@@ -688,11 +694,13 @@ impl Feed for Builders {
         let mut feed = BuilderFeed::new();
         feed.start(Some(&stream.reply().await?))?;
         loop {
+            // Not the registry: each frame can wait for [`STEP_TIMEOUT`].
+            let (epoch, builders) = registry.builder_part();
             let epochs = FeedEpochs {
-                feed_finalized_epoch: registry.epoch,
-                chain_finalized_epoch: registry.epoch,
+                feed_finalized_epoch: epoch,
+                chain_finalized_epoch: epoch,
             };
-            for frame in feed.frames_of(&registry.builders, epochs)? {
+            for frame in feed.frames_of(&builders, epochs)? {
                 let reply = stream.send(frame.clone()).await?;
                 feed.on_reply(&frame, Some(&reply))?;
             }
@@ -767,6 +775,8 @@ mod tests {
             };
             state.validators.push(validator).unwrap();
         }
+        // A finalized state has no pending update: the registry reads the tree of the list.
+        state.apply_updates().unwrap();
         for validator in &state.validators {
             all.push(validator.pubkey.to_vec());
         }
@@ -789,6 +799,19 @@ mod tests {
         );
         assert_eq!(last.pubkeys, all[all.len() - 1..]);
         assert!(past.pubkeys.is_empty() && past.count == 0);
+    }
+
+    /// The builder feed keeps the builder entries of a registry, and not the registry with the
+    /// validators of its state: a stream of that feed can wait while a later finality comes (#2125).
+    #[test]
+    fn the_builder_feed_does_not_keep_the_registry() {
+        let state = state_with_builders::<Minimal>(&[3, 4]);
+        let registry = Arc::new(Registry::of(&state, 5).unwrap());
+        let kept = Arc::downgrade(&registry);
+        let (epoch, builders) = registry.builder_part();
+        assert!(kept.upgrade().is_none(), "the registry is still held");
+        assert_eq!((epoch, builders.to_vec()), (5, entries_of(&state).unwrap()));
+        assert_eq!(builders.len(), 2);
     }
 
     /// A covering range waits until the matching response arrives.

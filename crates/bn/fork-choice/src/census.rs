@@ -3,9 +3,11 @@
 //! The states of a store share their trees, so the size of one state says little. A census drops the
 //! store part by part and reads the heap after each drop. A part gets the bytes that only it held: what
 //! it shared with a later part is in the row of that part. The order is the votes, the maps of the
-//! blocks, the blocks, the checkpoint states, the states of the dropped blocks, and the block states from
-//! the newest slot to the oldest. So the row of a state is what the store would free without it, and
-//! the oldest state has the trees that all share.
+//! blocks, the blocks, the maps of the states, the checkpoint states, the states of the dropped blocks,
+//! and the block states from the newest slot to the oldest. So the row of a state is what the store
+//! would free without it, and the oldest state has the trees that all share.
+//!
+//! The census sorts the states in lists of its own. Their buffers are in no row ([`Census::aside`]).
 
 use crate::store::Store;
 use state_transition::Preset;
@@ -43,6 +45,14 @@ impl<'a> Census<'a> {
         self.at = now;
     }
 
+    /// Runs `work` of the census itself, such as a list of the parts in the order of their rows. Call
+    /// it right after a row: the bytes that `work` takes or gives back are then in no row.
+    pub fn aside<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let done = work();
+        self.at = (self.live)();
+        done
+    }
+
     /// The rows, and the bytes that are still in use.
     pub fn end(self) -> (Vec<Row>, usize) {
         (self.rows, self.at)
@@ -68,16 +78,16 @@ pub fn census<E: Preset>(store: Store<E>, census: &mut Census<'_>) {
         proposer_boost_root: _,
         votes,
         blocks,
-        block_states,
+        mut block_states,
         block_timeliness,
-        checkpoint_states,
+        mut checkpoint_states,
         unrealized_justifications,
         payloads,
         payload_timeliness_vote,
         payload_data_availability_vote,
         children,
         ptc_timely_proposals,
-        dropped,
+        mut dropped,
         forgotten,
         evicted,
     } = store;
@@ -89,16 +99,23 @@ pub fn census<E: Preset>(store: Store<E>, census: &mut Census<'_>) {
     drop((children, ptc_timely_proposals, forgotten, evicted));
     census.dropped(STORE, "the maps of the blocks");
     let count = blocks.len() + dropped.len();
-    let (old_blocks, old_states): (Vec<_>, Vec<_>) = dropped
-        .into_values()
-        .map(|old| (old.block, old.state))
-        .unzip();
-    drop((blocks, old_blocks));
+    // The lists of the states, each with its first row at the end. A map keeps its table.
+    let (mut checkpoints, mut old, mut of_blocks) = census.aside(|| {
+        let mut checkpoints: Vec<_> = checkpoint_states.drain().collect();
+        checkpoints.sort_unstable_by_key(|((epoch, _), _)| *epoch);
+        let old = dropped.values_mut().filter_map(|old| old.state.take());
+        let mut old: Vec<_> = old.collect();
+        old.sort_unstable_by_key(|state| state.slot);
+        let mut of_blocks: Vec<_> = block_states.drain().map(|(_, state)| state).collect();
+        of_blocks.sort_unstable_by_key(|state| state.slot);
+        (checkpoints, old, of_blocks)
+    });
+    drop((blocks, dropped));
     census.dropped(STORE, format!("{count} blocks"));
+    drop((checkpoint_states, block_states));
+    census.dropped(STORE, "the maps of the states");
 
-    let mut states: Vec<_> = checkpoint_states.into_iter().collect();
-    states.sort_unstable_by_key(|((epoch, _), _)| std::cmp::Reverse(*epoch));
-    for ((epoch, _), state) in states {
+    while let Some(((epoch, _), state)) = checkpoints.pop() {
         let slot = state.slot;
         drop(state);
         census.dropped(
@@ -106,18 +123,40 @@ pub fn census<E: Preset>(store: Store<E>, census: &mut Census<'_>) {
             format!("checkpoint of epoch {epoch} at slot {slot}"),
         );
     }
-    let mut states: Vec<_> = old_states.into_iter().flatten().collect();
-    states.sort_unstable_by_key(|state| std::cmp::Reverse(state.slot));
-    for state in states {
+    while let Some(state) = old.pop() {
         let slot = state.slot;
         drop(state);
         census.dropped(STATES, format!("dropped block at slot {slot}"));
     }
-    let mut states: Vec<_> = block_states.into_values().collect();
-    states.sort_unstable_by_key(|state| std::cmp::Reverse(state.slot));
-    for state in states {
+    while let Some(state) = of_blocks.pop() {
         let slot = state.slot;
         drop(state);
         census.dropped(STATES, format!("block at slot {slot}"));
+    }
+    census.aside(|| drop((checkpoints, old, of_blocks)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A list that the census makes after a row, and gives back after a later row, is in no row.
+    #[test]
+    fn the_work_of_the_census_itself_is_in_no_row() {
+        let heap = Cell::new(1_000_usize);
+        let live = || heap.get();
+        let mut census = Census::new(&live);
+        heap.set(900);
+        census.dropped("store", "a map");
+        census.aside(|| heap.set(1_500));
+        heap.set(1_450);
+        census.dropped("store", "a state");
+        census.aside(|| heap.set(850));
+        heap.set(800);
+        census.dropped("store", "the last part");
+        let (rows, left) = census.end();
+        let bytes: Vec<usize> = rows.iter().map(|row| row.bytes).collect();
+        assert_eq!((bytes, left), (vec![100, 50, 50], 800));
     }
 }

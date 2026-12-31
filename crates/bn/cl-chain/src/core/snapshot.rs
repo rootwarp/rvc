@@ -124,10 +124,10 @@ impl<S> Snapshots<S> {
         self.recent.retain(|(root, _)| keep(root));
     }
 
-    /// The anchor pre-state, and the other ones from the least recently used.
-    pub(super) fn into_parts(self) -> (S, Vec<S>) {
-        let recent = self.recent.into_iter().map(|(_, state)| state);
-        (self.anchor.1, recent.collect())
+    /// The anchor pre-state, and the list of the other ones from the least recently used. The list
+    /// is the one of the LRU: a new one would be heap that the LRU never had.
+    pub(super) fn into_parts(self) -> (S, Vec<(Root, S)>) {
+        (self.anchor.1, self.recent)
     }
 
     fn keep(&mut self, root: Root, state: S) {

@@ -13,14 +13,16 @@ use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::{ForkName, ForkSchedule, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
+use fork_choice::census::{census, Census};
 use fork_choice::persist::encode_snapshot;
-use fork_choice::{get_forkchoice_store, on_block, on_tick, StateProvider};
+use fork_choice::{get_forkchoice_store, on_block, on_tick, StateProvider, Store};
 use ipc::testkit::fixture::v1_link;
 use network_config::{ChainConfig, Network, ScheduledFork};
 use ssz::Encode;
 use state_transition::testing::{genesis_state, signed_block};
 use state_transition::{state_root, Preset, StfError};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError};
@@ -40,13 +42,40 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// `cargo test` runs the tests of this file in one process, and the counters are of the process.
 static ALONE: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    /// The bytes that this thread took and did not give back, and the most of them. No other thread
+    /// changes them. The cell has no destructor and no lazy start, so the allocator can use it.
+    static MINE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
 fn took(bytes: usize) {
     let live = LIVE.fetch_add(bytes, SeqCst) + bytes;
     PEAK.fetch_max(live, SeqCst);
+    let (mine, most) = MINE.get();
+    let mine = mine.saturating_add_unsigned(bytes);
+    MINE.set((mine, most.max(mine)));
 }
 
 fn gave(bytes: usize) {
     LIVE.fetch_sub(bytes, SeqCst);
+    let (mine, most) = MINE.get();
+    MINE.set((mine.saturating_sub_unsigned(bytes), most));
+}
+
+/// The bytes of the heap that this thread holds.
+fn mine() -> usize {
+    usize::try_from(MINE.get().0).unwrap_or(0)
+}
+
+/// What `run` keeps, and the most that it takes: the bytes of the heap of this thread above the start.
+/// What another thread takes or gives back at the same time is not in them.
+fn on_this_thread<R>(run: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (start, _) = MINE.get();
+    MINE.set((start, start));
+    let done = run();
+    let (end, most) = MINE.get();
+    let above = |bytes: isize| usize::try_from(bytes.saturating_sub(start)).unwrap_or(0);
+    (done, above(end), above(most))
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -137,6 +166,39 @@ fn first_stamp(root: Root) -> Update {
     })
 }
 
+/// The store of a chain of one block at the start of each of `epochs` epochs after `anchor`, at the time
+/// of the last one. `stored` gets each block with its epoch and its post-state.
+fn chain_of<E: Preset>(
+    anchor: &SignedBeaconBlock<E>,
+    anchor_state: &BeaconState<E>,
+    slot_ms: NonZeroU64,
+    epochs: u64,
+    mut stored: impl FnMut(u64, &SignedBeaconBlock<E>, &mut BeaconState<E>),
+) -> Store<E> {
+    let message = anchor.message.clone();
+    let mut parent = message.tree_hash_root();
+    let mut store = get_forkchoice_store(anchor_state.clone(), message, slot_ms).unwrap();
+    on_tick(
+        &mut store,
+        (E::start_slot_at_epoch(epochs) + 1) * slot_ms.get(),
+    )
+    .unwrap();
+    let mut state = anchor_state.clone();
+    for epoch in 1..=epochs {
+        next_epoch(&mut state, epoch);
+        let mut block = signed_block::<E>(state.slot, 0);
+        block.message.parent_root = parent;
+        block.message.state_root = state_root(&mut state).unwrap();
+        // A block on the EMPTY parent: no payload is verified here.
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = Root::repeat_byte(0xee);
+        on_block(&mut store, &Post(&state), &block).unwrap();
+        stored(epoch, &block, &mut state);
+        parent = block.message.tree_hash_root();
+    }
+    store
+}
+
 /// Restores a chain of one block at the start of each of `epochs` epochs after the anchor. Each block
 /// has its `states` row.
 fn restore<E: Preset>(validators: usize, epochs: u64) -> Cost {
@@ -171,24 +233,17 @@ fn restore<E: Preset>(validators: usize, epochs: u64) -> Cost {
     let txn = txn::begin(&env).unwrap();
     blocks::put::<E>(&txn, &schedule, &anchor.as_ssz_bytes()).unwrap();
     {
-        let message = anchor.message.clone();
-        let mut store = get_forkchoice_store(anchor_state.clone(), message, slot_ms).unwrap();
-        on_tick(&mut store, now).unwrap();
-        let (mut state, mut parent) = (anchor_state.clone(), root);
-        for epoch in 1..=epochs {
-            next_epoch(&mut state, epoch);
-            let mut block = signed_block::<E>(state.slot, 0);
-            block.message.parent_root = parent;
-            block.message.state_root = state_root(&mut state).unwrap();
-            // A block on the EMPTY parent: no payload is verified here.
-            let bid = &mut block.message.body.signed_execution_payload_bid.message;
-            bid.parent_block_hash = Root::repeat_byte(0xee);
-            on_block(&mut store, &Post(&state), &block).unwrap();
-            blocks::put::<E>(&txn, &schedule, &block.as_ssz_bytes()).unwrap();
-            let branch = Branch::Canonical;
-            let _ = state_snapshot::write(&txn, epoch, &mut state, branch, &budget).unwrap();
-            parent = block.message.tree_hash_root();
-        }
+        let store = chain_of(
+            &anchor,
+            &anchor_state,
+            slot_ms,
+            epochs,
+            |epoch, block, state| {
+                blocks::put::<E>(&txn, &schedule, &block.as_ssz_bytes()).unwrap();
+                let branch = Branch::Canonical;
+                let _ = state_snapshot::write(&txn, epoch, state, branch, &budget).unwrap();
+            },
+        );
         let snapshot = encode_snapshot(&store);
         let _ = fc_snapshot::write(&txn, epochs, &snapshot, Branch::Canonical, &budget, 0).unwrap();
     }
@@ -387,21 +442,25 @@ fn a_snapshot_in_parts_holds_its_pieces_once() {
 
 /// The key feeds read the validator keys from the registry of the finalized state, whose tree the states
 /// of the core share (#2114). They keep no copy of the keys, and a new finalized state makes none.
+///
+/// The runtime has no worker thread, so nothing runs the task of the lazy channel. The test counts
+/// the heap of its own thread, so no other thread of the process can change what it reads.
 #[test]
 fn the_key_feeds_keep_no_copy_of_the_validator_keys() {
     const VALIDATORS: usize = 20_000;
     const KEYS: usize = VALIDATORS * 48;
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let _on = runtime.enter();
     let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
     let (_stop, stopped) = watch::channel(false);
     let feeds = KeyFeeds::new(VerifyServiceClient::new(nowhere), v1_link(), stopped);
     let state = noisy::<Minimal>(VALIDATORS, 7);
 
-    let before = LIVE.load(SeqCst);
-    let ((), peak) = peak_of(|| feeds.finalized(state.clone(), 1));
-    let kept = LIVE.load(SeqCst) - before;
+    let ((), kept, peak) = on_this_thread(|| feeds.finalized(state.clone(), 1));
     assert!(
         kept < KEYS / 8,
         "the first registry keeps {kept} bytes for {KEYS} bytes of keys"
@@ -411,10 +470,36 @@ fn the_key_feeds_keep_no_copy_of_the_validator_keys() {
         "the first registry takes {peak} bytes for {KEYS} bytes of keys"
     );
 
-    let ((), peak) = peak_of(|| feeds.finalized(state.clone(), 2));
+    let ((), _, peak) = on_this_thread(|| feeds.finalized(state.clone(), 2));
     assert!(
         peak < KEYS / 8,
         "the next registry takes {peak} bytes for {KEYS} bytes of keys"
     );
     assert_eq!(feeds.status().borrow().validators, VALIDATORS as u64);
+}
+
+/// The census of fork choice drops the states in the order of their slots, from lists that it makes.
+/// The buffer of a list is in no row (#2125): the row after the store has no byte.
+#[test]
+fn the_census_gives_no_row_the_lists_that_it_sorts() {
+    const EPOCHS: u64 = 3;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let slot_ms = NonZeroU64::new(config.slot_duration_ms()).unwrap();
+    let mut state = genesis_state::<Minimal>(&[32_000_000_000; 64]);
+    let mut anchor = signed_block::<Minimal>(0, 0);
+    anchor.message.state_root = state_root(&mut state).unwrap();
+    let store = chain_of(&anchor, &state, slot_ms, EPOCHS, |_, _, _| ());
+    drop((anchor, state));
+
+    let mut rows = Census::new(&mine);
+    census(store, &mut rows);
+    rows.dropped("test", "after the store");
+    let (rows, _) = rows.end();
+    let states = rows
+        .iter()
+        .filter(|row| row.part.starts_with("block at slot "));
+    assert_eq!(states.count() as u64, EPOCHS + 1);
+    let after = rows.last().unwrap();
+    assert_eq!(after.bytes, 0, "a list of the census is in a row: {rows:?}");
 }

@@ -343,12 +343,13 @@ fn the_census_drops_the_states_from_the_newest_and_the_base_state_last() {
     let chain = on_empty(&[1]);
     let core = import_to_20(arm_at(&chain, 20).unwrap(), &chain);
     let [in_store, in_lru] = held(&core);
-    // A heap that loses 10 bytes at each drop.
+    // A heap that loses 10 bytes at each read. The census also reads it after a list of its own.
     let heap = Cell::new(10_000_usize);
     let live = || heap.replace(heap.get() - 10);
     let (rows, left) = core.census(&live);
     assert!(rows.iter().all(|row| row.bytes == 10), "{rows:?}");
-    assert_eq!(left, 10_000 - 10 * rows.len());
+    assert_eq!(left, heap.get() + 10);
+    assert_eq!(left, 10_000 - 10 * (rows.len() + 2), "two lists");
 
     let of = |owner: &str| {
         let rows = rows.iter().filter(|row| row.owner == owner);
@@ -363,6 +364,7 @@ fn the_census_drops_the_states_from_the_newest_and_the_base_state_last() {
     let mut lru = slots(&core_states, "pre-state at slot ");
     lru.sort_unstable();
     assert_eq!(lru, in_lru[1..], "each pre-state but the anchor one");
+    assert_eq!(core_states.last(), Some(&"the list of the pre-states"));
     let states = of("fork choice states");
     let blocks = states
         .iter()
@@ -389,4 +391,30 @@ fn the_census_drops_the_states_from_the_newest_and_the_base_state_last() {
         "the trees that all states share"
     );
     assert_eq!(of("base state")[0], "validators: 64 at slot 0");
+}
+
+/// The write of a restart base has a state that shares the trees of the other states, and a thread that
+/// takes and gives back heap. The census ends it with the import store, before the first row (#2125).
+#[test]
+fn the_census_ends_the_write_of_a_base_before_its_first_row() {
+    let chain = on_empty(&[1]);
+    let mut core = import_to_20(arm_at(&chain, 20).unwrap(), &chain);
+    let head = core.head().block_root;
+    let slot = core.store.block(head).unwrap().slot;
+    let state = core.store.block_state(head).unwrap().clone();
+    let imports = core.imports.as_mut().unwrap();
+    imports.start_base(head, slot, state, |_| true).unwrap();
+
+    // The store and the thread of the write each have the env.
+    let holders = RefCell::new(Vec::new());
+    let live = || {
+        holders.borrow_mut().push(Arc::strong_count(&chain.env));
+        0
+    };
+    let (rows, _) = core.census(&live);
+    let holders = holders.into_inner();
+    assert!(holders[1] < holders[0], "{holders:?}");
+    assert_eq!(holders[1], 1, "only the test has the env: {holders:?}");
+    let first = (rows[0].owner, rows[0].part.as_str());
+    assert_eq!(first, ("import store", "with the write of a base"));
 }
