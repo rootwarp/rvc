@@ -47,8 +47,10 @@ const GLOAS_EPOCH: u64 = 2;
 const ANCHOR_SLOT: u64 = 32;
 /// Keys in the cl-verify cache. Each proposer index is below this.
 const VALIDATORS: u64 = 64;
-/// A Fulu slot below the fork. The swapped-domain case re-signs this block.
+/// A Fulu slot below the fork. A swapped-domain case re-signs this block.
 const FULU_SLOT: u64 = 8;
+/// A Gloas slot above the fork and below the anchor. The reverse case re-signs this block.
+const GLOAS_SLOT: u64 = 20;
 
 const GENESIS: Genesis = Genesis {
     genesis_time: 1_000,
@@ -278,8 +280,57 @@ impl Node {
     }
 }
 
+/// The chain with the block of `slot` signed again with the domain of `domain_slot`. The block
+/// root does not cover the signature, so the blocks above it still name it as their parent.
+fn chain_with_domain_of(slot: u64, domain_slot: u64) -> Vec<Block> {
+    let mut blocks = chain();
+    let parent = blocks[slot as usize - 1].root;
+    let domain = domain_at(domain_slot);
+    let first_gloas = Minimal::slots_per_epoch() * GLOAS_EPOCH;
+    let signed = if slot < first_gloas {
+        sign_fulu(fulu_at(slot, parent), domain)
+    } else {
+        sign_gloas(gloas_at(slot, parent), domain)
+    };
+    assert_eq!(
+        signed.root, blocks[slot as usize].root,
+        "the same block, with another signature"
+    );
+    blocks[slot as usize] = signed;
+    blocks
+}
+
+/// The backfill refuses the batch of `swapped` below the anchor, and stores no block of it.
+async fn assert_rejected(swapped: &[Block], what: &str) {
+    let below = &swapped[1..ANCHOR_SLOT as usize];
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::with_anchor(dir.path(), &swapped[ANCHOR_SLOT as usize]).await;
+    let error = node
+        .import(below)
+        .await
+        .expect_err(&format!("{what} is rejected"));
+    assert!(
+        matches!(error, BackfillError::BadSignature),
+        "{what} is rejected for its signature: {error:?}"
+    );
+    assert_eq!(
+        node.oldest_slot(),
+        ANCHOR_SLOT,
+        "{what}: the rejected batch stores nothing below the anchor"
+    );
+    for block in below {
+        assert!(
+            !node.holds(block),
+            "{what}: slot {} is not stored after the reject",
+            block.slot
+        );
+    }
+    node.stop();
+}
+
 /// Backfill from a Gloas anchor at epoch 4 down to genesis stores every signed
-/// block. A Fulu block re-signed with the Gloas domain is rejected.
+/// block. A Fulu block re-signed with the Gloas domain is rejected, and so is a
+/// Gloas block re-signed with the Fulu domain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_across_fork() {
     let blocks = chain();
@@ -320,31 +371,16 @@ async fn backfill_across_fork() {
     assert!(node.holds(anchor), "the Gloas anchor stays stored");
     node.stop();
 
-    let mut swapped = chain();
     let first_gloas = Minimal::slots_per_epoch() * GLOAS_EPOCH;
-    let gloas_domain = domain_at(first_gloas);
-    let fulu = fulu_at(FULU_SLOT, swapped[FULU_SLOT as usize - 1].root);
-    swapped[FULU_SLOT as usize] = sign_fulu(fulu, gloas_domain);
-    let swapped_below = &swapped[1..ANCHOR_SLOT as usize];
+    assert_ne!(
+        domain_at(FULU_SLOT),
+        domain_at(first_gloas),
+        "the two forks have two proposer domains"
+    );
+    let swapped = chain_with_domain_of(FULU_SLOT, first_gloas);
+    assert_rejected(&swapped, "a Fulu block with the Gloas domain").await;
 
-    let dir = tempfile::tempdir().unwrap();
-    let node = Node::with_anchor(dir.path(), &swapped[ANCHOR_SLOT as usize]).await;
-    let error = node.import(swapped_below).await.unwrap_err();
-    assert!(
-        matches!(error, BackfillError::BadSignature),
-        "a Fulu block with the Gloas domain is rejected: {error:?}"
-    );
-    assert_eq!(
-        node.oldest_slot(),
-        ANCHOR_SLOT,
-        "the rejected batch stores nothing below the anchor"
-    );
-    for block in swapped_below {
-        assert!(
-            !node.holds(block),
-            "slot {} is not stored after the swapped-domain reject",
-            block.slot
-        );
-    }
-    node.stop();
+    assert!((first_gloas..ANCHOR_SLOT).contains(&GLOAS_SLOT));
+    let swapped = chain_with_domain_of(GLOAS_SLOT, FULU_SLOT);
+    assert_rejected(&swapped, "a Gloas block with the Fulu domain").await;
 }

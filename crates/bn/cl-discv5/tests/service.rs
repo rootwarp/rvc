@@ -8,6 +8,8 @@
 //!   then the end of the stream). On SIGTERM the open `WatchPeers` stream ends, the socket
 //!   drains and is removed, and the process exits 0. Its log names its node ID and never the
 //!   key.
+//! - A restart on the same state directory: the new process has the routing table of the old one,
+//!   and its local record is the one that `UpdateEnr` gave before the stop, with the raised `seq`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -119,6 +121,7 @@ struct Host {
     _dir: tempfile::TempDir,
     config: PathBuf,
     socket: PathBuf,
+    state: PathBuf,
     credentials: PathBuf,
     _sealed: Sealed,
 }
@@ -170,6 +173,7 @@ impl Host {
         let sealed = Sealed::new(root);
         Self {
             socket: root.join("run/cl-discv5/cl-discv5.sock"),
+            state: root.join("state"),
             config,
             credentials,
             _sealed: sealed,
@@ -284,4 +288,206 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
     // The key never shows, in hex or base64.
     assert!(!log.contains(&HEXLOWER.encode(&SECRET)), "{log}");
     assert!(!log.contains(&BASE64.encode(&SECRET)), "{log}");
+}
+
+/// How often a start is tried again with a new UDP port, when another process took the port
+/// between its choice and the start.
+const PORT_TRIES: usize = 5;
+
+/// The channel of `child` once it serves. `None` if the child ended because another process has
+/// its UDP port: discv5 binds the port before the socket is served.
+async fn served(socket: &Path, child: &mut Owned) -> Option<tonic::transport::Channel> {
+    let by = tokio::time::Instant::now() + WAIT;
+    loop {
+        if let Ok(channel) = ipc::uds::connect_path(socket, me().0).await {
+            return Some(channel);
+        }
+        if child.child.try_wait().unwrap().is_some() {
+            let code = child.wait();
+            let log = child.log();
+            assert!(log.contains("AddrInUse"), "ended with {code:?}:\n{log}");
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        assert!(now < by, "never served:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A cl-discv5 that serves, and its host. The config of a host names a UDP port that was free
+/// when the host was made. If another process has the port at the start, a new host is tried.
+async fn started() -> (Host, Owned, tonic::transport::Channel) {
+    for _ in 0..PORT_TRIES {
+        let host = Host::new();
+        let mut child = host.start();
+        if let Some(channel) = served(&host.socket, &mut child).await {
+            return (host, child, channel);
+        }
+    }
+    panic!("no free UDP port in {PORT_TRIES} starts");
+}
+
+/// The cl-discv5 of `host`, started again. The record keeps its UDP port, so the port stays the
+/// one of the config: while another process has it, the start is tried again, until `by`.
+async fn restarted(host: &Host, by: tokio::time::Instant) -> (Owned, tonic::transport::Channel) {
+    loop {
+        let mut child = host.start();
+        if let Some(channel) = served(&host.socket, &mut child).await {
+            return (child, channel);
+        }
+        let now = tokio::time::Instant::now();
+        assert!(now < by, "the UDP port stays taken:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A started discv5 node on the fork of `service`, its events and its record text. Its UDP port
+/// is one that the system chose. If another process has the port at the start, a new port is
+/// tried.
+async fn node_on_the_fork_of(
+    service: &cl_discv5::enr::Enr,
+) -> (
+    cl_discv5::service::Discovery,
+    cl_discv5::service::Events,
+    String,
+) {
+    use cl_discv5::enr::{build_local_enr, CombinedKey, EnrFields, LocalAddr};
+    use cl_discv5::service::{Discovery, DiscoveryConfig};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let fields = EnrFields::read(service).unwrap();
+    let fork = p2p_wire::enr::ForkFields {
+        eth2: fields.eth2,
+        nfd: fields.nfd.unwrap(),
+    };
+    let loopback = Ipv4Addr::LOCALHOST;
+    let mut config = DiscoveryConfig::new(IpAddr::V4(loopback), p2p_wire::ip::NetworkMode::Local);
+    let mut refused = String::new();
+    for _ in 0..PORT_TRIES {
+        let key = CombinedKey::generate_secp256k1();
+        config.udp_port = free_udp_port();
+        let addr = LocalAddr {
+            udp_port: config.udp_port,
+            ..LocalAddr::new(loopback)
+        };
+        let enr = build_local_enr(&key, &fork, 4, &addr).unwrap();
+        let text = enr.to_base64();
+        let mut discovery = Discovery::new(enr, key, &config).unwrap();
+        match discovery.start().await {
+            Ok(events) => return (discovery, events, text),
+            Err(e) => refused = e.to_string(),
+        }
+        assert!(refused.contains("AddrInUse"), "{refused}");
+    }
+    panic!("no free UDP port in {PORT_TRIES} starts: {refused}");
+}
+
+/// A `WatchPeers` stream of the service behind `channel`, after its Hello. The Hello is the
+/// first frame, and it comes before `by`.
+async fn watch(
+    channel: tonic::transport::Channel,
+    by: tokio::time::Instant,
+) -> tonic::Streaming<pb::WatchPeersResponse> {
+    let network = Arc::new(ipc::testkit::devnet::kurtosis_hello("test"));
+    let hello = Some(ipc::Link::network(network, 1).unwrap().local());
+    let mut client = DiscoveryServiceClient::new(channel);
+    let opened = client.watch_peers(pb::WatchPeersRequest { hello });
+    let opened = tokio::time::timeout_at(by, opened).await;
+    let mut stream = opened.expect("the stream in time").unwrap().into_inner();
+    let first = tokio::time::timeout_at(by, stream.message()).await;
+    let first = first.expect("the Hello in time").unwrap();
+    let first = first.and_then(|response| response.frame);
+    let hello = matches!(first, Some(pb::watch_peers_response::Frame::Hello(_)));
+    assert!(hello, "the first frame is the Hello: {first:?}");
+    stream
+}
+
+/// Whether `stream` gives the record `node` before `by`: a record of the routing table at the
+/// open of the stream, or one that discv5 reports after it.
+async fn gives(
+    stream: &mut tonic::Streaming<pb::WatchPeersResponse>,
+    node: &str,
+    by: tokio::time::Instant,
+) -> bool {
+    while let Ok(Ok(Some(response))) = tokio::time::timeout_at(by, stream.message()).await {
+        if let Some(pb::watch_peers_response::Frame::Body(body)) = response.frame {
+            let record = body.candidate.and_then(|candidate| candidate.enr);
+            if record.is_some_and(|enr| enr.text == node) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// ARCH §10, warm restart: the discv5 routing table and the local record are kept across a
+/// restart of the process.
+///
+/// `UpdateEnr` raises the `seq` of the record before the stop. A node finds the running
+/// service, so the service has its record in the table. The node then stops for good, and the
+/// service stops on SIGTERM. Nothing on the network names that node any more, so the new process
+/// can have its record only from `table.enrs`. A record that the new process builds has `seq` 1
+/// and the start value of the custody group count, so the record with the raised `seq` can come
+/// only from `local.enr`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_the_routing_table_and_the_record_of_the_state_directory() {
+    use cl_discv5::enr::Enr;
+
+    let (host, mut child, channel) = started().await;
+    let mut client = DiscoveryServiceClient::new(channel.clone());
+    let built = client.get_local_enr(pb::GetLocalEnrRequest {}).await;
+    let built: Enr = built
+        .unwrap()
+        .into_inner()
+        .enr
+        .unwrap()
+        .text
+        .parse()
+        .unwrap();
+    let update = pb::UpdateEnrRequest {
+        attnets: vec![0; 8],
+        cgc: 2 * cl_discv5::process::START_CGC,
+        ..Default::default()
+    };
+    let ours = client.update_enr(update).await.unwrap().into_inner();
+    let ours = ours.enr.unwrap().text;
+    let service: Enr = ours.parse().unwrap();
+    assert!(service.seq() > built.seq(), "the update raises the seq");
+
+    // The node asks the service until the service reports its record.
+    let (discovery, events, node) = node_on_the_fork_of(&service).await;
+    discovery.add_enr(service.clone()).unwrap();
+    let by = tokio::time::Instant::now() + WAIT;
+    let mut records = watch(channel, by).await;
+    let asks = async {
+        loop {
+            let _ = discovery.find_peers(service.node_id(), 1).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let found = tokio::select! {
+        found = gives(&mut records, &node, by) => found,
+        () = asks => false,
+    };
+    assert!(found, "the service never had the node:\n{}", child.log());
+    drop((records, events, discovery));
+    child.terminate();
+    let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
+        .await
+        .unwrap();
+    assert_eq!(code, Some(0), "{log}");
+    let saved = cl_discv5::persist::load_table(&host.state).unwrap();
+    let saved: Vec<String> = saved.iter().map(Enr::to_base64).collect();
+    assert!(saved.contains(&node), "the table file: {saved:?}");
+
+    // The node is gone: only the state directory names it.
+    let by = tokio::time::Instant::now() + WAIT;
+    let (child, channel) = restarted(&host, by).await;
+    let mut records = watch(channel.clone(), by).await;
+    let loaded = gives(&mut records, &node, by).await;
+    assert!(loaded, "the table was not loaded:\n{}", child.log());
+    let mut client = DiscoveryServiceClient::new(channel);
+    let again = client.get_local_enr(pb::GetLocalEnrRequest {}).await;
+    let again = again.unwrap().into_inner().enr.unwrap().text;
+    assert_eq!(again, ours, "the record of before the stop, with its seq");
 }

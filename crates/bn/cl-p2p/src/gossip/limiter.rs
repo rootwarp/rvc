@@ -388,6 +388,123 @@ mod tests {
         }
     }
 
+    /// One row of the rate table of the Hoodi steady-state capture: the messages of one slot
+    /// that the reference node saw on `kind`, on `subnets` topics in sum.
+    struct CaptureRate {
+        kind: GossipKind,
+        subnets: u32,
+        /// p50, p90, p99 and the maximum of the messages in one slot.
+        per_slot: [u32; 4],
+    }
+
+    /// The per-topic rates of the Hoodi capture report of 2026-12-30 (issue 1494): 2,971
+    /// contiguous slots, 4695761 to 4698898, post-Gloas, 64 committees in a slot. The archive is
+    /// not in this repository, so this table has the rates of the report and not the messages.
+    ///
+    /// The report counts the events of the reference node. An event names an object that the node
+    /// accepted, once. The limiter counts each message of a peer before the validation, so a
+    /// duplicate, or a message that the node ignores or rejects, is not in these rates: they are
+    /// below the rates that the node received. Each row is on the gossip topic of that object: `attestation` is an aggregate, `single_attestation` is the
+    /// two attestation subnets 37 and 38 of the node, and `data_column_sidecar` is its 8 column
+    /// subnets. The report gives one sum for the subnets of a kind. One block has one sidecar on a
+    /// column subnet and one committee on an attestation subnet, so the replay gives each subnet
+    /// an equal part, rounded up.
+    const HOODI_CAPTURE_RATES: [CaptureRate; 7] = [
+        CaptureRate {
+            kind: GossipKind::BeaconAggregateAndProof,
+            subnets: 1,
+            per_slot: [94, 120, 204, 422],
+        },
+        CaptureRate {
+            kind: GossipKind::BeaconBlock,
+            subnets: 1,
+            per_slot: [1, 1, 1, 1],
+        },
+        CaptureRate {
+            kind: GossipKind::DataColumnSidecar { subnet_id: 0 },
+            subnets: 8,
+            per_slot: [6, 8, 8, 8],
+        },
+        CaptureRate {
+            kind: GossipKind::ExecutionPayloadBid,
+            subnets: 1,
+            per_slot: [4, 10, 15, 19],
+        },
+        CaptureRate {
+            kind: GossipKind::ExecutionPayload,
+            subnets: 1,
+            per_slot: [1, 1, 1, 1],
+        },
+        CaptureRate {
+            kind: GossipKind::PayloadAttestationMessage,
+            subnets: 1,
+            per_slot: [482, 488, 493, 498],
+        },
+        CaptureRate {
+            kind: GossipKind::BeaconAttestation { subnet_id: 37 },
+            subnets: 2,
+            per_slot: [998, 1_010, 1_018, 1_028],
+        },
+    ];
+
+    /// The topic of subnet `n` of `kind`. A kind without subnets has one topic.
+    fn subnet_topic(kind: GossipKind, n: u32) -> TopicHash {
+        use p2p_wire::gossip::GossipTopic;
+        let n = u64::from(n);
+        let kind = match kind {
+            GossipKind::BeaconAttestation { subnet_id } => GossipKind::BeaconAttestation {
+                subnet_id: subnet_id + n,
+            },
+            GossipKind::DataColumnSidecar { subnet_id } => GossipKind::DataColumnSidecar {
+                subnet_id: subnet_id + n,
+            },
+            other => other,
+        };
+        TopicHash::from_raw(GossipTopic::new([0; 4], kind).to_string())
+    }
+
+    /// AC7: the accepted rates of the Hoodi capture stay within the caps that ship. One peer
+    /// sends in one slot as many messages as the node accepted in that slot. The service gives
+    /// the same caps to its limiter ([`RateCaps::ac7`] of the mainnet preset).
+    ///
+    /// This is not the rate that a node receives: a peer also forwards messages that the node
+    /// does not accept. The bid cap of 20 has room for one such message above the 19 accepted
+    /// bids of the busiest slot (issue 2122).
+    #[test]
+    fn hoodi_accepted_rates_stay_within_the_shipped_caps() {
+        use consensus_types::Mainnet;
+
+        let caps = RateCaps::ac7::<Mainnet>();
+        let mut registry = Registry::default();
+        let mut limiter = TopicLimiter::new(caps.clone(), SLOT_MS, GENESIS_MS, &mut registry);
+        let peer = PeerId::random();
+        for rate in &HOODI_CAPTURE_RATES {
+            for (slot, in_slot) in (1u64..).zip(rate.per_slot) {
+                let per_subnet = in_slot.div_ceil(rate.subnets);
+                for subnet in 0..rate.subnets {
+                    let topic = subnet_topic(rate.kind, subnet);
+                    for i in 0..per_subnet {
+                        let admit = limiter.admit(peer, &topic, at_slot(slot, u64::from(i)));
+                        assert_eq!(
+                            admit,
+                            Admit::Allow,
+                            "{:?}: message {i} of {per_subnet} in a slot is over the cap of {}",
+                            rate.kind,
+                            caps.cap(rate.kind)
+                        );
+                    }
+                }
+            }
+        }
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let hits: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("topic_cap_exceeded_total{") && !l.ends_with(" 0"))
+            .collect();
+        assert!(hits.is_empty(), "the replay raised the metric: {hits:?}");
+    }
+
     /// The offense map stays within [`MAX_CAP_OFFENSE_PEERS`]. A later peer drops
     /// the oldest entry.
     #[test]

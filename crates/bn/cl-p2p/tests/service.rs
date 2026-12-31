@@ -18,6 +18,9 @@
 //! - A peer that `ReportPeer` banned is still banned after a `kill -9` and a new start, and the new
 //!   process gives the ban to cl-discv5.
 //! - With a `store_socket`, a peer gets the finalized columns that only cl-store holds.
+//! - A warm restart: after SIGTERM and a new start on the same state directory, the process dials
+//!   the peers of its peer DB and is back in every gossip mesh within 60 s, five times. The fake
+//!   cl-discv5 gives it no peer: the restart of the real one is a test of `cl-discv5`.
 //! - With cl-chain's custody of another key (cl-chain's `node_id` is wrong): exit 2.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -367,9 +370,25 @@ impl Host {
     }
 
     fn start(&self) -> Owned {
+        self.start_from(&self.config)
+    }
+
+    /// A second config in the root of this host: its config with `from` replaced by `to`.
+    fn config_with(&self, name: &str, from: &str, to: &str) -> PathBuf {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        assert!(text.contains(from), "{from}");
+        let root = self.dir.path();
+        let path = root.join(name);
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_read_only(&path, &text.replace(from, to));
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        path
+    }
+
+    fn start_from(&self, config: &Path) -> Owned {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cl-p2p-test"));
         command
-            .env(cl_p2p::service::TEST_CONFIG_ENV, &self.config)
+            .env(cl_p2p::service::TEST_CONFIG_ENV, config)
             .env(node_key::CREDENTIALS_DIRECTORY, &self.credentials);
         Owned::spawn(command)
     }
@@ -962,6 +981,256 @@ async fn a_banned_peer_is_still_banned_after_a_kill_9() {
         let connected = report(&host, banned, -1, Instant::now()).await;
         assert!(!connected, "the banned peer is connected:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    chain.abort();
+    discv5.abort();
+}
+
+/// The value of each topic in the lines of the gauge `name` in the `/metrics` text of the
+/// service. The lines of one topic are added: `mesh_peer_counts` has one for each kind of peer.
+fn per_topic<'a>(metrics: &'a str, name: &str) -> std::collections::BTreeMap<&'a str, u64> {
+    let mut values = std::collections::BTreeMap::new();
+    for line in metrics.lines() {
+        let labels = line.strip_prefix(name).and_then(|l| l.strip_prefix('{'));
+        let topic = labels.and_then(|l| l.split('"').find(|s| s.starts_with("/eth2/")));
+        let value = line.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok());
+        if let (Some(topic), Some(value)) = (topic, value) {
+            *values.entry(topic).or_default() += value;
+        }
+    }
+    values
+}
+
+/// The topics that the service is subscribed to now, with the mesh size of each.
+fn meshes(metrics: &str) -> Vec<(&str, u64)> {
+    let sizes = per_topic(metrics, "mesh_peer_counts");
+    per_topic(metrics, "topic_subscription_status")
+        .into_iter()
+        .filter(|(_, subscribed)| *subscribed == 1)
+        .map(|(topic, _)| (topic, sizes.get(topic).copied().unwrap_or(0)))
+        .collect()
+}
+
+/// The connected peers in the `/metrics` text of the service: the sum of `p2p_peers`.
+fn connected(metrics: &str) -> u64 {
+    let peers = metrics.lines().filter(|l| l.starts_with("p2p_peers{"));
+    peers
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// A peer of the warm restart test: the swarm of this crate with gossipsub on `topics` and the
+/// Status of [`AtGenesis`]. It listens on a port that the system chooses, and it dials nobody.
+struct MeshPeer {
+    id: PeerId,
+    addr: Multiaddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MeshPeer {
+    async fn start(topics: &[String]) -> Self {
+        use cl_p2p::gossip::{GossipConfig, IgnoreAll};
+        use cl_p2p::transport::{
+            build_swarm_with_gossip, MuxerBudget, SwarmConfig, TransportMetrics,
+        };
+        use consensus_types::caps::NetworkCaps;
+        use p2p_wire::gossip::{GossipTopic, TopicCaps};
+        use p2p_wire::rpc::messages::StatusV2;
+
+        let key = Keypair::generate_secp256k1();
+        let id = key.public().to_peer_id();
+        let mut registry = prometheus_client::registry::Registry::default();
+        let transport = TransportMetrics::register(&mut registry);
+        let mut cfg = SwarmConfig::new(MuxerBudget::with_defaults(&transport));
+        cfg.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        cfg.idle_connection_timeout = WAIT * 10;
+        let topics: Vec<GossipTopic> = topics.iter().map(|t| t.parse().unwrap()).collect();
+        let caps = TopicCaps::gloas::<Minimal>(&NetworkCaps::from_blob_schedule(21, &[]));
+        let gossip_cfg = GossipConfig::new(topics, caps, WAIT);
+        let gossip = IgnoreAll::new(&gossip_cfg, &mut registry).unwrap();
+        let status = StatusV2 {
+            fork_digest: [0; 4],
+            finalized_root: [0; 32].into(),
+            finalized_epoch: 0,
+            head_root: [1; 32].into(),
+            head_slot: 0,
+            earliest_available_slot: 0,
+        };
+        let (req_resp, _) =
+            cl_p2p::testkit::control(&mut registry, cl_p2p::testkit::control_config(Some(status)));
+        let mut swarm = build_swarm_with_gossip(key, &cfg, req_resp, gossip).unwrap();
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut told = Some(addr_tx);
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                    if let Some(tx) = told.take() {
+                        let _ = tx.send(address);
+                    }
+                }
+            }
+        });
+        Self {
+            id,
+            addr: addr_rx.await.unwrap(),
+            task,
+        }
+    }
+}
+
+/// The `/metrics` address of `child`, once it is ready.
+async fn ready(child: &Owned) -> String {
+    let by = Instant::now() + WAIT;
+    loop {
+        if let Some(addr) = metrics_addr(&child.log()) {
+            return addr;
+        }
+        assert!(Instant::now() < by, "never ready:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Polls `/metrics` at `addr` until the mesh of each subscribed topic has [`MESH_N_LOW`] peers:
+/// the topics then. At `by` without that, the error is the meshes of the last scrape.
+async fn mesh_within(addr: &str, by: Instant) -> Result<Vec<String>, String> {
+    let low = cl_p2p::gossip::config::MESH_N_LOW as u64;
+    loop {
+        let metrics = scrape(addr).await;
+        let meshes = meshes(&metrics);
+        let blocks = |(topic, _): &(&str, u64)| topic.ends_with("/beacon_block/ssz_snappy");
+        if meshes.iter().any(blocks) && meshes.iter().all(|(_, n)| *n >= low) {
+            return Ok(meshes
+                .iter()
+                .map(|(topic, _)| (*topic).to_owned())
+                .collect());
+        }
+        if Instant::now() >= by {
+            return Err(format!("{meshes:#?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Polls `/metrics` at `addr` until the service has `peers` connected peers. A mesh is full
+/// with fewer, and the service writes to its peer DB only the peers that it had a connection
+/// with in this run.
+async fn connected_within(addr: &str, peers: u64, by: Instant) {
+    loop {
+        let now = connected(&scrape(addr).await);
+        if now == peers {
+            return;
+        }
+        assert!(Instant::now() < by, "{now} of {peers} peers connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// ARCH §10, warm restart: the `cl-p2p` process is back in every gossip mesh within 60 s after
+/// a restart on the same state directory, five times. The process has the same node key, so
+/// the same peer ID. The mesh sizes are the `mesh_peer_counts` of its `/metrics`.
+///
+/// The first run has its peers as `static_peers` and dials them. The later runs have no static
+/// peer, the peers dial nobody, and cl-discv5 is a fake that gives no candidate: only the peer
+/// DB that the process wrote at SIGTERM gives it their addresses. The restart of cl-discv5
+/// with its routing table is a test of that crate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_restart_is_back_in_every_mesh_within_60_s() {
+    const PEERS: usize = 7;
+    const RESTARTS: usize = 5;
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    let host = Host::with_config("[p2p]\n", "[p2p]\nmode = \"local\"\n");
+    let (chain, _) = host.chain_with_status(our_node_id(), Arc::new(AtGenesis));
+    let discv5 = host.discv5(CUSTODY_REQUIREMENT);
+    let mut secret = SECRET;
+    let key = libp2p::identity::secp256k1::SecretKey::try_from_bytes(&mut secret).unwrap();
+    let ours = Keypair::from(libp2p::identity::secp256k1::Keypair::from(key))
+        .public()
+        .to_peer_id()
+        .to_string();
+    let stopped = |mut child: Owned| async move {
+        child.terminate();
+        let ended = tokio::task::spawn_blocking(move || (child.wait(), child.log()));
+        let (code, log) = ended.await.unwrap();
+        assert_eq!(code, Some(0), "{log}");
+    };
+
+    // A run without a peer tells the topics of the service. The peers have these, and each
+    // attestation subnet of its fork digest: the two subnets of a node change with the epoch.
+    let child = host.start();
+    let scraped = scrape(&ready(&child).await).await;
+    stopped(child).await;
+    let mut topics: Vec<String> = meshes(&scraped)
+        .iter()
+        .map(|(topic, _)| (*topic).to_owned())
+        .collect();
+    let blocks = topics
+        .iter()
+        .find_map(|t| t.strip_suffix("beacon_block/ssz_snappy"));
+    let digest = blocks.expect("subscribed to beacon_block").to_owned();
+    for subnet in 0..p2p_wire::gossip::topic::ATTESTATION_SUBNET_COUNT {
+        topics.push(format!("{digest}beacon_attestation_{subnet}/ssz_snappy"));
+    }
+    topics.sort();
+    topics.dedup();
+    let mut peers = Vec::new();
+    for _ in 0..PEERS {
+        peers.push(MeshPeer::start(&topics).await);
+    }
+
+    // The first run dials its static peers, so its peer DB has the address that each one
+    // listens on.
+    let pinned: Vec<String> = peers
+        .iter()
+        .map(|peer| format!("\"{}/p2p/{}\"", peer.addr, peer.id))
+        .collect();
+    let with_peers = format!("[p2p]\nstatic_peers = [{}]\n", pinned.join(", "));
+    let first_config = host.config_with("cl-p2p-first.toml", "[p2p]\n", &with_peers);
+    let mut child = host.start_from(&first_config);
+    let metrics = ready(&child).await;
+    assert!(child.log().contains(&ours), "our peer ID:\n{}", child.log());
+    let first = mesh_within(&metrics, Instant::now() + WAIT).await;
+    let first = first.unwrap_or_else(|meshes| panic!("the first run never meshed: {meshes}"));
+    connected_within(&metrics, PEERS as u64, Instant::now() + WAIT).await;
+
+    for restart in 1..=RESTARTS {
+        stopped(child).await;
+        let db = cl_p2p::persist::PeerDb::new(&host.dir.path().join("p2p"));
+        let saved = db.load().unwrap().peers;
+        for peer in &peers {
+            let record = saved.iter().find(|r| r.peer == peer.id);
+            let addrs = record.map(|r| r.addrs.clone());
+            assert_eq!(
+                addrs,
+                Some(vec![peer.addr.clone()]),
+                "restart {restart}: the peer DB"
+            );
+        }
+
+        let started = Instant::now();
+        child = host.start();
+        let metrics = ready(&child).await;
+        let meshed = mesh_within(&metrics, started + LIMIT).await;
+        let took = started.elapsed();
+        let meshed = meshed.unwrap_or_else(|meshes| {
+            let log = child.log();
+            panic!("restart {restart}: not in every mesh within 60 s: {meshes}\n{log}")
+        });
+        assert!(took <= LIMIT, "restart {restart}: {took:?}");
+        assert_eq!(meshed.len(), first.len(), "restart {restart}: the topics");
+        assert!(
+            child.log().contains(&ours),
+            "restart {restart}: our peer ID"
+        );
+        eprintln!(
+            "restart {restart}: every mesh of {} topics after {took:?}",
+            meshed.len()
+        );
+        // The next stop writes the peers of this run only.
+        connected_within(&metrics, PEERS as u64, Instant::now() + WAIT).await;
+    }
+    for peer in peers {
+        peer.task.abort();
     }
     chain.abort();
     discv5.abort();
