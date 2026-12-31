@@ -8,7 +8,7 @@ on:
     tags: ['v*']
   schedule:
     # 06:45 UTC. GitHub fires schedule only from the default branch (main).
-    # The double-build jobs check out develop. A v* tag builds that tag.
+    # The double-build jobs build develop. A v* tag builds that tag.
     - cron: "45 6 * * *"
   workflow_dispatch:
     inputs:
@@ -65,10 +65,35 @@ jobs:
           SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
         run: bash scripts/release-repro-build.sh
 
+  # The tag or develop can move while the builders start. This job reads the
+  # commit of the ref one time, and the two builders check out that commit.
+  double-build-commit:
+    name: Double build (commit)
+    if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+
+      - name: Commit
+        id: commit
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "value=$commit" >> "$GITHUB_OUTPUT"
+
   # One clean builder stage, as builder-left, with no layer cache.
   # The image pins the compiler, --locked, the path remap, and SOURCE_DATE_EPOCH.
   double-build-left:
     name: Double build (left)
+    needs: [double-build-commit]
     if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -85,15 +110,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          ref: ${{ needs.double-build-commit.outputs.commit }}
           path: src
 
-      # The manifest names this commit. The tag or develop can move during the build.
+      # The manifest names this commit. It is the commit that this job built.
+      # With an empty ref, the checkout action takes the ref of the run. Stop before the build.
       - name: Commit
         id: commit
         working-directory: src
+        env:
+          WANT: ${{ needs.double-build-commit.outputs.commit }}
         run: |
           commit=$(git rev-parse HEAD)
+          if test "$commit" != "$WANT"; then
+            echo "ERROR: this job checked out '$commit', and the job double-build-commit found '$WANT'. Start the workflow again." >&2
+            exit 1
+          fi
           echo "value=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Commit time
@@ -121,6 +153,7 @@ jobs:
   # The same commit, on another runner, as builder-right, at another path.
   double-build-right:
     name: Double build (right)
+    needs: [double-build-commit]
     if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -137,15 +170,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          ref: ${{ needs.double-build-commit.outputs.commit }}
           path: src
 
       # This checkout is not the checkout of the left side. The compare job reads both commits.
+      # With an empty ref, the checkout action takes the ref of the run. Stop before the build.
       - name: Commit
         id: commit
         working-directory: src
+        env:
+          WANT: ${{ needs.double-build-commit.outputs.commit }}
         run: |
           commit=$(git rev-parse HEAD)
+          if test "$commit" != "$WANT"; then
+            echo "ERROR: this job checked out '$commit', and the job double-build-commit found '$WANT'. Start the workflow again." >&2
+            exit 1
+          fi
           echo "value=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Commit time
@@ -175,15 +215,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      # The tag or develop can move between the two checkouts. The manifest names
-      # the left commit, so the right side must have built that commit too.
+      # The manifest names the left commit, so the right side must have built that
+      # commit too. Each builder gives the commit of its own checkout.
       # Two jobs without an output give two equal empty strings.
+      # A command substitution drops a newline at the end, so `other` is an expansion.
+      # check-locked.sh refuses the `*` of a `case` pattern in a workflow script.
       - name: Both builders built the same commit
         env:
           LEFT: ${{ needs.double-build-left.outputs.commit }}
           RIGHT: ${{ needs.double-build-right.outputs.commit }}
         run: |
-          other=$(printf %s "$LEFT" | tr -d 0-9a-f)
+          other=${LEFT//[0123456789abcdef]/}
           if test "${#LEFT}" -ne 40 || test -n "$other" || test "$LEFT" != "$RIGHT"; then
             echo "ERROR: the left side built '$LEFT' and the right side built '$RIGHT'. Start the workflow again." >&2
             exit 1

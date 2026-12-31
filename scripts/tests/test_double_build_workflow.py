@@ -21,7 +21,10 @@ WHEN = (
 # The commit that the left builder built. A tag or develop can move after that.
 BUILT_COMMIT = "${{ needs.double-build-left.outputs.commit }}"
 RIGHT_COMMIT = "${{ needs.double-build-right.outputs.commit }}"
+# The ref of the run: the tag, develop on the schedule, or the ref of a manual run.
 CHECKOUT_REF = "${{ github.event_name == 'schedule' && 'develop' || github.ref }}"
+# The commit of that ref, which one job reads for the two builders.
+FOUND_COMMIT = "${{ needs.double-build-commit.outputs.commit }}"
 
 
 def _load(path: Path) -> tuple[str, dict]:
@@ -84,7 +87,7 @@ def test_double_build_runs_on_tags_and_the_develop_nightly() -> None:
     for job in (left, right):
         checkout = _checkout(job)
         assert checkout["with"]["persist-credentials"] is False
-        assert checkout["with"]["ref"] == CHECKOUT_REF
+        assert checkout["with"]["ref"] == FOUND_COMMIT
         assert checkout["with"]["path"] == "src"
         names = [action_name(step["uses"]) for step in iter_use_steps(job)]
         assert "Swatinem/rust-cache" not in names
@@ -148,9 +151,12 @@ def test_each_builder_gives_its_commit_and_the_compare_job_reads_both() -> None:
     jobs = doc["jobs"]
     for side in ("left", "right"):
         job = jobs[f"double-build-{side}"]
-        # Each side has its own checkout, and develop can move between the two.
+        # Each side has its own checkout, and gives the commit that it built.
         assert job["outputs"] == {"commit": "${{ steps.commit.outputs.value }}"}
-        assert "needs" not in job
+        # Before, a builder had no `needs` and read the ref by itself. Then develop
+        # could move between the two, and both built for hours before the compare
+        # job failed. Now each needs only the job that reads the commit one time.
+        assert job["needs"] == ["double-build-commit"]
         steps = job["steps"]
         checkout = steps.index(_checkout(job))
         commit = next(i for i, step in enumerate(steps) if step.get("id") == "commit")
@@ -159,6 +165,8 @@ def test_each_builder_gives_its_commit_and_the_compare_job_reads_both() -> None:
         assert steps[commit]["working-directory"] == "src"
         assert steps[commit]["run"] == jobs["double-build-left"]["steps"][commit]["run"]
         assert "git rev-parse HEAD" in steps[commit]["run"]
+        assert steps[commit]["env"] == {"WANT": FOUND_COMMIT}
+        assert "${{" not in steps[commit]["run"]
         assert "if" not in steps[commit]
         assert "continue-on-error" not in steps[commit]
 
@@ -185,6 +193,11 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
         (SHA[:39], SHA[:39], 1),
         ("z" * 40, "z" * 40, 1),
         (SHA + "\n" + SHA, SHA + "\n" + SHA, 1),
+        # 40 characters. A command substitution drops the newline at the end.
+        (SHA[:39] + "\n", SHA[:39] + "\n", 1),
+        (SHA + "\n", SHA + "\n", 1),
+        ("\n" + SHA[:39], "\n" + SHA[:39], 1),
+        (SHA[:39] + "F", SHA[:39] + "F", 1),
     ],
 )
 def test_the_compare_job_refuses_two_different_commits(left: str, right: str, code: int) -> None:
@@ -199,6 +212,112 @@ def test_the_compare_job_refuses_two_different_commits(left: str, right: str, co
     assert done.returncode == code, done.stdout + done.stderr
     if code:
         assert "ERROR" in done.stderr
+
+
+def test_one_job_finds_the_commit_for_both_builders() -> None:
+    text, doc = _load(RELEASE)
+    jobs = doc["jobs"]
+    find = jobs["double-build-commit"]
+    # It runs when the builders run, and at no other time.
+    assert find["if"] == WHEN
+    assert "needs" not in find
+    assert find["runs-on"] == "ubuntu-24.04"
+    assert find["permissions"] == {"contents": "read"}
+    assert find["timeout-minutes"] <= 10
+    assert find["outputs"] == {"commit": "${{ steps.commit.outputs.value }}"}
+    assert not {"env", "continue-on-error", "environment", "container", "services"} & set(find)
+    assert "secrets." not in text
+
+    checkout, commit = find["steps"]
+    assert action_name(checkout["uses"]) == "actions/checkout"
+    # No token and no key: the default token of the job reads the commit.
+    assert checkout["with"] == {"persist-credentials": False, "ref": CHECKOUT_REF}
+    assert not {"if", "continue-on-error", "env"} & set(checkout)
+    assert set(commit) == {"name", "id", "run"}
+    assert commit["id"] == "commit"
+    assert "git rev-parse HEAD" in commit["run"]
+    assert "${{" not in commit["run"]
+
+    # Only this job reads the ref. Each other job of the double build gets a commit.
+    for name in ("double-build-left", "double-build-right", "double-build-compare", "release-manifest"):
+        refs = [
+            step["with"]["ref"]
+            for step in iter_use_steps(jobs[name])
+            if action_name(step["uses"]) == "actions/checkout"
+        ]
+        assert CHECKOUT_REF not in refs
+        assert "github.ref }}" not in " ".join(refs)
+
+
+def _run_in_checkout(step: dict, tmp_path: Path, want: str | None) -> tuple[subprocess.CompletedProcess, str, str]:
+    """Run the script of a step in a new repository with one commit."""
+    repo = tmp_path / "src"
+    git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    base = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run([*git, "init", "--quiet", str(repo)], env=base, check=True)
+    subprocess.run([*git, "-C", str(repo), "commit", "--quiet", "--allow-empty", "-m", "test"], env=base, check=True)
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], env=base, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    output = tmp_path / "output"
+    output.touch()
+    env = {**base, "GITHUB_OUTPUT": str(output)}
+    if want is not None:
+        env["WANT"] = want.replace("HEAD", head)
+    # GitHub runs a step without `shell` as `bash -e {0}`.
+    done = subprocess.run(
+        ["bash", "-e", "-c", step["run"]], cwd=repo, env=env, capture_output=True, text=True, check=False
+    )
+    return done, head, output.read_text(encoding="utf-8")
+
+
+def test_the_commit_job_gives_the_commit_of_its_checkout(tmp_path: Path) -> None:
+    _text, doc = _load(RELEASE)
+    step = doc["jobs"]["double-build-commit"]["steps"][1]
+    done, head, output = _run_in_checkout(step, tmp_path, None)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(head) == 40
+    assert output == f"value={head}\n"
+
+    # Not a repository: the step fails and gives no output.
+    done = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "GIT_CEILING_DIRECTORIES": str(tmp_path), "GITHUB_OUTPUT": str(tmp_path / "none")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert not (tmp_path / "none").exists()
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize(
+    ("want", "code"),
+    [
+        ("HEAD", 0),
+        ("f" * 40, 1),
+        # With an empty ref, the checkout action takes the ref of the run: main on the schedule.
+        ("", 1),
+        (None, 1),
+        ("develop", 1),
+        ("HEAD\n", 1),
+        (" HEAD", 1),
+    ],
+)
+def test_a_builder_stops_when_it_did_not_check_out_the_found_commit(
+    tmp_path: Path, side: str, want: str | None, code: int
+) -> None:
+    _text, doc = _load(RELEASE)
+    step = next(step for step in doc["jobs"][f"double-build-{side}"]["steps"] if step.get("id") == "commit")
+    done, head, output = _run_in_checkout(step, tmp_path, want)
+    assert done.returncode == code, done.stdout + done.stderr
+    if code:
+        assert "ERROR" in done.stderr
+        assert output == ""
+    else:
+        assert output == f"value={head}\n"
 
 
 def test_the_compared_binaries_get_a_manifest_and_the_setup_check() -> None:

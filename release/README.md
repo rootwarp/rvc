@@ -56,16 +56,16 @@ One person holds the private key. Do not put it in this repository, in a GitHub 
    cat "release/manifests/$tag.txt"
    ```
 
-5. Sign the manifest. This writes `release/manifests/$tag.txt.sig`. Publish that file as `ssh-keygen` wrote it. The check refuses a signature file with other bytes before or after the signature block.
+5. Sign the manifest. This writes `release/manifests/$tag.txt.sig`. Publish that file as `ssh-keygen` wrote it. The check refuses a signature file with other bytes before or after the signature block, and a file that does not end with a newline.
 
    ```bash
    ssh-keygen -Y sign -f ~/.ssh/rvc-release -n rvc-release-manifest "release/manifests/$tag.txt"
    ```
 
 6. Merge the two files into `develop`.
-7. In the tag run, select **Re-run failed jobs**. The job `Signed release manifest` must pass. GitHub permits this for 30 days after the run. After that, start the workflow again on the tag. The manifest has the same bytes, so the signature stays valid.
+7. In the tag run, select **Re-run failed jobs**. The job `Signed release manifest` must pass. GitHub permits this for 30 days after the run. Do the re-run in that time. After that, start the workflow again on the tag. That run builds the binaries again. Its manifest has the same bytes, and the signature stays valid, only while the Alpine packages without a pin are the same ("Get the binaries" gives the cause). When a package changed, the job fails, and that does not show that the release is wrong.
 
-Each of the two builders checks out the tag. The job `Compare double build` fails when they built different commits. That occurs only when the tag moved between the two checkouts. Then start the workflow again.
+The job `Double build (commit)` reads the commit of the tag one time, and each of the two builders checks out that commit. A builder stops before the build when its checkout is a different commit. Each builder gives the commit that it built, and the job `Compare double build` fails when the two commits differ. Then start the workflow again.
 
 ## Get the binaries
 
@@ -77,9 +77,12 @@ The check needs a directory, for example `dist`, that contains the release binar
   gh run download "$RUN_ID" --name double-build-left --dir dist
   ```
 
-- Build them again from the tag. This needs a `linux/amd64` host with Docker and `sudo`. The script makes the user `BUILD_USER`, builds the `builder` stage of `Dockerfile` without a layer cache, and writes the binaries to `OUT_DIR`. `BUILD_HOME` and `OUT_DIR` are absolute paths outside the checkout.
+- Build them again from the tag. This needs a `linux/amd64` host with Docker and `sudo`. The script makes the user `BUILD_USER`, builds the `builder` stage of `Dockerfile` without a layer cache, and writes the binaries to `OUT_DIR`.
+
+  `scripts/double-build-one.sh` refuses other paths than these. `BUILD_HOME` and `OUT_DIR` are absolute, have three components or more (`/var/lib/rvc-rebuild`, not `/var/rvc-rebuild`), and contain no `..`. `BUILD_HOME` is outside the checkout, and the checkout is outside `BUILD_HOME`. `OUT_DIR` is outside the checkout and outside `BUILD_HOME`. `BUILD_USER` is a lowercase name. The script deletes `BUILD_HOME/work`, `BUILD_HOME/dist` and `OUT_DIR` before it writes them.
 
   ```bash
+  tag=v1.0.0
   git checkout "$tag"
   SOURCE_DATE_EPOCH=$(bash scripts/source-date-epoch.sh) \
     BUILD_HOME=/var/lib/rvc-rebuild BUILD_USER=rvc-rebuild \
@@ -104,7 +107,7 @@ git checkout "$tag"
 bash scripts/verify-release-manifest.sh --manifest "/tmp/$tag.txt" dist
 ```
 
-The command fails when there is no key or no signature, when another key signed, and when the manifest, a file, or the commit is different. A missing file and an extra file fail too. A file name that starts with `-` fails. A signature file that has bytes other than one signature block fails.
+The command fails when there is no key or no signature, when another key signed, and when the manifest, a file, or the commit is different. A missing file and an extra file fail too. A file name that starts with `-` fails. A signature file that has bytes other than one signature block fails, and so does one without the newline at its end.
 
 ## Replace the key
 

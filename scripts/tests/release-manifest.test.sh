@@ -158,6 +158,23 @@ run_check 0 "verified" "CDPATH does not change the directories of the verifier" 
   env CDPATH="$tmp/cdpath" bash -c 'cd "$1" && bash "$2/verify-release-manifest.sh" --repo "$3" --manifest "$4" "$5"' \
   _ "$(dirname "$scripts")" "$(basename "$scripts")" "$repo" "$manifest" "$files"
 
+# The grep of macOS reads GREP_OPTIONS: -v gives it no line of a good block.
+run_check 0 "verified" "GREP_OPTIONS=-v and the grep of this host" env GREP_OPTIONS=-v \
+  bash "$verify" --repo "$repo" --manifest "$manifest" "$files"
+# GNU grep 3.6 and later ignores the variable. This grep fails when the variable reaches it.
+mkdir "$tmp/bin"
+cat > "$tmp/bin/grep" << STUB
+#!/bin/sh
+if [ -n "\${GREP_OPTIONS+set}" ]; then
+  echo "grep: GREP_OPTIONS reached grep" >&2
+  exit 2
+fi
+exec "$(command -v grep)" "\$@"
+STUB
+chmod +x "$tmp/bin/grep"
+run_check 0 "verified" "GREP_OPTIONS does not reach grep" env PATH="$tmp/bin:$PATH" GREP_OPTIONS=--color=always \
+  bash "$verify" --repo "$repo" --manifest "$manifest" "$files"
+
 mv "$manifest.sig" "$tmp/kept.sig"
 run_check 1 "no signature" "no signature" check "$files"
 : > "$manifest.sig"
@@ -207,6 +224,9 @@ more "$block" "text on the last line"
 sed '$d' "$tmp/kept.sig" > "$manifest.sig"
 printf -- '-----END SSH SIGNATURE-----\0\n' >> "$manifest.sig"
 more "$block" "a NUL byte on the last line"
+# The command substitution drops the newline at the end. ssh-keygen accepts the file.
+printf '%s' "$(cat "$tmp/kept.sig")" > "$manifest.sig"
+more "$block" "no newline at the end"
 sed "s/\$/$(printf '\r')/" "$tmp/kept.sig" > "$manifest.sig"
 # An ssh-keygen that refuses this file gives the other message.
 more "ERROR: " "a carriage return on each line"

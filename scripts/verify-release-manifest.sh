@@ -17,6 +17,9 @@
 set -euo pipefail
 # With CDPATH, cd can go to another directory and print its path.
 unset CDPATH
+# The grep of macOS reads its options from GREP_OPTIONS too, and then a good
+# signature block can fail the check below.
+unset GREP_OPTIONS
 
 usage() {
   echo "usage: verify-release-manifest.sh [--repo REPO] --manifest FILE DIR" >&2
