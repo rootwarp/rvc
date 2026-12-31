@@ -923,6 +923,7 @@ dependencies = [
  "blst",
  "bn-e2e",
  "cl-chain",
+ "cl-chain-columns",
  "cl-engine",
  "cl-p2p",
  "cl-sync",

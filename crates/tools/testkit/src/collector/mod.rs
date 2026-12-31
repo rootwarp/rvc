@@ -50,6 +50,7 @@ pub use arrival::{
     Arrival, ArrivalReceiver, Arrivals, Closed, Drops, MissingInterval, StampedEvent,
 };
 pub use clock::{Clock, Stamp, SystemClock};
+pub(crate) use decode::decode_envelope;
 pub use decode::{
     decode_gossip, decode_sse, parse_gossip_topic, topic_subnet, Decoded, GossipTopic, SseSubnets,
 };

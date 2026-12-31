@@ -11,8 +11,8 @@
 //!
 //! The subnets of one kind share a cap, so the busiest subnet sets it.
 //!
-//! The archive holds `beacon_block` and `data_column_sidecar_<subnet>` only ([`TopicKind`]). Every
-//! other topic has no bound here and keeps its spec-derived caps.
+//! The archive holds `beacon_block`, `execution_payload` and `data_column_sidecar_<subnet>` only
+//! ([`TopicKind`]). Every other topic has no bound here and keeps its spec-derived caps.
 //!
 //! [`TopicKind`]: crate::archive::TopicKind
 

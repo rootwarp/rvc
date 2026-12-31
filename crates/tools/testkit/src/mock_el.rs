@@ -191,6 +191,13 @@ impl MockEl {
             .clone()
     }
 
+    /// Drops the recorded requests. A long replay calls it, because the mock keeps at most 4,096
+    /// and refuses each one after them.
+    pub fn forget_requests(&self) {
+        let mut state = self.state.lock().expect("mock state poisoned");
+        state.requests.clear();
+    }
+
     /// Waits for at least `count` authenticated requests; cancellable, with no polling sleeps.
     pub async fn wait_for_requests(&self, count: usize) {
         let changed = Arc::clone(&self.state.lock().expect("mock state poisoned").changed);
@@ -222,6 +229,9 @@ impl MockEl {
     }
 }
 
+/// The largest request: a `newPayload` of a live block has its transactions in hex.
+const MAX_REQUEST_BYTES: usize = 32 << 20;
+
 impl Drop for MockEl {
     fn drop(&mut self) {
         self.server.abort();
@@ -243,8 +253,7 @@ async fn handle(
     if !authorized {
         return response(401, &json!({"error":"JWT rejected"}));
     }
-    // This fixture intentionally accepts only small test payloads, not live blocks.
-    let bytes = Limited::new(req.into_body(), 1024 * 1024)
+    let bytes = Limited::new(req.into_body(), MAX_REQUEST_BYTES)
         .collect()
         .await
         .map_err(io::Error::other)?

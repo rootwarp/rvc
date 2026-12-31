@@ -22,6 +22,12 @@ path = "src/bin/bn-e2e-cl-chain.rs"
 required-features = ["test-config"]
 test = false
 
+# The driver of the storage gate (#1568). A bench, because cargo builds bn-e2e-cl-chain for one.
+[[bench]]
+name = "storage-gate"
+path = "benches/storage_gate/main.rs"
+harness = false
+
 [dependencies]
 cl-chain = { workspace = true }
 
@@ -31,6 +37,7 @@ cl-chain = { workspace = true }
 [dev-dependencies]
 bn-e2e = { path = ".", features = ["test-config"] }
 cl-chain = { workspace = true, features = ["test-hooks"] }
+cl-chain-columns = { workspace = true, features = ["test-hooks"] }
 cl-engine = { workspace = true }
 cl-p2p = { workspace = true }
 cl-sync = { workspace = true }

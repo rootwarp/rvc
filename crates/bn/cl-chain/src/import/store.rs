@@ -16,6 +16,7 @@ use ssz::Encode;
 use state_transition::SignatureSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use store_schema::backfill::{self, HashedBlock};
 use store_schema::blocks;
 use store_schema::env::WriterEnv;
@@ -373,7 +374,7 @@ impl ImportStore {
         block: &SignedBeaconBlock<E>,
         block_root: Root,
         deposits: &[(SignatureSet, bool)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Duration, StoreError> {
         self.write_block_with(block, block_root, deposits, None)
     }
 
@@ -391,16 +392,20 @@ impl ImportStore {
     /// rows. `pruned_through` advances only after a finality prune commits. The prune keeps the
     /// snapshot at or before the block named by `snap.checkpoint_epoch`, which is earlier than the
     /// checkpoint epoch when that epoch is empty.
+    ///
+    /// Returns the time of the transaction, from the call to the return of the commit. The import
+    /// record is not in it.
     pub(crate) fn write_block_with<E: EthSpec>(
         &mut self,
         block: &SignedBeaconBlock<E>,
         block_root: Root,
         deposits: &[(SignatureSet, bool)],
         mut snap: Option<EpochSnap<'_, E>>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Duration, StoreError> {
         let Some(disk) = &mut self.disk else {
-            return Ok(());
+            return Ok(Duration::ZERO);
         };
+        let start = Instant::now();
         let wrote = (|| -> Result<Wrote, StoreError> {
             // Each row of the import goes into this one transaction.
             let txn = txn::begin(&disk.env)?;
@@ -495,6 +500,7 @@ impl ImportStore {
                 return Err(error);
             }
         };
+        let took = start.elapsed();
         if let Some(epoch) = wrote.prune_at {
             disk.pruned_through = epoch;
         }
@@ -506,7 +512,7 @@ impl ImportStore {
             payload_status: PayloadStatus::Pending,
             el_status: ElStatus::NotVerified,
         })?;
-        Ok(())
+        Ok(took)
     }
 
     /// Stores the envelope `ssz`, whose payload the EL permits, in a transaction of its own. It is

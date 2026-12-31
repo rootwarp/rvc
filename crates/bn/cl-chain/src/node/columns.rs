@@ -53,6 +53,7 @@
 use super::custody::NodeCustody;
 use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
+use crate::core::GossipMetrics;
 use crate::da::fetch::{until_payload_due, ColumnFetch, Fetcher, GossipWait, Inputs, Window};
 use crate::da::reconstruct::{Reconstruct, ReconstructBounds};
 use crate::da::source::P2pColumns;
@@ -97,6 +98,8 @@ pub(super) struct Source {
     pub reconstruct: ReconstructBounds,
     /// Offers reconstructed columns to cl-p2p for publish.
     pub publisher: crate::gossip::publish::Publisher,
+    /// Gets the time of each chunk of columns.
+    pub metrics: GossipMetrics,
 }
 
 /// The open column store and the fetch that fills it.
@@ -122,7 +125,8 @@ impl Columns {
         let options = WriterOptions::default();
         let env = dir.join(ENV_DIR);
         let writer = ColumnWriter::open_with_budget(env, options, Arc::clone(&budget))?;
-        let writer = Arc::new(writer);
+        let metrics = source.metrics;
+        let writer = Arc::new(writer.on_chunk(move |took| metrics.column_chunk_written(took)));
         let has_custody = writer.reader().custody()?.is_some();
         claim_node_id(dir, node_id, has_custody)?;
         let custody = Arc::new(NodeCustody::open(Arc::clone(&writer), node_id)?);

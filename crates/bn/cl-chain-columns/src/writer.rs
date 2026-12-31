@@ -3,12 +3,14 @@ use std::cell::Cell;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use libmdbx::{ObjectLength, WriteFlags};
@@ -238,6 +240,17 @@ pub struct ColumnWriter {
     hooks: Hooks,
     /// Admits and charges the unfinalized column writes ([`Self::open_with_budget`]).
     budget: Arc<Budget>,
+    on_chunk: OnChunk,
+}
+
+/// Gets the time of each committed chunk ([`ColumnWriter::on_chunk`]).
+#[derive(Default)]
+struct OnChunk(Option<Box<dyn Fn(Duration) + Send + Sync>>);
+
+impl fmt::Debug for OnChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OnChunk").field(&self.0.is_some()).finish()
+    }
 }
 
 impl ColumnWriter {
@@ -284,8 +297,18 @@ impl ColumnWriter {
             stamped_txns: AtomicU64::new(0),
             hooks: Hooks::default(),
             budget,
+            on_chunk: OnChunk::default(),
         }
         .reload_budget()
+    }
+
+    /// The same writer, which tells `observe` how long each chunk of columns took: one write
+    /// transaction of at most [`MAX_COLUMNS_PER_TXN`] columns, from the wait for its turn to the
+    /// return of the commit. A chunk that fails is not told.
+    #[must_use]
+    pub fn on_chunk(mut self, observe: impl Fn(Duration) + Send + Sync + 'static) -> Self {
+        self.on_chunk = OnChunk(Some(Box::new(observe)));
+        self
     }
 
     /// The budget the writer's column writes are admitted by.
@@ -619,6 +642,7 @@ impl ColumnWriter {
             return Err(refused(Error::RootOrphaned));
         }
         commit_chunks(columns, |i, chunk| {
+            let start = Instant::now();
             let written = self.write_txn(Priority::Background, |txn| {
                 charge_chunk(txn, &self.budget, branch, slot, block_root, chunk)?;
                 write_chunk(txn, slot, block_root, chunk)?;
@@ -629,6 +653,9 @@ impl ColumnWriter {
                 self.hooks.before_commit(slot);
                 Ok(Commit::Yes(()))
             });
+            if let (Ok(()), Some(observe)) = (&written, &self.on_chunk.0) {
+                observe(start.elapsed());
+            }
             if written.is_err() {
                 // The pending index may have moved with a transaction that never committed.
                 if let Ok(txn) = self.reader.db.begin_ro_txn() {

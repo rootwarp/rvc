@@ -249,6 +249,7 @@ pub async fn serve<E: Preset>(
     let (finalized, final_seen) = watch::channel(0);
     let (lost, told) = lost_envelopes();
     let column_publish = crate::gossip::publish::Publisher::new(net.clone());
+    let (core, items) = queue::<E>(CORE_QUEUE);
     let source = {
         let (genesis_ms, slot_ms) = (
             net.genesis().genesis_time.saturating_mul(1000),
@@ -263,6 +264,7 @@ pub async fn serve<E: Preset>(
             window: columns::window(clock.clone()),
             reconstruct: settings.reconstruct,
             publisher: column_publish.clone(),
+            metrics: core.metrics(),
         }
     };
 
@@ -304,7 +306,6 @@ pub async fn serve<E: Preset>(
         .then(|| ConfirmMetrics::register(metrics));
 
     let runtime = Handle::current();
-    let (core, items) = queue::<E>(CORE_QUEUE);
     core.metrics().register_in(metrics);
     // Until the core serves them, each item is IGNORE.
     let (serving, served) = oneshot::channel::<()>();

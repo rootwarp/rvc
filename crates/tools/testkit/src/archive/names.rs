@@ -27,7 +27,7 @@ pub enum NameError {
         allowed: &'static str,
     },
     /// A topic this archiver cannot take a slot and root from.
-    #[error("topic {0:?} is not archived (beacon_block and data_column_sidecar_<subnet> are)")]
+    #[error("topic {0:?} is not archived (beacon_block, execution_payload, data_column_sidecar_<subnet> are)")]
     Unsupported(String),
 }
 
@@ -36,6 +36,8 @@ pub enum NameError {
 pub enum TopicKind {
     /// `beacon_block`: a `SignedBeaconBlock`.
     BeaconBlock,
+    /// `execution_payload`: a `SignedExecutionPayloadEnvelope`.
+    ExecutionPayload,
     /// `data_column_sidecar_<subnet>`: a `DataColumnSidecar`.
     DataColumnSidecar {
         /// The subnet in the topic name.
@@ -48,6 +50,9 @@ impl TopicKind {
     pub fn of(topic: &str) -> Result<Self, NameError> {
         if topic == "beacon_block" {
             return Ok(Self::BeaconBlock);
+        }
+        if topic == "execution_payload" {
+            return Ok(Self::ExecutionPayload);
         }
         topic
             .strip_prefix("data_column_sidecar_")
@@ -180,6 +185,10 @@ mod tests {
     fn topic_kinds() {
         assert_eq!(TopicKind::of("beacon_block"), Ok(TopicKind::BeaconBlock));
         assert_eq!(
+            TopicKind::of("execution_payload"),
+            Ok(TopicKind::ExecutionPayload)
+        );
+        assert_eq!(
             TopicKind::of("data_column_sidecar_0"),
             Ok(TopicKind::DataColumnSidecar { subnet: 0 })
         );
@@ -194,6 +203,7 @@ mod tests {
             "data_column_sidecar_99999999999999999999",
             "beacon_aggregate_and_proof",
             "beacon_block_1",
+            "execution_payload_bid",
         ] {
             assert_eq!(
                 TopicKind::of(bad),

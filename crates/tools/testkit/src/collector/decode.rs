@@ -74,9 +74,6 @@ pub fn decode_gossip<E: EthSpec>(
     payload: &[u8],
     chain: &ChainParams,
 ) -> Result<Option<Decoded>, PayloadError> {
-    if name == "execution_payload" {
-        return decode_envelope::<E>(payload, chain).map(Some);
-    }
     let Ok(kind) = TopicKind::of(name) else {
         return Ok(None);
     };
@@ -89,7 +86,7 @@ pub fn decode_gossip<E: EthSpec>(
 
 /// A `SignedExecutionPayloadEnvelope`: Gloas-shaped, and its payload's slot must be a Gloas
 /// slot.
-fn decode_envelope<E: EthSpec>(
+pub(crate) fn decode_envelope<E: EthSpec>(
     payload: &[u8],
     chain: &ChainParams,
 ) -> Result<Decoded, PayloadError> {

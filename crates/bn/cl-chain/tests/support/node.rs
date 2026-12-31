@@ -22,6 +22,7 @@ use cl_verify::kzg::TrustedSetupConfig;
 use cl_verify::server::{
     serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
 };
+use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::gloas::DataColumnSidecar;
 use consensus_types::primitives::{Root, U256};
@@ -393,11 +394,16 @@ pub fn patient_host(network: &Net, extra: &str) -> Host {
     Host::on(genesis, U256::from(7), edit)
 }
 
+/// Gives the slot, the block root and the SSZ of each column that a peer has of those in a request.
+pub type ColumnsOf =
+    Box<dyn Fn(&p2p::ColumnsIdentifier) -> Vec<(u64, Root, Vec<u8>)> + Send + Sync>;
+
 /// cl-p2p with one peer, whose head is the last of the blocks. A request gets the objects that it names.
 pub struct OnePeer {
     link: Link,
-    /// The peer also has each column of those with a blob ([`zero_column`]).
+    /// The peer also has each column of those with a blob ([`zero_column`]), if `columns` is `None`.
     blocks: Vec<Block>,
+    columns: Option<ColumnsOf>,
     envelopes: Vec<el::Envelope>,
     confirmed: Arc<Mutex<Vec<u64>>>,
     /// The epoch that the peer finalized.
@@ -424,15 +430,34 @@ impl OnePeer {
         blocks: Vec<Block>,
         envelopes: Vec<el::Envelope>,
     ) -> Arc<Mutex<Vec<u64>>> {
-        let listener = UnixListener::bind(host.verify.with_file_name("cl-p2p.sock")).unwrap();
-        let confirmed = Arc::default();
-        let server = NetworkServiceServer::new(Self {
+        Self {
             link: network.link(),
             blocks,
+            columns: None,
             envelopes,
-            confirmed: Arc::clone(&confirmed),
+            confirmed: Arc::default(),
             finalized,
-        });
+        }
+        .serve(host)
+    }
+
+    /// [`Self::start`] with a peer that has only `columns`, on a network of any preset.
+    pub fn of_columns(host: &Host, link: Link, columns: ColumnsOf) -> Arc<Mutex<Vec<u64>>> {
+        Self {
+            link,
+            blocks: Vec::new(),
+            columns: Some(columns),
+            envelopes: Vec::new(),
+            confirmed: Arc::default(),
+            finalized: 0,
+        }
+        .serve(host)
+    }
+
+    fn serve(self, host: &Host) -> Arc<Mutex<Vec<u64>>> {
+        let listener = UnixListener::bind(host.verify.with_file_name("cl-p2p.sock")).unwrap();
+        let confirmed = Arc::clone(&self.confirmed);
+        let server = NetworkServiceServer::new(self);
         let server = tonic::transport::Server::builder().add_service(server);
         tokio::spawn(server.serve_with_incoming(UnixListenerStream::new(listener)));
         confirmed
@@ -553,10 +578,11 @@ impl NetworkService for OnePeer {
         let request = request.into_inner();
         let [id] = &request.ids[..] else { panic!("one block, got {:?}", request.ids) };
         let block = self.blocks.iter().find(|block| id.block_root == el::root(block).to_vec());
-        let found = block.into_iter().flat_map(|block| {
+        let zero = block.into_iter().flat_map(|block| {
             let column = |index: &u64| (block.message.slot, el::root(block), zero_column(block, *index).as_ssz_bytes());
             id.columns.iter().map(column)
         });
+        let found = self.columns.as_ref().map_or_else(|| zero.collect(), |columns| columns(id)).into_iter();
         answer_with!(self, request, RequestDataColumnsByRootResponse, RequestDataColumnsByRootResponseBody, DataColumnSidecar, found)
     }
 
@@ -613,9 +639,14 @@ pub struct ClVerify {
 
 impl ClVerify {
     pub fn start(socket: &Path, network: &Net) -> Self {
+        Self::start_on(socket, &network.link())
+    }
+
+    /// [`Self::start`] for the network of `link`.
+    pub fn start_on(socket: &Path, link: &Link) -> Self {
         let setup = "../../bn/crypto-kzg/data/trusted_setup_4096.json";
         let config = ServerConfig {
-            handshake: Handshake::new(network.link().local(), 1),
+            handshake: Handshake::new(link.local(), 1),
             peer_uid: me().0,
             trusted_setup: TrustedSetupConfig {
                 path: Path::new(env!("CARGO_MANIFEST_DIR")).join(setup),
@@ -662,7 +693,8 @@ impl ClVerify {
     }
 }
 
-fn wire(link: &Link, payload_type: PayloadType, slot: u64, seq: u64, ssz: Vec<u8>) -> Envelope {
+/// `ssz` in an envelope of `link`.
+pub fn wire(link: &Link, payload_type: PayloadType, slot: u64, seq: u64, ssz: Vec<u8>) -> Envelope {
     Envelope {
         fork_digest: link.fork_digest_at_slot(slot).unwrap().to_vec(),
         slot,
@@ -688,7 +720,25 @@ pub async fn try_bootstrap(
     network: &Net,
     anchor: &Block,
 ) -> Result<Result<pb::SyncStatus, WireError>, tonic::Status> {
-    let link = network.link();
+    let (slot, block) = (anchor.message.slot, anchor.as_ssz_bytes());
+    bootstrap_on(
+        channel,
+        &network.link(),
+        slot,
+        block,
+        &network.state.as_ssz_bytes(),
+    )
+    .await
+}
+
+/// [`try_bootstrap`] with the SSZ of the anchor block at `slot` and of its state, of any preset.
+pub async fn bootstrap_on(
+    channel: &Channel,
+    link: &Link,
+    slot: u64,
+    block: Vec<u8>,
+    state: &[u8],
+) -> Result<Result<pb::SyncStatus, WireError>, tonic::Status> {
     let (tx, rx) = mpsc::channel(8);
     let hello = pb::BootstrapStreamRequest::hello(link.local());
     tx.send(hello).await.unwrap();
@@ -701,25 +751,22 @@ pub async fn try_bootstrap(
         Some(pb::bootstrap_stream_response::Frame::Hello(hello)) => hello,
         other => panic!("a hello, got {other:?}"),
     };
-    let (state, slot) = (network.state.as_ssz_bytes(), anchor.message.slot);
     let start = Part::Start(pb::BootstrapStart {
         request_id: 1,
         generation: Generation::from_hello(&hello).unwrap().get(),
         state_bytes: state.len() as u64,
-        block: Some(wire(
-            &link,
-            PayloadType::SignedBeaconBlock,
-            slot,
-            1,
-            anchor.as_ssz_bytes(),
-        )),
+        block: Some(wire(link, PayloadType::SignedBeaconBlock, slot, 1, block)),
         payload_envelope: None,
     });
-    let chunk = Part::StateChunk(pb::BootstrapStateChunk {
-        state: Some(wire(&link, PayloadType::BeaconState, slot, 2, state)),
-        offset: 0,
+    let chunks = state.chunks(MAX_PAYLOAD_SIZE).zip(0u64..);
+    let chunks = chunks.map(|(ssz, i)| {
+        let state = wire(link, PayloadType::BeaconState, slot, i + 2, ssz.to_vec());
+        Part::StateChunk(pb::BootstrapStateChunk {
+            state: Some(state),
+            offset: i * MAX_PAYLOAD_SIZE as u64,
+        })
     });
-    for part in [start, chunk] {
+    for part in std::iter::once(start).chain(chunks) {
         let body = pb::BootstrapStreamRequestBody { part: Some(part) };
         let frame = pb::BootstrapStreamRequest::body(body);
         tx.send(frame).await.unwrap();
@@ -1074,6 +1121,25 @@ pub async fn import_batch(
     backfill: bool,
 ) -> pb::ImportBatchResponseBody {
     let link = network.link();
+    let blocks = (1..).zip(blocks).map(|(seq, block)| {
+        let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
+        wire(&link, PayloadType::SignedBeaconBlock, slot, seq, ssz)
+    });
+    let blocks: Vec<_> = blocks.collect();
+    let batch = pb::ImportBatchRequestBody {
+        blocks,
+        backfill,
+        ..Default::default()
+    };
+    import_batch_on(channel, &link, batch).await
+}
+
+/// `batch` in an `ImportBatch` stream of its own, which ends before this gives the answer.
+pub async fn import_batch_on(
+    channel: &Channel,
+    link: &Link,
+    mut batch: pb::ImportBatchRequestBody,
+) -> pb::ImportBatchResponseBody {
     let (tx, rx) = mpsc::channel(8);
     let hello = pb::ImportBatchRequest::hello(link.local());
     tx.send(hello).await.unwrap();
@@ -1087,31 +1153,24 @@ pub async fn import_batch(
         other => panic!("a hello, got {other:?}"),
     };
     let mut out = Outstanding::new(Generation::from_hello(&hello).unwrap(), 1);
-    let blocks = (1..).zip(blocks).map(|(seq, block)| {
-        let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
-        wire(&link, PayloadType::SignedBeaconBlock, slot, seq, ssz)
-    });
-    let blocks: Vec<_> = blocks.collect();
     let (_, body) = out
         .issue(|tag| {
-            let body = pb::ImportBatchRequestBody {
-                request_id: tag.request_id,
-                generation: tag.generation.get(),
-                batch_id: vec![7; 32],
-                blocks,
-                backfill,
-                ..Default::default()
-            };
-            let hashes = body.item_hashes();
-            (body, hashes)
+            batch.request_id = tag.request_id;
+            batch.generation = tag.generation.get();
+            batch.batch_id = vec![7; 32];
+            let hashes = batch.item_hashes();
+            (batch, hashes)
         })
         .unwrap();
     let frame = pb::ImportBatchRequest::body(body);
     tx.send(frame).await.unwrap();
-    match answers.message().await.unwrap().unwrap().frame {
+    let body = match answers.message().await.unwrap().unwrap().frame {
         Some(pb::import_batch_response::Frame::Body(body)) => body,
         other => panic!("an answer, got {other:?}"),
-    }
+    };
+    drop(tx);
+    assert!(answers.message().await.unwrap().is_none());
+    body
 }
 
 /// Each deposit is valid. The export has none.

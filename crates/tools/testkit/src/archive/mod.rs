@@ -1,4 +1,4 @@
-//! The block/column archiver.
+//! The block/envelope/column archiver.
 //!
 //! A capture ([`Writer`]) stores each gossip payload exactly as the wire delivered it (snappy
 //! block-compressed SSZ) at

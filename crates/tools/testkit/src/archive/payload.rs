@@ -24,9 +24,9 @@ pub struct ChainParams {
 /// The slot and block root a payload is filed under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decoded {
-    /// The object's slot: `message.slot` of a block, the block slot of a sidecar.
+    /// The object's slot: `message.slot` of a block, the block slot of a sidecar or an envelope.
     pub slot: Slot,
-    /// The block root: `hash_tree_root(message)` of a block, the root of the sidecar's block.
+    /// The block root: `hash_tree_root(message)` of a block, else the root of the object's block.
     pub root: Root,
 }
 
@@ -118,6 +118,13 @@ pub fn decode_payload<E: EthSpec>(
 ) -> Result<Decoded, PayloadError> {
     let ssz = decompress(payload)?;
     let decoded = match kind {
+        TopicKind::ExecutionPayload => {
+            let envelope = crate::collector::decode_envelope::<E>(payload, chain)?;
+            Decoded {
+                slot: envelope.slot,
+                root: envelope.root,
+            }
+        }
         TopicKind::BeaconBlock => {
             let block = SignedBeaconBlock::<E>::from_ssz_bytes_by_slot(&ssz, &chain.schedule)?;
             let root = match &block {
@@ -176,6 +183,20 @@ mod tests {
             let got = decode_payload::<Spec>(COLUMN, &payload, &fixtures::chain()).unwrap();
             assert_eq!(got, Decoded { slot, root }, "slot {slot}");
         }
+    }
+
+    #[test]
+    fn an_envelope_is_filed_by_its_block_in_gloas_only() {
+        let root = Root::repeat_byte(7);
+        let decoded = |slot| {
+            let payload = crate::collector::testing::envelope(slot, root);
+            decode_payload::<Spec>(TopicKind::ExecutionPayload, &payload, &fixtures::chain())
+        };
+        let slot = GLOAS_SLOT + 2;
+        assert_eq!(decoded(slot).unwrap(), Decoded { slot, root });
+        let err = decoded(GLOAS_SLOT - 1).unwrap_err();
+        let refused = matches!(err, PayloadError::Decode(DecodeError::NotInFork { .. }));
+        assert!(refused, "{err}");
     }
 
     #[test]
