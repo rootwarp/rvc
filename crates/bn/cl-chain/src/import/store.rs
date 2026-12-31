@@ -174,6 +174,16 @@ impl Disk {
             .ok()
             .map(|_| took)
     }
+
+    /// The failure `error` of an import that did not commit, after `commits` part commits. It deletes
+    /// those parts. An import without a part commit stored nothing, so no delete runs for it.
+    fn failed(&self, error: StoreError, commits: usize) -> FailedWrite {
+        let parts = (commits > 0).then(|| WastedParts {
+            commits,
+            delete: self.drop_state_parts(),
+        });
+        FailedWrite { error, parts }
+    }
 }
 
 impl fmt::Debug for ImportStore {
@@ -429,8 +439,9 @@ impl ImportStore {
     ///
     /// # Errors
     ///
-    /// The import did not commit, or its record was not written. [`FailedWrite::parts`] has the parts
-    /// that it committed before, which are deleted again.
+    /// The import did not commit, or its record was not written. [`FailedWrite::parts`] has the part
+    /// commits of an import that did not commit. Those parts are deleted again. If the delete fails too,
+    /// they stay until the next start.
     pub(crate) fn write_block_with<E: EthSpec>(
         &mut self,
         block: &SignedBeaconBlock<E>,
@@ -459,9 +470,7 @@ impl ImportStore {
                 match ready {
                     Ok(ready) => prepared = Some(ready),
                     Err(error) => {
-                        let delete = disk.drop_state_parts();
-                        let commits = times.state_parts.len();
-                        return Err(FailedWrite::new(error.into(), commits, delete));
+                        return Err(disk.failed(error.into(), times.state_parts.len()));
                     }
                 }
             }
@@ -543,9 +552,7 @@ impl ImportStore {
                 if let Some(snap) = snap.as_ref() {
                     disk.reload(snap.budget);
                 }
-                let commits = times.state_parts.len();
-                let delete = (commits > 0).then(|| disk.drop_state_parts()).flatten();
-                return Err(FailedWrite::new(error, commits, delete));
+                return Err(disk.failed(error, times.state_parts.len()));
             }
         };
         times.import = start.elapsed();
@@ -562,7 +569,10 @@ impl ImportStore {
         };
         // The transaction is committed, so its parts are a snapshot.
         let recorded = disk.files.record_import(&record);
-        recorded.map_err(|error| FailedWrite::new(error.into(), 0, None))?;
+        recorded.map_err(|error| FailedWrite {
+            error: error.into(),
+            parts: None,
+        })?;
         Ok(times)
     }
 
@@ -720,16 +730,11 @@ pub(crate) struct WriteTimes {
 pub(crate) struct FailedWrite {
     /// Why.
     pub error: StoreError,
-    /// The parts of the state that it committed before. `None` if it committed none.
+    /// The part commits of the state that the import made before it failed, and the delete of those
+    /// parts. `None` if the import made no part commit: it then stored nothing, and no delete ran.
+    /// `None` also if only the import record failed: the import is committed, and its parts are a
+    /// snapshot.
     pub parts: Option<WastedParts>,
-}
-
-impl FailedWrite {
-    /// A failure with `error`, after `commits` part commits whose delete took `delete`.
-    fn new(error: StoreError, commits: usize, delete: Option<Duration>) -> Self {
-        let parts = (commits > 0).then_some(WastedParts { commits, delete });
-        Self { error, parts }
-    }
 }
 
 /// The parts of a state that an import committed before it failed. They are no snapshot.

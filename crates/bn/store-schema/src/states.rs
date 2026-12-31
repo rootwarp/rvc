@@ -270,6 +270,19 @@ mod tests {
         Ok(pieces.map(|pieces| pieces.into_iter().map(Cow::into_owned).collect()))
     }
 
+    /// A write that a test refuses is a full map. The delete of the orphans then deletes nothing, and the
+    /// next one deletes them.
+    #[test]
+    fn a_refused_delete_leaves_the_orphans() {
+        let (_dir, writer) = stamped();
+        writer.fail_write_txns(1, 1);
+        put(&writer, 2, &[(0, b"a"), (1, b"b")], None);
+        let refused = drop_orphans(&writer).unwrap_err();
+        assert!(refused.is_full(), "{refused:?}");
+        assert_eq!(drop_orphans(&writer).unwrap(), 2);
+        assert_eq!(drop_orphans(&writer).unwrap(), 0);
+    }
+
     #[test]
     fn a_record_is_no_snappy_value_of_a_state() {
         let record = Record { parts: 0x0102_0304, bytes: 0x05_0607_0809 };

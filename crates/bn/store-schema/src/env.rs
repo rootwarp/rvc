@@ -151,6 +151,30 @@ pub struct WriterEnv {
     // Field order is drop order: close the data env before releasing the guard.
     env: Env,
     _guard: WriterGuard,
+    #[cfg(feature = "test-hooks")]
+    failing: FailingWrites,
+}
+
+/// The write transactions that a test refuses ([`WriterEnv::fail_write_txns`]): `.0` more begin, and
+/// then `.1` do not.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Default)]
+struct FailingWrites(std::sync::Mutex<(u32, u32)>);
+
+#[cfg(feature = "test-hooks")]
+impl FailingWrites {
+    /// Whether the write transaction that begins now is refused.
+    fn refuses(&self) -> bool {
+        let mut left = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (passes, fails) = &mut *left;
+        if *passes > 0 {
+            *passes -= 1;
+            return false;
+        }
+        let refused = *fails > 0;
+        *fails = fails.saturating_sub(1);
+        refused
+    }
 }
 
 /// The held writer guard; dropping it lets the next writer in.
@@ -189,7 +213,20 @@ impl WriterEnv {
     /// A write transaction of the env, inside this crate; outside it, [`txn::begin`]. It
     /// commits only through [`txn::commit`].
     pub(crate) fn begin_rw_txn(&self) -> Result<RwTxn<'_>> {
+        #[cfg(feature = "test-hooks")]
+        if self.failing.refuses() {
+            return Err(Error::Mdbx(libmdbx::Error::MapFull));
+        }
         Ok(RwTxn::new(self.env().begin_rw_txn()?))
+    }
+
+    /// For the tests of a write that fails: the next `passes` write transactions begin, and the `fails`
+    /// after them are refused as a full map ([`Error::is_full`]). A second call replaces the first. Only
+    /// with the `test-hooks` feature, which only dev-dependencies enable.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_write_txns(&self, passes: u32, fails: u32) {
+        *self.failing.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (passes, fails);
     }
 
     /// The env and the guard apart, for tests only (the `test-hooks` feature): the env itself
@@ -327,7 +364,12 @@ where
         version::write(txn.raw())?;
     }
     txn::commit_open(txn, &created)?;
-    Ok(WriterEnv { env, _guard: guard })
+    Ok(WriterEnv {
+        env,
+        _guard: guard,
+        #[cfg(feature = "test-hooks")]
+        failing: FailingWrites::default(),
+    })
 }
 
 /// The checks of [`open_writer_with`] that can refuse an env, and then `check`, on a read-only open

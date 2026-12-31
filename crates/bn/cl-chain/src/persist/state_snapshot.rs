@@ -738,12 +738,12 @@ mod tests {
 
     use super::*;
     use crate::core::{ChainCore, GossipMetrics};
-    use crate::import::store::{EpochSnap, ImportStore};
+    use crate::import::store::{EpochSnap, ImportStore, StoreError};
     use crate::persist::budget::{Branch, Budget, Caps, Kind, Usage};
     use crate::persist::durable::{BaseFiles, Checkpoint, FileSet};
     use crate::persist::verdict_frame::{
         apply_block, arm_at, bind_anchor_bid, chained, child, clock_at, clock_of, drive_and,
-        gloas_at_genesis, produce, restart, Drive, BALANCE, GENESIS_TIME, PART, VALIDATORS,
+        gloas_at_genesis, produce, restart, Drive, Errors, BALANCE, GENESIS_TIME, PART, VALIDATORS,
     };
     use crate::testing::{self, Spec};
     use crate::verify::pubkey_feed::test_state::state_with_builders;
@@ -1813,6 +1813,96 @@ mod tests {
         });
         // The parts of the failed import are gone: only the snapshot of epoch 1 has parts.
         assert_eq!(stored_parts(&chain.env), parts_at(&chain.env, 1).1.len());
+    }
+
+    /// A store in `dir` on `env` that keeps a state in parts of [`PART`], after a start.
+    fn store_in_parts(dir: &Path, env: &Arc<WriterEnv>) -> ImportStore {
+        let files = FileSet::open(dir).unwrap().0;
+        ImportStore::new(Arc::clone(env), files, testing::schedule())
+            .unwrap()
+            .with_state_part_len(PART)
+    }
+
+    /// Whether `log` has the warning of the parts that a failed import leaves.
+    fn warned_of_parts(log: &Errors) -> bool {
+        let lines = log.0.lock().unwrap();
+        lines
+            .iter()
+            .any(|line| line.contains("stay until the next start"))
+    }
+
+    /// The map is full for a part of the state, after the parts before it are stored. The failure tells
+    /// the commits of those parts and the time of their delete, and no part stays. If the delete fails
+    /// too, it has no time and a warning, and the parts stay until the next start.
+    #[test]
+    fn a_part_that_fails_tells_the_parts_before_it() {
+        for (stored, deleted) in [(1, true), (2, true), (2, false)] {
+            let (dir, env) = open_stamped(MIN_MAX_SIZE);
+            let budget = Budget::new(Caps::unlimited());
+            let mut store = store_in_parts(dir.path(), &env);
+            let (block, _, root) = testing::gloas_block(16, &[]);
+            let mut post = state_at(2);
+            hashed(&mut post).unwrap();
+            let all = compress_in(&post, PART).unwrap().len();
+            assert!(all > stored, "{all} parts");
+            let mut write = |store: &mut ImportStore| {
+                let snap = snap_of(&mut post, Some(8), &budget, 0);
+                store.write_block_with(&block, Root::from(root), &[], Some(snap))
+            };
+            // Part `stored` is refused, and then the delete too if it must fail.
+            env.fail_write_txns(stored as u32, if deleted { 1 } else { 2 });
+            let log = Errors::default();
+            let failed = tracing::subscriber::with_default(log.clone(), || write(&mut store));
+            let failed = failed.unwrap_err();
+            let is_full =
+                matches!(&failed.error, StoreError::Snapshot(Error::Store(e)) if e.is_full());
+            assert!(is_full, "{:?}", failed.error);
+            let wasted = failed.parts.expect("the import committed parts");
+            assert_eq!((wasted.commits, wasted.delete.is_some()), (stored, deleted));
+            assert_eq!(stored_parts(&env), if deleted { 0 } else { stored });
+            assert_eq!(warned_of_parts(&log), !deleted);
+            assert!(stored_block(&env, &root).is_none() && state_rows(&env).is_empty());
+            assert_eq!(budget.used(Kind::States), counter(&env));
+
+            // The next start deletes the parts that stayed. The import then stores each part.
+            drop(store);
+            let mut store = store_in_parts(dir.path(), &env);
+            assert_eq!(stored_parts(&env), 0);
+            let times = write(&mut store).unwrap();
+            assert_eq!((times.state_parts.len(), stored_parts(&env)), (all, all));
+        }
+    }
+
+    /// The map is full for the first part of the state, so the import stored no part. It runs no delete:
+    /// a part that it did not store is still there, and no warning tells of parts that stay. The second
+    /// refusal is for the write of a delete, with it and without.
+    #[test]
+    fn a_snapshot_that_stored_no_part_runs_no_delete() {
+        for refusals in [1, 2] {
+            let (dir, env) = open_stamped(MIN_MAX_SIZE);
+            let budget = Budget::new(Caps::unlimited());
+            let mut store = store_in_parts(dir.path(), &env);
+            let txn = txn::begin(&env).unwrap();
+            states::put_part(&txn, 9, &[9; 32], 0, b"of no import").unwrap();
+            txn::commit(txn, Update::Carry).unwrap();
+            let (block, _, root) = testing::gloas_block(16, &[]);
+            let mut post = state_at(2);
+            env.fail_write_txns(0, refusals);
+            let log = Errors::default();
+            let failed = tracing::subscriber::with_default(log.clone(), || {
+                let snap = snap_of(&mut post, Some(8), &budget, 0);
+                store.write_block_with(&block, Root::from(root), &[], Some(snap))
+            });
+            let failed = failed.unwrap_err();
+            let is_full =
+                matches!(&failed.error, StoreError::Snapshot(Error::Store(e)) if e.is_full());
+            assert!(is_full, "{:?}", failed.error);
+            assert!(failed.parts.is_none(), "{:?}", failed.parts);
+            assert!(!warned_of_parts(&log), "{:?}", log.0.lock().unwrap());
+            assert_eq!(stored_parts(&env), 1, "{refusals} refusals");
+            // Only the first part began a write: a second refusal is still to come.
+            assert_eq!(txn::begin(&env).is_err(), refusals == 2);
+        }
     }
 
     /// Two forks open the same epoch. The import of the second stops before its commit. It takes its own

@@ -592,6 +592,68 @@ pub(crate) mod tests {
         assert_eq!(head(&env).map(|r| r.value.root), Ok(root));
     }
 
+    /// The new cl-store starts before cl-chain, on a store env of schema 3. Each open is refused
+    /// (`NeedsUpgrade`), so every read is `Unavailable`. A read tries the open again when the
+    /// delay of the backoff is up, or at once after a hint, and nothing tries between the reads.
+    /// After the open of cl-chain upgraded the env, the next such read opens it and serves: after
+    /// the delay, or at once when cl-store subscribes to cl-chain (a hint). No restart of cl-store.
+    #[test]
+    fn a_store_env_of_schema_3_opens_after_the_upgrade() {
+        let _serial = crate::testkit::serial();
+        for subscribes in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ssz, root) = block(9, [0; 32], 1);
+            {
+                let writer = store_schema::env::test_writer(dir.path()).unwrap();
+                crate::testkit::import(&writer, &[&ssz], stamp(1, (9, root), (9, root)));
+                let version: &[u8] = &3u64.to_be_bytes();
+                let row = [(SCHEMA_VERSION_KEY, version)];
+                store_schema::txn::seed_unstamped(&writer, META, &row).unwrap();
+            }
+            let refused = Reader::open_env(dir.path()).err();
+            let logged = "env schema version 3 needs a writer upgrade";
+            assert_eq!(refused.map(|err| err.to_string()).as_deref(), Some(logged));
+
+            let clock = Manual::new();
+            let env = Recovering::<Reader>::at(dir.path().into(), clock.clock());
+            assert_eq!(head(&env), Err(ReadError::Unavailable));
+            assert_eq!(env.reopen_attempts(), 1);
+            let mut delays = Vec::new();
+            for n in 1..=3 {
+                let delay = wait(&env, &clock);
+                clock.advance(delay.saturating_sub(Duration::from_nanos(1)));
+                assert_eq!(head(&env), Err(ReadError::Unavailable));
+                assert_eq!(env.reopen_attempts(), n, "attempt {n}: early");
+                clock.advance(Duration::from_nanos(1));
+                assert_eq!(head(&env), Err(ReadError::Unavailable));
+                assert_eq!(env.reopen_attempts(), n + 1, "attempt {n}: due");
+                delays.push(delay);
+            }
+            assert!(delays[0] < delays[2], "the delay grows: {delays:?}");
+            env.hint();
+            assert_eq!(head(&env), Err(ReadError::Unavailable));
+            assert_eq!(env.reopen_attempts(), 5, "a hint tries at once");
+            assert!(!env.is_open());
+
+            // cl-chain starts: its open upgrades the env in place.
+            drop(store_schema::env::test_writer(dir.path()).unwrap());
+            assert_eq!(head(&env), Err(ReadError::Unavailable));
+            assert_eq!(
+                env.reopen_attempts(),
+                5,
+                "no read is due, and no timer tries"
+            );
+            if subscribes {
+                env.hint();
+            } else {
+                clock.advance(wait(&env, &clock));
+            }
+            assert_eq!(head(&env).map(|read| read.value.root), Ok(root));
+            assert_eq!(env.reopen_attempts(), 6);
+            assert!(env.is_open() && env.next_attempt().is_none());
+        }
+    }
+
     /// Delays of a bounded backoff from `base` to `cap`: the `n`th at most `base * 2^n` (never
     /// above `cap`) and at least half that. They grow, each at least the one before, until
     /// they reach the cap; then they stay in `[cap/2, cap]`.

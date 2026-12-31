@@ -12,13 +12,16 @@
 //! The last three have two buckets for each factor of 2, and go from the call to the return of the
 //! commit.
 //!
-//! An import that fails after it committed parts of its state has no sample in these: its parts are no
-//! snapshot, and the core deletes them. Only such an import moves the three metrics of it:
+//! An import that fails after it committed parts of its state has no sample in two of them,
+//! `chain_block_import_write_seconds` and `chain_state_part_commit_seconds`: its parts are no snapshot,
+//! and the core deletes them. `chain_block_import_seconds` has its time, as for each import that gets an
+//! answer. Only such an import moves these three metrics:
 //!
 //! - `chain_block_import_failed_after_state_parts_total`: these imports.
 //! - `chain_state_part_wasted_commits_total`: the part commits of them.
 //! - `chain_state_part_delete_seconds`: the delete of the parts of one of them, from the read of their
-//!   keys to the return of the commit. Its buckets are the ones of a write.
+//!   keys to the return of the commit. Its buckets are the ones of a write. A delete that fails has no
+//!   sample.
 //!
 //! A bench needs the exact percentiles. For it, [`GossipMetrics::keep_raw_samples`] adds one series
 //! for each of the newest 4,096 raw durations of each time ([`RAW`]). `n` counts the durations from 0,
