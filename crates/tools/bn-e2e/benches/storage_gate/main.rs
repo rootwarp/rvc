@@ -84,7 +84,11 @@ fn plan(args: &[String]) -> Result<Plan, String> {
         files: Default::default(),
         edit: |text| {
             let line = text.lines().find(|line| line.starts_with("network_dir"));
-            text.replace(line.unwrap(), "network = \"hoodi\"")
+            // The replay stops below the free floor. 5% of a large disk is more than it needs.
+            text.replace(line.unwrap(), "network = \"hoodi\"").replace(
+                "[chain.engine]\n",
+                "[chain.disk_budget]\nfloor_percent = 3\n\n[chain.engine]\n",
+            )
         },
         anchor: Anchor {
             slot: block.message.slot,
