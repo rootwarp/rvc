@@ -76,6 +76,42 @@ pub(crate) fn import(writer: &WriterEnv, blocks: &[&[u8]], stamp: Stamp) {
     assert_eq!(txn::commit(txn, Update::New(stamp)).unwrap(), Some(stamp));
 }
 
+/// This thread's log, as tracing's `fmt` subscriber writes it, with no colours.
+#[derive(Clone, Default)]
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// Captures the log of this thread until the guard is dropped.
+    pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines so far.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = std::str::from_utf8(&bytes).expect("the log is UTF-8");
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The SSZ and root of a Fulu block at `slot` on `parent`; `salt` makes siblings differ.
 pub(crate) fn block(slot: u64, parent: Root, salt: u64) -> (Vec<u8>, Root) {
     common::fulu_block_ssz(slot, parent, salt)

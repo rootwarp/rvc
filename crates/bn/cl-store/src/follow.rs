@@ -854,32 +854,11 @@ mod tests {
         until("subscribed again", || seen.subscriptions() == 2).await;
     }
 
-    /// This thread's log.
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// The first failure to subscribe, each other error, and the first failure after a
     /// subscription are warnings. The same error again is not.
     #[tokio::test]
     async fn a_failure_to_subscribe_warns_once_for_each_error() {
-        let log = Log::default();
-        let writer = log.clone();
-        let logged = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logged = tracing::subscriber::set_default(logged);
+        let (log, _logged) = crate::testkit::Log::capture();
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("cl-chain.sock");
         // The unspecified kind ends the one subscription that opens.
@@ -901,9 +880,9 @@ mod tests {
         let mut warned = Vec::new();
         for _ in 0..tries {
             let (_, go) = next_delay(&mut delays).await;
-            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-            let warnings = log
-                .lines()
+            let lines = log.lines();
+            let warnings = lines
+                .iter()
                 .filter(|l| l.contains("WARN") && l.contains("cannot subscribe"));
             warned.push(warnings.count());
             go.send(()).unwrap();

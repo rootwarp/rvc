@@ -22,6 +22,7 @@ checks=(
   store-readonly
   store-schema-deps
   test-backends
+  test-hooks
   testkit-features
   verify-cache-deps
 )

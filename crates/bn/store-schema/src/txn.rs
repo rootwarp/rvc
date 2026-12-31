@@ -247,7 +247,7 @@ pub fn begin(writer: &WriterEnv) -> Result<RwTxn<'_>> {
 
 /// Puts `rows` into `table` and commits raw, with no stamp row and none of [`commit`]'s rules: a
 /// store no writer path may leave (rows and no stamp), for the tests of its readers. Only with
-/// the `test-hooks` feature, which only dev-dependencies enable.
+/// the `test-hooks` feature, which no normal build of a service has (`[features]` in `Cargo.toml`).
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn seed_unstamped(writer: &WriterEnv, table: &str, rows: &[(&[u8], &[u8])]) -> Result<()> {

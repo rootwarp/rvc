@@ -192,7 +192,9 @@ impl WriterEnv {
     }
 
     /// The env itself, for tests that write a store no writer path may (rows committed raw,
-    /// with no stamp). Only with the `test-hooks` feature, which only dev-dependencies enable.
+    /// with no stamp). Only with the `test-hooks` feature. A dev-dependency, the feature `test-hooks`
+    /// of cl-store and `fuzz/` turn it on (`[features]` in `Cargo.toml`), and no normal build of a
+    /// service has it (`scripts/check-test-hooks.sh`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     #[must_use]
@@ -222,7 +224,8 @@ impl WriterEnv {
 
     /// For the tests of a write that fails: the next `passes` write transactions begin, and the `fails`
     /// after them are refused as a full map ([`Error::is_full`]). A second call replaces the first. Only
-    /// with the `test-hooks` feature, which only dev-dependencies enable.
+    /// with the `test-hooks` feature, which no normal build of a service has (`[features]` in
+    /// `Cargo.toml`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn fail_write_txns(&self, passes: u32, fails: u32) {
@@ -242,8 +245,8 @@ impl WriterEnv {
 /// The writer's open for the tests of a reader crate, which stand in for cl-chain:
 /// [`open_writer`] at [`MIN_MAX_SIZE`]. A reader crate's sources never name the writer's open
 /// (`scripts/check-store-readonly.sh` scans cl-store's tests too), so its tests reach a writer
-/// only through this seam. Only with the `test-hooks` feature, which only dev-dependencies
-/// enable.
+/// only through this seam. Only with the `test-hooks` feature, which no normal build of a service
+/// has (`[features]` in `Cargo.toml`).
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn test_writer(path: &Path) -> Result<WriterEnv> {

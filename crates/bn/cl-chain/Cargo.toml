@@ -21,7 +21,8 @@ test-config = []
 # leaves the disk as it is. Also the chain core's seams (`ChainCore::with_walk_hook`,
 # `with_advanced_state`, `with_fork_choice`), `NewPayloadClient::with_checked_hook`, and the clock
 # of a replay (`core::clock::set_behind`, from $CL_CHAIN_TEST_CLOCK_BEHIND_MS). Only
-# dev-dependencies turn it on: the ones of cl-chain and of crates/tools/bn-e2e.
+# dev-dependencies (of cl-chain and of crates/tools/bn-e2e) and fuzz/ turn it on, and no normal
+# build of a service (scripts/check-test-hooks.sh).
 test-hooks = []
 
 # The test binary of the service, built only with test-config. Its unit tests are cl-chain's.

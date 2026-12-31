@@ -374,13 +374,19 @@ pub(crate) mod tests {
         reader::{BlockRef, Stamped},
         server::StoreServer,
         stamp::StoreReader,
-        testkit::{block, deadline, stamp, Store},
+        testkit::{block, deadline, stamp, Log, Store},
     };
     use ethswarm_proto::common::ErrorCode;
     use ipc::testkit::{fixture, Mode, Server};
+    use libmdbx::WriteFlags;
     use std::sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Barrier, Mutex, PoisonError,
+    };
+    use store_schema::{
+        env::WriterEnv,
+        tables::STATE_PARTS,
+        txn::{self, Update},
     };
 
     /// A clock the test moves by hand.
@@ -592,11 +598,69 @@ pub(crate) mod tests {
         assert_eq!(head(&env).map(|r| r.value.root), Ok(root));
     }
 
-    /// The new cl-store starts before cl-chain, on a store env of schema 3. Each open is refused
-    /// (`NeedsUpgrade`), so every read is `Unavailable`. A read tries the open again when the
-    /// delay of the backoff is up, or at once after a hint, and nothing tries between the reads.
-    /// After the open of cl-chain upgraded the env, the next such read opens it and serves: after
-    /// the delay, or at once when cl-store subscribes to cl-chain (a hint). No restart of cl-store.
+    /// Makes the store env of `writer` one of schema 3, as cl-chain of that schema left it: no
+    /// table `state_parts`, and the version row says 3.
+    #[allow(unsafe_code)]
+    fn to_schema_3(writer: &WriterEnv) {
+        let txn = txn::begin(writer).unwrap();
+        let parts = txn.open_table(Some(STATE_PARTS)).unwrap();
+        // SAFETY: the table handle is not used after the drop, and no other handle is open.
+        unsafe { txn.raw_txn().drop_table(parts).unwrap() };
+        let meta = txn.open_table(Some(META)).unwrap();
+        let version = 3u64.to_be_bytes();
+        txn.put(&meta, SCHEMA_VERSION_KEY, version, WriteFlags::UPSERT)
+            .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+    }
+
+    /// Whether the store env has the table `state_parts`.
+    fn has_state_parts(txn: &store_schema::env::RoTxn<'_>) -> bool {
+        match txn.open_table(Some(STATE_PARTS)) {
+            Ok(_) => true,
+            Err(libmdbx::Error::NotFound) => false,
+            Err(err) => panic!("state_parts: {err}"),
+        }
+    }
+
+    /// The opens of `env` so far.
+    fn opens(env: &Recovering) -> usize {
+        usize::try_from(env.reopen_attempts()).unwrap()
+    }
+
+    /// The log has one line for each of the `attempts` opens so far. The last open was refused
+    /// as a store of schema 3: its line is a warning with the reason, the count of the opens and
+    /// the delay to the next open. Returns that delay, which is the one that `env` waits.
+    fn refused_as_schema_3(
+        log: &Log,
+        env: &Recovering,
+        clock: &Manual,
+        attempts: usize,
+    ) -> Duration {
+        let lines = log.lines();
+        assert_eq!(
+            (opens(env), lines.len()),
+            (attempts, attempts),
+            "{lines:#?}"
+        );
+        let retry_in = wait(env, clock);
+        let want = format!(
+            " WARN cl_store::recover: the env did not open read-only: reads answer UNAVAILABLE \
+             env=\"store env\" error=env schema version 3 needs a writer upgrade \
+             attempts={attempts} retry_in={retry_in:?}"
+        );
+        let last = &lines[attempts - 1];
+        assert!(last.ends_with(&want), "{last}\nwant: {want}");
+        retry_in
+    }
+
+    /// The new cl-store starts before cl-chain, on a store env of schema 3: the version row says
+    /// 3 and the table `state_parts` is not there. Each open is refused (`NeedsUpgrade`), so
+    /// every read is `Unavailable`. A read tries the open again when the delay of the backoff is
+    /// up, or at once after a hint, and nothing tries between the reads. Each refused open
+    /// writes one warning, with the delay that the loop then waits: from [`REOPEN_BASE`] to
+    /// [`REOPEN_CAP`]. After the open of cl-chain upgraded the env, the next such read opens it
+    /// and serves: after the delay, or at once when cl-store subscribes to cl-chain (a hint).
+    /// That open writes one line. No restart of cl-store.
     #[test]
     fn a_store_env_of_schema_3_opens_after_the_upgrade() {
         let _serial = crate::testkit::serial();
@@ -606,51 +670,62 @@ pub(crate) mod tests {
             {
                 let writer = store_schema::env::test_writer(dir.path()).unwrap();
                 crate::testkit::import(&writer, &[&ssz], stamp(1, (9, root), (9, root)));
-                let version: &[u8] = &3u64.to_be_bytes();
-                let row = [(SCHEMA_VERSION_KEY, version)];
-                store_schema::txn::seed_unstamped(&writer, META, &row).unwrap();
+                to_schema_3(&writer);
+                assert!(!has_state_parts(&writer.begin_ro_txn().unwrap()));
             }
             let refused = Reader::open_env(dir.path()).err();
-            let logged = "env schema version 3 needs a writer upgrade";
-            assert_eq!(refused.map(|err| err.to_string()).as_deref(), Some(logged));
+            let reason = "env schema version 3 needs a writer upgrade";
+            assert_eq!(refused.map(|err| err.to_string()).as_deref(), Some(reason));
 
+            let (log, _capture) = Log::capture();
             let clock = Manual::new();
             let env = Recovering::<Reader>::at(dir.path().into(), clock.clock());
             assert_eq!(head(&env), Err(ReadError::Unavailable));
-            assert_eq!(env.reopen_attempts(), 1);
             let mut delays = Vec::new();
-            for n in 1..=3 {
-                let delay = wait(&env, &clock);
+            for n in 1..=6 {
+                let delay = refused_as_schema_3(&log, &env, &clock, n);
                 clock.advance(delay.saturating_sub(Duration::from_nanos(1)));
                 assert_eq!(head(&env), Err(ReadError::Unavailable));
-                assert_eq!(env.reopen_attempts(), n, "attempt {n}: early");
+                assert_eq!((opens(&env), log.lines().len()), (n, n), "open {n}: early");
                 clock.advance(Duration::from_nanos(1));
                 assert_eq!(head(&env), Err(ReadError::Unavailable));
-                assert_eq!(env.reopen_attempts(), n + 1, "attempt {n}: due");
+                assert_eq!(opens(&env), n + 1, "open {n}: due");
                 delays.push(delay);
             }
-            assert!(delays[0] < delays[2], "the delay grows: {delays:?}");
+            check_delays(&delays, REOPEN_BASE, REOPEN_CAP);
+            let capped = refused_as_schema_3(&log, &env, &clock, 7);
             env.hint();
             assert_eq!(head(&env), Err(ReadError::Unavailable));
-            assert_eq!(env.reopen_attempts(), 5, "a hint tries at once");
+            // A hint tries at once.
+            let hinted = refused_as_schema_3(&log, &env, &clock, 8);
+            for delay in [capped, hinted] {
+                let at_the_cap = REOPEN_CAP / 2..=REOPEN_CAP;
+                assert!(at_the_cap.contains(&delay), "{delay:?}");
+            }
             assert!(!env.is_open());
 
             // cl-chain starts: its open upgrades the env in place.
             drop(store_schema::env::test_writer(dir.path()).unwrap());
             assert_eq!(head(&env), Err(ReadError::Unavailable));
-            assert_eq!(
-                env.reopen_attempts(),
-                5,
-                "no read is due, and no timer tries"
-            );
+            // No read is due, and no timer tries: no open, no line, and the same delay.
+            assert_eq!(refused_as_schema_3(&log, &env, &clock, 8), hinted);
             if subscribes {
                 env.hint();
             } else {
-                clock.advance(wait(&env, &clock));
+                clock.advance(hinted);
             }
             assert_eq!(head(&env).map(|read| read.value.root), Ok(root));
-            assert_eq!(env.reopen_attempts(), 6);
             assert!(env.is_open() && env.next_attempt().is_none());
+            let lines = log.lines();
+            assert_eq!((opens(&env), lines.len()), (9, 9), "{lines:#?}");
+            let opened =
+                " INFO cl_store::recover: the env is open (read-only) env=\"store env\" attempts=9";
+            assert!(lines[8].ends_with(opened), "{}", lines[8]);
+            let made = env.read(|reader| {
+                let txn = begin_reader_txn(reader.env()).unwrap();
+                Ok(has_state_parts(&txn))
+            });
+            assert_eq!(made, Ok(true), "the open of cl-chain made the table");
         }
     }
 

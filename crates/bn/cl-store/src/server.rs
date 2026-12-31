@@ -419,7 +419,7 @@ impl StoreServer {
     }
 
     /// Every `ethswarm.store.v1` service with no ACL in front, for the tests that serve cl-store
-    /// themselves. Only with the `test-hooks` feature, which only dev-dependencies enable.
+    /// themselves. Only with the `test-hooks` feature, which only dev-dependencies and `fuzz/` enable.
     #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn routes(self) -> Routes {

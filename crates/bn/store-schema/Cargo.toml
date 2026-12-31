@@ -14,8 +14,13 @@ workspace = true
 # Seam for tests only: `WriterEnv::raw_env`, the env itself, so a test can write a store no
 # writer path may (rows committed raw, with no stamp), plus `txn::seed_unstamped` and
 # `env::test_writer` for a reader crate's tests, and `WriterEnv::fail_write_txns` for the
-# tests of a write that fails. Only dev-dependencies (this crate's own,
-# below, cl-chain's and cl-store's) and fuzz/ enable it, so a normal build of a service leaves it off.
+# tests of a write that fails. Three things turn it on:
+# - a dev-dependency: this crate's own, below, and those of cl-chain, cl-chain-columns, cl-store
+#   and cl-p2p;
+# - the feature `test-hooks` of cl-store, which is off in a normal build: only dev-dependencies
+#   (of cl-store, cl-p2p and cl-api) and fuzz/ turn that one on;
+# - fuzz/, a workspace of its own that goes into no release.
+# A normal build of a service leaves it off: scripts/check-test-hooks.sh fails when one has it.
 test-hooks = []
 
 # Normal dependencies are libmdbx and thiserror only (consensus-types is also allowed):

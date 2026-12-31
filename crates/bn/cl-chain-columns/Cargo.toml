@@ -17,9 +17,10 @@ workspace = true
 # before, for a reader of an env not migrated yet; and `ColumnWriter::open_seeded` /
 # `seed_stamp`, a store's first stamp, since no column or custody write commits before one.
 # `testing::Seeded` is that stamped env for a crate that must not name the writer.
-# Only dev-dependencies enable it (this crate's own, cl-chain's, cl-store's and cl-p2p's),
-# so a normal build of a service leaves it off; `--all-features` (or a dependent's tests in the
-# same build) turns it on, so release artifacts come from per-service builds without it.
+# Only dev-dependencies (this crate's own, and those of cl-chain, cl-store, cl-p2p, bn-e2e and
+# devnet-probe) and fuzz/ enable it, so a normal build of a service leaves it off
+# (scripts/check-test-hooks.sh); `--all-features` (or a dependent's tests in the
+# same build) turns it on, so release artifacts come from builds of the services without it.
 test-hooks = []
 
 [dependencies]
