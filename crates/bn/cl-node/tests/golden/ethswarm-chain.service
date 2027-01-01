@@ -30,9 +30,9 @@ RuntimeDirectory=ethswarm/cl-chain
 RuntimeDirectoryMode=0750
 StateDirectory=ethswarm-chain
 StateDirectoryMode=0710
-MemoryHigh=2G
-MemoryMax=3G
+MemoryMax=4G
 MemorySwapMax=0
+Environment=MALLOC_ARENA_MAX=2
 RestrictAddressFamilies=AF_UNIX AF_INET
 # IP only for /metrics on 127.0.0.1 (crates/bn/cl-node/README.md).
 IPAddressAllow=localhost

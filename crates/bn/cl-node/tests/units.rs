@@ -22,7 +22,7 @@ const SERVICES: [&str; 8] = [
 /// ARCH §9 MemoryMax, MiB. The one of cl-p2p is from the table in its `rpc/by_root.rs`,
 /// and the one of cl-sync from the decision on #1778.
 const MEMORY_MAX_MIB: [(&str, u64); 8] = [
-    ("chain", 3072),
+    ("chain", 4096),
     ("verify", 512),
     ("engine", 256),
     ("store", 512),
@@ -292,7 +292,8 @@ fn memory_findings(units: &Units, supernode: bool) -> Vec<String> {
         let high = values(text, "Service", "MemoryHigh");
         let swap = values(text, "Service", "MemorySwapMax");
         let (want_high, want_swap): (&[&str], &[&str]) = match svc {
-            "chain" => (&["2G"], &["0"]),
+            // No soft limit: without swap it can only slow the core (#2114).
+            "chain" => (&[], &["0"]),
             "p2p" if supernode => (&["1280M"], &[]),
             _ => (&[], &[]),
         };
@@ -303,7 +304,7 @@ fn memory_findings(units: &Units, supernode: bool) -> Vec<String> {
             out.push(format!("{svc}: MemorySwapMax={swap:?}, want {want_swap:?}"));
         }
     }
-    let want_total = if supernode { 8192 - 1152 + 1536 } else { 8192 };
+    let want_total = if supernode { 9216 - 1152 + 1536 } else { 9216 };
     if out.is_empty() && total != want_total {
         out.push(format!(
             "MemoryMax adds up to {total} MiB, want {want_total}"
@@ -328,9 +329,22 @@ const CREDENTIAL_KEYS: [&str; 9] = [
     "BindReadOnlyPaths",
 ];
 
+/// The one environment line of the units, by its unit and its full value: the arenas of glibc in
+/// cl-chain (#2114). It is no credential.
+const ENVIRONMENT: (&str, &str) = ("chain", "MALLOC_ARENA_MAX=2");
+
 fn credential_findings(units: &Units) -> Vec<String> {
     let mut out = Vec::new();
     for (name, text) in units {
+        let want_env: &[&str] = if *name == unit_name(ENVIRONMENT.0) {
+            &[ENVIRONMENT.1]
+        } else {
+            &[]
+        };
+        let env = values(text, "Service", "Environment");
+        if env != want_env {
+            out.push(format!("{name}: Environment={env:?}, want {want_env:?}"));
+        }
         let want: Vec<&str> = CREDENTIALS
             .iter()
             .filter(|(svc, _)| unit_name(svc) == *name)
@@ -341,7 +355,9 @@ fn credential_findings(units: &Units) -> Vec<String> {
             out.push(format!("{name}: LoadCredential={got:?}, want {want:?}"));
         }
         for (section, key, value) in entries(text) {
-            if CREDENTIAL_KEYS.contains(&key.as_str()) {
+            let is_the_one =
+                section == "Service" && key == "Environment" && want_env == [value.as_str()];
+            if CREDENTIAL_KEYS.contains(&key.as_str()) && !is_the_one {
                 out.push(format!("{name}: [{section}] {key}={value} is not allowed"));
             }
             if key != "LoadCredential" {
@@ -753,7 +769,7 @@ fn units_golden() {
 #[test]
 fn memory_max_matches_arch_section_9() {
     let sum: u64 = MEMORY_MAX_MIB.iter().map(|(_, m)| m).sum();
-    assert_eq!(sum, 8192, "the oracle table itself");
+    assert_eq!(sum, 9216, "the oracle table itself");
     let units = default_units();
     assert_clean(memory_findings(&units, false));
     assert_clean(memory_findings(&supernode_units(), true));
@@ -769,8 +785,7 @@ fn memory_max_matches_arch_section_9() {
     let hard = one(service_unit(&units, "p2p"), "Service", "MemoryMax").unwrap();
     assert!(mib(&soft) > mib(&hard), "{soft} and {hard}");
     for (svc, line) in [
-        ("chain", "MemoryMax=3G"),
-        ("chain", "MemoryHigh=2G"),
+        ("chain", "MemoryMax=4G"),
         ("chain", "MemorySwapMax=0"),
         ("sync", "MemoryMax=1536M"),
         ("api", "MemoryMax=1G"),
@@ -782,7 +797,8 @@ fn memory_max_matches_arch_section_9() {
         );
     }
     for (svc, extra) in [
-        ("chain", "MemoryMax=4G"),
+        ("chain", "MemoryMax=5G"),
+        ("chain", "MemoryHigh=3G"),
         ("store", "MemoryHigh=256M"),
         ("p2p", "MemorySwapMax=0"),
     ] {
@@ -816,6 +832,11 @@ fn credentials_only_where_allowed() {
         ("verify", "SetCredential=jwt:00"),
         ("chain", "ImportCredential=nodekey"),
         ("api", "Environment=JWT_SECRET=00"),
+        ("api", "Environment=MALLOC_ARENA_MAX=2"),
+        ("chain", "Environment=MALLOC_ARENA_MAX=2"),
+        ("chain", "Environment=MALLOC_ARENA_MAX=8"),
+        ("chain", "Environment=MALLOC_ARENA_MAX=2 JWT_SECRET=00"),
+        ("chain", "PassEnvironment=MALLOC_ARENA_MAX"),
         ("sync", "EnvironmentFile=/etc/ethswarm/sync.env"),
         (
             "engine",
@@ -825,6 +846,10 @@ fn credentials_only_where_allowed() {
         let mutated = mutate(&units, svc, |t| with(t, "Service", extra));
         assert_caught(extra, credential_findings(&mutated));
     }
+    // cl-chain keeps its line of the arenas.
+    let line = format!("Environment={}", ENVIRONMENT.1);
+    let mutated = mutate(&units, ENVIRONMENT.0, |t| without(t, &line));
+    assert_caught(&line, credential_findings(&mutated));
     // A secret on the command line.
     let mutated = mutate(&units, "engine", |t| {
         t.replace(

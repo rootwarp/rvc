@@ -15,7 +15,7 @@ SCENARIOS = ("withholding", "late_reveal", "substitution", "equivocation", "ptc_
 HEAD, OTHER = "0x" + "11" * 32, "0x" + "22" * 32
 SHA = "25c1f78f7d482cc5e0560f2339c6ac5c7aad3ed7"
 DIGEST = "sha256:0352e947054d3195e43e8cb46b8704e16395779ba79c25d2369accb54b0bf87a"
-MEMORY_MAX = 3 * (1 << 30)
+MEMORY_MAX = 4 * (1 << 30)
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-I", str(EVAL), *args], capture_output=True, text=True)
 def _row(name: str, **over: object) -> dict:

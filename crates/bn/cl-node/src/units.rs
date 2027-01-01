@@ -215,8 +215,12 @@ impl Service {
         }
     }
 
-    /// ARCH §9: `(MemoryHigh, MemoryMax, MemorySwapMax=0)`. Only cl-chain gets a soft limit
-    /// and no swap; the supernode profile (off by default) raises cl-p2p for its columns, and
+    /// ARCH §9: `(MemoryHigh, MemoryMax, MemorySwapMax=0)`. cl-chain has no swap and no soft limit: its
+    /// memory is heap, which the kernel cannot take back without swap, so at a `MemoryHigh` the kernel
+    /// only slows the core, and the node stands still (#2114). At `MemoryMax` the kernel stops cl-chain
+    /// and systemd starts it again. Its 4G are 2,560 MiB for the heap of the states, which was 2,174 MiB
+    /// on Hoodi after a catch-up, and 1,536 MiB for the caps of its queues (`cl-chain`, `node.rs`). The supernode profile (off by
+    /// default) raises cl-p2p for its columns, and
     /// its soft limit stays above the `MemoryMax` of the default profile. cl-sync has 1536M, not the 1G of
     /// ARCH, for the state of the anchor fetch. None for the validator
     /// client: ARCH sets no limit, and the OOM killer's SIGKILL would lose a doppelganger
@@ -224,7 +228,7 @@ impl Service {
     const fn memory(self, supernode: bool) -> Option<(Option<&'static str>, &'static str, bool)> {
         Some(match self {
             RvcSigner | Rvc => return None,
-            Chain => (Some("2G"), "3G", true),
+            Chain => (None, "4G", true),
             P2p if supernode => (Some("1280M"), "1536M", false),
             P2p => (None, "1152M", false),
             Verify | Store => (None, "512M", false),
@@ -882,6 +886,11 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
         if no_swap {
             t.push_str("MemorySwapMax=0\n");
         }
+    }
+    if matches!(svc, Chain) {
+        // The only environment line of the units. glibc gives each thread an arena of its own, and each
+        // arena keeps the memory that it freed. The limits of cl-chain are from runs with two (#2114).
+        t.push_str("Environment=MALLOC_ARENA_MAX=2\n");
     }
     let _ = writeln!(t, "RestrictAddressFamilies={}", svc.address_families());
     if svc.loopback_only() {

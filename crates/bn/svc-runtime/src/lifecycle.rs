@@ -433,11 +433,11 @@ mod tests {
             let tmp = ipc::uds::socket_tempdir(".tmp");
             let root = std::fs::canonicalize(tmp.path()).unwrap();
             let files = tempfile::tempdir().unwrap();
-            std::fs::write(files.path().join("memory.current"), "1932735285\n").unwrap();
+            std::fs::write(files.path().join("memory.current"), "3221225474\n").unwrap();
             std::fs::write(files.path().join("memory.events"), events).unwrap();
             std::fs::write(
                 files.path().join("memory.stat"),
-                "anon 1932735283\nfile 2\n",
+                "anon 3221225472\nfile 2\n",
             )
             .unwrap();
             let text = format!(

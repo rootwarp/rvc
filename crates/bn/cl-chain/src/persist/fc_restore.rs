@@ -47,7 +47,9 @@
 //! **The memory.** A state of a large network is hundreds of megabytes, and the caller has one already: the
 //! state of the restart base. Each state from the disk is decoded onto that one, so the restore holds one
 //! whole state and what the others change. A rebuild after the start does the same with a state that the
-//! core holds. The file of the restart base is read only for a state that nobody holds.
+//! core holds. The file of the restart base is read only for a state that nobody holds. The restore keeps
+//! each state that it installs or rebuilds, so a later walk starts from it. The core drops the ones that
+//! it does not keep in its work when the restore ends (`core/actor.rs`, "States in memory").
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
@@ -2782,8 +2784,9 @@ mod tests {
         for slot in 1..=40 {
             let state = store.block_state(root_at(store, slot));
             // A stall prune keeps the newest 3 snapshots, at slots 24, 32 and 40.
-            // The restore does not rebuild the other blocks of those epochs.
-            assert_eq!(state.is_some(), slot >= 24 && slot % 8 == 0, "slot {slot}");
+            // The restore does not rebuild the other blocks of those epochs. The core keeps the
+            // checkpoint blocks of the current epoch and of the one before.
+            assert_eq!(state.is_some(), slot >= 32 && slot % 8 == 0, "slot {slot}");
         }
     }
 
@@ -3229,7 +3232,9 @@ mod tests {
         );
         let store = restored.fork_choice_store();
         assert_eq!(head(store).root, head(&chain.live).root, "the head changed");
-        assert_own_state(store, root_at(store, 17));
+        // The store of the restore, before the core drops the states that it does not keep.
+        let store = restore_on(&chain, Some(&held(&chain).0)).store.unwrap();
+        assert_own_state(&store, root_at(&store, 17));
     }
 
     /// An attestation of slot 7, and the live gossip answer of that attestation.

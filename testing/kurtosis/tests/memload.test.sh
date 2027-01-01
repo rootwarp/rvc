@@ -42,7 +42,7 @@ if grep -Fq 'cl-node launch' <<<"$text"; then
 else
   ok "the script starts the node with systemd units, so each service has its own cgroup"
 fi
-if grep -Eq 'MemoryMax=4G|MemoryMax=2G' <<<"$text"; then
+if grep -Eq 'MemoryMax=(5|6|8)G|MemoryMax=2G' <<<"$text"; then
   bad "the script does not raise a MemoryMax cap"
 else
   ok "the script does not raise a MemoryMax cap"

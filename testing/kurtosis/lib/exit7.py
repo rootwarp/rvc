@@ -6,7 +6,7 @@ import json, os, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 SCENARIOS = ("withholding", "late_reveal", "substitution", "equivocation", "ptc_timing", "boost_manipulation")
 SLOT_MS, PTC_DUE_MS, BOOST_CUTOFF_MS, WATCH_TAIL_S = 6_000, 4_500, 1_500, 4
-MEMORY_MAX_BYTES, PTC_SIZE, REVEAL_DEADLINE_MS = 3 * (1 << 30), 16, 4_500
+MEMORY_MAX_BYTES, PTC_SIZE, REVEAL_DEADLINE_MS = 4 * (1 << 30), 16, 4_500
 STOLEN, HELPER_DEFAULT = "0x" + "5b" * 32, "exit7-equivocate"
 PLAN = [
     {"name": "withholding", "driver": "buildoor-action-plan", "reveal": {"mode": "disabled"}, "needed": ""},

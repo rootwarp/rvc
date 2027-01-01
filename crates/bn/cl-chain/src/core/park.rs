@@ -44,7 +44,7 @@
 //!
 //! [`MAX_ENVELOPE_DECODED_PER_BYTE`]: crate::gossip::MAX_ENVELOPE_DECODED_PER_BYTE
 
-use crate::da::fetch::CHAIN_MEMORY_HIGH;
+use crate::da::fetch::CHAIN_QUEUE_MEMORY;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Hash32, Root, Slot, ValidatorIndex};
@@ -82,7 +82,7 @@ pub const MAX_PARKED_BYTES_PER_PROPOSER: usize = MAX_PAYLOAD_SIZE;
 /// the finalized slot sooner.
 pub const MAX_PARKED_AGE_SLOTS: u64 = 32;
 
-const _: () = assert!(MAX_PARKED_BYTES <= CHAIN_MEMORY_HIGH / 50);
+const _: () = assert!(MAX_PARKED_BYTES <= CHAIN_QUEUE_MEMORY / 50);
 
 /// What [`EnvelopePark::insert`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -73,8 +73,11 @@
 //!
 //! # Memory
 //!
-//! The unit of cl-chain has `MemoryHigh` 2 GiB. These caps can all be in use at once, and their sum leaves
-//! 512 MiB or more for the states and fork choice:
+//! The unit of cl-chain has `MemoryMax` 4 GiB and no `MemoryHigh`: the heap cannot go to swap, so a soft
+//! limit only slowed the core until the node stood still (#2114). These caps can all be in use at once,
+//! and their sum leaves 2,560 MiB or more for the states, fork choice and what the allocator keeps
+//! ([`crate::da::fetch::CHAIN_STATE_MEMORY`]). On Hoodi, with 1.74 million validators, that part was
+//! 1,714 MiB at the head and 2,174 MiB after a catch-up:
 //!
 //! | What | Parts | MiB |
 //! |---|---|---|
@@ -782,7 +785,7 @@ mod tests {
     #[test]
     fn the_caps_leave_memory_for_the_states() {
         use crate::core::{MAX_GOSSIP_DECODED_BYTES, MAX_HELD_ANCHOR_BYTES, MAX_PARKED_BYTES};
-        use crate::da::fetch::{fetcher_memory, FetchLimits, CHAIN_MEMORY_HIGH};
+        use crate::da::fetch::{fetcher_memory, FetchLimits, CHAIN_QUEUE_MEMORY};
         use crate::fetch::envelopes::{MAX_REQUESTS, MAX_WAITING_BYTES};
         use crate::fetch::MAX_PENDING_BYTES;
         use crate::gossip::server::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
@@ -834,7 +837,7 @@ mod tests {
         ];
         let mib = all.map(|bytes| bytes.div_ceil(MIB));
         assert_eq!(mib, [194, 290, 292, 72, 264, 216, 168, 40, 1]);
-        assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
+        assert!(all.iter().sum::<usize>() <= CHAIN_QUEUE_MEMORY);
     }
 
     /// The process stops when its core does, and a panic of the core is an error that a restart can

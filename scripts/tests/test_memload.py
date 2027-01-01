@@ -29,14 +29,14 @@ SERVICES = ("verify", "engine", "chain", "store", "discv5", "p2p", "sync", "api"
 CAPS = {
     "verify": 512 * MIB,
     "engine": 256 * MIB,
-    "chain": 3 * GIB,
+    "chain": 4 * GIB,
     "store": 512 * MIB,
     "discv5": 128 * MIB,
     "p2p": 1152 * MIB,
     "sync": 1536 * MIB,
     "api": 1 * GIB,
 }
-CHAIN_HIGH = 2 * GIB
+CHAIN_LEVEL = 2 * GIB
 SHA = "25c1f78f7d482cc5e0560f2339c6ac5c7aad3ed7"
 
 
@@ -169,7 +169,7 @@ def test_the_caps_match_the_golden_units() -> None:
             raise AssertionError(f"{name}: MemoryMax={raw} is not <n>G or <n>M")
         assert got == cap, f"{name}: golden MemoryMax is {raw}, the harness copy is {cap}"
     chain = (GOLDEN / "ethswarm-chain.service").read_text(encoding="utf-8")
-    assert "MemoryHigh=2G" in chain, "cl-chain MemoryHigh stays 2G"
+    assert "MemoryHigh" not in chain, "cl-chain has no MemoryHigh"
 
 
 def test_a_passing_run_writes_the_report(tmp_path: Path) -> None:
@@ -200,10 +200,10 @@ def test_rss_over_the_cap_fails(tmp_path: Path) -> None:
     _fail_eval(tmp_path, samples, needle="store")
 
 
-def test_cl_chain_at_memory_high_fails(tmp_path: Path) -> None:
+def test_cl_chain_at_the_devnet_level_fails(tmp_path: Path) -> None:
     samples = _passing_samples()
-    samples[1]["services"]["chain"]["memory_current"] = CHAIN_HIGH
-    _fail_eval(tmp_path, samples, needle="memoryhigh")
+    samples[1]["services"]["chain"]["memory_current"] = CHAIN_LEVEL
+    _fail_eval(tmp_path, samples, needle="devnet level")
 
 
 def test_an_oom_kill_fails(tmp_path: Path) -> None:

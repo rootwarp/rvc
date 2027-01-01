@@ -320,8 +320,8 @@ runs the [6.26] API/SSE flood against `127.0.0.1:5052`.
 Every 5 s the sampler reads RSS, cgroup `memory.current`, `memory.peak` and
 `memory.events` of every service, and the unit `NRestarts`. The evaluator
 fails the run if a service exceeds its cap, if any service has `oom_kill`, if
-cl-chain `memory.current` is not below `MemoryHigh` 2G, if the cl-chain
-`high` counter increases, if a `max` or `oom` counter increases, if a PID
+cl-chain `memory.current` is not below 2 GiB (the devnet has few validators, and
+the unit has no `MemoryHigh`), if the cl-chain `high` counter increases, if a `max` or `oom` counter increases, if a PID
 changes, or if `NRestarts` is not 0. Column backfill is complete when
 `column-backfill.json` has `earliest_available_slot` at or below its
 checkpoint. The report lists the per-service max, the timeline and the
@@ -380,7 +380,7 @@ bash testing/kurtosis/tests/exit1e.test.sh
 runs withholding, late reveal, substitution, equivocation, PTC timing and
 boost manipulation. Within 1 slot, our head and `payload_status` equal the
 honest reference CL. The report has one line per scenario, the image digests
-and the build SHA. The run fails on a panic or RSS at or over MemoryMax 3G.
+and the build SHA. The run fails on a panic or RSS at or over MemoryMax 4G.
 
 Buildoor drives withholding, late reveal and substitution. Substitution sets
 the bid `block_hash` to a hash that is not the parent hash. A failed

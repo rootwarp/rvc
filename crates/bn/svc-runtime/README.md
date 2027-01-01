@@ -46,7 +46,7 @@ that order, with one `# EOF`.
 | `ethswarm_memory_anon_bytes` | `anon` of `memory.stat`: the heap and the stacks |
 | `ethswarm_memory_file_bytes` | `file` of `memory.stat`: the page cache |
 | `ethswarm_memory_events_total{event}` | `high`, `max`, `oom`, `oom_kill` |
-| `ethswarm_memory_alert{level}` | 1 while `anon` is at or above `warn` (1.5 GiB) or `page` (1.8 GiB), only for cl-chain |
+| `ethswarm_memory_alert{level}` | 1 while `anon` is at or above `warn` (2.5 GiB) or `page` (3 GiB), only for cl-chain |
 | `ethswarm_memory_alert_off` | 1 if the levels of cl-chain are off, else 0. Only for cl-chain |
 
 A change of the alert level gives one log line. Without cgroup v2 (macOS, a v1 host) the watcher
@@ -57,7 +57,10 @@ and the other metrics keep their last values. None of this stops the service.
 The levels use `anon`, not `memory.current`: the kernel can reclaim the page cache of MDBX, so a
 large one is no alert. In a 1-hour supernode soak (#1543 at `b1865bea`, 120 samples, #1916) `anon` of
 cl-chain stayed flat (93.9 to 102.1 MiB) while `file` grew to 647.4 MiB, over 83% of `memory.current`.
-`ethswarm_memory_events_total{event="high"}` shows the pressure of the whole cgroup at `MemoryHigh`.
+`ethswarm_memory_events_total{event="high"}` shows the pressure of the whole cgroup at a `MemoryHigh`.
+cl-chain has none (#2114): its heap cannot go to swap, so that limit only slowed the core until the
+node stood still. On Hoodi, with 1.74 million validators, `anon` of cl-chain was 1,714 MiB at the head
+and 2,174 MiB after a catch-up. `warn` is above that, and `page` is 1 GiB below `MemoryMax=4G`.
 While `memory.stat` cannot be read or has no `anon`, the alerts keep their last values too, and
 `ethswarm_memory_watch_up` is 0. Alert on that metric as well.
 

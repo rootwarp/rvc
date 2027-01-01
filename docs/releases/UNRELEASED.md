@@ -3,6 +3,17 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## cl-chain: new memory limits in the unit. Write the units again
+
+On Hoodi (1.74 million validators) cl-chain had 1,714 MiB of heap at the head and 2,174 MiB after a catch-up. `ethswarm-chain.service` had `MemoryHigh=2G` and no swap. The kernel cannot take heap back without swap, so at that limit it only slowed cl-chain, and the node stood still.
+
+- `ethswarm-chain.service` has no `MemoryHigh`. `MemoryMax` is `4G` (it was `3G`), and `MemorySwapMax=0` stays. At `MemoryMax` the kernel stops cl-chain, and systemd starts it again. The `MemoryMax` of all units is 9,216 MiB (9,600 MiB with `--supernode`).
+- The unit sets `Environment=MALLOC_ARENA_MAX=2`. cl-chain has 48 worker threads, and with one arena of glibc for each, each arena keeps the memory that it freed. The measurements are with two arenas.
+- `ethswarm_memory_alert` of cl-chain is 1 from 2.5 GiB of `anon` (`warn`, it was 1.5 GiB) and from 3 GiB (`page`, it was 1.8 GiB).
+- After a restart, cl-chain drops the states that its usual work does not keep. Before, they stayed until the first import.
+
+Write the units again with `cl-node units`, install them, and run `systemctl daemon-reload` before the restart of cl-chain. A unit from an earlier build keeps the old limits. If an alert rule of yours has the old levels as numbers, change it (#2114).
+
 ## cl-chain and cl-p2p: the node subscribes the subnets of each column that it samples
 
 A node samples `max(SAMPLES_PER_SLOT, custody groups)` custody groups, thus 8 columns with the default `custody_groups = 4`, and the payload of a block with blobs has its verdict when each of them is stored. cl-p2p subscribed the subnets of the 4 custody columns only. Gossip did not bring the other 4, and cl-chain asked a peer for them when the payload attestation was due, 9 s into the slot. The payload of a block with blobs then had its verdict about 8 s after the block.

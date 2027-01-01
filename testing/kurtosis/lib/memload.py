@@ -18,14 +18,15 @@ SERVICES = ("verify", "engine", "chain", "store", "discv5", "p2p", "sync", "api"
 CAPS = {
     "verify": 512 * MIB,
     "engine": 256 * MIB,
-    "chain": 3 * GIB,
+    "chain": 4 * GIB,
     "store": 512 * MIB,
     "discv5": 128 * MIB,
     "p2p": 1152 * MIB,
     "sync": 1536 * MIB,
     "api": 1 * GIB,
 }
-CHAIN_HIGH = 2 * GIB
+# The most of cl-chain on the devnet, which has few validators. The unit has no MemoryHigh.
+CHAIN_LEVEL = 2 * GIB
 INTERVAL = 5.0
 INTERVAL_SLACK = 2.5
 EVENT_KEYS = ("high", "max", "oom", "oom_kill")
@@ -243,9 +244,9 @@ def evaluate(run: Path, report: Path) -> None:
                 findings.append(f"{name} RSS {rss} exceeds the cap {cap}")
             if now_events["oom_kill"] > 0:
                 findings.append(f"{name} has oom_kill {now_events['oom_kill']}")
-            if name == "chain" and current >= CHAIN_HIGH:
+            if name == "chain" and current >= CHAIN_LEVEL:
                 findings.append(
-                    f"cl-chain memory.current {current} is not below MemoryHigh 2G"
+                    f"cl-chain memory.current {current} is not below the devnet level 2G"
                 )
         prev_events = {}
         prev_pids = {}

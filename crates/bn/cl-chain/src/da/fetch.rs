@@ -141,8 +141,8 @@
 //!
 //! # Memory
 //!
-//! cl-chain's cgroup is `MemoryHigh` 2 GiB and `MemoryMax` 3 GiB ([`CHAIN_MEMORY_HIGH`],
-//! [`CHAIN_MEMORY_MAX`]). The fetcher's share of that, [`fetcher_memory`], is three caps:
+//! cl-chain's cgroup is `MemoryMax` 4 GiB ([`CHAIN_MEMORY_MAX`]), and the queues have
+//! [`CHAIN_QUEUE_MEMORY`] of it. The fetcher's share of that, [`fetcher_memory`], is three caps:
 //!
 //! | What | Bound |
 //! |---|---|
@@ -300,11 +300,16 @@ const CONFIRM_TIME: Duration = Duration::from_secs(1);
 /// Checks that go on after the end of their job \[est\]. One more aborts the oldest.
 const MAX_LATE_CHECKS: usize = 4;
 
-/// `MemoryHigh` of the cl-chain cgroup (`cl-node` units): 2 GiB.
-pub const CHAIN_MEMORY_HIGH: usize = 2 << 30;
+/// The part of [`CHAIN_MEMORY_MAX`] for the states, fork choice and what the allocator keeps: 2,560 MiB,
+/// the `warn` level of the memory alert. On Hoodi, with 1.74 million validators, cl-chain had 1,714 MiB
+/// at the head and 2,174 MiB after a catch-up (#2114).
+pub const CHAIN_STATE_MEMORY: usize = 2560 << 20;
 
-/// `MemoryMax` of the cl-chain cgroup: 3 GiB.
-pub const CHAIN_MEMORY_MAX: usize = 3 << 30;
+/// The part of [`CHAIN_MEMORY_MAX`] for the caps of the queues: 1,536 MiB.
+pub const CHAIN_QUEUE_MEMORY: usize = CHAIN_MEMORY_MAX - CHAIN_STATE_MEMORY;
+
+/// `MemoryMax` of the cl-chain cgroup (`cl-node` units): 4 GiB. The unit has no `MemoryHigh`.
+pub const CHAIN_MEMORY_MAX: usize = 4 << 30;
 
 /// The most bytes of one by-root answer the fetcher holds. cl-p2p's `MAX_COLUMN_REQUEST_BYTES`
 /// is the same 16 MiB: a request reserves no more, and [`ColumnSource::by_root`] cuts a longer answer.
@@ -2551,7 +2556,7 @@ mod tests {
         );
         let preset =
             compute_max_data_column_sidecar_size::<Minimal>(&NetworkCaps::PRESET_BOUND) as usize;
-        assert!(super::QUEUE.saturating_mul(preset) > CHAIN_MEMORY_HIGH);
+        assert!(super::QUEUE.saturating_mul(preset) > CHAIN_QUEUE_MEMORY);
 
         let mem = fetcher_memory(&FetchLimits::default(), 21);
         assert_eq!(
@@ -2563,8 +2568,7 @@ mod tests {
             mem.total,
             mem.by_root_answers + mem.retained_columns + mem.blocks
         );
-        assert!(mem.total < CHAIN_MEMORY_HIGH);
-        assert!(mem.total < CHAIN_MEMORY_MAX);
+        assert!(mem.total < CHAIN_QUEUE_MEMORY);
         assert_eq!(sampling_columns(U256::MAX, 4).unwrap().len(), 8);
     }
 

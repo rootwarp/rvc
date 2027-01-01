@@ -18,7 +18,7 @@ ARGS=$here/adversarial-epbs.yaml
 out="$root/target/kurtosis/exit7"
 evalpy="$here/lib/exit7.py"
 PTC_COVER_MS=5000
-MEMORY_MAX_BYTES=$((3 * 1024 * 1024 * 1024))
+MEMORY_MAX_BYTES=$((4 * 1024 * 1024 * 1024))
 usage() {
   printf '%s\n' 'usage: testing/kurtosis/exit7.sh [--eval-only DIR|--help]' \
     'Runs exit 7: withholding, late reveal, substitution, equivocation, PTC timing and boost manipulation. Within 1 slot our head and payload_status equal the honest reference CL.'

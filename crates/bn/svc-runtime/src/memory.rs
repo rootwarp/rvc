@@ -81,13 +81,14 @@ pub struct Levels {
 }
 
 impl Levels {
-    /// The levels of `service`. Only cl-chain has them: 1.5 GiB and 1.8 GiB, below its
-    /// `MemoryHigh=2G`.
+    /// The levels of `service`. Only cl-chain has them: 2.5 GiB and 3 GiB, below its `MemoryMax=4G`.
+    /// On Hoodi, with 1.74 million validators, `anon` was 1,714 MiB at the head and 2,174 MiB after a
+    /// catch-up (#2114), so `warn` is above the usual work.
     #[must_use]
     pub fn of(service: &str) -> Option<Self> {
         (service == "cl-chain").then_some(Self {
-            warn: 3 * GIB / 2,
-            page: 9 * GIB / 5,
+            warn: 5 * GIB / 2,
+            page: 3 * GIB,
         })
     }
 
@@ -518,8 +519,8 @@ mod tests {
     use std::time::Instant;
     use tracing_subscriber::filter::LevelFilter;
 
-    const WARN: u64 = 1_610_612_736;
-    const PAGE: u64 = 1_932_735_283;
+    const WARN: u64 = 2_684_354_560;
+    const PAGE: u64 = 3_221_225_472;
 
     /// The log lines of this thread.
     #[derive(Clone, Default)]
@@ -804,8 +805,8 @@ mod tests {
                 &registry,
                 &[
                     "ethswarm_memory_watch_up 1",
-                    "ethswarm_memory_current_bytes 1932743475",
-                    "ethswarm_memory_anon_bytes 1932735283",
+                    "ethswarm_memory_current_bytes 3221233664",
+                    "ethswarm_memory_anon_bytes 3221225472",
                     "ethswarm_memory_file_bytes 8192",
                     "ethswarm_memory_events_total{event=\"high\"} 1",
                     "ethswarm_memory_events_total{event=\"max\"} 2",
@@ -1080,7 +1081,7 @@ mod tests {
         assert_shows(
             &registry,
             &[
-                "ethswarm_memory_anon_bytes 1932735283",
+                "ethswarm_memory_anon_bytes 3221225472",
                 "ethswarm_memory_alert_off 1",
             ],
         );

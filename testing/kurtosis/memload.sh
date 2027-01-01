@@ -39,7 +39,7 @@ Runs the ARCH §9 memory load test: the [6.26] API/SSE flood and a full sync
 from the checkpoint to the head, with block and column backfill. Samples RSS
 and cgroup memory.current of every service every 5 s, and keeps the
 memory.events counters, memory.peak and NRestarts. Fails if a service exceeds
-its MemoryMax, if any service has oom_kill, if cl-chain reaches MemoryHigh 2G,
+its MemoryMax, if any service has oom_kill, if cl-chain reaches 2 GiB (it has no MemoryHigh),
 if a memory.events counter increases, if a PID changes, or if NRestarts is
 not 0.
 EOF
@@ -510,7 +510,7 @@ units = Path(sys.argv[1])
 want = {
     "verify": "MemoryMax=512M",
     "engine": "MemoryMax=256M",
-    "chain": "MemoryMax=3G",
+    "chain": "MemoryMax=4G",
     "store": "MemoryMax=512M",
     "discv5": "MemoryMax=128M",
     "p2p": "MemoryMax=1152M",
@@ -522,8 +522,8 @@ for name, line in want.items():
     if line not in text.splitlines():
         raise SystemExit(f"ethswarm-{name}.service does not keep {line}")
 chain = (units / "ethswarm-chain.service").read_text(encoding="utf-8")
-if "MemoryHigh=2G" not in chain.splitlines():
-    raise SystemExit("ethswarm-chain.service does not keep MemoryHigh=2G")
+if any(line.startswith("MemoryHigh=") for line in chain.splitlines()):
+    raise SystemExit("ethswarm-chain.service has a MemoryHigh")
 PY
 install -m 0644 "$units"/* /etc/systemd/system/
 systemctl daemon-reload

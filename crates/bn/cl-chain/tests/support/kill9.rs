@@ -19,7 +19,7 @@ use cl_chain::import::install::{Installer, Parts};
 use cl_chain::node::STORE_DIR;
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::{BaseFiles, BaseKind, Checkpoint, FileSet, Step};
-use cl_chain::verify::client::BlsOutcome;
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
 use consensus_types::common::AttestationData;
@@ -30,6 +30,7 @@ use consensus_types::gloas::{
 use consensus_types::primitives::Root;
 use consensus_types::{EthSpec, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
+use ethswarm_proto::verify::BlsSet;
 use fork_choice::{is_payload_verified, DataAvailability};
 use ipc::testkit::fixture::v1_link;
 use network_config::{ChainConfig, Genesis};
@@ -128,7 +129,23 @@ impl<E: Preset> Chain<E> {
         slots: impl IntoIterator<Item = u64>,
         voted_to: u64,
     ) -> Self {
+        Self::on_voting(config, anchor, state, template, slots, voted_to, 1)
+    }
+
+    /// [`Self::on`] with the votes of one committee in `every`. With 2, less than two thirds vote, so no
+    /// epoch is justified.
+    pub fn on_voting(
+        config: ChainConfig,
+        anchor: SignedBeaconBlock<E>,
+        state: BeaconState<E>,
+        template: &SignedBeaconBlock<E>,
+        slots: impl IntoIterator<Item = u64>,
+        voted_to: u64,
+        every: u64,
+    ) -> Self {
         let mut blocks = Vec::new();
+        // The committees of one epoch are the same in each of its slots.
+        let mut shuffled: Option<(u64, CommitteeCache)> = None;
         let (mut parent, mut pre) = (anchor.clone(), state.clone());
         for (n, slot) in (1..).zip(slots) {
             let parent_hash = if n == 1 {
@@ -139,7 +156,12 @@ impl<E: Preset> Chain<E> {
             let block = template.clone();
             let mut block = child_of(&config, block, &parent, &pre, slot, n, parent_hash);
             if slot <= voted_to {
-                let votes = votes(&advanced(&pre, slot, &config));
+                let state = advanced(&pre, slot, &config);
+                let epoch = E::epoch_at_slot(slot - 1);
+                if shuffled.as_ref().is_none_or(|(of, _)| *of != epoch) {
+                    shuffled = Some((epoch, CommitteeCache::new(&state, epoch).unwrap()));
+                }
+                let votes = votes(&state, &shuffled.as_ref().unwrap().1, every);
                 block.message.body.attestations.push(votes).unwrap();
             }
             let (block, post) = sealed(&pre, block, &config);
@@ -208,6 +230,7 @@ impl<E: Preset> Chain<E> {
             config: self.config.clone(),
             slots: self.slots(),
             wall_slot,
+            large: None,
         }
     }
 }
@@ -217,13 +240,12 @@ fn item(dir: &Path, index: usize) -> std::path::PathBuf {
 }
 
 /// The vote of each validator of the slot before `state.slot`, for the chain of `state`.
-fn votes<E: Preset>(state: &BeaconState<E>) -> Attestation<E> {
+fn votes<E: Preset>(state: &BeaconState<E>, cache: &CommitteeCache, every: u64) -> Attestation<E> {
     let slot = state.slot - 1;
     let epoch = E::epoch_at_slot(slot);
-    let cache = CommitteeCache::new(state, epoch).unwrap();
     let mut committee_bits = BitVector::new();
     let mut voters = 0;
-    for index in 0..cache.committees_per_slot() {
+    for index in (0..cache.committees_per_slot()).filter(|index| index % every == 0) {
         let bit = usize::try_from(index).unwrap();
         committee_bits.set(bit, true).unwrap();
         voters += cache.committee(slot, index).unwrap().len();
@@ -282,6 +304,26 @@ pub struct Setup {
     /// The slot of each block of the chain after the anchor.
     slots: Vec<u64>,
     wall_slot: u64,
+    /// The most bytes of the MDBX env. `None` is the least one, with a cl-verify that keeps its calls.
+    large: Option<usize>,
+}
+
+impl Setup {
+    /// For a state with many validators: an env of at most `bytes`, and a cl-verify that keeps no call,
+    /// as each call has the signers of a block.
+    pub fn large(mut self, bytes: usize) -> Self {
+        self.large = Some(bytes);
+        self
+    }
+}
+
+/// VALID for each set, and nothing is kept.
+struct Accepts;
+
+impl BlsVerifier for Accepts {
+    async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+        BlsOutcome::Valid
+    }
 }
 
 /// What a start found on the disk.
@@ -321,8 +363,16 @@ pub struct Node<E: Preset = Minimal> {
 impl<E: Preset> Node<E> {
     /// Runs `core` on a thread of its own.
     pub fn spawn(core: ChainCore<E>, runtime: &Handle) -> std::io::Result<Self> {
+        Self::spawn_with(core, runtime, FakeVerify::new(Answer::Valid))
+    }
+
+    fn spawn_with(
+        core: ChainCore<E>,
+        runtime: &Handle,
+        verify: Arc<impl BlsVerifier + 'static>,
+    ) -> std::io::Result<Self> {
         let (sender, queue) = queue(QUEUE);
-        let writer = core.spawn(queue, FakeVerify::new(Answer::Valid), runtime.clone())?;
+        let writer = core.spawn(queue, verify, runtime.clone())?;
         Ok(Self { sender, writer })
     }
 
@@ -334,9 +384,11 @@ impl<E: Preset> Node<E> {
 }
 
 pub fn open_env(data: &Path) -> Arc<WriterEnv> {
-    let options = WriterOptions {
-        max_size: MIN_MAX_SIZE,
-    };
+    open_env_of(data, MIN_MAX_SIZE)
+}
+
+fn open_env_of(data: &Path, max_size: usize) -> Arc<WriterEnv> {
+    let options = WriterOptions { max_size };
     Arc::new(open_writer(&data.join(STORE_DIR), options).unwrap())
 }
 
@@ -359,24 +411,29 @@ pub fn start<E: Preset>(
         config,
         slots,
         wall_slot,
+        large,
     } = setup;
     let _entered = runtime.enter();
-    let env = open_env(data);
+    let env = open_env_of(data, large.unwrap_or(MIN_MAX_SIZE));
     let (files, loaded) = FileSet::open_crashing(data, hook).map_err(|e| e.to_string())?;
     let base = loaded
         .base
         .as_ref()
         .expect("the parent installed an anchor");
     let finalized_base = base.kind == BaseKind::Finalized;
-    let state = BeaconState::<E>::from_ssz_bytes(&base.state).unwrap();
-    let (genesis_time, base_slot) = (state.genesis_time, state.slot);
+    // The first fields of the state: genesis_time, genesis_validators_root and slot. Not a decode: the
+    // start decodes the state, and a second one is not the heap of a node.
+    let header = &base.state[..48];
+    let number = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+    let (genesis_time, base_slot) = (number(0), number(40));
+    let validators_root: [u8; 32] = header[8..40].try_into().unwrap();
     let clock = clock_at((genesis_time * 1000 + wall_slot * config.slot_duration_ms()).into());
     let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
     let parts = Parts {
         config,
         genesis: Genesis {
             genesis_time,
-            genesis_validators_root: state.genesis_validators_root.0,
+            genesis_validators_root: validators_root,
         },
         env,
         deposits: Arc::new(AllValid),
@@ -421,7 +478,11 @@ pub fn start<E: Preset>(
             .with_lost_envelopes(asked)
             .with_publisher(publisher)
             .map_err(std::io::Error::other)?;
-        started = Some((resumed, Node::spawn(arm(core), &handle)?));
+        let node = match large {
+            Some(_) => Node::spawn_with(arm(core), &handle, Arc::new(Accepts)),
+            None => Node::spawn(arm(core), &handle),
+        };
+        started = Some((resumed, node?));
         Ok(())
     };
     let progress = Arc::new(|| ());
@@ -463,6 +524,7 @@ pub fn child<E: Preset>(config: ChainConfig) {
         config,
         slots,
         wall_slot,
+        large: None,
     };
     let point: Vec<_> = point.split(' ').collect();
     let [steps, then, of, at_the_end] = point[..] else {

@@ -63,7 +63,7 @@ that user is in the group `ethswarm-verify`.
 |---|---|---|---|---|---|---|
 | cl-verify | ethswarm-verify | – | 512M | AF_UNIX AF_INET, loopback | – | ethswarm-verify |
 | cl-engine | ethswarm-engine | – | 256M | AF_UNIX AF_INET AF_INET6 | jwt | – |
-| cl-chain | ethswarm-chain | chain-store engine p2p verify | 3G, `MemoryHigh=2G`, `MemorySwapMax=0` | AF_UNIX AF_INET, loopback | – | ethswarm-chain |
+| cl-chain | ethswarm-chain | chain-store engine p2p verify | 4G, `MemorySwapMax=0`, no `MemoryHigh` | AF_UNIX AF_INET, loopback | – | ethswarm-chain |
 | cl-store | ethswarm-store | chain chain-store | 512M | AF_UNIX AF_INET, loopback | – | – |
 | cl-discv5 | ethswarm-discv5 | – | 128M | AF_UNIX AF_INET AF_INET6 | nodekey | ethswarm-discv5 |
 | cl-p2p | ethswarm-p2p | chain discv5 store | 1152M (supernode: 1536M, `MemoryHigh=1280M`) | AF_UNIX AF_INET AF_INET6 AF_NETLINK | nodekey | ethswarm-p2p |
@@ -71,7 +71,15 @@ that user is in the group `ethswarm-verify`.
 | cl-api | ethswarm-api | chain discv5 p2p store sync | 1G | AF_UNIX AF_INET AF_INET6 | – | – |
 
 "loopback": also `IPAddressAllow=localhost` and `IPAddressDeny=any`.
-MemoryMax adds up to 8,192 MiB (8,576 MiB with `--supernode`). Groups are `ethswarm-<svc>`,
+MemoryMax adds up to 9,216 MiB (9,600 MiB with `--supernode`). A host of 16 GB, the RAM floor, keeps
+about 7 GB for the page cache of MDBX and the system. cl-chain has no `MemoryHigh` (#2114): its memory
+is heap, and without swap the kernel cannot take heap back, so that limit only slowed the core until
+the node stood still. On Hoodi, with 1.74 million validators and `MALLOC_ARENA_MAX=2`, cl-chain had
+1,714 MiB of `anon` at the head and 2,174 MiB after a catch-up. The 4G are 2,560 MiB for that part and
+the caps of its queues (1,536 MiB, `crates/bn/cl-chain/src/node.rs`). The unit of cl-chain has
+`Environment=MALLOC_ARENA_MAX=2`, the only environment line of the units: cl-chain has 48 worker
+threads, and with one arena of glibc for each, each arena keeps the memory that it freed. Each
+measurement of the live node had two arenas. Groups are `ethswarm-<svc>`,
 sorted. Nothing is in group `ethswarm-api`: its caller is the operator, who adds an account by
 hand.
 

@@ -287,8 +287,8 @@
 //!
 //! A core with an import store on disk and a disk budget ([`ChainCore::with_disk_budget`]) can build each
 //! post-state again: from the stored state of the first block of its epoch, with the blocks after it.
-//! So, after each refresh of fork choice, the store and the LRU keep only these post-states, and the
-//! others leave memory ([`fork_choice::persist::evict_block_state`]):
+//! So, after each refresh of fork choice and after the restore of a start, the store and the LRU keep only
+//! these post-states, and the others leave memory ([`fork_choice::persist::evict_block_state`]):
 //!
 //! - of the finalized and the justified block, also of the unrealized checkpoints, and of the justified
 //!   blocks that the fast confirmation reads;
@@ -2090,6 +2090,8 @@ impl<E: Preset> ChainCore<E> {
         self.restore_store()?;
         let before_restart = self.stored_confirmed_root()?;
         self.confirmation = FastConfirmation::new(&self.store, before_restart);
+        // The restore keeps each state that it installed or rebuilt. The core keeps the ones of a refresh.
+        self.bound_states();
         Ok(())
     }
 
