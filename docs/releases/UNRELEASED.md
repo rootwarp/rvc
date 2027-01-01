@@ -1284,3 +1284,11 @@ Operator action: none.
 A block of range sync on the payload of its parent needs that payload verified. cl-chain gets the columns and the envelope of the payload by root after it imported the parent, so the block was refused, and cl-sync sent it again after a wait of 0.2 s that doubled up to 5 s. On Hoodi that wait ended 0.9 s after the payload was verified (p50), in a cycle of 3.2 s for each block. cl-chain now holds the `ImportBatch` request for up to 8 s and imports the block at the moment the payload is verified. cl-sync counts its wait from the request, so it sends the next request at once after one that cl-chain held. The time before the payload is verified does not change: it is the time of the two requests to a peer, for the columns and then for the envelope (#2145).
 
 Operator action: none. Upgrade cl-chain and cl-sync together. With an older cl-chain, cl-sync waits as before.
+
+## cl-chain, cl-p2p: a second peer is asked for the columns that a block waits for
+
+When a block waits for the payload of its parent, one slow peer held the column request for its whole time (10 s). cl-chain now asks a second peer after 1 s, and the first answer that completes the block counts. cl-p2p does not ask a peer for a column that one of its open requests already names, unless the caller of that request is gone. The columns of an answer that no caller took count neither for nor against the peer: before, an honest peer that lost the race could rest for 30 s and more. Each request that is out, the second ones included, is one of the 12 answers that the column fetch holds at once. A second request is also one of the 3 requests of a round that bring no new column, so a block whose columns no peer has still costs 3 requests in a round.
+
+The column fetch can also fetch for a block that the core does not have yet (the next entry uses it). Such an answer is held as bytes, inside 16 MiB of the 32 MiB of retained column SSZ, and the room of an honest answer is taken before its request. It is checked and stored only after the core committed the block.
+
+Operator action: none. Upgrade cl-chain and cl-p2p together. The service contracts do not change (#2145).

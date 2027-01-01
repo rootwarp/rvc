@@ -80,6 +80,7 @@ fn limits() -> FetchLimits {
         request_time: Duration::from_secs(3_600),
         job_time: JOB,
         retry_every: Duration::from_millis(10),
+        ..FetchLimits::default()
     }
 }
 

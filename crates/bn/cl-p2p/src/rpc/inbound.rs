@@ -2137,7 +2137,9 @@ impl<E: EthSpec> Control<E> {
                     continue;
                 }
             };
-            if claimed == 0 {
+            // The second request of a caller for a column is for another peer (#2145): the first
+            // peer can be slow, and its name is not known to the caller before its answer.
+            if claimed == 0 || (ask.target.is_none() && self.is_asked_for(*peer, &part)) {
                 continue;
             }
             let standing = self.column_records.standing(peer, now);
@@ -2206,15 +2208,34 @@ impl<E: EthSpec> Control<E> {
         open.filter(|(to, ..)| *to == peer).count()
     }
 
-    /// Column request `id` ended with `outcome`. Its caller may have given up, and then the answer
-    /// counts as empty: nobody checks its columns. What came counts only once
-    /// [`Self::confirm_columns`] names it.
+    /// `true` if a request in flight to `peer` names a column of `part` that `peer` claims. A
+    /// request whose caller is gone does not count: nobody waits for its answer.
+    fn is_asked_for(&self, peer: PeerId, part: &Wanted) -> bool {
+        let open = self.columns_in_flight.values();
+        let mut claimed = open
+            .filter(|(to, reply, ..)| *to == peer && !reply.is_closed())
+            .flat_map(|(.., claimed)| claimed);
+        claimed.any(|(root, columns)| {
+            part.get(root)
+                .is_some_and(|wanted| !wanted.is_disjoint(columns))
+        })
+    }
+
+    /// Column request `id` ended with `outcome`. What came counts only once
+    /// [`Self::confirm_columns`] names it. Its caller may have given up: it asked a second peer that
+    /// was faster, or its block is complete (#2145). Nobody checks the columns of such an answer, so
+    /// they count neither for the peer nor against it. A column that did not come still counts.
     fn columns_done(&mut self, id: OutboundRequestId, outcome: ColumnsOutcome<E>) {
         // An answer without a caller is dropped here, and its bytes are free after it.
-        if let Some((peer, reply, _held, claimed)) = self.columns_in_flight.remove(&id) {
+        if let Some((peer, reply, _held, mut claimed)) = self.columns_in_flight.remove(&id) {
             let mut came = columns_of(outcome.as_deref().unwrap_or_default());
             if reply.send(outcome).is_err() {
-                came.clear();
+                for (root, sent) in std::mem::take(&mut came) {
+                    if let Some(left) = claimed.get_mut(&root) {
+                        left.retain(|index| !sent.contains(index));
+                    }
+                }
+                claimed.retain(|_, left| !left.is_empty());
             }
             if !claimed.is_empty() {
                 let now = Instant::now();
@@ -4568,8 +4589,50 @@ mod tests {
         }
     }
 
-    /// An answer counts for its peer once cl-chain confirms its columns, and as empty if its caller
-    /// left. A disconnect for a bad column takes the standing back.
+    /// #2145: while a request for a column is out to a peer, the next request for that column goes to
+    /// another peer. So the second request of a caller that waits for a slow peer is not for that
+    /// peer again. Another block changes nothing for the peer, and neither does a request that
+    /// ended, or one whose caller is gone.
+    #[test]
+    fn a_column_that_is_out_to_a_peer_is_asked_of_another_peer() {
+        let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        let caps = consensus_types::caps::NetworkCaps::from_blob_schedule(21, &[]);
+        cfg.contexts = Arc::new(testkit::context_table().with_network_caps(caps));
+        let (mut control, _, peers) = control_with(cfg, 2);
+        for (peer, claim) in peers.iter().zip([vec![3, 4], vec![3]]) {
+            control.judge(*peer, testkit::status(), StatusVia::Response);
+            control.peers.get_mut(peer).unwrap().custody = Some(claim);
+        }
+        type Root = consensus_types::primitives::Root;
+        let ask = |byte: u8| ColumnsAsk {
+            wanted: [(Root::repeat_byte(byte), [3, 4].into())].into(),
+            ..Default::default()
+        };
+        let first = control.ask_columns(&ask(1)).expect("the larger claim");
+        let second = control.ask_columns(&ask(1)).expect("the other peer");
+        assert_eq!((first.peer, second.peer), (peers[0], peers[1]));
+        let none = control.ask_columns(&ask(1)).map(|asked| asked.peer);
+        assert_eq!(none, Err(NotAsked::NoPeer), "each one is asked");
+        let other = control.ask_columns(&ask(2)).expect("another block");
+        assert_eq!(other.peer, peers[0]);
+
+        // The caller of the second request is gone. Its request is still in flight.
+        drop(second);
+        let again = control.ask_columns(&ask(1)).expect("nobody waits for it");
+        assert_eq!(again.peer, peers[1]);
+        let id = control.columns_in_flight.iter();
+        let id = id.filter(|(_, (peer, ..))| *peer == peers[0]);
+        for id in id.map(|(id, _)| *id).collect::<Vec<_>>() {
+            control.columns_done(id, Ok(Vec::new()));
+        }
+        let ended = control.ask_columns(&ask(1)).expect("its request ended");
+        assert_eq!(ended.peer, peers[0]);
+        drop((first, other, again));
+    }
+
+    /// An answer counts for its peer once cl-chain confirms its columns. The columns of an answer
+    /// whose caller left count neither way, and a column that did not come counts against its peer.
+    /// A disconnect for a bad column takes the standing back.
     #[test]
     fn an_answer_counts_once_its_columns_are_confirmed() {
         let mut cfg = crate::testkit::control_config(Some(testkit::status()));
@@ -4589,7 +4652,8 @@ mod tests {
             control.peers.get_mut(peer).unwrap().custody = Some(vec![3]);
         }
         type Minimal = consensus_types::Minimal;
-        let answer = |control: &mut Control<Minimal>, peer: PeerId, caller_left: bool| {
+        type Came = Vec<ReceivedChunk<Minimal>>;
+        let ends = |control: &mut Control<Minimal>, peer: PeerId, caller_left: bool, came: Came| {
             let asked = control.ask_columns(&ColumnsAsk {
                 target: Some(peer),
                 wanted: columns.clone(),
@@ -4597,11 +4661,14 @@ mod tests {
             });
             let kept = asked.ok().filter(|_| !caller_left);
             let id = *control.columns_in_flight.keys().next().unwrap();
-            control.columns_done(id, Ok(vec![chunk.clone()]));
+            control.columns_done(id, Ok(came));
             assert_eq!(kept.is_none(), caller_left);
             control.column_records.standing(&peer, Instant::now())
         };
-        let [first, second, late, _] = peers[..] else {
+        let answer = |control: &mut Control<Minimal>, peer: PeerId, caller_left: bool| {
+            ends(control, peer, caller_left, vec![chunk.clone()])
+        };
+        let [first, second, late, silent] = peers[..] else {
             panic!("four peers");
         };
         assert_eq!(answer(&mut control, first, false), Standing::New);
@@ -4612,7 +4679,12 @@ mod tests {
         };
         assert_eq!(standing(&control, &first), Standing::Good);
         assert_eq!(answer(&mut control, second, false), Standing::New);
-        assert_eq!(answer(&mut control, late, true), Standing::Resting);
+        // #2145: the caller asked a second peer, which was faster. This peer sent the column too.
+        assert_eq!(answer(&mut control, late, true), Standing::New);
+        assert_eq!(
+            ends(&mut control, silent, true, Vec::new()),
+            Standing::Resting
+        );
 
         assert_eq!(control.disconnect_invalid_kzg(first), Ok(true));
         assert_eq!(standing(&control, &first), Standing::Resting);

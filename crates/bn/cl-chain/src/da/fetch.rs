@@ -99,6 +99,60 @@
 //! the new head or when another block needs it, from its fork choice store, and the fetcher adds it
 //! again. The columns that are stored count at once.
 //!
+//! # Ahead of a batch
+//!
+//! In a range import each payload waited for a request that started only after the import of its
+//! block, so the blocks of a batch went one round trip at a time (#2145). `ImportBatch` now names
+//! the next blocks of its batch before the core has them ([`ColumnFetch::expected`]). For such a
+//! block, whose payload is due, the sampling columns that are not stored are asked for at once. No
+//! block is named past [`MAX_AHEAD_BLOCKS`], none that the fetcher knows, and none before finality
+//! or the window.
+//!
+//! The block is not verified, so nothing of an answer is trusted: it is held as the bytes that
+//! came. It is not checked, stored, confirmed to cl-p2p or counted against its peer, and the block
+//! gets no status. When the core commits the block, its job takes the answers and the request
+//! that is out, and checks them as the answers to its own requests: against the slot and the
+//! commitments of the committed block. A block that is not committed after
+//! [`FetchLimits::job_time`] is dropped with its bytes, and so is one at finality.
+//!
+//! A request ahead takes the room of an honest answer in [`MAX_AHEAD_BYTES`] before it goes out:
+//! the columns that it names, with one cell and one proof for each blob of the block. Without that
+//! room there is no request, so an answer of that size is never dropped here, and an answer with
+//! more bytes is not honest. cl-p2p counts a column that no caller took against nobody.
+//!
+//! # One count of requests
+//!
+//! Each request that is out is one answer that can come: the request of a job, its second
+//! request, and a request ahead. [`FetchLimits::max_jobs`] of them are out at most. A new job
+//! takes the place of the latest request ahead, and then of a second request. A request ahead
+//! that loses its place is not sent again, and the answers of its block that are here stay for
+//! the commit.
+//!
+//! # A slow peer
+//!
+//! A peer that does not answer held a request for [`FetchLimits::request_time`]. When another
+//! block waits for the payload ([`ColumnFetch::needed`]) and the request is out for
+//! [`FetchLimits::hedge_after`], a second request for the same columns goes out beside it, in the
+//! place of a request ahead if it must. cl-p2p does not ask a peer for a column that it is already
+//! asked for, so the second request is for another peer. Each answer is checked as it comes, and
+//! the first that completes the block ends both. A job has at most one second request at a time.
+//!
+//! When the first request ends and the block is not complete, the second one is the request of
+//! the job from then on. The job asks for nothing, and does not end, while that answer is on its
+//! way: cl-p2p would name no other peer for the same columns.
+//!
+//! # The requests of one block
+//!
+//! A second request is one of the requests of its round, and not one more. Each request that is
+//! over and brought no new column uses an attempt: a first request, a second one, and a second one
+//! that lost its place. A second request goes out only while the round has an attempt for it and
+//! for the first request that is out. So one round of a block sends at most
+//! [`FetchLimits::max_attempts`] (3) requests that bring no new column, with peers that have no
+//! column and with peers that do not answer, and one more for each column that a request brought.
+//! Before the commit, a block that a batch names gets at most 3 requests ahead, one peer after the
+//! other, each time it is named. A call that cl-p2p sent to no peer is not a request: it is tried
+//! again after [`FetchLimits::retry_every`].
+//!
 //! # Finality and restart
 //!
 //! A job at or before the finalized slot ends without a result, as does one whose root the store
@@ -149,6 +203,7 @@
 //! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut while it comes ([`crate::da::source`]). |
 //! | Those answers at once | [`FetchLimits::max_jobs`] (12), so 192 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
 //! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (32 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
+//! | The answers for blocks ahead of a batch | [`MAX_AHEAD_BLOCKS`] (8) blocks and [`MAX_AHEAD_BYTES`] (16 MiB) of those 32 MiB, taken before each request for the size of an honest answer. Each request is one of the [`FetchLimits::max_jobs`] answers at once, and so is a second request for a slow peer. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
 //! | Disconnect calls without an answer | One for each bad gossip column, and one for each by-root answer with a bad column, for at most 1 s. Each holds one peer ID and no column. A cl-p2p that does not answer brings no new column, so the channel (256) and the early buffer (128) limit them. |
 //! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
@@ -256,6 +311,20 @@ fn sidecar_slot(ssz: &[u8]) -> Option<Slot> {
     Some(u64::from_le_bytes(bytes))
 }
 
+/// The index of a Gloas sidecar, when `ssz` is long enough to be one.
+fn sidecar_index(ssz: &[u8]) -> Option<ColumnIndex> {
+    let bytes = ssz.get(..8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// The next blocks of an `ImportBatch` whose columns are asked for before the core has them
+/// \[est\]: each one is a request at once, within [`FetchLimits::max_jobs`].
+pub const MAX_AHEAD_BLOCKS: usize = 8;
+
+/// The most SSZ of the answers for those blocks, of [`RETAINED_COLUMN_BYTES`]: the other half
+/// stays for gossip.
+pub const MAX_AHEAD_BYTES: usize = RETAINED_COLUMN_BYTES / 2;
+
 /// The most blocks without commitments between a block and the one its columns link to \[est\].
 const MAX_LINK_WALK: usize = 64;
 
@@ -324,6 +393,9 @@ pub const MAX_GOSSIP_WRITES: usize = 2;
 
 /// The bytes of one [`KZGCommitment`], measured once for [`fetcher_memory`].
 const COMMITMENT_BYTES: usize = std::mem::size_of::<KZGCommitment>();
+
+/// One KZG proof in a sidecar.
+const PROOF_BYTES: usize = 48;
 
 /// What the fetcher retains, at `limits`, with up to `commitments_per_block` bid commitments.
 ///
@@ -512,7 +584,8 @@ impl Drop for WriteSlot {
     }
 }
 
-/// Gives back the retained bytes of one gossip column.
+/// Gives back the retained bytes of one gossip column, or of one answer that came ahead of its block.
+#[derive(Debug)]
 struct HeldBytes {
     retained: Arc<AtomicUsize>,
     n: usize,
@@ -540,6 +613,11 @@ pub struct FetchLimits {
     pub job_time: Duration,
     /// The wait before an attempt that asked no peer is tried again \[est\].
     pub retry_every: Duration,
+    /// Blocks whose columns are asked for before the core has them \[est\].
+    pub max_ahead: usize,
+    /// How long the request of a block that another one needs is out before a second peer is
+    /// asked \[est\].
+    pub hedge_after: Duration,
 }
 
 impl Default for FetchLimits {
@@ -551,6 +629,8 @@ impl Default for FetchLimits {
             request_time: Duration::from_secs(10),
             job_time: Duration::from_secs(45),
             retry_every: Duration::from_millis(500),
+            max_ahead: MAX_AHEAD_BLOCKS,
+            hedge_after: Duration::from_secs(1),
         }
     }
 }
@@ -712,6 +792,8 @@ enum Told {
     Needed(CommittedBlock),
     /// Its payload is verified.
     Verified(Root),
+    /// The core does not have it yet: it is one of the next blocks of an `ImportBatch`.
+    Expected(CommittedBlock),
 }
 
 /// The fetcher, for the rest of cl-chain. The fetcher ends with the last clone.
@@ -748,6 +830,14 @@ impl ColumnFetch {
     /// dropped.
     pub fn needed(&self, block: CommittedBlock) {
         let _ = self.told.try_send(Told::Needed(block));
+    }
+
+    /// `block` is one of the next blocks of an `ImportBatch`, and the core does not have it yet. Its
+    /// columns are asked for now (see the module docs, "Ahead of a batch"). `block.root` must be the
+    /// root of the block that `block.commitments` are of. Never waits: past the queue it is dropped,
+    /// and the block gets its columns after its import.
+    pub fn expected(&self, block: CommittedBlock) {
+        let _ = self.told.try_send(Told::Expected(block));
     }
 
     /// The payload of block `root` is verified, so nothing waits for the status of the block. Never
@@ -902,7 +992,8 @@ struct ColumnJob {
     /// Tells this job from an earlier one of the same block.
     id: u64,
     deadline: Instant,
-    /// Peers of this round that brought no new column.
+    /// Requests of this round that brought no new column and are over: the first ones, and the
+    /// second ones.
     attempts: usize,
     /// Peers of this round.
     asked: usize,
@@ -915,6 +1006,58 @@ struct ColumnJob {
     asked_early: bool,
     /// The peers of the requests in that wait. They are asked again after it.
     early: Vec<String>,
+    /// When the last request went out.
+    asked_at: Instant,
+    /// That request has its second peer, or has no place for one.
+    hedged: bool,
+    /// The request to a second peer, or the check of its answer.
+    spare: Option<Spare>,
+}
+
+/// A second request of a job, which is out together with the first one.
+#[derive(Debug)]
+struct Spare {
+    /// Tells its answer from the one of the first request.
+    id: u64,
+    task: AbortHandle,
+    /// `task` is the check of the answer.
+    checks: bool,
+    /// When the request went.
+    at: Instant,
+}
+
+/// The fetch for a block that the core does not have yet (see the module docs, "Ahead of a batch").
+#[derive(Debug)]
+struct Ahead {
+    slot: Slot,
+    /// The id of its requests. The job of the block takes it with a request that is out.
+    id: u64,
+    /// The sampling columns that were not stored when the block was told.
+    wanted: BTreeSet<ColumnIndex>,
+    /// The blobs that the block of the batch names: the size of an honest answer.
+    blobs: usize,
+    /// The request that is out, when it went, and the room of its answer in the retained count.
+    task: Option<(AbortHandle, Instant, HeldBytes)>,
+    /// The answers as they came, each with the room that its request took. Nothing of them is
+    /// checked.
+    held: Vec<(Fetched, HeldBytes)>,
+    /// The columns that those answers name.
+    named: BTreeSet<ColumnIndex>,
+    /// The peers that answered.
+    tried: Vec<String>,
+    /// No further request: no peer is left, an answer has no room, or a committed block took the
+    /// place of its request.
+    over: bool,
+    /// Its end, if the core does not commit the block.
+    until: Instant,
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        if let Some((task, ..)) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 /// The stored columns of a block. The check of an answer reads it too, to skip a column that gossip
@@ -983,6 +1126,17 @@ impl Block {
     fn is_idle(&self) -> bool {
         self.job.is_none() && !self.closed
     }
+
+    /// When the request that is out gets a second peer, `after` it went: only while another block
+    /// needs the payload of this one, once for a request, and only while the round has an attempt
+    /// for each of the two requests (`max_attempts`). So a second request is one of the requests of
+    /// the round, and not one more.
+    fn hedge_at(&self, after: Duration, max_attempts: usize) -> Option<Instant> {
+        let job = self.job.as_ref().filter(|_| self.needed)?;
+        let waits = job.phase == Phase::ByRoot && !job.checks && job.task.is_some();
+        let has_attempts = job.attempts.saturating_add(2) <= max_attempts;
+        (waits && has_attempts && !job.hedged && job.spare.is_none()).then(|| job.asked_at + after)
+    }
 }
 
 /// What a task of the fetcher brings back for a block.
@@ -1041,6 +1195,8 @@ pub struct Fetcher<E: EthSpec, S, V> {
     limits: FetchLimits,
     on_bad_column: Arc<dyn Fn(BadColumn) + Send + Sync>,
     blocks: HashMap<Root, Block>,
+    /// The blocks that the core does not have yet, at most [`FetchLimits::max_ahead`].
+    ahead: HashMap<Root, Ahead>,
     early: EarlyColumns,
     tasks: JoinSet<Done>,
     /// The checks whose job ended, the oldest first.
@@ -1093,6 +1249,7 @@ where
             limits: FetchLimits::default(),
             on_bad_column: Arc::new(|bad| tracing::warn!(?bad, "a peer sent a bad column")),
             blocks: HashMap::new(),
+            ahead: HashMap::new(),
             early: Arc::new(Mutex::new(VecDeque::new())),
             tasks: JoinSet::new(),
             late: VecDeque::new(),
@@ -1256,6 +1413,13 @@ where
                             block.verified = true;
                         }
                     }
+                    Told::Expected(block) => {
+                        // A commit that its caller sent before it makes its place in the table.
+                        while let Ok(committed) = blocks.try_recv() {
+                            self.on_committed(committed);
+                        }
+                        self.on_expected(block);
+                    }
                 },
                 Ok(()) = self.inputs.head.changed() => self.on_head(),
                 Ok(()) = self.inputs.finalized.changed() => self.on_finalized(),
@@ -1273,11 +1437,16 @@ where
             .filter_map(|block| match &block.job {
                 Some(job) => Some(match job.phase {
                     Phase::AwaitGossip(at) | Phase::Retry(at) => at.min(job.deadline),
-                    Phase::ByRoot => job.deadline,
+                    Phase::ByRoot => {
+                        let hedge =
+                            block.hedge_at(self.limits.hedge_after, self.limits.max_attempts);
+                        hedge.map_or(job.deadline, |at| at.min(job.deadline))
+                    }
                 }),
                 None => block.again,
             })
             .min();
+        let ahead_at = self.ahead.values().map(|ahead| ahead.until).min();
         let early_at = self
             .early
             .lock()
@@ -1285,7 +1454,7 @@ where
             .iter()
             .map(|entry| entry.at + ttl)
             .min();
-        [job_at, early_at]
+        [job_at, ahead_at, early_at]
             .into_iter()
             .flatten()
             .fold(look, Instant::min)
@@ -1330,12 +1499,17 @@ where
         let Some(job) = block.job.take() else {
             return;
         };
-        let Some(task) = job.task else {
-            return;
-        };
-        if !job.checks || task.is_finished() {
-            task.abort();
-            return;
+        let spare = job.spare.map(|spare| (spare.task, spare.checks));
+        let first = job.task.map(|task| (task, job.checks));
+        for (task, checks) in first.into_iter().chain(spare) {
+            Self::end_line(task, checks, late);
+        }
+    }
+
+    /// Ends `task` of a job: a request stops, and the check of an answer goes on as one of `late`.
+    fn end_line(task: AbortHandle, checks: bool, late: &mut VecDeque<AbortHandle>) {
+        if !checks || task.is_finished() {
+            return task.abort();
         }
         late.retain(|task| !task.is_finished());
         late.push_back(task);
@@ -1468,6 +1642,8 @@ where
 
     fn on_committed(&mut self, block: CommittedBlock) {
         let root = block.root;
+        // Dropped at each end but the last one: its request stops, and its bytes are free.
+        let ahead = self.ahead.remove(&root);
         if self.blocks.contains_key(&root) {
             return;
         }
@@ -1514,7 +1690,251 @@ where
             return;
         }
         self.start(root);
+        if let Some(ahead) = ahead {
+            self.adopt(root, ahead);
+        }
         self.drain_early();
+    }
+
+    /// `block` is one of the next blocks of a batch. Its missing columns are asked for now, if the
+    /// block gets a job at its commit and gossip has no time left for it.
+    fn on_expected(&mut self, block: CommittedBlock) {
+        let root = block.root;
+        let is_known = self.blocks.contains_key(&root) || self.ahead.contains_key(&root);
+        let no_job = block.commitments.is_empty()
+            || block.slot <= *self.inputs.finalized.borrow()
+            || block.slot < (self.window)()
+            || !(self.gossip_wait)(block.slot).is_zero();
+        if is_known || no_job || self.ahead.len() >= self.limits.max_ahead {
+            return;
+        }
+        let stored = self.store.reader().columns_for_root(&root.0);
+        let mut wanted = self.inputs.sampling.borrow().clone();
+        for (index, _) in stored.unwrap_or_default() {
+            wanted.remove(&index);
+        }
+        let ahead = Ahead {
+            slot: block.slot,
+            id: self.next_job,
+            wanted,
+            blobs: block.commitments.len(),
+            task: None,
+            held: Vec::new(),
+            named: BTreeSet::new(),
+            tried: Vec::new(),
+            over: false,
+            until: Instant::now() + self.limits.job_time,
+        };
+        self.next_job += 1;
+        self.ahead.insert(root, ahead);
+        self.ask_ahead(root);
+    }
+
+    /// The requests and the second requests that are out: each one is an answer that can come.
+    fn requests_out(&self) -> usize {
+        let jobs = self.blocks.values().filter_map(|block| block.job.as_ref());
+        let jobs = jobs.map(|job| 1 + usize::from(job.spare.is_some()));
+        let ahead = self.ahead.values().filter(|ahead| ahead.task.is_some());
+        jobs.sum::<usize>() + ahead.count()
+    }
+
+    /// The task of a request for `columns` of `root`, whose answer names `id`.
+    fn request(
+        &mut self,
+        root: Root,
+        id: u64,
+        columns: BTreeSet<ColumnIndex>,
+        exclude: Vec<String>,
+        time: Duration,
+    ) -> AbortHandle {
+        let source = Arc::clone(&self.source);
+        self.tasks.spawn(async move {
+            let request = source.by_root(root, columns.clone(), exclude, time);
+            let answer = tokio::time::timeout(time + ANSWER_GRACE, request).await;
+            Done::Answer(root, id, columns, answer.ok())
+        })
+    }
+
+    /// The next request for the block `root` that is ahead: for the columns that no held answer
+    /// names, to a peer that did not answer yet. There is none after [`FetchLimits::max_attempts`]
+    /// peers, while [`FetchLimits::max_jobs`] requests are out, or without room for an honest answer
+    /// in [`MAX_AHEAD_BYTES`]: the room is taken before the request, so no answer of that size is
+    /// dropped. A block with no request and no answer is not ahead any more.
+    fn ask_ahead(&mut self, root: Root) {
+        let has_place = self.requests_out() < self.limits.max_jobs;
+        let taken = self.ahead_bytes();
+        let Some(ahead) = self.ahead.get(&root) else {
+            return;
+        };
+        let missing: BTreeSet<_> = ahead.wanted.difference(&ahead.named).copied().collect();
+        let cell = consensus_types::common::Cell::<E>::default().len();
+        let column = SIDECAR_FIXED_BYTES + ahead.blobs.saturating_mul(cell + PROOF_BYTES);
+        let n = missing.len().saturating_mul(column);
+        let asks = has_place
+            && !ahead.over
+            && !missing.is_empty()
+            && ahead.tried.len() < self.limits.max_attempts
+            && taken.saturating_add(n) <= MAX_AHEAD_BYTES
+            && try_retain(&self.retained, n);
+        if !asks {
+            if ahead.held.is_empty() {
+                self.ahead.remove(&root);
+            }
+            return;
+        }
+        let retained = Arc::clone(&self.retained);
+        let room = HeldBytes { retained, n };
+        let (id, exclude) = (ahead.id, ahead.tried.clone());
+        let task = self.request(root, id, missing, exclude, self.limits.request_time);
+        if let Some(ahead) = self.ahead.get_mut(&root) {
+            ahead.task = Some((task, Instant::now(), room));
+        }
+    }
+
+    /// The room that the blocks ahead hold in the retained count, for their answers and for the
+    /// answers that are on their way.
+    fn ahead_bytes(&self) -> usize {
+        let of = |ahead: &Ahead| {
+            let held = ahead.held.iter().map(|(_, room)| room.n);
+            held.chain(ahead.task.iter().map(|(.., room)| room.n))
+                .sum::<usize>()
+        };
+        self.ahead.values().map(of).sum()
+    }
+
+    /// The answer to a request for the block `root` that is ahead. It is held as it came, in the room
+    /// that its request took: nothing of it is checked, stored or confirmed before the core commits
+    /// the block. An answer with more bytes than an honest one is dropped.
+    fn on_ahead_answer(
+        &mut self,
+        root: Root,
+        asked: &BTreeSet<ColumnIndex>,
+        answer: Option<Fetched>,
+    ) {
+        let taken = self.ahead_bytes();
+        let Some(ahead) = self.ahead.get_mut(&root) else {
+            return;
+        };
+        let room = ahead.task.take().map(|(.., room)| room);
+        match answer {
+            Some(fetched) if fetched.peer.is_some() => {
+                ahead.tried.extend(fetched.peer.clone());
+                let n: usize = fetched.columns.iter().map(Vec::len).sum();
+                // The request lost its place while its answer came: the answer stays if it fits.
+                let room = room.or_else(|| {
+                    let fits = taken.saturating_add(n) <= MAX_AHEAD_BYTES;
+                    let retained = Arc::clone(&self.retained);
+                    (fits && try_retain(&self.retained, n)).then(|| HeldBytes { retained, n })
+                });
+                match room {
+                    Some(room) if n > 0 && n <= room.n => {
+                        let named = fetched.columns.iter().filter_map(|ssz| sidecar_index(ssz));
+                        ahead
+                            .named
+                            .extend(named.filter(|index| asked.contains(index)));
+                        ahead.held.push((fetched, room));
+                    }
+                    _ if n > 0 => ahead.over = true,
+                    _ => {}
+                }
+            }
+            // No peer was asked. The job of the block asks again.
+            _ => ahead.over = true,
+        }
+        self.ask_ahead(root);
+    }
+
+    /// The job of `root`, which the core committed now, goes on from what came ahead. The held
+    /// answers are checked as the answers to its own requests. A request that is out is its
+    /// request, or its second one beside that check if [`FetchLimits::max_jobs`] has a place.
+    fn adopt(&mut self, root: Root, mut ahead: Ahead) {
+        let has_place = self.requests_out() < self.limits.max_jobs;
+        let Some(block) = self.blocks.get_mut(&root) else {
+            return;
+        };
+        for peer in std::mem::take(&mut ahead.tried) {
+            block.leave_out(peer);
+        }
+        let Some(job) = block.job.as_mut() else {
+            return;
+        };
+        // A request of the job itself, for a column without a subscription, asks for the same.
+        if let Some(own) = job.task.take() {
+            own.abort();
+        }
+        let held: Vec<Fetched> = std::mem::take(&mut ahead.held)
+            .into_iter()
+            .map(|(fetched, _room)| fetched)
+            .collect();
+        (job.phase, job.checks, job.asked_early) = (Phase::ByRoot, false, false);
+        job.asked += held.len();
+        match ahead.task.take() {
+            Some((task, at, _room)) if held.is_empty() => {
+                (job.id, job.task, job.asked_at) = (ahead.id, Some(task), at);
+            }
+            Some((task, at, _room)) if has_place => {
+                let (id, checks) = (ahead.id, false);
+                job.spare = Some(Spare {
+                    id,
+                    task,
+                    checks,
+                    at,
+                });
+            }
+            // The job asks for what the held answers do not bring.
+            Some((task, ..)) => task.abort(),
+            None if held.is_empty() => job.phase = Phase::AwaitGossip(Instant::now()),
+            None => {}
+        }
+        if !held.is_empty() {
+            let id = job.id;
+            self.check_answers(root, id, std::mem::take(&mut ahead.wanted), held);
+        }
+    }
+
+    /// Ends the request of the block that is ahead with the highest slot, if there is one: a
+    /// committed block takes its place. Its answers that are here stay for its commit, and so does
+    /// the answer of a request that is over and waits for its turn.
+    fn stop_one_ahead(&mut self) -> bool {
+        let is_out = |ahead: &Ahead| {
+            let task = ahead.task.as_ref();
+            task.is_some_and(|(task, ..)| !task.is_finished())
+        };
+        let out = self.ahead.iter_mut().filter(|(_, ahead)| is_out(ahead));
+        let Some((root, last)) = out.max_by_key(|(_, ahead)| ahead.slot) else {
+            return false;
+        };
+        if let Some((task, ..)) = last.task.take() {
+            task.abort();
+        }
+        last.over = true;
+        if last.held.is_empty() {
+            let root = *root;
+            self.ahead.remove(&root);
+        }
+        true
+    }
+
+    /// Ends the second request of one job, the one of the latest block, if there is one.
+    fn stop_one_spare(&mut self) -> bool {
+        let jobs = self.blocks.values_mut().filter_map(|block| {
+            let slot = block.slot;
+            let is_out = |spare: &Spare| spare.checks || !spare.task.is_finished();
+            let job = block.job.as_mut()?;
+            let has_one = job.spare.as_ref().is_some_and(is_out);
+            has_one.then_some((slot, job))
+        });
+        let spare = jobs.max_by_key(|(slot, _)| *slot).and_then(|(_, job)| {
+            let spare = job.spare.take()?;
+            // A request that lost its place was a request of the round.
+            job.attempts += usize::from(!spare.checks);
+            Some(spare)
+        });
+        let stopped = spare.is_some();
+        if let Some(spare) = spare {
+            Self::end_line(spare.task, spare.checks, &mut self.late);
+        }
+        stopped
     }
 
     /// Another block needs the payload of `block`, which the table can have dropped.
@@ -1564,6 +1984,11 @@ where
 
     /// Starts the next round of `root`, or the first one, if it has a place.
     fn start(&mut self, root: Root) {
+        // The place of this job: a request for a block that is ahead makes it, and then a second
+        // request. Without those, each request that is out is the first one of a job.
+        while self.requests_out() >= self.limits.max_jobs
+            && (self.stop_one_ahead() || self.stop_one_spare())
+        {}
         let jobs = self.blocks.values().filter(|block| block.job.is_some());
         if jobs.count() >= self.limits.max_jobs {
             let Some(victim) = self.victim(root) else {
@@ -1592,6 +2017,9 @@ where
             checks: false,
             asked_early: false,
             early: Vec::new(),
+            asked_at: until,
+            hedged: false,
+            spare: None,
         });
         self.next_job += 1;
         // Later rounds leave the result: the core tries an envelope again at each change.
@@ -1911,6 +2339,7 @@ where
         let finalized = *self.inputs.finalized.borrow_and_update();
         self.warned_budget = false;
         self.expire_early();
+        self.ahead.retain(|_, ahead| ahead.slot > finalized);
         let roots = self
             .blocks
             .iter()
@@ -1931,10 +2360,14 @@ where
     fn on_timer(&mut self) {
         self.expire_early();
         let now = Instant::now();
+        self.ahead.retain(|_, ahead| ahead.until > now);
         let (mut late, mut due, mut rounds) = (Vec::new(), Vec::new(), Vec::new());
+        let mut slow = Vec::new();
         for (root, block) in &self.blocks {
+            let hedge = block.hedge_at(self.limits.hedge_after, self.limits.max_attempts);
             match &block.job {
                 Some(job) if job.deadline <= now => late.push(*root),
+                Some(_) if hedge.is_some_and(|at| at <= now) => slow.push(*root),
                 Some(ColumnJob {
                     phase: Phase::AwaitGossip(at) | Phase::Retry(at),
                     ..
@@ -1948,6 +2381,9 @@ where
         for root in late {
             self.finish(root, FetchResult::GaveUp);
         }
+        for root in slow {
+            self.hedge(root);
+        }
         for root in due {
             self.ask(root);
         }
@@ -1958,8 +2394,12 @@ where
         }
     }
 
-    /// The next attempt of the job of `root`, or its end.
+    /// The next attempt of the job of `root`, or its end. Nothing while its second request is out:
+    /// that one goes on as its request ([`Self::promote`]).
     fn ask(&mut self, root: Root) {
+        if self.promote(root) {
+            return;
+        }
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
         };
@@ -1996,16 +2436,73 @@ where
         }
         job.phase = Phase::ByRoot;
         job.asked_early = waits;
-        job.checks = false;
+        (job.checks, job.hedged, job.asked_at) = (false, false, Instant::now());
         let left = job.deadline.saturating_duration_since(Instant::now());
         let (id, exclude) = (job.id, block.tried.iter().cloned().collect());
-        let (source, time) = (Arc::clone(&self.source), self.limits.request_time.min(left));
-        let task = self.tasks.spawn(async move {
-            let request = source.by_root(root, missing.clone(), exclude, time);
-            let answer = tokio::time::timeout(time + ANSWER_GRACE, request).await;
-            Done::Answer(root, id, missing, answer.ok())
-        });
+        let task = self.request(
+            root,
+            id,
+            missing,
+            exclude,
+            self.limits.request_time.min(left),
+        );
         self.arm(root, task);
+    }
+
+    /// Asks a second peer for the missing columns of `root`, whose request is out for
+    /// [`FetchLimits::hedge_after`] while another block needs its payload. Both requests go on, and
+    /// the columns of both answers count. cl-p2p does not give a second request for a block to the
+    /// peer that has the first one. A request for a block that is ahead makes the place of its
+    /// answer. Without such a place there is no second request.
+    fn hedge(&mut self, root: Root) {
+        let has_place = self.requests_out() < self.limits.max_jobs || self.stop_one_ahead();
+        let (id, left) = (self.next_job, self.limits.request_time);
+        let Some(block) = self.blocks.get_mut(&root) else {
+            return;
+        };
+        let missing = block.have.missing(&self.inputs.sampling.borrow());
+        let exclude = block.tried.iter().cloned().collect();
+        let Some(job) = block.job.as_mut() else {
+            return;
+        };
+        job.hedged = true;
+        let left = left.min(job.deadline.saturating_duration_since(Instant::now()));
+        if !has_place || missing.is_empty() {
+            return;
+        }
+        self.next_job += 1;
+        let task = self.request(root, id, missing, exclude, left);
+        let job = self
+            .blocks
+            .get_mut(&root)
+            .and_then(|block| block.job.as_mut());
+        match job {
+            Some(job) => {
+                job.spare = Some(Spare {
+                    id,
+                    task,
+                    checks: false,
+                    at: Instant::now(),
+                })
+            }
+            None => task.abort(),
+        }
+    }
+
+    /// The first request of the job of `root` ended and did not complete the block. If its second
+    /// request is out, that one is the first request from now on, and `true`: the job asks for
+    /// nothing, and does not end, while an answer is on its way.
+    fn promote(&mut self, root: Root) -> bool {
+        let job = self.blocks.get_mut(&root);
+        let Some(job) = job.and_then(|block| block.job.as_mut()) else {
+            return false;
+        };
+        let Some(spare) = job.spare.take() else {
+            return false;
+        };
+        (job.id, job.task, job.checks) = (spare.id, Some(spare.task), spare.checks);
+        (job.phase, job.asked_at, job.hedged) = (Phase::ByRoot, spare.at, false);
+        true
     }
 
     /// `answer` is the one to the request for the columns `asked`.
@@ -2016,13 +2513,37 @@ where
         asked: BTreeSet<ColumnIndex>,
         answer: Option<Fetched>,
     ) {
-        let place = self.place(root);
+        if self.ahead.get(&root).is_some_and(|ahead| ahead.id == id) {
+            return self.on_ahead_answer(root, &asked, answer);
+        }
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
         };
-        let Some(job) = block.job.as_mut().filter(|job| job.id == id) else {
+        let Some(job) = block.job.as_mut() else {
             return;
         };
+        if job.spare.as_ref().is_some_and(|spare| spare.id == id) {
+            // The first request goes on. This one used an attempt of the round, as a first request
+            // does, unless no peer was asked. `on_stored` gives it back for a new column.
+            job.spare = None;
+            let was_asked = answer.as_ref().is_none_or(|fetched| fetched.peer.is_some());
+            job.attempts += usize::from(was_asked);
+            let answer = answer.filter(|fetched| fetched.peer.is_some());
+            job.asked += usize::from(answer.is_some());
+            return match answer {
+                Some(fetched) if fetched.columns.is_empty() => {
+                    fetched
+                        .peer
+                        .into_iter()
+                        .for_each(|peer| block.leave_out(peer));
+                }
+                Some(fetched) => self.check_answers(root, id, asked, vec![fetched]),
+                None => {}
+            };
+        }
+        if job.id != id {
+            return;
+        }
         // cl-p2p itself is silent, so the peer, if any, is not known.
         let Some(Fetched {
             peer,
@@ -2034,6 +2555,11 @@ where
             return self.ask(root);
         };
         let Some(peer) = peer else {
+            if job.spare.is_some() {
+                // cl-p2p does not ask the peer of the second request again. That request goes on.
+                self.promote(root);
+                return;
+            }
             if none_left && !block.tried.is_empty() && job.asked_early {
                 // Each peer had its turn before the payload was due. The round goes on then.
                 job.phase = Phase::AwaitGossip(block.due);
@@ -2052,69 +2578,120 @@ where
         };
         job.attempts += 1;
         job.asked += 1;
-        job.checks = true;
         if job.asked_early && !job.early.contains(&peer) {
             job.early.push(peer.clone());
         }
-        let (slot, deadline) = (block.slot, job.deadline);
-        block.leave_out(peer.clone());
-        let (mut open, have) = (asked, block.have.clone());
+        let peer = Some(peer);
+        self.check_answers(
+            root,
+            id,
+            asked,
+            vec![Fetched {
+                peer,
+                columns,
+                none_left,
+            }],
+        );
+    }
+
+    /// Checks `answers` for the columns `open` of the committed block `root`, each one against its own
+    /// peer, and stores the valid columns. The task is the work of the request `id` of the job: its
+    /// first one, or its second one.
+    fn check_answers(
+        &mut self,
+        root: Root,
+        id: u64,
+        mut open: BTreeSet<ColumnIndex>,
+        answers: Vec<Fetched>,
+    ) {
+        let place = self.place(root);
+        let Some(block) = self.blocks.get_mut(&root) else {
+            return;
+        };
+        let Some(deadline) = block.job.as_ref().map(|job| job.deadline) else {
+            return;
+        };
+        for peer in answers.iter().filter_map(|fetched| fetched.peer.clone()) {
+            block.leave_out(peer);
+        }
+        let (slot, have) = (block.slot, block.have.clone());
         let commitments = Arc::clone(&block.commitments);
         let (verifier, store) = (Arc::clone(&self.verifier), Arc::clone(&self.store));
         let source = Arc::clone(&self.source);
         let on_bad = Arc::clone(&self.on_bad_column);
         let hold = self.write_hold();
         let task = self.tasks.spawn(async move {
-            let mut is_cut = false;
-            let mut bad = |index, why| {
-                on_bad(BadColumn {
-                    peer: peer.clone(),
-                    block_root: root,
-                    index,
-                    why,
-                });
-                if !std::mem::replace(&mut is_cut, true) {
-                    // The other columns do not wait for cl-p2p.
-                    tokio::spawn(disconnect(Arc::clone(&source), peer.clone()));
-                }
-            };
             let mut valid = Vec::new();
-            for ssz in columns {
-                let (index, cells) = match check::<E>(root, slot, &commitments, &open, &ssz) {
-                    Ok(None) => continue,
-                    Ok(Some(checked)) => checked,
-                    Err(why) => {
-                        bad(0, why);
-                        continue;
+            let of_peer = |fetched: Fetched| Some((fetched.peer?, fetched.columns));
+            for (peer, columns) in answers.into_iter().filter_map(of_peer) {
+                let mut is_cut = false;
+                let mut bad = |index, why| {
+                    on_bad(BadColumn {
+                        peer: peer.clone(),
+                        block_root: root,
+                        index,
+                        why,
+                    });
+                    if !std::mem::replace(&mut is_cut, true) {
+                        // The other columns do not wait for cl-p2p.
+                        tokio::spawn(disconnect(Arc::clone(&source), peer.clone()));
                     }
                 };
-                match verifier.verify_cells(cells, VERIFY_TIME).await {
-                    KzgOutcome::Valid => {
-                        open.remove(&index);
-                        valid.push((index, ssz));
-                    }
-                    KzgOutcome::Invalid => bad(index, format!("column {index}: invalid KZG")),
-                    KzgOutcome::NoVerdict(why) => {
-                        tracing::warn!(index, why, "no KZG verdict for a column");
-                        if Instant::now() >= deadline {
-                            break;
+                let mut sent = Vec::new();
+                for ssz in columns {
+                    let (index, cells) = match check::<E>(root, slot, &commitments, &open, &ssz) {
+                        Ok(None) => continue,
+                        Ok(Some(checked)) => checked,
+                        Err(why) => {
+                            bad(0, why);
+                            continue;
+                        }
+                    };
+                    match verifier.verify_cells(cells, VERIFY_TIME).await {
+                        KzgOutcome::Valid => {
+                            open.remove(&index);
+                            sent.push(index);
+                            valid.push((index, ssz));
+                        }
+                        KzgOutcome::Invalid => bad(index, format!("column {index}: invalid KZG")),
+                        KzgOutcome::NoVerdict(why) => {
+                            tracing::warn!(index, why, "no KZG verdict for a column");
+                            if Instant::now() >= deadline {
+                                break;
+                            }
                         }
                     }
+                }
+                if !sent.is_empty() {
+                    // The write does not wait for cl-p2p.
+                    let source = Arc::clone(&source);
+                    tokio::spawn(async move {
+                        let confirm = source.confirm(peer, root, sent);
+                        let _ = tokio::time::timeout(CONFIRM_TIME, confirm).await;
+                    });
                 }
             }
             let columns: BTreeSet<_> = valid.iter().map(|(index, _)| *index).collect();
             let new = have.missing(&columns);
-            if !columns.is_empty() {
-                // The write does not wait for cl-p2p.
-                tokio::spawn(async move {
-                    let confirm = source.confirm(peer, root, columns.into_iter().collect());
-                    let _ = tokio::time::timeout(CONFIRM_TIME, confirm).await;
-                });
-            }
             valid.retain(|(index, _)| new.contains(index));
             write(store, slot, root, Some(id), place, valid, hold).await
         });
-        self.arm(root, task);
+        let job = self
+            .blocks
+            .get_mut(&root)
+            .and_then(|block| block.job.as_mut());
+        match job {
+            Some(job) if job.id == id => (job.task, job.checks) = (Some(task), true),
+            Some(job) => {
+                job.spare = Some(Spare {
+                    id,
+                    task,
+                    checks: true,
+                    at: Instant::now(),
+                })
+            }
+            None => task.abort(),
+        }
     }
 
     fn on_stored(
@@ -2161,13 +2738,16 @@ where
             let new = block
                 .have
                 .with(|have| stored.iter().filter(|index| have.insert(**index)).count());
-            // A peer that brought a new column uses no attempt.
-            if let Some(job) = block
-                .job
-                .as_mut()
-                .filter(|job| new > 0 && Some(job.id) == id)
-            {
+            // A peer that brought a new column uses no attempt: the first request, or the second.
+            let is_of = |job: &ColumnJob| {
+                let second = job.spare.as_ref().map(|spare| spare.id);
+                id.is_some() && (Some(job.id) == id || second == id)
+            };
+            if let Some(job) = block.job.as_mut().filter(|job| new > 0 && is_of(job)) {
                 job.attempts = job.attempts.saturating_sub(1);
+            }
+            if let Some(job) = block.job.as_mut() {
+                job.spare.take_if(|spare| Some(spare.id) == id);
             }
             if pruned {
                 Self::end_job(block, &mut self.late);
@@ -3016,6 +3596,366 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out");
             tokio::task::yield_now().await;
         }
+    }
+
+    /// What the peers do with one request.
+    #[derive(Clone)]
+    enum Turn {
+        /// Each column that is asked for, after this time.
+        After(Duration),
+        /// Those of these columns that are asked for, at once.
+        Only(Vec<ColumnIndex>),
+        /// A peer without a column, after this time.
+        Empty(Duration),
+        /// No answer.
+        Never,
+        /// No peer is left to ask.
+        NoPeer,
+    }
+
+    /// Peers for the requests in their order: one turn of `script` for each, and then `then`.
+    struct Turns {
+        script: Vec<Turn>,
+        then: Turn,
+        log: Arc<Asked>,
+    }
+
+    /// The requests of [`Turns`].
+    #[derive(Default)]
+    struct Asked {
+        all: Mutex<Vec<(Root, BTreeSet<ColumnIndex>)>>,
+        /// Those without an answer, and the most of them at one time.
+        open: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Asked {
+        fn count(&self) -> usize {
+            self.all.lock().unwrap().len()
+        }
+    }
+
+    fn turns(script: impl Into<Vec<Turn>>, then: Turn) -> (Turns, Arc<Asked>) {
+        let log = Arc::<Asked>::default();
+        let turns = Turns {
+            script: script.into(),
+            then,
+            log: Arc::clone(&log),
+        };
+        (turns, log)
+    }
+
+    impl ColumnSource for Turns {
+        async fn by_root(
+            &self,
+            root: Root,
+            columns: BTreeSet<ColumnIndex>,
+            _: Vec<String>,
+            _: Duration,
+        ) -> Fetched {
+            struct Open<'a>(&'a AtomicUsize);
+            impl Drop for Open<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let turn = {
+                let mut all = self.log.all.lock().unwrap();
+                all.push((root, columns.clone()));
+                all.len()
+            };
+            let open = self.log.open.fetch_add(1, Ordering::AcqRel) + 1;
+            self.log.most.fetch_max(open, Ordering::AcqRel);
+            let _open = Open(&self.log.open);
+            let only = match self.script.get(turn - 1).unwrap_or(&self.then) {
+                Turn::After(wait) => {
+                    tokio::time::sleep(*wait).await;
+                    None
+                }
+                Turn::Only(only) => Some(only.clone()),
+                Turn::Empty(wait) => {
+                    tokio::time::sleep(*wait).await;
+                    Some(Vec::new())
+                }
+                Turn::Never => std::future::pending().await,
+                Turn::NoPeer => None,
+            };
+            let no_peer = matches!(
+                self.script.get(turn - 1).unwrap_or(&self.then),
+                Turn::NoPeer
+            );
+            let sent = columns
+                .into_iter()
+                .filter(|i| !no_peer && only.as_ref().is_none_or(|only| only.contains(i)));
+            Fetched {
+                peer: (!no_peer).then(|| format!("peer-{turn}")),
+                columns: sent.map(|i| one_blob(root, i, SLOT)).collect(),
+                none_left: no_peer,
+            }
+        }
+    }
+
+    struct ValidKzg;
+
+    impl KzgVerifier for ValidKzg {
+        async fn verify_cells(
+            &self,
+            _: Vec<ethswarm_proto::verify::KzgCellProof>,
+            _: Duration,
+        ) -> crate::verify::client::KzgOutcome {
+            crate::verify::client::KzgOutcome::Valid
+        }
+    }
+
+    /// A fetcher on `source` whose payloads are due, with a cl-verify that takes each column.
+    fn fetch_from(
+        source: Turns,
+        sampling: BTreeSet<ColumnIndex>,
+        limits: FetchLimits,
+    ) -> (ColumnFetch, Arc<ColumnWriter>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let inputs = Inputs {
+            sampling: watch::channel(sampling).1,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        };
+        let (source, kzg) = (Arc::new(source), Arc::new(ValidKzg));
+        let payload_is_due = Arc::new(|_| Duration::ZERO);
+        let fetcher =
+            Fetcher::<Minimal, _, _>::new(source, kzg, Arc::clone(&store), inputs, payload_is_due);
+        (fetcher.with_limits(limits).spawn(), store, dir)
+    }
+
+    async fn complete(fetch: &ColumnFetch, root: Root) {
+        ended(fetch, root, FetchResult::Complete).await;
+    }
+
+    async fn ended(fetch: &ColumnFetch, root: Root, result: FetchResult) {
+        let mut results = fetch.results();
+        let done = results.wait_for(|all| all.get(&root) == Some(&result));
+        let done = tokio::time::timeout(Duration::from_secs(600), done).await;
+        done.expect("the columns come").unwrap();
+    }
+
+    const NOW: Duration = Duration::ZERO;
+
+    /// #2145: the columns of a block that the core does not have yet are asked for at once. The
+    /// answer is held as it came. Nothing of it is stored, and the block has no status, before the
+    /// core commits the block. The commit needs no request then.
+    #[tokio::test(start_paused = true)]
+    async fn the_columns_of_a_block_that_is_ahead_wait_for_its_commit() {
+        const WAIT: Duration = Duration::from_millis(300);
+        let (source, asked) = turns([], Turn::After(WAIT));
+        let (fetch, store, _dir) = fetch_from(source, [3, 9].into(), FetchLimits::default());
+        let stored = |root: Root| store.reader().columns_for_root(&root.0).unwrap().len();
+        fetch.expected(commit(ROOT, SLOT));
+        tokio::time::sleep(2 * WAIT).await;
+        assert_eq!((asked.count(), stored(ROOT)), (1, 0));
+        assert!(held(&fetch) > 0, "the answer is held");
+        assert!(!fetch.statuses().borrow().contains_key(&ROOT));
+
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        assert_eq!((asked.count(), stored(ROOT)), (1, 2));
+        assert_eq!((start.elapsed(), held(&fetch)), (NOW, 0));
+    }
+
+    /// The blocks that are ahead have a limit. One whose commit does not come gives its bytes back
+    /// after the time of a job, and the job of a later commit asks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_that_is_ahead_and_does_not_come_is_dropped() {
+        let (source, asked) = turns([], Turn::After(NOW));
+        let limits = FetchLimits::default();
+        let (fetch, _store, _dir) = fetch_from(source, [3].into(), limits);
+        for n in 1..=MAX_AHEAD_BLOCKS as u8 + 2 {
+            fetch.expected(commit(Root::repeat_byte(n), SLOT));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked.count(), MAX_AHEAD_BLOCKS);
+        assert!(held(&fetch) > 0);
+
+        tokio::time::sleep(limits.job_time).await;
+        assert_eq!(held(&fetch), 0);
+        fetch.committed(commit(Root::repeat_byte(1), SLOT));
+        complete(&fetch, Root::repeat_byte(1)).await;
+        assert_eq!(asked.count(), MAX_AHEAD_BLOCKS + 1);
+    }
+
+    /// The room of an honest answer is taken before its request, in [`MAX_AHEAD_BYTES`]. So no
+    /// answer of that size is dropped, which cl-p2p would count against its peer when another
+    /// peer brings the columns.
+    #[tokio::test(start_paused = true)]
+    async fn the_room_of_an_answer_ahead_is_taken_before_its_request() {
+        let (source, asked) = turns([], Turn::Never);
+        let limits = FetchLimits::default();
+        let (fetch, _store, _dir) = fetch_from(source, (0..128).collect(), limits);
+        let column = SIDECAR_FIXED_BYTES + 8 * (2048 + PROOF_BYTES);
+        let fit = MAX_AHEAD_BYTES / (128 * column);
+        assert!(fit < MAX_AHEAD_BLOCKS, "{fit} blocks fit");
+        for n in 1..=MAX_AHEAD_BLOCKS as u8 {
+            let commitments = [[7; 48]; 8].into();
+            fetch.expected(CommittedBlock {
+                commitments,
+                ..commit(Root::repeat_byte(n), SLOT)
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((asked.count(), held(&fetch)), (fit, fit * 128 * column));
+    }
+
+    /// A committed block takes the place of a request for a block that is ahead. The answers of
+    /// that block that are here stay for its commit, and their columns are not asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn the_answers_of_a_block_ahead_stay_when_its_request_loses_its_place() {
+        let (source, asked) = turns([Turn::Only(vec![3]), Turn::Never], Turn::After(NOW));
+        let limits = FetchLimits {
+            max_jobs: 1,
+            ..FetchLimits::default()
+        };
+        let (fetch, _store, _dir) = fetch_from(source, [3, 9].into(), limits);
+        let other = Root::repeat_byte(8);
+        fetch.expected(commit(ROOT, SLOT));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        fetch.committed(commit(other, SLOT));
+        complete(&fetch, other).await;
+        assert_eq!((asked.count(), asked.open.load(Ordering::Acquire)), (3, 0));
+
+        fetch.committed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        let all = asked.all.lock().unwrap();
+        assert_eq!((all.len(), &all[3]), (4, &(ROOT, [9].into())));
+    }
+
+    /// #2145: a peer that does not answer holds a block up for the time of a request. When another
+    /// block waits for the payload, a second peer is asked after [`FetchLimits::hedge_after`], and
+    /// its columns complete the block. Without such a block no second request goes out.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_peer_is_asked_when_the_first_one_is_slow() {
+        let (source, asked) = turns([Turn::Never, Turn::Never], Turn::After(NOW));
+        let limits = FetchLimits::default();
+        let (fetch, store, _dir) = fetch_from(source, [3, 9].into(), limits);
+        fetch.committed(commit(Root::repeat_byte(8), SLOT));
+        tokio::time::sleep(4 * limits.hedge_after).await;
+        assert_eq!(asked.count(), 1, "no block waits");
+
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        tokio::time::sleep(limits.hedge_after / 2).await;
+        fetch.needed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        assert_eq!(start.elapsed(), limits.hedge_after);
+        assert_eq!(asked.count(), 3);
+        assert_eq!(store.reader().columns_for_root(&ROOT.0).unwrap().len(), 2);
+    }
+
+    /// The block that another one waits for takes the place of a request for a block that is
+    /// ahead, when it must ask a second peer.
+    #[tokio::test(start_paused = true)]
+    async fn a_needed_block_takes_the_place_of_a_request_ahead() {
+        let (source, asked) = turns([Turn::Never, Turn::Never], Turn::After(NOW));
+        let limits = FetchLimits {
+            max_jobs: 2,
+            ..FetchLimits::default()
+        };
+        let (fetch, _store, _dir) = fetch_from(source, [3].into(), limits);
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        fetch.expected(commit(Root::repeat_byte(8), SLOT));
+        fetch.needed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        assert_eq!(start.elapsed(), limits.hedge_after);
+        assert_eq!((asked.count(), asked.most.load(Ordering::Acquire)), (3, 2));
+    }
+
+    /// A round asks [`FetchLimits::max_attempts`] peers that bring no column, and the second requests
+    /// are of those: with peers that have no column, and with peers that do not answer. A second
+    /// request that takes the place of the first one does not start the count again.
+    #[tokio::test(start_paused = true)]
+    async fn the_second_requests_are_of_the_attempts_of_a_round() {
+        let limits = FetchLimits::default();
+        let late = Duration::from_millis(1500);
+        let silent = limits.request_time + ANSWER_GRACE;
+        // The second request goes `hedge_after` after the first one, and the third one that long
+        // after the second one, which has the place of the first one by then. With peers that do
+        // not answer, the third one goes when the first one is over. It has no second request.
+        // In the last case the second request is over before the first one.
+        let cases = [
+            (vec![], Turn::Empty(late), 2 * limits.hedge_after + late),
+            (vec![], Turn::Never, silent + silent),
+            (vec![Turn::Never], Turn::Empty(NOW), silent),
+        ];
+        for (script, turn, took) in cases {
+            let (source, asked) = turns(script, turn);
+            let (fetch, _store, _dir) = fetch_from(source, [3, 9].into(), limits);
+            let start = Instant::now();
+            fetch.committed(commit(ROOT, SLOT));
+            fetch.needed(commit(ROOT, SLOT));
+            ended(&fetch, ROOT, FetchResult::GaveUp).await;
+            assert_eq!(
+                (asked.count(), start.elapsed()),
+                (limits.max_attempts, took)
+            );
+            assert_eq!(asked.open.load(Ordering::Acquire), 0, "no request goes on");
+        }
+    }
+
+    /// The first request of a job ended and the block is not complete. The second request, which
+    /// is out, goes on as its request: the job asks no peer again for the same columns, and does
+    /// not end because cl-p2p has no other peer for them.
+    #[tokio::test(start_paused = true)]
+    async fn the_second_request_goes_on_when_the_first_one_ends() {
+        const WAIT: Duration = Duration::from_millis(300);
+        let (source, asked) = turns([Turn::Only(vec![3]), Turn::After(WAIT)], Turn::NoPeer);
+        let (fetch, _store, _dir) = fetch_from(source, [3, 9].into(), FetchLimits::default());
+        let start = Instant::now();
+        fetch.expected(commit(ROOT, SLOT));
+        tokio::time::sleep(WAIT / 2).await;
+        // One answer is here, and the request for the other column is out.
+        fetch.committed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        assert_eq!((start.elapsed(), asked.count()), (WAIT, 2));
+    }
+
+    /// The requests that are out stay within [`FetchLimits::max_jobs`], with the second requests:
+    /// a new job takes the place of one, and a job takes a request that was ahead as its second
+    /// one only if it has a place.
+    #[tokio::test(start_paused = true)]
+    async fn the_requests_that_are_out_stay_within_the_limit() {
+        let (source, asked) = turns([], Turn::Never);
+        let limits = FetchLimits {
+            max_jobs: 2,
+            ..FetchLimits::default()
+        };
+        let (fetch, _store, _dir) = fetch_from(source, [3].into(), limits);
+        fetch.committed(commit(ROOT, SLOT));
+        fetch.needed(commit(ROOT, SLOT));
+        tokio::time::sleep(limits.hedge_after + Duration::from_millis(1)).await;
+        assert_eq!(asked.open.load(Ordering::Acquire), 2, "a second peer");
+        fetch.committed(commit(Root::repeat_byte(8), SLOT));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!((asked.count(), asked.most.load(Ordering::Acquire)), (3, 2));
+        // The second request that lost its place was one of the requests of its round.
+        ended(&fetch, ROOT, FetchResult::GaveUp).await;
+        let of_root = |all: &[(Root, BTreeSet<ColumnIndex>)]| {
+            all.iter().filter(|(root, _)| *root == ROOT).count()
+        };
+        assert_eq!(of_root(&asked.all.lock().unwrap()), limits.max_attempts);
+        assert_eq!(asked.most.load(Ordering::Acquire), 2);
+
+        let (source, asked) = turns([Turn::Only(vec![3])], Turn::Never);
+        let limits = FetchLimits {
+            max_jobs: 1,
+            ..FetchLimits::default()
+        };
+        let (fetch, _store, _dir) = fetch_from(source, [3, 9].into(), limits);
+        fetch.expected(commit(ROOT, SLOT));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        fetch.committed(commit(ROOT, SLOT));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        // The check of the answer that was here, and then one request: never both.
+        assert_eq!((asked.count(), asked.most.load(Ordering::Acquire)), (3, 1));
     }
 
     fn commit(root: Root, slot: Slot) -> CommittedBlock {
