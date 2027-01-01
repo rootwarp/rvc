@@ -660,4 +660,22 @@ impl Walk {
             _ => Err(ReadError::Internal),
         }
     }
+
+    /// Where the bytes of the list `name` start and end in the SSZ.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Internal`] before the fixed part is whole, and for a field that is in it.
+    pub(crate) fn span(&self, name: &str) -> Result<(usize, usize), ReadError> {
+        let field = self.field(name)?;
+        let offset = self
+            .head
+            .get(field.at..field.at + 4)
+            .ok_or(ReadError::Internal)?;
+        let offset = u32::from_le_bytes(offset.try_into().map_err(|_| ReadError::Internal)?);
+        match usize::try_from(offset) {
+            Ok(start) if !field.is_fixed() => Ok((start, field.end)),
+            _ => Err(ReadError::Internal),
+        }
+    }
 }

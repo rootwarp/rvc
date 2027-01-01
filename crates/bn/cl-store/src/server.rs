@@ -61,21 +61,25 @@
 //!   then asks cl-chain from the slot after the last block served here. cl-chain serves the whole
 //!   range when nothing is served here.
 //! - `GetState` answers `root`, `fork`, `finality_checkpoints` and `validators` from a stored
-//!   epoch snapshot, decoded as the fork of that state's slot. A slot, a name or a root with
+//!   epoch snapshot, hashed as the fork of that state's slot, one part at a time (`crate::state`). A
+//!   read takes its share of [`STATE_READ_BYTES`] first, and one with no share is
+//!   `RESOURCE_EXHAUSTED`, unread. A slot, a name or a root with
 //!   no row is `NOT_FOUND`. An empty path (full SSZ) is `UNIMPLEMENTED`: a beacon state does
 //!   not fit one unary envelope. `params_json` over 64 KiB is `INVALID_ARGUMENT`
 //!   (`ERROR_CODE_CONTRACT_VIOLATION`), and so are more than [`MAX_FILTER_IDS`] ids in it. At most
 //!   [`MAX_STATE_READS`] of these reads run at
 //!   once; a call past them is `UNAVAILABLE`, unread. `GetValidators` is the unfiltered list:
-//!   one JSON chunk at a time. The open and the decode use the call deadline. Emitting uses
+//!   one JSON chunk at a time. The open and its proof use the call deadline. Emitting uses
 //!   [`VALIDATOR_STREAM_TIMEOUT`], and a chunk the reader does not take within
-//!   [`VALIDATOR_CHUNK_SEND_TIMEOUT`] drops the permit and the decoded state. Either
+//!   [`VALIDATOR_CHUNK_SEND_TIMEOUT`] drops the permit and the share of the state. Either
 //!   wait ends the gRPC stream with `DEADLINE_EXCEEDED`, not a clean close. A failure
 //!   before the first chunk fails the call. A failure after a chunk is an error body.
 //!   An empty list is one empty chunk, so the body still carries `ReadMeta`.
 //!   `GetStateSsz` streams the stored SSZ of one snapshot, a chunk of at most
 //!   `MAX_PAYLOAD_SIZE` at a time, all from one stored row. A chunk that the client does not take
-//!   within [`STATE_CHUNK_SEND_TIMEOUT`] ends it `DEADLINE_EXCEEDED`, and frees the state.
+//!   within [`STATE_CHUNK_SEND_TIMEOUT`] ends it `DEADLINE_EXCEEDED`, and frees the state. Both
+//!   streams read the state a second time, a part at a time: a part that was pruned or changed after
+//!   the proof ends the stream with an error, never as a whole one.
 //! - `GetEnvelopesByRange` and `GetEnvelopesByRoot` serve the payload envelopes of finalized blocks
 //!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
 //!   envelope). Their last body says where the next call goes on. A range ends before a block whose
@@ -134,6 +138,7 @@ use crate::{
         Stamped,
     },
     recover::Recovering,
+    state::Budget,
 };
 
 /// The callers of every `StoreService` method.
@@ -193,9 +198,9 @@ pub fn store_acl(callers: Callers) -> Result<MethodAcl, AclError> {
 /// How long one call's reads may take, unless [`StoreServer::with_timeout`] says otherwise or the
 /// caller's `grpc-timeout` is sooner.
 ///
-/// The longest is the open of a Hoodi state for a validator list. On an Apple M5 Pro under load it takes
-/// 1.0 s with two hash threads and 1.5 s with one. Most of that is the state root, and it uses each core.
-/// `measures_the_open_of_a_hoodi_sized_state` measures a host.
+/// The longest is the read of a Hoodi state, which is hashed on one thread for each view. On an Apple
+/// M5 Pro under load that takes 1.0 s for 1,738,190 validators.
+/// `measures_each_view_of_a_hoodi_sized_state` measures a host.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a `GetBlocksByHead` stream may run \[est\]: 10 s, past the 9.5 s cl-p2p's
@@ -246,10 +251,16 @@ pub const MAX_ENVELOPE_READS: usize = 4;
 pub const MAX_CALLER_ENVELOPE_ANSWERS: usize = MAX_UNSENT_ANSWERS / CALLERS.len();
 const _: () = assert!(MAX_CALLER_ENVELOPE_ANSWERS > MAX_ENVELOPE_READS);
 
-/// State reads at once. A Hoodi `BeaconState` is about 234 MB. cl-store's `MemoryMax` is 512M.
-/// Two of those copies fit (468 MB). Three do not (702 MB). A call past the two is
-/// `UNAVAILABLE` before any read.
+/// State reads at once: each one hashes a state on a blocking thread for about a second, and a stream
+/// holds its place until its last chunk has room to leave. A call past the two is `UNAVAILABLE` before
+/// any read. Their memory together is bounded by [`STATE_READ_BYTES`], not by this number.
 pub const MAX_STATE_READS: usize = 2;
+
+/// The memory that the state reads may take together: half of the `MemoryMax` of cl-store (512M, ARCH §9).
+/// The other half is for the other answers and for the process. A read takes its share before its first
+/// part: at most 90 MiB for the 1,738,190 validators of Hoodi, so two fit. With no share left it is
+/// `RESOURCE_EXHAUSTED`, unread. The last chunk of an SSZ stream keeps its part until the stream is dropped.
+pub const STATE_READ_BYTES: usize = 256 << 20;
 
 /// The most validator ids in one `params_json`: the ID list of about 1000 that `store.proto` gives
 /// room for. 64 KiB holds 648 pubkeys at most, so this bounds a list of short indices. cl-api
@@ -264,16 +275,16 @@ pub const STATE_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long one unread validator chunk may wait.
 ///
-/// The decoded Hoodi state is about 234 MB and this stream holds one of [`MAX_STATE_READS`].
+/// This stream holds its share of [`STATE_READ_BYTES`] and one of [`MAX_STATE_READS`].
 /// A reader that does not take the next frame within this time is stalled: the forwarder
 /// marks the stream aborted and returns, the blocking task sees the closed channel, and
 /// the permit and the state drop. The response then ends `DEADLINE_EXCEEDED`.
 pub const VALIDATOR_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long `GetValidators` may emit after the snapshot is decoded.
+/// How long `GetValidators` may emit after the snapshot is proven.
 ///
 /// Hoodi has 1,664,885 validators in chunks of 32 rows, so that list is 52,028 chunks,
-/// about 774 MB of beacon-API JSON. The open and the decode stay on [`DEFAULT_TIMEOUT`].
+/// about 774 MB of beacon-API JSON. The open and its proof stay on [`DEFAULT_TIMEOUT`].
 /// A millisecond a chunk finishes that JSON in under a minute; three minutes also covers
 /// a reader taking the body. A generator past this drops the state and ends the stream
 /// `DEADLINE_EXCEEDED`.
@@ -316,11 +327,16 @@ pub struct StoreServer {
     envelope_reads: AnswerPlaces,
     /// State reads in flight ([`MAX_STATE_READS`]).
     state_reads: Arc<Semaphore>,
+    /// The memory of those reads together ([`STATE_READ_BYTES`]).
+    state_bytes: Budget,
     /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
     columns: Option<Arc<Recovering<Columns>>>,
     /// Fail `GetValidators` after this many chunks. `Some(0)` fails before any chunk.
     #[cfg(any(test, feature = "test-hooks"))]
     validator_stop: Option<usize>,
+    /// The blocking task of a `GetStateSsz` calls it when its read is over.
+    #[cfg(test)]
+    state_read_done: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl StoreServer {
@@ -344,9 +360,12 @@ impl StoreServer {
             column_reads: AnswerPlaces::new(MAX_COLUMN_READS, MAX_UNSENT_ANSWERS),
             envelope_reads: AnswerPlaces::new(MAX_ENVELOPE_READS, MAX_CALLER_ENVELOPE_ANSWERS),
             state_reads: Arc::new(Semaphore::new(MAX_STATE_READS)),
+            state_bytes: Budget::new(STATE_READ_BYTES),
             columns: None,
             #[cfg(any(test, feature = "test-hooks"))]
             validator_stop: None,
+            #[cfg(test)]
+            state_read_done: None,
         }
     }
 
@@ -401,6 +420,18 @@ impl StoreServer {
     #[cfg(test)]
     fn with_state_reads(mut self, reads: usize) -> Self {
         self.state_reads = Arc::new(Semaphore::new(reads));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_state_bytes(mut self, bytes: usize) -> Self {
+        self.state_bytes = Budget::new(bytes);
+        self
+    }
+
+    #[cfg(test)]
+    fn after_state_read(mut self, done: impl Fn() + Send + Sync + 'static) -> Self {
+        self.state_read_done = Some(Arc::new(done));
         self
     }
 
@@ -643,6 +674,16 @@ impl CallerWait {
     }
 }
 
+/// What the blocking task of a `GetStateSsz` sends: the stamp, whether the state is proven finalized and
+/// its slot, then its root and the bytes of its SSZ; then each chunk.
+enum SszNote {
+    Head((Stamp, bool, u64), Root, usize),
+    Chunk(Vec<u8>),
+    Failed(ReadError),
+    /// The last chunk, with what the read held: its share of the budget and its place.
+    Last(Vec<u8>, OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+}
+
 enum ValidatorNote {
     Head(crate::state::ValidatorHead),
     Chunk(Vec<u8>),
@@ -654,6 +695,7 @@ enum ValidatorNote {
 fn drive_validators(
     store: Arc<Recovering>,
     ask: crate::state::Ask,
+    budget: Budget,
     opened_by: Deadline,
     caller: &CallerWait,
     stop_after: Option<usize>,
@@ -663,8 +705,8 @@ fn drive_validators(
         let _ = tx.blocking_send(ValidatorNote::Failed(ReadError::Overloaded));
         return;
     }
-    let opened = match store.read(|reader| crate::state::open_validators(reader, &ask, &opened_by))
-    {
+    let open = |reader: &Reader| crate::state::open_validators(reader, &ask, &budget, &opened_by);
+    let mut opened = match store.read(open) {
         Ok(opened) => opened,
         Err(err) => {
             let _ = tx.blocking_send(ValidatorNote::Failed(err));
@@ -679,7 +721,8 @@ fn drive_validators(
     }
     // The 2 s call deadline covered the open. The list has its own bound.
     let streaming = caller.reads.within(VALIDATOR_STREAM_TIMEOUT);
-    if let Err(err) = opened.write(&streaming, stop_after, |chunk| {
+    // Each piece of the registry has the reader of its time: the env can be reopened between two.
+    if let Err(err) = opened.write(&|| store.reader(), &streaming, stop_after, |chunk| {
         tx.blocking_send(ValidatorNote::Chunk(chunk))
             .map_err(|_| ReadError::Unavailable)
     }) {
@@ -733,7 +776,7 @@ async fn forward_validators(
             ValidatorNote::Head(_) => (Err(status(ReadError::Internal)), true),
         };
         // A send that times out sets the flag and drops `notes` on return, so the
-        // blocking task releases the decoded state and the state-read permit. The
+        // blocking task releases its share of the state and the state-read permit. The
         // response stream then ends `DEADLINE_EXCEEDED` once the queued frame is taken.
         if !send_chunk(&tx, frame, stream_end).await {
             abort();
@@ -1165,10 +1208,11 @@ impl StoreService for Rpc {
             spe,
             schedule: *self.link.schedule(),
         };
+        let budget = self.state_bytes.clone();
         let read = self
             .blocking(&caller, move |r, d| {
                 let _permit = permit;
-                crate::state::read(r, &ask, d)
+                crate::state::read(r, &ask, &budget, d)
             })
             .await?;
         Ok(Response::new(pb::GetStateResponse {
@@ -1219,9 +1263,10 @@ impl StoreService for Rpc {
         let (notes_tx, mut notes_rx) = mpsc::channel(1);
         let store = Arc::clone(&self.store);
         let (opened_by, emits) = (self.deadline(&caller), caller.clone());
+        let budget = self.state_bytes.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            drive_validators(store, ask, opened_by, &emits, stop_after, notes_tx);
+            drive_validators(store, ask, budget, opened_by, &emits, stop_after, notes_tx);
         });
         let head = match notes_rx.recv().await {
             Some(ValidatorNote::Head(head)) => head,
@@ -1257,9 +1302,6 @@ impl StoreService for Rpc {
         let permit = Arc::clone(&self.state_reads)
             .try_acquire_owned()
             .map_err(|_| status(ReadError::Unavailable))?;
-        // Shared with the read, so a caller gone while it runs does not free the place early.
-        let permit = Arc::new(permit);
-        let held = Arc::clone(&permit);
         let ask = crate::state::Ask {
             id,
             view: crate::state::View::Root,
@@ -1270,60 +1312,124 @@ impl StoreService for Rpc {
             spe: self.link.slots_per_epoch().max(1),
             schedule: *self.link.schedule(),
         };
-        let read = self
-            .blocking(&caller, move |r, d| {
-                let _held = held;
-                crate::state::read_ssz(r, &ask, d)
-            })
-            .await?;
-        let hello = pb::GetStateSszResponse::hello(self.hello()?);
-        let meta = read_meta(&read.stamp, read.value.finalized);
-        let slot = read.value.slot;
-        let root = read.value.root;
-        let ssz = read.value.ssz;
-        let ssz_len = u64::try_from(ssz.len()).map_err(|_| status(ReadError::Internal))?;
-        let parts = ssz.len().div_ceil(crate::stamp::MAX_SSZ_BYTES).max(1);
-        let link = self.link.clone();
-        let bodies = (0..parts).map(move |index| {
-            let seq = u64::try_from(index)
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| status(ReadError::Internal))?;
-            let start = index.saturating_mul(crate::stamp::MAX_SSZ_BYTES);
-            let end = start
-                .saturating_add(crate::stamp::MAX_SSZ_BYTES)
-                .min(ssz.len());
-            let part = ssz
-                .get(start..end)
-                .ok_or_else(|| status(ReadError::Internal))?
-                .to_vec();
-            let chunk = state_envelope(&link, slot, root, seq, part)?;
-            Ok(pb::GetStateSszResponse::body(pb::GetStateSszResponseBody {
-                chunk: Some(chunk),
-                meta: Some(meta.clone()),
-                error: None,
-                ssz_len,
-            }))
+        // The blocking task has the place and the share until the last chunk takes them to the forwarder,
+        // or until the client is stalled or the caller is gone.
+        let (notes_tx, mut notes_rx) = mpsc::channel(1);
+        let store = Arc::clone(&self.store);
+        let (opened_by, reads, timeout) = (self.deadline(&caller), caller.clone(), self.timeout);
+        let budget = self.state_bytes.clone();
+        #[cfg(test)]
+        let read_done = self.state_read_done.clone();
+        tokio::task::spawn_blocking(move || {
+            let open = |reader: &Reader| crate::state::open_ssz(reader, &ask, &budget, &opened_by);
+            let mut place = Some(permit);
+            let mut opened = match store.read(open) {
+                Ok(read) => {
+                    let head = (read.stamp, read.value.finalized, read.value.slot);
+                    let head = SszNote::Head(head, read.value.root, read.value.len);
+                    if notes_tx.blocking_send(head).is_err() {
+                        return;
+                    }
+                    read.value
+                }
+                Err(err) => return drop(notes_tx.blocking_send(SszNote::Failed(err))),
+            };
+            // Each piece is read under a call timeout of its own, as a block of a range is.
+            let by = || reads.reads.within(timeout);
+            let sent = opened.write(&|| store.reader(), &by, |chunk, share| {
+                // The read is over at the last chunk. Its share and its place go with that chunk, so
+                // they do not wait for this task: the forwarder frees them before the chunk leaves.
+                let note = match share {
+                    Some(share) => SszNote::Last(chunk, share, place.take()),
+                    None => SszNote::Chunk(chunk),
+                };
+                let sent = notes_tx.blocking_send(note);
+                sent.map_err(|_| ReadError::Unavailable)
+            });
+            if let Err(err) = sent {
+                let _ = notes_tx.blocking_send(SszNote::Failed(err));
+            }
+            #[cfg(test)]
+            read_done.iter().for_each(|done| done());
         });
+        let (stamp, finalized, slot, root, len) = match notes_rx.recv().await {
+            Some(SszNote::Head((stamp, finalized, slot), root, len)) => {
+                (stamp, finalized, slot, root, len)
+            }
+            Some(SszNote::Failed(err)) => return Err(status(err)),
+            Some(SszNote::Chunk(_) | SszNote::Last(..)) | None => {
+                return Err(status(ReadError::Internal))
+            }
+        };
+        let hello = pb::GetStateSszResponse::hello(self.hello()?);
+        let meta = read_meta(&stamp, finalized);
+        let ssz_len = u64::try_from(len).map_err(|_| status(ReadError::Internal))?;
+        let link = self.link.clone();
         let (tx, rx) = mpsc::channel(1);
         let aborted = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&aborted);
         ipc::spawn_in_span(async move {
-            // Held with the state until the last chunk is on its way or the client is stalled.
-            let _permit = permit;
-            for frame in std::iter::once(Ok(hello)).chain(bodies) {
-                if !send_by(&tx, frame, caller.send_by(STATE_CHUNK_SEND_TIMEOUT)).await {
+            let mut frame = Ok(hello);
+            let mut seq = 0u64;
+            // What the read held, once its last chunk is here.
+            let mut held = None;
+            let mut last = false;
+            loop {
+                last |= frame.is_err();
+                // Room for the frame first: a client that does not read keeps the place (#1636).
+                let until = caller.send_by(STATE_CHUNK_SEND_TIMEOUT);
+                let Ok(Ok(room)) = tokio::time::timeout_at(until, tx.reserve()).await else {
                     // Before `tx` drops: the stream reads it at the end of its frames.
                     flag.store(true, Ordering::Release);
                     return;
+                };
+                // Then the share and the place, before the last chunk leaves: a client that has each
+                // byte of a state can ask for the next one at once. The part of the share for that
+                // chunk goes with it, until the HTTP/2 layer takes the end or the client is gone.
+                let tail = held.take().and_then(|(mut share, chunk, _place)| {
+                    OwnedSemaphorePermit::split(&mut share, chunk)
+                });
+                room.send(frame.map(|frame| (frame, tail)));
+                if last {
+                    return;
                 }
+                let (part, read) = match notes_rx.recv().await {
+                    Some(SszNote::Chunk(part)) => (Ok(part), None),
+                    Some(SszNote::Last(part, share, place)) => {
+                        let chunk = part.len().div_ceil(crate::state::BUDGET_UNIT);
+                        (Ok(part), Some((share, chunk, place)))
+                    }
+                    // A piece that cannot be read ends the stream with its status: a cut state does
+                    // not look finished.
+                    Some(SszNote::Failed(err)) => (Err(status(err)), None),
+                    // No last chunk, and the blocking task is gone: the state is cut.
+                    Some(SszNote::Head(..)) | None => (Err(status(ReadError::Internal)), None),
+                };
+                (last, held) = (read.is_some(), read);
+                seq += 1;
+                frame = part.and_then(|part| {
+                    let chunk = state_envelope(&link, slot, root, seq, part)?;
+                    Ok(pb::GetStateSszResponse::body(pb::GetStateSszResponseBody {
+                        chunk: Some(chunk),
+                        meta: Some(meta.clone()),
+                        error: None,
+                        ssz_len,
+                    }))
+                });
             }
         });
-        Ok(Response::new(Box::pin(ForwardedStream {
+        let frames = ForwardedStream {
             inner: ReceiverStream::new(rx),
             aborted,
             reported: false,
-        })))
+        };
+        // The part of the share that came with the last chunk, until this stream is dropped.
+        let mut tails = Vec::new();
+        Ok(Response::new(Box::pin(frames.map(move |frame| {
+            let (frame, tail) = frame?;
+            tails.extend(tail);
+            Ok(frame)
+        }))))
     }
 
     async fn get_data_columns(
@@ -3133,6 +3239,64 @@ mod tests {
         assert!(served.into_inner().json.windows(4).any(|b| b == b"root"));
     }
 
+    /// #2147: a state read with no share of the byte budget is `RESOURCE_EXHAUSTED` in each of the three
+    /// calls, and the service answers the next call.
+    #[tokio::test]
+    async fn a_state_read_past_the_byte_budget_is_refused_and_the_service_answers_on() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = crate::fixture::Chain::open(dir.path(), true);
+        let link = crate::fixture::minimal_link();
+        let server = StoreServer::new(link.clone(), Arc::new(chain.reader()));
+        let slot = || {
+            Some(pb::BlockId {
+                id: Some(Id::Slot(8)),
+            })
+        };
+        let state = || {
+            Request::new(pb::GetStateRequest {
+                id: slot(),
+                path: "finality_checkpoints".into(),
+                ..Default::default()
+            })
+        };
+        // Less than the fixed part of a read, so no state has a share.
+        let small = Rpc(server.clone().with_state_bytes(1 << 20));
+        let refused = small.get_state(state()).await.expect_err("no share");
+        assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+        assert_eq!(
+            ipc::error::error_from_status(&refused).code,
+            ErrorCode::Overloaded as i32
+        );
+        let ssz = pb::GetStateSszRequest {
+            id: slot(),
+            by_block_root: false,
+            hello: Some(link.local()),
+        };
+        let refused = small.get_state_ssz(Request::new(ssz)).await.err();
+        assert_eq!(
+            refused.map(|status| status.code()),
+            Some(Code::ResourceExhausted)
+        );
+        let list = pb::GetValidatorsRequest {
+            id: slot(),
+            hello: Some(link.local()),
+            ..Default::default()
+        };
+        let refused = small.get_validators(Request::new(list)).await.err();
+        assert_eq!(
+            refused.map(|status| status.code()),
+            Some(Code::ResourceExhausted)
+        );
+        let head = small.get_chain_head(Request::new(Default::default())).await;
+        assert!(head.is_ok(), "the service answers: {head:?}");
+        let served = Rpc(server).get_state(state()).await.expect("a share");
+        assert!(served
+            .into_inner()
+            .json
+            .windows(9)
+            .any(|b| b == b"finalized"));
+    }
+
     /// A list of [`MAX_FILTER_IDS`] ids is served. One id more is refused before any read, although
     /// its `params_json` is under 64 KiB.
     #[tokio::test]
@@ -3567,10 +3731,105 @@ mod tests {
             assert_eq!(rpc.state_reads.available_permits(), 0);
             let free = tokio::time::timeout(held * 2, rpc.state_reads.acquire()).await;
             drop(free.expect("the place of the stalled stream").unwrap());
+            assert_eq!(
+                rpc.state_bytes.free(),
+                STATE_READ_BYTES,
+                "its chunk is dropped"
+            );
             assert_eq!(start.elapsed().as_secs(), held.as_secs(), "{wait:?}");
             let end = stalled.collect::<Vec<_>>().await.pop().unwrap();
             assert_eq!(end.unwrap_err().code(), Code::DeadlineExceeded);
         }
+    }
+
+    /// A client that has the last chunk of a state asks for the next state at once, and gets it: the
+    /// place and the share of the read are free before that chunk leaves. They do not wait for the
+    /// blocking task of the read, which a runner with no free CPU runs late. Here it never ends.
+    #[tokio::test]
+    async fn the_place_of_a_state_read_is_free_before_its_last_chunk_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = crate::fixture::Chain::open(dir.path(), true);
+        let link = crate::fixture::minimal_link();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let parked = move || drop(gate.lock().map(|gate| gate.recv()));
+        let server = StoreServer::new(link.clone(), Arc::new(chain.reader()));
+        // One place, and a budget with room for the share of one read.
+        let server = server.with_state_reads(1).with_state_bytes(100 << 20);
+        let rpc = Rpc(server.after_state_read(parked));
+        let mut streams = Vec::new();
+        for download in 0..3 {
+            let stream = rpc.get_state_ssz(state_of_slot_8(&link)).await;
+            let mut stream = stream
+                .unwrap_or_else(|refused| panic!("download {download}: {refused:?}"))
+                .into_inner();
+            let mut left = None;
+            while left != Some(0) {
+                let frame = stream.next().await.expect("a frame").expect("no error");
+                if let Some(pb::get_state_ssz_response::Frame::Body(body)) = frame.frame {
+                    let chunk = body.chunk.expect("a chunk").ssz.len() as u64;
+                    left = Some(left.unwrap_or(body.ssz_len) - chunk);
+                }
+            }
+            // Not read to its end, as a client that has each byte of its download.
+            streams.push(stream);
+        }
+        drop(open);
+    }
+
+    fn state_of_slot_8(link: &Link) -> Request<pb::GetStateSszRequest> {
+        Request::new(pb::GetStateSszRequest {
+            id: Some(pb::BlockId {
+                id: Some(Id::Slot(8)),
+            }),
+            by_block_root: false,
+            hello: Some(link.local()),
+        })
+    }
+
+    /// Clients that do not take the last chunk of a state: the budget counts each chunk until its
+    /// stream is dropped. A further read is refused when the budget is full.
+    #[tokio::test]
+    async fn an_unread_last_chunk_stays_in_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = crate::fixture::Chain::open(dir.path(), true);
+        let link = crate::fixture::minimal_link();
+        let server = StoreServer::new(link.clone(), Arc::new(chain.reader()));
+        let request = || state_of_slot_8(&link);
+        // A client that has the hello, and not the chunk after it, which is the last one.
+        async fn stalled(
+            rpc: &Rpc,
+            request: Request<pb::GetStateSszRequest>,
+        ) -> (usize, impl Sized) {
+            let before = rpc.state_bytes.free();
+            let mut stream = rpc.get_state_ssz(request).await.unwrap().into_inner();
+            let share = before - rpc.state_bytes.free();
+            stream.next().await.expect("the hello").expect("no error");
+            // The last chunk has room now, so the read gave its places back.
+            drop(rpc.state_reads.acquire_many(MAX_STATE_READS as u32).await);
+            (share, stream)
+        }
+        let rpc = Rpc(server.clone());
+        let whole = rpc.state_bytes.free();
+        let (share, stream) = stalled(&rpc, request()).await;
+        let tail = whole - rpc.state_bytes.free();
+        assert!(0 < tail && tail < share, "the chunk has {tail} of {share}");
+        drop(stream);
+        assert_eq!(rpc.state_bytes.free(), whole);
+
+        // Room for one read and the chunks of two clients: the third chunk leaves no share.
+        let rpc = Rpc(server.with_state_bytes(share + 2 * tail));
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            streams.push(stalled(&rpc, request()).await.1);
+        }
+        let refused = rpc.get_state_ssz(request()).await.err().expect("no share");
+        assert_eq!(refused.code(), Code::ResourceExhausted);
+        // A chunk less, and the read has its share.
+        streams.pop();
+        streams.push(stalled(&rpc, request()).await.1);
+        drop(streams);
+        assert_eq!(rpc.state_bytes.free(), share + 2 * tail);
     }
 
     #[test]

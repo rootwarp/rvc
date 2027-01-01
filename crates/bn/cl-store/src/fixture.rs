@@ -252,7 +252,8 @@ impl Chain {
                 spe: SPE,
                 schedule: schedule(),
             };
-            Ok(state::read(&reader, &ask, deadline)?.value.json)
+            let budget = state::Budget::new(crate::server::STATE_READ_BYTES);
+            Ok(state::read(&reader, &ask, &budget, deadline)?.value.json)
         })
     }
 

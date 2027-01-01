@@ -19,9 +19,17 @@ cl-chain now stores a large state snapshot in parts, and upgrades the store to s
 
 The first import of an epoch commits the parts of a large state before its own transaction. When that import then fails, cl-chain deletes the parts. `/metrics` of cl-chain now counts this: `chain_block_import_failed_after_state_parts_total` (these imports), `chain_state_part_wasted_commits_total` (their part commits) and the histogram `chain_state_part_delete_seconds` (the delete of the parts of one import, with the read of their keys). The three have no label, and an import that passes does not move them. The part commits of a failed import are not in `chain_state_part_commit_seconds` (#2109).
 
+## cl-store: a read of a stored state stays under the memory limit
+
+A read of a stored epoch state inflated and decoded the whole `BeaconState`, also for `root`, `fork` and `finality_checkpoints`. For a state with the 1,738,190 validators of Hoodi (244 MB of SSZ) that was 877 MiB of heap in each view, over `MemoryMax=512M` of `ethswarm-store.service`. cl-store now reads a state one stored part at a time and hashes it from its SSZ, with no decoded state. The root of the state is still proven in every view. The same state now takes at most 27 MiB for `root`, `fork`, `finality_checkpoints` and `validators` with ids, 40 MiB for the whole validator list and 34 MiB for the SSZ of the debug route (plus chunks of 10 MiB on their way to the client). The read takes about 1.0 s on one thread of an Apple M5 Pro. The measurement is `measures_each_view_of_a_hoodi_sized_state` in `crates/bn/cl-store/src/state.rs`.
+
+The state reads of one cl-store together have a budget of 256 MiB, half of `MemoryMax`, which stays 512M. A read takes its share before its first part. A read with no share left is refused with `RESOURCE_EXHAUSTED` (`ERROR_CODE_OVERLOADED`), and the service stays up. A state of this size that is one snappy value in its row (a store of schema 3) is in memory whole, so it is refused in this way. cl-chain stores such a state in parts since schema 4.
+
+The validator list and the SSZ read the parts a second time while they stream. A state that cl-chain prunes during the stream ends that stream with an error, and the client asks again (#2147).
+
 ## cl-store: a validator list opens faster
 
-The root of a `Validator` is computed with fewer steps. On an Apple M5 Pro under load, the open of a state with 1,664,885 validators went from about 2.3 s to 1.5 s with one hash thread, and from 1.4 s to 1.0 s with two. The deadline of the open stays 2 s, and the memory is the same. A host with one slow core can still answer 503. The measurement is `measures_the_open_of_a_hoodi_sized_state` in `crates/bn/cl-store/src/state.rs` (#2109).
+The root of a `Validator` is computed with fewer steps. On an Apple M5 Pro under load, the open of a state with 1,664,885 validators went from about 2.3 s to 1.5 s with one hash thread, and from 1.4 s to 1.0 s with two. The deadline of the open stays 2 s, and the memory is the same. A host with one slow core can still answer 503. The measurement was `measures_the_open_of_a_hoodi_sized_state`; #2147 replaced it with `measures_each_view_of_a_hoodi_sized_state` in `crates/bn/cl-store/src/state.rs` (#2109).
 
 ## cl-verify: pubkey feed lag metrics and JSON logs
 

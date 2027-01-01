@@ -2,7 +2,7 @@
 //!
 //! - [`reader`]: the env opened read-only (`MDBX_RDONLY`). Every read is one read transaction
 //!   that reads the stamp row with its data, under a per-call deadline; no stamp, no data.
-//!   A state is decoded after its transaction ends.
+//!   A state is hashed a part at a time, each part after its transaction ends.
 //! - `ranges`: finalized block ranges ([`Reader::finalized_rows`], then
 //!   [`Reader::finalized_block`] for each), under the same rules,
 //!   from the finalized slot index cl-chain writes: any depth in one seek; and finalized blocks

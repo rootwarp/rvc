@@ -170,7 +170,7 @@ if [[ $gate == contracts ]]; then
     "chain: PayloadEnvelopesByRange|$bn/cl-chain/src/reqresp/envelopes.rs|full.push((slot, root));|0|proto_chain_request"
     "chain: BootstrapStream|$bn/cl-chain/src/import/bootstrap.rs|ssz.append(&mut chunk.ssz);|0|proto_chain_request"
     "store: GetBlock|$bn/cl-store/src/server.rs|Some(Id::Named(name)) if name == \"head\" => BlockRef::Head,|0|proto_store_request"
-    "store: GetState|$bn/cl-store/src/state.rs|StateRef::Justified => justified(reader, ask, spe, deadline),|0|proto_store_request"
+    "store: GetState|$bn/cl-store/src/state.rs|StateRef::Justified => justified(reader, ask, spe, budget, deadline),|0|proto_store_request"
     "store: GetBlocksByRange|$bn/cl-store/src/ranges.rs|rows.push(FinalizedRow { slot, root });|0|proto_store_request"
     "store: GetEnvelopesByRange|$bn/cl-store/src/envelopes.rs|if !answer.take(at, full, &row.ssz) {|0|proto_store_request"
     "store: GetDataColumnsByRange|$bn/cl-store/src/ranges.rs|served.extend(got.into_iter().map(|0|proto_store_request"
