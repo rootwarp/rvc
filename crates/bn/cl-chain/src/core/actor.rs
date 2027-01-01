@@ -620,7 +620,9 @@ use crate::persist::confirmed_root;
 use crate::persist::envelopes;
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
-use crate::persist::state_snapshot::{self, opens_epoch, KEPT_LEAVES};
+use crate::persist::state_snapshot::{
+    self, opens_epoch, KEPT_LEAVES, MAX_PARTS_PER_DROP, MAX_WAITING_PARTS,
+};
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::key_feeds::KeyFeeds;
@@ -1656,6 +1658,8 @@ enum Event<E: Preset> {
     Item(Item<E>),
     /// Checked blocks below the anchor, to store.
     Backfill(BackfillItem),
+    /// Some parts of the pruned state snapshots, to delete.
+    DropParts,
     /// The states of a rebuild that ran off the core.
     Rebuilt(Rebuilt<E>),
 }
@@ -1849,6 +1853,9 @@ pub struct ChainCore<E: Preset> {
     imports: Option<ImportStore>,
     /// `None` until [`Self::with_disk_budget`]: an import writes the block and no epoch snapshot.
     disk_budget: Option<Arc<DiskAccount>>,
+    /// The slot of the wall clock at which the last delete of parts of pruned state snapshots failed.
+    /// The next one comes in a later slot, and takes one part.
+    parts_failed: Option<Slot>,
     /// `None` until [`Self::with_floor`]: the free space stops no import.
     floor: Option<Arc<FloorWatcher>>,
     /// Told of each step of [`Self::restore_fork_choice`].
@@ -1997,6 +2004,7 @@ impl<E: Preset> ChainCore<E> {
             gate: None,
             imports: None,
             disk_budget: None,
+            parts_failed: None,
             floor: None,
             restore_progress: None,
             import_lost: false,
@@ -3103,6 +3111,8 @@ impl<E: Preset> ChainCore<E> {
         let mut behind = false;
         // `true` after a turn of an accepted envelope: an item of the queues goes before the next.
         let mut item_first = false;
+        // `true` after a turn that deleted state parts: another turn goes before the next such one.
+        let mut parts_turn = false;
         // Before a block needs it: the envelope can take some rounds to come. With a later head, the
         // chain went on without that payload, which can be withheld.
         let head = self.head.block_root;
@@ -3125,6 +3135,7 @@ impl<E: Preset> ChainCore<E> {
             // The end of a wait for an envelope wakes the core as a slot start does.
             let timer = self.envelope_wake(runtime);
             let timer = timer.map_or(slot_start, |at| at.min(slot_start));
+            let parts = self.droppable_parts();
             let landing = &mut self.landing;
             let rebuilds = &mut self.rebuild_rx;
             let mut waits = Waits {
@@ -3135,6 +3146,7 @@ impl<E: Preset> ChainCore<E> {
                 item_first,
                 confirm,
                 statuses: &mut self.statuses_watch,
+                parts: PartsTurn::of(parts, parts_turn),
             };
             let reads = open && !drained;
             let next = next_event(
@@ -3162,6 +3174,7 @@ impl<E: Preset> ChainCore<E> {
                 Event::Item(_) | Event::Backfill(_) => item_first = false,
                 _ => {}
             }
+            parts_turn = matches!(event, Event::DropParts);
             if matches!(
                 event,
                 Event::Item(Item::Import(_)) | Event::Item(Item::Envelope(_))
@@ -3218,6 +3231,7 @@ impl<E: Preset> ChainCore<E> {
                     answer(reply, turn, Outcome::Ignored("an empty gossip item".into()));
                 }
                 Event::Backfill(item) => self.store_backfill(item),
+                Event::DropParts => self.drop_parts(),
             }
             self.settle_anchor(stops || queue.import.is_closed());
             self.ask_waited_envelopes();
@@ -3246,6 +3260,50 @@ impl<E: Preset> ChainCore<E> {
                 .map_err(|e| e.to_string())
         })();
         let _ = item.reply.send(wrote);
+    }
+
+    /// How many parts of pruned state snapshots a turn can delete now. 0 after a failed delete, until the
+    /// wall clock is in a later slot, and in a core that imports no more: the next start deletes them.
+    /// A slot start event is not enough: a store behind the wall clock has one in each turn.
+    fn droppable_parts(&self) -> usize {
+        let now = self.wall_slot();
+        let holds = |failed: Slot| now.is_none_or(|now| now <= failed);
+        if self.parts_failed.is_some_and(holds) || self.halted().is_some() {
+            return 0;
+        }
+        self.imports.as_ref().map_or(0, ImportStore::pruned_parts)
+    }
+
+    /// Deletes some parts of the pruned state snapshots, in a turn of its own: the delete reads a page
+    /// of each part, so it is not in an import. An error stops no import. The parts wait, and the
+    /// delete comes again in the next slot of the wall clock, with one part: a small delete needs the
+    /// fewest pages of a full store.
+    fn drop_parts(&mut self) {
+        let budget = self.disk_budget.as_deref();
+        let Some(imports) = self.imports.as_mut() else {
+            return;
+        };
+        let max = self.parts_failed.map_or(MAX_PARTS_PER_DROP, |_| 1);
+        let dropped = imports.drop_pruned_parts(budget, max);
+        self.parts_failed = None;
+        if let Err(error) = dropped {
+            self.parts_failed = Some(self.wall_slot().unwrap_or(Slot::MAX));
+            tracing::warn!(%error, "the parts of the pruned state snapshots wait for the next slot");
+        }
+    }
+
+    /// Sets the states counter of the disk budget from the stored snapshots. A start calls it after the
+    /// restore, which gives the finalized epoch ([`ImportStore::recount_states`]).
+    pub(crate) fn recount_states(&mut self) -> Result<(), StoreError> {
+        let finalized_epoch = self.store.finalized_checkpoint().epoch;
+        let anchor = self.store.block(self.store.anchor_root());
+        let trusted = anchor.map(|b| (b.slot / E::slots_per_epoch(), b.state_root.0));
+        match (self.imports.as_mut(), self.disk_budget.as_deref()) {
+            (Some(imports), Some(budget)) => {
+                imports.recount_states(budget, (finalized_epoch, trusted))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Starts a turn, and gives its number. Before its item or verdict: the limit of its ticks, the
@@ -6369,6 +6427,29 @@ struct Waits<'a, E: Preset> {
     /// The fast confirmation rule needs its update.
     confirm: bool,
     statuses: &'a mut Option<watch::Receiver<DaStatuses>>,
+    parts: PartsTurn,
+}
+
+/// When the next turn that deletes parts of pruned state snapshots comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartsTurn {
+    /// No part waits, or the delete holds.
+    No,
+    /// When the core has no other work.
+    Idle,
+    /// Before the items of the queues: too many parts wait.
+    Now,
+}
+
+impl PartsTurn {
+    /// For `waiting` parts. `after_one`: the last turn was such a delete, so another turn goes first.
+    fn of(waiting: usize, after_one: bool) -> Self {
+        match waiting {
+            0 => Self::No,
+            waiting if waiting > MAX_WAITING_PARTS && !after_one => Self::Now,
+            _ => Self::Idle,
+        }
+    }
 }
 
 /// The next event of the core, in this order:
@@ -6383,7 +6464,9 @@ struct Waits<'a, E: Preset> {
 /// - an item of `queue` while it is `open`, with the update of the fast confirmation rule before the gossip
 ///   queue;
 /// - that accepted envelope;
-/// - at once the next tick of a store that is `behind` the wall clock.
+/// - at once the next tick of a store that is `behind` the wall clock;
+/// - a delete of parts of pruned state snapshots, while `open` and the import queue is. With too many
+///   of them ([`PartsTurn::Now`]) it goes before the items of `queue`.
 ///
 /// `None` once the queues are closed and empty and nothing is waiting.
 async fn next_event<'a, E: Preset>(
@@ -6396,6 +6479,12 @@ async fn next_event<'a, E: Preset>(
     behind: bool,
 ) -> Option<Event<E>> {
     let imports = waits.paused.as_ref().is_none_or(|it| it.item.again);
+    // A core that stops deletes no part: the next start does it.
+    let parts = if open && !queue.import.is_closed() {
+        waits.parts
+    } else {
+        PartsTurn::No
+    };
     let passed = poll_fn(|_| {
         if Instant::now() < slot_start {
             Poll::Pending
@@ -6418,11 +6507,13 @@ async fn next_event<'a, E: Preset>(
         Some(item) = async { waits.freed.pop_front() } => {
             Some(Event::Item(Item::Gossip(GossipQueued::Item(Box::new(item)))))
         }
+        () = ready(()), if parts == PartsTurn::Now => Some(Event::DropParts),
         // `None` once every sender is gone. That is the core's exit, not a disabled arm:
         // a closed channel that only disables its arm would leave the slot timer running.
         event = queued(queue, imports, waits.confirm), if open => event,
         Some(root) = ready(waits.kept) => Some(Event::Kept(root)),
         () = ready(()), if behind => Some(Event::SlotStart),
+        () = ready(()), if parts != PartsTurn::No => Some(Event::DropParts),
         // Wakes an idle core: polled only if there is nothing to serve.
         Some(()) = wake_at(slot_start) => Some(Event::SlotStart),
         else => None,
@@ -6784,6 +6875,74 @@ mod tests {
             let last = queued(&mut queue, !is_paused, false).await;
             assert!(matches!(last, Some(Event::Backfill(_))));
         }
+    }
+
+    /// The next event of a core with `parts`, with no verdict, no timer and no wait.
+    async fn next_with(
+        queue: &mut CoreQueue<Minimal>,
+        parts: PartsTurn,
+        open: bool,
+    ) -> Option<Event<Minimal>> {
+        let (_landed, mut landing) = mpsc::channel(1);
+        let (_rebuilt, mut rebuilds) = mpsc::channel(1);
+        let (mut retry, mut freed, mut statuses) = (VecDeque::new(), VecDeque::new(), None);
+        let mut waits = Waits {
+            paused: None,
+            retry: &mut retry,
+            freed: &mut freed,
+            kept: None,
+            item_first: false,
+            confirm: false,
+            statuses: &mut statuses,
+            parts,
+        };
+        let far = Instant::now() + Duration::from_secs(3600);
+        let next = next_event(
+            &mut landing,
+            &mut rebuilds,
+            &mut waits,
+            queue,
+            open,
+            far,
+            false,
+        );
+        tokio::select! {
+            biased;
+            event = next => event,
+            () = ready(()) => None,
+        }
+    }
+
+    /// A delete of parts of pruned state snapshots waits for each item of the queues. With too many
+    /// parts it goes before them, for one turn in two. A core that stops deletes none.
+    #[tokio::test]
+    async fn a_delete_of_state_parts_comes_after_the_items_unless_too_many_wait() {
+        assert_eq!(PartsTurn::of(0, false), PartsTurn::No);
+        assert_eq!(PartsTurn::of(MAX_WAITING_PARTS, false), PartsTurn::Idle);
+        assert_eq!(PartsTurn::of(MAX_WAITING_PARTS + 1, false), PartsTurn::Now);
+        assert_eq!(PartsTurn::of(MAX_WAITING_PARTS + 1, true), PartsTurn::Idle);
+
+        let (sender, mut queue) = queue::<Minimal>(1);
+        let block = p2p_wire::testkit::gloas_block::<Minimal>(1);
+        let _import = sender.import(block.clone()).unwrap();
+        let first = next_with(&mut queue, PartsTurn::Idle, true).await;
+        assert!(matches!(first, Some(Event::Item(Item::Import(_)))));
+        let then = next_with(&mut queue, PartsTurn::Idle, true).await;
+        assert!(matches!(then, Some(Event::DropParts)));
+        assert!(next_with(&mut queue, PartsTurn::No, true).await.is_none());
+
+        let _import = sender.import(block).unwrap();
+        for parts in [PartsTurn::Idle, PartsTurn::Now] {
+            let stops = next_with(&mut queue, parts, false).await;
+            assert!(stops.is_none(), "a core that stops deleted parts");
+        }
+        let first = next_with(&mut queue, PartsTurn::Now, true).await;
+        assert!(matches!(first, Some(Event::DropParts)));
+        // Each sender is gone: the core stops once its queues are empty.
+        drop(sender);
+        let then = next_with(&mut queue, PartsTurn::Now, true).await;
+        assert!(matches!(then, Some(Event::Item(Item::Import(_)))));
+        assert!(next_with(&mut queue, PartsTurn::Now, true).await.is_none());
     }
 
     #[test]

@@ -155,6 +155,7 @@ pub fn arm_core<E: Preset>(
     budget.load(&env.begin_ro_txn()?)?;
     let mut core = core.with_import_store(store).with_disk_budget(budget);
     core.restore_fork_choice()?;
+    core.recount_states()?;
     Ok(core)
 }
 

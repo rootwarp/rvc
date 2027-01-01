@@ -1362,6 +1362,7 @@ async fn install_armed(
 }
 
 /// The anchor block, one states row, and its counter, charged to an account the caller does not hold.
+/// The row is above finality and is not the one of the anchor, so a start counts it.
 fn seed_states(env: &WriterEnv, chain: &Chain) -> Usage {
     let schedule = *chain.config.fork_schedule();
     let txn = txn::begin(env).unwrap();
@@ -1370,7 +1371,7 @@ fn seed_states(env: &WriterEnv, chain: &Chain) -> Usage {
             .unwrap();
     let account = Budget::new(Caps::unlimited());
     let mut state = chain.state.clone();
-    let written = state_snapshot::write(&txn, 0, &mut state, Branch::Canonical, &account).unwrap();
+    let written = state_snapshot::write(&txn, 1, &mut state, Branch::Canonical, &account).unwrap();
     let Snap::Stored {
         bytes,
         charged: true,

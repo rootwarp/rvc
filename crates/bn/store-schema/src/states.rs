@@ -9,9 +9,11 @@
 //!
 //! cl-chain commits the parts first, in transactions of their own, and then puts the record in the
 //! import transaction. So the record makes the parts valid. A part that no record counts belongs to no
-//! snapshot: a crash or a failed import left it. No reader sees it, and [`drop_orphans`] deletes it.
+//! snapshot: a crash or a failed import left it, or a prune deleted its record ([`unlink`]). No reader sees
+//! it. [`drop_parts`] deletes the parts of a pruned snapshot, and [`drop_orphans`] deletes each one.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use libmdbx::{ObjectLength, WriteFlags};
 
@@ -174,6 +176,63 @@ pub fn delete(txn: &RwTxn<'_>, epoch: u64, state_root: &Root) -> Result<bool> {
     delete_parts(txn, &parts)?;
     let table = txn.open_table(Some(STATES))?;
     Ok(txn.del(&table, key, None)?)
+}
+
+/// Deletes the `states` row of the snapshot and leaves its parts: they are then the parts of no
+/// snapshot, as after a failed import. Returns how many parts the row counted, 0 for a state that is
+/// in the row itself, and `None` without a row. [`drop_parts`] deletes those parts later, and
+/// [`drop_orphans`] does it at the next start if the process stops first.
+///
+/// MDBX reads the first page of a large value to delete it, and that page is mostly not in memory. So
+/// the import transaction deletes only this small row.
+///
+/// # Errors
+///
+/// An MDBX error.
+pub fn unlink(txn: &RwTxn<'_>, epoch: u64, state_root: &Root) -> Result<Option<u32>> {
+    let key = epoch_state_key(epoch, state_root);
+    let table = txn.open_table(Some(STATES))?;
+    let parts = match txn.get::<ObjectLength>(&table, &key)? {
+        None => return Ok(None),
+        Some(len) if *len == RECORD_LEN => {
+            let record = txn.get::<[u8; RECORD_LEN]>(&table, &key)?;
+            record.and_then(|value| Record::decode(&value)).map_or(0, |record| record.parts)
+        }
+        Some(_) => 0,
+    };
+    txn.del(&table, key, None)?;
+    Ok(Some(parts))
+}
+
+/// Deletes in `txn` the parts `parts` of a snapshot whose row [`unlink`] deleted, and gives the bytes
+/// of the ones that were stored. `None`, and no delete, for a snapshot that has a row again: the parts
+/// are then the ones of the new row. Call it while no snapshot is being written.
+///
+/// The length and the delete of a part read the same page, its first one.
+///
+/// # Errors
+///
+/// An MDBX error.
+pub fn drop_parts(
+    txn: &RwTxn<'_>,
+    epoch: u64,
+    state_root: &Root,
+    parts: Range<u32>,
+) -> Result<Option<u64>> {
+    let states = txn.open_table(Some(STATES))?;
+    if txn.get::<ObjectLength>(&states, &epoch_state_key(epoch, state_root))?.is_some() {
+        return Ok(None);
+    }
+    let table = txn.open_table(Some(STATE_PARTS))?;
+    let mut bytes = 0u64;
+    for part in parts {
+        let key = state_part_key(epoch, state_root, part);
+        if let Some(len) = txn.get::<ObjectLength>(&table, &key)? {
+            txn.del(&table, key, None)?;
+            bytes = bytes.saturating_add(u64::try_from(*len).unwrap_or(u64::MAX));
+        }
+    }
+    Ok(Some(bytes))
 }
 
 fn delete_parts(txn: &RwTxn<'_>, keys: &[impl AsRef<[u8]>]) -> Result<()> {
@@ -348,5 +407,75 @@ mod tests {
         assert_eq!(drop_orphans(&writer).unwrap(), 0);
         assert_eq!(pieces(&writer, 3).unwrap(), None);
         assert_eq!(pieces(&writer, 4).unwrap().map(|pieces| pieces.len()), Some(2));
+    }
+
+    /// How many parts the store has, of a snapshot or not.
+    fn parts(writer: &WriterEnv) -> usize {
+        let txn = writer.begin_ro_txn().unwrap();
+        let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+        let count = txn.cursor(&table).unwrap().iter::<Vec<u8>, ()>().count();
+        count
+    }
+
+    /// The delete of the row alone leaves the parts, which no reader sees. The delete of the parts
+    /// comes in a later transaction, some parts at a time, and takes the parts of that snapshot only.
+    #[test]
+    fn an_unlinked_snapshot_keeps_its_parts_until_they_are_dropped() {
+        let (_dir, writer) = stamped();
+        let record = Record { parts: 2, bytes: 2 }.encode();
+        put(&writer, 3, &[(0, b"a"), (1, b"b")], Some(&record));
+        put(&writer, 4, &[(0, b"c"), (1, b"d")], Some(&record));
+        put(&writer, 5, &[], Some(b"a whole state"));
+
+        let txn = txn::begin(&writer).unwrap();
+        assert_eq!(unlink(&txn, 3, &ROOT).unwrap(), Some(2));
+        assert_eq!(unlink(&txn, 3, &ROOT).unwrap(), None);
+        assert_eq!(unlink(&txn, 5, &ROOT).unwrap(), Some(0));
+        txn::commit(txn, Update::Carry).unwrap();
+        assert_eq!(pieces(&writer, 3).unwrap(), None);
+        assert_eq!(parts(&writer), 4, "the import transaction deleted no part");
+
+        let txn = txn::begin(&writer).unwrap();
+        assert_eq!(drop_parts(&txn, 3, &ROOT, 0..1).unwrap(), Some(1));
+        txn::commit(txn, Update::Carry).unwrap();
+        assert_eq!(parts(&writer), 3, "one part for each call");
+        let txn = txn::begin(&writer).unwrap();
+        assert_eq!(drop_parts(&txn, 3, &ROOT, 0..2).unwrap(), Some(1), "the bytes of part 1");
+        assert_eq!(drop_parts(&txn, 3, &ROOT, 0..2).unwrap(), Some(0));
+        txn::commit(txn, Update::Carry).unwrap();
+        assert_eq!(pieces(&writer, 4).unwrap().map(|pieces| pieces.len()), Some(2));
+        assert_eq!(drop_orphans(&writer).unwrap(), 0);
+    }
+
+    /// The process stops between the delete of the row and the one of the parts: the next start
+    /// deletes them, as the parts of an import that did not commit.
+    #[test]
+    fn the_parts_of_an_unlinked_snapshot_are_orphans() {
+        let (_dir, writer) = stamped();
+        let record = Record { parts: 2, bytes: 2 }.encode();
+        put(&writer, 3, &[(0, b"a"), (1, b"b")], Some(&record));
+        let txn = txn::begin(&writer).unwrap();
+        assert_eq!(unlink(&txn, 3, &ROOT).unwrap(), Some(2));
+        txn::commit(txn, Update::Carry).unwrap();
+        assert_eq!(drop_orphans(&writer).unwrap(), 2);
+        assert_eq!(parts(&writer), 0);
+    }
+
+    /// The same snapshot is stored again before the delete of its parts: they are the parts of the new
+    /// row, and they stay.
+    #[test]
+    fn a_snapshot_that_is_stored_again_keeps_its_parts() {
+        let (_dir, writer) = stamped();
+        let record = Record { parts: 2, bytes: 2 }.encode();
+        put(&writer, 3, &[(0, b"a"), (1, b"b")], Some(&record));
+        let txn = txn::begin(&writer).unwrap();
+        assert_eq!(unlink(&txn, 3, &ROOT).unwrap(), Some(2));
+        txn::commit(txn, Update::Carry).unwrap();
+        put(&writer, 3, &[(0, b"a"), (1, b"b")], Some(&record));
+        let txn = txn::begin(&writer).unwrap();
+        assert_eq!(drop_parts(&txn, 3, &ROOT, 0..2).unwrap(), None);
+        txn::commit(txn, Update::Carry).unwrap();
+        let want = vec![b"a".to_vec(), b"b".to_vec()];
+        assert_eq!(pieces(&writer, 3).unwrap(), Some(want));
     }
 }

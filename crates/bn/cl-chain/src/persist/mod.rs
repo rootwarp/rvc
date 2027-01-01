@@ -9,7 +9,8 @@
 //! reserved free-space floor and its import gate, the envelope window and their metrics.
 //! [`state_snapshot`] writes one snappy-compressed post-state per epoch into MDBX: the parts before the
 //! import transaction, and in it the `states` row that makes them valid. It prunes them when finality
-//! moves or a new snapshot is stored.
+//! moves or a new snapshot is stored: the row in the import transaction, and the parts in later turns
+//! of the core, some in each one.
 //! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot` in
 //! that same transaction, and prunes it there to the last two epochs above finality plus the
 //! finalized epoch. `deposit_verdicts` keeps the verdict of each deposit signature of an import,

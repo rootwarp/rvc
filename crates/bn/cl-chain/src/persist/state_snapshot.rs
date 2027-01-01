@@ -32,7 +32,8 @@
 //! [`effective_balances()`] reads only the effective balances of a row. It builds no state, so it
 //! checks no root.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,6 +66,18 @@ pub const KEPT_EPOCHS: u64 = 3;
 /// Each kept leaf holds at most [`KEPT_EPOCHS`] charged snapshots. The bound stops many small
 /// forks from filling the 8 GiB states cap. Leaves with the newest tip stay first.
 pub const KEPT_LEAVES: usize = 16;
+
+/// How many parts of pruned snapshots one transaction deletes, in a turn of the core of its own.
+///
+/// By count: a delete reads one page of a part, the first one, whatever its bytes are, and that page is
+/// mostly not in memory. Four such reads and the commit stay under the time of one import, so an import,
+/// an envelope or a gossip item that comes during the delete waits for less than that.
+pub const MAX_PARTS_PER_DROP: usize = 4;
+
+/// With more parts of pruned snapshots than this, their delete does not wait for a core with no other
+/// work: it takes each second turn. It is some snapshots of a large network. So a core that imports
+/// without a break (a sync) keeps the disk and the states counter within this many parts.
+pub const MAX_WAITING_PARTS: usize = 64;
 
 /// The SSZ in one part of a stored state, but the last \[est\]. A Hoodi state has 14 or 15 parts, each about
 /// half of this once it is compressed.
@@ -554,21 +567,131 @@ pub(crate) fn decode_ssz_on<E: EthSpec>(
 ///
 /// A key is not an [`epoch_state_key`], or the env failed.
 pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain<'_>) -> Result<(), Error> {
+    for pruned in prune_with(txn, budget, retain, None)? {
+        states::delete(txn, pruned.epoch, &pruned.root)?;
+    }
+    Ok(())
+}
+
+/// A pruned snapshot whose parts are still stored ([`prune_rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pruned {
+    epoch: u64,
+    root: [u8; 32],
+    /// The parts that are not deleted yet.
+    parts: Range<u32>,
+    /// The bytes that the states counter still has for them. 0 for a row that the counter did not have.
+    charged: u64,
+}
+
+/// The pruned snapshots whose parts wait for their delete ([`drop_parts`]), oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrunedParts(VecDeque<Pruned>);
+
+impl PrunedParts {
+    /// How many parts wait.
+    pub(crate) fn parts(&self) -> usize {
+        self.0.iter().map(|pruned| pruned.parts.len()).sum()
+    }
+
+    /// The bytes that the states counter has for them when finality is at `finalized_epoch`. A snapshot
+    /// at or below finality leaves the counter, as a row does.
+    fn charged(&self, finalized_epoch: u64) -> u64 {
+        let charged = self
+            .0
+            .iter()
+            .filter(|pruned| pruned.epoch > finalized_epoch);
+        charged.fold(0, |sum, pruned| sum.saturating_add(pruned.charged))
+    }
+
+    /// The snapshot is stored again in `txn`, so its parts are the ones of the new row, which has its
+    /// own charge. Gives the queue without it, and takes its charge off the states counter of `budget`.
+    /// `None`: it does not wait.
+    pub(crate) fn stored_again(
+        &self,
+        txn: &RwTxn<'_>,
+        budget: &Budget,
+        (epoch, root): (u64, [u8; 32]),
+    ) -> Result<Option<Self>, Error> {
+        let is_it = |pruned: &Pruned| pruned.epoch == epoch && pruned.root == root;
+        if !self.0.iter().any(is_it) {
+            return Ok(None);
+        }
+        let held = self.0.iter().filter(|pruned| is_it(pruned));
+        let held = held.fold(0u64, |sum, pruned| sum.saturating_add(pruned.charged));
+        budget.release(txn, Kind::States, held, 0)?;
+        let left = self.0.iter().filter(|pruned| !is_it(pruned));
+        Ok(Some(Self(left.cloned().collect())))
+    }
+
+    /// Takes the snapshots that a prune gave, once it is committed, with its finalized epoch.
+    pub(crate) fn add(&mut self, pruned: Vec<Pruned>, finalized_epoch: u64) {
+        for waits in &mut self.0 {
+            if waits.epoch <= finalized_epoch {
+                waits.charged = 0;
+            }
+        }
+        self.0.extend(pruned);
+    }
+}
+
+/// [`prune`] that deletes the rows and leaves their parts. It returns each deleted row that has parts:
+/// [`drop_parts`] deletes them after the commit of `txn`, some in each transaction. `waiting` has the
+/// ones of the prunes before.
+///
+/// MDBX reads the first page of a part to delete it, and that page is mostly not in memory. A state
+/// of a large network has many parts, so the import transaction does not delete them. If the process
+/// stops before their delete, they are the parts of no snapshot, and the next start deletes them
+/// ([`states::drop_orphans`]).
+///
+/// The states counter keeps the bytes of a charged row until its parts are deleted: they are on the
+/// disk until then. The next prune sets the counter again, so the bytes that a stop left in it go.
+///
+/// # Errors
+///
+/// As [`prune`].
+pub(crate) fn prune_rows(
+    txn: &RwTxn<'_>,
+    budget: &Budget,
+    retain: &Retain<'_>,
+    waiting: &PrunedParts,
+) -> Result<Vec<Pruned>, Error> {
+    prune_with(txn, budget, retain, Some(waiting))
+}
+
+/// [`prune_rows`]. Without `waiting` the caller deletes the parts in `txn`, and no charge stays for them.
+fn prune_with(
+    txn: &RwTxn<'_>,
+    budget: &Budget,
+    retain: &Retain<'_>,
+    waiting: Option<&PrunedParts>,
+) -> Result<Vec<Pruned>, Error> {
     let rows: Vec<Row> = states::rows(txn)?
         .into_iter()
         .map(|(epoch, root, len)| Row { epoch, root, len })
         .collect();
     let keep = kept_keys(&rows, retain);
     let floor = checkpoint_floor(&rows, retain);
+    let mut in_parts = Vec::new();
+    let mut target_bytes = waiting.map_or(0, |waiting| waiting.charged(retain.finalized_epoch));
     for row in &rows {
         if keep_row(row, retain, &keep, floor) {
             continue;
         }
-        if !states::delete(txn, row.epoch, &row.root)? {
-            return Err(corrupt());
+        let parts = states::unlink(txn, row.epoch, &row.root)?.ok_or_else(corrupt)?;
+        if parts == 0 {
+            continue;
         }
+        let holds = waiting.is_some() && charged_row(row, retain);
+        let charged = if holds { row.len } else { 0 };
+        target_bytes = target_bytes.saturating_add(charged);
+        in_parts.push(Pruned {
+            epoch: row.epoch,
+            root: row.root,
+            parts: 0..parts,
+            charged,
+        });
     }
-    let mut target_bytes = 0u64;
     let mut target_items = 0u64;
     for row in &rows {
         if keep_row(row, retain, &keep, floor) && charged_row(row, retain) {
@@ -576,7 +699,87 @@ pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain<'_>) -> Result<()
             target_items = target_items.saturating_add(1);
         }
     }
-    settle(budget, txn, target_bytes, target_items)
+    settle(budget, txn, target_bytes, target_items)?;
+    Ok(in_parts)
+}
+
+/// Sets the states counter of `budget` from the stored snapshots, with the rule of [`prune_rows`] for a
+/// row above `finalized_epoch`, and with the charge of `waiting`. Whether it changed the counter.
+///
+/// A start calls it: the counter can have the bytes of parts that waited for their delete when the
+/// process stopped, and the start deleted those parts. Without this the bytes stay until the next
+/// prune, and a budget that refuses the next snapshot for them runs no prune.
+///
+/// # Errors
+///
+/// The env failed.
+pub(crate) fn recount(
+    txn: &RwTxn<'_>,
+    budget: &Budget,
+    (finalized_epoch, trusted): (u64, Option<(u64, [u8; 32])>),
+    waiting: &PrunedParts,
+) -> Result<bool, Error> {
+    let retain = Retain {
+        finalized_epoch,
+        checkpoint_epoch: finalized_epoch,
+        keep_newest: KEPT_EPOCHS,
+        trusted,
+        leaves: &[],
+    };
+    let (mut bytes, mut items) = (waiting.charged(finalized_epoch), 0u64);
+    for (epoch, root, len) in states::rows(txn)? {
+        if charged_row(&Row { epoch, root, len }, &retain) {
+            bytes = bytes.saturating_add(len);
+            items += 1;
+        }
+    }
+    let before = stored(txn, Kind::States)?.unwrap_or_default();
+    settle(budget, txn, bytes, items)?;
+    Ok((before.bytes, before.items) != (bytes, items))
+}
+
+/// Deletes in `txn` at most `max` parts of the snapshots of `waiting`, oldest first, and gives the ones
+/// that still wait. The states counter of `budget` loses the bytes of each deleted part that it has:
+/// `budget` is the one of the prunes. A delete needs no room in a budget, so a full one does not stop it.
+///
+/// A snapshot that is stored again keeps its parts, and its new row has its charge. A part that is
+/// already deleted (the delete of the parts of a failed import takes each part of no snapshot) is
+/// passed over. In both cases the snapshot leaves `waiting` with the rest of its charge.
+///
+/// # Errors
+///
+/// The env failed. The caller then keeps `waiting`.
+pub(crate) fn drop_parts(
+    txn: &RwTxn<'_>,
+    budget: Option<&Budget>,
+    waiting: &PrunedParts,
+    max: usize,
+) -> Result<PrunedParts, Error> {
+    let mut left = waiting.clone();
+    let mut room = u32::try_from(max).unwrap_or(u32::MAX);
+    while room > 0 {
+        let Some(first) = left.0.front_mut() else {
+            break;
+        };
+        let end = first.parts.start.saturating_add(room).min(first.parts.end);
+        let range = first.parts.start..end;
+        room -= end - first.parts.start;
+        first.parts.start = end;
+        let dropped = states::drop_parts(txn, first.epoch, &first.root, range)?;
+        let release = match dropped {
+            Some(bytes) if !first.parts.is_empty() => bytes.min(first.charged),
+            _ => first.charged,
+        };
+        first.charged -= release;
+        let done = dropped.is_none() || first.parts.is_empty();
+        if done {
+            left.0.pop_front();
+        }
+        if let Some(budget) = budget.filter(|_| release > 0) {
+            budget.release(txn, Kind::States, release, 0)?;
+        }
+    }
+    Ok(left)
 }
 
 /// One `states` row, without its value.
@@ -729,7 +932,9 @@ mod tests {
     use state_transition::Preset;
     use store_schema::budget::stored;
     use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
-    use store_schema::keys::{decode_epoch_state_key, epoch_state_key, state_part_key};
+    use store_schema::keys::{
+        decode_epoch_state_key, decode_state_part_key, epoch_state_key, state_part_key,
+    };
     use store_schema::stamp::Stamp;
     use store_schema::tables::{STATES, STATE_PARTS};
     use store_schema::txn::{self, Update};
@@ -2026,6 +2231,261 @@ mod tests {
             assert_eq!(counter(&env), usage);
         }
         assert_eq!(states::drop_orphans(&env).unwrap(), 0);
+    }
+
+    /// The import that prunes a snapshot in parts deletes its row and none of its parts: MDBX reads a
+    /// page of each part to delete it. The delete of the parts comes after the import, in a transaction
+    /// of its own. A store that starts before that delete does it at its start.
+    #[test]
+    fn an_import_leaves_the_parts_of_a_pruned_snapshot_for_a_later_delete() {
+        for restart in [false, true] {
+            let (dir, env) = open_stamped(MIN_MAX_SIZE);
+            let budget = Budget::new(Caps::unlimited());
+            let mut store = store_in_parts(dir.path(), &env);
+            let import = |store: &mut ImportStore, slot: u64, finalized_epoch| {
+                let (block, _, root) = testing::gloas_block(slot, &[]);
+                let mut post = state_at(slot / 8);
+                let snap = snap_of(&mut post, Some(slot - 8), &budget, finalized_epoch);
+                let wrote = store.write_block_with(&block, Root::from(root), &[], Some(snap));
+                wrote.map_err(|failed| failed.error).unwrap();
+            };
+            import(&mut store, 16, 0);
+            let old = stored_parts(&env);
+            assert!(old > 1);
+            // Finality at the epoch 3: its snapshot stays, and the one of the epoch 2 goes.
+            import(&mut store, 24, 3);
+            let epochs: Vec<u64> = state_rows(&env).iter().map(|row| row.0).collect();
+            assert_eq!(epochs, [3]);
+            let new = parts_at(&env, 3).1.len();
+            assert_eq!(
+                stored_parts(&env),
+                old + new,
+                "the import transaction deleted a part"
+            );
+            assert_eq!(store.pruned_parts(), old);
+            if restart {
+                drop(store);
+                store = store_in_parts(dir.path(), &env);
+                assert_eq!(stored_parts(&env), new);
+            } else {
+                // Some parts in each transaction, the oldest first.
+                let left = store.drop_pruned_parts(Some(&budget), 3).unwrap();
+                assert_eq!((left, stored_parts(&env)), (old - 3, new + old - 3));
+                assert_eq!(store.drop_pruned_parts(Some(&budget), old).unwrap(), 0);
+            }
+            assert_eq!(store.pruned_parts(), 0);
+            assert_eq!(store.drop_pruned_parts(Some(&budget), 3).unwrap(), 0);
+            assert_eq!(stored_parts(&env), new);
+            assert_eq!(states::drop_orphans(&env).unwrap(), 0);
+            let (root, parts) = parts_at(&env, 3);
+            assert!(decode_on::<Spec>(&root, &parts, None).is_ok());
+        }
+    }
+
+    /// Imports the block that opens `epoch` on a chain with no finality: each snapshot is above it, so
+    /// each one has its charge. `chain` gets the snapshot.
+    fn import_stalled(
+        store: &mut ImportStore,
+        budget: &Budget,
+        chain: &mut Vec<(u64, [u8; 32])>,
+        epoch: u64,
+    ) {
+        let slot = epoch * Spec::slots_per_epoch();
+        let (block, _, root) = testing::gloas_block(slot, &[]);
+        let mut post = state_at(epoch);
+        chain.push((epoch, hashed(&mut post).unwrap()));
+        let parent = Some(slot - Spec::slots_per_epoch());
+        let mut snap = snap_of(&mut post, parent, budget, 0);
+        snap.leaves = vec![chain.clone()];
+        let wrote = store.write_block_with(&block, Root::from(root), &[], Some(snap));
+        wrote.map_err(|failed| failed.error).unwrap();
+    }
+
+    /// The states counter has the bytes of a pruned snapshot until its parts are deleted: they are on
+    /// the disk until then. A delete that fails changes nothing, and the same parts wait. A delete asks
+    /// the budget for no room, so a budget with none does not stop it.
+    #[test]
+    fn the_charge_of_a_pruned_snapshot_goes_with_its_parts() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let mut store = store_in_parts(dir.path(), &env);
+        let mut chain = Vec::new();
+        for epoch in 1..=3 {
+            import_stalled(&mut store, &budget, &mut chain, epoch);
+        }
+        let first = state_rows(&env)[0].2;
+        assert_eq!(store.pruned_parts(), 0);
+        import_stalled(&mut store, &budget, &mut chain, 4);
+        let rows = state_rows(&env);
+        assert_eq!(epochs_of(&rows), set_of(&[2, 3, 4]));
+        let kept: u64 = rows.iter().map(|row| row.2).sum();
+        let waiting = store.pruned_parts();
+        assert!(waiting > 2, "{waiting}");
+        let held = Usage {
+            bytes: kept + first,
+            items: 3,
+        };
+        assert_eq!(counter(&env), held, "the parts of the epoch 1 are stored");
+
+        store.fail_part_drops(true);
+        let parts = stored_parts(&env);
+        let failed = store.drop_pruned_parts(Some(&budget), 2);
+        assert!(matches!(failed, Err(StoreError::Stopped)), "{failed:?}");
+        assert_eq!((stored_parts(&env), counter(&env)), (parts, held));
+        assert_eq!(
+            budget.used(Kind::States),
+            held,
+            "the memory is as the tables"
+        );
+        assert_eq!(
+            store.pruned_parts(),
+            waiting,
+            "the failed delete forgot a part"
+        );
+        store.fail_part_drops(false);
+
+        let mut caps = Caps::unlimited();
+        caps.bytes[Kind::States as usize] = Some(0);
+        let full = Budget::new(caps);
+        full.load(&env.begin_ro_txn().unwrap()).unwrap();
+        let mut left = waiting;
+        while left > 0 {
+            let (parts, bytes) = (stored_parts(&env), counter(&env).bytes);
+            let now = store.drop_pruned_parts(Some(&full), 2).unwrap();
+            let took = left.min(2);
+            assert_eq!((now, stored_parts(&env)), (left - took, parts - took));
+            assert!(
+                counter(&env).bytes < bytes,
+                "a delete that releases nothing"
+            );
+            left = now;
+        }
+        let settled = Usage {
+            bytes: kept,
+            items: 3,
+        };
+        assert_eq!(counter(&env), settled);
+        assert_eq!(full.used(Kind::States), settled);
+        assert_eq!(states::drop_orphans(&env).unwrap(), 0);
+    }
+
+    /// The process stops before the delete of the parts of a charged snapshot. The next start deletes
+    /// them, and the next prune takes their bytes off the counter.
+    #[test]
+    fn a_stop_before_the_delete_leaves_a_charge_that_the_next_prune_takes() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let mut store = store_in_parts(dir.path(), &env);
+        let mut chain = Vec::new();
+        for epoch in 1..=4 {
+            import_stalled(&mut store, &budget, &mut chain, epoch);
+        }
+        let kept = |env: &WriterEnv| state_rows(env).iter().map(|row| row.2).sum::<u64>();
+        assert!(counter(&env).bytes > kept(&env));
+        drop(store);
+        let mut store = store_in_parts(dir.path(), &env);
+        assert_eq!(
+            states::drop_orphans(&env).unwrap(),
+            0,
+            "the start left a part"
+        );
+        assert!(counter(&env).bytes > kept(&env), "until the next prune");
+
+        let second = state_rows(&env)[0].2;
+        import_stalled(&mut store, &budget, &mut chain, 5);
+        let held = Usage {
+            bytes: kept(&env) + second,
+            items: 3,
+        };
+        assert_eq!(counter(&env), held, "only the parts of the epoch 2 wait");
+        assert_eq!(budget.used(Kind::States), held);
+    }
+
+    /// The parts of no snapshot: how many, and their bytes.
+    fn orphans(env: &WriterEnv) -> (usize, u64) {
+        let txn = env.begin_ro_txn().unwrap();
+        let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+        let mut cursor = txn.cursor(&table).unwrap();
+        let mut found = (0, 0);
+        for row in cursor.iter::<Vec<u8>, Vec<u8>>() {
+            let (key, value) = row.unwrap();
+            let (epoch, root, _) = decode_state_part_key(&key).unwrap();
+            if states::len(&txn, epoch, &root).unwrap().is_none() {
+                found = (found.0 + 1, found.1 + value.len() as u64);
+            }
+        }
+        found
+    }
+
+    /// A pruned snapshot is stored again while its parts wait. They are the parts of the new row, which
+    /// has its charge: the snapshot leaves the queue, and the counter has its bytes one time.
+    #[test]
+    fn a_snapshot_that_is_stored_again_leaves_the_queue_with_its_charge() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let mut store = store_in_parts(dir.path(), &env);
+        let mut chain = Vec::new();
+        for epoch in [1, 2, 3, 4, 1] {
+            import_stalled(&mut store, &budget, &mut chain, epoch);
+        }
+        // The chain keeps its newest 3 epochs, so the prune of that import takes the new row too.
+        let (parts, bytes) = orphans(&env);
+        assert_eq!(
+            store.pruned_parts(),
+            parts,
+            "parts of a stored snapshot wait"
+        );
+        let rows = state_rows(&env);
+        let kept = rows.iter().map(|row| row.2).sum::<u64>();
+        let want = Usage {
+            bytes: kept + bytes,
+            items: rows.len() as u64,
+        };
+        assert_eq!(counter(&env), want);
+        assert_eq!(budget.used(Kind::States), want);
+    }
+
+    /// A process stops before the delete of the parts of a pruned snapshot, and finality does not move.
+    /// The next start deletes the parts and takes their bytes off the counter. So a budget that had
+    /// room for the snapshots before the stop admits the next one: without that, no prune runs, and the
+    /// bytes stay.
+    #[test]
+    fn a_start_takes_the_bytes_of_deleted_parts_off_the_counter() {
+        let slots: Vec<u64> = (1..=33).collect();
+        let chain = drive_and(chained(&slots, false, None), |core, _, _| {
+            assert!(core.imports_for_test().pruned_parts() > 0);
+        });
+        let kept = |env: &WriterEnv| state_rows(env).iter().map(|row| row.2).sum::<u64>();
+        assert_eq!(epochs_of(&state_rows(&chain.env)), set_of(&[2, 3, 4]));
+        assert!(counter(&chain.env).bytes > kept(&chain.env));
+        let total = |env: &WriterEnv| {
+            let all = Budget::new(Caps::unlimited());
+            all.load(&env.begin_ro_txn().unwrap()).unwrap();
+            all.total()
+        };
+        let before = total(&chain.env);
+
+        let mut core = arm_at(&chain, 40).unwrap();
+        assert_eq!(orphans(&chain.env).0, 0);
+        let settled = Usage {
+            bytes: kept(&chain.env),
+            items: 3,
+        };
+        assert_eq!(counter(&chain.env), settled, "the start left the bytes");
+        assert_eq!(core.disk_budget_for_test().used(Kind::States), settled);
+        // Room for what the store had before the stop, and for less than one snapshot more.
+        let rows = state_rows(&chain.env);
+        let mut caps = Caps::unlimited();
+        caps.aggregate = before + rows[2].2 - rows[0].2 / 2;
+        let capped = Arc::new(Budget::new(caps));
+        capped.load(&chain.env.begin_ro_txn().unwrap()).unwrap();
+        core.set_disk_budget_for_test(capped);
+        let config = ChainConfig::load(network_config::Network::Sepolia).unwrap();
+        let (block, post) = child(&core, 40, 33, &config);
+        core.import_prepared_for_test(&block, &post, 33, None)
+            .unwrap();
+        let now = state_rows(&chain.env);
+        assert!(epochs_of(&now).contains(&5), "refused: {rows:?} {now:?}");
     }
 
     /// The base of a decode does not hide a corrupt row: the values that it lends are the ones in the row, and

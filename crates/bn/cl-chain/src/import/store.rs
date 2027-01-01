@@ -146,6 +146,12 @@ struct Disk {
     metrics: envelopes::EnvelopeMetrics,
     /// The rows that this store wrote, for the prune of the envelopes.
     known: envelopes::Known,
+    /// The snapshots whose rows a committed prune deleted, and whose parts are still stored
+    /// ([`ImportStore::drop_pruned_parts`]).
+    pruned: state_snapshot::PrunedParts,
+    /// A test makes the delete of those parts fail before its commit.
+    #[cfg(test)]
+    part_drops_fail: bool,
 }
 
 impl Disk {
@@ -297,6 +303,9 @@ impl ImportStore {
                 before_commit: None,
                 metrics: envelopes::EnvelopeMetrics::default(),
                 known,
+                pruned: state_snapshot::PrunedParts::default(),
+                #[cfg(test)]
+                part_drops_fail: false,
             }),
         })
     }
@@ -499,7 +508,8 @@ impl ImportStore {
     /// epoch moves, and also when this import stores a snapshot, so a stall still drops old
     /// rows. `pruned_through` advances only after a finality prune commits. The prune keeps the
     /// snapshot at or before the block named by `snap.checkpoint_epoch`, which is earlier than the
-    /// checkpoint epoch when that epoch is empty.
+    /// checkpoint epoch when that epoch is empty. The parts of a pruned snapshot stay until
+    /// [`Self::drop_pruned_parts`]: this transaction deletes its row only.
     ///
     /// Returns the time of the transaction, from its begin to the return of the commit, and the ones of
     /// the parts. The import record is in neither.
@@ -535,7 +545,7 @@ impl ImportStore {
                     |took| times.state_parts.push(took),
                 );
                 match ready {
-                    Ok(ready) => prepared = Some(ready),
+                    Ok(ready) => prepared = Some((epoch, ready)),
                     Err(error) => {
                         return Err(disk.failed(error.into(), times.state_parts.len()));
                     }
@@ -568,28 +578,34 @@ impl ImportStore {
             disk.known.block::<E>(&disk.schedule, slot, &root, &ssz);
             deposit_verdicts::put(&txn, deposits)?;
             let mut prune_at = None;
+            let mut pruned = None;
+            // The queue without the snapshot of this import, if its parts waited for their delete.
+            let mut waiting = None;
             if let Some(snap) = snap.as_mut() {
                 let mut stored_snapshot = false;
-                if let Some(prepared) = prepared {
+                if let Some((epoch, prepared)) = prepared {
                     // Stored and Ignored both keep the block. Only an env error aborts.
                     let outcome = prepared.put(&txn, snap.budget)?;
-                    stored_snapshot = matches!(outcome, state_snapshot::Outcome::Stored { .. });
+                    if let state_snapshot::Outcome::Stored { state_root, .. } = outcome {
+                        stored_snapshot = true;
+                        let key = (epoch, state_root);
+                        waiting = disk.pruned.stored_again(&txn, snap.budget, key)?;
+                    }
                 }
                 let finality_moved = snap.finalized_epoch > disk.pruned_through;
                 // A stall does not move finality. A new snapshot still prunes, so each live
                 // leaf keeps only its newest 3 rows. Tests that pass no leaves skip that prune.
                 if finality_moved || (stored_snapshot && !snap.leaves.is_empty()) {
-                    state_snapshot::prune(
-                        &txn,
-                        snap.budget,
-                        &Retain {
-                            finalized_epoch: snap.finalized_epoch,
-                            checkpoint_epoch: snap.checkpoint_epoch,
-                            keep_newest: KEPT_EPOCHS,
-                            trusted: snap.trusted,
-                            leaves: &snap.leaves,
-                        },
-                    )?;
+                    let retain = Retain {
+                        finalized_epoch: snap.finalized_epoch,
+                        checkpoint_epoch: snap.checkpoint_epoch,
+                        keep_newest: KEPT_EPOCHS,
+                        trusted: snap.trusted,
+                        leaves: &snap.leaves,
+                    };
+                    let waiting = waiting.as_ref().unwrap_or(&disk.pruned);
+                    let rows = state_snapshot::prune_rows(&txn, snap.budget, &retain, waiting)?;
+                    pruned = Some((rows, snap.finalized_epoch));
                     if finality_moved {
                         prune_at = Some(snap.finalized_epoch);
                     }
@@ -621,6 +637,8 @@ impl ImportStore {
                 slot,
                 root,
                 prune_at,
+                pruned,
+                waiting,
             })
         })();
         let wrote = match wrote {
@@ -630,6 +648,12 @@ impl ImportStore {
         times.import = start.elapsed();
         if let Some(epoch) = wrote.prune_at {
             disk.pruned_through = epoch;
+        }
+        if let Some(waiting) = wrote.waiting {
+            disk.pruned = waiting;
+        }
+        if let Some((rows, finalized_epoch)) = wrote.pruned {
+            disk.pruned.add(rows, finalized_epoch);
         }
         // The payload comes later, in its envelope. That verdict is a second frame
         // ([`Self::record_payload`]), after the row of the envelope ([`Self::write_envelope`]).
@@ -734,6 +758,75 @@ impl ImportStore {
         Ok(())
     }
 
+    /// Sets the states counter of `budget` from the stored snapshots, in a transaction of its own, with
+    /// the finalized epoch and the trusted key of the core ([`state_snapshot::recount`]). Call it at
+    /// each start, after [`Self::new`] deleted the parts of no snapshot: a stop between the two changes
+    /// nothing, as the next start does both again.
+    pub(crate) fn recount_states(
+        &mut self,
+        budget: &Budget,
+        retain: (u64, Option<(u64, [u8; 32])>),
+    ) -> Result<(), StoreError> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let charges = disk.charges(Some(budget));
+        let txn = txn::begin(&disk.env)?;
+        if state_snapshot::recount(&txn, budget, retain, &disk.pruned)? {
+            txn::commit(txn, Update::Carry)?;
+            charges.keep();
+        }
+        Ok(())
+    }
+
+    /// How many parts of pruned state snapshots wait for [`Self::drop_pruned_parts`].
+    pub(crate) fn pruned_parts(&self) -> usize {
+        self.disk.as_ref().map_or(0, |disk| disk.pruned.parts())
+    }
+
+    /// Deletes at most `max` parts of the state snapshots that the imports pruned, in a transaction of
+    /// its own, and gives how many still wait. An import transaction deletes the row of such a snapshot
+    /// and not its parts: MDBX reads the first page of each part to delete it. `budget` is the one of
+    /// the imports: its states counter has the bytes of a charged snapshot until this deletes them.
+    ///
+    /// The delete needs no room in the budget, and the disk floor does not refuse it. After an error
+    /// the same parts wait, and the budget is as the tables are: call it again. If the process stops
+    /// first, the next start deletes the parts ([`Self::new`]).
+    pub(crate) fn drop_pruned_parts(
+        &mut self,
+        budget: Option<&Budget>,
+        max: usize,
+    ) -> Result<usize, StoreError> {
+        let Some(disk) = &mut self.disk else {
+            return Ok(0);
+        };
+        if disk.pruned.parts() == 0 {
+            return Ok(0);
+        }
+        let left = {
+            let charges = disk.charges(budget);
+            let txn = txn::begin(&disk.env)?;
+            let left = state_snapshot::drop_parts(&txn, budget, &disk.pruned, max)?;
+            #[cfg(test)]
+            if disk.part_drops_fail {
+                return Err(StoreError::Stopped);
+            }
+            txn::commit(txn, Update::Carry)?;
+            charges.keep();
+            left
+        };
+        disk.pruned = left;
+        Ok(disk.pruned.parts())
+    }
+
+    /// The next deletes of [`Self::drop_pruned_parts`] fail before their commit, or not.
+    #[cfg(test)]
+    pub(crate) fn fail_part_drops(&mut self, fail: bool) {
+        if let Some(disk) = &mut self.disk {
+            disk.part_drops_fail = fail;
+        }
+    }
+
     /// Deletes the envelopes above the slot `finalized` whose payload is not `verified` any more
     /// ([`envelopes::drop_unverified`]), in a transaction of its own.
     pub(crate) fn drop_envelopes(
@@ -829,4 +922,8 @@ struct Wrote {
     slot: u64,
     root: [u8; 32],
     prune_at: Option<u64>,
+    /// The snapshots that the prune of this import took, with its finalized epoch.
+    pruned: Option<(Vec<state_snapshot::Pruned>, u64)>,
+    /// The queue of the pruned snapshots, if this import stored one of them again.
+    waiting: Option<state_snapshot::PrunedParts>,
 }

@@ -418,3 +418,94 @@ fn the_census_ends_the_write_of_a_base_before_its_first_row() {
     let first = (rows[0].owner, rows[0].part.as_str());
     assert_eq!(first, ("import store", "with the write of a base"));
 }
+
+/// How many state parts of no snapshot the store has, and the epoch of each snapshot.
+fn parts_and_snapshots(env: &store_schema::env::WriterEnv) -> (usize, Vec<u64>) {
+    use store_schema::{keys::decode_state_part_key, states, tables::STATE_PARTS};
+    let txn = env.begin_ro_txn().unwrap();
+    let table = txn.open_table(Some(STATE_PARTS)).unwrap();
+    let mut cursor = txn.cursor(&table).unwrap();
+    let of_none = |key: &[u8]| {
+        let (epoch, root, _) = decode_state_part_key(key).unwrap();
+        states::len(&txn, epoch, &root).unwrap().is_none()
+    };
+    let keys = cursor.iter::<Vec<u8>, ()>().map(|row| row.unwrap().0);
+    let orphans = keys.filter(|key| of_none(key)).count();
+    let rows = states::rows(&txn).unwrap();
+    (orphans, rows.iter().map(|row| row.0).collect())
+}
+
+/// The core deletes the parts of the snapshots that its imports pruned, in turns of its own after the
+/// imports. No other code does it while the process runs. The states counter then has the bytes of
+/// the snapshots that are left.
+#[test]
+fn the_core_deletes_the_parts_of_pruned_snapshots_in_turns_of_its_own() {
+    let chain = on_empty(&[1]);
+    let core = arm_at(&chain, 60).unwrap().with_payload_gate(PermitAll);
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let mut state = chain
+        .live
+        .block_state(root_at(&chain.live, 1))
+        .unwrap()
+        .clone();
+    let (sender, items) = queue::<Spec>(8);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let writer = core
+        .spawn(items, Arc::new(AlwaysValid), runtime.handle().clone())
+        .unwrap();
+    // The epochs 1 to 5, with no finality: the chain keeps the snapshots of its newest 3 epochs.
+    for slot in 2..=41 {
+        let (block, post) = produce(&state, slot, &config, Root::ZERO, false);
+        state = post;
+        let served = runtime.block_on(sender.import(block).unwrap()).unwrap();
+        let is_committed = matches!(served.outcome, Outcome::Committed { .. });
+        assert!(is_committed, "slot {slot}: {:?}", served.outcome);
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while parts_and_snapshots(&chain.env).0 > 0 && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(sender);
+    let core = writer.join().unwrap();
+    assert_eq!(
+        parts_and_snapshots(&chain.env),
+        (0, vec![3, 4, 5]),
+        "the core left the parts of a pruned snapshot"
+    );
+    assert_eq!(core.droppable_parts(), 0);
+    let txn = chain.env.begin_ro_txn().unwrap();
+    let rows = store_schema::states::rows(&txn).unwrap();
+    let bytes = rows.iter().map(|row| row.2).sum::<u64>();
+    let used = core
+        .disk_budget_for_test()
+        .used(crate::persist::budget::Kind::States);
+    assert_eq!((used.bytes, used.items), (bytes, 3));
+}
+
+/// A delete of state parts that fails stops no import. The delete waits for the next slot of the wall
+/// clock, the same parts wait, and the next delete takes one part.
+#[test]
+fn a_failed_delete_of_state_parts_waits_and_comes_again() {
+    let slots: Vec<u64> = (1..=33).collect();
+    let spec = Drive {
+        chain: false,
+        ..chained(&slots, true, None)
+    };
+    drive_and(spec, |core, millis, _| {
+        let waiting = core.droppable_parts();
+        assert!(waiting > MAX_PARTS_PER_DROP + 1, "{waiting}");
+        core.imports_for_test().fail_part_drops(true);
+        core.drop_parts();
+        assert!(core.parts_failed == Some(33) && core.halted().is_none());
+        core.imports_for_test().fail_part_drops(false);
+        assert_eq!(core.droppable_parts(), 0, "in the slot of the failure");
+        assert_eq!(core.imports_for_test().pruned_parts(), waiting);
+
+        clock_at(millis, 34);
+        assert_eq!(core.droppable_parts(), waiting);
+        core.drop_parts();
+        assert_eq!(core.droppable_parts(), waiting - 1);
+        core.drop_parts();
+        assert_eq!(core.droppable_parts(), waiting - 1 - MAX_PARTS_PER_DROP);
+    });
+}

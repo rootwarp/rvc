@@ -260,6 +260,16 @@ the bid of each block that it wrote, and the key of each envelope row, in memory
 the rows of before the start of the process, until finality passes them. The look for the envelopes that
 are older than the serve window is not made again while the window keeps the first row that it kept.
 
+MDBX also reads the first page of a large value to delete it. A state snapshot of a large network has
+many parts. So the import that prunes a snapshot deletes its row only. The core deletes the parts in turns
+of its own, when it has no other work: an import, an envelope, a gossip item and a backfill go first. One
+turn deletes at most `MAX_PARTS_PER_DROP` (4) parts in one transaction. With more than `MAX_WAITING_PARTS`
+(64) parts, the delete takes each second turn, so a core that imports without a break does not keep them.
+The states counter of the disk budget has the bytes of a charged snapshot until its parts are deleted. A
+delete that fails changes nothing: the same parts wait, and the delete comes again in the next slot of the
+wall clock, with one part. Parts without a row are the parts of no snapshot: the next start deletes them if
+the process stops first, and then sets the states counter from the stored snapshots.
+
 ## Map size of the store
 
 `store_map_gib` in `[chain]`, default 6,144 (6 TiB). It is the size that the MDBX
