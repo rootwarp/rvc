@@ -276,7 +276,7 @@ impl IgnoreAll<ProbeGossipsub> {
             .map_err(|e| super::publish::PublishError::Gossip(e.to_string()))
     }
 
-    /// Subscribes `topics` on top of the ones subscribed so far (the custody column subnets
+    /// Subscribes `topics` on top of the ones subscribed so far (the sampling column subnets
     /// cl-chain asks for, [`crate::custody`]); returns how many were not subscribed yet.
     ///
     /// They join the whitelist and then the subscribed [`TopicSet`] first, so the transform
@@ -350,7 +350,7 @@ impl IgnoreAll<ProbeGossipsub> {
     }
 
     /// Unsubscribes `topics` under a fork digest that stays: the attestation subnets that the
-    /// backbone rotates out of, the column subnets that leave the custody set. Returns how many
+    /// backbone rotates out of, the column subnets that leave the sampling set. Returns how many
     /// were subscribed. Their score parameters stop counting (`leave`).
     ///
     /// They stay in the whitelist, so gossipsub goes on following which peers are subscribed, and

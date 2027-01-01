@@ -1,13 +1,28 @@
 //! The subnets of the node: cl-chain's `WatchSubscriptions` body (`ethswarm.chain.v1`)
-//! names the node's custody columns, its attestation subnets and the fork digests to join them
-//! under, and [`subscribe`] joins exactly their `data_column_sidecar_{subnet_id}` and
+//! names the node's custody columns, its sampling columns, its attestation subnets and the fork
+//! digests to join them under, and [`subscribe`] joins exactly the
+//! `data_column_sidecar_{subnet_id}` topics of the sampling columns and the
 //! `beacon_attestation_{subnet_id}` topics on the gossipsub
 //! ([`IgnoreAll::subscribe`]). cl-chain validates their messages like those of every other topic.
 //! The attestation subnets are also what peers are told, in the MetaData
 //! ([`CustodySubscriptions::metadata`]) and in the ENR ([`CustodySubscriptions::attnets`]).
 //!
+//! # Custody and sampling
+//!
+//! A node samples `max(SAMPLES_PER_SLOT, custody_group_count)` custody groups
+//! (`fulu/das-core.md`, "Custody sampling"), so with fewer than 8 custody groups it needs columns
+//! outside its custody. Gossip brings them only on a subscribed subnet, thus the column subnets
+//! are those of the sampling columns ([`CustodySubscriptions::sampling`]). Peers are told the
+//! custody alone: the custody group count of the MetaData and of the ENR is the count of the
+//! custody columns ([`CustodySubscriptions::columns`]), and the columns that the node serves come
+//! from cl-chain's store, which serves no column outside custody. A cl-chain from before
+//! `sampling_columns` names none: the subnets are then those of the custody columns.
+//!
+//! # The checks
+//!
 //! The body is checked before anything is subscribed ([`CustodySubscriptions::from_chain`]): at
-//! most `NUMBER_OF_COLUMNS` columns, each below it and listed once, and at most
+//! most `NUMBER_OF_COLUMNS` custody columns and as many sampling columns, each below it and
+//! listed once, each custody column among the sampling columns if there are any, and at most
 //! [`MAX_FORK_DIGESTS`] distinct 4-byte digests. The subnet of a column is
 //! `compute_subnet_for_data_column_sidecar` (`fulu/p2p-interface.md`). The attestation subnets
 //! are each below `ATTESTATION_SUBNET_COUNT` and listed once; a cl-chain from before they were
@@ -22,7 +37,7 @@ use p2p_wire::rpc::messages::{ForkDigest, MetaDataV3};
 use std::collections::BTreeSet;
 
 /// Fork digests one body may name: the current one and each digest whose change comes within
-/// cl-chain's lead (2 epochs), so two changes one epoch apart make three. The custody topics of
+/// cl-chain's lead (2 epochs), so two changes one epoch apart make three. The column topics of
 /// three digests (and the whitelist of their 3 × 128 column subnets) stay within the topic
 /// bound ([`crate::gossip::config::MAX_TOPICS`]); the topic list goes under the first two only
 /// ([`crate::gossip::TopicList::topics`]).
@@ -40,6 +55,18 @@ pub enum CustodyError {
     /// A column listed twice.
     #[error("custody column {0} is listed twice")]
     DuplicateColumn(u64),
+    /// More sampling columns than `NUMBER_OF_COLUMNS`.
+    #[error("{0} sampling columns, more than NUMBER_OF_COLUMNS ({NUMBER_OF_COLUMNS})")]
+    TooManySamplingColumns(usize),
+    /// A sampling column index not below `NUMBER_OF_COLUMNS`.
+    #[error("sampling column {0} is not below NUMBER_OF_COLUMNS ({NUMBER_OF_COLUMNS})")]
+    SamplingColumnOutOfRange(u64),
+    /// A sampling column listed twice.
+    #[error("sampling column {0} is listed twice")]
+    DuplicateSamplingColumn(u64),
+    /// A custody column that is not among the sampling columns.
+    #[error("custody column {0} is not a sampling column")]
+    CustodyNotSampled(u64),
     /// An attestation subnet not below `ATTESTATION_SUBNET_COUNT`.
     #[error("attestation subnet {0} is not below {ATTESTATION_SUBNET_COUNT}")]
     AttnetOutOfRange(u32),
@@ -60,11 +87,13 @@ pub enum CustodyError {
     DuplicateForkDigest,
 }
 
-/// The custody columns, attestation subnets and fork digests of one checked `WatchSubscriptions`
-/// body.
+/// The custody columns, sampling columns, attestation subnets and fork digests of one checked
+/// `WatchSubscriptions` body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodySubscriptions {
     columns: BTreeSet<u64>,
+    /// The columns whose subnets are subscribed: a superset of `columns`.
+    sampling: BTreeSet<u64>,
     /// Bit `i` is subnet `i`.
     attnets: u64,
     metadata_seq: u64,
@@ -81,6 +110,10 @@ impl CustodySubscriptions {
         if body.custody_columns.len() > NUMBER_OF_COLUMNS as usize {
             return Err(CustodyError::TooManyColumns(body.custody_columns.len()));
         }
+        if body.sampling_columns.len() > NUMBER_OF_COLUMNS as usize {
+            let named = body.sampling_columns.len();
+            return Err(CustodyError::TooManySamplingColumns(named));
+        }
         if body.fork_digests.is_empty() {
             return Err(CustodyError::NoForkDigest);
         }
@@ -95,6 +128,22 @@ impl CustodySubscriptions {
             if !columns.insert(column) {
                 return Err(CustodyError::DuplicateColumn(column));
             }
+        }
+        let mut sampling = BTreeSet::new();
+        for &column in &body.sampling_columns {
+            if column >= NUMBER_OF_COLUMNS {
+                return Err(CustodyError::SamplingColumnOutOfRange(column));
+            }
+            if !sampling.insert(column) {
+                return Err(CustodyError::DuplicateSamplingColumn(column));
+            }
+        }
+        if sampling.is_empty() {
+            // A cl-chain from before the field: the subnets of its custody.
+            sampling.clone_from(&columns);
+        }
+        if let Some(&column) = columns.difference(&sampling).next() {
+            return Err(CustodyError::CustodyNotSampled(column));
         }
         let mut attnets = 0u64;
         for &subnet in &body.attnets {
@@ -119,15 +168,23 @@ impl CustodySubscriptions {
         }
         Ok(Self {
             columns,
+            sampling,
             attnets,
             metadata_seq: body.metadata_seq,
             fork_digests,
         })
     }
 
-    /// The custody columns, in increasing order.
+    /// The custody columns, in increasing order: what peers are told, as their count.
     pub fn columns(&self) -> impl Iterator<Item = u64> + '_ {
         self.columns.iter().copied()
+    }
+
+    /// The sampling columns, in increasing order: the custody columns, and those that cl-chain
+    /// samples outside its custody. Their subnets are subscribed ([`Self::subnets`]), and peers
+    /// are told nothing of them.
+    pub fn sampling(&self) -> impl Iterator<Item = u64> + '_ {
+        self.sampling.iter().copied()
     }
 
     /// The attestation subnets that peers are told: bit `i` is subnet `i`.
@@ -163,9 +220,9 @@ impl CustodySubscriptions {
         &self.fork_digests
     }
 
-    /// The column subnets of the custody columns.
+    /// The column subnets that the node subscribes: those of the sampling columns.
     pub fn subnets(&self) -> BTreeSet<u64> {
-        self.columns()
+        self.sampling()
             .map(compute_subnet_for_data_column_sidecar)
             .collect()
     }
@@ -235,6 +292,8 @@ mod tests {
     /// `get_custody_groups` pseudocode of `fulu/das-core.md`). One column per group, and each
     /// column is its own subnet.
     const CUSTODY_COLUMNS: [u64; 4] = [18, 47, 88, 114];
+    /// The columns of its eight sampling groups (`SAMPLES_PER_SLOT`), computed in the same way.
+    const SAMPLING_COLUMNS: [u64; 8] = [18, 47, 51, 68, 87, 88, 114, 126];
     const DIGEST: ForkDigest = [0xab, 0xcd, 0x00, 0x01];
 
     fn caps() -> TopicCaps {
@@ -319,7 +378,53 @@ mod tests {
         assert_eq!(gossip.gossipsub().topics().count(), 1 + 128);
     }
 
-    /// The subscribed column subnets are exactly those of the node's four custody groups:
+    /// cl-chain with the least custody names 4 custody columns and 8 sampling columns. The node
+    /// joins exactly the 8 subnets of the sampling columns, under each fork digest, so gossip
+    /// brings each column that cl-chain waits for. Peers are told the custody alone: the MetaData
+    /// and the custody check give 4 groups.
+    #[test]
+    fn subscribes_the_sampling_subnets_and_tells_peers_the_custody() {
+        struct NoEnr;
+        impl EnrCgc for NoEnr {
+            fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
+                Ok(())
+            }
+        }
+        let node = U256::from_be_bytes(NODE_ID);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let chain = Custody::open(store, NoEnr, node, Advertise::Custody, 0).unwrap();
+        assert_eq!(chain.cgc(), 4);
+
+        let next: ForkDigest = [0x11; 4];
+        let after: ForkDigest = [0x22; 4];
+        let body = chain.subscriptions(&[DIGEST, next, after]);
+        assert_eq!(body.custody_columns, CUSTODY_COLUMNS);
+        assert_eq!(body.sampling_columns, SAMPLING_COLUMNS);
+        let subs = CustodySubscriptions::from_chain(&body).unwrap();
+        assert_eq!(subs.columns().collect::<Vec<_>>(), CUSTODY_COLUMNS);
+        assert_eq!(subs.sampling().collect::<Vec<_>>(), SAMPLING_COLUMNS);
+        assert_eq!(subs.subnets(), BTreeSet::from(SAMPLING_COLUMNS));
+
+        let groups = crate::service::check_custody(node, &subs).unwrap();
+        assert_eq!(groups, 4, "the sampling columns are no custody");
+        assert_eq!(subs.metadata(groups).custody_group_count, 4);
+        assert_eq!(chain.metadata().custody_group_count, 4);
+
+        // Three fork digests of 8 column subnets are within the topic bound.
+        let mut gossip = gossip();
+        assert_eq!(subscribe(&mut gossip, &subs).unwrap(), 3 * 8);
+        let want: BTreeSet<(ForkDigest, u64)> = [DIGEST, next, after]
+            .into_iter()
+            .flat_map(|digest| SAMPLING_COLUMNS.map(|column| (digest, column)))
+            .collect();
+        assert_eq!(subscribed_column_subnets(&gossip), want);
+        assert_eq!(gossip.gossipsub().topics().count(), 1 + 3 * 8);
+        assert!(gossip.gossipsub().topics().count() <= crate::gossip::config::MAX_TOPICS);
+    }
+
+    /// A cl-chain from before the sampling columns names the custody columns alone. The
+    /// subscribed column subnets are then exactly those of the node's four custody groups:
     /// any extra or missing subnet fails the equality.
     #[test]
     fn subscribes_exactly_the_custody_subnets() {
@@ -500,6 +605,34 @@ mod tests {
                 CustodyError::DuplicateForkDigest,
             ),
             (body(vec![1], Vec::new()), CustodyError::NoForkDigest),
+            (
+                pb::WatchSubscriptionsResponseBody {
+                    sampling_columns: (0..129).collect(),
+                    ..body(vec![1], d())
+                },
+                CustodyError::TooManySamplingColumns(129),
+            ),
+            (
+                pb::WatchSubscriptionsResponseBody {
+                    sampling_columns: vec![1, 128],
+                    ..body(vec![1], d())
+                },
+                CustodyError::SamplingColumnOutOfRange(128),
+            ),
+            (
+                pb::WatchSubscriptionsResponseBody {
+                    sampling_columns: vec![1, 5, 5],
+                    ..body(vec![1], d())
+                },
+                CustodyError::DuplicateSamplingColumn(5),
+            ),
+            (
+                pb::WatchSubscriptionsResponseBody {
+                    sampling_columns: vec![2, 3],
+                    ..body(vec![1, 2], d())
+                },
+                CustodyError::CustodyNotSampled(1),
+            ),
             (
                 pb::WatchSubscriptionsResponseBody {
                     attnets: vec![63, 64],

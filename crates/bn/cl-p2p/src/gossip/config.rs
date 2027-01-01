@@ -155,8 +155,8 @@ pub const MAX_CONTROL_MESSAGE_SIZE: usize =
 ///
 /// gossipsub never forgets a topic that had a label, one of a retired fork digest neither. So the
 /// bound is on the topics of the whole run: past it, the topics of a new digest have no metrics.
-/// A node with 4 custody groups has 13 topics a digest (7 of the list, 2 attestation and 4 column
-/// subnets) and reaches it after 32 digests, a supernode with 137 in the fourth.
+/// A node with 4 custody groups has 17 topics a digest (7 of the list, 2 attestation and the 8 column
+/// subnets of its sampling columns) and reaches it after 24 digests, a supernode with 137 in the fourth.
 /// A backbone that rotates adds at most the 64 attestation subnets to a digest.
 pub fn metrics_config() -> MetricsConfig {
     MetricsConfig {

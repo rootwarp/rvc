@@ -144,6 +144,7 @@ impl Columns {
             Arc::clone(&store),
         ));
         let fetcher = Fetcher::<E, _, _>::new(peers, kzg, store, inputs, source.gossip_wait)
+            .with_subscribed(custody.subscribed())
             .with_reconstruct(reconstruct)
             .with_publisher(source.publisher);
         Ok(Self {

@@ -398,6 +398,104 @@ async fn the_sender_of_a_bad_gossip_column_is_not_asked() {
     );
 }
 
+/// #2150: cl-p2p subscribes the subnets of two of the four columns. Gossip cannot bring the other
+/// two, so the node asks a peer for them at once, and for them alone. Gossip brings its two
+/// columns, and the block is complete long before the payload is due.
+#[tokio::test(start_paused = true)]
+async fn a_column_without_a_subscription_is_asked_for_at_once() {
+    let node = Node::subscribing(vec![("a", has(CUSTODY))], &[1, 47]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(node.columns_asked(), [[87, 102]]);
+    assert!(node.asks(1)[0] - node.start < Duration::from_millis(500));
+    assert_eq!(node.stored(1), [87, 102]);
+    assert_eq!(node.now(1), None, "gossip still has time for two columns");
+    node.gossip(1, 1);
+    node.gossip(1, 47);
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    let done = Instant::now() - node.start;
+    assert!(done < Duration::from_secs(3), "{done:?}");
+    tokio::time::sleep(GOSSIP_WAIT * 2).await;
+    assert_eq!(node.columns_asked(), [[87, 102]], "one request in all");
+}
+
+/// #2150: the wait stays for the columns that gossip can bring. The two columns with a
+/// subscription are asked for when the payload is due, and not with the two others.
+#[tokio::test(start_paused = true)]
+async fn the_gossip_wait_stays_for_the_columns_with_a_subscription() {
+    let node = Node::subscribing(vec![("a", has(CUSTODY))], &[1, 47]).await;
+    node.fetch.committed(block(1));
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    assert_eq!(node.columns_asked(), [[87, 102], [1, 47]]);
+    let asks = node.asks(1);
+    assert!(asks[0] - node.start < Duration::from_millis(500));
+    let waited = asks[1] - node.start;
+    assert!(
+        waited >= GOSSIP_WAIT && waited < GOSSIP_WAIT + Duration::from_millis(500),
+        "{waited:?}"
+    );
+}
+
+/// #2150: with a subscription for each column no peer is asked in the gossip wait. A column that
+/// loses its subscription in that wait is asked for then.
+#[tokio::test(start_paused = true)]
+async fn a_column_that_loses_its_subscription_is_asked_for_then() {
+    let node = Node::subscribing(vec![("a", has(CUSTODY))], &CUSTODY).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(node.columns_asked().is_empty(), "gossip has the wait");
+    node.subscribed.send_replace(BTreeSet::from([1, 47, 87]));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(node.columns_asked(), [[102]]);
+    let waited = node.asks(1)[0] - node.start;
+    assert!(
+        waited >= Duration::from_secs(3) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
+    for index in [1, 47, 87] {
+        node.gossip(1, index);
+    }
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    assert!(Instant::now() - node.start < GOSSIP_WAIT);
+}
+
+/// #2150: a column that the sampling set gains in the gossip wait has no subscription yet. It is
+/// asked for at once, and the columns with one keep the wait.
+#[tokio::test(start_paused = true)]
+async fn a_new_sampling_column_without_a_subscription_does_not_wait() {
+    let node = Node::subscribing(vec![("a", has([1, 47, 87, 102, 5]))], &CUSTODY).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    node.custody.send_modify(|columns| {
+        columns.insert(5);
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(node.columns_asked(), [[5]]);
+    assert_eq!(node.stored(1), [5]);
+}
+
+/// #2150: a peer that is asked in the gossip wait has no column yet, because the builder has not sent
+/// them. That request does not end the round. When the payload is due the same peer is asked again,
+/// for each missing column, and the block is complete without a round that gave up.
+#[tokio::test(start_paused = true)]
+async fn a_peer_of_the_gossip_wait_is_asked_again_when_the_payload_is_due() {
+    let none: [ColumnIndex; 0] = [];
+    let node = Node::subscribing(vec![("a", has(none))], &[1, 47]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(node.columns_asked(), [[87, 102]]);
+    assert_eq!(node.now(1), None, "the round goes on");
+    *node.peers.lock().unwrap() = vec![("a", has(CUSTODY))];
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    assert_eq!(node.columns_asked(), [vec![87, 102], CUSTODY.to_vec()]);
+    assert_eq!(node.peers(), ["a", "a"]);
+    let waited = node.asks(1)[1] - node.start;
+    assert!(
+        waited >= GOSSIP_WAIT && waited < GOSSIP_WAIT + Duration::from_millis(500),
+        "{waited:?}"
+    );
+}
+
 /// An answer past 16 MiB is cut while it comes, and the fetch does not wait for the rest of it.
 #[tokio::test(start_paused = true)]
 async fn a_long_answer_is_cut_while_it_comes() {
@@ -426,6 +524,8 @@ struct Node {
     bad: Arc<Mutex<Vec<BadColumn>>>,
     store: Arc<ColumnWriter>,
     custody: watch::Sender<BTreeSet<ColumnIndex>>,
+    /// The columns whose subnet cl-p2p subscribes, for a node that names them.
+    subscribed: watch::Sender<BTreeSet<ColumnIndex>>,
     head: watch::Sender<Option<Root>>,
     finalized: watch::Sender<Slot>,
     /// The first slot of the window.
@@ -445,6 +545,20 @@ impl Node {
         peers: Vec<(&'static str, Act)>,
         limits: FetchLimits,
         stored: &[ColumnIndex],
+    ) -> Self {
+        Self::build(peers, limits, stored, None).await
+    }
+
+    /// A node whose cl-p2p subscribes the subnets of `subscribed` only.
+    async fn subscribing(peers: Vec<(&'static str, Act)>, subscribed: &[ColumnIndex]) -> Self {
+        Self::build(peers, FetchLimits::default(), &[], Some(subscribed)).await
+    }
+
+    async fn build(
+        peers: Vec<(&'static str, Act)>,
+        limits: FetchLimits,
+        stored: &[ColumnIndex],
+        subscribed: Option<&[ColumnIndex]>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
@@ -488,6 +602,12 @@ impl Node {
             inputs,
             Arc::new(|_| GOSSIP_WAIT),
         );
+        let named = subscribed.unwrap_or_default().iter().copied().collect();
+        let (subscriptions, subscriptions_rx) = watch::channel(named);
+        let fetcher = match subscribed {
+            Some(_) => fetcher.with_subscribed(subscriptions_rx),
+            None => fetcher,
+        };
         let log: Arc<Mutex<Vec<BadColumn>>> = Arc::clone(&bad);
         let window = Arc::new(AtomicU64::new(0));
         let from = Arc::clone(&window);
@@ -508,6 +628,7 @@ impl Node {
             bad,
             store,
             custody,
+            subscribed: subscriptions,
             head,
             finalized,
             window,

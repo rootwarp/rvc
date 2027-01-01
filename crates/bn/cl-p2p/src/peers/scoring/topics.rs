@@ -36,7 +36,7 @@
 //! # The topics that we leave
 //!
 //! Parameters come with a subscription and go with it: an attestation subnet of the backbone, a
-//! custody column subnet, a whole fork digest. gossipsub has no call that removes parameters, and
+//! sampling column subnet, a whole fork digest. gossipsub has no call that removes parameters, and
 //! it keeps the counters of a topic for each peer, which count again as soon as the topic has
 //! weights again. So a topic that we leave gets parameters that weigh nothing
 //! ([`retired_params`]), and nothing that an honest peer does around our leaving may stay in a

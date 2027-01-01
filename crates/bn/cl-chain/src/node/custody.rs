@@ -15,7 +15,8 @@
 //! - the columns that the fetch samples ([`NodeCustody::sampling`]),
 //! - the custody columns of the next forkchoiceUpdated ([`NodeCustody::forkchoice_bits`]),
 //! - the body of `WatchSubscriptions` ([`StoreBackbone`]), which goes out at once. From it cl-p2p takes the
-//!   column subnets, the MetaData and the `cgc` of the ENR,
+//!   MetaData and the `cgc` of the ENR, and the column subnets: those of the sampling columns
+//!   ([`NodeCustody::subscribed`]),
 //! - the claim of our Status and the columns that we serve, which read the store.
 //!
 //! # The store
@@ -31,7 +32,7 @@
 use crate::da::custody::{Advertise, Custody, CustodyError, CustodyStore, NoEnr};
 use crate::da::sampling::sampling_columns;
 use crate::engine::fcu::CUSTODY_COLUMN_BYTES;
-use crate::gossip::subscriptions::{Backbone, Told};
+use crate::gossip::subscriptions::{subscribed_columns, Backbone, Told};
 use cl_chain_columns::{ColumnWriter, CustodyRecord, Error as ColumnError};
 use consensus_types::primitives::{ColumnIndex, Epoch, Slot, U256};
 use consensus_types::EthSpec;
@@ -79,6 +80,8 @@ pub(in crate::node) struct NodeCustody {
     /// Set by [`Self::write`].
     written: OnceLock<Custody<Record, NoEnr>>,
     sampling: watch::Sender<BTreeSet<ColumnIndex>>,
+    /// The columns whose subnets the body of `WatchSubscriptions` names.
+    subscribed: watch::Sender<BTreeSet<ColumnIndex>>,
     forkchoice_bits: watch::Sender<[u8; CUSTODY_COLUMN_BYTES]>,
     /// Wakes the streams of `WatchSubscriptions`.
     changed: watch::Sender<()>,
@@ -95,6 +98,7 @@ impl NodeCustody {
             writer,
             node_id,
             sampling: watch::Sender::new(sampled(node_id, read.cgc())),
+            subscribed: watch::Sender::new(subscribed(node_id, read.cgc())),
             forkchoice_bits: watch::Sender::new(read.forkchoice_custody_bits()),
             changed: watch::Sender::new(()),
             read,
@@ -149,6 +153,13 @@ impl NodeCustody {
     /// Gives the custody of now to those that follow it. The count is read under the lock of each channel,
     /// so the last one of two raises stays.
     fn tell(&self) {
+        // Before the sampling set: a new column of that set then has its subscription.
+        self.subscribed.send_if_modified(|columns| {
+            let now = subscribed(self.node_id, self.now().cgc());
+            let changed = *columns != now;
+            *columns = now;
+            changed
+        });
         self.sampling.send_if_modified(|columns| {
             let now = sampled(self.node_id, self.now().cgc());
             let changed = *columns != now;
@@ -164,6 +175,12 @@ impl NodeCustody {
     /// `SAMPLES_PER_SLOT`.
     pub(super) fn sampling(&self) -> watch::Receiver<BTreeSet<ColumnIndex>> {
         self.sampling.subscribe()
+    }
+
+    /// The columns whose subnets cl-p2p is told to subscribe ([`Told::sampling`]), so gossip can
+    /// bring them. The fetch asks at once for a sampling column that is not one of them.
+    pub(super) fn subscribed(&self) -> watch::Receiver<BTreeSet<ColumnIndex>> {
+        self.subscribed.subscribe()
     }
 
     /// The `custodyColumns` of a forkchoiceUpdated.
@@ -182,6 +199,11 @@ fn sampled(node_id: U256, cgc: u64) -> BTreeSet<ColumnIndex> {
         .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
         .into_iter()
         .collect()
+}
+
+/// The columns that the body of `WatchSubscriptions` names for the subnets, as [`Told::new`] does.
+fn subscribed(node_id: U256, cgc: u64) -> BTreeSet<ColumnIndex> {
+    subscribed_columns(node_id, cgc).into_iter().collect()
 }
 
 /// The [`Backbone`] of the node ID of a [`NodeCustody`]. Before the custody is written it does not rotate.
@@ -267,6 +289,7 @@ mod tests {
 
         let custody = open();
         let (mut sampling, bits) = (custody.sampling(), custody.forkchoice_bits());
+        let subscribed = custody.subscribed();
         assert!(!custody.raise(16, 9).unwrap(), "not written yet");
         stamp(&net, &custody);
         let backbone = StoreBackbone::<Minimal>::new(Arc::clone(&custody));
@@ -279,12 +302,18 @@ mod tests {
         assert_eq!(*bits.borrow(), custody_column_bits(&columns(4)));
         let before = body(&custody);
         assert_eq!(before.custody_columns, columns(4));
+        // Gossip brings each column that the fetch waits for: the subnets are the sampling set.
+        assert_eq!(before.sampling_columns, columns(8));
+        assert!(subscribed.borrow().iter().eq(&before.sampling_columns));
+        assert_eq!(*subscribed.borrow(), *sampling.borrow());
         assert_eq!(custody.now().cgc_set_slot(), 8);
 
         assert!(custody.raise(16, 30).unwrap());
         assert!(wakes.has_changed().unwrap(), "the streams wake");
         let raised = body(&custody);
         assert_eq!(raised.custody_columns, columns(16));
+        assert_eq!(raised.sampling_columns, columns(16));
+        assert!(subscribed.borrow().iter().eq(&columns(16)));
         assert_eq!(raised.metadata_seq, before.metadata_seq + 1);
         assert_eq!(raised.attnets, before.attnets);
         assert!(sampling.has_changed().unwrap());
@@ -297,7 +326,7 @@ mod tests {
         assert_eq!(body(&custody), raised);
         assert!(!sampling.has_changed().unwrap());
         assert_eq!(custody.now().cgc_set_slot(), 30);
-        drop((custody, backbone, sampling, bits));
+        drop((custody, backbone, sampling, bits, subscribed));
 
         let custody = open();
         assert!(custody.sampling().borrow().iter().eq(&columns(16)));

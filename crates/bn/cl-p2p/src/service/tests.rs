@@ -50,6 +50,36 @@ fn the_custody_check_holds_cl_chain_to_our_key() {
     assert!(node_id(&Keypair::generate_ed25519()).is_none());
 }
 
+/// The sampling columns are held to our key as the custody columns are: their subnets are
+/// subscribed. Those of our key leave the custody group count at that of the custody columns.
+#[test]
+fn the_custody_check_holds_the_sampling_columns_to_our_key() {
+    let id = node_id(&Keypair::generate_secp256k1()).unwrap();
+    let other = node_id(&Keypair::generate_secp256k1()).unwrap();
+    let ours = custody_columns(id, CUSTODY_REQUIREMENT).unwrap();
+    let sampled = |columns: Vec<u64>| {
+        let body = pb::WatchSubscriptionsResponseBody {
+            sampling_columns: columns,
+            ..body(ours.clone(), &[[1; 4]])
+        };
+        CustodySubscriptions::from_chain(&body)
+    };
+    let eight = custody_columns(id, 8).unwrap();
+    let subs = sampled(eight.clone()).unwrap();
+    assert_eq!(check_custody(id, &subs), Ok(CUSTODY_REQUIREMENT));
+    // The custody columns and four columns that are not the next groups of our key.
+    let mut theirs = ours.clone();
+    let foreign = custody_columns(other, NUMBER_OF_CUSTODY_GROUPS).unwrap();
+    theirs.extend(foreign.into_iter().filter(|c| !eight.contains(c)).take(4));
+    theirs.sort_unstable();
+    let err = check_custody(id, &sampled(theirs.clone()).unwrap()).unwrap_err();
+    let want = CustodyError::SamplingNotOurs {
+        chain: theirs,
+        ours: eight,
+    };
+    assert_eq!(err, want);
+}
+
 /// Fewer custody groups than `CUSTODY_REQUIREMENT` break the spec, even when the columns are our
 /// key's: refused. More are accepted (a supernode custodies all 128).
 #[test]
@@ -424,10 +454,12 @@ async fn a_body_with_new_values_changes_the_metadata_and_the_enr() {
     let (_candidates, candidates_rx) = mpsc::channel(1);
     let (stop, stopped) = watch::channel(false);
     let driving = tokio::spawn(owner.drive(candidates_rx, subs_rx, stopped));
-    let body = |attnets: [u32; 2], groups, metadata_seq| {
+    // cl-chain samples 8 groups at the least custody: peers are still told 4.
+    let body = |attnets: [u32; 2], groups: u64, metadata_seq| {
         let body = pb::WatchSubscriptionsResponseBody {
             attnets: attnets.to_vec(),
             metadata_seq,
+            sampling_columns: custody_columns(id, groups.max(8)).unwrap(),
             ..body(custody_columns(id, groups).unwrap(), &[[1; 4]])
         };
         CustodySubscriptions::from_chain(&body).unwrap()

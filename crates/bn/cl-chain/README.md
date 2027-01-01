@@ -84,6 +84,13 @@ a key for it. cl-p2p reads the count from cl-chain, subscribes the column subnet
 MetaData. It gives the count to cl-discv5 for the ENR, and again every 12 s, so a restart of one of the
 services does not change it.
 
+The column subnets are those of the columns that the node samples: `max(SAMPLES_PER_SLOT, custody groups)`
+groups (`fulu/das-core.md`), thus 8 subnets with the 4 groups of `CUSTODY_REQUIREMENT`. The payload of a
+block with blobs has its verdict when each of these columns is stored, so gossip must bring each of them.
+The ENR, the MetaData and the columns that the node serves stay on the custody groups. cl-chain asks a
+peer at once for a sampling column that has no subscription, and waits for gossip with the others until the
+payload attestation is due.
+
 The count never goes down. A start with `custody_groups` below 128 after a configured supernode
 is refused unless the DB is wiped. A node whose validators raised the count to 128 restarts with
 a lower `custody_groups` and keeps 128. A supernode needs at least 16 cores. After a start with a higher one, the

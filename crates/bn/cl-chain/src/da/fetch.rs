@@ -13,6 +13,12 @@
 //!   builder sends the columns with the payload, so before that time no peer has them and a request
 //!   only uses up a peer. A bad gossip column in this wait disconnects its sender and does not
 //!   start a request. A block of an earlier slot does not wait.
+//! - The wait is for gossip, so it is only for the columns that gossip can bring: those whose
+//!   subnet cl-p2p subscribes ([`Fetcher::with_subscribed`]). A missing column without a
+//!   subscription is asked for at once, alone. The other columns keep the wait. cl-chain tells
+//!   cl-p2p the subnets of each sampling column, so in node mode no column is asked for early.
+//!   A request in the wait does not end the round: its peers had no column, or were asked for
+//!   other columns, so the attempts and the peers of the round count from the end of the wait.
 //! - **`ByRoot`** asks one peer after the other for the columns still missing. A timeout, a short
 //!   answer and a bad column all go to the next peer. A round ends after
 //!   [`FetchLimits::max_attempts`] (3) peers that brought no new column. A peer that brought one
@@ -149,7 +155,10 @@
 //!
 //! Sampling asks for 8 groups, not the 4 custody groups, one column per group here. Eight columns
 //! of a configured network fit in one answer; the 16 MiB cap is unchanged, and it is what bounds
-//! a supernode's 128 columns. cl-p2p has room for four of these requests at once. The module docs of
+//! a supernode's 128 columns. Gossip brings the 8 columns too, because cl-p2p subscribes their
+//! subnets: at 21 blobs a block that is about 352 kB a slot, against the 32 MiB that gossip columns
+//! can hold, and the caps of the table are sized for the 128 columns of a supernode. cl-p2p has
+//! room for four of these requests at once. The module docs of
 //! [`crate::node`] have the sum with the other caps of node mode.
 //!
 //! Columns whose block is not known yet sit in an early buffer, inside the same byte cap: at most
@@ -225,8 +234,9 @@ const QUEUE: usize = 256;
 /// time, or whose slot is already final, is dropped.
 const MAX_EARLY_COLUMNS: usize = 128;
 
-/// Those of them from one peer that are not checked yet \[est\]: the custody columns of 8 blocks with the
-/// least custody. Past it, or past [`MAX_EARLY_PEER_BYTES`], the oldest column of that peer is dropped.
+/// Those of them from one peer that are not checked yet \[est\]: the sampling columns of 4 blocks with the
+/// least custody (8 columns each). Past it, or past [`MAX_EARLY_PEER_BYTES`], the oldest column of that
+/// peer is dropped.
 const MAX_EARLY_PER_PEER: usize = MAX_EARLY_COLUMNS / 4;
 
 /// The bytes of [`MAX_EARLY_PER_PEER`] \[est\].
@@ -896,6 +906,10 @@ struct ColumnJob {
     task: Option<AbortHandle>,
     /// `task` is the check of an answer. It goes on when the job ends, and a request does not.
     checks: bool,
+    /// The last request was sent in the gossip wait, for columns that gossip cannot bring.
+    asked_early: bool,
+    /// The peers of the requests in that wait. They are asked again after it.
+    early: Vec<String>,
 }
 
 /// The stored columns of a block. The check of an answer reads it too, to skip a column that gossip
@@ -980,6 +994,33 @@ enum Done {
     Reconstructed(Root, ReconstructOutcome),
 }
 
+/// The columns of `missing` that gossip cannot bring: those without a subscription. None without
+/// `subscribed`, because gossip can then bring each column.
+fn beyond_gossip(
+    subscribed: Option<&watch::Receiver<BTreeSet<ColumnIndex>>>,
+    missing: BTreeSet<ColumnIndex>,
+) -> BTreeSet<ColumnIndex> {
+    let Some(subscribed) = subscribed else {
+        return BTreeSet::new();
+    };
+    let subscribed = subscribed.borrow();
+    missing
+        .into_iter()
+        .filter(|column| !subscribed.contains(column))
+        .collect()
+}
+
+/// Ends when `subscribed` changes. It never ends without one, or once its sender is gone.
+async fn subscriptions_changed(subscribed: &mut Option<watch::Receiver<BTreeSet<ColumnIndex>>>) {
+    let changed = match subscribed {
+        Some(subscribed) => subscribed.changed().await.is_ok(),
+        None => false,
+    };
+    if !changed {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The task that owns every job and the clock.
 pub struct Fetcher<E: EthSpec, S, V> {
     source: Arc<S>,
@@ -987,6 +1028,8 @@ pub struct Fetcher<E: EthSpec, S, V> {
     store: Arc<ColumnWriter>,
     inputs: Inputs,
     gossip_wait: GossipWait,
+    /// The columns that gossip can bring. `None`: each one.
+    subscribed: Option<watch::Receiver<BTreeSet<ColumnIndex>>>,
     window: Window,
     /// What `window` gave at the last look.
     window_from: Slot,
@@ -1039,6 +1082,7 @@ where
             store,
             inputs,
             gossip_wait,
+            subscribed: None,
             window: Arc::new(|| 0),
             window_from: 0,
             limits: FetchLimits::default(),
@@ -1071,6 +1115,15 @@ where
     #[must_use]
     pub fn with_limits(mut self, limits: FetchLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The same fetcher, which knows the columns that gossip can bring: those whose subnet cl-p2p is
+    /// told to subscribe. A missing sampling column that is not one of them does not wait for gossip
+    /// (see the module docs). Without it gossip can bring each column.
+    #[must_use]
+    pub fn with_subscribed(mut self, subscribed: watch::Receiver<BTreeSet<ColumnIndex>>) -> Self {
+        self.subscribed = Some(subscribed);
         self
     }
 
@@ -1189,6 +1242,7 @@ where
                     self.drain_early();
                 }
                 Ok(()) = self.inputs.sampling.changed() => self.on_sampling(),
+                () = subscriptions_changed(&mut self.subscribed) => self.ask_beyond_gossip(),
                 Some(column) = columns.recv(), if self.gossip_room() => self.on_gossip(column),
                 Some(item) = told.recv() => match item {
                     Told::Needed(block) => self.on_needed(block),
@@ -1531,6 +1585,8 @@ where
             phase: Phase::AwaitGossip(until),
             task: None,
             checks: false,
+            asked_early: false,
+            early: Vec::new(),
         });
         self.next_job += 1;
         // Later rounds leave the result: the core tries an envelope again at each change.
@@ -1538,7 +1594,39 @@ where
             self.publish(root, None);
             self.note(root, Some(DaStatus::Pending));
         }
-        self.finish_if_complete(root);
+        if !self.finish_if_complete(root) {
+            self.ask_beyond_gossip_of(root);
+        }
+    }
+
+    /// Asks for the missing columns of `root` that gossip cannot bring, if its job still waits for
+    /// gossip and there is such a column.
+    fn ask_beyond_gossip_of(&mut self, root: Root) {
+        let Some(block) = self.blocks.get(&root) else {
+            return;
+        };
+        let waits = block
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(job.phase, Phase::AwaitGossip(_)));
+        let missing = block.have.missing(&self.inputs.sampling.borrow());
+        if waits && !beyond_gossip(self.subscribed.as_ref(), missing).is_empty() {
+            self.ask(root);
+        }
+    }
+
+    /// The sampling set or the subscriptions changed: each job that waits for gossip asks for the
+    /// columns that gossip cannot bring now.
+    fn ask_beyond_gossip(&mut self) {
+        let waiting = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| block.job.is_some())
+            .map(|(root, _)| *root)
+            .collect::<Vec<_>>();
+        for root in waiting {
+            self.ask_beyond_gossip_of(root);
+        }
     }
 
     /// Starts a round of `root` at most `wait` after its last one, or now if it had none.
@@ -1779,7 +1867,9 @@ where
             })
             .collect::<Vec<_>>();
         for root in running {
-            self.finish_if_complete(root);
+            if !self.finish_if_complete(root) {
+                self.ask_beyond_gossip_of(root);
+            }
         }
         let finalized = *self.inputs.finalized.borrow();
         let from = (self.window)();
@@ -1871,16 +1961,36 @@ where
         let Some(job) = &mut block.job else {
             return;
         };
+        let waits = Instant::now() < block.due;
+        if !waits && job.asked_early {
+            // The round counts from here: those peers were asked before the payload was due.
+            (job.attempts, job.asked, job.asked_early) = (0, 0, false);
+            for peer in std::mem::take(&mut job.early) {
+                block.tried.retain(|tried| *tried != peer);
+            }
+        }
         if job.attempts >= self.limits.max_attempts {
+            if waits {
+                job.phase = Phase::AwaitGossip(block.due);
+                return;
+            }
             return self.finish(root, FetchResult::GaveUp);
         }
-        let missing = block.have.missing(&self.inputs.sampling.borrow());
-        if missing.is_empty() {
+        let mut missing = block.have.missing(&self.inputs.sampling.borrow());
+        if waits {
+            // Gossip still has time for the columns with a subscription.
+            missing = beyond_gossip(self.subscribed.as_ref(), missing);
+            if missing.is_empty() {
+                job.phase = Phase::AwaitGossip(block.due);
+                return;
+            }
+        } else if missing.is_empty() {
             // The sampling set is empty, so nothing is missing yet.
             job.phase = Phase::Retry(Instant::now() + self.limits.retry_every);
             return;
         }
         job.phase = Phase::ByRoot;
+        job.asked_early = waits;
         job.checks = false;
         let left = job.deadline.saturating_duration_since(Instant::now());
         let (id, exclude) = (job.id, block.tried.iter().cloned().collect());
@@ -1919,6 +2029,11 @@ where
             return self.ask(root);
         };
         let Some(peer) = peer else {
+            if none_left && !block.tried.is_empty() && job.asked_early {
+                // Each peer had its turn before the payload was due. The round goes on then.
+                job.phase = Phase::AwaitGossip(block.due);
+                return;
+            }
             if none_left && !block.tried.is_empty() {
                 // Each peer had its turn. This round ends if it asked one of them.
                 block.tried.clear();
@@ -1933,6 +2048,9 @@ where
         job.attempts += 1;
         job.asked += 1;
         job.checks = true;
+        if job.asked_early && !job.early.contains(&peer) {
+            job.early.push(peer.clone());
+        }
         let (slot, deadline) = (block.slot, job.deadline);
         block.leave_out(peer.clone());
         let (mut open, have) = (asked, block.have.clone());

@@ -21,8 +21,10 @@
 //!   `seq_number`, so the pair survives a restart. [`Custody::rotate_attnets`] takes them from the
 //!   node ID.
 //! - **Subscriptions.** [`Custody::subscriptions`] is the `WatchSubscriptions` body that tells
-//!   cl-p2p which column subnets to join: the columns of exactly the node's custody groups
-//!   (`get_custody_groups`, `compute_columns_for_custody_group`).
+//!   cl-p2p which column subnets to join: those of the sampling columns
+//!   ([`Custody::sampling_columns`]). The custody columns of the body are the columns of exactly
+//!   the node's custody groups (`get_custody_groups`, `compute_columns_for_custody_group`), and
+//!   cl-p2p tells peers only their count.
 //!
 //! # Advertising: [`Advertise`]
 //!
@@ -425,6 +427,15 @@ impl<S, E> Custody<S, E> {
             .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
     }
 
+    /// The columns that the node samples, sorted ([`super::sampling::sampling_columns`]): the
+    /// custody columns, and more while the count is below `SAMPLES_PER_SLOT`. cl-p2p subscribes
+    /// their subnets. Peers are told nothing of them.
+    #[must_use]
+    pub fn sampling_columns(&self) -> Vec<ColumnIndex> {
+        super::sampling::sampling_columns(self.node_id, self.cgc())
+            .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
+    }
+
     /// The `custodyColumns` of a forkchoiceUpdated: the columns of the advertised count
     /// (`gloas/fork-choice.md`, `notify_forkchoice_updated`). They differ from
     /// [`Self::custody_columns`] while the count is withheld. The EL then samples no column.
@@ -449,9 +460,9 @@ impl<S, E> Custody<S, E> {
         }
     }
 
-    /// The `WatchSubscriptions` body for cl-p2p: the attestation subnets and the custody columns
-    /// under each of `fork_digests` (the current digest, and the next one ahead of a fork or BPO
-    /// boundary).
+    /// The `WatchSubscriptions` body for cl-p2p: the attestation subnets, the custody columns and
+    /// the sampling columns under each of `fork_digests` (the current digest, and the next one
+    /// ahead of a fork or BPO boundary).
     #[must_use]
     pub fn subscriptions(&self, fork_digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
         let record = self.record();
@@ -461,6 +472,7 @@ impl<S, E> Custody<S, E> {
             syncnets: Vec::new(),
             custody_columns: self.custody_columns(),
             fork_digests: fork_digests.iter().map(|d| d.to_vec()).collect(),
+            sampling_columns: self.sampling_columns(),
         }
     }
 }
@@ -764,12 +776,23 @@ mod tests {
         assert_eq!(custody.store.load().unwrap().unwrap().cgc, 4);
     }
 
+    /// The body names the 4 custody columns and the 8 sampling columns: the custody columns are
+    /// among them, and the other 4 are the next groups of `get_custody_groups`.
     #[test]
-    fn the_subscriptions_are_the_custody_columns_per_digest() {
+    fn the_subscriptions_are_the_custody_and_the_sampling_columns_per_digest() {
         let dir = tempfile::tempdir().unwrap();
         let custody = open(&dir, Advertise::Withheld);
         let body = custody.subscriptions(&[[1, 2, 3, 4], [5, 6, 7, 8]]);
         assert_eq!(body.custody_columns, vec![1, 47, 87, 102]);
+        assert_eq!(
+            body.sampling_columns,
+            das::custody_columns(NODE, 8).unwrap()
+        );
+        assert_eq!(body.sampling_columns.len(), 8);
+        assert!(body
+            .custody_columns
+            .iter()
+            .all(|column| body.sampling_columns.contains(column)));
         assert_eq!(body.fork_digests, vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
         assert!(body.attnets.is_empty() && body.syncnets.is_empty());
         let meta = custody.metadata();

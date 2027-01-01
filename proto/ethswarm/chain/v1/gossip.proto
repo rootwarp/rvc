@@ -131,6 +131,8 @@ message WatchSubscriptionsResponseBody {
   // when they were stored.
   repeated uint32 attnets = 1;
   repeated uint32 syncnets = 2;
+  // The columns of the custody groups of the node. cl-p2p takes the custody group count from
+  // their number, tells peers that count (MetaData, ENR), and serves no column outside of them.
   repeated uint64 custody_columns = 3;
   // Each 4 bytes. Includes the next digest ahead of a fork or BPO boundary.
   repeated bytes fork_digests = 4;
@@ -139,6 +141,14 @@ message WatchSubscriptionsResponseBody {
   // a restart. 0 with attnets empty: cl-chain has a new store and no anchor yet, or it is a server
   // from before this field.
   uint64 metadata_seq = 5;
+  // The columns that the node samples: those of get_custody_groups(node_id, max(SAMPLES_PER_SLOT,
+  // custody_group_count)) (fulu/das-core.md, "Custody sampling"). At most NUMBER_OF_COLUMNS (128)
+  // columns, each below it, at most once, and each of custody_columns is one of them. cl-p2p
+  // subscribes the data_column_sidecar_{subnet_id} subnets of exactly these columns. Peers are
+  // told nothing of them: the MetaData, the ENR and the columns served stay on custody_columns.
+  // Empty: a server from before this field. cl-p2p then subscribes the subnets of
+  // custody_columns.
+  repeated uint64 sampling_columns = 6;
 }
 
 message GetForkScheduleRequest {}

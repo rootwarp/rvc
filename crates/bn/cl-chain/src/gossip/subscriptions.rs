@@ -1,5 +1,6 @@
 //! `GossipService/WatchSubscriptions`: cl-chain tells cl-p2p what to subscribe to
-//! ([`Subscriptions`]). cl-p2p takes the custody group count from the custody columns.
+//! ([`Subscriptions`]). cl-p2p takes the custody group count from the custody columns, and the
+//! column subnets from the sampling columns ([`Told::sampling`]).
 //!
 //! A stream sends our hello, then the body, then a new body each time it changes (checked at each epoch
 //! start of the wall clock, and each [`CLOCK_CHECK`]). It ends with `UNAVAILABLE` when cl-chain stops,
@@ -7,6 +8,7 @@
 
 use super::server::stopping;
 use crate::da::custody::subnets_of;
+use crate::da::sampling::sampling_columns;
 use crate::network::{ChainNetwork, WallMs};
 use cl_chain_columns::CustodyRecord;
 use consensus_types::das::custody_columns;
@@ -48,6 +50,10 @@ pub struct Told {
     pub metadata_seq: u64,
     /// The custody columns, ascending.
     pub columns: Vec<u64>,
+    /// The sampling columns, ascending ([`sampling_columns`]): cl-p2p subscribes their subnets, so
+    /// gossip brings each column that the fetch waits for. Empty: cl-p2p subscribes the subnets of
+    /// [`Self::columns`].
+    pub sampling: Vec<u64>,
 }
 
 impl Told {
@@ -59,8 +65,22 @@ impl Told {
             metadata_seq: record.metadata_seq,
             columns: custody_columns(node_id, record.cgc)
                 .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS"),
+            sampling: subscribed_columns(node_id, record.cgc),
         }
     }
+}
+
+/// The columns whose subnets cl-p2p subscribes for `node_id` with `cgc` custody groups: the
+/// sampling columns. `fulu/p2p-interface.md` names a subscription "either due to custody
+/// requirements or additional sampling".
+///
+/// # Panics
+///
+/// `cgc` is above `NUMBER_OF_CUSTODY_GROUPS`. A custody record never holds such a count.
+#[must_use]
+pub fn subscribed_columns(node_id: U256, cgc: u64) -> Vec<u64> {
+    sampling_columns(node_id, cgc)
+        .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
 }
 
 /// The attestation backbone of the node (`phase0/p2p-interface.md`, "Attestation subnet
@@ -78,12 +98,12 @@ pub trait Backbone: std::fmt::Debug + Send + Sync + 'static {
     }
 }
 
-/// What `WatchSubscriptions` tells cl-p2p: our custody columns and the subnets of the attestation
-/// backbone, under the fork digest of the wall clock and, from [`SUBSCRIBE_AHEAD`] epochs before a
-/// digest change, the next digest too.
+/// What `WatchSubscriptions` tells cl-p2p: our custody columns, our sampling columns and the
+/// subnets of the attestation backbone, under the fork digest of the wall clock and, from
+/// [`SUBSCRIBE_AHEAD`] epochs before a digest change, the next digest too.
 #[derive(Debug, Clone)]
 pub struct Subscriptions {
-    /// The columns without a [`Self::backbone`].
+    /// The columns without a [`Self::backbone`]: custody columns, with no sampling column named.
     columns: Vec<u64>,
     /// None: no attestation subnets, and always the same columns.
     backbone: Option<Arc<dyn Backbone>>,
@@ -136,6 +156,7 @@ impl Subscriptions {
                 attnets: 0,
                 metadata_seq: 0,
                 columns: self.columns.clone(),
+                sampling: Vec::new(),
             },
         };
         Some(pb::WatchSubscriptionsResponseBody {
@@ -144,6 +165,7 @@ impl Subscriptions {
             syncnets: Vec::new(),
             custody_columns: told.columns,
             fork_digests,
+            sampling_columns: told.sampling,
         })
     }
 
@@ -285,6 +307,7 @@ mod tests {
         assert_eq!(digests(9), [d(2)]);
         let body = subs.body_at(epoch_ms(5)).unwrap();
         assert_eq!(body.custody_columns, [3, 70]);
+        assert!(body.sampling_columns.is_empty(), "no backbone names them");
         assert!(body.attnets.is_empty() && body.syncnets.is_empty());
         assert_eq!(subs.body_at(epoch_ms(0) - 1), None);
         // The next look is at the next epoch start; before genesis, at genesis.
@@ -296,6 +319,44 @@ mod tests {
             subs.wait_from(epoch_ms(0) - 5_000),
             Duration::from_millis(5_000)
         );
+    }
+
+    /// The body of a custody record names the sampling columns next to the custody columns: 8
+    /// columns (`SAMPLES_PER_SLOT`) at the least custody of 4 groups, and the custody columns
+    /// alone once there are more than 8 groups. The custody columns stay those of the count.
+    #[test]
+    fn the_body_names_the_sampling_columns_of_the_custody_record() {
+        let net = devnet();
+        let node_id = U256::from(7u64);
+        let body = |cgc| {
+            let record = CustodyRecord {
+                cgc,
+                advertised_cgc: cgc,
+                ..CustodyRecord::default()
+            };
+            #[derive(Debug)]
+            struct Fixed(Told);
+            impl Backbone for Fixed {
+                fn at(&self, _: Epoch) -> Option<Told> {
+                    Some(self.0.clone())
+                }
+            }
+            let backbone = Arc::new(Fixed(Told::new(&record, node_id)));
+            let subs = Subscriptions::new(&net, Vec::new()).with_backbone(backbone);
+            subs.body_at(epoch_ms(5)).unwrap()
+        };
+        let least = body(4);
+        assert_eq!(least.custody_columns, custody_columns(node_id, 4).unwrap());
+        assert_eq!(least.sampling_columns, custody_columns(node_id, 8).unwrap());
+        assert_eq!(least.sampling_columns.len(), 8);
+        assert!(least
+            .custody_columns
+            .iter()
+            .all(|column| least.sampling_columns.contains(column)));
+        let more = body(16);
+        assert_eq!(more.custody_columns, custody_columns(node_id, 16).unwrap());
+        assert_eq!(more.sampling_columns, more.custody_columns);
+        assert_eq!(subscribed_columns(node_id, 4), least.sampling_columns);
     }
 
     fn watch_request(link: &Link) -> pb::WatchSubscriptionsRequest {
@@ -360,6 +421,7 @@ mod tests {
                     attnets: 0b11 << (epoch / 256),
                     metadata_seq: epoch / 256,
                     columns: vec![3],
+                    sampling: Vec::new(),
                 })
             }
         }
@@ -403,6 +465,7 @@ mod tests {
                     attnets: 0,
                     metadata_seq: 0,
                     columns: self.1.lock().unwrap().clone(),
+                    sampling: Vec::new(),
                 })
             }
 

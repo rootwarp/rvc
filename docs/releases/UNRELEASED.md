@@ -3,6 +3,14 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## cl-chain and cl-p2p: the node subscribes the subnets of each column that it samples
+
+A node samples `max(SAMPLES_PER_SLOT, custody groups)` custody groups, thus 8 columns with the default `custody_groups = 4`, and the payload of a block with blobs has its verdict when each of them is stored. cl-p2p subscribed the subnets of the 4 custody columns only. Gossip did not bring the other 4, and cl-chain asked a peer for them when the payload attestation was due, 9 s into the slot. The payload of a block with blobs then had its verdict about 8 s after the block.
+
+cl-chain now names its sampling columns in `WatchSubscriptions` (`sampling_columns`), and cl-p2p subscribes their subnets: 8 column subnets with 4 custody groups, where it was 4. The ENR `cgc`, the MetaData `custody_group_count` and the columns that the node serves do not change. A node with more than 8 custody groups subscribes the same subnets as before. cl-chain asks a peer at once for a sampling column that has no subscription, and still waits for gossip with the others.
+
+Update cl-chain and cl-p2p together. With only one of them updated, the node subscribes the custody subnets as before (#2150).
+
 ## Store schema 4: update cl-store before cl-chain, or all services together
 
 cl-chain now stores a large state snapshot in parts, and upgrades the store to schema 4 when it starts. Restart all services together, or cl-store first and then cl-chain. A new cl-store answers `UNAVAILABLE` until cl-chain has upgraded the store, and then opens it at a read. An old cl-store that stays open during the upgrade answers `INTERNAL` for each new snapshot of a state of more than 16 MiB of SSZ, which is in parts, until you restart it with the new binary. An older cl-chain or cl-store refuses a store of schema 4. See "Update to a new store schema" in `crates/bn/cl-chain/README.md` (#1602, #2109).

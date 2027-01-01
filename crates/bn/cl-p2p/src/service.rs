@@ -7,7 +7,7 @@
 //! - **cl-chain** (its socket, its server's UID checked): our Status from `GetStatus`
 //!   ([`ChainStatusSource`]), the column answers from `DataColumnsByRange`/`ByRoot`
 //!   ([`crate::rpc::columns::ChainColumns`]), the blocks above cl-store's finalized slot from `BlocksByRange`, and
-//!   the custody and attestation subnets from `WatchSubscriptions`. The start waits for
+//!   the custody, the column subnets and the attestation subnets from `WatchSubscriptions`. The start waits for
 //!   cl-chain up to `chain_wait_ms`, and for its first subscriptions. Then it refuses a key whose
 //!   custody columns are not the ones cl-chain names ([`check_custody`]): cl-chain's `node_id`
 //!   is then another key's. Each later body is held to the same key. It can name more custody
@@ -23,7 +23,8 @@
 //!   `GetDataColumnsByRange` ([`crate::rpc::store_columns`]); without it cl-chain serves the
 //!   whole range.
 //! - **The swarm** ([`swarm::serving_swarm`]): the gossipsub on the topic list
-//!   (`gossip_topics`), the attestation subnets and the custody column subnets, under the fork digests that cl-chain's
+//!   (`gossip_topics`), the attestation subnets and the column subnets of the sampling columns
+//!   ([`crate::custody`]), under the fork digests that cl-chain's
 //!   subscriptions name ([`digests::DigestTopics`]): a superseded digest's topics leave two
 //!   epochs after its change ([`DIGEST_GRACE_EPOCHS`]), so the topic set stays within its bound
 //!   across every change. And the req/resp responders. New attestation subnets and custody
@@ -204,6 +205,17 @@ pub enum CustodyError {
         /// The columns of our key, for as many groups.
         ours: Vec<u64>,
     },
+    /// The sampling columns are not the columns of our key.
+    #[error(
+        "cl-chain samples columns {chain:?}, but our node key's are {ours:?}: set cl-chain's \
+         node_id to this key's"
+    )]
+    SamplingNotOurs {
+        /// The sampling columns cl-chain names.
+        chain: Vec<u64>,
+        /// The columns of our key, for as many groups.
+        ours: Vec<u64>,
+    },
     /// They are fewer groups than `CUSTODY_REQUIREMENT`.
     #[error(
         "cl-chain custodies {groups} custody groups, fewer than CUSTODY_REQUIREMENT \
@@ -217,6 +229,8 @@ pub enum CustodyError {
 
 /// Fails unless `subscriptions` names exactly the custody columns of `node_id` for its group
 /// count (decision D4: cl-chain's `node_id` is ours), and at least `CUSTODY_REQUIREMENT` groups.
+/// Its sampling columns, whose subnets are subscribed, must be the columns of `node_id` for their
+/// count too. Returns the custody group count: the sampling columns do not change it.
 ///
 /// # Errors
 ///
@@ -234,6 +248,12 @@ pub fn check_custody(
     }
     if groups < CUSTODY_REQUIREMENT {
         return Err(CustodyError::TooFew { groups });
+    }
+    let chain: Vec<u64> = subscriptions.sampling().collect();
+    let sampled = chain.len() as u64 / per_group;
+    let ours = custody_columns(node_id, sampled).unwrap_or_default();
+    if ours != chain {
+        return Err(CustodyError::SamplingNotOurs { chain, ours });
     }
     Ok(groups)
 }
@@ -566,6 +586,7 @@ pub async fn serve<E: EthSpec>(
     tracing::info!(
         peer_id = %key.public().to_peer_id(),
         columns = ?first.columns().collect::<Vec<_>>(),
+        sampling = ?first.sampling().collect::<Vec<_>>(),
         topics = topics.len(),
         "custody columns are our key's"
     );

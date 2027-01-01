@@ -4,11 +4,11 @@
 //! cl-chain's subscriptions body names the current fork digest first, then each digest whose
 //! change comes within its lead. The topics of a named digest are the topic list (under the
 //! first two digests of a body, as [`TopicList::topics`] gives them), the attestation subnets
-//! and the custody column subnets.
+//! and the column subnets of the sampling columns ([`CustodySubscriptions::subnets`]).
 //!
 //! - **Subscribe**: the topics of each named digest, in the body's order.
 //! - **Leave**: a subnet that the body no longer names, after a rotation of the attestation
-//!   subnets or a change of the custody columns, leaves gossipsub under the named digests
+//!   subnets or a change of the sampling columns, leaves gossipsub under the named digests
 //!   ([`IgnoreAll::unsubscribe`]), once the new ones are subscribed. The topic list always stays.
 //!   The room that no named digest needs takes the other attestation subnets into the whitelist,
 //!   for the next rotation ([`IgnoreAll::expect_rotation`]).
@@ -104,7 +104,7 @@ impl DigestTopics {
     }
 
     /// The topics of the digest at `index` in the body: the topic list under the first two,
-    /// and the attestation and custody column subnets under each.
+    /// and the attestation subnets and the column subnets of the sampling columns under each.
     #[must_use]
     pub fn topics_under(&self, digest: ForkDigest, index: usize) -> Vec<GossipTopic> {
         let list: &[GossipKind] = if index < LIST_DIGESTS {

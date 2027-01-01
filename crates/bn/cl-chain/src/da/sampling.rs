@@ -14,8 +14,17 @@
 //! Sampling columns are stored, including the ones outside custody, so a restart can read them
 //! back and skip the request. Only custody columns are served (`fulu/p2p-interface.md`): a
 //! by-range request that names another column is already refused, and a by-root request omits
-//! it. Nothing of the sampling set is advertised. The ENR `cgc`, the MetaData
-//! `custody_group_count` and the column subscriptions stay on the custody count ([`super::custody`]).
+//! it. Nothing of the sampling set is advertised. The ENR `cgc` and the MetaData
+//! `custody_group_count` stay on the custody count ([`super::custody`]).
+//!
+//! # What is subscribed
+//!
+//! The column subnets are those of the sampling set, not of the custody alone
+//! ([`crate::gossip::subscriptions::subscribed_columns`]). `fulu/p2p-interface.md` names a
+//! subscription "either due to custody requirements or additional sampling". With the subnets of
+//! the custody alone, gossip brings 4 of the 8 sampling columns at the least custody, and the
+//! node asks a peer for the other 4 when the payload attestation is due
+//! ([`crate::da::fetch`]). The payload then has its verdict about 8 s later than the block.
 //!
 //! # [`DaStatus`]
 //!

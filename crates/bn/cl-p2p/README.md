@@ -141,9 +141,13 @@ unless `serve_envelopes = false` (see
   waits for its rate-limit token never pairs a bumped `seq_number` with old fields, or the
   reverse. `attnets` are the subnets of the attestation backbone that cl-chain names
   (`WatchSubscriptions`, with their `seq_number`), and `custody_group_count` is that of the custody
-  columns that it names. cl-p2p subscribes the subnets of both, serves the values here, and
-  gives the same ones to the ENR through cl-discv5's `UpdateEnr` (`service::record`). The count can
-  go up while cl-p2p runs. No sync subnets.
+  columns that it names. cl-p2p subscribes the attestation subnets and the column subnets, serves the
+  values here, and gives the same ones to the ENR through cl-discv5's `UpdateEnr` (`service::record`).
+  The count can go up while cl-p2p runs. No sync subnets. The column subnets are those of the
+  sampling columns of the body (`sampling_columns`: 8 with 4 custody groups), so gossip brings each
+  column that cl-chain samples. Peers are told nothing of the sampling columns: the count stays
+  that of the custody columns, and cl-chain serves no column outside them. A body without
+  sampling columns (an older cl-chain) gives the subnets of the custody columns.
 - **Ping**: answered with our `seq_number`. A peer `seq_number` above that of the peer MetaData
   we hold, or any while we hold none, triggers one GetMetaData; no second one while it is open.
   A higher one announced while it is open is asked for once more as soon as it ends, if its
@@ -526,7 +530,7 @@ What this crate bounds in gossipsub:
   an RPC with more than 418 subscriptions (every topic of two fork digests: a supernode's
   first RPC lists 128 column subnets alone) has its subscriptions ignored. The whitelist is
   the topics we subscribe and, from the start, all 128 `data_column_sidecar_{subnet_id}`
-  subnets of each configured fork digest, so a custody subnet subscribed after peers announced
+  subnets of each configured fork digest, so a column subnet subscribed after peers announced
   it still meshes with them without a reconnect. The same for the 64 attestation subnets of a
   fork digest with one, so the subnets of a rotation find their mesh. It stays within 418 topics: two digests'
   configured topics plus their 2 × 128 column and 2 × 64 attestation subnets are a subset of the two digests' topics.
@@ -535,7 +539,8 @@ What this crate bounds in gossipsub:
   default 16 KiB for control.
 - **Metric labels**: our topics only (`max_never_subscribed_topics` 0), 418 in one run.
   gossipsub never forgets a topic, so past 418 the topics of a new fork digest have no metrics: a
-  supernode with 137 topics a digest gets there at its fourth digest. A backbone that rotates adds
+  node with 4 custody groups has 17 topics a digest (7 of the list, 2 attestation and 8 column
+  subnets) and gets there after 24 digests, a supernode with 137 topics a digest at its fourth digest. A backbone that rotates adds
   at most the 64 attestation subnets to a digest. With every subnet (200 topics) two digests have
   theirs, and the third only 18.
 - **Topics decoded**: the transform decodes and caches only subscribed topics; a message on
