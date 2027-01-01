@@ -15,6 +15,10 @@
 //! - No verdict (a timeout, an overload, an unavailable cl-verify) is missing, and is not kept.
 //!   A transition that needs it is IGNORE. The next import asks again.
 //!
+//! The state of the justified checkpoint, which the core makes without an import, reads the same
+//! verdicts. If one is missing there, the core takes it from the disk, where each import stores its
+//! verdicts, or else asks cl-verify in a call of its own (`core/checkpoints.rs`).
+//!
 //! A verdict is a fact about one signature, so the cache needs no chain context. The key is the
 //! signing root, which commits to the deposit message and its key, with the signature: a VALID
 //! verdict must not answer for another signature on the same message.
@@ -35,6 +39,7 @@ use state_transition::{BackendError, Preset, SignatureSet, SignerRef};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
@@ -131,6 +136,8 @@ pub struct DepositVerdicts {
     /// The most verdicts until the next fetch: `max`, or the number of sets of the last one.
     room: usize,
     verifier: Option<Arc<dyn DepositVerifier>>,
+    /// A transition asked for a verdict that is not here ([`Self::take_missed`]).
+    missed: AtomicBool,
 }
 
 impl DepositVerdicts {
@@ -143,6 +150,7 @@ impl DepositVerdicts {
             max,
             room: max,
             verifier: None,
+            missed: AtomicBool::new(false),
         }
     }
 
@@ -150,12 +158,32 @@ impl DepositVerdicts {
         self.verifier = Some(verifier);
     }
 
-    /// The verdict of `set`. `Err` if it is missing.
+    /// The verdict of `set`, for a transition. `Err` if it is missing.
     pub(crate) fn verdict(&self, set: &SignatureSet) -> Result<bool, BackendError> {
-        self.verdicts
-            .get(&key(set))
-            .copied()
-            .ok_or_else(|| BackendError("no verdict of cl-verify for a deposit".into()))
+        let verdict = self.verdicts.get(&key(set)).copied();
+        if verdict.is_none() {
+            self.missed.store(true, Ordering::Relaxed);
+        }
+        verdict.ok_or_else(|| BackendError("no verdict of cl-verify for a deposit".into()))
+    }
+
+    /// `true` if a transition asked [`Self::verdict`] for a missing verdict since the last call of
+    /// this: that is why it failed.
+    pub(crate) fn take_missed(&self) -> bool {
+        self.missed.swap(false, Ordering::Relaxed)
+    }
+
+    /// `true` if `set` has a verdict.
+    pub(crate) fn has(&self, set: &SignatureSet) -> bool {
+        self.verdicts.contains_key(&key(set))
+    }
+
+    /// Keeps verdicts that an import stored ([`crate::persist::deposit_verdicts`]).
+    pub(crate) fn keep_stored(&mut self, verdicts: Vec<(SignatureSet, bool)>) {
+        self.room = self.room.max(verdicts.len());
+        for (set, valid) in verdicts {
+            self.keep(key(&set), valid);
+        }
     }
 
     /// Gets the verdict of each of `sets` that is missing, by `deadline`, on `runtime`. The calling
@@ -227,8 +255,9 @@ impl DepositVerdicts {
 
     /// The sets of `sets` that have a verdict, with it.
     pub(crate) fn known(&self, sets: Vec<SignatureSet>) -> Vec<(SignatureSet, bool)> {
+        let verdict = |set: &SignatureSet| self.verdicts.get(&key(set)).copied();
         sets.into_iter()
-            .filter_map(|set| self.verdict(&set).ok().map(|valid| (set, valid)))
+            .filter_map(|set| verdict(&set).map(|valid| (set, valid)))
             .collect()
     }
 
@@ -244,8 +273,12 @@ impl DepositVerdicts {
         }
     }
 
-    /// Keeps a verdict, and at most `self.room` of them.
+    /// Keeps a verdict, and at most `self.room` of them. Two calls can be out for one set, and the
+    /// disk can have it too: a key that is there keeps its place in the order.
     fn keep(&mut self, key: Key, valid: bool) {
+        if self.verdicts.insert(key, valid).is_some() {
+            return;
+        }
         while self.order.len() >= self.room {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -253,7 +286,6 @@ impl DepositVerdicts {
             self.verdicts.remove(&oldest);
         }
         self.order.push_back(key);
-        self.verdicts.insert(key, valid);
     }
 }
 
@@ -410,5 +442,35 @@ mod tests {
         fetch(&mut verdicts, &fake, vec![set(5, IDENTITY)]);
         assert!(verdicts.verdict(&set(5, IDENTITY)).is_ok());
         assert_eq!((verdicts.verdicts.len(), verdicts.order.len()), (2, 2));
+    }
+
+    /// Two calls can be out for one set, and the disk can have its verdict too. A verdict that comes
+    /// again must not add its key again: the order then has more keys than there are verdicts, and
+    /// the older key takes away a verdict that is not the oldest.
+    #[test]
+    fn a_verdict_that_comes_again_keeps_one_place() {
+        let mut verdicts = DepositVerdicts::new(2);
+        let judged = |n| vec![(set(n, IDENTITY), BlsOutcome::Valid)];
+        verdicts.keep_judged(judged(1));
+        verdicts.keep_judged(judged(1));
+        verdicts.keep_judged(judged(2));
+        assert_eq!((verdicts.verdicts.len(), verdicts.order.len()), (2, 2));
+        verdicts.keep_stored(vec![(set(2, IDENTITY), true)]);
+        verdicts.keep_judged(judged(3));
+        assert!(verdicts.has(&set(2, IDENTITY)) && verdicts.has(&set(3, IDENTITY)));
+        assert!(!verdicts.has(&set(1, IDENTITY)), "the oldest");
+    }
+
+    /// Only a transition that reads a missing verdict notes it.
+    #[test]
+    fn a_missing_verdict_that_a_transition_reads_is_noted_one_time() {
+        let mut verdicts = DepositVerdicts::new(2);
+        verdicts.keep_stored(vec![(set(1, IDENTITY), false)]);
+        assert_eq!(verdicts.verdict(&set(1, IDENTITY)), Ok(false));
+        assert!(!verdicts.has(&set(2, IDENTITY)));
+        assert!(verdicts.known(vec![set(2, IDENTITY)]).is_empty());
+        assert!(!verdicts.take_missed());
+        assert!(verdicts.verdict(&set(2, IDENTITY)).is_err());
+        assert!(verdicts.take_missed() && !verdicts.take_missed());
     }
 }

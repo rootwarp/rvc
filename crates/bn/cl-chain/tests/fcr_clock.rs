@@ -122,7 +122,9 @@ const PAYLOAD_OF_P: u8 = 0x31;
 /// Each validator voted for `c` in slot 2, and the update of slot 2 is done, if there is one.
 struct Steps {
     el: El,
-    core: ChainCore<Minimal>,
+    /// On the heap: each step moves it, and a debug build gives each move its own place on the 2 MiB stack
+    /// of a test.
+    core: Box<ChainCore<Minimal>>,
     verify: Arc<FakeVerify>,
     counts: Counts,
     clock: SetClock,
@@ -163,7 +165,7 @@ impl Steps {
         assert_eq!(counts.updates(), u64::from(is_on));
         Self {
             el,
-            core,
+            core: Box::new(core),
             verify,
             counts,
             clock,
@@ -190,8 +192,11 @@ impl Steps {
     async fn slot(self, slot: Slot, into_ms: u128, n: u8) -> Self {
         self.set_clock(slot, into_ms);
         let block = self.child(slot, n);
-        let core = commit_all(self.core, &[&block], &self.verify).await;
-        Self { core, ..self }
+        let core = Box::pin(commit_all(*self.core, &[&block], &self.verify)).await;
+        Self {
+            core: Box::new(core),
+            ..self
+        }
     }
 
     /// The core gets to `slot` without a block, `into_ms` after its start.
@@ -202,8 +207,11 @@ impl Steps {
         let core = self
             .core
             .with_fork_choice(|store| on_tick(store, start).unwrap());
-        let (_, core) = step(core, Item::Gossip, &self.verify).await;
-        Self { core, ..self }
+        let (_, core) = Box::pin(step(core, Item::Gossip, &self.verify)).await;
+        Self {
+            core: Box::new(core),
+            ..self
+        }
     }
 
     /// Each check of a block by the rule is an error from now on: a validator that the registry does not
@@ -214,7 +222,10 @@ impl Steps {
             let message = *store.latest_message(0).unwrap();
             set_latest_message(store, unknown, message);
         });
-        Self { core, ..self }
+        Self {
+            core: Box::new(core),
+            ..self
+        }
     }
 
     fn confirmed(&self) -> Option<Root> {
@@ -301,12 +312,12 @@ async fn an_error_is_tried_again_in_the_next_slot() {
             root: anchor.unwrap(),
             payload_present: false,
         };
-        steps.core = steps.core.with_fork_choice(|store| {
+        steps.core = Box::new(steps.core.with_fork_choice(|store| {
             *store = good;
             if is_epoch_start {
                 (voters / 3..voters).for_each(|voter| set_latest_message(store, voter, other));
             }
-        });
+        }));
         let steps = steps.idle(slot + 1, 0).await;
         assert_eq!(counts(&steps), [2, 1], "{slot}");
         let want = if is_epoch_start { anchor } else { c };
@@ -372,7 +383,7 @@ async fn the_update_takes_the_new_head_also_with_an_error() {
         let old = steps.core.head().block_root;
         let siblings = [0x33, 0x34].map(|n| root(&steps.child(3, n)));
         let new = siblings.into_iter().find(|root| *root != old).unwrap();
-        steps.core = vote(steps.core, &steps.c.1, new, 3);
+        steps.core = Box::new(vote(*steps.core, &steps.c.1, new, 3));
         if is_error {
             steps = steps.with_rule_error();
         }

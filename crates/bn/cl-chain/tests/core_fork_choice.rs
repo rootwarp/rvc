@@ -41,6 +41,7 @@ use el::{
 use ethswarm_proto::chain::events_service_server::EventsService;
 use ethswarm_proto::chain::{self as chain_pb, EventKind};
 use ethswarm_proto::engine as pb;
+use fork_choice::persist::evict_block_state;
 use fork_choice::testing::{
     remove_checkpoint_state, set_finalized_checkpoint, set_justified_checkpoint,
     set_unrealized_finalized_checkpoint, set_unrealized_justified_checkpoint,
@@ -351,8 +352,9 @@ async fn a_forkchoice_update_has_the_custody_of_now() {
 /// When `get_head` fails, the head stays and no forkchoiceUpdated is sent: the old head with the
 /// safe and finalized hashes that the store has now is no fork choice of the store. Here test
 /// seams take the state of the justified checkpoint out of the store, which `get_head` reads,
-/// and finalize `c`, before the envelope of `c` imports. The prune at finality reads only the
-/// finalized checkpoint, so it still runs.
+/// and the state of its block, from which the core makes it again, and finalize `c`, before the
+/// envelope of `c` imports. The prune at finality reads only the finalized checkpoint, so it
+/// still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_forkchoice_update_is_sent_when_fork_choice_gives_no_head() {
     let el = El::start().await;
@@ -384,6 +386,7 @@ async fn no_forkchoice_update_is_sent_when_fork_choice_gives_no_head() {
     };
     let core = core.with_fork_choice(|store| {
         remove_checkpoint_state(store, &justified);
+        assert!(evict_block_state(store, justified.root));
         set_finalized_checkpoint(store, finalized);
     });
     assert!(

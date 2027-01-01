@@ -1,7 +1,8 @@
 //! The chain core: the single writer of cl-chain's chain state and fork choice ([`actor`]), its
 //! pre-states ([`snapshot`]), its walks over empty slots ([`advance`]), the blocks it refused
 //! (`seen`), the blocks that wait for the payload of its anchor (`anchor`),
-//! the steps of an import that waits for cl-verify (`pause`), the share of each peer in its block queue
+//! the steps of an import that waits for cl-verify (`pause`), the justified checkpoint whose
+//! state waits for deposit verdicts (`checkpoints`), the share of each peer in its block queue
 //! (`shares`), its wall clock (`clock`), the hooks
 //! of its envelope import (`envelope`), the envelopes that came before it could take them (`early`), its
 //! gossip items (`gossip`), the updates of its fast
@@ -10,6 +11,7 @@
 pub mod actor;
 pub mod advance;
 mod anchor;
+mod checkpoints;
 pub(crate) mod clock;
 mod committees;
 mod confirm;

@@ -185,7 +185,7 @@
 //! the store is IGNORE and not kept: the core commits nothing (a tick stays, as time passed).
 //! The votes do not keep the state of their target (`core/votes.rs`), so the core keeps the state of
 //! the justified checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
-//! `process_slots`).
+//! `process_slots`, see [Checkpoint states](#checkpoint-states)).
 //!
 //! At each slot start of the wall clock, and after a commit, an envelope import, a payload that
 //! left the store, or a refusal of the store after the tick of an import (the tick can move the
@@ -265,6 +265,45 @@
 //! same check: if it sets the contradiction, there is no new head and no forkchoiceUpdated. What
 //! that turn did before the tick stays: a block is committed, and a payload is verified in the
 //! store, but its envelope is IGNORE.
+//!
+//! # Checkpoint states
+//!
+//! The state of a checkpoint whose block is before its epoch needs `process_slots` over an epoch
+//! start, and that epoch start reads the verdict of each pending deposit of a new key that it takes.
+//! The core makes the state of the justified checkpoint without an import: after the tick and after
+//! `on_block` of an import, and after the tick of each refresh. While the checkpoint has its state,
+//! that is one lookup.
+//!
+//! The core has the verdicts that an import of this process asked for, and the import of a block after
+//! the epoch start asked for the same ones. So a verdict is missing only if the core started after
+//! that import, or if no block is after the epoch start yet. When `process_slots` fails because a
+//! verdict is missing, and only then (`core/checkpoints.rs`):
+//!
+//! - The core lists the deposit sets of the checkpoint: one pass over the registry, one time for a
+//!   checkpoint (about 20 ms on one thread for 1.7 million validators).
+//! - It reads the verdict of each of them from the disk, where each import stores the verdicts that its
+//!   transition can read (`persist/deposit_verdicts.rs`), and keeps them with the others. Nothing
+//!   prunes those rows. With each verdict there, it makes the state in the same turn. That is the case
+//!   of a restart: the process before stored them.
+//! - Else the state waits, and costs no `process_slots` while a verdict is missing. At the end of a turn
+//!   the core asks cl-verify for the missing ones, in one call at a time that its thread does not wait
+//!   for. The answer is a turn of its own: it keeps the verdicts and refreshes fork choice, which makes
+//!   the state and moves the head. No block is needed for it. No such call starts while an import is
+//!   paused, or in a core that stops, and a core that stops ends the call that is out.
+//! - A call that leaves a set without a verdict (cl-verify is away, late or overloaded), or that ends
+//!   with no answer, comes again in the next slot of the wall clock.
+//!
+//! Without the justified state the head stays, and an import is IGNORE where `on_block` reads it. An
+//! import does not ask for these verdicts and does not wait for them. The answer to a new block asks for
+//! a new try, as for a deposit of the block itself (`Served::try_again`).
+//!
+//! A failure for another reason is tried again in a later slot of the wall clock, not in each refresh.
+//!
+//! Only the justified checkpoint has this. Nothing reads the state of the unrealized justified
+//! checkpoint before a tick makes it the justified one. The update of the fast confirmation makes the
+//! states of its own checkpoints, and one that lacks a verdict fails as before: the safe block is then
+//! the one of the last good update or the justified one, which is never less safe, and the next update
+//! tries again ([Fast confirmation](#fast-confirmation)).
 //!
 //! # Fast confirmation
 //!
@@ -580,6 +619,7 @@ use super::advance::{
     MAX_ADVANCED_STATES,
 };
 use super::anchor::{Anchor, Missing};
+use super::checkpoints::{VerdictCall, Waiting};
 use super::clock::steady;
 use super::committees::{Committees, For};
 use super::confirm::{ConfirmMetrics, Now, SlotUpdates};
@@ -617,6 +657,7 @@ use crate::persist::budget::{
     Branch as DiskBranch, Budget as DiskAccount, EnvelopeWindow, FloorWatcher,
 };
 use crate::persist::confirmed_root;
+use crate::persist::deposit_verdicts;
 use crate::persist::envelopes;
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
@@ -624,7 +665,9 @@ use crate::persist::state_snapshot::{
     self, opens_epoch, KEPT_LEAVES, MAX_PARTS_PER_DROP, MAX_WAITING_PARTS,
 };
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
-use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
+use crate::verify::deposits::{
+    self, DepositVerdicts, DepositVerifier, Judged, MAX_DEPOSIT_VERDICTS,
+};
 use crate::verify::key_feeds::KeyFeeds;
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
 use consensus_types::gloas::{
@@ -656,6 +699,7 @@ use prometheus_client::registry::Registry;
 use ssz::Encode;
 use state_transition::accessors::{get_current_epoch, get_domain};
 use state_transition::caches::TransitionCaches;
+use state_transition::per_epoch::pending_deposit_signature_sets;
 use state_transition::preset::GENESIS_SLOT;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::{Cell, RefCell};
@@ -1662,6 +1706,9 @@ enum Event<E: Preset> {
     DropParts,
     /// The states of a rebuild that ran off the core.
     Rebuilt(Rebuilt<E>),
+    /// The deposit verdicts that the justified state waits for. `None` if the call ended with no
+    /// answer.
+    Judged(Option<Judged>),
 }
 
 /// The states of one rebuild, or why it failed.
@@ -1864,6 +1911,12 @@ pub struct ChainCore<E: Preset> {
     import_lost: bool,
     /// The deposit verdicts of the imports.
     deposits: DepositVerdicts,
+    /// The justified checkpoint whose state the core could not make (see
+    /// [Checkpoint states](self#checkpoint-states)).
+    waiting: Waiting,
+    /// Told after each answer to the call for its deposit verdicts.
+    #[cfg(test)]
+    landed_watch: Option<std::sync::mpsc::Sender<()>>,
     /// The key feeds of a running node. `None` until [`Self::with_key_feeds`].
     key_feeds: Option<KeyFeeds>,
     /// `None` until [`Self::with_data_availability`]: no envelope imports without it.
@@ -2009,6 +2062,9 @@ impl<E: Preset> ChainCore<E> {
             restore_progress: None,
             import_lost: false,
             deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
+            waiting: Waiting::default(),
+            #[cfg(test)]
+            landed_watch: None,
             key_feeds: None,
             data: None,
             park: EnvelopePark::new(),
@@ -2576,6 +2632,14 @@ impl<E: Preset> ChainCore<E> {
     #[cfg(test)]
     pub(crate) fn open_rebuilds_for_test(&self) {
         self.rebuild_gate.set(true);
+    }
+
+    /// Told after each answer to the call for the deposit verdicts of the justified state.
+    #[cfg(test)]
+    pub(crate) fn watch_landed_for_test(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.landed_watch = Some(tx);
+        rx
     }
 
     /// Told when a rebuild finishes.
@@ -3147,6 +3211,7 @@ impl<E: Preset> ChainCore<E> {
                 confirm,
                 statuses: &mut self.statuses_watch,
                 parts: PartsTurn::of(parts, parts_turn),
+                judged: self.waiting.answer(),
             };
             let reads = open && !drained;
             let next = next_event(
@@ -3190,6 +3255,7 @@ impl<E: Preset> ChainCore<E> {
                     }
                 }
                 Event::Rebuilt(done) => self.install_rebuilt(done, runtime),
+                Event::Judged(judged) => self.land_for_justified(judged),
                 Event::SlotStart => {
                     // Before the tick: a slot that starts during it gets a tick of its own.
                     slot_start = self.next_slot_start(runtime);
@@ -3234,10 +3300,15 @@ impl<E: Preset> ChainCore<E> {
                 Event::DropParts => self.drop_parts(),
             }
             self.settle_anchor(stops || queue.import.is_closed());
+            if !stops {
+                self.ask_for_justified(runtime);
+            }
             self.ask_waited_envelopes();
             self.report_lost();
             behind = self.is_behind(behind);
         }
+        // Nothing of that call is kept for a restart, so the stop does not wait for it.
+        self.waiting.end_call();
         self
     }
 
@@ -3429,9 +3500,9 @@ impl<E: Preset> ChainCore<E> {
                 self.need_payload(*parent_root);
             }
             self.gossip_metrics.imported(item.submitted.elapsed());
-            let try_again = steps.has_no_verdict()
-                && matches!(outcome, Outcome::Ignored(_))
-                && self.is_new(item.block.message.slot);
+            let try_again = matches!(outcome, Outcome::Ignored(_))
+                && self.is_new(item.block.message.slot)
+                && (steps.has_no_verdict() || self.justified_waits());
             let _ = item.reply.send(Served {
                 turn,
                 outcome,
@@ -5399,7 +5470,7 @@ impl<E: Preset> ChainCore<E> {
         verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     ) -> Result<(), String> {
         self.tick()?;
-        self.ensure_block_state(self.store.justified_checkpoint().root);
+        self.keep_justified_state();
         let provider = Provider {
             post: Some(post),
             config: &self.config,
@@ -5407,33 +5478,190 @@ impl<E: Preset> ChainCore<E> {
             deposits: &self.deposits,
             caches: RefCell::new(&mut self.caches),
         };
-        keep_justified_state(&mut self.store, &provider);
         let justified = self.store.justified_checkpoint().clone();
         let finalized = self.store.finalized_checkpoint().root;
         on_block(&mut self.store, &provider, block).map_err(refused)?;
         let sink = self.sink.as_deref();
         check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
-        // The block can justify one whose state is not in memory.
-        let moved = self.store.justified_checkpoint().clone();
-        if moved != justified || self.store.checkpoint_state(&moved).is_none() {
-            self.ensure_block_state(moved.root);
-            let provider = Provider {
-                post: Some(post),
-                config: &self.config,
-                verdict,
-                deposits: &self.deposits,
-                caches: RefCell::new(&mut self.caches),
-            };
-            keep_justified_state(&mut self.store, &provider);
-        }
+        // The block can justify another checkpoint.
+        self.keep_justified_state();
         Ok(())
+    }
+
+    /// Keeps the state of the justified checkpoint of the store, which `get_head` and `on_block` read.
+    /// In the spec `on_attestation` keeps it. Here the votes do not (`core/votes.rs`). With the state
+    /// there, this is one lookup. The block of the checkpoint can have no state in memory: the disk
+    /// gives it.
+    ///
+    /// If `process_slots` reads a deposit verdict that the core does not have, the disk gives the
+    /// ones that an import stored, and cl-verify the others, later. The state then waits, and costs no
+    /// `process_slots` while a verdict is missing (see [Checkpoint states](self#checkpoint-states)).
+    fn keep_justified_state(&mut self) {
+        let justified = self.store.justified_checkpoint().clone();
+        if self.store.checkpoint_state(&justified).is_some() {
+            self.waiting.clear();
+            return;
+        }
+        let now = self.wall_slot();
+        if self.waiting.holds(&justified, &self.deposits, now) {
+            return;
+        }
+        self.ensure_block_state(justified.root);
+        let Err((why, missed)) = self.make_justified_state(&justified) else {
+            return;
+        };
+        if !missed {
+            tracing::warn!(error = %why, "no state of the justified checkpoint");
+            self.waiting.refuse(justified, now);
+            return;
+        }
+        // One pass over the registry, one time for this checkpoint.
+        let listed = self.waiting.sets(&justified);
+        let sets = listed.unwrap_or_else(|| self.deposit_sets(&justified));
+        self.take_stored_verdicts(&sets);
+        if sets.iter().any(|set| !self.deposits.has(set)) {
+            tracing::info!(
+                epoch = justified.epoch,
+                root = %justified.root,
+                "the state of the justified checkpoint waits for deposit verdicts of cl-verify"
+            );
+            self.waiting.wait(justified, sets);
+            return;
+        }
+        if let Err((why, _)) = self.make_justified_state(&justified) {
+            tracing::warn!(error = %why, "no state of the justified checkpoint");
+            self.waiting.refuse(justified, now);
+        }
+    }
+
+    /// `store_target_checkpoint_state` of `justified`. `Err` is why it failed, and `true` if
+    /// `process_slots` read a deposit verdict that the core does not have.
+    fn make_justified_state(
+        &mut self,
+        justified: &Checkpoint,
+    ) -> Result<(), (fork_choice::Error, bool)> {
+        self.deposits.take_missed();
+        let provider = Provider {
+            post: None,
+            config: &self.config,
+            verdict: &no_call,
+            deposits: &self.deposits,
+            caches: RefCell::new(&mut self.caches),
+        };
+        let made = store_target_checkpoint_state(&mut self.store, &provider, justified);
+        made.map(|()| self.waiting.clear())
+            .map_err(|why| (why, self.deposits.take_missed()))
+    }
+
+    /// Each deposit set that the slots from the block of `checkpoint` to its epoch can read: the list
+    /// of an import of a block at that epoch start. None without the state of the block.
+    fn deposit_sets(&self, checkpoint: &Checkpoint) -> Vec<SignatureSet> {
+        let Some(state) = self.store.block_state_or_dropped(checkpoint.root) else {
+            return Vec::new();
+        };
+        let start = E::start_slot_at_epoch(checkpoint.epoch);
+        pending_deposit_signature_sets(state, start, self.config.genesis_fork_version())
+    }
+
+    /// Keeps the verdict of each of `sets` that the core lacks and an import stored. A row is the
+    /// verdict that cl-verify gave that import, and a row that does not decode counts as missing.
+    fn take_stored_verdicts(&mut self, sets: &[SignatureSet]) {
+        let Some(imports) = self.imports.as_mut() else {
+            return;
+        };
+        let Some((env, _, _)) = imports.disk_mut() else {
+            return;
+        };
+        let txn = match env.begin_ro_txn() {
+            Ok(txn) => txn,
+            Err(why) => {
+                tracing::warn!(%why, "the stored deposit verdicts were not read");
+                return;
+            }
+        };
+        let mut stored = Vec::new();
+        for set in sets.iter().filter(|set| !self.deposits.has(set)) {
+            match deposit_verdicts::get(&txn, set) {
+                Ok(Some(valid)) => stored.push((set.clone(), valid)),
+                Ok(None) => {}
+                Err(why) => tracing::warn!(%why, "a stored deposit verdict was not read"),
+            }
+        }
+        drop(txn);
+        self.deposits.keep_stored(stored);
+    }
+
+    /// `true` if the justified checkpoint has no state because a deposit verdict is missing.
+    fn justified_waits(&self) -> bool {
+        let justified = self.store.justified_checkpoint();
+        self.store.checkpoint_state(justified).is_none()
+            && self.waiting.lacks_verdict(justified, &self.deposits)
+    }
+
+    /// Asks cl-verify for the deposit verdicts that the justified state waits for, at the end of a
+    /// turn. One call at a time, on `runtime`: the core goes on, and the answer is a turn of its own
+    /// ([`Self::land_for_justified`]). None while an import is paused: the verdicts of its own call stay
+    /// until the next one ([`DepositVerdicts::ask`]). None in the slot of the wall clock of a call
+    /// that left a set without a verdict.
+    fn ask_for_justified(&mut self, runtime: &Handle) {
+        if self.paused.is_some() || self.halted().is_some() {
+            return;
+        }
+        let now = self.wall_slot();
+        let Some(sets) = self.waiting.to_ask(&self.deposits, now) else {
+            return;
+        };
+        let start = now_on(runtime);
+        let deadline = start.checked_add(self.verify_timeout).unwrap_or(start);
+        let asked = sets.len();
+        let Some(call) = self.deposits.ask(sets, deadline) else {
+            // The core judged each one itself: a key or a signature that does not decode. Or it has
+            // no verifier.
+            if self.waiting.landed(&self.deposits, now) {
+                self.refresh();
+            }
+            return;
+        };
+        tracing::info!(
+            sets = asked,
+            "cl-verify gets the deposits of the justified state"
+        );
+        // A call that fails or that is ended drops the sender, and the core then has an answer too.
+        let (judged, answer) = oneshot::channel();
+        let task = runtime.spawn(async move {
+            let _ = judged.send(call.await);
+        });
+        self.waiting
+            .asked(VerdictCall::new(answer, task.abort_handle()));
+    }
+
+    /// The answer to the call of [`Self::ask_for_justified`]. With each verdict, fork choice makes the state
+    /// that waited, and the head follows. Else the next call comes in the next slot of the wall clock.
+    fn land_for_justified(&mut self, judged: Option<Judged>) {
+        match judged {
+            Some(judged) => self.deposits.keep_judged(judged),
+            None => {
+                tracing::warn!("the call for the deposits of the justified state had no answer")
+            }
+        }
+        if self.waiting.landed(&self.deposits, self.wall_slot()) {
+            self.refresh();
+        } else {
+            tracing::warn!(
+                "no deposit verdict for the justified state: the core asks again in the next slot"
+            );
+        }
+        #[cfg(test)]
+        if let Some(watch) = &self.landed_watch {
+            let _ = watch.send(());
+        }
     }
 
     /// `on_tick` of the store with the wall clock, for a block import and for [`Self::refresh`], at
     /// most to the limit of this turn ([`MAX_TICK_SLOTS_PER_TURN`]).
     /// `Err` is why the caller stops: a refusal of the store, or the EL contradiction if the tick
     /// moved the justified checkpoint onto an invalid payload ([`check_justified`]). The caller
-    /// keeps the state of a justified checkpoint that moved ([`keep_justified_state`]).
+    /// keeps the state of a justified checkpoint that moved ([`Self::keep_justified_state`]).
     fn tick(&mut self) -> Result<(), String> {
         let before = self.store.time_ms();
         let result = self.tick_once();
@@ -5490,26 +5718,13 @@ impl<E: Preset> ChainCore<E> {
         if self.halted().is_some() {
             return false;
         }
-        let justified = self.store.justified_checkpoint().clone();
         if let Err(why) = self.tick() {
             tracing::warn!(%why, "fork choice did not tick: the head stays, no forkchoiceUpdated");
             return false;
         }
-        if *self.store.justified_checkpoint() != justified {
-            self.ensure_block_state(self.store.justified_checkpoint().root);
-            // The epoch boundaries of `process_slots` need a verdict only for a deposit of a key
-            // that is not in the registry. The import of a later block fetched it. If it is
-            // missing, `get_head` fails, the head stays, and the next block import tries again.
-            let verdict = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("no VerifyBls call".into());
-            let provider = Provider {
-                post: None,
-                config: &self.config,
-                verdict: &verdict,
-                deposits: &self.deposits,
-                caches: RefCell::new(&mut self.caches),
-            };
-            keep_justified_state(&mut self.store, &provider);
-        }
+        // The tick can move the justified checkpoint, and a state that waited can have its verdicts
+        // now. While it is missing, `get_head` fails and the head stays.
+        self.keep_justified_state();
         self.ensure_vote_targets();
         self.votes.apply(&mut self.store, &self.committees);
         // It reads only the finalized checkpoint, so it does not wait for a head.
@@ -5716,8 +5931,10 @@ impl<E: Preset> ChainCore<E> {
             }
         }
         let is_synced = updates.is_synced(head.slot, slot);
-        // As in `prepare_fork_choice`: a deposit without a verdict is an error, and the import of the
-        // next block fetches it.
+        // A deposit without a verdict is an error of this update, and nothing asks for it here: the
+        // safe block is then the one of the last good update or the justified one, which is never
+        // less safe. The import of the first block after the epoch start asks, and the next update
+        // has the verdict.
         let verdict = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("no VerifyBls call".into());
         let provider = Provider {
             post: None,
@@ -6148,15 +6365,6 @@ impl<E: Preset> StateProvider<E> for Provider<'_, E> {
     }
 }
 
-/// Keeps the state of the justified checkpoint of `store`, which `get_head` reads. In the spec
-/// `on_attestation` keeps it. Here the votes do not (`core/votes.rs`). Without it, `get_head` fails.
-fn keep_justified_state<E: Preset>(store: &mut Store<E>, provider: &Provider<'_, E>) {
-    let justified = store.justified_checkpoint().clone();
-    if let Err(e) = store_target_checkpoint_state(store, provider, &justified) {
-        tracing::warn!(error = %e, "no state of the justified checkpoint");
-    }
-}
-
 /// Sets the EL contradiction if the justified block of `store` builds on a payload that left
 /// `store.payloads` or that `statuses` has `Invalid`, down to the block `finalized`
 /// (`is_justified_on_invalid_payload`), and returns whether it did (see
@@ -6428,6 +6636,8 @@ struct Waits<'a, E: Preset> {
     confirm: bool,
     statuses: &'a mut Option<watch::Receiver<DaStatuses>>,
     parts: PartsTurn,
+    /// The answer to the call for the deposit verdicts of the justified state, if one is out.
+    judged: Option<&'a mut oneshot::Receiver<Judged>>,
 }
 
 /// When the next turn that deletes parts of pruned state snapshots comes.
@@ -6454,7 +6664,8 @@ impl PartsTurn {
 
 /// The next event of the core, in this order:
 ///
-/// - the verdict of a newPayload call;
+/// - the verdict of a newPayload call, the states of a rebuild, the deposit verdicts of the justified
+///   state;
 /// - `slot_start`, if it passed: the next slot start, or the end of a wait for an envelope before it;
 /// - the answer to the paused import;
 /// - a block of `retry`, unless an import is paused that is not a new try;
@@ -6496,6 +6707,7 @@ async fn next_event<'a, E: Preset>(
         biased;
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
         Some(done) = rebuilds.recv() => Some(Event::Rebuilt(done)),
+        Some(judged) = judged(&mut waits.judged) => Some(Event::Judged(judged)),
         () = passed => Some(Event::SlotStart),
         Some(answer) = resumed(&mut waits.paused) => Some(Event::Resume(answer)),
         // Polled, and so popped, only if no verdict landed.
@@ -6625,6 +6837,12 @@ async fn hold_changed(hold: &mut Option<watch::Receiver<bool>>) {
 }
 
 /// The answer to the import `paused`. `None` if no import is paused.
+/// The answer to the call for the deposit verdicts of the justified state: `Some(None)` if it ended
+/// with no answer (it failed, or its task was ended). `None` if no call is out.
+async fn judged(call: &mut Option<&mut oneshot::Receiver<Judged>>) -> Option<Option<Judged>> {
+    Some(call.as_mut()?.await.ok())
+}
+
 async fn resumed<E: Preset>(paused: &mut Option<&mut Paused<E>>) -> Option<Result<Answer, String>> {
     Some(paused.as_mut()?.answer().await)
 }
@@ -6827,6 +7045,10 @@ pub mod census;
 mod state_tests;
 
 #[cfg(test)]
+#[path = "checkpoint_tests.rs"]
+mod checkpoint_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use consensus_types::common::{AttestationData, SingleAttestation};
@@ -6895,6 +7117,7 @@ mod tests {
             confirm: false,
             statuses: &mut statuses,
             parts,
+            judged: None,
         };
         let far = Instant::now() + Duration::from_secs(3600);
         let next = next_event(
