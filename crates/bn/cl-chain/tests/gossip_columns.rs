@@ -333,6 +333,20 @@ async fn a_column_before_its_block_is_stored_after_it() {
     assert_eq!((bad[0].peer.as_str(), bad[0].index), ("p", 2));
 }
 
+/// #2158: a column whose deadline passed before its validation started is IGNORE, behind a core that is
+/// busy with the import of its block. The fetch still gets it, and stores it when the block is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_past_its_deadline_goes_to_the_fetch() {
+    let node = Node::new();
+    let late = node.dispatch.clone().with_timeout(Duration::ZERO);
+    let (verdict, why) = late.verdict(message(&node.column(1, 1))).await;
+    assert_eq!(verdict, Verdict::Ignore);
+    assert!(why.contains("the deadline passed"), "{why}");
+    assert!(node.kzg_calls().is_empty(), "not before the block");
+    node.fetch.committed(node.block.clone());
+    node.stores(node.block.root, 1).await;
+}
+
 /// No proof, no REJECT: the envelope of another slot, and a core that stopped. A dispatch without a column
 /// store decodes nothing.
 #[tokio::test(flavor = "multi_thread")]

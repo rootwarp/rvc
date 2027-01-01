@@ -50,12 +50,15 @@
 //! of them from its peer to check. An overload, a core that stopped, and cl-verify without a verdict are
 //! IGNORE. REJECT is only for bytes that are not the object, an INVALID signature and any other
 //! [`RejectReason`].
+//!
+//! Each IGNORE counts in `chain_gossip_ignored_total{topic, reason}`
+//! ([`GossipMetrics`](crate::core::GossipMetrics)), with the kind of its reason.
 
 use super::columns::Columns;
 use super::decoded::decoded_bytes;
 use super::imports::Imports;
 use super::server::{Judge, Judged};
-use crate::core::actor::verdict_by;
+use crate::core::actor::{refusal_kind, verdict_by};
 use crate::core::{
     CoreSender, Effect, GossipAnswer, Operation, PeerKey, Place, Source, SubmitError,
 };
@@ -78,6 +81,7 @@ use gossip_validation::{IgnoreReason, RejectReason, Verdict};
 use ipc::hello::system_ms;
 use network_config::ForkSchedule;
 use state_transition::{Preset, SignatureSet, SignerRef};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -158,16 +162,51 @@ pub fn has_validation(topic: pb::Topic) -> bool {
     rule(topic as i32).is_some()
 }
 
+/// The short name of `topic` for the metrics: its rule without the fork, or `other` for a topic
+/// without a validation.
+fn topic_name(topic: i32) -> &'static str {
+    let rule = rule(topic).map(|(rule, ..)| rule);
+    rule.map_or("other", |rule| rule.strip_prefix("gloas/").unwrap_or(rule))
+}
+
 /// Why a message is not ACCEPT.
 pub(super) enum Refusal {
-    /// No verdict and no proof.
-    Ignore(String),
+    /// No verdict and no proof: the kind of the reason, for the counter, and the reason.
+    Ignore(Cow<'static, str>, String),
     /// A proven spec violation.
     Reject(String),
 }
 
-pub(super) fn ignore(why: impl ToString) -> Refusal {
-    Refusal::Ignore(why.to_string())
+/// IGNORE because of `why`, a reason of the kind `kind`.
+pub(super) fn ignore(kind: &'static str, why: impl ToString) -> Refusal {
+    Refusal::Ignore(Cow::Borrowed(kind), why.to_string())
+}
+
+/// The kind of an [`IgnoreReason`] with the Debug form `reason`: the name of its variant in snake
+/// case, without its fields. So it names no root and no slot.
+fn variant_kind(reason: &str) -> String {
+    let is_name = |c: char| c.is_ascii_alphanumeric();
+    let name = reason.split(|c| !is_name(c)).next().unwrap_or_default();
+    let mut kind = String::with_capacity(name.len() + 8);
+    for (at, letter) in name.char_indices() {
+        if letter.is_ascii_uppercase() && at > 0 {
+            kind.push('_');
+        }
+        kind.push(letter.to_ascii_lowercase());
+    }
+    kind
+}
+
+/// A queue of the core that did not take the item.
+impl From<SubmitError> for Refusal {
+    fn from(e: SubmitError) -> Self {
+        let kind = match e {
+            SubmitError::Full => "core_queue_full",
+            SubmitError::PeerShare => "peer_share",
+            SubmitError::Stopped => "core_stopped",
+        };
+        ignore(kind, e)
+    }
 }
 
 /// Validates gossip messages on a chain core, with the signature checks of `V`.
@@ -265,10 +304,12 @@ impl<E: Preset, V: BlsVerifier + 'static> Judge for Dispatch<E, V> {
         let mut judged = vec![(Wire::Ignore, "the validation failed".to_owned()); messages.len()];
         let mut tasks = JoinSet::new();
         let (now, now_ms) = (Instant::now(), system_ms());
+        let topics: Vec<_> = messages.iter().map(|m| topic_name(m.topic)).collect();
         for (i, message) in messages.into_iter().enumerate() {
             if dropped.contains(&i) {
                 "the envelope was dropped undecoded (payload type or digest)"
                     .clone_into(&mut judged[i].1);
+                self.core.count_ignored(topics[i], "dropped_undecoded");
                 continue;
             }
             // A time after ours gives no more than the whole timeout.
@@ -278,11 +319,19 @@ impl<E: Preset, V: BlsVerifier + 'static> Judge for Dispatch<E, V> {
             let dispatch = self.clone();
             tasks.spawn(async move { (i, dispatch.validate(&message, deadline).await) });
         }
+        let mut ended = vec![false; judged.len()];
         while let Some(done) = tasks.join_next().await {
             match done {
-                Ok((i, verdict)) => judged[i] = verdict,
+                Ok((i, verdict)) => (judged[i], ended[i]) = (verdict, true),
                 Err(error) => tracing::error!(%error, "a gossip validation failed: IGNORE"),
             }
+        }
+        for (i, _) in ended
+            .iter()
+            .enumerate()
+            .filter(|(i, ended)| !**ended && !dropped.contains(i))
+        {
+            self.core.count_ignored(topics[i], "validation_failed");
         }
         judged
     }
@@ -291,20 +340,26 @@ impl<E: Preset, V: BlsVerifier + 'static> Judge for Dispatch<E, V> {
 impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     /// The verdict of `message` by its topic, IGNORE past `deadline`.
     async fn validate(&self, message: &pb::GossipMessage, deadline: Instant) -> Judged {
+        let topic = topic_name(message.topic);
         let Some((rule, payload_type, kind)) = rule(message.topic) else {
             let why = format!("gossip: IGNORE no validation for topic {}", message.topic);
+            self.core.count_ignored(topic, "no_validation");
             return (Wire::Ignore, why);
         };
         let envelope = match &message.payload {
             Some(envelope) if envelope.payload_type == payload_type as i32 => envelope,
             _ => {
                 let why = format!("{rule}: IGNORE no payload of the topic");
+                self.core.count_ignored(topic, "no_payload");
                 return (Wire::Ignore, why);
             }
         };
         match self.object(kind, envelope, message, deadline).await {
             Ok(()) => (Wire::Accept, format!("{rule}: ACCEPT")),
-            Err(Refusal::Ignore(why)) => (Wire::Ignore, format!("{rule}: IGNORE {why}")),
+            Err(Refusal::Ignore(kind, why)) => {
+                self.core.count_ignored(topic, &kind);
+                (Wire::Ignore, format!("{rule}: IGNORE {why}"))
+            }
             Err(Refusal::Reject(why)) => (Wire::Reject, format!("{rule}: REJECT {why}")),
         }
     }
@@ -319,17 +374,22 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         deadline: Instant,
     ) -> Result<(), Refusal> {
         if Instant::now() >= deadline {
-            return Err(ignore("the deadline passed before the validation"));
+            if kind == ObjectKind::DataColumnSidecar {
+                self.keep_late_column(envelope, message);
+            }
+            let why = "the deadline passed before the validation";
+            return Err(ignore("deadline_before_validation", why));
         }
         if kind == ObjectKind::DataColumnSidecar {
             return self.data_column(envelope, message, deadline).await;
         }
         // Before the decode, and until the verdict: the place of the peer, and room for the decoded
         // form.
-        let place = match decoded_bytes(kind, &envelope.ssz).map_err(ignore)? {
+        let decoded = decoded_bytes(kind, &envelope.ssz);
+        let place = match decoded.map_err(|why| ignore("decoded_size", why))? {
             Some(bytes) => {
                 let place = self.core.gossip_place(peer(message), bytes, deadline);
-                Some(place.await.map_err(ignore)?)
+                Some(place.await?)
             }
             None => None,
         };
@@ -369,7 +429,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             BlsOutcome::Invalid => {
                 return settled(Verdict::Reject(RejectReason::InvalidSignature));
             }
-            BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
+            BlsOutcome::NoVerdict(why) => return Err(ignore("no_bls_verdict", why)),
         }
         let effect = match &block {
             Some(block) => Some(self.import_of(Arc::clone(block), message)?),
@@ -409,21 +469,24 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         let import = self
             .imports
             .reserve(&self.core, block, Source::Peer(peer(message)));
-        import.map_err(ignore)
+        import.map_err(|why| ignore("import_queue", why))
     }
 
     /// The Gloas block of `envelope`, decoded by the fork of its slot.
     fn decode_block(&self, envelope: &Envelope) -> Result<gloas::SignedBeaconBlock<E>, Refusal> {
         let slot = SignedBeaconBlock::<E>::peek_slot(&envelope.ssz)?;
         if slot != envelope.slot {
-            return Err(ignore(format!(
-                "the slot {slot} of the block is not the slot of its envelope, {}",
-                envelope.slot
-            )));
+            let of_envelope = envelope.slot;
+            let why = format!(
+                "the slot {slot} of the block is not the slot of its envelope, {of_envelope}"
+            );
+            return Err(ignore("slot_mismatch", why));
         }
         match SignedBeaconBlock::from_ssz_bytes_by_slot(&envelope.ssz, &self.schedule)? {
             SignedBeaconBlock::Gloas(block) => Ok(block),
-            SignedBeaconBlock::Fulu(_) => Err(ignore("no validation for a Fulu block")),
+            SignedBeaconBlock::Fulu(_) => {
+                Err(ignore("no_validation", "no validation for a Fulu block"))
+            }
         }
     }
 
@@ -450,12 +513,13 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         };
         let sets = wire.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if sets.is_empty() {
-            return Err(ignore("the envelope has no signature set"));
+            let why = "the envelope has no signature set";
+            return Err(ignore("no_signature_set", why));
         }
         match verdict_by(&*self.verifier, sets, deadline).await {
             BlsOutcome::Valid => {}
             BlsOutcome::Invalid => return settled(Verdict::Reject(RejectReason::InvalidSignature)),
-            BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
+            BlsOutcome::NoVerdict(why) => return Err(ignore("no_bls_verdict", why)),
         }
         let place = Arc::clone(place);
         let added = self
@@ -489,14 +553,18 @@ fn decode_payload_envelope<E: Preset>(
         &envelope.ssz,
     )? {
         Object::SignedExecutionPayloadEnvelope(signed) => signed,
-        _ => return Err(ignore("the payload is not an execution payload envelope")),
+        _ => {
+            let why = "the payload is not an execution payload envelope";
+            return Err(ignore("wrong_object", why));
+        }
     };
     let slot = signed.message.payload.slot_number;
     if slot != envelope.slot {
-        return Err(ignore(format!(
-            "the slot {slot} of the payload is not the slot of its envelope, {}",
-            envelope.slot
-        )));
+        let of_envelope = envelope.slot;
+        let why = format!(
+            "the slot {slot} of the payload is not the slot of its envelope, {of_envelope}"
+        );
+        return Err(ignore("slot_mismatch", why));
     }
     Ok(signed)
 }
@@ -514,10 +582,10 @@ fn decode_operation<E: Preset>(
         if slot == envelope.slot {
             return Ok(());
         }
-        Err(ignore(format!(
-            "the slot {slot} of the votes is not the slot of its envelope, {}",
-            envelope.slot
-        )))
+        let of_envelope = envelope.slot;
+        let why =
+            format!("the slot {slot} of the votes is not the slot of its envelope, {of_envelope}");
+        Err(ignore("slot_mismatch", why))
     };
     match decode::<E>(kind, fork, &envelope.ssz)? {
         Object::SignedVoluntaryExit(exit) => Ok(Operation::VoluntaryExit(exit)),
@@ -534,7 +602,8 @@ fn decode_operation<E: Preset>(
             of_envelope(attestation.data.slot)?;
             let subnet_id = u64::from(subnet_id);
             if subnet_id >= ATTESTATION_SUBNET_COUNT {
-                return Err(ignore(format!("no attestation subnet {subnet_id}")));
+                let why = format!("no attestation subnet {subnet_id}");
+                return Err(ignore("no_subnet", why));
             }
             Ok(Operation::Attestation {
                 attestation: Box::new(attestation),
@@ -545,7 +614,10 @@ fn decode_operation<E: Preset>(
             of_envelope(message.data.slot)?;
             Ok(Operation::PayloadAttestation(Box::new(message)))
         }
-        _ => Err(ignore(format!("no validation for a {kind:?} of {fork}"))),
+        _ => {
+            let why = format!("no validation for a {kind:?} of {fork}");
+            Err(ignore("no_validation", why))
+        }
     }
 }
 
@@ -556,7 +628,7 @@ impl From<DecodeError> for Refusal {
             DecodeError::TooLarge { .. } | DecodeError::Ssz(_) => Self::Reject(e.to_string()),
             DecodeError::NotInFork { .. }
             | DecodeError::NeedsNetworkCaps { .. }
-            | DecodeError::PreFulu { .. } => ignore(e),
+            | DecodeError::PreFulu { .. } => ignore("not_in_fork", e),
         }
     }
 }
@@ -566,10 +638,13 @@ pub(super) async fn core_answer(
     answer: Result<oneshot::Receiver<GossipAnswer>, SubmitError>,
     deadline: Instant,
 ) -> Result<Verdict, Refusal> {
-    match tokio::time::timeout_at(deadline, answer.map_err(ignore)?).await {
-        Ok(Ok(verdict)) => verdict.map_err(ignore),
-        Ok(Err(_)) => Err(ignore("the chain core stopped")),
-        Err(_) => Err(ignore("no answer of the chain core by the deadline")),
+    match tokio::time::timeout_at(deadline, answer?).await {
+        Ok(Ok(verdict)) => verdict.map_err(|why| ignore(refusal_kind(why), why)),
+        Ok(Err(_)) => Err(ignore("core_stopped", "the chain core stopped")),
+        Err(_) => {
+            let why = "no answer of the chain core by the deadline";
+            Err(ignore("core_deadline", why))
+        }
     }
 }
 
@@ -577,9 +652,15 @@ pub(super) async fn core_answer(
 pub(super) fn settled(verdict: Verdict) -> Result<(), Refusal> {
     match verdict {
         Verdict::Accept => Ok(()),
-        Verdict::Ignore(why) => Err(Refusal::Ignore(format!("{why:?}"))),
+        Verdict::Ignore(why) => {
+            let why = format!("{why:?}");
+            Err(Refusal::Ignore(Cow::Owned(variant_kind(&why)), why))
+        }
         Verdict::Reject(why) => Err(Refusal::Reject(format!("{why:?}"))),
-        Verdict::Pending { .. } => Err(ignore("the signature is not checked")),
+        Verdict::Pending { .. } => {
+            let why = "the signature is not checked";
+            Err(ignore("signature_not_checked", why))
+        }
     }
 }
 
@@ -591,7 +672,10 @@ fn gossip_set(set: &SignatureSet) -> Result<BlsSet, Refusal> {
             namespace: KeyNamespace::Validator as i32,
             ..Default::default()
         }),
-        _ => Err(ignore("a gossip signer is not a validator index")),
+        _ => {
+            let why = "a gossip signer is not a validator index";
+            Err(ignore("signer_not_validator", why))
+        }
     };
     Ok(BlsSet {
         signers: set.signers().iter().map(signer).collect::<Result<_, _>>()?,
@@ -862,7 +946,7 @@ mod tests {
         assert!(matches!(gloas, Ok(Operation::AttesterSlashing(_))));
         for slot in [gloas_slot - 1, 0] {
             assert!(
-                matches!(decoded(slot, ssz.clone()), Err(Refusal::Ignore(_))),
+                matches!(decoded(slot, ssz.clone()), Err(Refusal::Ignore(..))),
                 "{slot}"
             );
         }
@@ -897,7 +981,7 @@ mod tests {
             taken,
             Ok(Operation::Attestation { subnet_id: 63, .. })
         ));
-        assert!(matches!(decoded(gloas_slot - 1), Err(Refusal::Ignore(_))));
+        assert!(matches!(decoded(gloas_slot - 1), Err(Refusal::Ignore(..))));
     }
 
     /// Gloas adds the payload attestation messages: one of an earlier slot has no shape. IGNORE.
@@ -935,7 +1019,7 @@ mod tests {
         ] {
             let refused = decoded(slot, envelope_slot);
             assert!(
-                matches!(refused, Err(Refusal::Ignore(_))),
+                matches!(refused, Err(Refusal::Ignore(..))),
                 "{slot} {envelope_slot}"
             );
         }

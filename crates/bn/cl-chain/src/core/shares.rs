@@ -123,6 +123,11 @@ impl Place {
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// The peer of its message.
+    pub(super) fn peer(&self) -> &PeerKey {
+        &self.peer
+    }
 }
 
 impl Drop for Place {

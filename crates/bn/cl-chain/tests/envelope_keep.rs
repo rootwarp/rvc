@@ -13,38 +13,49 @@ mod el;
 mod support;
 
 use cl_chain::core::{
-    queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_IMPORT_TRIES,
-    MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
+    queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_EARLY_AGE_SLOTS,
+    MAX_IMPORT_TRIES, MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
 };
+use cl_chain::da::fetch::{until_payload_due, ColumnFetch, Fetcher, Inputs};
 use cl_chain::da::sampling::DaStatus;
+use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::{NewPayload, NewPayloadFuture};
 use cl_chain::engine::verdict::{ElVerdict, ExecutionStatus, Reason};
 use cl_chain::fetch::envelopes::{
     import_envelope, lost_envelopes, Answer as FetchAnswer, AnswerEnd, EnvelopeFetch,
     EnvelopeQuery, GotEnvelope,
 };
-use cl_chain::gossip::Dispatch;
+use cl_chain::gossip::{Dispatch, VALIDATE_TIMEOUT};
+use cl_chain::verify::client::{KzgOutcome, KzgVerifier, UnixClock};
+use cl_chain_columns::ColumnWriter;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
-use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope, Transaction};
-use consensus_types::primitives::{Hash32, Root};
+use consensus_types::gloas::{
+    DataColumnSidecar, ExecutionPayloadBid, ExecutionPayloadEnvelope, Transaction,
+};
+use consensus_types::primitives::{ColumnIndex, Hash32, Root};
 use consensus_types::Minimal;
 use el::{
-    commit_all, empty_child, freeze, full_child, hash, payload_block, root, within_wall, Block,
-    Envelope, Frozen, State, WALL_LIMIT,
+    child_of, commit_all, empty_child, freeze, full_child, full_child_at, hash, payload_block,
+    root, sealed, within_wall, Block, Envelope, Frozen, State, WALL_LIMIT,
 };
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{PayloadType, Verdict as Wire};
 use ethswarm_proto::engine::EngineErrorKind;
+use ethswarm_proto::verify::KzgCellProof;
 use fork_choice::{DataAvailability, DataAvailabilityCheck};
 use network_config::ChainConfig;
 use prometheus_client::registry::Registry;
 use ssz::Encode;
 use ssz_types::ProgressiveVariableList;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::{envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture, QUEUE};
+use support::{
+    envelope_of, export_block, fixture, fixture_on, slot_start, tokio_clock, Answer, FakeVerify,
+    Fixture, HoldCore, QUEUE,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
@@ -199,6 +210,12 @@ impl Live {
 
     /// The gossip verdict on `envelope`, from a peer of its own.
     async fn judge(&self, envelope: &Envelope) -> (Wire, String) {
+        let peer = envelope.message.beacon_block_root.to_string();
+        self.judge_from(envelope, &peer).await
+    }
+
+    /// The gossip verdict on `envelope`, which `peer` sent.
+    async fn judge_from(&self, envelope: &Envelope, peer: &str) -> (Wire, String) {
         let message = pb::GossipMessage {
             topic: pb::Topic::ExecutionPayload as i32,
             payload: Some(ethswarm_proto::common::Envelope {
@@ -208,7 +225,7 @@ impl Live {
                 ..Default::default()
             }),
             propagation_source: Some(ethswarm_proto::common::PeerId {
-                id: envelope.message.beacon_block_root.to_string(),
+                id: peer.to_owned(),
             }),
             ..Default::default()
         };
@@ -1308,4 +1325,463 @@ async fn an_envelope_of_an_invalid_payload_has_no_call_and_is_not_lost() {
     assert_eq!(core.parked_envelopes(), 0);
     assert_eq!(lost.told(), vec![]);
     assert!(!core.execution_statuses().el_contradiction());
+}
+
+// ---------------------------------------------------------------------------------------------
+// An envelope that comes before its block is committed (#2158).
+
+/// The first slot of the second epoch of the fixture chain.
+const EPOCH_START: u64 = 8;
+
+/// A slot 1 block, and `after + 1` blocks from [`EPOCH_START`] on: the first one on the EMPTY node of
+/// the slot 1 block, with one blob if `blob`, and each next one on the FULL node of the block before
+/// it.
+fn epoch_chain(f: &Fixture, n: u8, after: u8, blob: bool) -> ((Block, State), Vec<(Block, State)>) {
+    let first = payload_block(f, n, 1);
+    let (parent, pre) = (&first.0, &first.1);
+    // The payload that the slot 1 block builds on, not its own.
+    let on = pre.latest_block_hash;
+    let mut start = child_of(
+        &f.config,
+        export_block(2),
+        parent,
+        pre,
+        EPOCH_START,
+        n + 1,
+        on,
+    );
+    if blob {
+        let bid = &mut start.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![[0xc0; 48]].try_into().unwrap();
+    }
+    let mut chain = vec![sealed(pre, start, &f.config)];
+    for i in 1..=after {
+        let (parent, post) = chain.last().unwrap();
+        let slot = EPOCH_START + u64::from(i);
+        chain.push(full_child_at(&f.config, parent, post, slot, n + 1 + i));
+    }
+    (first, chain)
+}
+
+/// `envelope` for a block that nobody has.
+fn made_up(envelope: &Envelope, n: u8) -> Envelope {
+    let mut envelope = envelope.clone();
+    envelope.message.beacon_block_root = Root::repeat_byte(n);
+    envelope
+}
+
+/// The outcome of the import of `block`.
+async fn import(live: &Live, block: &Block) -> Outcome {
+    let reply = live.sender.import(block.clone()).unwrap();
+    let served = within_wall(reply, WALL_LIMIT).await;
+    served.expect("the core must answer").unwrap().outcome
+}
+
+/// The time of a slot on Hoodi and on mainnet.
+const LONG_SLOT: Duration = Duration::from_secs(12);
+
+/// cl-verify for the columns: each proof is valid.
+struct ValidKzg;
+
+impl KzgVerifier for ValidKzg {
+    async fn verify_cells(&self, _: Vec<KzgCellProof>, _: Duration) -> KzgOutcome {
+        KzgOutcome::Valid
+    }
+}
+
+/// A peer that has each column of the block at [`EPOCH_START`], and the requests that it got.
+#[derive(Default)]
+struct ColumnPeer(Mutex<Vec<BTreeSet<ColumnIndex>>>);
+
+impl ColumnSource for ColumnPeer {
+    async fn by_root(
+        &self,
+        root: Root,
+        columns: BTreeSet<ColumnIndex>,
+        _: Vec<String>,
+        _: Duration,
+    ) -> Fetched {
+        self.0.lock().unwrap().push(columns.clone());
+        let sidecars = columns.into_iter().map(|index| column(root, index));
+        Fetched {
+            peer: Some("c".into()),
+            columns: sidecars.map(|sidecar| sidecar.as_ssz_bytes()).collect(),
+            none_left: false,
+        }
+    }
+}
+
+/// Column `index` of the block `root` at [`EPOCH_START`], which has one blob.
+fn column(root: Root, index: ColumnIndex) -> DataColumnSidecar<Minimal> {
+    DataColumnSidecar {
+        index,
+        column: vec![vec![0; 2048].try_into().unwrap()].try_into().unwrap(),
+        kzg_proofs: vec![[1; 48]].try_into().unwrap(),
+        slot: EPOCH_START,
+        beacon_block_root: root,
+    }
+}
+
+/// The column fetch of a node that samples the columns 1 to 4, on `peer`. A job waits for gossip
+/// until the payload attestation time of its slot on `clock`, as in the node.
+fn column_fetch(
+    genesis_ms: u128,
+    clock: UnixClock,
+    dir: &Path,
+    peer: &Arc<ColumnPeer>,
+) -> ColumnFetch {
+    let store = Arc::new(ColumnWriter::open_seeded(dir).unwrap());
+    let inputs = Inputs {
+        sampling: watch::channel(BTreeSet::from([1, 2, 3, 4])).1,
+        head: watch::channel(None).1,
+        finalized: watch::channel(0).1,
+    };
+    let ms = |ms: u128| u64::try_from(ms).unwrap();
+    let slot_ms = ms(LONG_SLOT.as_millis());
+    let wait = move |slot| until_payload_due(ms(genesis_ms), slot_ms, slot, ms(clock()));
+    let kzg = Arc::new(ValidKzg);
+    Fetcher::<Minimal, _, _>::new(Arc::clone(peer), kzg, store, inputs, Arc::new(wait)).spawn()
+}
+
+/// The gossip verdict of `dispatch` on column `index` of the block `root`.
+async fn judge_column(
+    dispatch: &Dispatch<Minimal, FakeVerify>,
+    root: Root,
+    index: ColumnIndex,
+) -> Wire {
+    let message = pb::GossipMessage {
+        propagation_source: Some(ethswarm_proto::common::PeerId { id: "c".into() }),
+        topic: pb::Topic::DataColumnSidecar as i32,
+        subnet_id: u32::try_from(index).unwrap(),
+        payload: Some(ethswarm_proto::common::Envelope {
+            slot: EPOCH_START,
+            ssz: column(root, index).as_ssz_bytes(),
+            payload_type: PayloadType::DataColumnSidecar as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let judged = within_wall(dispatch.verdict(message), WALL_LIMIT).await;
+    judged.expect("gossip must answer").0
+}
+
+/// The config of the pin with slots of `slot_ms`.
+fn config_with_slots(slot_ms: u64) -> ChainConfig {
+    use sha2::Digest as _;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../testing/replay/config.yaml"
+    );
+    let yaml = std::fs::read_to_string(path).expect("the config of the pin");
+    assert!(
+        yaml.contains("SLOT_DURATION_MS: 6000"),
+        "the pinned slot time"
+    );
+    let yaml = yaml.replace(
+        "SLOT_DURATION_MS: 6000",
+        &format!("SLOT_DURATION_MS: {slot_ms}"),
+    );
+    let digest: [u8; 32] = sha2::Sha256::digest(yaml.as_bytes()).into();
+    ChainConfig::from_yaml(yaml.as_bytes(), &digest).expect("the config parses")
+}
+
+/// The import of the first block of an epoch takes 3 s of a slot of 12 s: the core is busy with it,
+/// or it waits for cl-verify. In that time gossip brings the envelope of the block and three of its
+/// four columns, one of them after its deadline. Each one is IGNORE, and gossip does not bring it
+/// again. The fourth column does not come. The node has the real fetch of the envelopes and of the
+/// columns. At the commit the envelope comes by root, and the column that is missing is asked for at
+/// once and not at the payload attestation time. So the payload has its verdict 3 s into the slot,
+/// and each of the four blocks after it is imported at its slot start.
+///
+/// Without the request at the commit, the envelope came only when the next block needed the payload:
+/// that block was imported late, after its own envelope came, and so each slot made the next one late.
+#[tokio::test(start_paused = true)]
+async fn a_slow_import_at_an_epoch_start_does_not_make_the_next_blocks_late() {
+    for busy_core in [true, false] {
+        let f = fixture_on(config_with_slots(12_000));
+        let (first, chain) = epoch_chain(&f, 0xc0, 4, true);
+        let (slow, slow_post) = &chain[0];
+        let slow_root = root(slow);
+        let (genesis_ms, start_ms) = (slot_start(&f, 0), slot_start(&f, 1) + EARLY.as_millis());
+        let (hold, peer) = (HoldCore::default(), Arc::new(ColumnPeer::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let (roots, lost) = lost_envelopes();
+        let mut columns = None;
+        let answers = match busy_core {
+            true => vec![Answer::Valid],
+            false => vec![Answer::Held, Answer::Valid],
+        };
+        let mut live = Live::start_verified(f, &[&first.0], EARLY, answers, |core| {
+            let clock = tokio_clock(start_ms);
+            let fetch = column_fetch(genesis_ms, Arc::clone(&clock), dir.path(), &peer);
+            columns = Some(fetch.clone());
+            core.with_clock(hold.clock(clock))
+                .with_column_fetch(fetch)
+                .with_lost_envelopes(roots.hook())
+                .with_suspected_envelopes(roots.once_hook())
+        })
+        .await;
+        let columns = columns.unwrap();
+
+        // The fetch by root: a peer that has the envelope of each block.
+        let envelopes: HashMap<Root, Vec<u8>> = chain
+            .iter()
+            .map(|(block, post)| (root(block), envelope_of(block, post, &live.config)))
+            .map(|(root, envelope)| (root, envelope.as_ssz_bytes()))
+            .collect();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let ask = move |query: EnvelopeQuery| {
+            log.lock().unwrap().extend(query.roots.clone());
+            let chunk = |root: &Root| GotEnvelope {
+                digest: [1; 4],
+                beacon_block_root: *root,
+                ssz: envelopes[root].clone(),
+            };
+            let chunks = query.roots.iter().map(chunk).collect();
+            async move {
+                FetchAnswer::Chunks {
+                    peer: Some("p".into()),
+                    chunks,
+                    end: AnswerEnd::Short,
+                }
+            }
+        };
+        let core = live.sender.clone();
+        let import_of = move |envelope| {
+            let core = core.clone();
+            async move { import_envelope(&core, envelope).await }
+        };
+        let (_finality, finalized) = watch::channel(0);
+        let fetch = EnvelopeFetch::new(
+            Arc::new(|_| [1; 4]),
+            columns.statuses(),
+            &mut Registry::default(),
+        );
+        let driver = tokio::spawn(fetch.run(ask, import_of, lost, finalized));
+
+        live.advance(LONG_SLOT * 7 - EARLY).await;
+        live.settle().await;
+        let slot_start = tokio::time::Instant::now();
+        if busy_core {
+            hold.hold(&live.sender).await;
+        }
+        let importing = live.sender.import(slow.clone()).unwrap();
+        if !busy_core {
+            let paused = within_wall(live.verify.has_calls(1), WALL_LIMIT).await;
+            paused.expect("the import must ask cl-verify");
+        }
+        let gossip = live.dispatch.clone();
+        let gossip = gossip.with_columns(Arc::new(ValidKzg), columns.clone());
+        let envelope = envelope_of(slow, slow_post, &live.config);
+        let judged = tokio::join!(
+            async { live.judge(&envelope).await.0 },
+            judge_column(&gossip, slow_root, 1),
+            judge_column(&gossip, slow_root, 2),
+            async {
+                if !busy_core {
+                    live.settle().await;
+                }
+                live.advance(VALIDATE_TIMEOUT).await;
+                Wire::Ignore
+            }
+        );
+        assert_eq!(<[Wire; 4]>::from(judged), [Wire::Ignore; 4]);
+        let late = gossip.clone().with_timeout(Duration::ZERO);
+        assert_eq!(judge_column(&late, slow_root, 3).await, Wire::Ignore);
+        live.advance(Duration::from_secs(3) - VALIDATE_TIMEOUT)
+            .await;
+        match busy_core {
+            true => hold.release(),
+            false => live.verify.go.notify_one(),
+        }
+        let served = within_wall(importing, WALL_LIMIT).await.unwrap().unwrap();
+        let committed = matches!(served.outcome, Outcome::Committed { .. });
+        assert!(committed, "{:?}", served.outcome);
+
+        // The test does not move the clock: the verdict comes 3 s into the slot.
+        live.call().await.answer(ElVerdict::Valid).await;
+        live.settle().await;
+        let due = LONG_SLOT * 3 / 4;
+        assert!(
+            slot_start.elapsed() < due,
+            "before the payload attestation time"
+        );
+        let by_root = peer.0.lock().unwrap().clone();
+        assert_eq!(
+            by_root,
+            [BTreeSet::from([4])],
+            "the column that gossip lost"
+        );
+
+        live.advance(LONG_SLOT - Duration::from_secs(3)).await;
+        for (block, post) in &chain[1..] {
+            let slot = block.message.slot;
+            let outcome = import(&live, block).await;
+            let on_time = matches!(outcome, Outcome::Committed { .. });
+            assert!(on_time, "slot {slot}, busy core: {busy_core}: {outcome:?}");
+            let (wire, why) = live.judge(&envelope_of(block, post, &live.config)).await;
+            assert_eq!(wire, Wire::Accept, "{why}");
+            live.call().await.answer(ElVerdict::Valid).await;
+            live.settle().await;
+            live.advance(LONG_SLOT).await;
+        }
+        assert_eq!(*asked.lock().unwrap(), [slow_root], "one envelope by root");
+        driver.abort();
+        let _ = driver.await;
+        drop((gossip, late));
+        let core = live.stop().await;
+        for (block, _) in &chain {
+            assert!(core.payload_verified(&root(block)));
+        }
+    }
+}
+
+/// An envelope of a block that the core does not know is IGNORE. At the commit of the block the hook
+/// gets it, one time. Another peer does not push its root out with made-up ones, and the hook gets
+/// nothing for those.
+#[tokio::test(start_paused = true)]
+async fn the_envelope_of_an_unknown_block_comes_by_root_at_the_commit() {
+    let f = fixture();
+    let (first, chain) = epoch_chain(&f, 0xc8, 0, false);
+    let lost = Lost::default();
+    let hook = lost.hook();
+    let live = Live::start_with(f, &[&first.0], EARLY, |core| core.with_lost_envelopes(hook)).await;
+    live.advance(SLOT * 7).await;
+    let (block, post) = &chain[0];
+    let envelope = envelope_of(block, post, &live.config);
+    let (wire, why) = live.judge(&envelope).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("UnknownBlock"), "{why}");
+    for n in 0..200 {
+        let (wire, why) = live.judge_from(&made_up(&envelope, n), "one peer").await;
+        assert_eq!(wire, Wire::Ignore, "{why}");
+    }
+    live.settle().await;
+    assert_eq!(lost.told(), vec![], "no block is committed");
+    let outcome = import(&live, block).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    live.settle().await;
+    assert_eq!(lost.told(), vec![(root(block), EPOCH_START)]);
+    live.advance(SLOT).await;
+    live.stop().await;
+    assert_eq!(lost.told().len(), 1, "told once");
+}
+
+/// An envelope of a block whose import waits for cl-verify names an old slot, and its wait ends
+/// without a verdict. The slot that a peer wrote does not count for the block: the hook gets the
+/// block at its commit, with its own slot.
+#[tokio::test(start_paused = true)]
+async fn the_slot_of_a_forged_envelope_does_not_count_for_a_paused_block() {
+    let f = fixture();
+    let (first, chain) = epoch_chain(&f, 0xd8, 0, false);
+    let (block, post) = &chain[0];
+    let lost = Lost::default();
+    let hook = lost.hook();
+    let answers = vec![Answer::Held, Answer::Valid];
+    let edit = |core: ChainCore<Minimal>| core.with_lost_envelopes(hook);
+    let live = Live::start_verified(f, &[&first.0], EARLY, answers, edit).await;
+    live.advance(SLOT * 7).await;
+    let importing = live.sender.import(block.clone()).unwrap();
+    let paused = within_wall(live.verify.has_calls(1), WALL_LIMIT).await;
+    paused.expect("the import must ask cl-verify");
+    let mut forged = envelope_of(block, post, &live.config);
+    forged.message.payload.slot_number = EPOCH_START - MAX_EARLY_AGE_SLOTS - 1;
+    let (judged, ()) = tokio::join!(live.judge_from(&forged, "forger"), async {
+        live.settle().await;
+        live.advance(VALIDATE_TIMEOUT).await;
+    });
+    assert_eq!(judged.0, Wire::Ignore, "{}", judged.1);
+    // The next message ends the wait of the forged one.
+    let (wire, why) = live.judge_from(&made_up(&forged, 0x77), "other").await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    live.verify.go.notify_one();
+    let served = within_wall(importing, WALL_LIMIT).await.unwrap().unwrap();
+    let committed = matches!(served.outcome, Outcome::Committed { .. });
+    assert!(committed, "{:?}", served.outcome);
+    live.settle().await;
+    assert_eq!(lost.told(), vec![(root(block), EPOCH_START)]);
+    live.stop().await;
+}
+
+/// Gossip brought no envelope of a block by half of its slot: the payload is only suspected. The
+/// hook for one round of requests gets the block then, and the other hook does not. Before that time
+/// gossip can still bring the envelope, and a block whose envelope the core keeps is not asked for.
+/// When a block on the FULL payload comes later, the payload is needed, and the other hook gets it.
+#[tokio::test(start_paused = true)]
+async fn a_block_without_an_envelope_is_asked_for_once_after_half_of_its_slot() {
+    for has_envelope in [false, true] {
+        let f = fixture();
+        let (first, mut chain) = epoch_chain(&f, 0xd0, 1, false);
+        let (child, new) = (chain.remove(1), chain.remove(0));
+        let (lost, suspected) = (Lost::default(), Lost::default());
+        let (hook, once) = (lost.hook(), suspected.hook());
+        let mut live = Live::start_with(f, &[&first.0], EARLY, |core| {
+            core.with_lost_envelopes(hook)
+                .with_suspected_envelopes(once)
+        })
+        .await;
+        live.data.open(&new.0);
+        live.advance(SLOT * 7).await;
+        let outcome = import(&live, &new.0).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let mut calls = Vec::new();
+        if has_envelope {
+            live.accept(&new).await;
+            calls.push(live.call().await);
+        }
+        live.advance(SLOT / 2 - EARLY - Duration::from_millis(1))
+            .await;
+        live.settle().await;
+        assert_eq!(suspected.told(), vec![], "gossip has half of the slot");
+        live.advance(Duration::from_millis(1)).await;
+        // No item comes: the timer of the core ends the wait.
+        let wall = std::time::Instant::now();
+        while !has_envelope && suspected.told().is_empty() {
+            let waited = wall.elapsed();
+            assert!(waited < WALL_LIMIT, "the core asks at half of the slot");
+            tokio::task::yield_now().await;
+        }
+        live.settle().await;
+        let block = (root(&new.0), EPOCH_START);
+        let want = if has_envelope { vec![] } else { vec![block] };
+        assert_eq!(suspected.told(), want, "has an envelope: {has_envelope}");
+        assert_eq!(lost.told(), vec![], "the payload is only suspected");
+        if !has_envelope {
+            live.advance(SLOT / 2).await;
+            let outcome = import(&live, &child.0).await;
+            let needs = matches!(outcome, Outcome::ParentPayloadUnverified { .. });
+            assert!(needs, "{outcome:?}");
+            live.settle().await;
+            assert_eq!(lost.told(), vec![block], "a block needs the payload now");
+        }
+        live.stop_with(calls).await;
+    }
+}
+
+/// Each IGNORE counts with its topic and with the kind of its reason, which names no root.
+#[tokio::test(start_paused = true)]
+async fn an_ignore_counts_by_the_kind_of_its_reason() {
+    let f = fixture();
+    let p = payload_block(&f, 0xd8, 1);
+    let mut live = Live::start(f, &[&p.0], EARLY).await;
+    let mut registry = Registry::default();
+    live.sender.metrics().register_in(&mut registry);
+    let envelope = envelope_of(&p.0, &p.1, &live.config);
+    for n in 0..2 {
+        let (wire, why) = live.judge(&made_up(&envelope, n)).await;
+        assert_eq!(wire, Wire::Ignore, "{why}");
+    }
+    live.accept(&p).await;
+    let call = live.call().await;
+    let (wire, why) = live.judge(&envelope).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    let mut text = String::new();
+    prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+    for (reason, count) in [("unknown_block", 2), ("envelope_already_seen", 1)] {
+        let labels = format!("topic=\"execution_payload\",reason=\"{reason}\"");
+        let line = format!("chain_gossip_ignored_total{{{labels}}} {count}\n");
+        assert!(text.contains(&line), "{line} is not in:\n{text}");
+    }
+    live.stop_with(vec![call]).await;
 }

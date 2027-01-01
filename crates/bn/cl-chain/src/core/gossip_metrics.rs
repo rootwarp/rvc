@@ -1,5 +1,10 @@
 //! The metrics of the gossip queues of the core, and of the time of a block import and of its writes.
 //!
+//! `chain_gossip_ignored_total{topic, reason}` counts the gossip messages with the verdict IGNORE. The
+//! reason is the kind of the cause, from a fixed set in the code: the variant of the rule
+//! (`unknown_block`, `parent_payload_not_verified`), or what gave no verdict (`core_busy`,
+//! `no_bls_verdict`). It names no root, no slot and no peer, so the number of its series does not grow.
+//!
 //! Each time is a histogram, so the number of its series does not grow:
 //!
 //! - `chain_block_import_seconds`: one block import. It has eight buckets for each factor of 2. A
@@ -99,6 +104,8 @@ pub struct GossipMetrics {
     depth: Gauge<u64, AtomicU64>,
     /// Deadline drops, by topic.
     drops: Family<[(&'static str, &'static str); 1], Counter>,
+    /// Messages with the verdict IGNORE, by topic and by the kind of the reason.
+    ignored: Family<[(&'static str, String); 2], Counter>,
     /// Time of one block import, from the queue to the answer.
     import: Histogram,
     /// Time of the write transaction of an import.
@@ -133,6 +140,7 @@ impl Default for GossipMetrics {
         Self {
             depth: Gauge::default(),
             drops: Family::default(),
+            ignored: Family::default(),
             import: import_histogram(),
             write: write_histogram(),
             state_part: write_histogram(),
@@ -147,7 +155,7 @@ impl Default for GossipMetrics {
 
 impl GossipMetrics {
     /// Registers `chain_gossip_queue_depth`, `chain_gossip_deadline_drops_total{topic}`,
-    /// and the histograms of the module docs in `registry`.
+    /// `chain_gossip_ignored_total{topic, reason}` and the histograms of the module docs in `registry`.
     pub fn register(registry: &mut Registry) -> Self {
         let metrics = Self::default();
         metrics.register_in(registry);
@@ -165,6 +173,11 @@ impl GossipMetrics {
             "chain_gossip_deadline_drops",
             "Gossip items IGNOREd because they waited 500 ms, or because their deadline passed, by topic",
             self.drops.clone(),
+        );
+        registry.register(
+            "chain_gossip_ignored",
+            "Gossip messages with the verdict IGNORE, by topic and by the kind of the reason",
+            self.ignored.clone(),
         );
         registry.register(
             "chain_block_import_seconds",
@@ -223,6 +236,12 @@ impl GossipMetrics {
     /// An item of `topic` is IGNORE because it is late.
     pub(crate) fn dropped(&self, topic: &'static str) {
         self.drops.get_or_create(&[("topic", topic)]).inc();
+    }
+
+    /// A message of `topic` is IGNORE for a reason of the kind `reason`. Both are from the code.
+    pub(crate) fn ignored(&self, topic: &str, reason: &str) {
+        let labels = [("topic", topic.to_owned()), ("reason", reason.to_owned())];
+        self.ignored.get_or_create(&labels).inc();
     }
 
     /// One block import took `elapsed`.

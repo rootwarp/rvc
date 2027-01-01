@@ -7,8 +7,10 @@
 //!
 //! The fetch also gets a column with no verdict, with the peer that sent it: one whose block the core does
 //! not know yet, and one that the core or cl-verify did not judge in time. The message is IGNORE, and gossip
-//! does not bring it again. The fetch checks the column itself before it stores it, once it has the block. A
-//! column whose deadline passed before this validation started does not go to the fetch: it comes by root.
+//! does not bring it again. The fetch checks the column itself before it stores it, once it has the block.
+//! So it is for a column whose deadline passed before this validation started, behind a core that is busy
+//! with the import of its block (#2158): the core is not asked, and the column is only decoded. The fetch
+//! keeps it within its caps for the bytes of gossip columns and for each peer.
 
 use super::dispatch::{core_answer, ignore, peer_id, settled, Dispatch, Refusal, COMMIT_GRACE};
 use crate::da::fetch::{kzg_rows, ColumnFetch, GossipColumn};
@@ -60,7 +62,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         deadline: Instant,
     ) -> Result<(), Refusal> {
         let columns = self.columns.as_ref();
-        let columns = columns.ok_or_else(|| ignore("no column store is set"))?;
+        let columns = columns.ok_or_else(|| ignore("no_column_store", "no column store is set"))?;
         let sidecar = Arc::new(self.decode_column(envelope)?);
         let column = |source| GossipColumn {
             block_root: sidecar.beacon_block_root,
@@ -99,7 +101,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             kzg_rows(&commitments, &sidecar)
         };
         if rows.is_empty() {
-            return Err(ignore("the column has no cell to check"));
+            return Err(ignore("no_cells", "the column has no cell to check"));
         }
         let left = deadline.saturating_duration_since(Instant::now());
         match (columns.check)(rows, left).await {
@@ -107,7 +109,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             KzgOutcome::Invalid => return settled(Verdict::Reject(RejectReason::InvalidKzgProofs)),
             KzgOutcome::NoVerdict(why) => {
                 not_judged();
-                return Err(ignore(why));
+                return Err(ignore("no_kzg_verdict", why));
             }
         }
         columns.fetch.gossip(column(None));
@@ -115,19 +117,37 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
 
+    /// Gives the column in `envelope`, whose deadline passed before its validation started, to the
+    /// fetch with no verdict. Nothing for a message that does not decode, and without a column store.
+    pub(super) fn keep_late_column(&self, envelope: &Envelope, message: &GossipMessage) {
+        let Some(columns) = self.columns.as_ref() else {
+            return;
+        };
+        if let Ok(sidecar) = self.decode_column(envelope) {
+            columns.fetch.gossip(GossipColumn {
+                block_root: sidecar.beacon_block_root,
+                index: sidecar.index,
+                ssz: envelope.ssz.clone(),
+                source: Some(peer_id(message).to_owned()),
+            });
+        }
+    }
+
     /// The Gloas sidecar of `envelope`, decoded by the fork of its slot.
     fn decode_column(&self, envelope: &Envelope) -> Result<DataColumnSidecar<E>, Refusal> {
         let fork = fork_at_slot::<E>(&self.schedule, envelope.slot)?;
         if fork != ForkName::Gloas {
-            return Err(ignore(format!("no validation for a column of {fork}")));
+            let why = format!("no validation for a column of {fork}");
+            return Err(ignore("no_validation", why));
         }
         let sidecar = DataColumnSidecar::<E>::from_ssz_bytes(&envelope.ssz)
             .map_err(|e| Refusal::Reject(format!("{e:?}")))?;
         if sidecar.slot != envelope.slot {
-            return Err(ignore(format!(
-                "the slot {} of the column is not the slot of its envelope, {}",
-                sidecar.slot, envelope.slot
-            )));
+            let (slot, of_envelope) = (sidecar.slot, envelope.slot);
+            let why = format!(
+                "the slot {slot} of the column is not the slot of its envelope, {of_envelope}"
+            );
+            return Err(ignore("slot_mismatch", why));
         }
         Ok(sidecar)
     }

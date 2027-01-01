@@ -19,6 +19,12 @@
 //!   cl-p2p the subnets of each sampling column, so in node mode no column is asked for early.
 //!   A request in the wait does not end the round: its peers had no column, or were asked for
 //!   other columns, so the attempts and the peers of the round count from the end of the wait.
+//! - The wait ends when the builder is known to have sent the payload (#2158): gossip brought the
+//!   envelope before the core could take it ([`ColumnFetch::released`]), or a gossip column of the
+//!   block was dropped here before its check and before the commit of the block
+//!   ([`MAX_LOST_ROOTS`] roots are remembered). Gossip does not bring such a column again, so the
+//!   missing columns are asked for at once. A column that gossip brought and that is on its way to
+//!   the store is not asked for.
 //! - **`ByRoot`** asks one peer after the other for the columns still missing. A timeout, a short
 //!   answer and a bad column all go to the next peer. A round ends after
 //!   [`FetchLimits::max_attempts`] (3) peers that brought no new column. A peer that brought one
@@ -495,11 +501,17 @@ impl DropReason {
     }
 }
 
+/// The most block roots of dropped gossip columns that are remembered \[est\]: some slots of blocks.
+/// A peer that fills it with made-up roots only brings back the gossip wait of a block.
+pub const MAX_LOST_ROOTS: usize = 64;
+
 /// Counts the gossip columns that are dropped, and warns of them.
 #[derive(Debug, Clone, Default)]
 struct Drops {
     counts: Family<[(&'static str, &'static str); 1], Counter>,
     warned: Arc<Mutex<Warned>>,
+    /// The blocks of the last columns that were dropped before their check, the oldest first.
+    lost: Arc<Mutex<VecDeque<Root>>>,
 }
 
 #[derive(Debug, Default)]
@@ -511,6 +523,26 @@ struct Warned {
 }
 
 impl Drops {
+    /// [`Self::count`] for a column of block `root` that was not checked: gossip does not bring it
+    /// again, so the job of that block does not wait for gossip.
+    fn lose(&self, reason: DropReason, root: Root) {
+        let mut lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        if !lost.contains(&root) {
+            if lost.len() >= MAX_LOST_ROOTS {
+                lost.pop_front();
+            }
+            lost.push_back(root);
+        }
+        drop(lost);
+        self.count(reason);
+    }
+
+    /// `true` if a column of block `root` was dropped before its check.
+    fn was_lost(&self, root: &Root) -> bool {
+        let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        lost.contains(root)
+    }
+
     /// Counts one column. Returns the number in the warning, if there is one: the columns dropped since
     /// the last warning. An expired column is usual (its block never came), so it gives none.
     fn count(&self, reason: DropReason) -> Option<u64> {
@@ -790,6 +822,8 @@ fn early_victim(
 enum Told {
     /// Another block builds on its payload.
     Needed(CommittedBlock),
+    /// The builder sent its payload: gossip brought the envelope before the core could take it.
+    Released(CommittedBlock),
     /// Its payload is verified.
     Verified(Root),
     /// The core does not have it yet: it is one of the next blocks of an `ImportBatch`.
@@ -832,6 +866,15 @@ impl ColumnFetch {
         let _ = self.told.try_send(Told::Needed(block));
     }
 
+    /// The builder sent the payload of `block`: gossip brought its envelope before the core could take
+    /// it. So the columns are out too, and gossip does not bring again what the node missed: the job
+    /// of the block ends its wait for gossip, and asks for the missing columns now. A block that the
+    /// fetcher does not know is added. Never waits: past the queue it is dropped, and the job keeps
+    /// its wait.
+    pub fn released(&self, block: CommittedBlock) {
+        let _ = self.told.try_send(Told::Released(block));
+    }
+
     /// `block` is one of the next blocks of an `ImportBatch`, and the core does not have it yet. Its
     /// columns are asked for now (see the module docs, "Ahead of a batch"). `block.root` must be the
     /// root of the block that `block.commitments` are of. Never waits: past the queue it is dropped,
@@ -853,15 +896,15 @@ impl ColumnFetch {
     /// bytes, first those of the peer that has the most. A second copy of a column already being written is
     /// dropped once the fetcher reads it.
     pub fn gossip(&self, column: GossipColumn) {
-        let n = column.ssz.len();
+        let (n, root) = (column.ssz.len(), column.block_root);
         self.evict_early_for(&column);
         if !try_retain(&self.retained, n) {
-            self.drops.count(DropReason::Budget);
+            self.drops.lose(DropReason::Budget, root);
             return;
         }
         if self.columns.try_send(column).is_err() {
             release_bytes(&self.retained, n);
-            self.drops.count(DropReason::Queue);
+            self.drops.lose(DropReason::Queue, root);
         }
     }
 
@@ -882,7 +925,7 @@ impl ColumnFetch {
                 return;
             };
             release_bytes(&self.retained, old.column.ssz.len());
-            self.drops.count(DropReason::Early);
+            self.drops.lose(DropReason::Early, old.column.block_root);
         }
     }
 
@@ -1092,6 +1135,9 @@ struct Block {
     needed: bool,
     /// When the payload is due, from which time peers have the columns.
     due: Instant,
+    /// The builder sent the payload ([`ColumnFetch::released`]), or a gossip column of the block was
+    /// dropped before its check: no wait for gossip.
+    released: bool,
     /// Rounds that ended without each column.
     rounds: u32,
     /// The end of the last of them.
@@ -1408,6 +1454,7 @@ where
                 Some(column) = columns.recv(), if self.gossip_room() => self.on_gossip(column),
                 Some(item) = told.recv() => match item {
                     Told::Needed(block) => self.on_needed(block),
+                    Told::Released(block) => self.on_released(block),
                     Told::Verified(root) => {
                         if let Some(block) = self.blocks.get_mut(&root) {
                             block.verified = true;
@@ -1583,11 +1630,11 @@ where
             };
             let Some(old) = victim.and_then(|at| early.remove(at)) else {
                 release_bytes(&self.retained, n);
-                self.drops.count(DropReason::Early);
+                self.drops.lose(DropReason::Early, column.block_root);
                 return;
             };
             release_bytes(&self.retained, old.column.ssz.len());
-            self.drops.count(DropReason::Early);
+            self.drops.lose(DropReason::Early, old.column.block_root);
         }
         early.push_back(EarlyColumn {
             column,
@@ -1657,7 +1704,9 @@ where
         let no_blobs = block.commitments.is_empty();
         let finalized = block.slot <= *self.inputs.finalized.borrow();
         let is_old = block.slot < (self.window)();
-        let due = Instant::now() + (self.gossip_wait)(block.slot);
+        let released = self.drops.was_lost(&root);
+        let wait = (!released).then(|| (self.gossip_wait)(block.slot));
+        let due = Instant::now() + wait.unwrap_or_default();
         self.make_room();
         self.blocks.insert(
             root,
@@ -1671,6 +1720,7 @@ where
                 verified: false,
                 needed: false,
                 due,
+                released,
                 rounds: 0,
                 ended: None,
                 again: None,
@@ -1944,6 +1994,24 @@ where
         if let Some(block) = self.blocks.get_mut(&root).filter(|block| !block.closed) {
             block.needed = true;
             self.hasten(root, NEEDED_WAIT);
+        }
+    }
+
+    /// The builder sent the payload of `block`, which the table can have dropped: gossip has no more
+    /// time for its columns.
+    fn on_released(&mut self, block: CommittedBlock) {
+        let root = block.root;
+        self.on_committed(block);
+        let (now, job_time) = (Instant::now(), self.limits.job_time);
+        let Some(block) = self.blocks.get_mut(&root).filter(|block| !block.closed) else {
+            return;
+        };
+        (block.released, block.due) = (true, block.due.min(now));
+        let job = block.job.as_mut();
+        let job = job.filter(|job| matches!(job.phase, Phase::AwaitGossip(_)));
+        if let Some(job) = job {
+            (job.phase, job.deadline) = (Phase::AwaitGossip(now), now + job_time);
+            self.ask(root);
         }
     }
 
@@ -2429,10 +2497,22 @@ where
                 job.phase = Phase::AwaitGossip(block.due);
                 return;
             }
-        } else if missing.is_empty() {
-            // The sampling set is empty, so nothing is missing yet.
-            job.phase = Phase::Retry(Instant::now() + self.limits.retry_every);
-            return;
+        } else {
+            if block.released {
+                // What gossip brought is on its way to the store.
+                let writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+                missing.retain(|index| !writing.contains(&(root, *index)));
+                let early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+                let waits = |early: &EarlyColumn, index| {
+                    (early.column.block_root, early.column.index) == (root, index)
+                };
+                missing.retain(|index| !early.iter().any(|early| waits(early, *index)));
+            }
+            if missing.is_empty() {
+                // The sampling set is empty, or each missing column is on its way to the store.
+                job.phase = Phase::Retry(Instant::now() + self.limits.retry_every);
+                return;
+            }
         }
         job.phase = Phase::ByRoot;
         job.asked_early = waits;
@@ -3739,6 +3819,82 @@ mod tests {
     }
 
     const NOW: Duration = Duration::ZERO;
+
+    /// A fetcher on `source` whose payloads are due after 9 s, and the hold of its writes.
+    fn waiting_fetch(
+        source: Turns,
+    ) -> (
+        ColumnFetch,
+        watch::Sender<bool>,
+        Arc<ColumnWriter>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let inputs = Inputs {
+            sampling: watch::channel([3, 9].into()).1,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        };
+        let (source, kzg) = (Arc::new(source), Arc::new(ValidKzg));
+        let wait = Arc::new(|_| Duration::from_secs(9));
+        let (hold, held) = watch::channel(true);
+        let fetcher = Fetcher::<Minimal, _, _>::new(source, kzg, Arc::clone(&store), inputs, wait);
+        (fetcher.with_write_hold(held).spawn(), hold, store, dir)
+    }
+
+    /// #2158: the job of a block waits for gossip until the payload is due. When the builder is known
+    /// to have sent the payload, the missing columns are asked for at once. A column that gossip
+    /// brought and that is on its way to the store is not asked for.
+    #[tokio::test(start_paused = true)]
+    async fn a_released_block_does_not_wait_for_gossip() {
+        let (source, asked) = turns([], Turn::After(NOW));
+        let (fetch, hold, _store, _dir) = waiting_fetch(source);
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked.count(), 0, "gossip has its time");
+        hold.send(false).unwrap();
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 3,
+            ssz: one_blob(ROOT, 3, SLOT),
+            source: None,
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        fetch.released(commit(ROOT, SLOT));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*asked.all.lock().unwrap(), [(ROOT, [9].into())]);
+        hold.send(true).unwrap();
+        complete(&fetch, ROOT).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(9),
+            "before the payload is due"
+        );
+        assert_eq!(asked.count(), 1);
+    }
+
+    /// #2158: a gossip column that was dropped before its check, and before its block was committed,
+    /// does not come again. So the job of that block does not wait for gossip.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_with_a_dropped_column_does_not_wait_for_gossip() {
+        let (source, asked) = turns([], Turn::After(NOW));
+        let (fetch, _hold, _store, _dir) = waiting_fetch(source);
+        // One peer past its share of the early buffer: its oldest column leaves.
+        for index in 10..=10 + MAX_EARLY_PER_PEER as ColumnIndex {
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index,
+                ssz: one_blob(ROOT, index, SLOT),
+                source: Some("a".into()),
+            });
+        }
+        until_for(10, || dropped(&fetch).iter().sum::<u64>() > 0).await;
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        assert_eq!((start.elapsed(), asked.count()), (NOW, 1));
+    }
 
     /// #2145: the columns of a block that the core does not have yet are asked for at once. The
     /// answer is held as it came. Nothing of it is stored, and the block has no status, before the

@@ -20,6 +20,15 @@
 //! and goes back in the queue when its data comes. [`MAX_PENDING`] of them are remembered. With no root of
 //! that kind, the one with the most rounds is dropped.
 //!
+//! # A payload that is only suspected
+//!
+//! The core asks for the envelope of a block near the head that gossip brought no envelope of by half
+//! of its slot, with no sign that the builder sent one ([`EnvelopeRoots::ask_once`]). Such a payload
+//! can be withheld, and then no peer has it. So the root has one round: after [`MAX_ATTEMPTS`] peers
+//! without the envelope, or with no peer to ask, it leaves the queue. No root makes room for it, and
+//! it is not remembered. When a block needs the payload later ([`EnvelopeRoots::ask`]), the root is
+//! one that stays, in the queue or new.
+//!
 //! # The data of the block comes first
 //!
 //! The core imports an envelope only when the data of its block is available. So an envelope goes to the
@@ -517,6 +526,8 @@ struct Entry {
     not_now: Vec<u64>,
     /// The core asked for it: a block waits for this payload, or its envelope was lost.
     needed: bool,
+    /// The core only suspects that the payload is there: the root leaves after one round.
+    once: bool,
     /// The core does not have its block yet. At this time the root leaves the queue, if the column
     /// fetch still does not know the block.
     ahead: Option<Instant>,
@@ -668,7 +679,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     /// remembered, and queued when its data comes.
     pub fn enqueue(&mut self, root: Root, slot: Slot) {
         if let Some(entry) = self.pending.get_mut(&root) {
-            entry.needed = true;
+            (entry.needed, entry.once) = (true, false);
             // Its tries while the block was ahead do not count: a block waits for it now.
             if entry.ahead.take().is_some() {
                 (entry.attempts, entry.rounds) = (0, 0);
@@ -704,13 +715,26 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 return self.remember_dropped(root, slot);
             }
             match self.pending.remove(&old) {
-                Some(entry) if no_data => self.remember_dropped(old, entry.slot),
+                Some(entry) if no_data && !entry.once => self.remember_dropped(old, entry.slot),
                 _ => {
                     self.abandoned.inc();
                 }
             }
         }
         self.insert(root, slot, None);
+    }
+
+    /// Queues `root` at `slot` for one round: the core only suspects that the payload is there (see
+    /// [A payload that is only suspected](self#a-payload-that-is-only-suspected)). Nothing for a root
+    /// that is queued or filled, or at the cap.
+    pub fn enqueue_once(&mut self, root: Root, slot: Slot) {
+        let is_known = self.filled.contains(&root) || self.pending.contains_key(&root);
+        if !is_known && self.pending.len() < self.limits.max_pending {
+            self.insert(root, slot, None);
+            if let Some(entry) = self.pending.get_mut(&root) {
+                (entry.needed, entry.once) = (false, true);
+            }
+        }
     }
 
     /// Queues `root` at `slot` for a block that the core does not have yet: one of the next blocks of
@@ -741,6 +765,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 refused: VecDeque::new(),
                 not_now: Vec::new(),
                 needed: ahead.is_none(),
+                once: false,
                 ahead,
                 second: None,
                 hedged: false,
@@ -1345,10 +1370,11 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                     }
                     // Each root that waits: the roots of one batch go out in one request.
                     let more = std::iter::from_fn(|| lost.try_recv().ok());
-                    for (root, slot, is_ahead) in got.into_iter().chain(more).collect::<Vec<_>>() {
-                        match is_ahead {
-                            true => self.enqueue_ahead(root, slot, Instant::now()),
-                            false => self.enqueue(root, slot),
+                    for (root, slot, want) in got.into_iter().chain(more).collect::<Vec<_>>() {
+                        match want {
+                            Want::Ahead => self.enqueue_ahead(root, slot, Instant::now()),
+                            Want::Needed => self.enqueue(root, slot),
+                            Want::Once => self.enqueue_once(root, slot),
                         }
                     }
                 }
@@ -1441,7 +1467,10 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             entry.attempts = entry.attempts.saturating_add(1);
             entry.state = State::Due(None);
             if entry.attempts >= self.limits.max_attempts {
-                end_round(entry, now);
+                match entry.once {
+                    true => drop(self.pending.remove(root)),
+                    false => end_round(entry, now),
+                }
             }
         }
     }
@@ -1452,7 +1481,9 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let Some(entry) = self.pending.get_mut(root) else {
             return;
         };
-        if entry.tried.is_empty() {
+        if entry.once {
+            self.pending.remove(root);
+        } else if entry.tried.is_empty() {
             entry.state = State::Due(Some(now + self.limits.retry_every));
         } else {
             entry.tried.clear();
@@ -1608,25 +1639,41 @@ where
 
 /// Adds roots to the queue of [`EnvelopeFetch::run`], from any part of the node.
 #[derive(Debug, Clone)]
-pub struct EnvelopeRoots(mpsc::UnboundedSender<(Root, Slot, bool)>);
+pub struct EnvelopeRoots(mpsc::UnboundedSender<(Root, Slot, Want)>);
 
-/// The other end of [`EnvelopeRoots`]: a block root, its slot, and `true` for a block that the core
-/// does not have yet.
-pub type WantedRoots = mpsc::UnboundedReceiver<(Root, Slot, bool)>;
+/// The other end of [`EnvelopeRoots`]: a block root, its slot, and why it is asked for.
+pub type WantedRoots = mpsc::UnboundedReceiver<(Root, Slot, Want)>;
+
+/// Why [`EnvelopeRoots`] asks for a root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// A block waits for the payload, or its envelope was lost ([`EnvelopeFetch::enqueue`]).
+    Needed,
+    /// The core does not have the block yet ([`EnvelopeFetch::enqueue_ahead`]).
+    Ahead,
+    /// The core only suspects that the payload is there ([`EnvelopeFetch::enqueue_once`]).
+    Once,
+}
 
 impl EnvelopeRoots {
     /// Asks for the envelope of block `root` at `slot`. The channel has no limit of its own, so call
     /// this once for a block, and only for one in fork choice.
     pub fn ask(&self, root: Root, slot: Slot) {
         // The fetch ends with the node.
-        let _ = self.0.send((root, slot, false));
+        let _ = self.0.send((root, slot, Want::Needed));
+    }
+
+    /// Asks for the envelope of block `root` at `slot` in one round
+    /// ([`EnvelopeFetch::enqueue_once`]). The core calls it once for a block.
+    pub fn ask_once(&self, root: Root, slot: Slot) {
+        let _ = self.0.send((root, slot, Want::Once));
     }
 
     /// Asks for the envelope of block `root` at `slot`, which the core does not have yet
     /// ([`EnvelopeFetch::enqueue_ahead`]). The caller bounds its calls: the queue takes
     /// [`MAX_AHEAD_ROOTS`] of them, and drops the others when it reads them.
     pub fn ask_ahead(&self, root: Root, slot: Slot) {
-        let _ = self.0.send((root, slot, true));
+        let _ = self.0.send((root, slot, Want::Ahead));
     }
 
     /// The hook of [`ChainCore::with_lost_envelopes`](crate::core::ChainCore::with_lost_envelopes).
@@ -1634,6 +1681,13 @@ impl EnvelopeRoots {
     pub fn hook(&self) -> impl Fn(Root, Slot) + Send + 'static {
         let roots = self.clone();
         move |root, slot| roots.ask(root, slot)
+    }
+
+    /// The hook of
+    /// [`ChainCore::with_suspected_envelopes`](crate::core::ChainCore::with_suspected_envelopes).
+    pub fn once_hook(&self) -> impl Fn(Root, Slot) + Send + 'static {
+        let roots = self.clone();
+        move |root, slot| roots.ask_once(root, slot)
     }
 }
 
@@ -1810,6 +1864,40 @@ mod tests {
             fetch.enqueue(*root, 1);
         }
         fetch
+    }
+
+    /// #2158: a root that the core only suspects has one round of peers, and then it leaves the
+    /// queue. A root that a block needs stays, also when it was only suspected before.
+    #[test]
+    fn a_suspected_root_has_one_round_and_a_needed_one_stays() {
+        let root = Root::repeat_byte(1);
+        let now = Instant::now();
+        let round = |fetch: &mut EnvelopeFetch<consensus_types::Minimal>| {
+            for n in 0..MAX_ATTEMPTS {
+                let id = fetch.next_query(now).expect("a request").id;
+                let peer = Some(n.to_string());
+                fetch.on_answer(id, Answer::Missed { peer }, now);
+            }
+        };
+        let mut fetch = fetch_of(&[root]);
+        fetch.pending.clear();
+        fetch.enqueue_once(root, 1);
+        round(&mut fetch);
+        assert!(fetch.is_empty(), "one round");
+        fetch.enqueue_once(root, 1);
+        let id = fetch.next_query(now).expect("a request").id;
+        fetch.on_answer(id, Answer::NoPeer, now);
+        assert!(fetch.is_empty(), "no peer to ask");
+
+        fetch.enqueue_once(root, 1);
+        fetch.enqueue(root, 1);
+        round(&mut fetch);
+        assert!(fetch.contains(root), "a block needs it now");
+        fetch.pending.clear();
+        fetch.enqueue(root, 1);
+        fetch.enqueue_once(root, 1);
+        round(&mut fetch);
+        assert!(fetch.contains(root), "a block needed it before");
     }
 
     /// The table of the limits holds only the peers whose roots still count, also when no root is due.

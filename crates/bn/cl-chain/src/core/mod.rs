@@ -3,7 +3,8 @@
 //! (`seen`), the blocks that wait for the payload of its anchor (`anchor`),
 //! the steps of an import that waits for cl-verify (`pause`), the share of each peer in its block queue
 //! (`shares`), its wall clock (`clock`), the hooks
-//! of its envelope import (`envelope`), its gossip items (`gossip`), the updates of its fast
+//! of its envelope import (`envelope`), the envelopes that came before it could take them (`early`), its
+//! gossip items (`gossip`), the updates of its fast
 //! confirmation (`confirm`), and what it tells the other services ([`publish`]).
 
 pub mod actor;
@@ -13,6 +14,7 @@ pub(crate) mod clock;
 mod committees;
 mod confirm;
 mod da_metrics;
+mod early;
 mod envelope;
 mod gossip;
 mod gossip_metrics;
@@ -42,6 +44,10 @@ pub use anchor::{MAX_HELD_ANCHOR_BLOCKS, MAX_HELD_ANCHOR_BYTES, MISSING_ALERT_SL
 pub(crate) use committees::Committees;
 pub use confirm::ConfirmMetrics;
 pub use da_metrics::DaMetrics;
+pub use early::{
+    ENVELOPE_WAIT_BPS, LATE_ENVELOPE_WAIT_MS, MAX_EARLY_AGE_SLOTS, MAX_EARLY_ROOTS,
+    MAX_EARLY_ROOTS_PER_PEER, MAX_ENVELOPE_WAITS,
+};
 pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
 pub use gossip_metrics::GossipMetrics;
 pub use park::{

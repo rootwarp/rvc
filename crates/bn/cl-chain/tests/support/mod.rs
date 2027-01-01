@@ -219,7 +219,26 @@ impl PayloadVerified for ChainCore<Minimal> {
 /// The core of `ChainCore::from_anchor`, with [`VERIFY_TIMEOUT`], [`slot_start_clock`], no
 /// payload gate and no verified payload.
 pub fn anchored() -> Fixture {
-    let pinned = pinned_export().expect("the pinned export must open");
+    anchored_on(None)
+}
+
+/// [`fixture`] on `config`: the blocks of the export have no time of their own.
+pub fn fixture_on(config: ChainConfig) -> Fixture {
+    let f = anchored_on(Some(config));
+    let root = f.anchor.block_root;
+    Fixture {
+        core: f
+            .core
+            .with_payload_verified(root)
+            .with_payload_gate(PermitAll),
+        ..f
+    }
+}
+
+/// [`anchored`] on `config`, or on the config of the pin.
+fn anchored_on(config: Option<ChainConfig>) -> Fixture {
+    let mut pinned = pinned_export().expect("the pinned export must open");
+    pinned.config = config.unwrap_or(pinned.config);
     let dir = tempfile::tempdir().unwrap();
     AnchorFiles::genesis(&pinned.export)
         .unwrap()

@@ -165,7 +165,7 @@ if [[ $gate == contracts ]]; then
     "chain: Validate|$bn/cl-chain/src/gossip/server.rs|validate_place(&self.places)?,|0|proto_chain_request"
     "chain: ImportBatch|$bn/cl-chain/src/import/service.rs|served = importer.serve(request.into_inner(), &tx) => served,|0|proto_chain_request"
     "chain: Subscribe|$bn/cl-chain/src/events.rs|let kinds = Kinds::of(&self.link, &request.kinds)?;|0|proto_chain_request"
-    "chain: an object at the core|$bn/cl-chain/src/gossip/dispatch.rs|Ok(Err(_)) => Err(ignore(\"the chain core stopped\")),|0|proto_chain_request"
+    "chain: an object at the core|$bn/cl-chain/src/gossip/dispatch.rs|Ok(Err(_)) => Err(ignore(\"core_stopped\", \"the chain core stopped\")),|0|proto_chain_request"
     "chain: BlocksByRange|$bn/cl-chain/src/reqresp/blocks.rs|for root in chain.iter().rev() {|0|proto_chain_request"
     "chain: PayloadEnvelopesByRange|$bn/cl-chain/src/reqresp/envelopes.rs|full.push((slot, root));|0|proto_chain_request"
     "chain: BootstrapStream|$bn/cl-chain/src/import/bootstrap.rs|ssz.append(&mut chunk.ssz);|0|proto_chain_request"

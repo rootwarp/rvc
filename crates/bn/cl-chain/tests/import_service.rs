@@ -21,7 +21,7 @@ use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::events::ChainEvents;
-use cl_chain::fetch::envelopes::lost_envelopes;
+use cl_chain::fetch::envelopes::{lost_envelopes, Want};
 use cl_chain::import::block::{PayloadImportGate, PermitAll};
 use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{arm_core, Installer, Parts};
@@ -1782,7 +1782,7 @@ async fn a_batch_names_its_next_blocks_to_the_fetches() {
     assert_eq!(result(&batches.import(body).await).0, last as u64);
     let ahead: Vec<_> = std::iter::from_fn(|| named.try_recv().ok()).collect();
     let next = blocks[1..].iter();
-    let want = next.map(|b| (b.message.tree_hash_root(), b.message.slot, true));
+    let want = next.map(|b| (b.message.tree_hash_root(), b.message.slot, Want::Ahead));
     assert_eq!(ahead, want.collect::<Vec<_>>());
 
     for again in [&blocks[last..], &blocks[..last]] {

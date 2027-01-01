@@ -350,6 +350,7 @@ pub async fn serve<E: Preset>(
                     .with_custody(columns.custody.forkchoice_bits())
                     .with_column_fetch(columns.fetch.clone())
                     .with_lost_envelopes(lost.hook())
+                    .with_suspected_envelopes(lost.once_hook())
                     .with_publisher(publisher)
                     .map_err(std::io::Error::other)?;
                 let core = match confirming {

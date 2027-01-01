@@ -500,6 +500,18 @@
 //! params ([`Reason::is_permanent`]). Another envelope of the block can be valid. The core tells the hook of
 //! [`ChainCore::with_lost_envelopes`] once for each block, so that the payload can come by root.
 //!
+//! Gossip can bring an envelope before the core can take it: its block is not committed yet, or it
+//! waited for the core past its deadline, for example for a paused import of its block. It is IGNORE,
+//! and gossip does not bring it again. The core keeps its block root only (`core/early.rs`). At the
+//! commit of that block, if the block is near the head, it tells the hook, and the column fetch asks
+//! for the missing columns at once ([`ColumnFetch::released`]): the builder sent the payload, so
+//! nothing waits for gossip. A block near the head without such a root has until half of its slot for
+//! its envelope on gossip. If the core still has no envelope of it then, the payload is only suspected:
+//! it can be withheld. The hook of [`ChainCore::with_suspected_envelopes`] gets the block, for one
+//! round of requests, and its columns are not marked as needed. A block that needs the payload later
+//! still goes to the hook of [`ChainCore::with_lost_envelopes`]. So the payload of a late block does
+//! not wait for the next block (#2158).
+//!
 //! The envelopes of the newPayload calls that are out, those of direct imports too, have at most
 //! [`MAX_PARKED_BYTES`] of SSZ together. Past it a direct import is IGNORE, and an accepted envelope
 //! waits for the end of a call.
@@ -572,6 +584,7 @@ use super::clock::steady;
 use super::committees::{Committees, For};
 use super::confirm::{ConfirmMetrics, Now, SlotUpdates};
 use super::da_metrics::DaMetrics;
+use super::early::{is_near, EarlyEnvelopes, ENVELOPE_WAIT_BPS, LATE_ENVELOPE_WAIT_MS};
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{
     check_column, missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart,
@@ -912,6 +925,25 @@ impl<E: Preset> GossipItem<E> {
     }
 }
 
+/// The peer of a message with `place`. A message without a place is of the unknown peer.
+fn peer_of(place: Option<&Place>) -> PeerKey {
+    place.map_or_else(|| PeerKey::new(""), |place| place.peer().clone())
+}
+
+/// The block root and the payload slot of the envelope of `work`, if gossip loses that envelope with
+/// `answer`: its block is not known, or the core was late for it. A later copy does not come.
+fn missed_envelope<E: Preset>(work: &GossipWork<E>, answer: &GossipAnswer) -> Option<(Root, Slot)> {
+    let (GossipWork::Envelope { envelope, .. } | GossipWork::Admit { envelope, .. }) = work else {
+        return None;
+    };
+    let is_lost = match answer {
+        Ok(verdict) => matches!(verdict, Verdict::Ignore(IgnoreReason::UnknownBlock(_))),
+        Err(why) => [QUEUE_TOO_OLD, TOO_LATE, CALLER_GONE].contains(why),
+    };
+    let message = &envelope.message;
+    is_lost.then_some((message.beacon_block_root, message.payload.slot_number))
+}
+
 /// What a gossip item asks (see [Gossip](#gossip)).
 enum GossipWork<E: Preset> {
     /// The checks of a block that need no BLS.
@@ -1117,6 +1149,11 @@ pub struct CoreSender<E: Preset> {
 }
 
 impl<E: Preset> CoreSender<E> {
+    /// Counts a gossip message of `topic` that is IGNORE for a reason of the kind `reason`.
+    pub(crate) fn count_ignored(&self, topic: &str, reason: &str) {
+        self.metrics.ignored(topic, reason);
+    }
+
     /// The metrics of the queues of this sender. Register them before the core serves items.
     #[must_use]
     pub fn metrics(&self) -> GossipMetrics {
@@ -1549,6 +1586,10 @@ struct Paused<E: Preset> {
     /// The gossip messages that name the block, at most [`MAX_WAITING_GOSSIP`], and with
     /// [`MAX_WAITING_BYTES`] together.
     waiting: Vec<GossipItem<E>>,
+    /// The wait of an envelope of the block ended without a verdict. Gossip does not bring it again
+    /// (`core/early.rs`). What a peer says in such an envelope does not count: the slot is the one of
+    /// the block.
+    missed: bool,
 }
 
 impl<E: Preset> Paused<E> {
@@ -1590,8 +1631,9 @@ impl<E: Preset> Paused<E> {
         let (over, waiting): (Vec<_>, _) = waiting.into_iter().partition(|item| item.is_over(now));
         self.waiting = waiting;
         for item in over {
-            let why = item.late_reason(now).unwrap_or(TOO_LATE);
-            let _ = item.reply.send(Err(why));
+            let answer = Err(item.late_reason(now).unwrap_or(TOO_LATE));
+            self.missed |= missed_envelope(&item.work, &answer).is_some();
+            let _ = item.reply.send(answer);
         }
     }
 }
@@ -1602,7 +1644,8 @@ enum Event<E: Preset> {
     Resume(Result<Answer, String>),
     /// The verdict of a newPayload call that ran off the core.
     Landed(Landed),
-    /// A slot start of the wall clock passed, or the store is behind the wall clock.
+    /// A slot start of the wall clock passed, the store is behind the wall clock, or the wait of a
+    /// block for its envelope ended.
     SlotStart,
     /// A try of the accepted envelope of this block, in its own turn.
     Kept(Root),
@@ -1822,8 +1865,12 @@ pub struct ChainCore<E: Preset> {
     park: EnvelopePark,
     /// The blocks that the hook knows, with their slots, until finality.
     told: HashMap<Root, Slot>,
+    /// The roots of the envelopes that came too early, and the blocks that wait for one.
+    early: EarlyEnvelopes,
     /// `None` until [`Self::with_lost_envelopes`].
     lost_hook: Option<LostHook>,
+    /// `None` until [`Self::with_suspected_envelopes`].
+    suspect_hook: Option<LostHook>,
     /// The fetch of [`Self::with_column_fetch`], to tell it of blocks. `None` for a static check.
     columns: Option<ColumnFetch>,
     /// The status watch of [`Self::with_column_fetch`]. `None` for a static check.
@@ -1958,7 +2005,9 @@ impl<E: Preset> ChainCore<E> {
             data: None,
             park: EnvelopePark::new(),
             told: HashMap::new(),
+            early: EarlyEnvelopes::default(),
             lost_hook: None,
+            suspect_hook: None,
             columns: None,
             statuses_watch: None,
             engine: None,
@@ -2676,6 +2725,9 @@ impl<E: Preset> ChainCore<E> {
     /// [`MAX_IMPORT_TRIES`](super::MAX_IMPORT_TRIES) or
     /// [`MAX_PARKED_AGE_SLOTS`](super::MAX_PARKED_AGE_SLOTS), past a cap of the park, or because the
     /// EL refuses that envelope and not the payload. A later gossip copy does not come or is IGNORE.
+    /// And it is a block near the head, at most [`MAX_EARLY_AGE_SLOTS`](super::MAX_EARLY_AGE_SLOTS)
+    /// slots behind the wall clock, of which gossip brought an envelope before the core could take
+    /// one: at its commit, or when the core answers that envelope (`core/early.rs`).
     /// The block is in fork choice, and its payload is not verified and not known as INVALID. Each
     /// block is told once. The anchor is told at the start of the core too, if it is the head and the
     /// core has no envelope of it, and it can be told again: it is not after finality.
@@ -2683,6 +2735,22 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_lost_envelopes(mut self, lost: impl Fn(Root, Slot) + Send + 'static) -> Self {
         self.lost_hook = Some(Box::new(lost));
+        self
+    }
+
+    /// The same core that tells `suspected` the block root and the slot of each block near the head
+    /// that has no envelope at [`ENVELOPE_WAIT_BPS`] of its slot, or [`LATE_ENVELOPE_WAIT_MS`] after a
+    /// later commit, with no sign that the builder sent one. The payload can be withheld, so this is
+    /// for one round of requests ([`EnvelopeRoots::once_hook`](crate::fetch::envelopes::EnvelopeRoots)).
+    /// The core tells each block once, and does not mark its columns as needed. A block whose payload
+    /// is needed later goes to the hook of [`Self::with_lost_envelopes`] as each other one. Only with
+    /// that hook too. Call it before [`Self::spawn`].
+    #[must_use]
+    pub fn with_suspected_envelopes(
+        mut self,
+        suspected: impl Fn(Root, Slot) + Send + 'static,
+    ) -> Self {
+        self.suspect_hook = Some(Box::new(suspected));
         self
     }
 
@@ -3054,6 +3122,9 @@ impl<E: Preset> ChainCore<E> {
             let kept = self.park.next_turn(self.room_for_calls());
             // The block of a paused import goes before the update, as each block that waits.
             let confirm = self.is_confirm_due(None) && self.paused.is_none();
+            // The end of a wait for an envelope wakes the core as a slot start does.
+            let timer = self.envelope_wake(runtime);
+            let timer = timer.map_or(slot_start, |at| at.min(slot_start));
             let landing = &mut self.landing;
             let rebuilds = &mut self.rebuild_rx;
             let mut waits = Waits {
@@ -3067,7 +3138,7 @@ impl<E: Preset> ChainCore<E> {
             };
             let reads = open && !drained;
             let next = next_event(
-                landing, rebuilds, &mut waits, &mut queue, reads, slot_start, behind,
+                landing, rebuilds, &mut waits, &mut queue, reads, timer, behind,
             );
             let Some(event) = runtime.block_on(next) else {
                 if !open {
@@ -3149,6 +3220,7 @@ impl<E: Preset> ChainCore<E> {
                 Event::Backfill(item) => self.store_backfill(item),
             }
             self.settle_anchor(stops || queue.import.is_closed());
+            self.ask_waited_envelopes();
             self.report_lost();
             behind = self.is_behind(behind);
         }
@@ -3211,13 +3283,18 @@ impl<E: Preset> ChainCore<E> {
     ) {
         let Some(Paused {
             item,
+            root,
             steps,
             waiting,
+            missed,
             ..
         }) = self.paused.take()
         else {
             return;
         };
+        if missed {
+            self.envelope_missed(root, item.block.message.slot, PeerKey::new(""));
+        }
         match answer {
             Ok(Answer::Proposer(sets, outcome)) => steps.add_proposer(sets, outcome),
             Ok(Answer::Deposits(judged)) => self.deposits.keep_judged(judged),
@@ -3239,6 +3316,10 @@ impl<E: Preset> ChainCore<E> {
         };
         runtime.block_on(paused.call.end());
         self.freed.extend(paused.waiting);
+        if paused.missed {
+            let slot = paused.item.block.message.slot;
+            self.envelope_missed(paused.root, slot, PeerKey::new(""));
+        }
         let _ = paused.item.reply.send(Served {
             turn,
             outcome: Outcome::Ignored(TRY_ENDED.into()),
@@ -3273,6 +3354,7 @@ impl<E: Preset> ChainCore<E> {
                     steps,
                     call,
                     waiting,
+                    missed: false,
                 });
                 return;
             }
@@ -3310,6 +3392,105 @@ impl<E: Preset> ChainCore<E> {
         if let Some((columns, block)) = self.missing_columns(root) {
             columns.needed(block);
         }
+    }
+
+    /// Gossip brought an envelope of block `root` from `peer`, with the payload slot `slot`, and the
+    /// core did not take it: the block is not committed, or the core was late. Gossip does not bring
+    /// it again. For a committed block near the head it must come by root now, if the core has no
+    /// envelope of the block. For a block that is not committed the core remembers the root
+    /// (`core/early.rs`). Nothing without the hook of [`Self::with_lost_envelopes`]. The core itself is
+    /// the peer with no name: it saw an envelope of a block whose import was paused.
+    fn envelope_missed(&mut self, root: Root, slot: Slot, peer: PeerKey) {
+        let Some(now) = self.wall_slot().filter(|_| self.lost_hook.is_some()) else {
+            return;
+        };
+        let Some(of_block) = self.store.block(root).map(|block| block.slot) else {
+            return self.early.note(root, slot, peer, now);
+        };
+        if is_near(of_block, now) && !self.told.contains_key(&root) && !self.has_envelope(root) {
+            self.payload_is_out(root);
+        }
+    }
+
+    /// Gossip showed that the builder sent the payload of block `root`. Its envelope must come by
+    /// root, and its missing columns are asked for now: they do not wait for gossip any more.
+    fn payload_is_out(&mut self, root: Root) {
+        self.need_payload(root);
+        if let Some((columns, block)) = self.missing_columns(root) {
+            if !self.is_payload_invalid(root) {
+                columns.released(block);
+            }
+        }
+    }
+
+    /// `true` if the payload of block `root` is verified, or the core has an accepted envelope of the
+    /// block or a newPayload call for it.
+    fn has_envelope(&self, root: Root) -> bool {
+        self.envelope_retained(root) || self.park.contains(&root) || self.calls.contains_key(&root)
+    }
+
+    /// Block `root` at `slot` is committed now. If it is near the head and gossip brought an envelope
+    /// of it before, that envelope must come by root at once ([`Self::payload_is_out`]). A block near
+    /// the head without such an envelope waits for gossip until [`ENVELOPE_WAIT_BPS`] of its slot, and
+    /// for [`LATE_ENVELOPE_WAIT_MS`] if that time is over (`core/early.rs`). Nothing without the hook
+    /// of [`Self::with_lost_envelopes`], and no wait without the one of
+    /// [`Self::with_suspected_envelopes`].
+    fn watch_envelope(&mut self, root: Root, slot: Slot) {
+        if self.lost_hook.is_none() {
+            return;
+        }
+        let now_ms = (self.clock)();
+        let genesis_ms = u128::from(self.genesis_time) * 1000;
+        let slot_ms = u128::from(self.config.slot_duration_ms().max(1));
+        let Some(since) = now_ms.checked_sub(genesis_ms) else {
+            return;
+        };
+        if !is_near(slot, Slot::try_from(since / slot_ms).unwrap_or(Slot::MAX)) {
+            return;
+        }
+        if self.early.take(&root) && !self.has_envelope(root) {
+            return self.payload_is_out(root);
+        }
+        if self.suspect_hook.is_none() {
+            return;
+        }
+        let until = genesis_ms
+            + u128::from(slot) * slot_ms
+            + slot_ms * u128::from(ENVELOPE_WAIT_BPS) / 10_000;
+        let late = now_ms + u128::from(LATE_ENVELOPE_WAIT_MS);
+        self.early.wait(root, until.max(late));
+    }
+
+    /// Tells the hook of [`Self::with_suspected_envelopes`] each block whose wait for gossip is over,
+    /// if the core has no envelope of the block and no newPayload call for it, and the other hook
+    /// does not have the block. The payload is only suspected: nothing else changes, so a block that
+    /// needs it later is a full need.
+    fn ask_waited_envelopes(&mut self) {
+        if self.early.next_wait().is_none() {
+            return;
+        }
+        for root in self.early.take_waited((self.clock)()) {
+            let Some(slot) = self.store.block(root).map(|block| block.slot) else {
+                continue;
+            };
+            let is_known = self.has_envelope(root) || self.told.contains_key(&root);
+            if is_known || self.is_payload_invalid(root) {
+                continue;
+            }
+            tracing::debug!(%root, slot, "an execution payload envelope is asked for once");
+            if let Some(suspected) = &self.suspect_hook {
+                suspected(root, slot);
+            }
+        }
+    }
+
+    /// When the first wait of a block for its envelope ends, on the clock of the timers of `runtime`.
+    /// At most one slot from now: the wall clock can go back.
+    fn envelope_wake(&self, runtime: &Handle) -> Option<Instant> {
+        let left = self.early.next_wait()?.saturating_sub((self.clock)());
+        let left = u64::try_from(left).unwrap_or(u64::MAX);
+        let left = left.min(self.config.slot_duration_ms());
+        now_on(runtime).checked_add(Duration::from_millis(left))
     }
 
     /// The anchor, while the core waits for its payload: it is the finalized block, and its payload is
@@ -3455,7 +3636,7 @@ impl<E: Preset> ChainCore<E> {
             deadline,
             enqueued,
             reply,
-            place: _place,
+            place,
         } = item;
         let topic = work.topic();
         let mut accepted = None;
@@ -3537,11 +3718,15 @@ impl<E: Preset> ChainCore<E> {
                 }
             }
         };
+        let missed = missed_envelope(&work, &answer);
         if let (GossipWork::Commit(_, effect), Ok(Verdict::Accept)) = (work, &answer) {
             accepted = effect;
         }
         // The answer first: it has a deadline.
         let _ = reply.send(missing_state_ignores(answer));
+        if let Some((root, slot)) = missed {
+            self.envelope_missed(root, slot, peer_of(place.as_deref()));
+        }
         if let Some(parent) = needs {
             self.need_payload(parent);
         }
@@ -4301,6 +4486,7 @@ impl<E: Preset> ChainCore<E> {
                 if let Some(columns) = &self.columns {
                     columns.committed(CommittedBlock::new(imported.block_root, block));
                 }
+                self.watch_envelope(imported.block_root, slot);
                 if let Some(publisher) = &self.publisher {
                     let parent = &block.message.body.signed_execution_payload_bid.message;
                     let optimistic = self.is_optimistic(&parent.parent_block_hash);
@@ -6182,7 +6368,7 @@ struct Waits<'a, E: Preset> {
 /// The next event of the core, in this order:
 ///
 /// - the verdict of a newPayload call;
-/// - `slot_start`, if it passed;
+/// - `slot_start`, if it passed: the next slot start, or the end of a wait for an envelope before it;
 /// - the answer to the paused import;
 /// - a block of `retry`, unless an import is paused that is not a new try;
 /// - an accepted envelope, unless an item goes first;
@@ -6464,6 +6650,18 @@ pub(super) fn now_on(runtime: &Handle) -> Instant {
 
 /// Why a gossip message has no verdict that came to the core, or waited there, past its deadline.
 const TOO_LATE: &str = "the chain core was busy until the deadline";
+
+/// The kind of `why`, with which the core gave a gossip item no verdict: the `reason` label of
+/// `chain_gossip_ignored_total`.
+pub(crate) fn refusal_kind(why: &str) -> &'static str {
+    match why {
+        TOO_LATE => "core_busy",
+        QUEUE_TOO_OLD => "queue_wait",
+        CALLER_GONE => "caller_gone",
+        EL_CONTRADICTION | IMPORT_LOST => "core_halted",
+        _ => "core_refused",
+    }
+}
 
 /// Why a gossip item is IGNORE after 500 ms in the queue. The core does not validate it.
 const QUEUE_TOO_OLD: &str = "the gossip item waited 500 ms in the queue";
@@ -6796,6 +6994,7 @@ mod tests {
             steps,
             call,
             waiting: Vec::new(),
+            missed: false,
         };
         let mut answers = Vec::new();
         for _ in 0..MAX_WAITING_GOSSIP {
