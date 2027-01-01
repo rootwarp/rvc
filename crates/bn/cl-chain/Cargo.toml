@@ -129,8 +129,9 @@ fork-choice = { workspace = true, features = ["testing"] }
 # The genesis state of the tests of `core::committees` (dev-only: scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
 # The anchor of a pinned export (testkit::anchor), the scripted cl-p2p peers, and the scriptable
-# mock EL behind an in-process cl-engine (tests/envelope_import.rs).
-testkit = { workspace = true, features = ["test-support", "mock-el", "da-peers"] }
+# mock EL behind an in-process cl-engine (tests/envelope_import.rs). `soak`: tests/root_diff.rs
+# runs the root-diff tool against the query server.
+testkit = { workspace = true, features = ["test-support", "mock-el", "da-peers", "soak"] }
 cl-engine = { workspace = true, features = ["test-support"] }
 tokio-stream = { workspace = true, features = ["net"] }
 # verify::pubkey_feed tests and tests/builders.rs build Gloas states with builders; the versions

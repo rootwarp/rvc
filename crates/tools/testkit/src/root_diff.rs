@@ -1,4 +1,7 @@
 //! Epoch-aligned checkpoints and lag-gated head/payload-status comparisons. Gaps never match.
+//!
+//! The checkpoints are those of the head state of each side: `cl-chain` serves a state summary
+//! for its head only. Two head states are compared when both are for the same head root.
 
 use consensus_types::primitives::Root;
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,17 @@ pub enum Gap {
     Both,
     /// The polling slot was missed; no late comparison was made.
     MissedSample,
+    /// The two head roots differed in each attempt, so the two states are not the same state.
+    Head,
+}
+
+/// The checkpoints of a head state, with the head block of that state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadCheckpoints {
+    /// The head block. Its payload status is not a part of this comparison.
+    pub head: crate::head_lag::Head,
+    /// The checkpoints in the state of that head.
+    pub checkpoints: Checkpoints,
 }
 
 /// One JSONL record. `match` is null for gaps, never true.
@@ -48,6 +62,15 @@ pub struct Record {
     pub r#match: Option<bool>,
     /// Missing evidence, if any.
     pub gap: Option<Gap>,
+    /// Our head at the last attempt. A record of `check` has no head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ours_head: Option<crate::head_lag::Head>,
+    /// The head of the reference at the last attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_head: Option<crate::head_lag::Head>,
+    /// The reads of both sides that this record took. 1 is a record without a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
 }
 
 impl Record {
@@ -71,6 +94,31 @@ pub fn compare(epoch: u64, ours: Option<Checkpoints>, reference: Option<Checkpoi
         reference,
         r#match: matches,
         gap,
+        ours_head: None,
+        reference_head: None,
+        attempts: None,
+    }
+}
+
+/// Compare the checkpoints of two head states. States of two different heads are a gap: they
+/// are neither a match nor a mismatch.
+pub fn compare_heads(
+    epoch: u64,
+    ours: Option<HeadCheckpoints>,
+    reference: Option<HeadCheckpoints>,
+) -> Record {
+    let (ours_head, ours) = ours.map(|read| (read.head, read.checkpoints)).unzip();
+    let (reference_head, reference) = reference.map(|read| (read.head, read.checkpoints)).unzip();
+    let mut record = compare(epoch, ours, reference);
+    let heads = ours_head.as_ref().zip(reference_head.as_ref());
+    if heads.is_some_and(|(ours, reference)| ours.root != reference.root) {
+        record.r#match = None;
+        record.gap = Some(Gap::Head);
+    }
+    Record {
+        ours_head,
+        reference_head,
+        ..record
     }
 }
 
@@ -141,11 +189,10 @@ pub fn parse_finality(body: &[u8]) -> Result<Checkpoints, Error> {
 
 /// Checkpoint source; both production transports and deterministic fixtures implement it.
 pub trait CheckpointSource: Sync {
-    /// Read the canonical state at a fixed sample slot, never an arbitrary moving head.
-    fn read(
+    /// Read the head state: the head block and the checkpoints, both of one state.
+    fn head_checkpoints(
         &self,
-        slot: u64,
-    ) -> impl std::future::Future<Output = Result<Checkpoints, Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<HeadCheckpoints, Error>> + Send;
 }
 
 /// Bounded Beacon API finality reads; the URL type restricts endpoints to loopback/tunnels.
@@ -190,20 +237,34 @@ impl Reference {
 }
 
 impl CheckpointSource for Reference {
-    async fn read(&self, slot: u64) -> Result<Checkpoints, Error> {
-        self.read_state(&slot.to_string()).await
+    /// The Beacon API has no read that gives a head with the checkpoints of its state. This reads
+    /// the head header before and after the checkpoints of the state `head`. A head that moved
+    /// between the two is no answer. One deadline covers the three reads.
+    async fn head_checkpoints(&self) -> Result<HeadCheckpoints, Error> {
+        use crate::head_lag::HeadSource;
+        let read = async {
+            let head = self.read_head().await.map_err(|_| Error::Reference)?;
+            let checkpoints = self.read_state("head").await?;
+            let after = self.read_head().await.map_err(|_| Error::Reference)?;
+            if head != after {
+                return Err(Error::Reference);
+            }
+            Ok(HeadCheckpoints { head, checkpoints })
+        };
+        tokio::time::timeout(self.timeout, read)
+            .await
+            .map_err(|_| Error::Reference)?
     }
 }
 
-/// Read both sources concurrently; any failure is missing evidence, never agreement.
+/// Read both head states concurrently; any failure is missing evidence, never agreement.
 pub async fn sample(
     epoch: u64,
-    slot: u64,
     ours: &impl CheckpointSource,
     reference: &impl CheckpointSource,
 ) -> Record {
-    let (ours, reference) = tokio::join!(ours.read(slot), reference.read(slot));
-    compare(epoch, ours.ok(), reference.ok())
+    let (ours, reference) = tokio::join!(ours.head_checkpoints(), reference.head_checkpoints());
+    compare_heads(epoch, ours.ok(), reference.ok())
 }
 
 /// chain.v1 QueryService over UDS, with the expected server UID checked before sending bytes.
@@ -256,7 +317,8 @@ impl QuerySource {
 }
 
 impl CheckpointSource for QuerySource {
-    async fn read(&self, slot: u64) -> Result<Checkpoints, Error> {
+    /// One `GetStateSummary` answer for `head`: `cl-chain` serves no other state id.
+    async fn head_checkpoints(&self) -> Result<HeadCheckpoints, Error> {
         fn checkpoint(
             value: Option<ethswarm_proto::common::Checkpoint>,
         ) -> Result<Checkpoint, Error> {
@@ -268,14 +330,21 @@ impl CheckpointSource for QuerySource {
             })
         }
         let response = self
-            .summary(ethswarm_proto::chain::hot_state_id::Id::Slot(slot))
+            .summary(ethswarm_proto::chain::hot_state_id::Id::Named(
+                "head".to_owned(),
+            ))
             .await?;
-        if response.slot != slot {
-            return Err(Error::Query);
-        }
-        Ok(Checkpoints {
-            finalized: checkpoint(response.finalized)?,
-            justified: checkpoint(response.justified)?,
+        let root: [u8; 32] = response.block_root.try_into().map_err(|_| Error::Query)?;
+        Ok(HeadCheckpoints {
+            head: crate::head_lag::Head {
+                slot: response.slot,
+                root: Root::from(root),
+                payload_status: None,
+            },
+            checkpoints: Checkpoints {
+                finalized: checkpoint(response.finalized)?,
+                justified: checkpoint(response.justified)?,
+            },
         })
     }
 }
@@ -306,7 +375,7 @@ impl Schedule {
         Ok(result)
     }
 
-    /// The completed epoch-boundary state both sources read at the +1-slot poll.
+    /// The first slot of `epoch`. The poll is one slot later, and reads the head state then.
     pub fn sample_slot(&self, epoch: u64) -> Result<u64, Error> {
         epoch
             .checked_mul(self.slots_per_epoch)
@@ -347,17 +416,26 @@ pub struct RunConfig {
     pub first_epoch: u64,
     /// Number of consecutive epochs (must be nonzero).
     pub epochs: u64,
+    /// The most reads of both sides for one epoch (must be nonzero). The reads repeat while the
+    /// two heads differ, or while a side gives no answer.
+    pub attempts: u32,
+    /// The pause between two attempts. No attempt starts after the end of the poll slot.
+    pub retry: std::time::Duration,
 }
 
 /// Sticky run totals: later matches or gaps never clear a divergence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RunReport {
     /// Number of JSONL records written.
     pub samples: u64,
+    /// Samples with a completed comparison.
+    pub compared: u64,
     /// Completed comparisons that differed.
     pub mismatches: u64,
     /// Samples lacking evidence.
     pub gaps: u64,
+    /// No sample was compared: the run says nothing about the checkpoints.
+    pub nothing_compared: bool,
 }
 
 impl RunReport {
@@ -375,8 +453,12 @@ impl RunReport {
 
 /// Poll fixed epoch boundaries + one slot and flush one JSONL record per epoch.
 ///
+/// Each poll reads the head state of both sides, and compares when both are for the same head
+/// root. While they are not, it reads again: at most `attempts` times, and not after the poll
+/// slot. Heads that differ for that full time are a gap.
+///
 /// Clock and pause are injected so tests never sleep. Late polling slots become explicit gaps;
-/// slow requests cannot cause interval drift or turn a missed epoch into a moving-head match.
+/// slow requests cannot cause interval drift or turn a missed epoch into a late match.
 /// Cancelling this future stops further reads/writes. Completed records are flushed individually.
 pub async fn run(
     config: RunConfig,
@@ -392,11 +474,18 @@ pub async fn run(
         .first_epoch
         .checked_add(config.epochs)
         .ok_or(Error::Schedule)?;
-    if config.epochs == 0 {
+    if config.epochs == 0 || config.attempts == 0 {
         return Err(Error::Schedule);
     }
     config.schedule.due(end - 1)?;
-    let mut report = RunReport::default();
+    let slot = Duration::from_secs(config.schedule.seconds_per_slot);
+    let mut report = RunReport {
+        samples: 0,
+        compared: 0,
+        mismatches: 0,
+        gaps: 0,
+        nothing_compared: true,
+    };
     for epoch in config.first_epoch..end {
         let due = config.schedule.due(epoch)?;
         loop {
@@ -407,31 +496,42 @@ pub async fn run(
             pause.pause(wait).await;
         }
         let now = Duration::from_nanos(clock.now().wall_ns);
-        let record =
-            if now.saturating_sub(due) >= Duration::from_secs(config.schedule.seconds_per_slot) {
-                Record {
-                    epoch,
-                    ours: None,
-                    reference: None,
-                    r#match: None,
-                    gap: Some(Gap::MissedSample),
+        let record = if now.saturating_sub(due) >= slot {
+            Record {
+                gap: Some(Gap::MissedSample),
+                ..compare(epoch, None, None)
+            }
+        } else {
+            let mut attempt = 1;
+            loop {
+                let mut record = sample(epoch, ours, reference).await;
+                record.attempts = Some(attempt);
+                let next = Duration::from_nanos(clock.now().wall_ns).saturating_add(config.retry);
+                if record.gap.is_none()
+                    || attempt >= config.attempts
+                    || next.saturating_sub(due) >= slot
+                {
+                    break record;
                 }
-            } else {
-                sample(epoch, config.schedule.sample_slot(epoch)?, ours, reference).await
-            };
+                pause.pause(config.retry).await;
+                attempt += 1;
+            }
+        };
         let mut line = serde_json::to_vec(&record).map_err(|_| Error::Record)?;
         line.push(b'\n');
         output.write_all(&line).await.map_err(Error::Io)?;
         output.flush().await.map_err(Error::Io)?;
         report.samples += 1;
+        report.compared += u64::from(record.gap.is_none());
         report.mismatches += u64::from(record.is_mismatch());
         report.gaps += u64::from(record.gap.is_some());
     }
+    report.nothing_compared = report.compared == 0;
     Ok(report)
 }
 
 mod head;
 pub use head::{
     compare_head, run_head, HeadError, HeadEvent, HeadEvents, HeadGap, HeadRecord, HeadSnapshot,
-    HeadStream, HeadSummary, PayloadStatus,
+    HeadStream, HeadSummary, PayloadStatus, STATUS_CONFIRM_PAUSE,
 };

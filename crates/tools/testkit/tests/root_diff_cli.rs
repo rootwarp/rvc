@@ -97,6 +97,14 @@ fn head_run_writes_shared_gap_records_without_overwriting_logs() {
     let summary: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(summary["gaps"], 2);
     assert_eq!(summary["compared"], 0);
+    assert_eq!(summary["nothing_compared"], true);
+    assert_eq!(summary["status_not_compared"], true);
+    let notes = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        notes.contains("nothing was compared: head roots"),
+        "{notes}"
+    );
+    assert!(notes.contains("nothing was compared: payload status"));
     let original = std::fs::read(&output).unwrap();
     for line in String::from_utf8(original.clone()).unwrap().lines() {
         let record: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -112,4 +120,50 @@ fn head_run_writes_shared_gap_records_without_overwriting_logs() {
     );
     assert_eq!(invoke().status.code(), Some(2));
     assert_eq!(std::fs::read(output).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_prints_a_summary_that_says_when_nothing_was_compared() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let url = dir.path().join("reference.url");
+    std::fs::write(&url, "http://127.0.0.1:1").unwrap();
+    std::fs::set_permissions(&url, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let uid = std::fs::metadata(&url).unwrap().uid().to_string();
+    let invoke = |out: &str, attempts: &str| {
+        Command::new(env!("CARGO_BIN_EXE_root-diff"))
+            .args(["run", "--socket"])
+            .arg(dir.path().join("unused.sock"))
+            .args(["--server-uid", &uid, "--reference-url-file"])
+            .arg(&url)
+            .args(["--genesis-time", "0", "--seconds-per-slot", "1"])
+            .args([
+                "--slots-per-epoch",
+                "2",
+                "--epochs",
+                "1",
+                "--first-epoch",
+                "0",
+            ])
+            .args(["--attempts", attempts, "--out"])
+            .arg(dir.path().join(out))
+            .output()
+            .unwrap()
+    };
+    let output = invoke("run.jsonl", "3");
+    let notes = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{notes}");
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (&summary["samples"], &summary["compared"]),
+        (&1.into(), &0.into())
+    );
+    assert_eq!(summary["gaps"], 1);
+    assert_eq!(summary["nothing_compared"], true);
+    assert!(
+        notes.contains("nothing was compared: checkpoints"),
+        "{notes}"
+    );
+    assert_eq!(invoke("zero.jsonl", "0").status.code(), Some(64));
 }

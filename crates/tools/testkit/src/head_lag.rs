@@ -365,6 +365,12 @@ impl SlotSchedule {
         Ok(due)
     }
 
+    /// The end of `slot`: the start of the next slot.
+    pub(crate) fn slot_end(&self, slot: u64) -> Result<std::time::Duration, Error> {
+        let window = std::time::Duration::from_secs(self.seconds_per_slot) - self.offset;
+        self.due(slot)?.checked_add(window).ok_or(Error::Config)
+    }
+
     /// First poll at or after now, preserving subsecond boundary precision.
     pub fn next_slot(&self, now: std::time::Duration) -> Result<u64, Error> {
         let Some(delta) = now.checked_sub(self.due(0)?) else {

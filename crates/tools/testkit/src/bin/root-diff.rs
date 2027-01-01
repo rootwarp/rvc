@@ -15,20 +15,30 @@ usage: root-diff check --ours JSON --reference JSON --epoch N
        root-diff run --socket PATH --server-uid UID --reference-url-file FILE
          --genesis-time UNIX_SECONDS --seconds-per-slot N --slots-per-epoch N
          --epochs N --out NEW_FILE [--first-epoch N] [--timeout-secs N]
+         [--attempts 5] [--retry-ms 2000]
        root-diff head-run --socket PATH --server-uid UID --reference-url-file FILE
          --genesis-time UNIX_SECONDS --seconds-per-slot N --slots-per-epoch N
          --slots N --out NEW_HEAD_FILE --lag-out NEW_LAG_FILE
          [--first-slot N] [--offset-ms 4000] [--timeout-secs N]
        root-diff query-stub --runtime-root DIR --reference-url-file FILE [--timeout-secs N]
 
-Compares finalized and current justified checkpoint epoch/root pairs. Run samples the fixed
-state slot at each epoch boundary + one slot. JSONL gaps have match:null, never match:true.
+Compares finalized and current justified checkpoint epoch/root pairs. Run reads the head
+state of both sides at each epoch boundary + one slot, and compares when both answers are for
+the same head root. If not, it reads again in that slot: at most --attempts reads, --retry-ms
+apart. Heads that differ for that time are a gap. JSONL gaps have match:null, never match:true.
 The reference URL file uses the collector's owner/mode/loopback restrictions (use tunnels).
 The query-stub serves GetStateSummary from a second CL; missing headers become gaps.
-Head-run uses the head-lag sampler and head_v2 SSE; only lag <=2 with coherent atomic
-head/status snapshots is compared. SSE loss/unknown status is a gap, never a match.
-Output files must not already exist. Head-run prints its JSON summary to stdout.
-Exit codes: 0 all match, 1 any mismatch, 2 gaps/runtime failure, 64 usage, 130 interrupted.";
+Head-run uses the head-lag sampler. It compares the head roots when both heads are at the
+same slot (match), and it needs no status for that. The payload status has its own result
+(status_match) and its own counts: ours from the same read, the reference from its head_v2
+event for the sampled head. A missing status or SSE loss is a status gap, never a match.
+Two statuses that differ are read again 1 s later in the same slot. Only a difference that is
+still there for the same head is a status mismatch. The others are status_unconfirmed.
+Output files must not already exist. Run and head-run print a JSON summary to stdout. It has
+nothing_compared:true when no sample was compared, and head-run has status_not_compared:true
+when no status was compared.
+Exit codes: 0 all match, 1 a checkpoint, head root or confirmed status that differs,
+2 gaps/unconfirmed status/runtime failure, 64 usage, 130 interrupted.";
 
 enum Args {
     Head {
@@ -57,6 +67,8 @@ enum Args {
         epochs: u64,
         out: PathBuf,
         timeout: Duration,
+        attempts: u32,
+        retry: Duration,
     },
     Stub {
         root: PathBuf,
@@ -104,6 +116,8 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             "--out",
             "--first-epoch",
             "--timeout-secs",
+            "--attempts",
+            "--retry-ms",
         ],
         "head-run" => &[
             "--socket",
@@ -226,6 +240,15 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
     let uid = number("--server-uid")?
         .try_into()
         .map_err(|_| "invalid server UID")?;
+    let bounded = |name: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
+        let value = values.get(name).map_or(Ok(default), |value| value.parse());
+        value
+            .ok()
+            .filter(|value| range.contains(value))
+            .ok_or_else(|| format!("invalid {name}"))
+    };
+    let attempts = bounded("--attempts", 5, 1..=64)? as u32;
+    let retry = Duration::from_millis(bounded("--retry-ms", 2000, 0..=60_000)?);
     Ok(Args::Run {
         socket: required("--socket")?.into(),
         uid,
@@ -235,7 +258,25 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         epochs,
         out: required("--out")?.into(),
         timeout,
+        attempts,
+        retry,
     })
+}
+
+/// Print the JSON summary of a run, and say on stderr when it compared nothing.
+async fn summary(value: &impl serde::Serialize, nothing: &[(&str, bool)]) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| "summary encoding failed")?;
+    bytes.push(b'\n');
+    let mut stdout = tokio::io::stdout();
+    stdout
+        .write_all(&bytes)
+        .await
+        .map_err(|_| "summary write failed")?;
+    stdout.flush().await.map_err(|_| "summary flush failed")?;
+    for (what, _) in nothing.iter().filter(|(_, nothing)| *nothing) {
+        eprintln!("root-diff: nothing was compared: {what}");
+    }
+    Ok(())
 }
 
 async fn url_file(path: PathBuf) -> Result<ReferenceApiUrl, String> {
@@ -300,10 +341,9 @@ async fn execute(args: Args) -> Result<u8, String> {
                 .map_err(|_| "cannot create new lag log")?;
             tokio::select! {
                 result=testkit::root_diff::run_head(testkit::head_lag::RunConfig {schedule,first_slot,slots,slots_per_epoch:spe},&ours,&reference,&events,&clock,&TokioPause,(&mut lag_output,&mut head_output))=> {
-                    let summary=result.map_err(|error|error.to_string())?;
-                    let mut bytes=serde_json::to_vec(&summary).map_err(|_|"summary encoding failed")?;bytes.push(b'\n');
-                    let mut stdout=tokio::io::stdout();stdout.write_all(&bytes).await.map_err(|_|"summary write failed")?;stdout.flush().await.map_err(|_|"summary flush failed")?;
-                    Ok(summary.exit_code())
+                    let report=result.map_err(|error|error.to_string())?;
+                    summary(&report,&[("head roots",report.nothing_compared),("payload status",report.status_not_compared)]).await?;
+                    Ok(report.exit_code())
                 },
                 interrupted=tokio::signal::ctrl_c()=>{interrupted.map_err(|_|"interrupt handler failed")?;Ok(130)}
             }
@@ -354,6 +394,8 @@ async fn execute(args: Args) -> Result<u8, String> {
             epochs,
             out,
             timeout,
+            attempts,
+            retry,
         } => {
             let reference = Reference::new(url_file(url).await?, timeout);
             let ours = QuerySource::new(socket, uid, timeout);
@@ -369,7 +411,11 @@ async fn execute(args: Args) -> Result<u8, String> {
                 .await
                 .map_err(|_| "cannot create new run log")?;
             tokio::select! {
-                result = run(RunConfig { schedule, first_epoch, epochs }, &ours, &reference, &clock, &TokioPause, &mut output) => result.map(|report| report.exit_code()).map_err(|e|e.to_string()),
+                result = run(RunConfig { schedule, first_epoch, epochs, attempts, retry }, &ours, &reference, &clock, &TokioPause, &mut output) => {
+                    let report = result.map_err(|e| e.to_string())?;
+                    summary(&report, &[("checkpoints", report.nothing_compared)]).await?;
+                    Ok(report.exit_code())
+                },
                 interrupted = tokio::signal::ctrl_c() => { interrupted.map_err(|_|"interrupt handler failed")?; Ok(130) }
             }
         }
