@@ -20,6 +20,11 @@
 //! The second row is the normal case for a block on the FULL payload of its parent: cl-chain gets that
 //! payload itself and takes the block then (#1501). Each new reason is one warning in the log.
 //!
+//! cl-chain holds such a request until the payload is verified, and takes the block at that moment
+//! (#2145). So the wait before the blocks go again counts from the request, not from its answer: after
+//! an answer that took longer than the wait, they go again at once. An answer that comes at once, as
+//! from a full queue, still has the whole wait.
+//!
 //! # Empty answers
 //!
 //! Each slot can be empty, so an answer with no block is no fault, and nobody is reported for it. But it
@@ -52,7 +57,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use tonic::client::GrpcService;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::{Body, Bytes, StdError};
@@ -64,9 +69,12 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(300);
 /// that is larger. They are copied for the request, so this is small next to the budget of the range.
 pub const IMPORT_BYTES: usize = 16 << 20;
 
-/// The first wait before cl-chain gets a block again \[est\]. It doubles up to [`MAX_IMPORT_WAIT`].
+/// The first wait before cl-chain gets a block again \[est\], from the request that it did not take.
+/// It doubles up to [`MAX_IMPORT_WAIT`].
 pub(super) const IMPORT_WAIT: Duration = Duration::from_millis(200);
 
+/// Shorter than the time for which cl-chain holds a request (`PARENT_PAYLOAD_WAIT`), so no wait
+/// follows a request that it held.
 pub(super) const MAX_IMPORT_WAIT: Duration = Duration::from_secs(5);
 
 /// The time for the hello of cl-chain, and for one `ListPeers`.
@@ -256,6 +264,7 @@ where
                 blocks: part.to_vec(),
                 ..Default::default()
             };
+            let sent = Instant::now();
             let answer = imports.send(request).await.map_err(of_chain)?;
             let taken = Taken::of(&answer, part.len()).map_err(of_chain)?;
             if taken.blocks > 0 {
@@ -273,7 +282,7 @@ where
                 return Err(format!("cl-chain refused the block at slot {slot}: {why}"));
             }
             stand.send_modify(|stand| stand.waits(slot, &why));
-            sleep(wait).await;
+            sleep_until(sent + wait).await;
             wait = (wait * 2).min(MAX_IMPORT_WAIT);
         }
         Ok(())
@@ -502,6 +511,12 @@ mod tests {
         ] {
             assert_eq!(kind(code, why) == first, same, "{code:?} {why}");
         }
+    }
+
+    /// cl-sync sends the next request at once after one that cl-chain held to its end.
+    #[test]
+    fn no_wait_is_longer_than_cl_chain_holds_a_request() {
+        assert!(MAX_IMPORT_WAIT <= cl_chain::import::service::PARENT_PAYLOAD_WAIT);
     }
 
     #[tokio::test(start_paused = true)]

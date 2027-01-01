@@ -1251,3 +1251,9 @@ cl-p2p asks one peer for at most 128 blocks by range in 11 s, and for as many pa
 An import has until the next slot start for its signature checks. A block that gossip accepted just before a slot start, or on a slow host, could miss that time. cl-chain then never imported it by itself, and its head stayed behind until a later block or cl-sync brought it. cl-chain now tries such a block again up to three times, after waits of 0.5, 1 and 2 s. At most 4 blocks have tries at once, none more than 2 slots behind the head, and each other import goes before a try. An import that ends as IGNORE for another reason has no new try. The log line is `a block of gossip is tried again` (#2113).
 
 Operator action: none.
+
+## cl-chain, cl-sync: range sync imports a block when the payload of its parent is verified
+
+A block of range sync on the payload of its parent needs that payload verified. cl-chain gets the columns and the envelope of the payload by root after it imported the parent, so the block was refused, and cl-sync sent it again after a wait of 0.2 s that doubled up to 5 s. On Hoodi that wait ended 0.9 s after the payload was verified (p50), in a cycle of 3.2 s for each block. cl-chain now holds the `ImportBatch` request for up to 8 s and imports the block at the moment the payload is verified. cl-sync counts its wait from the request, so it sends the next request at once after one that cl-chain held. The time before the payload is verified does not change: it is the time of the two requests to a peer, for the columns and then for the envelope (#2145).
+
+Operator action: none. Upgrade cl-chain and cl-sync together. With an older cl-chain, cl-sync waits as before.

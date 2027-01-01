@@ -1821,14 +1821,107 @@ async fn payloads(
     SignedExecutionPayloadEnvelope<Minimal>,
     [Block; 2],
 ) {
+    let (batches, parent, envelope, children, _) = waiting_payloads(el, data, None).await;
+    (batches, parent, envelope, children)
+}
+
+/// [`payloads`] on a server whose batches wait `wait` for the payload of a parent, with the blocks
+/// whose envelope the core asks for by root.
+async fn waiting_payloads(
+    el: &El,
+    data: DataAvailability,
+    wait: Option<Duration>,
+) -> (
+    Batches,
+    Block,
+    SignedExecutionPayloadEnvelope<Minimal>,
+    [Block; 2],
+    mpsc::UnboundedReceiver<Root>,
+) {
     let f = fixture();
     let (parent, post) = payload_block(&f, 0x31, 1);
     let (full, _) = full_child(&f, &parent, &post, 0x32);
     let (empty, _) = empty_child(&f.config, &parent, &post, 2, 0x33);
     let envelope = envelope_of(&parent, &post, &f.config);
-    let core = ready(f.core, el).with_data_availability(Data(data));
-    let batches = Batches::new(core, f.config, FakeVerify::new(Answer::Valid)).await;
-    (batches, parent, envelope, [full, empty])
+    let (lost, asked) = mpsc::unbounded_channel();
+    let core = ready(f.core, el)
+        .with_data_availability(Data(data))
+        .with_lost_envelopes(move |root, _| {
+            let _ = lost.send(root);
+        });
+    let serve = |server: ImportServer<Minimal>| match wait {
+        Some(wait) => server.with_payload_wait(wait),
+        None => server,
+    };
+    let verify = FakeVerify::new(Answer::Valid);
+    let batches = Batches::on(core, f.config, verify, serve).await;
+    (batches, parent, envelope, [full, empty], asked)
+}
+
+/// Longer than a test takes.
+const PAYLOAD_WAIT: Duration = Duration::from_secs(60);
+
+/// #2145: a batch has blocks only, as cl-sync sends them. The block on the FULL payload of its parent
+/// waits in the batch, and imports when the core has verified that payload. The envelope comes as
+/// the fetch by root brings it: after the core asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_child_waits_in_its_batch_for_the_payload_of_its_parent() {
+    let el = El::start().await;
+    let (mut batches, parent, envelope, [full, _], mut asked) =
+        waiting_payloads(&el, DataAvailability::Available, Some(PAYLOAD_WAIT)).await;
+    let root = parent.message.tree_hash_root();
+    let core = batches.core.clone();
+    let fetch = tokio::spawn(async move {
+        assert_eq!(asked.recv().await, Some(root));
+        core.envelope(envelope).unwrap().await.unwrap().outcome
+    });
+    let body = batches.blocks(&[parent.clone(), full.clone()]);
+    let answer = batches.import(body).await;
+    assert_eq!(result(&answer), (2, None), "{:?}", answer.error);
+    let verified = Outcome::PayloadVerified { block_root: root };
+    assert_eq!(fetch.await.unwrap(), verified);
+    assert_eq!(el.new_payloads().len(), 1);
+    let core = batches.into_core().await;
+    assert_eq!(core.head().block_root, full.message.tree_hash_root());
+}
+
+/// The wait has an end. Without the payload the answer is the one of a server that does not wait:
+/// the block is the failed item, with no verdict. It imports when it comes again with the envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payload_that_does_not_come_ends_the_wait_of_its_batch() {
+    let el = El::start().await;
+    let wait = Some(Duration::from_millis(50));
+    let (mut batches, parent, envelope, [full, _], _asked) =
+        waiting_payloads(&el, DataAvailability::Available, wait).await;
+    let body = batches.blocks(&[parent.clone(), full.clone()]);
+    let answer = batches.import(body).await;
+    let root = full.message.tree_hash_root().to_vec();
+    let failed = (ErrorCode::ResourceUnavailable, root, Some(Failed::Block(1)));
+    assert_eq!(result(&answer), (1, Some(failed)), "{:?}", answer.error);
+
+    let body = batches.blocks(std::slice::from_ref(&full));
+    let body = batches.with_envelope(body, &envelope);
+    let answer = batches.import(body).await;
+    assert_eq!(result(&answer), (1, None), "{:?}", answer.error);
+}
+
+/// An envelope of the batch that failed is the cause: the answer names it, and the batch does not
+/// wait for another envelope of that block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_envelope_of_the_batch_ends_it_without_a_wait() {
+    let el = El::start().await;
+    let wait = Some(Duration::from_secs(3600));
+    let (mut batches, parent, envelope, [full, _], _asked) =
+        waiting_payloads(&el, DataAvailability::Available, wait).await;
+    let mut invalid = envelope.clone();
+    invalid.message.payload.gas_limit += 1;
+    let body = batches.blocks(&[parent.clone(), full.clone()]);
+    let body = batches.with_envelope(body, &invalid);
+    let answer = tokio::time::timeout(PAYLOAD_WAIT, batches.import(body)).await;
+    let answer = answer.expect("the batch waits for no other envelope");
+    let root = parent.message.tree_hash_root().to_vec();
+    let failed = (ErrorCode::Invalid, root, Some(Failed::PayloadEnvelope(0)));
+    assert_eq!(result(&answer), (1, Some(failed)), "{:?}", answer.error);
 }
 
 /// The envelope of a block goes to the core before the next block: a block on the FULL payload

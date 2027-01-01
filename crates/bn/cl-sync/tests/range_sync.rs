@@ -10,7 +10,9 @@ mod support;
 mod backfill;
 
 use chain_blocks::{empty_requests, seal_bid, Chain as Blocks, ANCHOR};
-use cl_chain::import::service::{MAX_BATCH_BLOCKS, MAX_IMPORT_REQUEST_BYTES, MAX_IMPORT_STREAMS};
+use cl_chain::import::service::{
+    MAX_BATCH_BLOCKS, MAX_IMPORT_REQUEST_BYTES, MAX_IMPORT_STREAMS, PARENT_PAYLOAD_WAIT,
+};
 use cl_sync::sync_loop::{
     not_started, Report, SyncLoop, Waits, BEFORE_GENESIS, HEAD_STAYS, NO_PEER,
 };
@@ -46,7 +48,7 @@ use testkit::anchor::fixtures::pinned_export;
 use testkit::checkpoint_server::CLOCK;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, sleep_until, Instant};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::tokio_stream::{iter, pending, StreamExt};
 use tonic::service::Routes;
@@ -237,6 +239,11 @@ struct State {
     reported_stay: bool,
     /// The peer, the delta and the reason of each `ReportPeer`.
     reports: Vec<(String, i32, String)>,
+    /// cl-chain verifies the payload of a block this long after it took the block, and each block needs
+    /// the payload of its parent ([`Script::import_held`]).
+    payload_after: Option<Duration>,
+    /// When cl-chain took each of `taken`.
+    taken_at: Vec<Instant>,
 }
 
 #[derive(Clone)]
@@ -397,6 +404,45 @@ impl Script {
         answer
     }
 
+    /// [`Self::import`] of a cl-chain that verifies the payload of each block `after` it took the block.
+    /// It holds the request for the payload of a parent, as `cl_chain::import::service` does: until
+    /// [`PARENT_PAYLOAD_WAIT`] after the first block at most, and then the block has no verdict.
+    async fn import_held(
+        &self,
+        batch: &pb::ImportBatchRequestBody,
+        after: Duration,
+    ) -> pb::ImportBatchResponseBody {
+        let until = Instant::now() + PARENT_PAYLOAD_WAIT;
+        self.state().imports.push(batch.blocks[0].slot);
+        let mut answer = pb::ImportBatchResponseBody {
+            batch_id: batch.batch_id.clone(),
+            request_id: batch.request_id,
+            credits: 1,
+            ..Default::default()
+        };
+        for (i, block) in batch.blocks.iter().enumerate() {
+            let verified = self.state().taken_at.last().map(|taken| *taken + after);
+            if let Some(verified) = verified {
+                sleep_until(verified.min(until)).await;
+                if verified > until {
+                    let why = "the payload of the parent is not verified";
+                    answer.error = Some(wire_error(ErrorCode::ResourceUnavailable, why));
+                    let item = pb::import_failed_item::Item::Block(i as u32);
+                    answer.failed_item = Some(pb::ImportFailedItem { item: Some(item) });
+                    break;
+                }
+            }
+            let root = self.root(block.slot, parent_of(block));
+            let mut state = self.state();
+            state.known.insert(root);
+            state.taken.push(block.slot);
+            state.taken_at.push(Instant::now());
+            state.head = block.slot;
+            answer.imported += 1;
+        }
+        answer
+    }
+
     /// Takes a `backfill` batch as a whole, unless the script refuses it.
     fn fill(&self, batch: &pb::ImportBatchRequestBody) -> pb::ImportBatchResponseBody {
         let slots: Vec<u64> = batch.blocks.iter().map(|block| block.slot).collect();
@@ -487,10 +533,11 @@ impl Script {
             check_batch(&batch, last_id)?;
             check_request(&batch, generation)?;
             last_id = batch.request_id;
-            let mut answer = if batch.backfill {
-                self.fill(&batch)
-            } else {
-                self.import(&batch)
+            let payload_after = self.state().payload_after;
+            let mut answer = match payload_after {
+                _ if batch.backfill => self.fill(&batch),
+                Some(after) => self.import_held(&batch, after).await,
+                None => self.import(&batch),
             };
             answer.stamp(&batch.result_fences());
             frame = pb::ImportBatchResponse::body(answer);
@@ -1196,6 +1243,26 @@ async fn a_run_that_stands_still_ends_with_its_reason() {
         "cl-chain took no block for 300s: ERROR_CODE_RESOURCE_UNAVAILABLE: scripted".into();
     assert_eq!(sync.wait(SyncState::Stalled, |_| true).await, want);
     assert_eq!(start.elapsed().as_secs(), 300);
+}
+
+/// #2145: each block is on the payload of its parent, which cl-chain verifies 2.7 s after the block.
+/// cl-chain holds a request for that payload, for 8 s at most. Each block goes in at the moment the
+/// payload of its parent is verified: the range does not wait after a request that cl-chain held. The
+/// fourth payload comes 100 ms after the end of the first request, which is in the first wait of before.
+#[tokio::test(start_paused = true)]
+async fn a_block_goes_in_when_the_payload_of_its_parent_is_verified() {
+    let after = Duration::from_millis(2_700);
+    let setup = |script: &Script| script.state().payload_after = Some(after);
+    let peers = [finalized("a", EPOCH + 1)];
+    let mut sync = Sync::start_with(&peers, &[], SLOW, setup).await;
+    sync.synced(START + SLOTS_PER_EPOCH).await;
+    let state = sync.state();
+    assert_eq!(state.taken, slots(EPOCH + 1));
+    let waits: Vec<Duration> = state.taken_at.windows(2).map(|at| at[1] - at[0]).collect();
+    assert_eq!(waits, vec![after; waits.len()]);
+    // A request has time for three payloads.
+    let requests: Vec<u64> = slots(EPOCH + 1).into_iter().step_by(3).collect();
+    assert_eq!(state.imports, requests);
 }
 
 /// The wait after a run that ended early starts again if cl-chain took a later block in that run. Else it

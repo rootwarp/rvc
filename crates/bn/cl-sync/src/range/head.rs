@@ -66,7 +66,7 @@ use ethswarm_proto::common::{Envelope, ErrorCode};
 use p2p_wire::rpc::protocols::MAX_REQUEST_BLOCKS_DENEB;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 use tonic::client::GrpcService;
 use tonic::codegen::{Body, Bytes, StdError};
 
@@ -396,6 +396,7 @@ where
                 blocks: part.to_vec(),
                 ..Default::default()
             };
+            let sent = Instant::now();
             let answer = self.imports.send(batch).await.map_err(of_chain)?;
             let taken = Taken::of(&answer, part.len()).map_err(of_chain)?;
             if taken.blocks > 0 {
@@ -425,7 +426,7 @@ where
                 return Ok(Import::Refused(why));
             }
             self.stand.waits(slot, &why);
-            sleep(wait).await;
+            sleep_until(sent + wait).await;
             wait = (wait * 2).min(MAX_IMPORT_WAIT);
         }
         Ok(Import::Taken)

@@ -1107,6 +1107,8 @@ pub struct CoreSender<E: Preset> {
     data_ready: mpsc::Sender<()>,
     /// The checked blocks of a backfill. The core serves it last.
     backfill: mpsc::Sender<BackfillItem>,
+    /// [`Self::verified_payloads`].
+    payloads: watch::Receiver<u64>,
     /// Queue depth, deadline drops and import latency.
     metrics: GossipMetrics,
     /// A test holds the gossip queues so they fill before the core serves them.
@@ -1119,6 +1121,14 @@ impl<E: Preset> CoreSender<E> {
     #[must_use]
     pub fn metrics(&self) -> GossipMetrics {
         self.metrics.clone()
+    }
+
+    /// How many payloads the core verified. It changes after each one, when a block on that payload
+    /// imports. So a caller whose block got [`Outcome::ParentPayloadUnverified`] waits for a change and
+    /// does not poll. A receiver that was made before the block went to the core misses no payload.
+    #[must_use]
+    pub fn verified_payloads(&self) -> watch::Receiver<u64> {
+        self.payloads.clone()
     }
 
     /// Holds the gossip queues, or releases them. A held queue keeps its items, and the core
@@ -1138,6 +1148,8 @@ pub struct CoreQueue<E: Preset> {
     /// The matching side of [`CoreSender::notify_data`].
     data_ready: mpsc::Receiver<()>,
     backfill: mpsc::Receiver<BackfillItem>,
+    /// The matching side of [`CoreSender::verified_payloads`].
+    payloads: watch::Sender<u64>,
     metrics: GossipMetrics,
     /// The matching side of [`CoreSender::hold_gossip`].
     #[cfg(test)]
@@ -1194,6 +1206,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
     let (gossip, gossip_rx) = mpsc::channel(capacity);
     let (data_ready, data_ready_rx) = mpsc::channel(1);
     let (backfill, backfill_rx) = mpsc::channel(1);
+    let (payloads, payloads_rx) = watch::channel(0);
     let metrics = GossipMetrics::default();
     #[cfg(test)]
     let (hold_gossip, hold_gossip_rx) = watch::channel(false);
@@ -1206,6 +1219,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             gossip,
             data_ready,
             backfill,
+            payloads: payloads_rx,
             metrics: metrics.clone(),
             #[cfg(test)]
             hold_gossip,
@@ -1217,6 +1231,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             gossip: gossip_rx,
             data_ready: data_ready_rx,
             backfill: backfill_rx,
+            payloads,
             metrics,
             #[cfg(test)]
             hold_gossip: hold_gossip_rx,
@@ -1863,6 +1878,8 @@ pub struct ChainCore<E: Preset> {
     hooks: Hooks,
     /// Queue depth, deadline drops and import latency. The spawn path takes them from the queue.
     gossip_metrics: GossipMetrics,
+    /// [`CoreSender::verified_payloads`]. The spawn path takes it from the queue.
+    payloads: watch::Sender<u64>,
 }
 
 impl<E: Preset> ChainCore<E> {
@@ -1971,6 +1988,7 @@ impl<E: Preset> ChainCore<E> {
             rebuild_started: 0,
             hooks: Hooks::default(),
             gossip_metrics: GossipMetrics::default(),
+            payloads: watch::Sender::new(0),
         })
     }
 
@@ -3005,6 +3023,7 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) -> Self {
         self.gossip_metrics = queue.metrics.clone();
+        self.payloads = queue.payloads.clone();
         // `false` once each sender is gone and the queues are empty: the calls out still land.
         let mut open = true;
         // `true` once that is so for the queues that a paused import leaves open. The others can have items.
@@ -3785,6 +3804,7 @@ impl<E: Preset> ChainCore<E> {
         if let Some(columns) = &self.columns {
             columns.verified(root);
         }
+        self.payloads.send_modify(|verified| *verified += 1);
         Ok(Outcome::PayloadVerified { block_root: root })
     }
 

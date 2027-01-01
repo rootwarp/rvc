@@ -19,6 +19,19 @@
 //! 5. **The answer**, with the fence of the batch and one credit, also on an error. So cl-sync
 //!    always has a credit or a batch in flight. The next batch is read after the answer.
 //!
+//! # A payload that comes by root
+//!
+//! A batch can have blocks only. Then the envelope of each block comes by root
+//! ([`crate::fetch::envelopes`]), after the core asked for it: at the first block on that payload. With
+//! [`ImportServer::with_payload_wait`] the batch waits for that payload, and the block goes to the
+//! core again at the moment the payload is verified ([`CoreSender::verified_payloads`]). The block
+//! waits outside the core, so the queue of the core still has one block of the batch at most.
+//!
+//! All waits of a batch end at one time: [`PARENT_PAYLOAD_WAIT`] after its first block. So each answer
+//! comes in that time and the time of one import, and cl-sync sees how far the chain is. A block that
+//! still needs the payload then gets the answer of the table below, as it does at once without the
+//! wait. A failed envelope of the parent in the batch is the cause, and nothing waits for another one.
+//!
 //! # The answer
 //!
 //! `imported` counts the blocks that the core has: imported now, or before. So a batch that comes
@@ -98,7 +111,9 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout_at, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tree_hash::TreeHash;
@@ -122,6 +137,11 @@ pub const MAX_IMPORT_STREAMS: usize = 2;
 
 /// The credits of each answer: one more batch.
 const CREDITS: u32 = 1;
+
+/// How long a batch waits for the payloads that its blocks need \[est\], from its first block. Longer
+/// than the wait of cl-sync between two batches, so cl-sync sends the next one at once after it. On
+/// Hoodi the payload of a block was verified 2.25 s after the block (p50) and 6.9 s at most (#2145).
+pub const PARENT_PAYLOAD_WAIT: Duration = Duration::from_secs(8);
 
 /// `ethswarm.chain.v1.ImportService` with `ImportBatch` served by a chain core, and
 /// `BootstrapStream` by an install ([`Self::with_anchor_install`]), and `GetChainStatus` from the
@@ -155,6 +175,7 @@ impl<E: Preset> ImportServer<E> {
                 columns_import: None,
                 place: None,
                 decoding: Arc::new(Semaphore::new(1)),
+                payload_wait: None,
             },
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
@@ -195,6 +216,16 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_decoding(mut self, decoding: Arc<Semaphore>) -> Self {
         self.importer.decoding = decoding;
+        self
+    }
+
+    /// The same server, whose batches wait up to `wait` for the payload of a parent that is not
+    /// verified (see [A payload that comes by root](self#a-payload-that-comes-by-root)). Without it, a
+    /// block on such a payload is refused at once. Only a node that gets the envelopes by root has a
+    /// use for the wait.
+    #[must_use]
+    pub fn with_payload_wait(mut self, wait: Duration) -> Self {
+        self.importer.payload_wait = Some(wait);
         self
     }
 
@@ -384,6 +415,8 @@ struct Importer<E: Preset> {
     place: Option<Arc<OwnedSemaphorePermit>>,
     /// [`ImportServer::with_decoding`].
     decoding: Arc<Semaphore>,
+    /// `None` until [`ImportServer::with_payload_wait`].
+    payload_wait: Option<Duration>,
 }
 
 impl<E: Preset> Clone for Importer<E> {
@@ -397,6 +430,7 @@ impl<E: Preset> Clone for Importer<E> {
             columns_import: self.columns_import.clone(),
             place: self.place.clone(),
             decoding: Arc::clone(&self.decoding),
+            payload_wait: self.payload_wait,
         }
     }
 }
@@ -497,14 +531,33 @@ impl<E: Preset> Importer<E> {
             })
             .collect();
         let mut failed = Vec::new();
+        let mut verified = self.core.verified_payloads();
+        let waits_until = self.payload_wait.map(|wait| Instant::now() + wait);
         for (at, wire) in (0u32..).zip(batch.blocks) {
             let (before, rest) = payloads
                 .into_iter()
                 .partition(|(_, payload, _)| payload.slot < wire.slot);
             payloads = rest;
             self.import_payloads(before, &mut failed).await;
-            let dropped = dropped.remove(&(at as usize));
-            if let Err(failure) = self.import_block(&wire, dropped).await {
+            let mut dropped = dropped.remove(&(at as usize));
+            let failure = loop {
+                // A payload that the core verifies from here on is a change.
+                verified.mark_unchanged();
+                let Err(failure) = self.import_block(&wire, dropped.take()).await else {
+                    break None;
+                };
+                let waits = failure
+                    .needs
+                    .is_some_and(|parent| envelope_at(parent, &failed).is_none());
+                let came = match waits_until.filter(|_| waits) {
+                    Some(until) => timeout_at(until, verified.changed()).await,
+                    None => break Some(failure),
+                };
+                if !matches!(came, Ok(Ok(()))) {
+                    break Some(failure);
+                }
+            };
+            if let Some(failure) = failure {
                 let cause = failure.needs.and_then(|parent| envelope_of(parent, failed));
                 return Err(cause.unwrap_or_else(|| failure.of(Item::Block(at))));
             }
@@ -673,15 +726,20 @@ impl<E: Preset> Importer<E> {
 
 /// The first of the `failed` envelopes that is the one of the block `parent`. One that did not
 /// decode has no root: it counts by the slot of its wire envelope, if no other one has the root.
-fn envelope_of((parent, slot): (Root, Slot), mut failed: Vec<(Slot, Failure)>) -> Option<Failure> {
-    let at = failed
+fn envelope_of(parent: (Root, Slot), mut failed: Vec<(Slot, Failure)>) -> Option<Failure> {
+    let at = envelope_at(parent, &failed)?;
+    Some(failed.swap_remove(at).1)
+}
+
+/// The place in `failed` of [`envelope_of`].
+fn envelope_at((parent, slot): (Root, Slot), failed: &[(Slot, Failure)]) -> Option<usize> {
+    failed
         .iter()
         .position(|(_, failure)| failure.root == Some(parent))
         .or_else(|| {
             let same_slot = |(at, failure): &(Slot, Failure)| failure.root.is_none() && *at == slot;
             failed.iter().position(same_slot)
-        })?;
-    Some(failed.swap_remove(at).1)
+        })
 }
 
 /// `Ok` if the contract layer did not drop `wire`, and it is of the type `want`.

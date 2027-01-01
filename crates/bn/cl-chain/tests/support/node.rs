@@ -273,6 +273,20 @@ impl Net {
         self.signed(block, pre)
     }
 
+    /// [`Self::signed_on_payload_at`] with one blob, whose field elements are zero ([`zero_column`]).
+    pub fn signed_on_payload_with_blob(
+        &self,
+        parent: &Block,
+        pre: &State,
+        slot: u64,
+        n: u8,
+    ) -> (Block, State) {
+        let (mut block, _) = el::full_child_at(&self.config(), parent, pre, slot, n);
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![INFINITY].try_into().unwrap();
+        self.signed(block, pre)
+    }
+
     /// `block` on `pre` with the signatures of its proposer, and its post-state.
     fn signed(&self, mut block: Block, pre: &State) -> (Block, State) {
         let key = key_of(block.message.proposer_index);

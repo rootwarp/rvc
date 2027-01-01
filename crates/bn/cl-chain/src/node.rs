@@ -133,7 +133,7 @@ use crate::import::backfill::Backfill;
 use crate::import::block::PermitAll;
 use crate::import::columns::ColumnImport;
 use crate::import::install::{Installer, Parts};
-use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS};
+use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS, PARENT_PAYLOAD_WAIT};
 use crate::network::{chain_link, system_ms, ChainNetwork};
 use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, FreePages, Statvfs, GIB};
 use crate::persist::durable::FileSet;
@@ -510,6 +510,7 @@ pub async fn serve<E: Preset>(
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
     });
     let imports = imports
+        .with_payload_wait(PARENT_PAYLOAD_WAIT)
         .with_decoding(decoding)
         .with_anchor_install(Arc::new(installer))
         .with_parent_fetch(parents)

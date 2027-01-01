@@ -1003,6 +1003,42 @@ async fn node_mode_gets_the_columns_and_the_envelope_of_a_payload() {
     assert_eq!(snapshot.custody_columns().unwrap(), told.custody_columns);
 }
 
+/// #2145: a batch has blocks only, as cl-sync sends them. Each block is on the payload of the one before
+/// it, and two of them have a blob. The node gets the columns and the envelope of each payload by root, and
+/// the batch imports to its end in one request: no block comes again after a wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_imports_a_batch_on_payloads_that_it_gets_itself() {
+    let network = node::Net::new();
+    let el = el::El::start_on(network.link()).await;
+    let floor = "[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let extra = format!("socket = \"{}\"\n\n{floor}", el.socket().display());
+    let host = node::patient_host(&network, &extra);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let (first, post) = network.signed_child_with_blob(7);
+    let (second, post_second) = network.signed_on_payload_with_blob(&first, &post, 2, 8);
+    let (third, _) = network.signed_on_payload_at(&second, &post_second, 3, 9);
+    let envelopes = vec![
+        network.signed_envelope(&first, &post),
+        network.signed_envelope(&second, &post_second),
+    ];
+    let blocks = vec![first, second, third];
+    node::OnePeer::start(&host, &network, blocks.clone(), envelopes);
+    let process = host.start();
+    let channel = connect(&host.socket, &process).await;
+    let _open = node::subscriptions(&channel, &network).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+
+    let answer = node::import_batch(&channel, &network, &blocks, false).await;
+    let error = answer.error.map(|error| (error.code(), error.detail));
+    assert_eq!((answer.imported, error), (3, None), "{}", process.log());
+    let status = node::status(&channel).await.unwrap();
+    assert_eq!(status.head_root, el::root(&blocks[2]).to_vec());
+    let (code, log) = stop(process).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
 /// A gossip block comes before the envelope of its parent. It is IGNORE. Then the node gets the envelope
 /// by root, and the block becomes the head, with no child and no other copy from gossip.
 #[tokio::test(flavor = "multi_thread")]
