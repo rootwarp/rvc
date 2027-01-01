@@ -27,6 +27,7 @@ use tree_hash::TreeHash;
 
 use crate::ranges::{self, FinalizedColumn};
 use crate::reader::{Deadline, ReadError, Reader};
+pub use crate::state::walked_state_root;
 use crate::state::{self, Ask, Filter, StateRef, View};
 
 const SPE: u64 = 8;

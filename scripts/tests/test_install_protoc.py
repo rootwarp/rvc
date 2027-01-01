@@ -52,6 +52,9 @@ PROTOC_JOBS = {
     ("fuzz-nightly.yml", "fuzz-contracts"),
     ("fuzz-nightly.yml", "fuzz-services"),
     ("reference-diff-nightly.yml", "reference-diff"),
+    # cl-store builds ethswarm-proto for its state vector test.
+    ("ci.yml", "spec-vectors"),
+    ("spec-vectors-nightly.yml", "spec-vectors"),
 }
 
 _VERSION_RE = re.compile(r"^PROTOC_VERSION=(\d+\.\d+(?:\.\d+)?)$", re.MULTILINE)

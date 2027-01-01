@@ -14,6 +14,15 @@
 //! validators, so a call past it frees its place in the server's pool. Two lookups read again after
 //! a decode, under the stamp of the first read: `justified`, for the block that the head state
 //! names, and a state root, for the proof at the slot that only the state has.
+//!
+//! `root`, `fork`, `finality_checkpoints` and the head state of `justified` do not decode the state
+//! (#2147). Their first transaction copies out only the length of each stored piece. Each piece is then
+//! read in a transaction of its own, inflated, and passed to a [`Walk`], which hashes the state from its
+//! SSZ and keeps the fixed part. A piece that is gone between two transactions is
+//! [`ReadError::NotFound`]: cl-chain pruned the state. The validator views and the SSZ still decode the
+//! whole state, which they read in a second transaction.
+
+mod walk;
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +33,7 @@ use store_schema::keys::Root;
 use store_schema::stamp::Stamp;
 use tree_hash::TreeHash;
 
+use self::walk::Walk;
 use crate::reader::{Deadline, ReadError, Reader, Snapshot, Stamped};
 use crate::stamp::MAX_JSON_BYTES;
 
@@ -94,13 +104,20 @@ pub(crate) struct StateBody {
     pub finalized: bool,
 }
 
-/// One stored row, copied out of its read transaction.
-struct Loaded {
-    key: RowKey,
-    compressed: Vec<Vec<u8>>,
+/// The stored and the inflated length of one snappy value of a state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    stored: usize,
+    ssz: usize,
 }
 
-/// What a row was found by, for the checks once its state is decoded.
+/// One stored row, as its first read transaction found it.
+struct Loaded {
+    key: RowKey,
+    pieces: Vec<Piece>,
+}
+
+/// What a row was found by, for the checks once the slot of its state is known.
 struct RowKey {
     epoch: u64,
     root: Root,
@@ -112,6 +129,107 @@ struct NamedBy {
     slot: u64,
     /// [`proven`] at `slot`.
     finalized: bool,
+}
+
+/// The pieces of one stored state, each read in a transaction of its own.
+struct Source {
+    epoch: u64,
+    root: Root,
+    pieces: Vec<Piece>,
+}
+
+impl Source {
+    fn open(row: &Loaded) -> Self {
+        Self {
+            epoch: row.key.epoch,
+            root: row.key.root,
+            pieces: row.pieces.clone(),
+        }
+    }
+
+    fn ssz_len(&self) -> usize {
+        self.pieces.iter().map(|piece| piece.ssz).sum()
+    }
+
+    /// The SSZ of the piece `index` in `ssz`. The first pass takes the pieces in their order.
+    fn inflate(
+        &self,
+        reader: &Reader,
+        index: usize,
+        deadline: &Deadline,
+        ssz: &mut Vec<u8>,
+    ) -> Result<(), ReadError> {
+        let piece = *self.pieces.get(index).ok_or(ReadError::Internal)?;
+        let (epoch, root) = (self.epoch, self.root);
+        let stored = reader.view(deadline, |snap| {
+            snap.state_values(epoch, &root, |values| {
+                Ok(values.get(index).map(|value| value.to_vec()))
+            })
+        })?;
+        // cl-chain pruned the state after the first transaction.
+        let stored = stored.flatten().ok_or(ReadError::NotFound)?;
+        if stored.len() != piece.stored || inflated_len(&stored)? != piece.ssz {
+            return Err(ReadError::Internal);
+        }
+        ssz.clear();
+        ssz.try_reserve_exact(piece.ssz)
+            .map_err(|_| ReadError::Internal)?;
+        ssz.resize(piece.ssz, 0);
+        deadline.check()?;
+        let inflated = snap::raw::Decoder::new().decompress(&stored, ssz);
+        // A short output would leave zero bytes at the end of the piece.
+        match inflated {
+            Ok(len) if len == piece.ssz => Ok(()),
+            _ => Err(ReadError::Internal),
+        }
+    }
+}
+
+/// One pass over the state of `source`. The walk is returned once the hash of the state is the key of
+/// its row: bytes that are not a state of the fork of their slot, or of another state, are an error.
+fn prove(
+    reader: &Reader,
+    source: &Source,
+    ask: &Ask,
+    deadline: &Deadline,
+) -> Result<Walk, ReadError> {
+    let mut ssz = Vec::new();
+    let mut walk = None;
+    for index in 0..source.pieces.len() {
+        source.inflate(reader, index, deadline, &mut ssz)?;
+        let walk = match &mut walk {
+            Some(walk) => walk,
+            None => walk.insert(Walk::open(&ssz, source.ssz_len(), ask.spe, &ask.schedule)?),
+        };
+        walk.feed(&ssz, &mut (), deadline)?;
+    }
+    deadline.check()?;
+    match walk {
+        Some(walk) if walk.root()? == source.root => Ok(walk),
+        _ => Err(ReadError::Internal),
+    }
+}
+
+/// The hash that a read proves a state with, for the SSZ `ssz` fed in pieces of `piece` bytes, with the
+/// preset of `spe` slots in an epoch. `tests/state_vectors.rs` compares it with the roots of the
+/// `BeaconState` cases of consensus-specs.
+///
+/// # Errors
+///
+/// [`ReadError::Internal`] when `ssz` is not a state of the fork that `schedule` gives its slot.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn walked_state_root(
+    ssz: &[u8],
+    spe: u64,
+    schedule: &ForkSchedule,
+    piece: usize,
+) -> Result<Root, ReadError> {
+    let never = Deadline::after(crate::reader::system_clock(), std::time::Duration::MAX);
+    let mut walk = Walk::open(ssz, ssz.len(), spe, schedule)?;
+    for bytes in ssz.chunks(piece.max(1)) {
+        walk.feed(bytes, &mut (), &never)?;
+    }
+    walk.root()
 }
 
 /// The sub-resource `ask` names, from the stamped snapshot.
@@ -128,10 +246,23 @@ pub(crate) fn read(
 ) -> Result<Stamped<StateBody>, ReadError> {
     let spe = preset_len(ask.spe)?;
     let Stamped { stamp, value: row } = fetch(reader, ask, spe, deadline)?;
-    let Loaded { key, compressed } = row;
-    let raw = inflate(&compressed, deadline)?;
-    drop(compressed);
-    let (json, slot) = render(raw, key.root, ask, deadline)?;
+    let key = &row.key;
+    let fixed = |json: fn(&Walk, Root) -> Result<Vec<u8>, ReadError>| {
+        let walk = prove(reader, &Source::open(&row), ask, deadline)?;
+        Ok::<_, ReadError>((json(&walk, key.root)?, walk.get("slot")?))
+    };
+    let (json, slot) = match ask.view {
+        View::Root => fixed(|_, root| Ok(root_json(root)))?,
+        View::Fork => fixed(|walk, _| Ok(fork_json(&walk.get("fork")?)))?,
+        View::Finality => fixed(|walk, _| {
+            Ok(finality_json(
+                &walk.get("previous_justified_checkpoint")?,
+                &walk.get("current_justified_checkpoint")?,
+                &walk.get("finalized_checkpoint")?,
+            ))
+        })?,
+        View::Validators => render(whole(reader, key, deadline)?, key.root, ask, deadline)?,
+    };
     let finalized = key.check(reader, &stamp, slot, spe, deadline)?;
     deadline.check()?;
     Ok(Stamped {
@@ -155,12 +286,8 @@ pub(crate) fn read_ssz(
 ) -> Result<Stamped<SszBody>, ReadError> {
     let spe = preset_len(ask.spe)?;
     let Stamped { stamp, value: row } = fetch(reader, ask, spe, deadline)?;
-    let Loaded { key, compressed } = row;
-    let ssz = inflate(&compressed, deadline)?;
-    drop(compressed);
-    if ssz.len() > MAX_STATE_SSZ {
-        return Err(ReadError::Internal);
-    }
+    let key = row.key;
+    let ssz = whole(reader, &key, deadline)?;
     let slot = check_raw(&ssz, key.root, spe, &ask.schedule, deadline)?;
     let finalized = key.check(reader, &stamp, slot, spe, deadline)?;
     Ok(Stamped {
@@ -280,7 +407,8 @@ macro_rules! on_state {
 
 /// The head snapshot's justified checkpoint is a block root. No head row means the checkpoint
 /// is not in the store, so justified is not found rather than guessed from another snapshot. The
-/// head row has a transaction of its own, whose stamp is the one that the result has.
+/// head row has a transaction of its own, whose stamp is the one that the result has. The head state is
+/// proven before its checkpoint is read.
 fn justified(
     reader: &Reader,
     ask: &Ask,
@@ -290,44 +418,48 @@ fn justified(
     let Stamped { stamp, value: head } = reader.read(deadline, |snap, stamp| {
         row_of_block(snap, stamp, stamp.head_root, spe)
     })?;
-    let raw = inflate(&head.compressed, deadline)?;
-    let expect = head.key.root;
-    drop(head);
-    let block = justified_block(spe, raw, expect, &ask.schedule, deadline)?;
-    let value = reader.view(deadline, |snap| row_of_block(snap, &stamp, block, spe))?;
+    let walk = prove(reader, &Source::open(&head), ask, deadline)?;
+    let block = walk.get::<Checkpoint>("current_justified_checkpoint")?;
+    let value = reader.view(deadline, |snap| {
+        row_of_block(snap, &stamp, block.root.0, spe)
+    })?;
     Ok(Stamped { stamp, value })
 }
 
-fn justified_block(
-    spe: u64,
-    raw: Vec<u8>,
-    expect: Root,
-    schedule: &ForkSchedule,
-    deadline: &Deadline,
-) -> Result<Root, ReadError> {
-    let root = match spe {
-        8 => {
-            let state = open_state::<Minimal>(raw, expect, schedule, deadline)?;
-            on_state!(&state, |s| s.current_justified_checkpoint.root.0)
+/// The pieces of the state `(epoch, root)`, or none when it is absent. No value is copied.
+fn pieces_of(
+    snap: &Snapshot<'_>,
+    epoch: u64,
+    root: &Root,
+) -> Result<Option<Vec<Piece>>, ReadError> {
+    snap.state_values(epoch, root, |values| {
+        let mut ssz = 0usize;
+        let pieces = values.iter().map(|value| {
+            let piece = Piece {
+                stored: value.len(),
+                ssz: inflated_len(value)?,
+            };
+            ssz = ssz.saturating_add(piece.ssz);
+            Ok(piece)
+        });
+        let pieces = pieces.collect::<Result<Vec<_>, ReadError>>()?;
+        if ssz > MAX_STATE_SSZ {
+            return Err(ReadError::Internal);
         }
-        _ => {
-            let state = open_state::<Mainnet>(raw, expect, schedule, deadline)?;
-            on_state!(&state, |s| s.current_justified_checkpoint.root.0)
-        }
-    };
-    Ok(root)
+        Ok(pieces)
+    })
 }
 
 fn row_of_state(snap: &Snapshot<'_>, root: Root) -> Result<Loaded, ReadError> {
     let epoch = snap.find_state_epoch(&root)?.ok_or(ReadError::NotFound)?;
-    let compressed = snap.state_bytes(epoch, &root)?.ok_or(ReadError::Internal)?;
+    let pieces = pieces_of(snap, epoch, &root)?.ok_or(ReadError::Internal)?;
     Ok(Loaded {
         key: RowKey {
             epoch,
             root,
             block: None,
         },
-        compressed,
+        pieces,
     })
 }
 
@@ -342,7 +474,7 @@ fn row_of_block(
     };
     let root = block_state_root(&block.ssz)?;
     let epoch = block.slot / spe;
-    let Some(compressed) = snap.state_bytes(epoch, &root)? else {
+    let Some(pieces) = pieces_of(snap, epoch, &root)? else {
         return Err(ReadError::NotFound);
     };
     Ok(Loaded {
@@ -354,7 +486,7 @@ fn row_of_block(
                 finalized: proven(snap, stamp, block.slot, root)?,
             }),
         },
-        compressed,
+        pieces,
     })
 }
 
@@ -378,6 +510,18 @@ fn inflated_len(compressed: &[u8]) -> Result<usize, ReadError> {
         return Err(ReadError::Internal);
     }
     Ok(len)
+}
+
+/// The whole SSZ of the state of `key`, for the views that decode it: each stored value is copied out of
+/// one transaction. No row there means that cl-chain pruned the state after the first transaction.
+fn whole(reader: &Reader, key: &RowKey, deadline: &Deadline) -> Result<Vec<u8>, ReadError> {
+    let (epoch, root) = (key.epoch, key.root);
+    let copy = |values: &[std::borrow::Cow<'_, [u8]>]| {
+        Ok(values.iter().map(|value| value.to_vec()).collect())
+    };
+    let compressed: Option<Vec<Vec<u8>>> =
+        reader.view(deadline, |snap| snap.state_values(epoch, &root, copy))?;
+    inflate(&compressed.ok_or(ReadError::NotFound)?, deadline)
 }
 
 /// The SSZ whose pieces are in the values `compressed`.
@@ -414,6 +558,7 @@ fn zeroed(len: usize) -> Result<Vec<u8>, ReadError> {
     Ok(bytes)
 }
 
+/// The `validators` view of the state whose SSZ is `raw`, and the slot of the state.
 fn render(
     raw: Vec<u8>,
     root: Root,
@@ -435,23 +580,14 @@ fn render_preset<E: EthSpec>(
     let state = open_state::<E>(raw, root, &ask.schedule, deadline)?;
     let slot = state.slot();
     let json = on_state!(&state, |s| {
-        match ask.view {
-            View::Root => Ok(root_json(root)),
-            View::Fork => Ok(fork_json(&s.fork)),
-            View::Finality => Ok(finality_json(
-                &s.previous_justified_checkpoint,
-                &s.current_justified_checkpoint,
-                &s.finalized_checkpoint,
-            )),
-            View::Validators => validators_json(
-                s.slot / E::slots_per_epoch(),
-                s.validators.iter(),
-                |index| s.validators.get(index),
-                |index| s.balances.get(index).copied(),
-                &ask.filter,
-                deadline,
-            ),
-        }
+        validators_json(
+            s.slot / E::slots_per_epoch(),
+            s.validators.iter(),
+            |index| s.validators.get(index),
+            |index| s.balances.get(index).copied(),
+            &ask.filter,
+            deadline,
+        )
     })?;
     Ok((json, slot))
 }
@@ -743,9 +879,8 @@ fn load_validators<E: EthSpec>(
 ) -> Result<LoadedValidators<E>, ReadError> {
     let spe = E::slots_per_epoch();
     let Stamped { stamp, value: row } = fetch(reader, ask, spe, deadline)?;
-    let Loaded { key, compressed } = row;
-    let raw = inflate(&compressed, deadline)?;
-    drop(compressed);
+    let key = row.key;
+    let raw = whole(reader, &key, deadline)?;
     let state = open_state::<E>(raw, key.root, &ask.schedule, deadline)?;
     let slot = state.slot();
     let finalized = key.check(reader, &stamp, slot, spe, deadline)?;
@@ -1288,29 +1423,31 @@ mod tests {
         looks
     }
 
-    /// A read transaction looks at the deadline as it opens and before it ends (`RR`). The looks
-    /// before the inflate of each of the three parts, after the decode, after the hash and in the render find none open.
+    /// A read transaction looks at the deadline as it opens and before it ends (`RR`): one for the row, then
+    /// one for each of the three parts of a walk, or one for the parts of a state that is decoded. The looks
+    /// of the inflate, the walk, the decode, the hash and the render find none open.
     #[test]
     fn no_read_transaction_is_open_while_a_state_is_decoded_or_rendered() {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), true);
         let get = |id, view| looks(&chain, |reader, by| read(reader, &ask(id, view), by));
-        assert_eq!(get(StateRef::Slot(8), View::Root), "RR------");
-        assert_eq!(get(StateRef::Head, View::Validators), "RR-------");
+        assert_eq!(get(StateRef::Slot(8), View::Root), "RRRR-RR-RR--------");
+        assert_eq!(get(StateRef::Head, View::Validators), "RRRR-------");
         // The justified block is in the head state, which has a transaction of its own. Its state, the one of
         // the genesis block, is whole in its row.
-        assert_eq!(get(StateRef::Justified, View::Root), "RR-----RR----");
+        let justified = get(StateRef::Justified, View::Root);
+        assert_eq!(justified, "RRRR-RR-RR-------RRRR--------");
         // Only the state has the slot, so the proof is read after the decode.
         let by_state = StateRef::StateRoot(chain.epoch_state);
-        assert_eq!(get(by_state, View::Root), "RR-----RR-");
+        assert_eq!(get(by_state, View::Root), "RRRR-RR-RR-------RR-");
         let slot = || ask(StateRef::Slot(8), View::Validators);
         assert_eq!(
             looks(&chain, |reader, by| read_ssz(reader, &slot(), by)),
-            "RR-----"
+            "RRRR-----"
         );
         assert_eq!(
             looks(&chain, |reader, by| open_validators(reader, &slot(), by)),
-            "RR-----"
+            "RRRR-----"
         );
     }
 
@@ -1318,8 +1455,8 @@ mod tests {
     fn a_deadline_that_passes_after_the_read_ends_the_decode() {
         let dir = tempfile::tempdir().expect("dir");
         let chain = Chain::open(dir.path(), true);
-        // The two looks of the read transaction, then each one of the decode and the render.
-        for passed in 2..9 {
+        // The two looks of each of the two read transactions, then each one of the decode and the render.
+        for passed in 2..11 {
             let by = passes_after(passed);
             let ask = ask(StateRef::Slot(8), View::Validators);
             assert_eq!(
@@ -1329,7 +1466,7 @@ mod tests {
             );
         }
         let ask = ask(StateRef::Slot(8), View::Validators);
-        assert!(read(&chain.reader(), &ask, &passes_after(9)).is_ok());
+        assert!(read(&chain.reader(), &ask, &passes_after(11)).is_ok());
     }
 
     #[test]
@@ -1351,7 +1488,13 @@ mod tests {
         let root = chain.epoch_state;
         let reader = chain.reader();
         let by = deadline();
-        let parts = |snap: &Snapshot<'_>| Ok(snap.state_bytes(1, &root)?.expect("a state"));
+        let copy = |values: &[std::borrow::Cow<'_, [u8]>]| {
+            Ok(values
+                .iter()
+                .map(|value| value.to_vec())
+                .collect::<Vec<_>>())
+        };
+        let parts = |snap: &Snapshot<'_>| Ok(snap.state_values(1, &root, copy)?.expect("a state"));
         let before = reader.read(&by, |snap, _| parts(snap)).unwrap().value;
         assert_eq!(before.len(), 3);
         let during = reader.read(&by, |snap, _| {
@@ -1445,5 +1588,240 @@ mod tests {
             );
             drop(state);
         }
+    }
+
+    /// A Fulu state of the Mainnet preset with `count` validators, as SSZ, with its root and the pubkey of
+    /// its last validator.
+    fn state_of(count: u64) -> (Vec<u8>, Root, [u8; 48]) {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut state = consensus_types::fulu::BeaconState::<Mainnet>::default();
+        let mut validators = Vec::new();
+        let mut pubkey = [0; 48];
+        for index in 0..count {
+            for word in pubkey.as_chunks_mut::<8>().0 {
+                *word = random().to_le_bytes();
+            }
+            let mut credentials = [0; 32];
+            credentials[0] = 1;
+            credentials[12..20].copy_from_slice(&(index / 100).to_le_bytes());
+            validators.push(Validator {
+                pubkey,
+                withdrawal_credentials: credentials.into(),
+                effective_balance: 32_000_000_000,
+                slashed: false,
+                activation_eligibility_epoch: index / 1_000,
+                activation_epoch: index / 1_000 + 5,
+                exit_epoch: u64::MAX,
+                withdrawable_epoch: u64::MAX,
+            });
+        }
+        state.validators = milhouse::List::new(validators).unwrap();
+        let balances = (0..count).map(|_| 32_000_000_000 + random() % 20_000_000);
+        state.balances = milhouse::List::try_from_iter(balances).unwrap();
+        state.previous_epoch_participation =
+            milhouse::List::try_from_iter((0..count).map(|_| 7)).unwrap();
+        state.current_epoch_participation =
+            milhouse::List::try_from_iter((0..count).map(|_| 7)).unwrap();
+        state.inactivity_scores =
+            milhouse::List::try_from_iter((0..count).map(|index| index % 3)).unwrap();
+        let root = state.tree_hash_root().0;
+        (ssz::Encode::as_ssz_bytes(&state), root, pubkey)
+    }
+
+    /// A store whose only state is `ssz`, in parts of `part_len` bytes of SSZ, as cl-chain stores a large
+    /// one. With one part the row is the snappy value itself, as in a store of schema 3.
+    fn stored(ssz: &[u8], root: Root, part_len: usize) -> crate::testkit::Store {
+        let store = crate::testkit::Store::new();
+        let (block, head) = crate::testkit::block(1, [0; 32], 0);
+        store.import(&[&block], crate::testkit::stamp(1, (1, head), (1, head)));
+        let parts = ssz.chunks(part_len);
+        let mut values = parts.map(|piece| snap::raw::Encoder::new().compress_vec(piece).unwrap());
+        let mut record = states::Record { parts: 0, bytes: 0 };
+        let row = if ssz.len() <= part_len {
+            values.next().unwrap()
+        } else {
+            for value in values {
+                // cl-chain commits each part in a transaction of its own.
+                let txn = txn::begin(store.writer()).unwrap();
+                states::put_part(&txn, 0, &root, record.parts, &value).unwrap();
+                txn::commit(txn, Update::Carry).unwrap();
+                record.parts += 1;
+                record.bytes += value.len() as u64;
+            }
+            record.encode().to_vec()
+        };
+        let txn = txn::begin(store.writer()).unwrap();
+        let table = txn.open_table(Some(store_schema::tables::STATES)).unwrap();
+        let key = store_schema::keys::epoch_state_key(0, &root);
+        txn.put(&table, key, row, libmdbx::WriteFlags::UPSERT)
+            .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        store
+    }
+
+    fn mainnet(root: Root, view: View, ids: Vec<ValId>) -> Ask {
+        let mut ask = ask(StateRef::StateRoot(root), view);
+        (ask.spe, ask.filter.ids) = (32, ids);
+        ask
+    }
+
+    /// #2147 at a scale of 1 to 16: 150,000 validators (24 MB of SSZ) in parts of 1 MiB, where Hoodi has
+    /// 1.74 million in parts of 16 MiB. `root`, `fork` and `finality_checkpoints` took the decoded state
+    /// before, which is 70 MB of heap for 100,000 validators. Now each takes less than a third of the SSZ.
+    #[test]
+    fn a_fixed_view_of_a_large_state_takes_a_fraction_of_its_ssz() {
+        let (ssz, root, _) = state_of(150_000);
+        let store = stored(&ssz, root, 1 << 20);
+        let reader = store.reader();
+        let limit = ssz.len() / 3;
+        drop(ssz);
+        for view in [View::Root, View::Fork, View::Finality] {
+            let ask = mainnet(root, view, Vec::new());
+            let (body, peak) = crate::testkit::heap::peak_of(|| read(&reader, &ask, &deadline()));
+            assert!(body.unwrap().value.json.starts_with(b"{\"data\":{"));
+            assert!(
+                peak < limit,
+                "a view took {peak} bytes, the limit is {limit}"
+            );
+        }
+    }
+
+    /// The balances that a walk shows.
+    struct Balances(Vec<u64>);
+
+    impl walk::Taps for Balances {
+        fn balance(&mut self, _: usize, gwei: u64) -> Result<(), ReadError> {
+            self.0.push(gwei);
+            Ok(())
+        }
+    }
+
+    /// A state of the Minimal preset at `slot` with `count` validators and items in other lists, as SSZ,
+    /// with the hash of the decoded state.
+    macro_rules! filled {
+        ($fork:ident, $slot:expr, $count:expr) => {{
+            let mut state = consensus_types::$fork::BeaconState::<Minimal>::default();
+            state.slot = $slot;
+            state.finalized_checkpoint.epoch = 3;
+            for index in 0..$count {
+                let mut validator = registry(1).remove(0);
+                (validator.pubkey, validator.exit_epoch) = (pubkey(index), index as u64);
+                state.validators.push(validator).unwrap();
+                state.balances.push(index as u64 * 3 + 1).unwrap();
+                state
+                    .previous_epoch_participation
+                    .push((index % 8) as u8)
+                    .unwrap();
+                state.inactivity_scores.push(index as u64).unwrap();
+                state
+                    .historical_roots
+                    .push([index as u8; 32].into())
+                    .unwrap();
+            }
+            *state.randao_mixes.get_mut(5).unwrap() = [9; 32].into();
+            *state.slashings.get_mut(7).unwrap() = 11;
+            state.validators.apply_updates().unwrap();
+            state.balances.apply_updates().unwrap();
+            state.previous_epoch_participation.apply_updates().unwrap();
+            state.inactivity_scores.apply_updates().unwrap();
+            state.historical_roots.apply_updates().unwrap();
+            state.randao_mixes.apply_updates().unwrap();
+            state.slashings.apply_updates().unwrap();
+            (ssz::Encode::as_ssz_bytes(&state), state.tree_hash_root().0)
+        }};
+    }
+
+    /// Fulu at epoch 0 and Gloas from epoch 1, which is slot 8.
+    fn both_forks() -> ForkSchedule {
+        let fork = |major, epoch| network_config::ScheduledFork {
+            version: [major, 0, 0, 1],
+            epoch,
+        };
+        ForkSchedule::new(fork(6, 0), fork(7, 1)).unwrap()
+    }
+
+    /// The hash of a walk over `ssz` in pieces of `piece` bytes, with the balances that it showed.
+    fn walked(ssz: &[u8], spe: u64, piece: usize) -> Result<(Root, Vec<u64>), ReadError> {
+        let mut walk = Walk::open(ssz, ssz.len(), spe, &both_forks())?;
+        let mut balances = Balances(Vec::new());
+        for bytes in ssz.chunks(piece) {
+            walk.feed(bytes, &mut balances, &deadline())?;
+        }
+        Ok((walk.root()?, balances.0))
+    }
+
+    /// The walk hashes a state as the decoded state does: a list container with lists of a limit (Fulu),
+    /// a progressive container with progressive lists (Gloas), and the Mainnet preset. The pieces end
+    /// in each place of an item. The known answers are the `BeaconState` cases of consensus-specs, which
+    /// `tests/state_vectors.rs` gives to the walk.
+    #[test]
+    fn a_walk_hashes_a_state_of_each_fork_as_the_decoded_state_does() {
+        for count in [0, 1, 37] {
+            for (ssz, root) in [filled!(fulu, 0, count), filled!(gloas, 8, count)] {
+                let balances: Vec<u64> = (0..count).map(|index| index as u64 * 3 + 1).collect();
+                for piece in [1, 31, 121, 1_000, ssz.len()] {
+                    let walked = walked(&ssz, 8, piece);
+                    assert_eq!(walked, Ok((root, balances.clone())), "{count}, {piece}");
+                }
+            }
+        }
+        let (ssz, root, _) = state_of(300);
+        assert_eq!(walked(&ssz, 32, 65_521).map(|walked| walked.0), Ok(root));
+    }
+
+    /// Bytes that are not the state of the root are refused, with no panic: a byte that changed, bytes
+    /// of the other fork, and a state with bytes cut or added.
+    #[test]
+    fn a_walk_refuses_bytes_that_are_not_the_state() {
+        let (fulu, root): (Vec<u8>, Root) = filled!(fulu, 0, 5);
+        let (gloas, _): (Vec<u8>, Root) = filled!(gloas, 0, 5);
+        let hash = |ssz: &[u8]| walked(ssz, 8, 997).map(|walked| walked.0);
+        assert_eq!(hash(&fulu), Ok(root));
+        // The slot of this Gloas state is one of Fulu.
+        assert_ne!(hash(&gloas), Ok(root));
+        assert!(hash(&gloas).is_err());
+        assert_eq!(hash(&fulu[..fulu.len() - 1]), Err(ReadError::Internal));
+        assert_eq!(hash(&[&fulu[..], &[0]].concat()), Err(ReadError::Internal));
+        assert_eq!(hash(&fulu[..40]), Err(ReadError::Internal));
+        for at in (0..fulu.len()).step_by(7) {
+            let mut other = fulu.clone();
+            other[at] ^= 0x40;
+            assert_ne!(hash(&other), Ok(root), "the byte {at}");
+        }
+    }
+
+    /// The largest valid fields that a walk decodes whole: the bid of Gloas with each blob commitment that a
+    /// block has room for (196,832 bytes), and the payload header of Fulu with 32 bytes of extra data.
+    #[test]
+    fn a_walk_takes_the_largest_bid_and_the_largest_header() {
+        let mut gloas = consensus_types::gloas::BeaconState::<Mainnet> {
+            slot: 32,
+            ..Default::default()
+        };
+        let commitments = vec![[7u8; 48]; 4_096];
+        gloas.latest_execution_payload_bid.blob_kzg_commitments = commitments.try_into().unwrap();
+        let bid = ssz::Encode::ssz_bytes_len(&gloas.latest_execution_payload_bid);
+        assert_eq!(bid, 224 + 4_096 * 48);
+        // The bound of each field is the length of its largest value, from the type.
+        type Bid = consensus_types::gloas::ExecutionPayloadBid<Mainnet>;
+        assert_eq!(<Bid as walk::Bounded>::max_len(), bid);
+        let ssz = ssz::Encode::as_ssz_bytes(&gloas);
+        let root = walked(&ssz, 32, 65_521).map(|walked| walked.0);
+        assert_eq!(root, Ok(gloas.tree_hash_root().0));
+
+        let mut fulu = consensus_types::fulu::BeaconState::<Mainnet>::default();
+        fulu.latest_execution_payload_header.extra_data = vec![9u8; 32].try_into().unwrap();
+        let header = ssz::Encode::ssz_bytes_len(&fulu.latest_execution_payload_header);
+        type Header = consensus_types::fulu::ExecutionPayloadHeader<Mainnet>;
+        assert_eq!(<Header as walk::Bounded>::max_len(), header);
+        let ssz = ssz::Encode::as_ssz_bytes(&fulu);
+        let root = walked(&ssz, 32, 65_521).map(|walked| walked.0);
+        assert_eq!(root, Ok(fulu.tree_hash_root().0));
     }
 }

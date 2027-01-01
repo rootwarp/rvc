@@ -912,6 +912,16 @@ jobs:
       - name: Run rvc-spec-vectors
         run: cargo nextest run -p rvc-spec-vectors --locked --final-status-level pass
 
+      # cl-store builds ethswarm-proto. spec-tests and rvc-spec-vectors build
+      # without protoc, so the steps before need none.
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      # The hash that cl-store proves a stored state with, against the
+      # BeaconState cases of each preset that was fetched.
+      - name: Run cl-store state vectors
+        run: cargo test -p cl-store --locked --test state_vectors
+
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
         if: always()

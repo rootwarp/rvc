@@ -51,6 +51,10 @@ ethereum_ssz = { workspace = true }
 tree_hash = { workspace = true }
 # `GetState` validator query JSON.
 serde_json = { workspace = true }
+# The walk of a state names the list types of its fields (`state::walk`): milhouse has them, and
+# typenum has their lengths. Both are in Cargo.lock already.
+milhouse = { workspace = true }
+typenum = { workspace = true }
 # The test-hooks fixture builds a Minimal state. Production reads do not name these crates.
 network-config = { workspace = true, optional = true }
 ssz_types = { workspace = true, optional = true }
@@ -88,7 +92,6 @@ network-config = { workspace = true }
 store-schema = { workspace = true, features = ["test-hooks"] }
 # Same crate libmdbx links; `cannot_write` tries writes straight through the C API.
 mdbx-sys = { workspace = true }
-milhouse = { workspace = true }
 tempfile = { workspace = true }
 # The follower's log test reads this thread's log. Already in Cargo.lock.
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }

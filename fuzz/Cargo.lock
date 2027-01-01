@@ -1026,6 +1026,7 @@ dependencies = [
  "ethswarm-proto",
  "ipc",
  "libmdbx",
+ "milhouse",
  "network-config",
  "prometheus-client",
  "prost",
@@ -1041,6 +1042,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tree_hash",
+ "typenum",
 ]
 
 [[package]]

@@ -209,3 +209,70 @@ static SERIAL: Mutex<()> = Mutex::new(());
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// The heap of one thread, for the tests that bound the memory of a read.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts the bytes that each thread took and did not give back, and their peak.
+    struct Counting;
+
+    thread_local! {
+        // No destructor and no lazy start, so the allocator can use them.
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn took(bytes: usize) {
+        let live = LIVE.get().saturating_add_unsigned(bytes);
+        LIVE.set(live);
+        PEAK.set(PEAK.get().max(live));
+    }
+
+    fn gave(bytes: usize) {
+        LIVE.set(LIVE.get().saturating_sub_unsigned(bytes));
+    }
+
+    // SAFETY: each call goes to `System` with the arguments that it got. The counters are of the thread.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            took(layout.size());
+            // SAFETY: the caller's contract is the one of `System.alloc`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            took(layout.size());
+            // SAFETY: the caller's contract is the one of `System.alloc_zeroed`.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // Both buffers can be live during the copy.
+            took(new_size);
+            gave(layout.size());
+            // SAFETY: the caller's contract is the one of `System.realloc`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            gave(layout.size());
+            // SAFETY: the caller's contract is the one of `System.dealloc`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: Counting = Counting;
+
+    /// The value of `run`, and the most bytes that this thread held during it above what it held before.
+    pub(crate) fn peak_of<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        let before = LIVE.get();
+        PEAK.set(before);
+        let value = run();
+        (value, usize::try_from(PEAK.get() - before).unwrap_or(0))
+    }
+}

@@ -133,7 +133,7 @@ if [[ $gate == store ]]; then
     "finalized_slots|$schema/finalized.rs|let (slot, root) = row.map_err(Error::from)?;|0|store_values"
     "states: key|$reads/reader.rs|keys::decode_epoch_state_key(&key).ok_or(ReadError::Internal)?;|0|store_values"
     "states: declared length|$reads/state.rs|if len > MAX_STATE_SSZ.min(compressed.len().saturating_mul(MAX_SNAPPY_RATIO)) {|1|store_values"
-    "states: cl-store decode|$reads/state.rs|let state = BeaconState::<E>::from_ssz_bytes_by_slot(&raw, schedule)|0|store_values"
+    "states: cl-store decode|$reads/state.rs|None => walk.insert(Walk::open(&ssz, source.ssz_len(), ask.spe, &ask.schedule)?),|0|store_values"
     "states: cl-chain decode|$persist/state_snapshot.rs|None => BeaconState::<E>::from_ssz_bytes(ssz),|0|store_values"
     "states: cl-chain balances|$persist/state_snapshot.rs|let (validators, rest) = validators.as_chunks::<VALIDATOR_LEN>();|0|store_values"
     "state_parts|$schema/states.rs|parts.push(value);|2|store_values"

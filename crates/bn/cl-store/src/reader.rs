@@ -409,15 +409,17 @@ impl Snapshot<'_> {
         Ok(found)
     }
 
-    /// The snappy values of the state `(epoch, root)` ([`states::read`]), or none when it is absent.
-    pub(crate) fn state_bytes(
+    /// `f` over the snappy values of the state `(epoch, root)` ([`states::read`]), which are borrowed from
+    /// the map. None when the state is absent.
+    pub(crate) fn state_values<T>(
         &self,
         epoch: u64,
         root: &Root,
-    ) -> Result<Option<Vec<Vec<u8>>>, ReadError> {
+        f: impl FnOnce(&[Cow<'_, [u8]>]) -> Result<T, ReadError>,
+    ) -> Result<Option<T>, ReadError> {
         self.step()?;
-        let pieces = states::read(&self.txn, epoch, root)?;
-        Ok(pieces.map(|pieces| pieces.into_iter().map(Cow::into_owned).collect()))
+        let values = states::read(&self.txn, epoch, root)?;
+        values.map(|values| f(&values)).transpose()
     }
 
     /// The finalized slot index's block root at `slot`.
