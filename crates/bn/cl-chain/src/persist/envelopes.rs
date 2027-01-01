@@ -8,6 +8,8 @@
 //! The payload is then imported without its row, as a block is without its state snapshot: the node
 //! must follow the chain. What serves the envelopes of a chain must stop there. A refusal deletes
 //! nothing: other bytes that the budget refuses leave the row that the block has, and its charge.
+//! The budget has the length of each charged row ([`Budget::fill_rows`]): a row has a charge while the budget
+//! has it, and a row that is deleted gives that charge back.
 //!
 //! **A full map.** The caller treats it as a refusal of the budget, and counts it in
 //! [`EnvelopeMetrics`]: the node must not lose its payloads because an old row has no room.
@@ -34,7 +36,7 @@ use store_schema::txn::RwTxn;
 use store_schema::{blocks, envelopes, finalized, stamp, Error};
 
 use crate::persist::budget::{
-    each_row, keep_envelope, recount, Branch, Budget, EnvelopeWindow, Kind,
+    each_key, fill_rows, keep_envelope, recount, Branch, Budget, EnvelopeWindow, Kind,
 };
 
 /// The most blocks whose payloads one prune settles \[est\]. It reads the bid of each, on the core
@@ -136,8 +138,7 @@ pub fn write(
 ) -> Result<Outcome, Error> {
     let (slot, root) =
         envelopes::slot_and_root(ssz).ok_or(Error::Envelope("not the SSZ of an envelope"))?;
-    let old = envelopes::stored(txn, &root)?.map(|row| (row.ssz.len() as u64, *row.ssz == *ssz));
-    if let Some((_, true)) = old {
+    if envelopes::stored(txn, &root)?.is_some_and(|row| *row.ssz == *ssz) {
         return Ok(Outcome::Stored);
     }
     // A row below it would never be pruned as unused. The FULL blocks there had their payloads
@@ -149,12 +150,11 @@ pub fn write(
         );
         return Ok(Outcome::Ignored);
     }
+    let new = ssz.len() as u64;
     if let Some(budget) = budget {
-        let charged = match old {
-            Some((len, _)) if is_charged(txn, slot)? => Some(len),
-            _ => None,
-        };
-        if !replace_charge(txn, budget, branch, charged, ssz.len() as u64)? {
+        fill_rows(txn, budget, Kind::Envelopes, ENVELOPES)?;
+        let charged = budget.row(Kind::Envelopes, slot, &root);
+        if !replace_charge(txn, budget, branch, charged, new)? {
             tracing::warn!(
                 slot,
                 branch = branch.name(),
@@ -165,19 +165,16 @@ pub fn write(
         }
     }
     envelopes::put(txn, ssz)?;
+    if let Some(budget) = budget {
+        // A finalized row has no charge ([`replace_charge`]).
+        let charge = (branch != Branch::Finalized).then_some(new);
+        budget.set_row(Kind::Envelopes, slot, &root, charge);
+    }
     Ok(Outcome::Stored)
 }
 
-/// Whether the budget counts the stored row at `slot`: it is above the finalized block of the stamp.
-///
-/// The finality of fork choice, which gives the [`Branch`] of a write, can be ahead of it. The rows
-/// between the two have a charge until the next [`recount`].
-fn is_charged(txn: &RwTxn<'_>, slot: u64) -> Result<bool, Error> {
-    Ok(stamp::read(txn)?.is_none_or(|stamp| slot > stamp.finalized_slot))
-}
-
 /// Charges a row of `new` bytes on `branch` in place of one with a charge of `old` bytes, if there is
-/// one. `false` if the budget refuses it, and then `txn` is as it was.
+/// one. `false` if the budget refuses it, and then `txn` and the rows of the budget are as they were.
 fn replace_charge(
     txn: &RwTxn<'_>,
     budget: &Budget,
@@ -221,13 +218,14 @@ pub fn prune<E: EthSpec>(
             retain.finalized_slot,
         )?;
     }
-    settle::<E>(txn, schedule)?;
-    delete(txn, &expired(txn, retain)?)
+    settle::<E>(txn, schedule, budget)?;
+    delete(txn, Some(budget), &expired(txn, retain)?)
 }
 
 /// Deletes the rows above the slot `finalized` whose payload is not `verified` any more, and releases
 /// their charge: the EL found the payload INVALID after its import. By-root answers serve each row
-/// above finality. Returns how many rows went.
+/// above finality. Returns how many rows went. The table gives the rows, not the budget, so MDBX reads
+/// the first page of each row above finality.
 ///
 /// # Errors
 ///
@@ -238,25 +236,15 @@ pub fn drop_unverified(
     budget: Option<&Budget>,
     verified: impl Fn(&Root) -> bool,
 ) -> Result<u64, Error> {
-    let (mut rows, mut bytes) = (Vec::new(), 0u64);
-    each_row(
-        txn,
-        ENVELOPES,
-        finalized.saturating_add(1),
-        |slot, root, len| {
-            if !verified(&root) {
-                rows.push((slot, root));
-                bytes = bytes.saturating_add(len);
-            }
-            ControlFlow::Continue(())
-        },
-    )?;
-    let items = rows.len() as u64;
-    delete(txn, &rows)?;
-    if let Some(budget) = budget.filter(|_| items > 0) {
-        budget.release(txn, Kind::Envelopes, bytes, items)?;
-    }
-    Ok(items)
+    let mut rows = Vec::new();
+    each_key(txn, ENVELOPES, finalized.saturating_add(1), |slot, root| {
+        if !verified(&root) {
+            rows.push((slot, root));
+        }
+        ControlFlow::Continue(())
+    })?;
+    delete(txn, budget, &rows)?;
+    Ok(rows.len() as u64)
 }
 
 /// The slot that [`settle`] goes on from.
@@ -273,7 +261,11 @@ fn settled(txn: &RwTxn<'_>) -> Result<Option<u64>, Error> {
 ///
 /// The stamp moves that index, after the record of the import that moved finality. So no row is
 /// settled on a finality that a restart does not have.
-fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Error> {
+fn settle<E: EthSpec>(
+    txn: &RwTxn<'_>,
+    schedule: &ForkSchedule,
+    budget: &Budget,
+) -> Result<(), Error> {
     let (Some(stamp), Some(floor)) = (stamp::read(txn)?, finalized::indexed_from(txn)?) else {
         return Ok(());
     };
@@ -313,7 +305,7 @@ fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Er
         })
     })?;
     let mut unused = Vec::new();
-    each_row(txn, ENVELOPES, from, |slot, root, _| {
+    each_key(txn, ENVELOPES, from, |slot, root| {
         if slot >= to {
             return ControlFlow::Break(());
         }
@@ -322,7 +314,7 @@ fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Er
         }
         ControlFlow::Continue(())
     })?;
-    delete(txn, &unused)?;
+    delete(txn, Some(budget), &unused)?;
     let meta = txn.open_table(Some(META))?;
     txn.put(
         &meta,
@@ -336,7 +328,7 @@ fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Er
 /// The oldest rows that are out of the serve window, at most [`MAX_EXPIRED_PER_PRUNE`].
 fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>) -> Result<Vec<(u64, Root)>, Error> {
     let mut rows = Vec::new();
-    each_row(txn, ENVELOPES, 0, |slot, root, _| {
+    each_key(txn, ENVELOPES, 0, |slot, root| {
         if !keep_envelope(
             slot,
             retain.finalized_slot,
@@ -356,10 +348,23 @@ fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>) -> Result<Vec<(u64, Root)>, Err
     Ok(rows)
 }
 
-fn delete(txn: &RwTxn<'_>, rows: &[(u64, Root)]) -> Result<(), Error> {
+/// Deletes `rows`, and gives back the charge of each one that `budget` counts.
+fn delete(txn: &RwTxn<'_>, budget: Option<&Budget>, rows: &[(u64, Root)]) -> Result<(), Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let kind = Kind::Envelopes;
+    if let Some(budget) = budget {
+        fill_rows(txn, budget, kind, ENVELOPES)?;
+    }
     let table = txn.open_table(Some(ENVELOPES))?;
     for (slot, root) in rows {
         txn.del(&table, slot_root_key(*slot, root), None)?;
+        let charged = budget.and_then(|budget| Some((budget, budget.row(kind, *slot, root)?)));
+        if let Some((budget, bytes)) = charged {
+            budget.release(txn, kind, bytes, 1)?;
+            budget.set_row(kind, *slot, root, None);
+        }
     }
     Ok(())
 }
@@ -493,7 +498,7 @@ mod tests {
 
     fn rows(txn: &RwTxn<'_>) -> Vec<(u64, Root)> {
         let mut rows = Vec::new();
-        each_row(txn, ENVELOPES, 0, |slot, root, _| {
+        each_key(txn, ENVELOPES, 0, |slot, root| {
             rows.push((slot, root));
             ControlFlow::Continue(())
         })
@@ -748,6 +753,40 @@ mod tests {
         let wrote = write(&txn, &late, Branch::Finalized, Some(&budget)).unwrap();
         assert_eq!(wrote, Outcome::Ignored);
         assert_eq!(rows(&txn).len(), 3);
+    }
+
+    /// A prune that deletes a charged row gives its charge back, also when finality did not move and no
+    /// count runs. The budget has the length of the row, so the prune reads it from no table.
+    #[test]
+    fn a_deleted_row_gives_its_charge_back() {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let budget = unlimited();
+        let store = |slot, parent, builds_on| {
+            let (root, ssz) = block(&txn, slot, 1, parent, builds_on);
+            write(&txn, &ssz, Branch::Canonical, Some(&budget)).unwrap();
+            (root, ssz.len() as u64)
+        };
+        let (full, kept) = store(8, [7; 32], Hash32::ZERO);
+        let (empty, _) = store(9, full, hash(8, 1));
+        // It builds on the payload of slot 8, so the payload of slot 9 is not in the chain.
+        let (finalized, top) = store(10, empty, hash(8, 1));
+        assert_eq!(budget.used(Kind::Envelopes).items, 3);
+
+        let txn = stamped(&env, txn, 1, (10, finalized));
+        let retain = Retain {
+            finalized_slot: 10,
+            current_epoch: 10,
+            window: &OPEN,
+        };
+        prune::<Spec>(&txn, &schedule(), &budget, &retain, false).unwrap();
+        assert_eq!(rows(&txn), [(8, full), (10, finalized)]);
+        let left = Usage {
+            bytes: kept + top,
+            items: 2,
+        };
+        assert_eq!(budget.used(Kind::Envelopes), left);
+        assert_eq!(stored(&txn, Kind::Envelopes).unwrap(), Some(left));
     }
 
     /// The side block is at a slot where the finalized chain has no block, below its lowest row.

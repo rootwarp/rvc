@@ -29,6 +29,7 @@ RAYON_NUM_THREADS=2 cargo bench --locked -p bn-e2e --bench storage-gate -- \
 - `column_chunk_commit`: one write transaction of at most 16 columns. The chunk of the anchor is in it.
 - `last_block`: no block is on it. So if it has no envelope, or if `until_slot` is after it, nothing proves that the slice has all.
 - `a_commit_flushes_the_drive`: `false` on macOS, because the libmdbx of this tree calls `F_FULLFSYNC` in no commit of `SyncMode::Durable`. So each commit is faster than on Linux.
+- `page_cache`: always `not dropped`. The gate does not drop the page cache.
 - The execution layer is a mock that permits each payload. BLS and KZG are verified.
 - `cl-chain` writes an envelope in its own transaction. It has the columns in an MDBX environment of their own, so a commit of columns shares the disk with the block import, and not the write lock.
 - A node with the least custody samples 8 columns, so each block gives one chunk of 8. They come after the import of the block and before the next one. `--column-load-ms N`, 1 or more, writes the 8 columns of the last block with blobs each N ms into one more column store on the same disk, during the imports too. Their times are in `column_load_chunk_commit` only.

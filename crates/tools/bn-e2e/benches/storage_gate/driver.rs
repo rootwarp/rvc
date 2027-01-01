@@ -454,6 +454,7 @@ impl Replay<'_> {
             "sync_mode": "Durable",
             // libmdbx calls F_FULLFSYNC on macOS in no commit of this mode.
             "a_commit_flushes_the_drive": !cfg!(target_os = "macos"),
+            "page_cache": "not dropped",
             "signatures": "BLS and KZG verified by cl-verify",
         })
     }

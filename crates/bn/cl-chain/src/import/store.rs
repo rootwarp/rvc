@@ -2,7 +2,7 @@
 //! ([`super`] has the order of an import, and what a crash leaves).
 
 use super::base::BaseWriter;
-use crate::persist::budget::{charge_block, recount, stored, Branch, Budget, Kind};
+use crate::persist::budget::{charge_block, fill_rows, recount, stored, Branch, Budget, Kind};
 use crate::persist::confirmed_root;
 use crate::persist::deposit_verdicts;
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
@@ -22,7 +22,7 @@ use store_schema::blocks;
 use store_schema::env::WriterEnv;
 use store_schema::stamp::{self, Stamp};
 use store_schema::states;
-use store_schema::tables::BLOCKS;
+use store_schema::tables::{BLOCKS, ENVELOPES};
 use store_schema::txn::{self, Update};
 
 /// The time from the start of a write of the restart base that fails to the next one \[est\]: 8 slots.
@@ -147,10 +147,30 @@ struct Disk {
 }
 
 impl Disk {
+    /// Gives `budget` the rows that it counts, in a read transaction: the write transaction that comes
+    /// next then reads no row for its length ([`fill_rows`]). Only the first call for a budget reads the
+    /// tables. Those rows are committed ones, so the budget keeps them.
+    fn fill(&self, budget: &Budget) -> Result<(), store_schema::Error> {
+        if !(budget.has_rows(Kind::Blocks) && budget.has_rows(Kind::Envelopes)) {
+            let seen = self.env.begin_ro_txn()?;
+            fill_rows(&seen, budget, Kind::Blocks, BLOCKS)?;
+            fill_rows(&seen, budget, Kind::Envelopes, ENVELOPES)?;
+            budget.keep_rows();
+        }
+        Ok(())
+    }
+
+    /// The guard of the changes that the next write transaction makes to `budget` in memory. Make it
+    /// before the transaction begins, so that the transaction ends first.
+    fn charges<'a>(&'a self, budget: Option<&'a Budget>) -> Charges<'a> {
+        Charges { disk: self, budget }
+    }
+
     /// Sets the counters of `budget` to what is on disk, after a transaction that did not commit:
-    /// `admit` mirrors a charge before the commit. The columns are in an env of their own, so their
-    /// counter stays.
+    /// `admit` mirrors a charge before the commit. Its rows go back to what they were at the last
+    /// commit. The columns are in an env of their own, so their counter stays.
     fn reload(&self, budget: &Budget) {
+        budget.undo_rows();
         let Ok(seen) = self.env.begin_ro_txn() else {
             return;
         };
@@ -183,6 +203,35 @@ impl Disk {
             delete: self.drop_state_parts(),
         });
         FailedWrite { error, parts }
+    }
+}
+
+/// What one write transaction changes in the budget in memory: the counters and the rows.
+///
+/// A drop takes the changes back ([`Disk::reload`]), unless [`Self::keep`] came first, after the
+/// commit. So an error, a return without a commit and a panic all leave the budget as the tables
+/// are.
+struct Charges<'a> {
+    disk: &'a Disk,
+    /// `None` after the commit, and for a write with no budget.
+    budget: Option<&'a Budget>,
+}
+
+impl Charges<'_> {
+    /// The budget keeps its changes. Call it when the commit of the transaction has succeeded, and
+    /// only then.
+    fn keep(mut self) {
+        if let Some(budget) = self.budget.take() {
+            budget.keep_rows();
+        }
+    }
+}
+
+impl Drop for Charges<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget {
+            self.disk.reload(budget);
+        }
     }
 }
 
@@ -475,8 +524,15 @@ impl ImportStore {
                 }
             }
         }
+        if let Some(snap) = snap.as_ref() {
+            if let Err(error) = disk.fill(snap.budget) {
+                return Err(disk.failed(error.into(), times.state_parts.len()));
+            }
+        }
         let start = Instant::now();
+        let budget = snap.as_ref().map(|snap| snap.budget);
         let wrote = (|| -> Result<Wrote, StoreError> {
+            let charges = disk.charges(budget);
             // Each row of the import goes into this one transaction.
             let txn = txn::begin(&disk.env)?;
             let ssz = block.as_ssz_bytes();
@@ -540,6 +596,7 @@ impl ImportStore {
                 return Err(StoreError::Stopped);
             }
             txn::commit(txn, Update::Carry)?;
+            charges.keep();
             Ok(Wrote {
                 slot,
                 root,
@@ -548,12 +605,7 @@ impl ImportStore {
         })();
         let wrote = match wrote {
             Ok(wrote) => wrote,
-            Err(error) => {
-                if let Some(snap) = snap.as_ref() {
-                    disk.reload(snap.budget);
-                }
-                return Err(disk.failed(error, times.state_parts.len()));
-            }
+            Err(error) => return Err(disk.failed(error, times.state_parts.len())),
         };
         times.import = start.elapsed();
         if let Some(epoch) = wrote.prune_at {
@@ -589,8 +641,12 @@ impl ImportStore {
         let Some(disk) = &self.disk else {
             return Ok(());
         };
+        if let Some(budget) = budget {
+            disk.fill(budget)?;
+        }
         let start = std::time::Instant::now();
         let wrote = (|| {
+            let charges = disk.charges(budget);
             let txn = txn::begin(&disk.env)?;
             if envelopes::write(&txn, ssz, branch, budget)? == envelopes::Outcome::Ignored {
                 return Ok(());
@@ -600,14 +656,12 @@ impl ImportStore {
                 return Err(StoreError::Stopped);
             }
             txn::commit(txn, Update::Carry)?;
+            charges.keep();
             Ok(())
         })();
         disk.metrics
             .write_seconds
             .observe(start.elapsed().as_secs_f64());
-        if let (Err(_), Some(budget)) = (&wrote, budget) {
-            disk.reload(budget);
-        }
         if let Err(StoreError::Blocks(store_schema::Error::Mdbx(libmdbx::Error::MapFull))) = wrote {
             disk.metrics.map_full.inc();
             tracing::error!(
@@ -667,17 +721,16 @@ impl ImportStore {
         let Some(disk) = &self.disk else {
             return Ok(());
         };
-        let dropped = (|| {
-            let txn = txn::begin(&disk.env)?;
-            if envelopes::drop_unverified(&txn, finalized, budget, verified)? > 0 {
-                txn::commit(txn, Update::Carry)?;
-            }
-            Ok(())
-        })();
-        if let (Err(_), Some(budget)) = (&dropped, budget) {
-            disk.reload(budget);
+        if let Some(budget) = budget {
+            disk.fill(budget)?;
         }
-        dropped
+        let charges = disk.charges(budget);
+        let txn = txn::begin(&disk.env)?;
+        if envelopes::drop_unverified(&txn, finalized, budget, verified)? > 0 {
+            txn::commit(txn, Update::Carry)?;
+            charges.keep();
+        }
+        Ok(())
     }
 
     /// Appends the payload verdict of block `root`. Call it when the envelope's verdict is

@@ -18,6 +18,12 @@
 //!   aborts leaves both as they were. A finality prune lowers it in its own transaction. A
 //!   writer reloads the counters from these rows when it opens the env ([`Budget::load`]); it
 //!   never rescans to find them.
+//! - **Rows.** A kind whose charge leaves at finality (blocks, envelopes) has one more mirror: the
+//!   slot, the root and the charged bytes of each charged row ([`Budget::set_row`]). It is in memory
+//!   only. The writer fills it one time from the table ([`Budget::fill_rows`]), and then a move of
+//!   finality reads no row to count the ones that stay ([`Budget::finalize_rows`]). MDBX reads the
+//!   first page of a large value to give its length, and that page is mostly not in memory. A
+//!   transaction that does not commit takes its changes back ([`Budget::undo_rows`]).
 //! - **At the budget** ([`decide`]). A write that would take its kind over its cap, or all
 //!   kinds over the aggregate, is IGNOREd on a side branch. The canonical branch is still
 //!   admitted up to the aggregate plus [`Caps::headroom_percent`], whatever its kind's byte
@@ -26,14 +32,16 @@
 //!   budget never decides fork choice.
 //! - **Never deletes.** The budget only refuses writes; pruning stays with each table's owner.
 
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    OnceLock,
+    Mutex, MutexGuard, OnceLock, PoisonError,
 };
 
 use libmdbx::WriteFlags;
 
 use crate::{
+    keys::Root,
     tables::META,
     txn::{ReadTxn, RwTxn},
     Error, Result,
@@ -244,6 +252,43 @@ pub struct Refusal {
 /// ([`Budget::on_transition`]).
 pub type Observer = Box<dyn Fn(bool, Kind, Branch) + Send + Sync>;
 
+/// The charged rows of one kind, as [`Budget::fill_rows`] and [`Budget::set_row`] gave them.
+#[derive(Debug, Default)]
+struct Rows {
+    /// Whether [`Budget::fill_rows`] gave them.
+    filled: bool,
+    /// The slot and the root of each charged row, and its charged bytes.
+    bytes: BTreeMap<(u64, Root), u64>,
+    /// Each change since the last [`Budget::keep_rows`], oldest first.
+    undo: Vec<Change>,
+}
+
+/// The changes whose room [`Budget::keep_rows`] keeps for the next transaction. A move of finality
+/// after a long time without one has many more.
+const KEPT_UNDO: usize = 1024;
+
+/// A change of [`Rows`], for [`Budget::undo_rows`].
+#[derive(Debug)]
+enum Change {
+    /// [`Budget::fill_rows`] replaced the rows.
+    Fill,
+    /// The row `key` had the charge `was`.
+    Row { key: (u64, Root), was: Option<u64> },
+}
+
+impl Rows {
+    /// Sets the charge of the row `key`, and records what it was.
+    fn put(&mut self, key: (u64, Root), bytes: Option<u64>) {
+        let was = match bytes {
+            Some(bytes) => self.bytes.insert(key, bytes),
+            None => self.bytes.remove(&key),
+        };
+        if was != bytes {
+            self.undo.push(Change::Row { key, was });
+        }
+    }
+}
+
 /// The budget of one env: its caps, a mirror of its counters for metrics, its refusals and
 /// whether it is reached. Shared by every writer of the env (an `Arc`).
 ///
@@ -252,6 +297,7 @@ pub type Observer = Box<dyn Fn(bool, Kind, Branch) + Send + Sync>;
 pub struct Budget {
     caps: Caps,
     used: [[AtomicU64; 2]; KINDS],
+    rows: Mutex<[Rows; KINDS]>,
     refusals: [[AtomicU64; 2]; KINDS],
     reached: AtomicBool,
     observer: OnceLock<Observer>,
@@ -270,6 +316,7 @@ impl Budget {
         Self {
             caps,
             used: Default::default(),
+            rows: Mutex::default(),
             refusals: Default::default(),
             reached: AtomicBool::new(false),
             observer: OnceLock::new(),
@@ -444,6 +491,84 @@ impl Budget {
         txn.put(&meta, kind.key(), row, WriteFlags::UPSERT)?;
         self.set(kind, usage);
         Ok(usage)
+    }
+
+    /// Whether the budget has the charged rows of `kind` ([`Self::fill_rows`]).
+    #[must_use]
+    pub fn has_rows(&self, kind: Kind) -> bool {
+        self.rows()[kind as usize].filled
+    }
+
+    /// Gives the budget the charged rows of `kind`, in place of the ones that it has: the slot, the
+    /// root and the charged bytes of each.
+    pub fn fill_rows(&self, kind: Kind, rows: impl IntoIterator<Item = (u64, Root, u64)>) {
+        // `rows` runs before the lock: if it panics, the budget is as it was.
+        let bytes = rows.into_iter().map(|(slot, root, bytes)| ((slot, root), bytes)).collect();
+        let mut all = self.rows();
+        let of_kind = &mut all[kind as usize];
+        of_kind.bytes = bytes;
+        of_kind.filled = true;
+        of_kind.undo.push(Change::Fill);
+    }
+
+    /// The charged bytes of the row of `kind` at `slot` with `root`. `None` if it has no charge.
+    #[must_use]
+    pub fn row(&self, kind: Kind, slot: u64, root: &Root) -> Option<u64> {
+        self.rows()[kind as usize].bytes.get(&(slot, *root)).copied()
+    }
+
+    /// Records the charge of the row of `kind` at `slot` with `root`: `bytes`, or none. It changes no
+    /// counter: the caller charges or releases the bytes in its transaction.
+    pub fn set_row(&self, kind: Kind, slot: u64, root: &Root, bytes: Option<u64>) {
+        self.rows()[kind as usize].put((slot, *root), bytes);
+    }
+
+    /// Takes the rows of `kind` at or below `slot` off the budget. Returns the bytes and the number of
+    /// the rows that stay. It changes no counter.
+    pub fn finalize_rows(&self, kind: Kind, slot: u64) -> Usage {
+        let mut all = self.rows();
+        let of_kind = &mut all[kind as usize];
+        let gone: Vec<_> =
+            of_kind.bytes.range(..=(slot, [0xff; 32])).map(|(key, _)| *key).collect();
+        for key in gone {
+            of_kind.put(key, None);
+        }
+        of_kind.bytes.values().fold(Usage::default(), |sum, bytes| Usage {
+            bytes: sum.bytes.saturating_add(*bytes),
+            items: sum.items + 1,
+        })
+    }
+
+    /// Keeps each change of the rows so far. Call it when the write transaction of the changes has
+    /// committed.
+    pub fn keep_rows(&self) {
+        for rows in self.rows().iter_mut() {
+            rows.undo.clear();
+            rows.undo.shrink_to(KEPT_UNDO);
+        }
+    }
+
+    /// Takes back each change of the rows since [`Self::keep_rows`]. Call it for a write transaction
+    /// that did not commit. A fill in that time can have rows of the transaction, so the kind then has
+    /// no rows again ([`Self::has_rows`]).
+    pub fn undo_rows(&self) {
+        for rows in self.rows().iter_mut() {
+            while let Some(change) = rows.undo.pop() {
+                match change {
+                    Change::Row { key, was: Some(bytes) } => {
+                        rows.bytes.insert(key, bytes);
+                    }
+                    Change::Row { key, was: None } => {
+                        rows.bytes.remove(&key);
+                    }
+                    Change::Fill => *rows = Rows::default(),
+                }
+            }
+        }
+    }
+
+    fn rows(&self) -> MutexGuard<'_, [Rows; KINDS]> {
+        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sets `reached`, telling the observer if it changed.
@@ -627,6 +752,81 @@ mod tests {
             *seen.lock().unwrap(),
             [(true, Kind::Columns, Branch::Side), (false, Kind::States, Branch::Side)]
         );
+    }
+
+    /// The rows of a kind: a fill replaces them, a move of finality takes the ones at or below its slot
+    /// off and gives the sum of the other ones, and no counter changes.
+    #[test]
+    fn a_move_of_finality_takes_the_rows_at_or_below_it_off() {
+        let budget = Budget::new(Caps::unlimited());
+        let kind = Kind::Blocks;
+        assert!(!budget.has_rows(kind));
+        budget.fill_rows(kind, [(9, [1; 32], 10), (10, [1; 32], 20), (10, [2; 32], 30)]);
+        assert!(budget.has_rows(kind));
+        assert!(!budget.has_rows(Kind::Envelopes));
+        budget.set_row(kind, 11, &[1; 32], Some(40));
+        assert_eq!(budget.row(kind, 10, &[2; 32]), Some(30));
+        assert_eq!(budget.row(kind, 10, &[3; 32]), None);
+        assert_eq!(budget.row(Kind::Envelopes, 10, &[2; 32]), None);
+        assert_eq!(budget.finalize_rows(kind, 8), Usage { bytes: 100, items: 4 });
+        // Each block of the slot 10 goes, on the finalized chain or not.
+        assert_eq!(budget.finalize_rows(kind, 10), Usage { bytes: 40, items: 1 });
+        assert_eq!(budget.row(kind, 10, &[2; 32]), None);
+        assert_eq!(budget.finalize_rows(kind, u64::MAX), Usage::default());
+        assert_eq!(budget.used(kind), Usage::default());
+        budget.fill_rows(kind, [(12, [1; 32], 5)]);
+        assert_eq!(budget.finalize_rows(kind, 0), Usage { bytes: 5, items: 1 });
+    }
+
+    /// A fill whose rows panic leaves the budget as it was: a kind with no rows has none, and a kind
+    /// with rows keeps them.
+    #[test]
+    fn a_fill_that_panics_changes_no_row() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let budget = Budget::new(Caps::unlimited());
+        budget.fill_rows(Kind::Blocks, [(9, [1; 32], 10)]);
+        for kind in [Kind::Blocks, Kind::Envelopes] {
+            let rows = [10u64, 11].into_iter().map(|slot| {
+                assert!(slot < 11, "the second row");
+                (slot, [1; 32], 20)
+            });
+            let fill = AssertUnwindSafe(|| budget.fill_rows(kind, rows));
+            assert!(catch_unwind(fill).is_err());
+        }
+        assert!(!budget.has_rows(Kind::Envelopes));
+        assert_eq!(budget.row(Kind::Blocks, 9, &[1; 32]), Some(10));
+        assert_eq!(budget.row(Kind::Blocks, 10, &[1; 32]), None);
+    }
+
+    /// A transaction that does not commit takes back each change of the rows since the last keep, in
+    /// the opposite order. A fill in that time goes too.
+    #[test]
+    fn an_undo_takes_back_the_changes_of_the_rows_since_the_last_keep() {
+        let budget = Budget::new(Caps::unlimited());
+        let kind = Kind::Envelopes;
+        budget.fill_rows(kind, [(9, [1; 32], 10), (10, [1; 32], 20)]);
+        budget.keep_rows();
+        budget.set_row(kind, 9, &[1; 32], Some(15));
+        budget.set_row(kind, 9, &[1; 32], None);
+        budget.set_row(kind, 11, &[1; 32], Some(40));
+        assert_eq!(budget.finalize_rows(kind, 10), Usage { bytes: 40, items: 1 });
+        budget.undo_rows();
+        assert_eq!(budget.row(kind, 9, &[1; 32]), Some(10));
+        assert_eq!(budget.row(kind, 11, &[1; 32]), None);
+        assert_eq!(budget.finalize_rows(kind, 0), Usage { bytes: 30, items: 2 });
+        // A change that a keep has is not taken back.
+        budget.set_row(kind, 11, &[1; 32], Some(40));
+        budget.keep_rows();
+        budget.undo_rows();
+        assert_eq!(budget.row(kind, 11, &[1; 32]), Some(40));
+        // The fill of Blocks is after the keep: the undo leaves Blocks with no rows, and Envelopes as
+        // they were.
+        budget.fill_rows(Kind::Blocks, [(9, [1; 32], 10)]);
+        budget.set_row(Kind::Blocks, 10, &[1; 32], Some(20));
+        budget.undo_rows();
+        assert!(!budget.has_rows(Kind::Blocks));
+        assert_eq!(budget.row(Kind::Blocks, 9, &[1; 32]), None);
+        assert!(budget.has_rows(kind));
     }
 
     #[test]

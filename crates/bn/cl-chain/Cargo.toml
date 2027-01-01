@@ -32,6 +32,12 @@ path = "src/bin/cl-chain-test.rs"
 required-features = ["test-config"]
 test = false
 
+# The cost of a read of large rows on a cold page cache, with and without read-ahead (#2148).
+[[bench]]
+name = "cold-rows"
+path = "benches/cold_rows.rs"
+harness = false
+
 [dependencies]
 ethswarm-proto = { workspace = true }
 ipc = { workspace = true }

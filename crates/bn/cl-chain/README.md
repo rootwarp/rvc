@@ -247,6 +247,13 @@ for epoch snapshots, fork-choice snapshots and payload envelopes, and charges bl
 get the same admit and charge API when their writers land. No load test has validated these numbers
 yet.
 
+## Count of the rows above finality
+
+The budget has the length of each charged block and envelope in memory, so the import that moves finality
+reads no row to count them. One read of the two tables for each start fills it, before the first write. A
+read of that many rows in the import transaction was a page fault for each row that had left the page cache
+(#2148). `cargo bench --locked -p cl-chain --bench cold-rows` measures that read.
+
 ## Map size of the store
 
 `store_map_gib` in `[chain]`, default 6,144 (6 TiB). It is the size that the MDBX

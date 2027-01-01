@@ -12,6 +12,11 @@
 //!   [`Budget::admit`] when their writers land. Finalized data ([`Branch::Finalized`]) is never
 //!   refused and [`Budget::admit`] never charges it; the column writer counts each row above its
 //!   watermark, finalized or not, until the watermark passes it. The budget never deletes.
+//! - **Blocks and envelopes at finality** ([`Budget::finalize_rows`]): the import that moves
+//!   finality sets their counters to the rows above the finalized slot. The budget has the length
+//!   of each charged row in memory ([`Budget::fill_rows`]), so that import reads no row to count
+//!   them. One read of the tables for each start of the process fills it, in a read transaction
+//!   before the first write.
 //! - **What it does not bound**: the counters hold value lengths, which undercount the MDBX
 //!   pages behind them. The floor is what guards the volume. The caps hold for each env on its
 //!   own: the store env and the column env.
@@ -71,8 +76,8 @@ use serde::Deserialize;
 use store_schema::env::WriterEnv;
 use store_schema::keys::{decode_slot_root_key, slot_root_key, Root};
 use store_schema::tables::BLOCKS;
-use store_schema::txn::RwTxn;
-use store_schema::Error;
+use store_schema::txn::{ReadTxn, RwTxn};
+use store_schema::{stamp, Error};
 
 pub use store_schema::budget::{
     decide, stored, Branch, Budget, Caps, Decision, Kind, Observer, Refusal, Usage, KINDS,
@@ -489,16 +494,49 @@ pub(crate) fn charge_block(
     root: &Root,
     bytes: u64,
 ) -> Result<(), Error> {
+    fill_rows(txn, budget, Kind::Blocks, BLOCKS)?;
     let table = txn.open_table(Some(BLOCKS))?;
     let stored = txn.get::<ObjectLength>(&table, &slot_root_key(slot, root))?;
     if stored.is_none() {
         budget.charge(txn, Kind::Blocks, bytes, 1)?;
+        budget.set_row(Kind::Blocks, slot, root, Some(bytes));
     }
     Ok(())
 }
 
-/// Sets the counter of `kind` to the rows of `table` above `finalized_slot`. What it was does not
-/// matter: a finalized row was charged when it was written, and is not now.
+/// Gives `budget` the charged rows of `kind`, if it does not have them: each row of `table` above the
+/// finalized block of the stamp, with its length. After that the budget follows each charge
+/// ([`Budget::set_row`]), so one call for each start of the process reads the table.
+///
+/// That read is slow on a cold page cache ([`each_row`]). So the import store calls this in a read
+/// transaction, before its write transaction begins. Fork choice can have a later finalized block than
+/// the stamp. A row between the two has a charge here until the next [`recount`].
+///
+/// # Errors
+///
+/// As [`each_row`].
+pub(crate) fn fill_rows(
+    txn: &impl ReadTxn,
+    budget: &Budget,
+    kind: Kind,
+    table: &'static str,
+) -> Result<(), Error> {
+    if budget.has_rows(kind) {
+        return Ok(());
+    }
+    let from = stamp::read(txn)?.map_or(0, |stamp| stamp.finalized_slot.saturating_add(1));
+    let mut rows = Vec::new();
+    each_row(txn, table, from, |slot, root, len| {
+        rows.push((slot, root, len));
+        ControlFlow::Continue(())
+    })?;
+    budget.fill_rows(kind, rows);
+    Ok(())
+}
+
+/// Sets the counter of `kind` to its charged rows above `finalized_slot`, and takes the other ones off
+/// the budget. What the counter was does not matter: a finalized row was charged when it was written,
+/// and is not now. It reads no row of `table` when the budget has the rows ([`fill_rows`]).
 ///
 /// # Errors
 ///
@@ -510,16 +548,12 @@ pub(crate) fn recount(
     table: &'static str,
     finalized_slot: u64,
 ) -> Result<(), Error> {
-    let (mut bytes, mut items) = (0u64, 0u64);
-    each_row(txn, table, finalized_slot.saturating_add(1), |_, _, len| {
-        bytes = bytes.saturating_add(len);
-        items += 1;
-        ControlFlow::Continue(())
-    })?;
+    fill_rows(txn, budget, kind, table)?;
+    let now = budget.finalize_rows(kind, finalized_slot);
     let was = stored(txn, kind)?.unwrap_or_default();
-    if (was.bytes, was.items) != (bytes, items) {
+    if was != now {
         budget.release(txn, kind, was.bytes, was.items)?;
-        budget.charge(txn, kind, bytes, items)?;
+        budget.charge(txn, kind, now.bytes, now.items)?;
     }
     Ok(())
 }
@@ -527,11 +561,42 @@ pub(crate) fn recount(
 /// Shows `visit` the slot, the block and the length of each row of `table` from the slot `from` up,
 /// until it breaks. The keys of `table` are `slot ‖ root`.
 ///
+/// MDBX reads the first page of a large value to give its length. Each row whose page is not in memory
+/// is a page fault, so do not call this for many rows in the import transaction.
+///
 /// # Errors
 ///
 /// The env's, or [`Error::Corrupt`] for a key that does not decode.
 pub(crate) fn each_row(
-    txn: &RwTxn<'_>,
+    txn: &impl ReadTxn,
+    table: &'static str,
+    from: u64,
+    mut visit: impl FnMut(u64, Root, u64) -> ControlFlow<()>,
+) -> Result<(), Error> {
+    walk(txn, table, from, |slot, root, len| {
+        #[cfg(test)]
+        scan::saw(slot);
+        visit(slot, root, len)
+    })
+}
+
+/// [`each_row`] for a caller that uses only the keys. It costs the same: libmdbx 0.5.6 has no read of a
+/// key alone, so MDBX still reads the first page of each value.
+///
+/// # Errors
+///
+/// As [`each_row`].
+pub(crate) fn each_key(
+    txn: &impl ReadTxn,
+    table: &'static str,
+    from: u64,
+    mut visit: impl FnMut(u64, Root) -> ControlFlow<()>,
+) -> Result<(), Error> {
+    walk(txn, table, from, |slot, root, _| visit(slot, root))
+}
+
+fn walk(
+    txn: &impl ReadTxn,
     table: &'static str,
     from: u64,
     mut visit: impl FnMut(u64, Root, u64) -> ControlFlow<()>,
@@ -547,6 +612,34 @@ pub(crate) fn each_row(
         next = cursor.next()?;
     }
     Ok(())
+}
+
+/// Counts the rows above a slot whose length [`each_row`] gives, for the test of an import that must
+/// ask for none.
+#[cfg(test)]
+pub(crate) mod scan {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The slot, and the rows above it so far.
+        static WATCH: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+
+    /// Starts the count of the rows above `slot` on this thread.
+    pub(crate) fn watch_above(slot: u64) {
+        WATCH.set(Some((slot, 0)));
+    }
+
+    /// The rows since [`watch_above`].
+    pub(crate) fn rows() -> u64 {
+        WATCH.get().map_or(0, |(_, rows)| rows)
+    }
+
+    pub(super) fn saw(slot: u64) {
+        if let Some((above, rows)) = WATCH.get().filter(|(above, _)| slot > *above) {
+            WATCH.set(Some((above, rows + 1)));
+        }
+    }
 }
 
 /// The budget's and the floor's metrics, read at each scrape ([`Collector`]).
@@ -742,7 +835,10 @@ mod tests {
     use crate::persist::verdict_frame::{
         chained, child, clock_at, drive_and, restart, root_at, tip_root,
     };
-    use crate::testing::Spec;
+    use crate::testing::{gloas_block_on, schedule, Spec};
+    use ssz::Encode;
+    use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
+    use store_schema::stamp::Stamp;
     use store_schema::{blocks, txn};
     use tree_hash::TreeHash;
 
@@ -796,6 +892,112 @@ mod tests {
             assert_eq!(used(core).items, 3);
             assert_eq!(used(core), blocks_above(&env, 8));
         });
+    }
+
+    /// The import that moves finality asks the store for the length of no row above the finalized slot:
+    /// the budget has the length of each one.
+    #[test]
+    fn a_finality_move_reads_no_row_above_finality() {
+        let spec = chained(&[8, 9, 16], false, Some((16, 8)));
+        drive_and(spec, |core, millis, _| {
+            let env = core.writer_env_for_test();
+            let config = clock_at(millis, 17);
+            let (next, post) = child(core, 17, 16, &config);
+            scan::watch_above(8);
+            core.import_prepared_for_test(&next, &post, 16, None)
+                .unwrap();
+            assert_eq!(
+                scan::rows(),
+                0,
+                "rows above finality that the import counted"
+            );
+            assert_eq!(used(core).items, 3);
+            assert_eq!(used(core), blocks_above(&env, 8));
+        });
+    }
+
+    /// Charges a block at `slot` on the parent `parent` to `budget`, and stores it. Returns its root and
+    /// its length.
+    fn put_block(txn: &RwTxn<'_>, budget: &Budget, slot: u64, parent: u8) -> (Root, u64) {
+        let (block, _, _) = gloas_block_on(slot, &[], [parent; 32]);
+        let ssz = block.as_ssz_bytes();
+        let root = block.message.tree_hash_root().0;
+        charge_block(txn, budget, slot, &root, ssz.len() as u64).unwrap();
+        blocks::put::<Spec>(txn, &schedule(), &ssz).unwrap();
+        (root, ssz.len() as u64)
+    }
+
+    /// A store with a block at each of the slots 8 to 11, and two at the slot 10. The stamp is on the
+    /// block at the slot 8. The counter of the blocks has a value that no build gives, as the store of
+    /// an older build can have. Returns the length of the block at the slot 11.
+    fn stored_branches() -> (tempfile::TempDir, WriterEnv, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let options = WriterOptions {
+            max_size: MIN_MAX_SIZE,
+        };
+        let env = open_writer(dir.path(), options).unwrap();
+        let budget = Budget::new(Caps::unlimited());
+        let txn = txn::begin(&env).unwrap();
+        let (anchor, _) = put_block(&txn, &budget, 8, 1);
+        for (slot, parent) in [(9, 1), (10, 1), (10, 2)] {
+            put_block(&txn, &budget, slot, parent);
+        }
+        let (_, top) = put_block(&txn, &budget, 11, 1);
+        budget.charge(&txn, Kind::Blocks, 1_000, 7).unwrap();
+        let stamp = Stamp {
+            head_seq: 1,
+            head_root: anchor,
+            head_slot: 8,
+            finalized_root: anchor,
+            finalized_slot: 8,
+        };
+        txn::commit(txn, txn::Update::New(stamp)).unwrap();
+        (dir, env, top)
+    }
+
+    /// The budget of a new process reads the rows of the store one time, in a read transaction. The
+    /// move of finality then reads none, and sets the counter right, whatever it was. A block of a
+    /// branch that finality drops leaves the counter with its slot.
+    #[test]
+    fn a_new_budget_counts_the_rows_of_the_store_at_finality() {
+        let (_dir, env, top) = stored_branches();
+        let budget = Budget::new(Caps::unlimited());
+        let seen = env.begin_ro_txn().unwrap();
+        budget.load(&seen).unwrap();
+        fill_rows(&seen, &budget, Kind::Blocks, BLOCKS).unwrap();
+        drop(seen);
+        assert_ne!(budget.used(Kind::Blocks).items, 4);
+
+        let txn = txn::begin(&env).unwrap();
+        scan::watch_above(0);
+        recount(&txn, &budget, Kind::Blocks, BLOCKS, 8).unwrap();
+        assert_eq!(budget.used(Kind::Blocks).items, 4, "both blocks of slot 10");
+        recount(&txn, &budget, Kind::Blocks, BLOCKS, 10).unwrap();
+        assert_eq!(scan::rows(), 0, "rows that the write transaction counted");
+        let want = Usage {
+            bytes: top,
+            items: 1,
+        };
+        assert_eq!(budget.used(Kind::Blocks), want);
+        assert_eq!(stored(&txn, Kind::Blocks).unwrap(), Some(want));
+    }
+
+    /// A budget with no rows gets them in the transaction that first needs them.
+    #[test]
+    fn a_count_fills_a_budget_that_has_no_rows() {
+        let (_dir, env, top) = stored_branches();
+        let budget = Budget::new(Caps::unlimited());
+        let txn = txn::begin(&env).unwrap();
+        scan::watch_above(8);
+        recount(&txn, &budget, Kind::Blocks, BLOCKS, 10).unwrap();
+        assert_eq!(scan::rows(), 4, "the rows above the stamp, one time");
+        recount(&txn, &budget, Kind::Blocks, BLOCKS, 10).unwrap();
+        assert_eq!(scan::rows(), 4);
+        let want = Usage {
+            bytes: top,
+            items: 1,
+        };
+        assert_eq!(budget.used(Kind::Blocks), want);
     }
 
     /// With no room in the budget a block is still stored and charged. Then another kind has no room.
@@ -968,6 +1170,72 @@ mod tests {
             assert_eq!(used(core), before);
             let budget = core.disk_budget_for_test();
             assert_eq!(budget.used(Kind::Columns), columns);
+        });
+    }
+
+    /// A panic in the write transaction of an import takes back what that transaction did to the budget
+    /// in memory, as an error does: the counters and the rows are what the tables have. The import here
+    /// charges a block and moves finality before it panics.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_panic_in_the_import_transaction_leaves_the_budget_as_the_tables() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        drive_and(
+            chained(&[8, 9, 16], false, Some((16, 8))),
+            |core, millis, _| {
+                let env = core.writer_env_for_test();
+                let final_before = root_at(core.fork_choice_store(), 8).0;
+                let budget = core.disk_budget_for_test();
+                let row_before = budget.row(Kind::Blocks, 8, &final_before);
+                assert!(
+                    row_before.is_some(),
+                    "the move of finality takes this row off"
+                );
+                let config = clock_at(millis, 17);
+                let (lost, post) = child(core, 17, 16, &config);
+                core.fail_before_commit(|| panic!("a panic before the commit"));
+                let import = || {
+                    core.import_prepared_for_test(&lost, &post, 16, None)
+                        .is_ok()
+                };
+                assert!(catch_unwind(AssertUnwindSafe(import)).is_err());
+
+                let budget = core.disk_budget_for_test();
+                let seen = env.begin_ro_txn().unwrap();
+                let on_disk = stored(&seen, Kind::Blocks).unwrap().unwrap_or_default();
+                assert_eq!(budget.used(Kind::Blocks), on_disk);
+                assert_eq!(budget.row(Kind::Blocks, 8, &final_before), row_before);
+                let lost = lost.message.tree_hash_root().0;
+                assert_eq!(budget.row(Kind::Blocks, 17, &lost), None);
+                // The rows of the budget are the rows of the table, and the counter is their sum.
+                assert_eq!(budget.finalize_rows(Kind::Blocks, 0), on_disk);
+                assert_eq!(on_disk, blocks_above(&env, 0));
+            },
+        );
+    }
+
+    /// The block of an import that does not commit is not in the rows of the budget: the next move of
+    /// finality does not count it.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_import_leaves_no_row_in_the_budget() {
+        drive_and(chained(&[8, 9, 16], false, None), |core, millis, _| {
+            let env = core.writer_env_for_test();
+            core.fail_before_commit(|| true);
+            let config = clock_at(millis, 17);
+            let (lost, post) = child(core, 17, 16, &config);
+            core.import_prepared_for_test(&lost, &post, 16, None)
+                .unwrap_err();
+            core.fail_before_commit(|| false);
+            let root = root_at(core.fork_choice_store(), 8);
+            let finalized = consensus_types::gloas::Checkpoint { epoch: 1, root };
+            core.finalize_for_test(finalized).unwrap();
+            let config = clock_at(millis, 18);
+            let (next, post) = child(core, 18, 16, &config);
+            core.import_prepared_for_test(&next, &post, 16, None)
+                .unwrap();
+            assert_eq!(used(core).items, 3, "the blocks at 9, 16 and 18");
+            assert_eq!(used(core), blocks_above(&env, 8));
         });
     }
 }
