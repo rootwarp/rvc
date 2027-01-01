@@ -4,21 +4,28 @@ Each `v*` tag has one signed manifest. It gives the commit, the toolchain, the d
 
 | File | Contents |
 |---|---|
-| `release/allowed_signers` | The public release key. It does not exist until the maintainer publishes a key. |
+| `release/allowed_signers` | The public release key. A tag on a commit without this file cannot pass. |
 | `release/manifests/<tag>.txt` | The manifest that the tag run of `release.yml` wrote. |
 | `release/manifests/<tag>.txt.sig` | The signature of that file. |
 
-The signature is an SSH signature (`ssh-keygen -Y`). The GitHub runner and macOS have OpenSSH, so there is no other tool to download and pin. It also accepts a key on a FIDO hardware token.
+The signature is an SSH signature (`ssh-keygen -Y`). The GitHub runner and macOS have OpenSSH, so there is no other tool to download and pin. It also accepts a key on a FIDO hardware token. The current release key is on a hardware token.
 
 One person holds the private key. Do not put it in this repository, in a GitHub secret, or on a runner.
 
 ## Make and publish the key (one time)
 
-1. Make the key on your own computer, and give it a passphrase. For a hardware token, use `-t ed25519-sk`.
+1. Make the key on a hardware token, for example a YubiKey. The `ssh-keygen` of macOS cannot use a token: it stops with `No FIDO SecurityKeyProvider specified`. Install OpenSSH from Homebrew for this step and for each signature. `brew unlink` keeps the `ssh` of macOS as the default.
 
    ```bash
-   ssh-keygen -t ed25519 -C '' -f ~/.ssh/rvc-release
+   brew install openssh && brew unlink openssh
+   /opt/homebrew/opt/openssh/bin/ssh-keygen -t ed25519-sk \
+     -O resident -O verify-required -O application=ssh:rvc-release \
+     -C '' -f ~/.ssh/rvc-release
    ```
+
+   The private key stays on the token. `~/.ssh/rvc-release` is only a handle, and it is of no use without the token. With `verify-required`, each signature needs the PIN and a touch. With `resident`, `ssh-keygen -K` of the same OpenSSH writes the handle again on a different computer. There is no copy of the key: when you lose the token, replace the key.
+
+   Without a token, use `ssh-keygen -t ed25519 -C '' -f ~/.ssh/rvc-release`, and give the key a passphrase.
 
 2. Write the public key to the repository. The file has only the key type and the key, with no name and no address.
 
@@ -59,8 +66,11 @@ One person holds the private key. Do not put it in this repository, in a GitHub 
 5. Sign the manifest. This writes `release/manifests/$tag.txt.sig`. Publish that file as `ssh-keygen` wrote it. The check refuses a signature file with other bytes before or after the signature block, and a file that does not end with a newline.
 
    ```bash
-   ssh-keygen -Y sign -f ~/.ssh/rvc-release -n rvc-release-manifest "release/manifests/$tag.txt"
+   /opt/homebrew/opt/openssh/bin/ssh-keygen -Y sign -f ~/.ssh/rvc-release \
+     -n rvc-release-manifest "release/manifests/$tag.txt"
    ```
+
+   This is the OpenSSH from Homebrew, which a key on a token needs on macOS. For a key in a file, the `ssh-keygen` of the system is sufficient.
 
 6. Merge the two files into `develop`.
 7. In the tag run, select **Re-run failed jobs**. The job `Signed release manifest` must pass. GitHub permits this for 30 days after the run. Do the re-run in that time. After that, start the workflow again on the tag. That run builds the binaries again. Its manifest has the same bytes, and the signature stays valid, only while the Alpine packages without a pin are the same ("Get the binaries" gives the cause). When a package changed, the job fails, and that does not show that the release is wrong.
