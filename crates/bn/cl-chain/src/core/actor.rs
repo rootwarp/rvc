@@ -5118,6 +5118,12 @@ impl<E: Preset> ChainCore<E> {
         &self.gossip_metrics
     }
 
+    /// The import store of the core.
+    #[cfg(test)]
+    pub(crate) fn imports_for_test(&mut self) -> &mut ImportStore {
+        self.imports.as_mut().expect("an import store")
+    }
+
     /// The account of [`Self::with_disk_budget`].
     #[cfg(test)]
     pub(crate) fn disk_budget_for_test(&self) -> &DiskAccount {

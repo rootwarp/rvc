@@ -631,8 +631,10 @@ impl Store {
             current_epoch: 2,
             window: &window,
         };
+        // No row is known from memory, so each one comes from the tables.
+        let known = chain_envelopes::Known::default();
         let pruned =
-            chain_envelopes::prune::<Minimal>(&txn, &self.schedule, &budget, &retain, true);
+            chain_envelopes::prune::<Minimal>(&txn, &self.schedule, &budget, &retain, true, &known);
         let settled = pruned.map(|()| get_in(&txn, META, ENVELOPES_SETTLED_KEY));
         let _ = states::rows(&txn);
         let _ = fc_snapshot::prune(&txn, &budget, 1);

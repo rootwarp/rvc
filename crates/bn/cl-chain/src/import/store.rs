@@ -144,6 +144,8 @@ struct Disk {
     #[cfg(feature = "test-hooks")]
     before_commit: Option<BeforeCommit>,
     metrics: envelopes::EnvelopeMetrics,
+    /// The rows that this store wrote, for the prune of the envelopes.
+    known: envelopes::Known,
 }
 
 impl Disk {
@@ -160,10 +162,15 @@ impl Disk {
         Ok(())
     }
 
-    /// The guard of the changes that the next write transaction makes to `budget` in memory. Make it
-    /// before the transaction begins, so that the transaction ends first.
+    /// The guard of the changes that the next write transaction makes in memory, to `budget` and to
+    /// the rows that this store knows. Make it before the transaction begins, so that the transaction
+    /// ends first.
     fn charges<'a>(&'a self, budget: Option<&'a Budget>) -> Charges<'a> {
-        Charges { disk: self, budget }
+        Charges {
+            disk: self,
+            budget,
+            open: true,
+        }
     }
 
     /// Sets the counters of `budget` to what is on disk, after a transaction that did not commit:
@@ -206,22 +213,27 @@ impl Disk {
     }
 }
 
-/// What one write transaction changes in the budget in memory: the counters and the rows.
+/// What one write transaction changes in memory: the counters and the rows of the budget, and the
+/// rows that the store knows ([`envelopes::Known`]).
 ///
-/// A drop takes the changes back ([`Disk::reload`]), unless [`Self::keep`] came first, after the
-/// commit. So an error, a return without a commit and a panic all leave the budget as the tables
-/// are.
+/// A drop takes the changes back ([`Disk::reload`], [`envelopes::Known::undo`]), unless
+/// [`Self::keep`] came first, after the commit. So an error, a return without a commit and a panic all
+/// leave the memory as the tables are.
 struct Charges<'a> {
     disk: &'a Disk,
-    /// `None` after the commit, and for a write with no budget.
+    /// `None` for a write with no budget.
     budget: Option<&'a Budget>,
+    /// `false` after the commit.
+    open: bool,
 }
 
 impl Charges<'_> {
-    /// The budget keeps its changes. Call it when the commit of the transaction has succeeded, and
+    /// The memory keeps its changes. Call it when the commit of the transaction has succeeded, and
     /// only then.
     fn keep(mut self) {
-        if let Some(budget) = self.budget.take() {
+        self.open = false;
+        self.disk.known.keep();
+        if let Some(budget) = self.budget {
             budget.keep_rows();
         }
     }
@@ -229,6 +241,10 @@ impl Charges<'_> {
 
 impl Drop for Charges<'_> {
     fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.disk.known.undo();
         if let Some(budget) = self.budget {
             self.disk.reload(budget);
         }
@@ -258,6 +274,7 @@ impl ImportStore {
         schedule: ForkSchedule,
     ) -> Result<Self, StoreError> {
         stamp::read(&env.begin_ro_txn()?)?.ok_or(StoreError::NoStamp)?;
+        let known = envelopes::Known::above(&env.begin_ro_txn()?)?;
         let parts = states::drop_orphans(&env)?;
         if parts > 0 {
             tracing::info!(
@@ -279,6 +296,7 @@ impl ImportStore {
                 #[cfg(feature = "test-hooks")]
                 before_commit: None,
                 metrics: envelopes::EnvelopeMetrics::default(),
+                known,
             }),
         })
     }
@@ -547,6 +565,7 @@ impl ImportStore {
                     imported: block_root,
                 });
             }
+            disk.known.block::<E>(&disk.schedule, slot, &root, &ssz);
             deposit_verdicts::put(&txn, deposits)?;
             let mut prune_at = None;
             if let Some(snap) = snap.as_mut() {
@@ -580,7 +599,8 @@ impl ImportStore {
                     if finality_moved {
                         recount(&txn, budget, Kind::Blocks, BLOCKS, retain.finalized_slot)?;
                     }
-                    envelopes::prune::<E>(&txn, schedule, budget, retain, finality_moved)?;
+                    let known = &disk.known;
+                    envelopes::prune::<E>(&txn, schedule, budget, retain, finality_moved, known)?;
                 }
             }
             if let Some(snap) = &snap {
@@ -648,7 +668,8 @@ impl ImportStore {
         let wrote = (|| {
             let charges = disk.charges(budget);
             let txn = txn::begin(&disk.env)?;
-            if envelopes::write(&txn, ssz, branch, budget)? == envelopes::Outcome::Ignored {
+            let wrote = envelopes::write(&txn, ssz, branch, budget, &disk.known)?;
+            if wrote == envelopes::Outcome::Ignored {
                 return Ok(());
             }
             #[cfg(feature = "test-hooks")]
@@ -685,6 +706,7 @@ impl ImportStore {
         let Some(disk) = &self.disk else {
             return Ok(());
         };
+        let charges = disk.charges(None);
         let txn = txn::begin(&disk.env)?;
         let wrote_blocks = backfill::extend(&txn, blocks, window_start)?;
         let mut wrote_envelopes = false;
@@ -695,7 +717,8 @@ impl ImportStore {
                 )));
             };
             if store_schema::blocks::stored(&txn, &root)?.is_some() {
-                store_schema::envelopes::put(&txn, ssz)?;
+                let (slot, root) = store_schema::envelopes::put(&txn, ssz)?;
+                disk.known.set(slot, &root, true);
                 wrote_envelopes = true;
             }
         }
@@ -707,6 +730,7 @@ impl ImportStore {
             return Err(StoreError::Stopped);
         }
         txn::commit(txn, Update::Carry)?;
+        charges.keep();
         Ok(())
     }
 
@@ -726,7 +750,7 @@ impl ImportStore {
         }
         let charges = disk.charges(budget);
         let txn = txn::begin(&disk.env)?;
-        if envelopes::drop_unverified(&txn, finalized, budget, verified)? > 0 {
+        if envelopes::drop_unverified(&txn, finalized, budget, &disk.known, verified)? > 0 {
             txn::commit(txn, Update::Carry)?;
             charges.keep();
         }

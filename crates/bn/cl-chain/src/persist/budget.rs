@@ -571,13 +571,9 @@ pub(crate) fn each_row(
     txn: &impl ReadTxn,
     table: &'static str,
     from: u64,
-    mut visit: impl FnMut(u64, Root, u64) -> ControlFlow<()>,
+    visit: impl FnMut(u64, Root, u64) -> ControlFlow<()>,
 ) -> Result<(), Error> {
-    walk(txn, table, from, |slot, root, len| {
-        #[cfg(test)]
-        scan::saw(slot);
-        visit(slot, root, len)
-    })
+    walk(txn, table, from, visit)
 }
 
 /// [`each_row`] for a caller that uses only the keys. It costs the same: libmdbx 0.5.6 has no read of a
@@ -606,6 +602,8 @@ fn walk(
     let mut next = cursor.set_range::<Vec<u8>, ObjectLength>(&from.to_be_bytes())?;
     while let Some((key, len)) = next {
         let (slot, root) = decode_slot_root_key(&key).ok_or(Error::Corrupt { table })?;
+        #[cfg(test)]
+        scan::saw(slot);
         if visit(slot, root, *len as u64).is_break() {
             break;
         }
@@ -614,8 +612,8 @@ fn walk(
     Ok(())
 }
 
-/// Counts the rows above a slot whose length [`each_row`] gives, for the test of an import that must
-/// ask for none.
+/// Counts the rows above a slot that [`each_row`] and [`each_key`] read, and the blocks whose bid the
+/// prune of the envelopes reads, for the test of an import that must read none.
 #[cfg(test)]
 pub(crate) mod scan {
     use std::cell::Cell;
@@ -635,7 +633,7 @@ pub(crate) mod scan {
         WATCH.get().map_or(0, |(_, rows)| rows)
     }
 
-    pub(super) fn saw(slot: u64) {
+    pub(crate) fn saw(slot: u64) {
         if let Some((above, rows)) = WATCH.get().filter(|(above, _)| slot > *above) {
             WATCH.set(Some((above, rows + 1)));
         }
@@ -901,6 +899,13 @@ mod tests {
         let spec = chained(&[8, 9, 16], false, Some((16, 8)));
         drive_and(spec, |core, millis, _| {
             let env = core.writer_env_for_test();
+            // No envelope expires: the prune reads a row to delete it.
+            core.set_envelope_window_for_test(EnvelopeWindow {
+                gloas_fork_epoch: 0,
+                min_epochs: u64::MAX,
+                slots_per_epoch: 8,
+                anchor_slot: 0,
+            });
             let config = clock_at(millis, 17);
             let (next, post) = child(core, 17, 16, &config);
             scan::watch_above(8);

@@ -254,6 +254,12 @@ reads no row to count them. One read of the two tables for each start fills it, 
 read of that many rows in the import transaction was a page fault for each row that had left the page cache
 (#2148). `cargo bench --locked -p cl-chain --bench cold-rows` measures that read.
 
+The prune of the envelopes reads no row that stays, for the same reason. The import store has the hashes of
+the bid of each block that it wrote, and the key of each envelope row, in memory
+(`persist::envelopes::Known`). The finalized slot index gives the roots of the chain. The tables give only
+the rows of before the start of the process, until finality passes them. The look for the envelopes that
+are older than the serve window is not made again while the window keeps the first row that it kept.
+
 ## Map size of the store
 
 `store_map_gib` in `[chain]`, default 6,144 (6 TiB). It is the size that the MDBX

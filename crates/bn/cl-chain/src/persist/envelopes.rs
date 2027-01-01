@@ -19,9 +19,16 @@
 //! EMPTY node. It goes up from where the last one stopped ([`ENVELOPES_SETTLED_KEY`]). Finality of a
 //! block does not settle its own payload, so the row of the finalized block waits for the next
 //! finality. A finalized row stays while [`keep_envelope`] says so.
+//!
+//! **No read of a row that stays** ([`Known`]). MDBX reads the first page of a large value to give its
+//! key, and that page is mostly not in memory for a row that is some epochs old. So the prune takes the
+//! hashes of the bids and the keys of the envelopes from memory, for each row that this process wrote.
+//! It reads the page of a row only to delete it.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use consensus_types::forked::fork_at_slot;
 use consensus_types::{EthSpec, ForkName, ForkSchedule};
@@ -30,9 +37,9 @@ use network_config::ChainConfig;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::registry::Registry;
-use store_schema::keys::{slot_root_key, Root, ENVELOPES_SETTLED_KEY};
+use store_schema::keys::{decode_slot_root_key, slot_root_key, Root, ENVELOPES_SETTLED_KEY};
 use store_schema::tables::{BLOCKS, ENVELOPES, META};
-use store_schema::txn::RwTxn;
+use store_schema::txn::{ReadTxn, RwTxn};
 use store_schema::{blocks, envelopes, finalized, stamp, Error};
 
 use crate::persist::budget::{
@@ -108,6 +115,166 @@ pub struct Retain<'a> {
     pub window: &'a EnvelopeWindow,
 }
 
+/// What the writer knows of the rows that it wrote, with no read of a table: the hashes of the bid of
+/// each block, and the key of each envelope row, from the slot [`Known::above`] up.
+///
+/// [`prune`] and [`drop_unverified`] take them from here. The tables still give the rows below that
+/// slot, which are the ones of before the start of the process, until finality passes them.
+///
+/// A transaction that does not commit takes its changes of the envelope keys back (`undo`).
+/// The hashes of a bid follow from the root of its block, so the ones of a block that did not commit
+/// are not wrong.
+#[derive(Debug, Default)]
+pub struct Known(Mutex<Rows>);
+
+#[derive(Debug, Default)]
+struct Rows {
+    /// The slot from which each row of `blocks` and of `envelopes` is here. `None`: no row is.
+    from: Option<u64>,
+    /// The `block_hash` and the `parent_block_hash` of the bid of each Gloas block.
+    bids: BTreeMap<(u64, Root), (Root, Root)>,
+    /// The key of each envelope row.
+    envelopes: BTreeSet<(u64, Root)>,
+    /// Each change of `envelopes` since the last [`Known::keep`], oldest first: the key, and whether
+    /// it was there.
+    undo: Vec<((u64, Root), bool)>,
+    /// The slot that [`settle`] came to in this transaction. [`Known::keep`] drops the rows below it.
+    settled: Option<u64>,
+    /// The last look for expired rows that found each one ([`expired`]).
+    looked: Option<Looked>,
+}
+
+/// What a look for expired rows saw. While the window keeps the slot of `first_kept`, it keeps each
+/// later row too. So the next look finds no row, unless a new row came below `first_kept`.
+#[derive(Debug)]
+struct Looked {
+    window: EnvelopeWindow,
+    /// The first row, not of the anchor, that the window kept. `None`: the table had no such row.
+    first_kept: Option<(u64, Root)>,
+    /// Whether the transaction of the look committed, and with it the delete of the rows that the look
+    /// found.
+    committed: bool,
+}
+
+impl Known {
+    /// Knows each row that is stored after this call. `txn` sees each row that is stored now: a read
+    /// transaction before the first write of the process. It reads the key of the last block.
+    ///
+    /// # Errors
+    ///
+    /// The env's, or [`Error::Corrupt`] for a key that does not decode.
+    pub fn above(txn: &impl ReadTxn) -> Result<Self, Error> {
+        let table = txn.open_table(Some(BLOCKS))?;
+        let from = match txn.cursor(&table)?.last::<Vec<u8>, ()>()? {
+            Some((key, ())) => {
+                let last = decode_slot_root_key(&key).ok_or(Error::Corrupt { table: BLOCKS })?;
+                last.0.saturating_add(1)
+            }
+            None => 0,
+        };
+        let rows = Rows {
+            from: Some(from),
+            ..Rows::default()
+        };
+        Ok(Self(Mutex::new(rows)))
+    }
+
+    fn rows(&self) -> MutexGuard<'_, Rows> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The slot from which the rows are here. `u64::MAX` if none is.
+    fn from(&self) -> u64 {
+        self.rows().from.unwrap_or(u64::MAX)
+    }
+
+    /// Notes the block `root` at `slot`, whose SSZ is `ssz`, in the transaction that stores it.
+    pub(crate) fn block<E: EthSpec>(
+        &self,
+        schedule: &ForkSchedule,
+        slot: u64,
+        root: &Root,
+        ssz: &[u8],
+    ) {
+        let gloas = fork_at_slot::<E>(schedule, slot).is_ok_and(|fork| fork == ForkName::Gloas);
+        if let Some(hashes) = gloas.then(|| blocks::bid_hashes(ssz)).flatten() {
+            self.rows().bids.insert((slot, *root), hashes);
+        }
+    }
+
+    /// The hashes of the bid of the block `root` at `slot`, if the block is here.
+    fn bid(&self, slot: u64, root: &Root) -> Option<(Root, Root)> {
+        self.rows().bids.get(&(slot, *root)).copied()
+    }
+
+    /// Notes that the transaction stored (`there`) or deleted the envelope row of the block `root` at
+    /// `slot`.
+    pub(crate) fn set(&self, slot: u64, root: &Root, there: bool) {
+        let key = (slot, *root);
+        let mut rows = self.rows();
+        // The window can be above a new row that is below the first row that it kept.
+        let below = |looked: &Looked| looked.first_kept.is_none_or(|first| key < first);
+        if there && rows.looked.as_ref().is_some_and(below) {
+            rows.looked = None;
+        }
+        if rows.from.is_none_or(|from| slot < from) {
+            return;
+        }
+        let was = if there {
+            !rows.envelopes.insert(key)
+        } else {
+            rows.envelopes.remove(&key)
+        };
+        if was != there {
+            rows.undo.push((key, was));
+        }
+    }
+
+    /// The keys of the envelope rows from the slot `start` to the one before `end`. `start` is at or
+    /// above [`Self::from`].
+    fn envelopes(&self, start: u64, end: u64) -> Vec<(u64, Root)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let range = (start, [0; 32])..(end, [0; 32]);
+        self.rows().envelopes.range(range).copied().collect()
+    }
+
+    /// Keeps each change so far. Call it when the write transaction of the changes has committed, and
+    /// only then.
+    pub(crate) fn keep(&self) {
+        let mut rows = self.rows();
+        rows.undo.clear();
+        if let Some(looked) = &mut rows.looked {
+            looked.committed = true;
+        }
+        if let Some(to) = rows.settled.take() {
+            // The next [`settle`] starts at `to`, and the table has the rows below it.
+            rows.bids = rows.bids.split_off(&(to, [0; 32]));
+            rows.envelopes = rows.envelopes.split_off(&(to, [0; 32]));
+            rows.from = rows.from.map(|from| from.max(to));
+        }
+    }
+
+    /// Takes back each change since [`Self::keep`]. Call it for a write transaction that did not
+    /// commit.
+    pub(crate) fn undo(&self) {
+        let mut rows = self.rows();
+        while let Some((key, was)) = rows.undo.pop() {
+            if was {
+                rows.envelopes.insert(key);
+            } else {
+                rows.envelopes.remove(&key);
+            }
+        }
+        rows.settled = None;
+        // The rows that the look of this transaction found are still there.
+        if rows.looked.as_ref().is_some_and(|looked| !looked.committed) {
+            rows.looked = None;
+        }
+    }
+}
+
 /// The serve window of `config` for a chain whose anchor is at `anchor_slot`. A config without the
 /// values of the window gets one that keeps each row: nothing then says that a row is too old. Node
 /// mode does not start on such a config.
@@ -125,7 +292,8 @@ pub fn window(config: &ChainConfig, slots_per_epoch: u64, anchor_slot: u64) -> E
 }
 
 /// Stores the envelope `ssz` in `txn` on `branch`, and charges it to `budget`, if there is one. A row
-/// that it replaces gives its charge back, so the budget decides on the growth only.
+/// that it replaces gives its charge back, so the budget decides on the growth only. `known` gets the
+/// key of the row.
 ///
 /// # Errors
 ///
@@ -135,6 +303,7 @@ pub fn write(
     ssz: &[u8],
     branch: Branch,
     budget: Option<&Budget>,
+    known: &Known,
 ) -> Result<Outcome, Error> {
     let (slot, root) =
         envelopes::slot_and_root(ssz).ok_or(Error::Envelope("not the SSZ of an envelope"))?;
@@ -165,6 +334,7 @@ pub fn write(
         }
     }
     envelopes::put(txn, ssz)?;
+    known.set(slot, &root, true);
     if let Some(budget) = budget {
         // A finalized row has no charge ([`replace_charge`]).
         let charge = (branch != Branch::Finalized).then_some(new);
@@ -197,7 +367,8 @@ fn replace_charge(
 
 /// Deletes rows that the node does not keep (see the module docs): a limited number in each call, so
 /// call it in each import. `finality_moved` says that the finalized slot of `retain` is a new one:
-/// then the counter of the budget is set to the rows above it.
+/// then the counter of the budget is set to the rows above it. It reads the first page of a row of
+/// `blocks` or of `envelopes` only if `known` does not have the row, or to delete it.
 ///
 /// # Errors
 ///
@@ -208,6 +379,7 @@ pub fn prune<E: EthSpec>(
     budget: &Budget,
     retain: &Retain<'_>,
     finality_moved: bool,
+    known: &Known,
 ) -> Result<(), Error> {
     if finality_moved {
         recount(
@@ -218,14 +390,14 @@ pub fn prune<E: EthSpec>(
             retain.finalized_slot,
         )?;
     }
-    settle::<E>(txn, schedule, budget)?;
-    delete(txn, Some(budget), &expired(txn, retain)?)
+    settle::<E>(txn, schedule, budget, known)?;
+    delete(txn, Some(budget), known, &expired(txn, retain, known)?)
 }
 
 /// Deletes the rows above the slot `finalized` whose payload is not `verified` any more, and releases
 /// their charge: the EL found the payload INVALID after its import. By-root answers serve each row
-/// above finality. Returns how many rows went. The table gives the rows, not the budget, so MDBX reads
-/// the first page of each row above finality.
+/// above finality. Returns how many rows went. `known` gives the keys of the rows that it has, and the
+/// table gives the other ones.
 ///
 /// # Errors
 ///
@@ -234,17 +406,55 @@ pub fn drop_unverified(
     txn: &RwTxn<'_>,
     finalized: u64,
     budget: Option<&Budget>,
+    known: &Known,
     verified: impl Fn(&Root) -> bool,
 ) -> Result<u64, Error> {
     let mut rows = Vec::new();
-    each_key(txn, ENVELOPES, finalized.saturating_add(1), |slot, root| {
+    let above = finalized.saturating_add(1);
+    each_envelope(txn, known, above, u64::MAX, |slot, root| {
         if !verified(&root) {
             rows.push((slot, root));
         }
-        ControlFlow::Continue(())
     })?;
-    delete(txn, budget, &rows)?;
+    delete(txn, budget, known, &rows)?;
     Ok(rows.len() as u64)
+}
+
+/// Shows `visit` the key of each envelope row from the slot `start` to the one before `end`. `known`
+/// gives the rows from [`Known::from`] up. The table gives the ones below it, and MDBX reads the first
+/// page of each of them, and of the one after them.
+fn each_envelope(
+    txn: &impl ReadTxn,
+    known: &Known,
+    start: u64,
+    end: u64,
+    mut visit: impl FnMut(u64, Root),
+) -> Result<(), Error> {
+    let split = known.from().min(end);
+    if start < split {
+        each_key(txn, ENVELOPES, start, |slot, root| {
+            if slot >= split {
+                return ControlFlow::Break(());
+            }
+            visit(slot, root);
+            ControlFlow::Continue(())
+        })?;
+    }
+    for (slot, root) in known.envelopes(start.max(split), end) {
+        visit(slot, root);
+    }
+    Ok(())
+}
+
+/// The `block_hash` and the `parent_block_hash` of the bid of the stored Gloas block `root` at `slot`,
+/// from the table: MDBX reads the pages of the block that have them.
+fn stored_bid(txn: &RwTxn<'_>, slot: u64, root: &Root) -> Result<(Root, Root), Error> {
+    #[cfg(test)]
+    crate::persist::budget::scan::saw(slot);
+    let corrupt = Error::Corrupt { table: BLOCKS };
+    let table = txn.open_table(Some(BLOCKS))?;
+    let ssz = txn.get::<Cow<'_, [u8]>>(&table, &slot_root_key(slot, root))?;
+    ssz.as_deref().and_then(blocks::bid_hashes).ok_or(corrupt)
 }
 
 /// The slot that [`settle`] goes on from.
@@ -261,10 +471,14 @@ fn settled(txn: &RwTxn<'_>) -> Result<Option<u64>, Error> {
 ///
 /// The stamp moves that index, after the record of the import that moved finality. So no row is
 /// settled on a finality that a restart does not have.
+///
+/// The index gives the roots of the chain. The hashes of a bid come from `known`, and from the stored
+/// block only if `known` does not have it.
 fn settle<E: EthSpec>(
     txn: &RwTxn<'_>,
     schedule: &ForkSchedule,
     budget: &Budget,
+    known: &Known,
 ) -> Result<(), Error> {
     let (Some(stamp), Some(floor)) = (stamp::read(txn)?, finalized::indexed_from(txn)?) else {
         return Ok(());
@@ -281,12 +495,14 @@ fn settle<E: EthSpec>(
     let mut before: Option<(Root, Option<Root>)> = None;
     let (mut to, mut read) = (from, 0);
     let end = stamp.finalized_slot.saturating_add(1);
-    finalized::range(txn, from, end, |slot, root, ssz| {
+    finalized::roots(txn, from, end, |slot, root| {
         // An older block has no envelope.
         let hashes = if fork_at_slot::<E>(schedule, slot).map_err(Error::Block)? == ForkName::Gloas
         {
-            let hashes = blocks::bid_hashes(ssz).ok_or(Error::Corrupt { table: BLOCKS })?;
-            Some(hashes)
+            Some(match known.bid(slot, &root) {
+                Some(hashes) => hashes,
+                None => stored_bid(txn, slot, &root)?,
+            })
         } else {
             None
         };
@@ -305,16 +521,12 @@ fn settle<E: EthSpec>(
         })
     })?;
     let mut unused = Vec::new();
-    each_key(txn, ENVELOPES, from, |slot, root| {
-        if slot >= to {
-            return ControlFlow::Break(());
-        }
+    each_envelope(txn, known, from, to, |slot, root| {
         if !full.contains(&root) {
             unused.push((slot, root));
         }
-        ControlFlow::Continue(())
     })?;
-    delete(txn, Some(budget), &unused)?;
+    delete(txn, Some(budget), known, &unused)?;
     let meta = txn.open_table(Some(META))?;
     txn.put(
         &meta,
@@ -322,22 +534,38 @@ fn settle<E: EthSpec>(
         to.to_be_bytes(),
         WriteFlags::UPSERT,
     )?;
+    known.rows().settled = Some(to);
     Ok(())
 }
 
 /// The oldest rows that are out of the serve window, at most [`MAX_EXPIRED_PER_PRUNE`].
-fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>) -> Result<Vec<(u64, Root)>, Error> {
-    let mut rows = Vec::new();
-    each_key(txn, ENVELOPES, 0, |slot, root| {
-        if !keep_envelope(
+///
+/// The table gives them: they are older than the rows of `known`. MDBX reads the first page of each
+/// row up to the first one that the window keeps. So a look that found each expired row is not made
+/// again while the window keeps that first one, and no row came below it ([`Looked`]).
+fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>, known: &Known) -> Result<Vec<(u64, Root)>, Error> {
+    let keeps = |slot| {
+        keep_envelope(
             slot,
             retain.finalized_slot,
             retain.current_epoch,
             retain.window,
-        ) {
+        )
+    };
+    let nothing = |looked: &Looked| {
+        looked.window == *retain.window && looked.first_kept.is_none_or(|(slot, _)| keeps(slot))
+    };
+    if known.rows().looked.as_ref().is_some_and(nothing) {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    let mut first_kept = None;
+    each_key(txn, ENVELOPES, 0, |slot, root| {
+        if !keeps(slot) {
             rows.push((slot, root));
         } else if slot != retain.window.anchor_slot {
             // Each later one is in the window too.
+            first_kept = Some((slot, root));
             return ControlFlow::Break(());
         }
         if rows.len() == MAX_EXPIRED_PER_PRUNE {
@@ -345,11 +573,24 @@ fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>) -> Result<Vec<(u64, Root)>, Err
         }
         ControlFlow::Continue(())
     })?;
+    if rows.len() < MAX_EXPIRED_PER_PRUNE {
+        known.rows().looked = Some(Looked {
+            window: *retain.window,
+            first_kept,
+            committed: false,
+        });
+    }
     Ok(rows)
 }
 
-/// Deletes `rows`, and gives back the charge of each one that `budget` counts.
-fn delete(txn: &RwTxn<'_>, budget: Option<&Budget>, rows: &[(u64, Root)]) -> Result<(), Error> {
+/// Deletes `rows`, and gives back the charge of each one that `budget` counts. MDBX reads the first
+/// page of a large value to delete it.
+fn delete(
+    txn: &RwTxn<'_>,
+    budget: Option<&Budget>,
+    known: &Known,
+    rows: &[(u64, Root)],
+) -> Result<(), Error> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -360,6 +601,7 @@ fn delete(txn: &RwTxn<'_>, budget: Option<&Budget>, rows: &[(u64, Root)]) -> Res
     let table = txn.open_table(Some(ENVELOPES))?;
     for (slot, root) in rows {
         txn.del(&table, slot_root_key(*slot, root), None)?;
+        known.set(*slot, root, false);
         let charged = budget.and_then(|budget| Some((budget, budget.row(kind, *slot, root)?)));
         if let Some((budget, bytes)) = charged {
             budget.release(txn, kind, bytes, 1)?;
@@ -423,7 +665,7 @@ mod tests {
 
     use super::*;
     use crate::core::{ChainCore, Outcome as CoreOutcome};
-    use crate::persist::budget::{stored, Caps, Usage, KINDS};
+    use crate::persist::budget::{scan, stored, Caps, Usage, KINDS};
     use crate::persist::verdict_frame::{
         chained, child, clock_at, drive_and, produce, restart, root_at, tip_root, Drive, Driven,
     };
@@ -444,6 +686,38 @@ mod tests {
         slots_per_epoch: 8,
         anchor_slot: 8,
     };
+
+    /// [`super::write`] of a store that knows no row: the tables give each key, as after a start.
+    fn write(
+        txn: &RwTxn<'_>,
+        ssz: &[u8],
+        branch: Branch,
+        budget: Option<&Budget>,
+    ) -> Result<Outcome, Error> {
+        super::write(txn, ssz, branch, budget, &Known::default())
+    }
+
+    /// [`super::prune`] of a store that knows no row.
+    fn prune<E: EthSpec>(
+        txn: &RwTxn<'_>,
+        schedule: &ForkSchedule,
+        budget: &Budget,
+        retain: &Retain<'_>,
+        finality_moved: bool,
+    ) -> Result<(), Error> {
+        let known = Known::default();
+        super::prune::<E>(txn, schedule, budget, retain, finality_moved, &known)
+    }
+
+    /// [`super::drop_unverified`] of a store that knows no row.
+    fn drop_unverified(
+        txn: &RwTxn<'_>,
+        finalized: u64,
+        budget: Option<&Budget>,
+        verified: impl Fn(&Root) -> bool,
+    ) -> Result<u64, Error> {
+        super::drop_unverified(txn, finalized, budget, &Known::default(), verified)
+    }
 
     fn env() -> (tempfile::TempDir, WriterEnv) {
         let dir = tempfile::tempdir().unwrap();
@@ -787,6 +1061,344 @@ mod tests {
         };
         assert_eq!(budget.used(Kind::Envelopes), left);
         assert_eq!(stored(&txn, Kind::Envelopes).unwrap(), Some(left));
+    }
+
+    /// Stores a block as [`block`] does, and its envelope on `branch`. `known` gets both, as the import
+    /// store gives it each row that it writes. Without `known` the tables alone have them.
+    fn stored_with(
+        txn: &RwTxn<'_>,
+        (budget, known): (&Budget, Option<&Known>),
+        (slot, salt): (u64, u8),
+        parent: Root,
+        builds_on: Hash32,
+        branch: Branch,
+    ) -> Root {
+        let (root, ssz) = block(txn, slot, salt, parent, builds_on);
+        let none = Known::default();
+        if let Some(known) = known {
+            let stored = blocks::stored(txn, &root).unwrap().unwrap();
+            known.block::<Spec>(&schedule(), slot, &root, &stored.ssz);
+        }
+        let known = known.unwrap_or(&none);
+        let wrote = super::write(txn, &ssz, branch, Some(budget), known).unwrap();
+        assert_eq!(wrote, Outcome::Stored);
+        root
+    }
+
+    /// The shape of a chain for [`settle_chain`]. A side block is on the first block of the chain.
+    struct Shape<'a> {
+        /// The slot of each block of the chain.
+        slots: &'a [u64],
+        /// The blocks that build on the EMPTY node of their parent.
+        empty: &'a [u64],
+        sides: &'a [u64],
+        /// The slots that finality comes to, one after the other.
+        stamps: &'a [u64],
+        /// How many prunes run for each of them.
+        prunes: usize,
+    }
+
+    /// What the prunes of a [`Shape`] leave: the rows, where the settle came to after each prune, the
+    /// charge of the envelopes, and how many rows above the first slot the prunes read.
+    type Settled = ((Vec<(u64, Root)>, Vec<Option<u64>>, Usage), u64);
+
+    /// Stores the chain of `shape` and prunes it. With `knows` the store knows each row, as the import
+    /// store does for the rows that it wrote. Without it the tables give them.
+    fn settle_chain(knows: bool, shape: &Shape<'_>) -> Settled {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let budget = unlimited();
+        let known = if knows {
+            Known::above(&txn).unwrap()
+        } else {
+            Known::default()
+        };
+        let to = (&budget, knows.then_some(&known));
+        let mut chain: Vec<(u64, Root)> = Vec::new();
+        // The payload that the last block builds on.
+        let mut under = Hash32::ZERO;
+        for &slot in shape.slots {
+            let (parent, builds_on) = match chain.last() {
+                None => ([7; 32], Hash32::ZERO),
+                Some(&(_, root)) if shape.empty.contains(&slot) => (root, under),
+                Some(&(at, root)) => (root, hash(at, 1)),
+            };
+            let root = stored_with(&txn, to, (slot, 1), parent, builds_on, Branch::Canonical);
+            chain.push((slot, root));
+            under = builds_on;
+        }
+        let first = chain[0];
+        for &slot in shape.sides {
+            stored_with(&txn, to, (slot, 2), first.1, hash(first.0, 1), Branch::Side);
+        }
+        let last = *shape.stamps.last().unwrap();
+        let retain = Retain {
+            finalized_slot: last,
+            current_epoch: last,
+            window: &OPEN,
+        };
+        let go = |txn: &RwTxn<'_>| {
+            super::prune::<Spec>(txn, &schedule(), &budget, &retain, false, &known).unwrap();
+            known.keep();
+            settled(txn).unwrap()
+        };
+        // The first prune records where the next one starts, and looks for the expired rows.
+        let mut txn = stamped(&env, txn, 1, first);
+        known.keep();
+        go(&txn);
+        scan::watch_above(first.0);
+        let mut marks = Vec::new();
+        for (seq, slot) in (2..).zip(shape.stamps) {
+            let at = *chain.iter().find(|(at, _)| at == slot).unwrap();
+            txn = stamped(&env, txn, seq, at);
+            known.keep();
+            marks.extend((0..shape.prunes).map(|_| go(&txn)));
+        }
+        let read = scan::rows();
+        ((rows(&txn), marks, budget.used(Kind::Envelopes)), read)
+    }
+
+    /// A store that knows its rows settles them as the tables do, and reads no block and no envelope
+    /// for that: it has the hashes of the bids and the keys of the envelopes. It reads a row only to
+    /// delete it.
+    ///
+    /// The chain has the slots 8 to 14 with a side block at the slots 10 and 13. The block at the slot
+    /// 10 builds on the EMPTY node of the slot 9. Finality comes to the slot 11 and then to the slot 13.
+    #[test]
+    fn a_store_that_knows_its_rows_settles_them_with_no_read_of_a_row() {
+        let slots: Vec<u64> = (8..=14).collect();
+        let shape = Shape {
+            slots: &slots,
+            empty: &[10],
+            sides: &[10, 13],
+            stamps: &[11, 13],
+            prunes: 1,
+        };
+        let (from_tables, read) = settle_chain(false, &shape);
+        let left: Vec<u64> = from_tables.0.iter().map(|(slot, _)| *slot).collect();
+        assert_eq!(
+            left,
+            [8, 10, 11, 12, 13, 13, 14],
+            "the EMPTY 9 and the side 10"
+        );
+        assert_eq!(from_tables.1, [Some(11), Some(13)]);
+        // The bids of the blocks 9 to 13, and the keys of the envelopes up to the slot 13.
+        assert!(read >= 10, "{read}");
+        let (from_memory, read) = settle_chain(true, &shape);
+        assert_eq!(from_memory, from_tables);
+        assert_eq!(read, 0, "rows that the prunes read");
+    }
+
+    /// The same for a chain with slots that have no block, with side blocks at such slots too, and
+    /// with a finality that jumps over more blocks than one prune settles: the settle goes on in the
+    /// next prunes, and each one comes to the same slot from memory as from the tables.
+    #[test]
+    fn a_settle_from_memory_is_the_one_of_the_tables_over_gaps_and_steps() {
+        let step = MAX_SETTLED_PER_PRUNE as u64;
+        let end = 8 + 3 * step;
+        let slots: Vec<u64> = (8..=end).filter(|slot| slot % 5 != 0).collect();
+        let empty: Vec<u64> = slots.iter().copied().filter(|slot| slot % 7 == 0).collect();
+        let (middle, last) = (slots[slots.len() / 2], *slots.last().unwrap());
+        let shape = Shape {
+            slots: &slots,
+            empty: &empty,
+            // At slots with no block of the chain, at slots with one, and at the two finalized slots.
+            sides: &[10, 11, 8 + step, 9 + step, middle, end - 10, last - 1, last],
+            stamps: &[middle, last],
+            prunes: 3,
+        };
+        let (from_tables, read) = settle_chain(false, &shape);
+        let (rows, marks, used) = &from_tables;
+        assert_eq!(marks[2], Some(middle));
+        assert_eq!(marks[5], Some(last));
+        assert!(marks[0] < marks[1] || marks[3] < marks[4], "{marks:?}");
+        // A block of the chain whose payload the next block does not build on has no row, and no side
+        // block below the last finalized slot has one.
+        let gone = empty.iter().filter(|slot| **slot <= last).count();
+        assert_eq!(rows.len(), slots.len() - gone + 1, "{marks:?}");
+        assert!(used.items > 0);
+        assert!(read > step, "{read}");
+        let (from_memory, read) = settle_chain(true, &shape);
+        assert_eq!(from_memory, from_tables);
+        assert_eq!(read, 0, "rows that the prunes read");
+    }
+
+    /// The store has the rows that it wrote, and the tables have the ones of before its start. A
+    /// prune takes each row from where it is, and the tables give no row again once finality has passed
+    /// the first row of the store.
+    #[test]
+    fn the_tables_give_only_the_rows_of_before_the_start() {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let budget = unlimited();
+        let on = Branch::Canonical;
+        let old = (&budget, None);
+        let mut chain = vec![stored_with(&txn, old, (8, 1), [7; 32], Hash32::ZERO, on)];
+        for slot in 9..=11 {
+            let parent = *chain.last().unwrap();
+            chain.push(stored_with(
+                &txn,
+                old,
+                (slot, 1),
+                parent,
+                hash(slot - 1, 1),
+                on,
+            ));
+        }
+        stored_with(&txn, old, (9, 2), chain[0], hash(8, 1), Branch::Side);
+        let txn = stamped(&env, txn, 1, (8, chain[0]));
+        // A start: the store knows each row from the slot 12 up.
+        let known = Known::above(&txn).unwrap();
+        let new = (&budget, Some(&known));
+        for slot in 12..=16 {
+            let parent = *chain.last().unwrap();
+            chain.push(stored_with(
+                &txn,
+                new,
+                (slot, 1),
+                parent,
+                hash(slot - 1, 1),
+                on,
+            ));
+        }
+        stored_with(&txn, new, (13, 2), chain[4], hash(12, 1), Branch::Side);
+        let retain = Retain {
+            finalized_slot: 16,
+            current_epoch: 10,
+            window: &OPEN,
+        };
+        let go = |txn: &RwTxn<'_>| {
+            super::prune::<Spec>(txn, &schedule(), &budget, &retain, false, &known).unwrap();
+        };
+        go(&txn);
+        let txn = stamped(&env, txn, 2, (14, chain[6]));
+        known.keep();
+        scan::watch_above(11);
+        go(&txn);
+        assert_eq!(
+            scan::rows(),
+            1,
+            "the walk of the table stops at the first row of the store"
+        );
+        let want: Vec<u64> = (8..=16).collect();
+        assert_eq!(
+            slots(&txn),
+            want,
+            "the side rows of the slots 9 and 13 went"
+        );
+
+        let txn = stamped(&env, txn, 3, (15, chain[7]));
+        known.keep();
+        scan::watch_above(0);
+        go(&txn);
+        assert_eq!(scan::rows(), 0);
+    }
+
+    /// The look for the expired rows reads the first page of the oldest rows. It comes again only
+    /// when its result can be another one: the window leaves the first row that it kept, a row comes
+    /// below that one, or the transaction of the look did not commit.
+    #[test]
+    fn a_look_for_expired_rows_comes_again_only_when_its_result_can_change() {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let budget = unlimited();
+        let known = Known::above(&txn).unwrap();
+        let (to, on) = ((&budget, Some(&known)), Branch::Canonical);
+        let window = EnvelopeWindow {
+            min_epochs: 2,
+            ..OPEN
+        };
+        // In the epochs 2 and 3.
+        let first = stored_with(&txn, to, (20, 1), [7; 32], Hash32::ZERO, on);
+        stored_with(&txn, to, (30, 1), first, hash(20, 1), on);
+        let look = |current_epoch| {
+            let retain = Retain {
+                finalized_slot: 40,
+                current_epoch,
+                window: &window,
+            };
+            scan::watch_above(0);
+            super::prune::<Spec>(&txn, &schedule(), &budget, &retain, false, &known).unwrap();
+            (scan::rows(), slots(&txn))
+        };
+        assert_eq!(
+            look(3),
+            (1, vec![20, 30]),
+            "the first row that the window keeps"
+        );
+        assert_eq!(look(3).0, 0);
+        assert_eq!(look(4).0, 0, "another epoch, and the window keeps that row");
+        assert_eq!(look(5), (2, vec![30]), "the window left the row");
+        assert_eq!(look(5).0, 0);
+        stored_with(&txn, to, (31, 1), first, hash(20, 1), on);
+        assert_eq!(
+            look(5).0,
+            0,
+            "a row above the first one that the window kept"
+        );
+        stored_with(&txn, to, (26, 1), first, hash(20, 1), on);
+        assert_eq!(look(5), (1, vec![26, 30, 31]), "a row below it");
+        assert_eq!(look(5).0, 0);
+        known.undo();
+        assert_eq!(
+            look(5).0,
+            1,
+            "the transaction of the last look did not commit"
+        );
+        known.keep();
+        known.undo();
+        assert_eq!(look(5).0, 0, "another transaction did not commit");
+    }
+
+    /// The rows above finality come from the store. A transaction that does not commit takes its
+    /// changes back: a row that it deleted is known again, and a row that it stored is not.
+    #[test]
+    fn a_transaction_that_does_not_commit_leaves_the_known_rows_as_the_table() {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let (budget, known) = (unlimited(), Known::above(&txn).unwrap());
+        let (to, on) = ((&budget, Some(&known)), Branch::Canonical);
+        let mut chain = vec![stored_with(&txn, to, (9, 1), [7; 32], Hash32::ZERO, on)];
+        for slot in 10..=12 {
+            let parent = *chain.last().unwrap();
+            chain.push(stored_with(
+                &txn,
+                to,
+                (slot, 1),
+                parent,
+                hash(slot - 1, 1),
+                on,
+            ));
+        }
+        let txn = stamped(&env, txn, 1, (9, chain[0]));
+        known.keep();
+        let verified = |root: &Root| *root != chain[2];
+        let drop_above_10 =
+            |txn: &RwTxn<'_>| super::drop_unverified(txn, 10, None, &known, verified).unwrap();
+
+        scan::watch_above(0);
+        assert_eq!(drop_above_10(&txn), 1);
+        assert_eq!(scan::rows(), 0, "rows that the drop read");
+        drop(txn);
+        known.undo();
+        let txn = txn::begin(&env).unwrap();
+        assert_eq!(
+            drop_above_10(&txn),
+            1,
+            "the row is there, and the store knows it"
+        );
+        let txn = stamped(&env, txn, 1, (9, chain[0]));
+        known.keep();
+        assert_eq!(drop_above_10(&txn), 0);
+        assert_eq!(slots(&txn), [9, 10, 12]);
+
+        stored_with(&txn, to, (13, 1), chain[3], hash(12, 1), on);
+        drop(txn);
+        known.undo();
+        let txn = txn::begin(&env).unwrap();
+        let none = |_: &Root| false;
+        let dropped = super::drop_unverified(&txn, 10, None, &known, none).unwrap();
+        assert_eq!(dropped, 1, "only the row of the slot 12 is there");
     }
 
     /// The side block is at a slot where the finalized chain has no block, below its lowest row.
@@ -1201,6 +1813,123 @@ mod tests {
         assert_eq!(slots(&txn), [7, 8, 9, 16]);
         drop(txn);
         assert_eq!(envelope_at(&chain, side), None);
+    }
+
+    /// The import after a move of finality settles the payloads with no read of a block or of an
+    /// envelope that stays: the store has the hashes of the bids and the keys of the rows that it wrote.
+    /// The tables give only the rows of before the start, so the first settle reads the block of the
+    /// anchor and the first envelope after it. The look for the expired rows is not made again in the
+    /// same epoch.
+    #[test]
+    fn the_import_that_settles_reads_no_row_that_the_store_wrote() {
+        let mut side = Root::default();
+        let chain = drive_and(chained(&[7, 8, 9], false, None), |core, millis, _| {
+            core.set_envelope_window_for_test(OPEN);
+            side = import(core, millis, (10, 8), true, false).unwrap();
+            core.note_payload_for_test(side.into(), false).unwrap();
+            let finalized = import(core, millis, (16, 9), true, false).unwrap();
+            core.note_payload_for_test(finalized.into(), false).unwrap();
+            // On the EMPTY node of slot 16.
+            let next = import(core, millis, (17, 16), false, true).unwrap();
+            finalize_stamp(core, 2, 16, finalized);
+            scan::watch_above(7);
+            import(core, millis, (18, 17), false, true).unwrap();
+            assert_eq!(
+                scan::rows(),
+                0,
+                "rows above the slot 7 that the settle read"
+            );
+
+            finalize_stamp(core, 3, 17, next);
+            scan::watch_above(0);
+            import(core, millis, (19, 18), false, true).unwrap();
+            assert_eq!(scan::rows(), 0, "rows that the second settle read");
+        });
+        let txn = txn::begin(&chain.env).unwrap();
+        assert_eq!(
+            slots(&txn),
+            [7, 8, 9],
+            "the side row, and the one of the EMPTY slot 16"
+        );
+        drop(txn);
+        assert_eq!(envelope_at(&chain, side), None);
+    }
+
+    /// An import that fails before its commit deleted rows in its transaction. The store knows them
+    /// again after it, as the tables have them: the next delete, which takes the keys from the store,
+    /// finds them.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_import_leaves_the_rows_that_the_store_knows() {
+        let chain = drive_and(chained(&[7, 8, 9], false, None), |core, millis, _| {
+            core.set_envelope_window_for_test(OPEN);
+            let side = import(core, millis, (10, 8), true, false).unwrap();
+            core.note_payload_for_test(side.into(), false).unwrap();
+            let finalized = import(core, millis, (16, 9), true, false).unwrap();
+            core.note_payload_for_test(finalized.into(), false).unwrap();
+            // On the EMPTY node of slot 16: the settle deletes the row of that payload, and the side one.
+            import(core, millis, (17, 16), false, true).unwrap();
+            finalize_stamp(core, 2, 16, finalized);
+            core.fail_before_commit(|| true);
+            import(core, millis, (18, 17), false, true).unwrap_err();
+            let env = core.writer_env_for_test();
+            let txn = txn::begin(&env).unwrap();
+            assert_eq!(
+                slots(&txn),
+                [7, 8, 9, 10, 16],
+                "the import committed a delete"
+            );
+            drop(txn);
+
+            scan::watch_above(0);
+            let imports = core.imports_for_test();
+            imports.drop_envelopes(9, None, |_| false).unwrap();
+            assert_eq!(scan::rows(), 0, "the keys come from the store");
+        });
+        let txn = txn::begin(&chain.env).unwrap();
+        assert_eq!(
+            slots(&txn),
+            [7, 8, 9],
+            "the store forgot a row of the failed import"
+        );
+    }
+
+    /// A backfill stores the envelope of a block below the first row that the window kept at the last
+    /// look for expired rows. The next look is made: that row leaves the window before the other one.
+    #[test]
+    fn a_row_of_a_backfill_below_the_last_look_is_looked_at() {
+        let chain = drive_and(chained(&[7], true, None), |core, millis, _| {
+            core.set_envelope_window_for_test(EnvelopeWindow {
+                min_epochs: 2,
+                ..OPEN
+            });
+            let root = root_at(core.fork_choice_store(), 7);
+            let block = core.fork_choice_store().block(root).unwrap();
+            let late = envelope_of(block, root, 0).as_ssz_bytes();
+            // The payload of the slot 7 did not come: the chain goes on on its EMPTY node.
+            let mut parent = 7;
+            for (slot, on_full) in [(8, false), (9, true), (16, true)] {
+                let root = import(core, millis, (slot, parent), on_full, false).unwrap();
+                core.note_payload_for_test(root.into(), false).unwrap();
+                parent = slot;
+            }
+            let finalized = root_at(core.fork_choice_store(), 16);
+            import(core, millis, (17, 16), true, true).unwrap();
+            finalize_stamp(core, 2, 16, finalized.0);
+            // The look of the epoch 2: the window keeps each row, and the one of the slot 8 is the first.
+            import(core, millis, (18, 17), false, true).unwrap();
+            let env = core.writer_env_for_test();
+            assert_eq!(slots(&txn::begin(&env).unwrap()), [8, 9, 16]);
+
+            core.imports_for_test()
+                .write_backfill(&[], &[late], 0)
+                .unwrap();
+            assert_eq!(slots(&txn::begin(&env).unwrap()), [7, 8, 9, 16]);
+            // The epoch 3: the window leaves the epoch 0, and keeps the row of the slot 8.
+            import(core, millis, (24, 18), false, true).unwrap();
+        });
+        let txn = txn::begin(&chain.env).unwrap();
+        assert_eq!(slots(&txn), [8, 9, 16], "no look after the backfill");
     }
 
     /// A payload that the EL finds INVALID after its import loses its row and its charge, and so does

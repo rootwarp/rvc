@@ -19,7 +19,8 @@
 //!   An upgraded version-2 store has no index below the block that was final at its upgrade.
 //! - [`crate::backfill::extend`] adds the rows of the blocks below an anchor, with the blocks.
 //! - [`indexed_from`], [`root_at`] and [`range`] read it (cl-store): a point lookup, and a range
-//!   in one seek and a row per block, at any depth below the finalized slot.
+//!   in one seek and a row per block, at any depth below the finalized slot. [`roots`] is that range
+//!   with no read of a block (cl-chain's prune of the envelopes).
 //!
 //! Nothing deletes a finalized block today. A prune of `blocks` must raise the from slot above the
 //! blocks it deletes, in the same transaction: the rows below it would still read as indexed.
@@ -77,6 +78,31 @@ pub fn root_at(txn: &impl ReadTxn, slot: u64) -> Result<Option<Root>> {
     Ok(txn.get::<Root>(&table, &slot.to_be_bytes())?)
 }
 
+/// The indexed roots of `start..end`, ascending, until `visit` breaks: it sees each `(slot, root)`. It
+/// reads no block. The rows of the index are small, and the first page of a block is mostly not in
+/// memory.
+///
+/// # Errors
+///
+/// The env's, as `E`, or `visit`'s.
+pub fn roots<T: ReadTxn, E: From<Error>>(
+    txn: &T,
+    start: u64,
+    end: u64,
+    mut visit: impl FnMut(u64, Root) -> std::result::Result<ControlFlow<()>, E>,
+) -> std::result::Result<(), E> {
+    let table = txn.open_table(Some(FINALIZED_SLOTS)).map_err(Error::from)?;
+    let mut cursor = txn.cursor(&table).map_err(Error::from)?;
+    for row in cursor.iter_from::<[u8; 8], Root>(&start.to_be_bytes()) {
+        let (slot, root) = row.map_err(Error::from)?;
+        let slot = u64::from_be_bytes(slot);
+        if slot >= end || visit(slot, root)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The indexed blocks of `start..end`, ascending, until `visit` breaks: it sees each
 /// `(slot, root, ssz)`. One seek, then a row and its block per block, however far below the finalized slot `start` is.
 /// A row whose block is not stored is [`Error::Corrupt`].
@@ -90,22 +116,12 @@ pub fn range<T: ReadTxn, E: From<Error>>(
     end: u64,
     mut visit: impl FnMut(u64, Root, &[u8]) -> std::result::Result<ControlFlow<()>, E>,
 ) -> std::result::Result<(), E> {
-    let table = txn.open_table(Some(FINALIZED_SLOTS)).map_err(Error::from)?;
     let blocks = txn.open_table(Some(BLOCKS)).map_err(Error::from)?;
-    let mut cursor = txn.cursor(&table).map_err(Error::from)?;
-    for row in cursor.iter_from::<[u8; 8], Root>(&start.to_be_bytes()) {
-        let (slot, root) = row.map_err(Error::from)?;
-        let slot = u64::from_be_bytes(slot);
-        if slot >= end {
-            break;
-        }
+    roots(txn, start, end, |slot, root| {
         let key = slot_root_key(slot, &root);
         let ssz = txn.get::<Cow<'_, [u8]>>(&blocks, &key).map_err(Error::from)?;
-        if visit(slot, root, &ssz.ok_or(Error::Corrupt { table: BLOCKS })?)?.is_break() {
-            break;
-        }
-    }
-    Ok(())
+        visit(slot, root, &ssz.ok_or(Error::Corrupt { table: BLOCKS })?)
+    })
 }
 
 /// Indexes `new`'s finalized block in `txn`, `stored` the stamp before it (`None` for a store's
