@@ -1265,6 +1265,23 @@ async fn a_block_goes_in_when_the_payload_of_its_parent_is_verified() {
     assert_eq!(state.imports, requests);
 }
 
+/// #2145: the same for the range to the head of the peers. Its wait counts from the request too, so
+/// the next request goes out at once after one that cl-chain held.
+#[tokio::test(start_paused = true)]
+async fn a_block_of_the_head_range_goes_in_when_the_payload_of_its_parent_is_verified() {
+    let after = Duration::from_millis(2_700);
+    let setup = |script: &Script| script.state().payload_after = Some(after);
+    let head = START + 40;
+    let mut sync = Sync::start_with(&[at_head("a", head)], &[], SLOW, setup).await;
+    sync.synced(head).await;
+    let state = sync.state();
+    assert_eq!(state.taken, slots_to(head));
+    let waits: Vec<Duration> = state.taken_at.windows(2).map(|at| at[1] - at[0]).collect();
+    assert_eq!(waits, vec![after; waits.len()]);
+    let requests: Vec<u64> = slots_to(head).into_iter().step_by(3).collect();
+    assert_eq!(state.imports, requests);
+}
+
 /// The wait after a run that ended early starts again if cl-chain took a later block in that run. Else it
 /// doubles.
 #[tokio::test(start_paused = true)]

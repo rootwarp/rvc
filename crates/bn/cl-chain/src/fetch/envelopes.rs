@@ -22,14 +22,65 @@
 //!
 //! # The data of the block comes first
 //!
-//! The core imports an envelope only when the data of its block is available. So a root is asked for only
-//! while the status of its block is [`DaStatus::Available`], which the core reads too. The wait uses no
-//! attempt and no round, and it has no time of its own. A change of the statuses ends it at once, whatever
-//! made the data available. If the data never comes, the root leaves the queue as each other one does: at
-//! finality, or at the caps.
+//! The core imports an envelope only when the data of its block is available. So an envelope goes to the
+//! core only while the status of its block is [`DaStatus::Available`], which the core reads too. Its root
+//! is asked for while that status is Available or [`DaStatus::Pending`]: the envelope comes while the
+//! columns are on their way (#2145), and waits here for them. A root whose data did not come in a round, or
+//! whose block the column fetch does not know, is not asked for. That wait uses no attempt and no round,
+//! and it has no time of its own. A change of the statuses ends it at once, whatever made the data
+//! available. If the data never comes, the root leaves the queue as each other one does: at finality, or at
+//! the caps.
 //!
 //! The data can also go away while the envelope is here, for example when the node samples more columns.
 //! The envelope then stays for the data, and no try of it is used.
+//!
+//! # Ahead of a batch
+//!
+//! `ImportBatch` names the next blocks of its batch before the core has them
+//! ([`EnvelopeRoots::ask_ahead`]). Such a root is asked for at once, and its envelope waits here as SSZ,
+//! within [`MAX_WAITING_BYTES`]. Nothing of it goes to the core before the core committed the block and
+//! the data of the block is available, and the core checks it then as each other envelope. At most
+//! [`MAX_AHEAD_ROOTS`] such roots are queued. After [`AHEAD_TIME`] a root that the core did not ask for
+//! leaves the queue, unless its envelope is here and the column fetch knows its block. So a block that
+//! never imports costs the requests of [`AHEAD_TIME`], and its envelope does not stay.
+//!
+//! A root that a block waits for (one that the core asked for) goes before these roots. A request that
+//! names only roots that are ahead does not take the last place of [`MAX_REQUESTS`], so one such
+//! request is out at most, and a root that a block waits for never waits for a place behind two of
+//! them. An envelope that made room past [`MAX_WAITING_BYTES`] is asked for again only when the data of
+//! its block is available: before that it would make room again, and come again.
+//!
+//! # A slow peer
+//!
+//! A request that is out for [`SLOW_AFTER`] keeps its place, and its answer still counts. Of the roots
+//! that a block waits for and whose request is out, the one with the lowest slot gets a second
+//! request, for that root alone. cl-p2p gives it to the peer with the fewest of our requests open, so
+//! to another peer if one is connected. The envelope that comes first counts, and the other one is
+//! dropped. So one silent peer costs [`SLOW_AFTER`], not the time of its request.
+//!
+//! One rule says whose root it is while two requests are out: the first request stays the request of
+//! the root, and the second one is noted beside it. When the first one ends without the envelope,
+//! the second one is the request of the root from then on. The attempt is over, and counts, when no
+//! request for the root is out, and both peers are left out of the next one. A root has one second
+//! request in an attempt. So with peers that do not answer, a root costs two requests in the time of
+//! a request, and its rounds wait as those of each other root.
+//!
+//! The second request has a place of its own: [`MAX_SECOND_REQUESTS`] (1) is out beside the
+//! [`MAX_REQUESTS`] other requests, and cl-p2p has one place more for a request that names one root.
+//! So it waits for no request of this fetch, and no request that is out is dropped for it: cl-p2p
+//! holds the place of a request until its peer answers, so a request that this fetch forgets frees
+//! nothing. One peer still gets at most two requests at once. When cl-p2p has no peer for a second
+//! request, the other roots of that first request get none. When cl-p2p does not send it, because
+//! another caller has its places, the root gets a second request again after [`RETRY_EVERY`].
+//!
+//! # The requests of one root
+//!
+//! In one attempt a root is asked of one peer, and of a second one if a block waits for it. A round
+//! has [`MAX_ATTEMPTS`] (3) attempts. So one round of a root sends at most 6 requests that end
+//! without its envelope, 3 of them second requests, and 3 while its block is ahead: nobody waits for
+//! it then. The next round waits [`ROUND_WAIT`], twice as long each time. Not in that count, as
+//! before: a call that cl-p2p sent to no peer, and an answer that our own byte limits cut short.
+//! They use no attempt, and the root waits for [`RETRY_EVERY`] or for the end of a request.
 //!
 //! # The limit for each peer
 //!
@@ -196,6 +247,21 @@ pub const PEER_REST: Duration = Duration::from_secs(60);
 /// How long a peer that sent an error chunk is asked for no envelope.
 pub const ERROR_REST: Duration = Duration::from_secs(5);
 
+/// How long the request of a root that a block waits for is out before a second peer is asked
+/// \[est\].
+pub const SLOW_AFTER: Duration = Duration::from_secs(2);
+
+/// Second requests out at once, beside [`MAX_REQUESTS`]. cl-p2p has one place more for a request
+/// that names one root (`ONE_ROOT_REQUESTS`), so this request never waits for a place that another
+/// request of this fetch holds.
+pub const MAX_SECOND_REQUESTS: usize = 1;
+
+/// Roots of blocks that the core does not have yet, at once \[est\].
+pub const MAX_AHEAD_ROOTS: usize = 32;
+
+/// How long such a root waits for its block \[est\]. The time of a column job.
+pub const AHEAD_TIME: Duration = Duration::from_secs(45);
+
 /// The wait after a round in which an envelope of the root did not import.
 pub const REFUSED_ROUND_WAIT: Duration = Duration::from_secs(240);
 
@@ -218,7 +284,7 @@ pub struct Limits {
     pub max_attempts: u8,
     /// Roots in one request.
     pub max_roots: usize,
-    /// Requests out at once.
+    /// Requests out at once, without the second request of a root ([`MAX_SECOND_REQUESTS`]).
     pub max_requests: usize,
     /// The time of one request.
     pub request_time: Duration,
@@ -424,8 +490,8 @@ enum State {
     Due(Option<Instant>),
     /// The end of this other request, whose answer holds the room.
     Room(u64),
-    /// The answer of the request that is out.
-    Asked,
+    /// The answer of this request, which is out.
+    Asked(u64),
     /// The core, not before this time.
     Held(ReadyEnvelope, Instant),
     /// The answer of the core.
@@ -449,6 +515,18 @@ struct Entry {
     refused: VecDeque<u64>,
     /// The hashes of the envelopes that the EL did not take in this round. Each one uses an attempt.
     not_now: Vec<u64>,
+    /// The core asked for it: a block waits for this payload, or its envelope was lost.
+    needed: bool,
+    /// The core does not have its block yet. At this time the root leaves the queue, if the column
+    /// fetch still does not know the block.
+    ahead: Option<Instant>,
+    /// A second request for this root, which is out beside the one of [`State::Asked`].
+    second: Option<u64>,
+    /// This attempt had its second request.
+    hedged: bool,
+    /// Its envelope made room ([`Limits::max_waiting_bytes`]): it is asked for again when the data of
+    /// its block is available.
+    waits_data: bool,
 }
 
 impl Entry {
@@ -467,9 +545,14 @@ fn wait(first: Duration, most: Duration, step: u32) -> Duration {
 struct Flight {
     id: u64,
     roots: Vec<Root>,
+    sent: Instant,
     until: Instant,
     /// A peer was left out only for its limit.
     is_limited: bool,
+    /// cl-p2p had no second peer for a root of this request.
+    no_second: bool,
+    /// The second request of a root. It has the place of [`MAX_SECOND_REQUESTS`].
+    is_second: bool,
 }
 
 /// The time in which a peer gives up its count of `roots` roots.
@@ -480,6 +563,12 @@ fn time_of(roots: usize) -> Duration {
 /// `true` if the data of block `root` is available. A block that `data` does not have is not.
 fn is_available(data: &watch::Receiver<DaStatuses>, root: &Root) -> bool {
     data.borrow().get(root) == Some(&DaStatus::Available)
+}
+
+/// `true` if the data of block `root` is available, or its first fetch still runs.
+fn is_coming(data: &watch::Receiver<DaStatuses>, root: &Root) -> bool {
+    let status = data.borrow().get(root).copied();
+    matches!(status, Some(DaStatus::Available | DaStatus::Pending))
 }
 
 /// The pending envelopes.
@@ -511,6 +600,8 @@ pub struct EnvelopeFetch<E: EthSpec> {
     filled: HashSet<Root>,
     filled_order: VecDeque<Root>,
     abandoned: Counter,
+    /// No second request before this time: cl-p2p sent the last one to no peer.
+    second_after: Option<Instant>,
     /// [`Self::with_decoding`].
     decoding: Arc<Semaphore>,
     _spec: PhantomData<fn() -> E>,
@@ -549,6 +640,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             filled: HashSet::new(),
             filled_order: VecDeque::new(),
             abandoned,
+            second_after: None,
             decoding: Arc::new(Semaphore::new(1)),
             _spec: PhantomData,
         }
@@ -575,7 +667,18 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     /// those. A root with a request or an import that is out stays. A root without data that has no place is
     /// remembered, and queued when its data comes.
     pub fn enqueue(&mut self, root: Root, slot: Slot) {
-        if self.filled.contains(&root) || self.pending.contains_key(&root) {
+        if let Some(entry) = self.pending.get_mut(&root) {
+            entry.needed = true;
+            // Its tries while the block was ahead do not count: a block waits for it now.
+            if entry.ahead.take().is_some() {
+                (entry.attempts, entry.rounds) = (0, 0);
+                if let State::Due(at) = &mut entry.state {
+                    *at = None;
+                }
+            }
+            return;
+        }
+        if self.filled.contains(&root) {
             return;
         }
         let has_data = is_available(&self.data, &root);
@@ -588,7 +691,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             let idle = self
                 .pending
                 .iter()
-                .filter(|(_, entry)| !matches!(entry.state, State::Asked | State::Out))
+                .filter(|(_, entry)| !matches!(entry.state, State::Asked(_) | State::Out))
                 .map(|(root, entry)| {
                     let no_data = !is_available(&self.data, root);
                     ((no_data, entry.rounds, Reverse(entry.seq)), *root)
@@ -607,6 +710,23 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 }
             }
         }
+        self.insert(root, slot, None);
+    }
+
+    /// Queues `root` at `slot` for a block that the core does not have yet: one of the next blocks of
+    /// an `ImportBatch`. It is asked for at once, and its envelope waits here for the data of the
+    /// block. At most [`MAX_AHEAD_ROOTS`] are queued, and no root makes room for one. `now +`
+    /// [`AHEAD_TIME`] is the end of a root whose block does not come.
+    pub fn enqueue_ahead(&mut self, root: Root, slot: Slot, now: Instant) {
+        let ahead = self.pending.values().filter(|entry| entry.ahead.is_some());
+        let is_known = self.filled.contains(&root) || self.pending.contains_key(&root);
+        let is_full = self.pending.len() >= self.limits.max_pending;
+        if !is_known && !is_full && ahead.count() < MAX_AHEAD_ROOTS {
+            self.insert(root, slot, Some(now + AHEAD_TIME));
+        }
+    }
+
+    fn insert(&mut self, root: Root, slot: Slot, ahead: Option<Instant>) {
         self.queued += 1;
         self.pending.insert(
             root,
@@ -620,6 +740,11 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 holds: 0,
                 refused: VecDeque::new(),
                 not_now: Vec::new(),
+                needed: ahead.is_none(),
+                ahead,
+                second: None,
+                hedged: false,
+                waits_data: false,
             },
         );
     }
@@ -634,25 +759,42 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     }
 
     /// The next request, or nothing while [`Limits::max_requests`] are out, no root is due whose data is
-    /// available, or too many bytes wait for the core. Roots with fewer rounds and fewer attempts go first. If
-    /// a root must wait for a peer, the next one gets its turn.
+    /// available or on its way, or too many bytes wait for the core. The second request of a slow
+    /// root goes first (see [A slow peer](self#a-slow-peer)). Then the roots that a block waits for go before
+    /// those of blocks that are ahead, and of each kind those with fewer rounds and fewer attempts.
+    /// A request that names only roots that are ahead does not take the last place. If a root must
+    /// wait for a peer, the next one gets its turn.
     pub fn next_query(&mut self, now: Instant) -> Option<EnvelopeQuery> {
         self.resting.retain(|_, until| *until > now);
         self.busy.retain(|_, until| *until > now);
         self.take_back();
+        if let Some(second) = self.second_query(now) {
+            return Some(second);
+        }
         let out: usize = self.flights.iter().map(|flight| flight.roots.len()).sum();
         let room = PEER_ROOTS.saturating_sub(out);
-        if self.flights.len() >= self.limits.max_requests.max(1) || room == 0 {
+        let most = self.limits.max_requests.max(1);
+        let first = self.flights.iter().filter(|flight| !flight.is_second);
+        let first = first.count();
+        if first >= most || room == 0 {
             return None;
         }
+        let needed_only = first >= (most - 1).max(1);
+        let asks = |root: &Root, entry: &Entry| match entry.waits_data {
+            true => is_available(&self.data, root),
+            false => entry.ahead.is_some() || is_coming(&self.data, root),
+        };
         let mut due: Vec<_> = self
             .pending
             .iter()
             .filter(
                 |(_, entry)| matches!(entry.state, State::Due(at) if at.is_none_or(|at| at <= now)),
             )
-            .filter(|(root, _)| is_available(&self.data, root))
-            .map(|(root, entry)| ((entry.rounds, entry.attempts, entry.seq), *root))
+            .filter(|(root, entry)| asks(root, entry) && !(needed_only && entry.ahead.is_some()))
+            .map(|(root, entry)| {
+                let order = (entry.ahead.is_some(), entry.rounds, entry.attempts);
+                ((order, entry.seq), *root)
+            })
             .collect();
         if due.is_empty() || !self.make_room(now) {
             return None;
@@ -728,19 +870,35 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         is_limited: bool,
         now: Instant,
     ) -> EnvelopeQuery {
-        for root in &roots {
-            if let Some(entry) = self.pending.get_mut(root) {
-                entry.state = State::Asked;
-            }
-        }
-        let time = self.limits.request_time;
         self.asked += 1;
         let id = self.asked;
+        for root in &roots {
+            if let Some(entry) = self.pending.get_mut(root) {
+                entry.state = State::Asked(id);
+                (entry.second, entry.hedged, entry.waits_data) = (None, false, false);
+            }
+        }
+        self.fly(id, roots, exclude, (is_limited, false), now)
+    }
+
+    /// The request `id` is out from now on, as a first request or as a second one.
+    fn fly(
+        &mut self,
+        id: u64,
+        roots: Vec<Root>,
+        exclude: Vec<String>,
+        (is_limited, is_second): (bool, bool),
+        now: Instant,
+    ) -> EnvelopeQuery {
+        let time = self.limits.request_time;
         self.flights.push(Flight {
             id,
             roots: roots.clone(),
+            sent: now,
             until: now + time,
             is_limited,
+            no_second: false,
+            is_second,
         });
         EnvelopeQuery {
             id,
@@ -748,6 +906,25 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             exclude,
             time,
         }
+    }
+
+    /// The second request of the root of [`Self::slow`], once its time is here
+    /// (see [A slow peer](self#a-slow-peer)). The first request stays the request of the root, and
+    /// each request that is out stays out: cl-p2p holds the place of a request until its peer
+    /// answers, so a request that this fetch forgets frees no place.
+    fn second_query(&mut self, now: Instant) -> Option<EnvelopeQuery> {
+        let (root, _) = self.slow().filter(|(_, at)| *at <= now)?;
+        let out: usize = self.flights.iter().map(|flight| flight.roots.len()).sum();
+        if out >= PEER_ROOTS || !self.make_room(now) {
+            return None;
+        }
+        let tried = self.pending.get(&root)?.tried.clone();
+        let (exclude, is_limited) = self.left_out(&tried, out + 1, now);
+        self.asked += 1;
+        let id = self.asked;
+        let entry = self.pending.get_mut(&root)?;
+        (entry.second, entry.hedged) = (Some(id), true);
+        Some(self.fly(id, vec![root], exclude, (is_limited, true), now))
     }
 
     /// The ids of the requests that are out, the oldest first.
@@ -762,8 +939,23 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     /// faults of the peer: it rests, and the roots with no envelope are asked of another peer.
     pub fn on_answer(&mut self, id: u64, answer: Answer, now: Instant) -> Option<Reject> {
         let place = self.flights.iter().position(|flight| flight.id == id)?;
-        let flight = self.flights.remove(place);
+        let mut flight = self.flights.remove(place);
         self.make_due(flight.id);
+        let named = std::mem::take(&mut flight.roots);
+        match &answer {
+            Answer::Chunks { .. } => {}
+            Answer::Missed { peer } => flight.roots = self.last_of(id, &named, peer.as_deref()),
+            // No peer got this request. A second request that found no peer is the last one of
+            // its first request. One that cl-p2p did not send is tried again: cl-p2p was full.
+            _ => {
+                match answer {
+                    Answer::NoPeer => self.no_second(id, &named),
+                    Answer::NotSent => self.second_again(id, &named, now),
+                    _ => {}
+                }
+                flight.roots = self.last_of(id, &named, None);
+            }
+        }
         let asked = match &answer {
             Answer::Missed { peer } | Answer::NoRoom { peer } | Answer::Chunks { peer, .. } => {
                 peer.as_deref()
@@ -772,7 +964,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         };
         if let Some(peer) = asked {
             let until = self.busy.entry(peer.to_owned()).or_insert(now);
-            *until = now.max(*until) + time_of(flight.roots.len());
+            *until = now.max(*until) + time_of(named.len());
             keep_longest(&mut self.busy, MAX_BUSY);
         }
         if flight.is_limited {
@@ -821,7 +1013,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 let mut again = Vec::new();
                 for chunk in chunks {
                     let root = chunk.beacon_block_root;
-                    match self.keep(&flight.roots, &mut came, chunk, &peer, now) {
+                    match self.keep(&named, &mut came, chunk, &peer, now) {
                         Ok(true) => {}
                         Ok(false) => again.push(root),
                         Err(why) => {
@@ -829,16 +1021,20 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                         }
                     }
                 }
-                self.fail(&again, peer.as_deref(), now);
-                let mut missed = flight.roots;
-                missed.retain(|root| !came.contains(root));
                 let fault = broken.is_some() || end == AnswerEnd::Fault;
+                let is_cut = end == AnswerEnd::Cut && !fault && !came.is_empty();
+                // A root whose other request is out waits for that one.
+                let gave = peer.as_deref().filter(|_| !is_cut);
+                let mut missed = self.last_of(id, &named, gave);
+                again.retain(|root| missed.contains(root));
+                self.fail(&again, peer.as_deref(), now);
+                missed.retain(|root| !came.contains(root));
                 if fault {
                     self.rest(peer.as_deref(), now + PEER_REST);
                 } else if end == AnswerEnd::Refused {
                     self.rest(peer.as_deref(), now + ERROR_REST);
                 }
-                if end == AnswerEnd::Cut && !fault && !came.is_empty() {
+                if is_cut {
                     self.release(&missed, None);
                 } else {
                     self.fail(&missed, peer.as_deref(), now);
@@ -848,7 +1044,8 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         }
     }
 
-    /// Ends each request that is out past its time.
+    /// Ends each request that is out past its time, and each root whose block did not come in
+    /// [`AHEAD_TIME`].
     pub fn on_time(&mut self, now: Instant) {
         let over: Vec<Flight> = self
             .flights
@@ -856,8 +1053,103 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             .collect();
         for flight in over {
             self.make_due(flight.id);
-            self.fail(&flight.roots, None, now);
+            let own = self.last_of(flight.id, &flight.roots, None);
+            self.fail(&own, None, now);
         }
+        // An envelope that is here stays for its block, if the core has that block. A root that
+        // nobody asked for is not asked for again.
+        let data = self.data.borrow();
+        self.pending.retain(|root, entry| {
+            if entry.ahead.is_some_and(|until| until <= now) {
+                entry.ahead = None;
+                return match entry.state {
+                    State::Held(..) => data.contains_key(root),
+                    State::Out => true,
+                    _ => false,
+                };
+            }
+            true
+        });
+    }
+
+    /// The request `id`, which named `roots`, is over. Returns the roots that no other request is out
+    /// for: only for those is an attempt over. A root whose second request is out waits for that
+    /// one, which is its request from now on. `peer` did not give the other roots, and is not asked
+    /// for them again.
+    fn last_of(&mut self, id: u64, roots: &[Root], peer: Option<&str>) -> Vec<Root> {
+        let mut last = Vec::new();
+        for root in roots {
+            let Some(entry) = self.pending.get_mut(root) else {
+                continue;
+            };
+            let is_first = matches!(entry.state, State::Asked(of) if of == id);
+            if !is_first && entry.second != Some(id) {
+                continue;
+            }
+            match entry.second.take() {
+                Some(second) if is_first => entry.state = State::Asked(second),
+                None if is_first => {
+                    last.push(*root);
+                    continue;
+                }
+                _ => {}
+            }
+            // Not the peer that gave the envelope.
+            if matches!(entry.state, State::Asked(_)) {
+                note_tried(entry, peer);
+            }
+        }
+        last
+    }
+
+    /// The second request `id` found no peer: the requests that its roots wait for get no other
+    /// second request.
+    fn no_second(&mut self, id: u64, roots: &[Root]) {
+        for root in roots {
+            let entry = self.pending.get(root);
+            let first = entry.filter(|entry| entry.second == Some(id));
+            let Some(State::Asked(first)) = first.map(|entry| &entry.state) else {
+                continue;
+            };
+            if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == *first) {
+                flight.no_second = true;
+            }
+        }
+    }
+
+    /// cl-p2p did not send the second request `id`: its root can get one again, after
+    /// [`Limits::retry_every`]. That call asked no peer.
+    fn second_again(&mut self, id: u64, roots: &[Root], now: Instant) {
+        for root in roots {
+            let entry = self.pending.get_mut(root);
+            if let Some(entry) = entry.filter(|entry| entry.second == Some(id)) {
+                entry.hedged = false;
+                self.second_after = Some(now + self.limits.retry_every);
+            }
+        }
+    }
+
+    /// The root that gets a second request, and when: of the roots that a block waits for, whose
+    /// request is out and had no second one in this attempt, the one with the lowest slot. Nothing
+    /// while [`MAX_SECOND_REQUESTS`] second requests are out.
+    fn slow(&self) -> Option<(Root, Instant)> {
+        let second = self.flights.iter().filter(|flight| flight.is_second);
+        if second.count() >= MAX_SECOND_REQUESTS {
+            return None;
+        }
+        let sent = |id: u64| {
+            let flight = self.flights.iter().find(|flight| flight.id == id)?;
+            (!flight.no_second).then_some(flight.sent)
+        };
+        let waits = self.pending.iter();
+        let waits = waits.filter(|(_, entry)| entry.needed && !entry.hedged);
+        let asked = waits.filter_map(|(root, entry)| match entry.state {
+            State::Asked(id) => Some((entry.slot, entry.seq, sent(id)?, *root)),
+            _ => None,
+        });
+        let (.., sent, root) = asked.min()?;
+        let at = sent + SLOW_AFTER;
+        Some((root, self.second_after.map_or(at, |after| at.max(after))))
     }
 
     /// The next envelope that [`Self::run`] would give to the core. It must end in [`Self::settle`].
@@ -998,11 +1290,18 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let waits = self.pending.values().filter_map(|entry| match entry.state {
             State::Due(at) => at,
             State::Held(_, at) => Some(at),
-            State::Room(_) | State::Asked | State::Out => None,
+            State::Room(_) | State::Asked(_) | State::Out => None,
         });
+        let ahead = self.pending.values().filter_map(|entry| entry.ahead);
         let flights = self.flights.iter().map(|flight| flight.until);
-        let waits = waits.chain(self.limited_until).filter(|at| *at > now);
-        waits.chain(flights).min()
+        // A second request whose time is here goes out in `next_query`, or it has no room.
+        let slow = self.slow().map(|(_, at)| at);
+        let waits = waits.chain(self.limited_until).chain(slow);
+        waits
+            .filter(|at| *at > now)
+            .chain(ahead)
+            .chain(flights)
+            .min()
     }
 
     /// Drives the queue: `ask` sends a request, and `import` gives an envelope to the core and
@@ -1011,7 +1310,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         mut self,
         ask: impl Fn(EnvelopeQuery) -> Asked,
         import: impl Fn(SignedExecutionPayloadEnvelope<E>) -> Imported,
-        mut lost: mpsc::UnboundedReceiver<(Root, Slot)>,
+        mut lost: WantedRoots,
         mut finalized: watch::Receiver<Slot>,
     ) where
         Asked: Future<Output = Answer>,
@@ -1040,10 +1339,19 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             }
             let wake = self.next_wake(now);
             tokio::select! {
-                got = lost.recv() => match got {
-                    Some((root, slot)) => self.enqueue(root, slot),
-                    None => return,
-                },
+                got = lost.recv() => {
+                    if got.is_none() {
+                        return;
+                    }
+                    // Each root that waits: the roots of one batch go out in one request.
+                    let more = std::iter::from_fn(|| lost.try_recv().ok());
+                    for (root, slot, is_ahead) in got.into_iter().chain(more).collect::<Vec<_>>() {
+                        match is_ahead {
+                            true => self.enqueue_ahead(root, slot, Instant::now()),
+                            false => self.enqueue(root, slot),
+                        }
+                    }
+                }
                 Ok(()) = finalized.changed() => {}
                 Ok(()) = data.changed() => {}
                 (id, answer) = first_done(&mut asking) => {
@@ -1092,6 +1400,10 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             return Err(Reject::Undecoded);
         }
         came.insert(root);
+        // The answer of the other peer came first.
+        if matches!(entry.state, State::Held(..) | State::Out) {
+            return Ok(true);
+        }
         if entry.has_refused() {
             let hash = self.hasher.hash_one(&chunk.ssz);
             if entry.refused.contains(&hash) || entry.not_now.contains(&hash) {
@@ -1125,12 +1437,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             let Some(entry) = self.pending.get_mut(root) else {
                 continue;
             };
-            if let Some(peer) = peer.filter(|peer| !entry.tried.iter().any(|known| known == peer)) {
-                entry.tried.push_back(peer.to_owned());
-                if entry.tried.len() > MAX_PEERS {
-                    entry.tried.pop_front();
-                }
-            }
+            note_tried(entry, peer);
             entry.attempts = entry.attempts.saturating_add(1);
             entry.state = State::Due(None);
             if entry.attempts >= self.limits.max_attempts {
@@ -1189,7 +1496,8 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             if has_data {
                 end_round(entry, now);
             } else {
-                entry.state = State::Due(None);
+                // Not asked for again before it can go to the core: it would make room again.
+                (entry.state, entry.waits_data) = (State::Due(None), true);
             }
         }
         true
@@ -1224,6 +1532,16 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             if let Some(old) = self.filled_order.pop_front() {
                 self.filled.remove(&old);
             }
+        }
+    }
+}
+
+/// `peer` was asked for the root of `entry`.
+fn note_tried(entry: &mut Entry, peer: Option<&str>) {
+    if let Some(peer) = peer.filter(|peer| !entry.tried.iter().any(|known| known == peer)) {
+        entry.tried.push_back(peer.to_owned());
+        if entry.tried.len() > MAX_PEERS {
+            entry.tried.pop_front();
         }
     }
 }
@@ -1290,14 +1608,25 @@ where
 
 /// Adds roots to the queue of [`EnvelopeFetch::run`], from any part of the node.
 #[derive(Debug, Clone)]
-pub struct EnvelopeRoots(mpsc::UnboundedSender<(Root, Slot)>);
+pub struct EnvelopeRoots(mpsc::UnboundedSender<(Root, Slot, bool)>);
+
+/// The other end of [`EnvelopeRoots`]: a block root, its slot, and `true` for a block that the core
+/// does not have yet.
+pub type WantedRoots = mpsc::UnboundedReceiver<(Root, Slot, bool)>;
 
 impl EnvelopeRoots {
     /// Asks for the envelope of block `root` at `slot`. The channel has no limit of its own, so call
     /// this once for a block, and only for one in fork choice.
     pub fn ask(&self, root: Root, slot: Slot) {
         // The fetch ends with the node.
-        let _ = self.0.send((root, slot));
+        let _ = self.0.send((root, slot, false));
+    }
+
+    /// Asks for the envelope of block `root` at `slot`, which the core does not have yet
+    /// ([`EnvelopeFetch::enqueue_ahead`]). The caller bounds its calls: the queue takes
+    /// [`MAX_AHEAD_ROOTS`] of them, and drops the others when it reads them.
+    pub fn ask_ahead(&self, root: Root, slot: Slot) {
+        let _ = self.0.send((root, slot, true));
     }
 
     /// The hook of [`ChainCore::with_lost_envelopes`](crate::core::ChainCore::with_lost_envelopes).
@@ -1311,7 +1640,7 @@ impl EnvelopeRoots {
 /// The two ends of the queue: [`EnvelopeRoots`] takes the roots, and [`EnvelopeFetch::run`] gets
 /// them.
 #[must_use]
-pub fn lost_envelopes() -> (EnvelopeRoots, mpsc::UnboundedReceiver<(Root, Slot)>) {
+pub fn lost_envelopes() -> (EnvelopeRoots, WantedRoots) {
     let (lost, told) = mpsc::unbounded_channel();
     (EnvelopeRoots(lost), told)
 }

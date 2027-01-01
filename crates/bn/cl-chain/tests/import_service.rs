@@ -16,11 +16,12 @@ mod support;
 use cl_chain::core::publish::Publisher;
 use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome, Served};
 
-use cl_chain::da::fetch::{FetchResult, Fetcher, Inputs};
+use cl_chain::da::fetch::{FetchResult, Fetcher, Inputs, MAX_AHEAD_BLOCKS};
 use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::events::ChainEvents;
+use cl_chain::fetch::envelopes::lost_envelopes;
 use cl_chain::import::block::{PayloadImportGate, PermitAll};
 use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{arm_core, Installer, Parts};
@@ -1746,6 +1747,50 @@ async fn each_imported_block_is_told_to_the_column_fetch() {
     let results = both.await.unwrap().clone();
     let want = roots[..2].iter().map(|root| (*root, FetchResult::Complete));
     assert_eq!(results, want.collect());
+}
+
+/// #2145: a batch names its next blocks to the fetches before the core has them, each one once and
+/// in order, so their payloads are on the way while the blocks before them import. A batch whose
+/// first block fails, or whose blocks the core has, names nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_names_its_next_blocks_to_the_fetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut blocks, core, config, _env) = devnet(dir.path());
+    blocks.truncate(MAX_AHEAD_BLOCKS + 4);
+    let last = blocks.len() - 1;
+    blocks[last].message.state_root = Root::repeat_byte(0x66);
+    let columns = tempfile::tempdir().unwrap();
+    let inputs = Inputs {
+        sampling: watch::channel(BTreeSet::from([1])).1,
+        head: watch::channel(None).1,
+        finalized: watch::channel(0).1,
+    };
+    let fetch = Fetcher::<Minimal, _, _>::new(
+        Arc::new(NoColumns),
+        Arc::new(NoColumns),
+        Arc::new(ColumnWriter::open_seeded(columns.path()).unwrap()),
+        inputs,
+        Arc::new(|_| Duration::ZERO),
+    )
+    .spawn();
+    let (envelopes, mut named) = lost_envelopes();
+    let serve = |server: ImportServer<Minimal>| server.with_fetch_ahead(fetch, envelopes);
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut batches = Batches::on(core, config, verify, serve).await;
+
+    let body = batches.blocks(&blocks);
+    assert_eq!(result(&batches.import(body).await).0, last as u64);
+    let ahead: Vec<_> = std::iter::from_fn(|| named.try_recv().ok()).collect();
+    let next = blocks[1..].iter();
+    let want = next.map(|b| (b.message.tree_hash_root(), b.message.slot, true));
+    assert_eq!(ahead, want.collect::<Vec<_>>());
+
+    for again in [&blocks[last..], &blocks[..last]] {
+        let body = batches.blocks(again);
+        batches.import(body).await;
+        assert!(named.try_recv().is_err(), "nothing is named");
+    }
+    batches.into_core().await;
 }
 
 /// The blocks that `dir` has a record of, in order.

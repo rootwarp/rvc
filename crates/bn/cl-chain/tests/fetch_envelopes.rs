@@ -3,22 +3,28 @@
 //! The fetcher is driven with injected answers. Deadlines use paused tokio time.
 
 use cl_chain::core::{self, BadEnvelope, Outcome};
-use cl_chain::da::fetch::DaStatuses;
+use cl_chain::da::fetch::{CommittedBlock, DaStatuses, Fetcher, Inputs, MAX_AHEAD_BLOCKS};
 use cl_chain::da::sampling::DaStatus;
+use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::fetch::envelopes::{
     lost_envelopes, Answer, AnswerEnd, EnvelopeFetch, EnvelopeQuery, GotEnvelope, Limits,
-    ReadyEnvelope, RefuseWhy, Reject, ERROR_REST, LIMITED_WAIT, MAX_ATTEMPTS, MAX_HOLDS,
-    MAX_HOLD_WAIT, MAX_REQUESTS, MAX_ROOTS, MAX_ROUND_WAIT, PEER_REST, PEER_ROOTS, PEER_ROOT_EVERY,
-    REFUSED_ROUND_WAIT, REQUEST_TIME, RETRY_EVERY, ROUND_WAIT,
+    ReadyEnvelope, RefuseWhy, Reject, AHEAD_TIME, ERROR_REST, LIMITED_WAIT, MAX_AHEAD_ROOTS,
+    MAX_ATTEMPTS, MAX_HOLDS, MAX_HOLD_WAIT, MAX_REQUESTS, MAX_ROOTS, MAX_ROUND_WAIT,
+    MAX_SECOND_REQUESTS, PEER_REST, PEER_ROOTS, PEER_ROOT_EVERY, REFUSED_ROUND_WAIT, REQUEST_TIME,
+    RETRY_EVERY, ROUND_WAIT, SLOW_AFTER,
 };
+use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
+use cl_chain_columns::ColumnWriter;
 use consensus_types::gloas::{
-    ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadEnvelope,
+    DataColumnSidecar, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests,
+    SignedExecutionPayloadEnvelope,
 };
-use consensus_types::primitives::{Address, Hash32, Root, Slot, U256};
+use consensus_types::primitives::{Address, ColumnIndex, Hash32, KZGCommitment, Root, Slot, U256};
 use consensus_types::Minimal;
 use prometheus_client::registry::Registry;
 use ssz::Encode as _;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -370,9 +376,13 @@ async fn a_request_past_its_time_is_over() {
     fetch.enqueue(root(1), BLOCK_SLOT);
     let start = Instant::now();
     let _ = fetch.next_query(start);
-    assert_eq!(fetch.next_wake(start), Some(start + REQUEST_TIME));
+    // cl-p2p has no second peer for the root.
+    let slow = start + SLOW_AFTER;
+    let second = fetch.next_query(slow).expect("a second request");
+    assert_eq!(fetch.on_answer(second.id, Answer::NoPeer, slow), None);
+    assert_eq!(fetch.next_wake(slow), Some(start + REQUEST_TIME));
     fetch.on_time(start + REQUEST_TIME - Duration::from_millis(1));
-    assert!(fetch.next_query(start).is_none(), "it is out");
+    assert!(fetch.next_query(slow).is_none(), "it is out");
     fetch.on_time(start + REQUEST_TIME);
     assert!(fetch.next_query(start + REQUEST_TIME).is_some());
 }
@@ -566,9 +576,10 @@ async fn an_envelope_without_room_waits_for_the_end_of_the_other_request() {
         assert_eq!(query.roots, [root(byte)]);
         assert_eq!(fetch.on_answer(query.id, no_room("q"), start), None);
     }
-    let now = start + 10 * RETRY_EVERY;
+    let now = start + 2 * RETRY_EVERY;
     assert!(fetch.next_query(now).is_none(), "both wait");
-    assert_eq!(fetch.next_wake(now), Some(start + REQUEST_TIME));
+    // Only the request that is out has a time: the one at which its root gets a second request.
+    assert_eq!(fetch.next_wake(now), Some(start + SLOW_AFTER));
 
     // The other request ends: with an answer, or at its time.
     let mut now = now;
@@ -921,11 +932,36 @@ async fn filled_stays_bounded() {
     );
 }
 
-/// A root goes out only while the data of its block is available. The wait uses no attempt, and it ends in
-/// the turn in which the data comes.
+/// #2145: a root goes out while the columns of its block are on their way. Its envelope waits here for
+/// them, and goes to the core when the data is available.
+#[tokio::test]
+async fn a_root_is_asked_for_while_the_columns_of_its_block_come() {
+    let pending = DaStatuses::from([(root(1), DaStatus::Pending)]);
+    let (statuses, mut fetch) = fetch_with(pending);
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    let now = Instant::now();
+    let query = fetch.next_query(now).expect("the columns are on their way");
+    assert_eq!(query.roots, [root(1)]);
+    let one = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "p");
+    assert_eq!(answer(&mut fetch, one, now), None);
+    assert!(fetch.hooked_next_ready(now).is_none(), "no data yet");
+    assert!(
+        fetch.next_query(now + MAX_ROUND_WAIT).is_none(),
+        "asked once"
+    );
+
+    data_comes(&statuses, root(1));
+    assert_eq!(
+        fetch.hooked_next_ready(now).expect("the envelope").root,
+        root(1)
+    );
+}
+
+/// A root goes out only while the data of its block is available or on its way. The wait uses no attempt,
+/// and it ends in the turn in which the data comes.
 #[tokio::test]
 async fn a_root_waits_for_the_data_of_its_block() {
-    for status in [None, Some(DaStatus::Pending), Some(DaStatus::Unavailable)] {
+    for status in [None, Some(DaStatus::Unavailable)] {
         let (statuses, mut fetch) = fetch_with(DaStatuses::new());
         data_comes(&statuses, root(2));
         if let Some(status) = status {
@@ -938,7 +974,7 @@ async fn a_root_waits_for_the_data_of_its_block() {
         let now = Instant::now();
         let query = fetch.next_query(now).expect("the root with data");
         assert_eq!(query.roots, [root(2)], "{status:?}");
-        assert!(fetch.next_query(now + MAX_ROUND_WAIT).is_none());
+        assert!(fetch.next_query(now).is_none());
 
         data_comes(&statuses, root(1));
         let query = fetch.next_query(now).expect("the data is there");
@@ -1288,5 +1324,586 @@ async fn one_peer_gives_each_envelope_within_its_limit() {
     came.sort_unstable();
     assert_eq!(came, (0..ROOTS).map(numbered).collect::<Vec<_>>());
     assert!(start.elapsed() >= PEER_ROOT_EVERY * (ROOTS - PEER_ROOTS) as u32);
+    driver.abort();
+}
+
+/// #2145: the root of a block that the core does not have yet is asked for at once. Its envelope waits
+/// for the block and for the data of the block. A root whose block never comes leaves the queue.
+#[tokio::test]
+async fn a_root_of_a_block_that_is_ahead_is_asked_for_and_waits_for_its_block() {
+    let (statuses, mut fetch) = fetch_with(DaStatuses::new());
+    let now = Instant::now();
+    fetch.enqueue_ahead(root(1), BLOCK_SLOT, now);
+    fetch.enqueue_ahead(root(2), BLOCK_SLOT, now);
+    let query = fetch.next_query(now).expect("no wait for the block");
+    assert_eq!(query.roots, [root(1), root(2)]);
+    let both = vec![chunk(root(1), BLOCK_DIGEST), chunk(root(2), BLOCK_DIGEST)];
+    assert_eq!(answer(&mut fetch, chunks(both, "p"), now), None);
+    assert!(
+        fetch.hooked_next_ready(now).is_none(),
+        "the core has no block"
+    );
+    assert_eq!(fetch.next_wake(now), Some(now + AHEAD_TIME));
+
+    data_comes(&statuses, root(1));
+    assert_eq!(
+        fetch.hooked_next_ready(now).expect("the envelope").root,
+        root(1)
+    );
+    fetch.on_time(now + AHEAD_TIME);
+    assert!(fetch.contains(root(1)) && !fetch.contains(root(2)));
+
+    for n in 0..2 * MAX_AHEAD_ROOTS {
+        fetch.enqueue_ahead(numbered(n), BLOCK_SLOT, now);
+    }
+    assert_eq!(
+        fetch.len(),
+        1 + MAX_AHEAD_ROOTS,
+        "the roots ahead have a limit"
+    );
+}
+
+/// The tries of a root while its block was ahead do not count when the core asks for it.
+#[tokio::test]
+async fn a_root_that_no_peer_had_ahead_starts_again_when_a_block_waits_for_it() {
+    let (statuses, mut fetch) = fetch_with(DaStatuses::new());
+    let now = Instant::now();
+    fetch.enqueue_ahead(root(1), BLOCK_SLOT, now);
+    for _ in 0..MAX_ATTEMPTS {
+        assert!(fetch.next_query(now).is_some(), "a request");
+        assert_eq!(answer(&mut fetch, missed("p"), now), None);
+    }
+    assert!(fetch.next_query(now).is_none(), "the round is over");
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    assert!(
+        fetch.next_query(now).is_none(),
+        "the core has no data of it"
+    );
+    data_comes(&statuses, root(1));
+    assert!(fetch.next_query(now).is_some(), "a block waits for it");
+}
+
+/// A request that is out for [`SLOW_AFTER`] keeps its place. The root of it that a block waits for gets
+/// a second request, with no attempt used, and the envelope that comes first counts once.
+#[tokio::test]
+async fn a_needed_root_of_a_slow_request_goes_to_a_second_peer() {
+    let (statuses, mut fetch) = fetch_with(DaStatuses::new());
+    let now = Instant::now();
+    fetch.enqueue_ahead(root(1), BLOCK_SLOT, now);
+    fetch.enqueue_ahead(root(2), BLOCK_SLOT, now);
+    let slow = fetch.next_query(now).expect("a request");
+    assert_eq!(
+        fetch.next_wake(now),
+        Some(now + AHEAD_TIME),
+        "no block waits"
+    );
+    fetch.on_time(now + SLOW_AFTER);
+    assert!(
+        fetch.next_query(now + SLOW_AFTER).is_none(),
+        "no block waits"
+    );
+    // The core has the first block now, and asks for its payload: a block waits for it.
+    statuses.send_modify(|all| {
+        all.insert(root(1), DaStatus::Pending);
+    });
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    assert_eq!(fetch.next_wake(now), Some(now + SLOW_AFTER));
+    assert!(fetch.next_query(now).is_none(), "not before its time");
+    let second = fetch.next_query(now + SLOW_AFTER).expect("a second peer");
+    assert_eq!((second.roots, second.exclude.len()), (vec![root(1)], 0));
+    assert!(
+        fetch.next_query(now + SLOW_AFTER).is_none(),
+        "the other root stays"
+    );
+
+    let one = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "fast");
+    assert_eq!(fetch.on_answer(second.id, one, now + SLOW_AFTER), None);
+    let both = vec![chunk(root(1), BLOCK_DIGEST), chunk(root(2), BLOCK_DIGEST)];
+    let late = now + 2 * SLOW_AFTER;
+    assert_eq!(fetch.on_answer(slow.id, chunks(both, "slow"), late), None);
+    data_comes(&statuses, root(1));
+    data_comes(&statuses, root(2));
+    let first = fetch.hooked_next_ready(late).expect("the envelope");
+    assert_eq!((first.root, first.peer.as_deref()), (root(1), Some("fast")));
+    fetch.imported(root(1));
+    let other = fetch.hooked_next_ready(late).expect("the other envelope");
+    assert_eq!((other.root, other.peer.as_deref()), (root(2), Some("slow")));
+    fetch.imported(root(2));
+    assert!(fetch.is_empty() && fetch.next_query(late + MAX_ROUND_WAIT).is_none());
+}
+
+/// The requests of `fetch` in `time` from `now` on, each one without an answer: `(when, roots,
+/// exclude)` of each.
+fn silent(
+    fetch: &mut EnvelopeFetch<E>,
+    now: Instant,
+    time: Duration,
+) -> Vec<(Duration, usize, usize)> {
+    let mut sent = Vec::new();
+    for second in 0..time.as_secs() {
+        let at = now + Duration::from_secs(second);
+        fetch.on_time(at);
+        while let Some(query) = fetch.next_query(at) {
+            sent.push((at - now, query.roots.len(), query.exclude.len()));
+        }
+    }
+    sent
+}
+
+/// A root has one second request in an attempt, and the attempt is over when both requests are:
+/// with peers that do not answer, a block costs two requests in the time of a request, and its
+/// rounds wait as those of each other root. A second request is not the start of the next one.
+#[tokio::test]
+async fn a_root_has_one_second_request_in_an_attempt() {
+    let mut fetch = fetch();
+    let now = Instant::now();
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    // The second request ends SLOW_AFTER after the first one, and only then is the attempt over.
+    let attempt = REQUEST_TIME + SLOW_AFTER;
+    let sent = silent(&mut fetch, now, attempt * u32::from(MAX_ATTEMPTS));
+    let starts: Vec<Duration> = (0..u32::from(MAX_ATTEMPTS)).map(|n| attempt * n).collect();
+    let expected: Vec<_> = starts
+        .iter()
+        .flat_map(|start| [(*start, 1, 0), (*start + SLOW_AFTER, 1, 0)])
+        .collect();
+    assert_eq!(sent, expected, "two requests in an attempt");
+    let round = now + attempt * u32::from(MAX_ATTEMPTS);
+    fetch.on_time(round);
+    assert!(fetch.next_query(round).is_none(), "the round is over");
+    assert_eq!(fetch.next_wake(round), Some(round + ROUND_WAIT));
+
+    // Both peers of an attempt are left out of the next one, whichever request ended first.
+    let mut fetch = self::fetch();
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    let first = fetch.next_query(now).expect("a request");
+    let second = fetch.next_query(now + SLOW_AFTER).expect("a second peer");
+    assert_eq!(
+        fetch.on_answer(first.id, missed("a"), now + SLOW_AFTER),
+        None
+    );
+    assert!(fetch.next_query(now + SLOW_AFTER).is_none(), "one is out");
+    assert_eq!(
+        fetch.on_answer(second.id, missed("b"), now + SLOW_AFTER),
+        None
+    );
+    let next = fetch
+        .next_query(now + SLOW_AFTER)
+        .expect("the next attempt");
+    assert_eq!(next.exclude, ["a", "b"]);
+}
+
+/// cl-p2p has no second peer: the other roots of that request get no second request, so one
+/// connected peer is not asked once for each root.
+#[tokio::test]
+async fn a_second_request_without_a_peer_is_the_last_one_of_its_request() {
+    let mut fetch = fetch();
+    let now = Instant::now();
+    for byte in 1..=3 {
+        fetch.enqueue(root(byte), BLOCK_SLOT);
+    }
+    let first = fetch.next_query(now).expect("a request");
+    let slow = now + SLOW_AFTER;
+    let second = fetch.next_query(slow).expect("a second request");
+    assert_eq!(second.roots, [root(1)]);
+    assert_eq!(fetch.on_answer(second.id, Answer::NoPeer, slow), None);
+    assert!(
+        fetch.next_query(slow).is_none(),
+        "no peer for the next root"
+    );
+    assert_eq!(fetch.next_wake(slow), Some(now + REQUEST_TIME));
+    let all = (1..=3)
+        .map(|byte| chunk(root(byte), BLOCK_DIGEST))
+        .collect();
+    assert_eq!(fetch.on_answer(first.id, chunks(all, "p"), slow), None);
+    assert_eq!(
+        fetch.hooked_next_ready(slow).map(|item| item.root),
+        Some(root(1))
+    );
+}
+
+/// The first request of a root gives an envelope that never imports, while its second request is
+/// out: the root waits for that one, and no third request goes out.
+#[tokio::test]
+async fn a_root_whose_second_request_is_out_waits_for_it() {
+    let mut fetch = fetch();
+    let now = Instant::now();
+    let item = fetched(&mut fetch, root(1), now);
+    let contents = Outcome::InvalidEnvelope(BadEnvelope::Contents("gas limit".into()));
+    fetch.settle(item, Some(&contents), now);
+    let first = fetch.next_query(now).expect("another peer");
+    let slow = now + SLOW_AFTER;
+    let second = fetch.next_query(slow).expect("a second request");
+    let same = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "q");
+    assert_eq!(fetch.on_answer(first.id, same, slow), None);
+    assert!(
+        fetch.next_query(slow).is_none(),
+        "the second request is out"
+    );
+    let other = chunks(vec![other_chunk(root(1))], "r");
+    assert_eq!(fetch.on_answer(second.id, other, slow), None);
+    assert!(
+        fetch.hooked_next_ready(slow).is_some(),
+        "the other envelope"
+    );
+}
+
+/// An envelope of a block that is ahead makes room for the other roots. It is not asked for again
+/// before the data of its block is available: it would make room again, and come again.
+#[tokio::test]
+async fn an_envelope_ahead_that_made_room_waits_for_the_data_of_its_block() {
+    let one = chunk(root(1), BLOCK_DIGEST).ssz.len();
+    let (statuses, fetch) = fetch_with(DaStatuses::new());
+    let mut fetch = fetch.with_limits(Limits {
+        max_waiting_bytes: one,
+        ..Limits::default()
+    });
+    let now = Instant::now();
+    for byte in 1..=2 {
+        fetch.enqueue_ahead(root(byte), BLOCK_SLOT, now);
+    }
+    let _ = fetch.next_query(now);
+    let items = (1..=2).map(|byte| chunk(root(byte), BLOCK_DIGEST));
+    answer(&mut fetch, chunks(items.collect(), "p"), now);
+    assert_eq!(fetch.waiting_bytes(), 2 * one);
+
+    fetch.enqueue_ahead(root(3), BLOCK_SLOT, now);
+    assert_eq!(fetch.next_query(now).expect("room").roots, [root(3)]);
+    assert_eq!(fetch.waiting_bytes(), one);
+    answer(&mut fetch, Answer::NoPeer, now);
+    assert!(
+        fetch.next_query(now).is_none(),
+        "not the one that made room"
+    );
+    data_comes(&statuses, root(1));
+    assert_eq!(fetch.next_query(now).expect("its data").roots, [root(1)]);
+}
+
+/// A root that a block waits for goes before the roots of blocks that are ahead. A request that
+/// names only such roots does not take the last place. The second request of a root that a block
+/// waits for has a place of its own: each request that is out stays out, and its answer counts.
+#[tokio::test]
+async fn a_root_that_a_block_waits_for_goes_before_the_roots_that_are_ahead() {
+    let mut fetch = limited(Limits {
+        max_roots: 1,
+        ..Limits::default()
+    });
+    let now = Instant::now();
+    for byte in 1..=3 {
+        fetch.enqueue_ahead(root(byte), BLOCK_SLOT, now);
+    }
+    fetch.enqueue(root(9), BLOCK_SLOT);
+    let first = fetch.next_query(now).expect("a request");
+    assert_eq!(first.roots, [root(9)], "a block waits for it");
+    assert!(fetch.next_query(now).is_none(), "the last place");
+    let one = chunks(vec![chunk(root(9), BLOCK_DIGEST)], "p");
+    assert_eq!(fetch.on_answer(first.id, one, now), None);
+
+    let early = fetch.next_query(now).expect("a request");
+    assert_eq!(early.roots, [root(1)]);
+    assert!(fetch.next_query(now).is_none(), "the last place");
+    fetch.enqueue(root(8), BLOCK_SLOT);
+    let needed = fetch.next_query(now).expect("its place");
+    assert_eq!(needed.roots, [root(8)]);
+    assert_eq!(fetch.open().count(), MAX_REQUESTS);
+
+    let slow = now + SLOW_AFTER;
+    assert_eq!(fetch.next_wake(now), Some(slow));
+    let second = fetch.next_query(slow).expect("a second request");
+    assert_eq!(second.roots, [root(8)]);
+    let open: Vec<u64> = fetch.open().collect();
+    assert_eq!(open, [early.id, needed.id, second.id], "each one stays out");
+    assert_eq!(open.len(), MAX_REQUESTS + MAX_SECOND_REQUESTS);
+    assert!(fetch.next_query(slow).is_none(), "no place is left");
+    let late = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "p");
+    assert_eq!(fetch.on_answer(early.id, late, slow), None);
+    let one = chunks(vec![chunk(root(8), BLOCK_DIGEST)], "q");
+    assert_eq!(fetch.on_answer(second.id, one, slow), None);
+    assert_eq!(fetch.on_answer(needed.id, missed("r"), slow), None);
+    // The answer of the early request counted: the next root that is ahead goes out.
+    let next = fetch.next_query(slow).expect("a request");
+    assert_eq!((next.roots, next.exclude.len()), (vec![root(2)], 0));
+    assert_eq!(
+        fetch.waiting_bytes(),
+        3 * chunk(root(1), BLOCK_DIGEST).ssz.len()
+    );
+}
+
+/// cl-p2p did not send a second request, because its places were in use. That ends no second
+/// request: the root gets one again after [`RETRY_EVERY`], and the call used nothing of the attempt.
+#[tokio::test]
+async fn a_second_request_that_cl_p2p_did_not_send_is_sent_again() {
+    let mut fetch = fetch();
+    let now = Instant::now();
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    let first = fetch.next_query(now).expect("a request");
+    let slow = now + SLOW_AFTER;
+    let second = fetch.next_query(slow).expect("a second request");
+    assert_eq!(fetch.on_answer(second.id, Answer::NotSent, slow), None);
+    assert!(fetch.next_query(slow).is_none(), "not at once");
+    assert_eq!(fetch.next_wake(slow), Some(slow + RETRY_EVERY));
+    let again = fetch
+        .next_query(slow + RETRY_EVERY)
+        .expect("a second request");
+    assert_eq!((again.roots, again.exclude.len()), (vec![root(1)], 0));
+    let open: Vec<u64> = fetch.open().collect();
+    assert_eq!(open, [first.id, again.id]);
+}
+
+/// The places of cl-p2p for envelope requests by root, as `cl_p2p::rpc::envelopes` has them:
+/// `MAX_ENVELOPE_REQUESTS` (2) answers, and `ONE_ROOT_REQUESTS` (1) more to a request that names one
+/// root. cl-p2p has a place until the peer answers, whatever the caller does. Another caller can
+/// have the one more place until `other_until`.
+struct P2pPlaces {
+    /// The open answers, and those of them with more than one root.
+    open: Mutex<(usize, usize)>,
+    other_until: Option<Instant>,
+    /// The requests that got no place, and the most answers open at once.
+    refused: Mutex<Vec<Vec<Root>>>,
+    most: Mutex<usize>,
+}
+
+struct P2pPlace(Arc<P2pPlaces>, bool);
+
+impl P2pPlaces {
+    fn new(other_until: Option<Instant>) -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::default(),
+            other_until,
+            refused: Mutex::default(),
+            most: Mutex::default(),
+        })
+    }
+
+    fn take(self: &Arc<Self>, roots: &[Root]) -> Option<P2pPlace> {
+        let other = self.other_until.is_some_and(|until| Instant::now() < until);
+        let is_many = roots.len() > 1;
+        let mut open = self.open.lock().unwrap();
+        if open.0 + usize::from(other) >= 3 || (is_many && open.1 >= 2) {
+            self.refused.lock().unwrap().push(roots.to_vec());
+            return None;
+        }
+        *open = (open.0 + 1, open.1 + usize::from(is_many));
+        let mut most = self.most.lock().unwrap();
+        *most = open.0.max(*most);
+        Some(P2pPlace(Arc::clone(self), is_many))
+    }
+}
+
+impl Drop for P2pPlace {
+    fn drop(&mut self) {
+        let mut open = self.0.open.lock().unwrap();
+        *open = (open.0 - 1, open.1 - usize::from(self.1));
+    }
+}
+
+/// [`EnvelopeFetch::run`] on `places`: the first two requests get no answer, and each later one
+/// gets its envelopes at once. Returns the roots of each request that cl-p2p took, and the time of
+/// the import of the envelope of `root(9)` after the core asked for it.
+async fn run_with_two_silent_peers(places: Arc<P2pPlaces>) -> (Vec<Vec<Root>>, Duration) {
+    let (roots, lost) = lost_envelopes();
+    let (_finality, finalized) = watch::channel(0);
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let ask = {
+        let (places, taken) = (Arc::clone(&places), Arc::clone(&taken));
+        move |query: EnvelopeQuery| {
+            let place = places.take(&query.roots);
+            let turn = place.as_ref().map(|_| {
+                let mut taken = taken.lock().unwrap();
+                taken.push(query.roots.clone());
+                taken.len()
+            });
+            async move {
+                let Some(turn) = turn else {
+                    return Answer::NotSent;
+                };
+                if turn <= 2 {
+                    std::future::pending::<()>().await;
+                }
+                drop(place);
+                let items = query.roots.iter().map(|root| chunk(*root, BLOCK_DIGEST));
+                chunks(items.collect(), "fast")
+            }
+        }
+    };
+    let (done, mut imported) = mpsc::unbounded_channel();
+    let import = move |envelope: SignedExecutionPayloadEnvelope<E>| {
+        let block_root = envelope.message.beacon_block_root;
+        let _ = done.send(block_root);
+        async move { Some(Outcome::PayloadVerified { block_root }) }
+    };
+    let driver = tokio::spawn(fetch().run(ask, import, lost, finalized));
+    // Two blocks of a batch are ahead, and then a block waits for the payload of another one.
+    roots.ask_ahead(root(1), BLOCK_SLOT);
+    roots.ask_ahead(root(2), BLOCK_SLOT);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let start = Instant::now();
+    roots.ask(root(9), BLOCK_SLOT);
+    let got = tokio::time::timeout(REQUEST_TIME / 2, imported.recv()).await;
+    assert_eq!(got.expect("a second peer gives it"), Some(root(9)));
+    driver.abort();
+    let taken = taken.lock().unwrap().clone();
+    (taken, start.elapsed())
+}
+
+/// #2145, through [`EnvelopeFetch::run`] with the limit of cl-p2p in place: a request for blocks
+/// that are ahead and the request of a root that a block waits for are out, to peers that do not
+/// answer. The second request of that root has a place at cl-p2p, and no request is refused.
+#[tokio::test(start_paused = true)]
+async fn the_second_request_has_a_place_at_cl_p2p_while_two_requests_are_out() {
+    let places = P2pPlaces::new(None);
+    let (taken, took) = run_with_two_silent_peers(Arc::clone(&places)).await;
+    let early = vec![root(1), root(2)];
+    assert_eq!(taken, [early, vec![root(9)], vec![root(9)]]);
+    assert_eq!(took, SLOW_AFTER);
+    assert_eq!(*places.refused.lock().unwrap(), Vec::<Vec<Root>>::new());
+    assert_eq!(
+        *places.most.lock().unwrap(),
+        MAX_REQUESTS + MAX_SECOND_REQUESTS
+    );
+}
+
+/// The same, while another caller of cl-p2p has the third place for a second: cl-p2p refuses the
+/// second request as overloaded. That does not end the second requests of the root: the fetch
+/// asks again each [`RETRY_EVERY`], and the envelope comes when the place is free.
+#[tokio::test(start_paused = true)]
+async fn a_full_cl_p2p_does_not_end_the_second_requests() {
+    let busy = SLOW_AFTER + RETRY_EVERY + RETRY_EVERY / 2;
+    let places = P2pPlaces::new(Some(Instant::now() + busy));
+    let (taken, took) = run_with_two_silent_peers(Arc::clone(&places)).await;
+    assert_eq!(taken.len(), 3);
+    assert_eq!(took, SLOW_AFTER + 2 * RETRY_EVERY);
+    let refused = places.refused.lock().unwrap().clone();
+    assert_eq!(refused, [vec![root(9)], vec![root(9)]]);
+}
+
+/// The time of one answer of a peer.
+const D: Duration = Duration::from_secs(1);
+const SAMPLED: [ColumnIndex; 2] = [3, 9];
+
+/// Peers that give each column that is asked for, [`D`] after the request.
+struct SlowPeers;
+
+impl ColumnSource for SlowPeers {
+    async fn by_root(
+        &self,
+        root: Root,
+        columns: BTreeSet<ColumnIndex>,
+        _: Vec<String>,
+        _: Duration,
+    ) -> Fetched {
+        tokio::time::sleep(D).await;
+        let sidecar = |index| DataColumnSidecar::<E> {
+            index,
+            column: vec![vec![0; 2048].try_into().unwrap()].try_into().unwrap(),
+            kzg_proofs: vec![[1; 48]].try_into().unwrap(),
+            slot: slot_of(root),
+            beacon_block_root: root,
+        };
+        Fetched {
+            peer: Some("p".into()),
+            columns: columns
+                .into_iter()
+                .map(|i| sidecar(i).as_ssz_bytes())
+                .collect(),
+            none_left: false,
+        }
+    }
+}
+
+struct ValidKzg;
+
+impl KzgVerifier for ValidKzg {
+    async fn verify_cells(
+        &self,
+        _: Vec<ethswarm_proto::verify::KzgCellProof>,
+        _: Duration,
+    ) -> KzgOutcome {
+        KzgOutcome::Valid
+    }
+}
+
+fn slot_of(root: Root) -> Slot {
+    100 + Slot::from(root[0])
+}
+
+fn block(n: u8) -> CommittedBlock {
+    CommittedBlock {
+        root: root(n),
+        parent: root(n - 1),
+        slot: slot_of(root(n)),
+        commitments: [KZGCommitment::from([7; 48])].into(),
+    }
+}
+
+/// #2145: a batch of blocks, each on the payload of the one before it, as range sync brings them a long
+/// time after their slots. Each peer answers [`D`] after a request. The columns and the envelope of a
+/// block were two requests after its import, one after the other: 2 D for each block. Now the next
+/// blocks of the batch are named before the core has them, and the envelope is asked for with the
+/// columns, so the whole batch takes about one D.
+#[tokio::test(start_paused = true)]
+async fn the_payloads_of_a_batch_come_ahead_of_its_blocks() {
+    const BLOCKS: u8 = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+    let (_sampling, sampling) = watch::channel(BTreeSet::from(SAMPLED));
+    let (_head, head) = watch::channel(None);
+    let (_finality, finalized) = watch::channel(0);
+    let inputs = Inputs {
+        sampling,
+        head,
+        finalized: finalized.clone(),
+    };
+    let payload_is_due = Arc::new(|_| Duration::ZERO);
+    let columns = Fetcher::<E, _, _>::new(
+        Arc::new(SlowPeers),
+        Arc::new(ValidKzg),
+        Arc::clone(&store),
+        inputs,
+        payload_is_due,
+    )
+    .spawn();
+
+    let (roots, lost) = lost_envelopes();
+    let ask = |query: EnvelopeQuery| async move {
+        tokio::time::sleep(D).await;
+        let items = query
+            .roots
+            .iter()
+            .map(|root| chunk(*root, digest_at(slot_of(*root))));
+        chunks(items.collect(), "p")
+    };
+    let (done, mut verified) = mpsc::unbounded_channel();
+    let import = move |envelope: SignedExecutionPayloadEnvelope<E>| {
+        let block_root = envelope.message.beacon_block_root;
+        done.send(block_root).unwrap();
+        async move { Some(Outcome::PayloadVerified { block_root }) }
+    };
+    let mut registry = Registry::default();
+    let envelopes = EnvelopeFetch::<E>::new(Arc::new(digest_at), columns.statuses(), &mut registry);
+    let driver = tokio::spawn(envelopes.run(ask, import, lost, finalized));
+
+    // What `ImportBatch` and the core do for each block of the batch.
+    let start = Instant::now();
+    let mut named = 1;
+    for n in 1..=BLOCKS {
+        columns.committed(block(n));
+        while named < BLOCKS.min(n + MAX_AHEAD_BLOCKS as u8) {
+            named += 1;
+            columns.expected(block(named));
+            roots.ask_ahead(root(named), slot_of(root(named)));
+        }
+        // The next block waits for this payload.
+        columns.needed(block(n));
+        roots.ask(root(n), slot_of(root(n)));
+        let payload = tokio::time::timeout(60 * D, verified.recv()).await;
+        assert_eq!(payload.expect("the payload comes"), Some(root(n)));
+    }
+    let took = start.elapsed();
+    assert_eq!(took, D, "for {BLOCKS} blocks");
+    for n in 1..=BLOCKS {
+        let stored = store.reader().columns_for_root(&root(n).0).unwrap();
+        let stored: Vec<_> = stored.into_iter().map(|(index, _)| index).collect();
+        assert_eq!(stored, SAMPLED, "block {n}");
+    }
     driver.abort();
 }

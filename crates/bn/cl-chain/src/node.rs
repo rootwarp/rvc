@@ -69,7 +69,10 @@
 //!   availability check of the core. The columns come from gossip, and by root if gossip did not bring them.
 //!   They go to the column env, and the old ones leave it.
 //! - The fetch of the payload envelopes that a block needs and gossip did not bring
-//!   ([`crate::fetch::envelopes`]), once the data of its block is available.
+//!   ([`crate::fetch::envelopes`]), while the data of its block is available or on its way.
+//! - Both fetches start for the next blocks of an `ImportBatch` before the core has them
+//!   ([`crate::import::service`]). What comes for such a block is held as bytes inside the caps below,
+//!   and is checked after the block is committed.
 //!
 //! # Memory
 //!
@@ -251,6 +254,7 @@ pub async fn serve<E: Preset>(
     let (head, head_seen) = watch::channel(None);
     let (finalized, final_seen) = watch::channel(0);
     let (lost, told) = lost_envelopes();
+    let next_roots = lost.clone();
     let column_publish = crate::gossip::publish::Publisher::new(net.clone());
     let (core, items) = queue::<E>(CORE_QUEUE);
     let source = {
@@ -514,6 +518,7 @@ pub async fn serve<E: Preset>(
     });
     let imports = imports
         .with_payload_wait(PARENT_PAYLOAD_WAIT)
+        .with_fetch_ahead(columns.fetch.clone(), next_roots)
         .with_decoding(decoding)
         .with_anchor_install(Arc::new(installer))
         .with_parent_fetch(parents)

@@ -10,8 +10,10 @@
 //! # Memory
 //!
 //! At most [`MAX_ENVELOPE_REQUESTS`] answers are open, and a request past that is refused and does
-//! not wait. Together the answers hold at most [`MAX_ENVELOPE_BYTES`] (32 MiB), however many roots
-//! they name. An answer takes the [`envelope_share`] of each chunk once its length prefix is there,
+//! not wait. A by-root request that names one root has [`ONE_ROOT_REQUESTS`] more place: cl-chain
+//! asks a second peer for the one envelope that a block waits for, while its two requests are out
+//! (#2145). The bytes do not change with that place. Together the answers hold at most
+//! [`MAX_ENVELOPE_BYTES`] (32 MiB), however many roots they name. An answer takes the [`envelope_share`] of each chunk once its length prefix is there,
 //! before the body is read, and has it until the caller drops the answer. An envelope of
 //! [`MAX_PAYLOAD_SIZE`](caps::MAX_PAYLOAD_SIZE) has a share of 21.7 MiB, so one always fits when no
 //! other answer is open. Two such answers do not fit together: the second one is refused.
@@ -75,8 +77,12 @@ use tokio::time::Instant;
 /// Open envelope answers, over every peer.
 pub const MAX_ENVELOPE_REQUESTS: usize = 2;
 
+/// One more open answer, for a by-root request that names one root. Its envelope takes its share of
+/// [`MAX_ENVELOPE_BYTES`] as each other one.
+pub const ONE_ROOT_REQUESTS: usize = 1;
+
 /// Bytes our envelope answers hold together. The 32 MiB row of the req/resp table in
-/// [`super::by_root`]: two answers under `MemoryMax=1152M`.
+/// [`super::by_root`]: two answers, and one more of one root, under `MemoryMax=1152M`.
 pub const MAX_ENVELOPE_BYTES: usize = 32 << 20;
 
 /// The bytes that an envelope of SSZ length `ssz_len` takes of [`MAX_ENVELOPE_BYTES`]: the SSZ, and
@@ -191,33 +197,52 @@ pub struct EnvelopesAsked {
     pub place: EnvelopePlace,
 }
 
-/// What is left of [`MAX_ENVELOPE_REQUESTS`]. The codec has the bytes.
+/// What is left of [`MAX_ENVELOPE_REQUESTS`], and of [`ONE_ROOT_REQUESTS`] in the by-root pool. The
+/// codec has the bytes.
 #[derive(Debug)]
 pub(crate) struct EnvelopePool {
+    /// Each open answer.
     requests: Arc<Semaphore>,
+    /// The open answers to requests that name more than one envelope.
+    many: Arc<Semaphore>,
 }
 
 impl EnvelopePool {
-    /// The whole pool.
+    /// The whole pool of [`MAX_ENVELOPE_REQUESTS`].
     pub(crate) fn new() -> Self {
+        Self::with_places(MAX_ENVELOPE_REQUESTS)
+    }
+
+    /// The whole pool with [`ONE_ROOT_REQUESTS`] more for a request of one envelope.
+    pub(crate) fn with_one_root() -> Self {
+        Self::with_places(MAX_ENVELOPE_REQUESTS + ONE_ROOT_REQUESTS)
+    }
+
+    fn with_places(places: usize) -> Self {
         Self {
-            requests: Arc::new(Semaphore::new(MAX_ENVELOPE_REQUESTS)),
+            requests: Arc::new(Semaphore::new(places)),
+            many: Arc::new(Semaphore::new(MAX_ENVELOPE_REQUESTS)),
         }
     }
 
-    /// One answer's place; `None` when [`MAX_ENVELOPE_REQUESTS`] are open.
-    pub(crate) fn reserve(&self) -> Option<EnvelopePlace> {
+    /// The place of one answer with at most `envelopes` envelopes; `None` when the pool is full.
+    /// At most [`MAX_ENVELOPE_REQUESTS`] answers with more than one envelope are open.
+    pub(crate) fn reserve(&self, envelopes: usize) -> Option<EnvelopePlace> {
+        let many = match envelopes {
+            0 | 1 => None,
+            _ => Some(Arc::clone(&self.many).try_acquire_owned().ok()?),
+        };
         let request = Arc::clone(&self.requests).try_acquire_owned().ok()?;
         Some(EnvelopePlace {
-            _request: Arc::new(request),
+            _request: Arc::new((request, many)),
         })
     }
 }
 
-/// One of [`MAX_ENVELOPE_REQUESTS`], given back with the last clone.
+/// The place of one open envelope answer, given back with the last clone.
 #[derive(Debug, Clone)]
 pub struct EnvelopePlace {
-    _request: Arc<OwnedSemaphorePermit>,
+    _request: Arc<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)>,
 }
 
 /// Why no peer was asked.

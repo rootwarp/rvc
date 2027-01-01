@@ -32,6 +32,20 @@
 //! still needs the payload then gets the answer of the table below, as it does at once without the
 //! wait. A failed envelope of the parent in the batch is the cause, and nothing waits for another one.
 //!
+//! # The next blocks of a batch
+//!
+//! Each payload needs two answers of a peer: the sampling columns of its block, and its envelope. One
+//! after the other for each block, they were 199 s of the 209 s that 64 blocks took on Hoodi (#2145).
+//! With [`ImportServer::with_fetch_ahead`] the fetches get the next [`MAX_AHEAD_BLOCKS`] blocks of the
+//! batch at once: when a block is committed, and when a block waits for the payload of its parent. So
+//! the requests of those blocks are out together. A batch whose first block fails names nothing, and
+//! a block that the core had before names nothing.
+//!
+//! A block that is named is not verified. Only its root, its slot and the commitments of its bid go
+//! to the fetches, and the root is computed here, so it fixes the other two. What comes for it is
+//! held as bytes, and is checked after the core committed the block
+//! ([`crate::da::fetch`], [`crate::fetch::envelopes`]: "Ahead of a batch").
+//!
 //! # The answer
 //!
 //! `imported` counts the blocks that the core has: imported now, or before. So a batch that comes
@@ -82,8 +96,9 @@
 
 use crate::core::publish::ChainViews;
 use crate::core::{CoreSender, Outcome, Served, SubmitError};
-use crate::da::fetch::{ColumnFetch, CommittedBlock};
+use crate::da::fetch::{ColumnFetch, CommittedBlock, MAX_AHEAD_BLOCKS};
 use crate::engine::reach::ElReach;
+use crate::fetch::envelopes::EnvelopeRoots;
 use crate::fetch::ParentHandle;
 use crate::gossip::server::{stopped, stopping};
 use crate::import::backfill::{Backfill, BackfillError};
@@ -176,6 +191,7 @@ impl<E: Preset> ImportServer<E> {
                 place: None,
                 decoding: Arc::new(Semaphore::new(1)),
                 payload_wait: None,
+                ahead: None,
             },
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
@@ -226,6 +242,14 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_payload_wait(mut self, wait: Duration) -> Self {
         self.importer.payload_wait = Some(wait);
+        self
+    }
+
+    /// The same server that names the next blocks of each batch to `columns` and to `envelopes`
+    /// before the core has them (see [The next blocks of a batch](self#the-next-blocks-of-a-batch)).
+    #[must_use]
+    pub fn with_fetch_ahead(mut self, columns: ColumnFetch, envelopes: EnvelopeRoots) -> Self {
+        self.importer.ahead = Some((columns, envelopes));
         self
     }
 
@@ -417,6 +441,8 @@ struct Importer<E: Preset> {
     decoding: Arc<Semaphore>,
     /// `None` until [`ImportServer::with_payload_wait`].
     payload_wait: Option<Duration>,
+    /// `None` until [`ImportServer::with_fetch_ahead`].
+    ahead: Option<(ColumnFetch, EnvelopeRoots)>,
 }
 
 impl<E: Preset> Clone for Importer<E> {
@@ -431,6 +457,7 @@ impl<E: Preset> Clone for Importer<E> {
             place: self.place.clone(),
             decoding: Arc::clone(&self.decoding),
             payload_wait: self.payload_wait,
+            ahead: self.ahead.clone(),
         }
     }
 }
@@ -533,24 +560,35 @@ impl<E: Preset> Importer<E> {
         let mut failed = Vec::new();
         let mut verified = self.core.verified_payloads();
         let waits_until = self.payload_wait.map(|wait| Instant::now() + wait);
-        for (at, wire) in (0u32..).zip(batch.blocks) {
+        let blocks = batch.blocks;
+        // The blocks before this index are named to the fetches.
+        let mut named = 0;
+        for (at, wire) in (0u32..).zip(&blocks) {
             let (before, rest) = payloads
                 .into_iter()
                 .partition(|(_, payload, _)| payload.slot < wire.slot);
             payloads = rest;
             self.import_payloads(before, &mut failed).await;
-            let mut dropped = dropped.remove(&(at as usize));
+            let mut unusable = dropped.remove(&(at as usize));
             let failure = loop {
                 // A payload that the core verifies from here on is a change.
                 verified.mark_unchanged();
-                let Err(failure) = self.import_block(&wire, dropped.take()).await else {
-                    break None;
+                let failure = match self.import_block(wire, unusable.take()).await {
+                    Ok(true) => {
+                        self.fetch_ahead(&blocks, &dropped, at as usize + 1, &mut named);
+                        break None;
+                    }
+                    Ok(false) => break None,
+                    Err(failure) => failure,
                 };
                 let waits = failure
                     .needs
                     .is_some_and(|parent| envelope_at(parent, &failed).is_none());
                 let came = match waits_until.filter(|_| waits) {
-                    Some(until) => timeout_at(until, verified.changed()).await,
+                    Some(until) => {
+                        self.fetch_ahead(&blocks, &dropped, at as usize, &mut named);
+                        timeout_at(until, verified.changed()).await
+                    }
                     None => break Some(failure),
                 };
                 if !matches!(came, Ok(Ok(()))) {
@@ -632,11 +670,41 @@ impl<E: Preset> Importer<E> {
         })
     }
 
+    /// Names the blocks of `blocks` from `from` on to the fetches, up to [`MAX_AHEAD_BLOCKS`] of
+    /// them, each one once: those from `named` on. A block that does not decode, or whose envelope is
+    /// in `dropped`, is not named, and fails at its turn.
+    fn fetch_ahead(
+        &self,
+        blocks: &[Envelope],
+        dropped: &HashMap<usize, EnvelopeError>,
+        from: usize,
+        named: &mut usize,
+    ) {
+        let Some((columns, envelopes)) = &self.ahead else {
+            return;
+        };
+        let to = blocks.len().min(from + MAX_AHEAD_BLOCKS);
+        let first = (*named).max(from);
+        for (at, wire) in blocks.iter().enumerate().take(to).skip(first) {
+            if dropped.contains_key(&at) {
+                continue;
+            }
+            // Decoded again at its turn: a decoded block is not kept (see `crate::node`, Memory).
+            if let Ok(block) = self.block(wire, None) {
+                let root = block.message.tree_hash_root();
+                columns.expected(CommittedBlock::new(root, &block));
+                envelopes.ask_ahead(root, block.message.slot);
+            }
+        }
+        *named = (*named).max(to);
+    }
+
+    /// `Ok(true)` if the core committed the block of `wire` now, and `Ok(false)` if it had the block.
     async fn import_block(
         &self,
         wire: &Envelope,
         dropped: Option<EnvelopeError>,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         let block = self.block(wire, dropped)?;
         let root = block.message.tree_hash_root();
         let parent = block.message.parent_root;
@@ -651,11 +719,11 @@ impl<E: Preset> Importer<E> {
                 }
             }
         }
-        imported?;
+        let is_new = imported?;
         if let Some((columns, block)) = told {
             columns.committed(block);
         }
-        Ok(())
+        Ok(is_new)
     }
 
     /// Sends each of `payloads` to the core, one at a time, and waits for its answer. Decoded one
@@ -672,7 +740,8 @@ impl<E: Preset> Importer<E> {
             let imported = match self.payload(&wire, dropped) {
                 Ok(payload) => {
                     let root = payload.message.beacon_block_root;
-                    core_answer(self.core.envelope_with(payload, decoding), root).await
+                    let answer = self.core.envelope_with(payload, decoding);
+                    core_answer(answer, root).await.map(|_| ())
                 }
                 Err(failure) => Err(failure),
             };
@@ -839,12 +908,13 @@ impl From<BackfillError> for Failure {
     }
 }
 
-/// `Ok` if the core has the item of block `root` now. The core bounds each wait of an item
-/// (`ChainCore::with_verify_timeout`, `ChainCore::with_engine_timeout`).
+/// `Ok` if the core has the item of block `root` now: `true` for a block that it committed in this
+/// call. The core bounds each wait of an item (`ChainCore::with_verify_timeout`,
+/// `ChainCore::with_engine_timeout`).
 async fn core_answer(
     answer: Result<oneshot::Receiver<Served>, SubmitError>,
     root: Root,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let mut needs = None;
     let (code, why) = match answer {
         Err(why @ (SubmitError::Full | SubmitError::PeerShare)) => {
@@ -855,11 +925,10 @@ async fn core_answer(
             SubmitError::Stopped.to_string(),
         ),
         Ok(answer) => match answer.await.map(|served| served.outcome) {
-            Ok(
-                Outcome::Committed { .. }
-                | Outcome::AlreadyImported { .. }
-                | Outcome::PayloadVerified { .. },
-            ) => return Ok(()),
+            Ok(Outcome::Committed { .. }) => return Ok(true),
+            Ok(Outcome::AlreadyImported { .. } | Outcome::PayloadVerified { .. }) => {
+                return Ok(false)
+            }
             Ok(Outcome::Invalid(e)) => (ErrorCode::Invalid, e.to_string()),
             Ok(Outcome::InvalidEnvelope(bad)) => (ErrorCode::Invalid, bad.to_string()),
             Ok(Outcome::UnknownBlock { block_root }) => (

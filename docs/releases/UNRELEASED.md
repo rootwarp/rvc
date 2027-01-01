@@ -1292,3 +1292,11 @@ When a block waits for the payload of its parent, one slow peer held the column 
 The column fetch can also fetch for a block that the core does not have yet (the next entry uses it). Such an answer is held as bytes, inside 16 MiB of the 32 MiB of retained column SSZ, and the room of an honest answer is taken before its request. It is checked and stored only after the core committed the block.
 
 Operator action: none. Upgrade cl-chain and cl-p2p together. The service contracts do not change (#2145).
+
+## cl-chain, cl-p2p: the payloads of a range batch are fetched ahead of its blocks
+
+In a catch-up each payload waited for two requests to a peer that started only after the import of its block: the sampling columns, and then the envelope. On Hoodi that was 199 s of the 209 s that 64 blocks took (p50 1.44 s for each block, maximum 22 s). `ImportBatch` now names the next 8 blocks of its batch to the two fetches before the core has them, and the envelope is asked for while the columns are on their way. What comes for a block that is not imported is held as bytes, inside the existing caps (16 MiB of the 32 MiB of retained column SSZ, and the 32 MiB of waiting envelopes). It is checked and stored only after the core committed the block. A block that does not come is dropped after 45 s.
+
+An envelope that a block waits for goes before the envelopes of blocks that are ahead, and a request for those alone does not take the last of the 2 request places. When its request is out for 2 s, the envelope is asked of a second peer, once in an attempt: with peers that do not answer, a root costs two requests in 47 s, and its rounds wait as before. So a round of a root sends at most 6 requests. The second request has a place of its own: cl-p2p takes one more open envelope request by root, the third, when it names one root. The 32 MiB of those answers do not change, and one peer still gets two requests at most.
+
+Operator action: none. Upgrade cl-chain and cl-p2p together: an older cl-p2p refuses the second request while two are out, and cl-chain then asks again each 0.5 s. The service contracts do not change (#2145).

@@ -1207,7 +1207,8 @@ pub struct Control<E: EthSpec> {
     /// Our envelope requests in flight, by that behaviour's request ID. Not in [`Self::in_flight`]:
     /// request IDs repeat across behaviours, and this request holds no outbound-semaphore slot.
     envelopes_in_flight: HashMap<OutboundRequestId, OpenEnvelopes>,
-    /// At most [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) answers.
+    /// At most [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) answers, and
+    /// [`ONE_ROOT_REQUESTS`](super::envelopes::ONE_ROOT_REQUESTS) more to a request of one root.
     envelope_pool: EnvelopePool,
     /// Our envelope-range requests in flight, by that behaviour's request ID.
     envelopes_range_in_flight: HashMap<OutboundRequestId, OpenEnvelopesRange>,
@@ -1382,7 +1383,7 @@ impl<E: EthSpec> Control<E> {
             block_pool: BlockPool::new(),
             blocks_by_root_in_flight: HashMap::new(),
             envelopes_in_flight: HashMap::new(),
-            envelope_pool: EnvelopePool::new(),
+            envelope_pool: EnvelopePool::with_one_root(),
             envelopes_range_in_flight: HashMap::new(),
             envelope_range_pool: EnvelopePool::new(),
             range_pool: RangePool::new(),
@@ -2322,7 +2323,9 @@ impl<E: EthSpec> Control<E> {
     /// the one that was asked least often.
     ///
     /// At most [`MAX_CONCURRENT_REQUESTS`] of these are open to one peer, and at most
-    /// [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) over every peer. Past
+    /// [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) over every peer, with
+    /// [`ONE_ROOT_REQUESTS`](super::envelopes::ONE_ROOT_REQUESTS) more for a request that names
+    /// one root: the second request of cl-chain for an envelope that a block waits for. Past
     /// that the request is refused. The answer takes its part of
     /// [`MAX_ENVELOPE_BYTES`](super::envelopes::MAX_ENVELOPE_BYTES) as its chunks come. It holds no
     /// outbound-semaphore slot and is not recorded in the protocol in-flight set: its behaviour
@@ -2355,7 +2358,7 @@ impl<E: EthSpec> Control<E> {
         let (_, peer) = best.ok_or(EnvelopeNotAsked::NoPeer)?;
         let place = self
             .envelope_pool
-            .reserve()
+            .reserve(roots.len())
             .ok_or(EnvelopeNotAsked::Overloaded)?;
         if let Some(state) = self.peers.get_mut(&peer) {
             state.envelopes_asked += 1;
@@ -2508,7 +2511,7 @@ impl<E: EthSpec> Control<E> {
         }
         let place = self
             .envelope_range_pool
-            .reserve()
+            .reserve(usize::MAX)
             .ok_or(EnvelopeRangeNotAsked::Overloaded)?;
         self.envelopes_range_budget.charge(ask.peer, ask.count);
         let request = EnvelopesByRangeV1Request {
@@ -4752,23 +4755,35 @@ mod tests {
     }
 
     /// Two envelope requests fill the pool. A third is refused, and it does not wait. Ending the
-    /// request while its caller still holds the answer does not free the place.
+    /// request while its caller still holds the answer does not free the place. A request that
+    /// names one root has one more place, whichever request came first, and one peer still gets
+    /// [`MAX_CONCURRENT_REQUESTS`] at most.
     #[test]
     fn envelope_requests_past_the_pool_are_refused() {
+        use super::super::envelopes::{MAX_ENVELOPE_REQUESTS, ONE_ROOT_REQUESTS};
+        type Root = consensus_types::primitives::Root;
         let (mut control, _, peers) =
-            control_with(crate::testkit::control_config(Some(testkit::status())), 3);
+            control_with(crate::testkit::control_config(Some(testkit::status())), 4);
         for peer in &peers {
             control.judge(*peer, testkit::status(), StatusVia::Response);
         }
-        let ask = |peer: PeerId| EnvelopesAsk {
+        let ask = |peer: PeerId, roots: u8| EnvelopesAsk {
             target: Some(peer),
-            roots: vec![consensus_types::primitives::Root::repeat_byte(1)],
+            roots: (1..=roots).map(Root::repeat_byte).collect(),
             ..Default::default()
         };
-        let first = control.ask_envelopes(&ask(peers[0])).unwrap();
-        let _second = control.ask_envelopes(&ask(peers[1])).unwrap();
-        let third = control.ask_envelopes(&ask(peers[2])).unwrap_err();
+        assert_eq!((MAX_ENVELOPE_REQUESTS, ONE_ROOT_REQUESTS), (2, 1));
+        let first = control.ask_envelopes(&ask(peers[0], 2)).unwrap();
+        let _second = control.ask_envelopes(&ask(peers[1], 2)).unwrap();
+        let third = control.ask_envelopes(&ask(peers[2], 2)).unwrap_err();
         assert_eq!(third, EnvelopeNotAsked::Overloaded);
+        let one = control.ask_envelopes(&ask(peers[2], 1)).unwrap();
+        let fourth = control.ask_envelopes(&ask(peers[3], 1)).unwrap_err();
+        assert_eq!(
+            fourth,
+            EnvelopeNotAsked::Overloaded,
+            "one more place, not two"
+        );
 
         let id = *control
             .envelopes_in_flight
@@ -4777,10 +4792,37 @@ mod tests {
             .unwrap()
             .0;
         control.envelopes_done(id, Ok(FetchedEnvelopes::default()));
-        let still = control.ask_envelopes(&ask(peers[2])).unwrap_err();
+        let still = control.ask_envelopes(&ask(peers[3], 2)).unwrap_err();
         assert_eq!(still, EnvelopeNotAsked::Overloaded);
         drop(first);
-        assert!(control.ask_envelopes(&ask(peers[2])).is_ok());
+        let _again = control.ask_envelopes(&ask(peers[3], 2)).unwrap();
+
+        // The request of one root came first, and two of one root are out: the next two still go.
+        drop(one);
+        let ids: Vec<_> = control.envelopes_in_flight.keys().copied().collect();
+        for id in ids {
+            control.envelopes_done(id, Ok(FetchedEnvelopes::default()));
+        }
+        drop((_second, _again));
+        let kept: Vec<_> = [1, 1, 2]
+            .into_iter()
+            .zip(&peers)
+            .map(|(roots, peer)| control.ask_envelopes(&ask(*peer, roots)).unwrap())
+            .collect();
+        let full = control.ask_envelopes(&ask(peers[3], 1)).unwrap_err();
+        assert_eq!(full, EnvelopeNotAsked::Overloaded);
+        drop(kept);
+
+        // One peer gets no third request, also when the pool has a place.
+        let ids: Vec<_> = control.envelopes_in_flight.keys().copied().collect();
+        for id in ids {
+            control.envelopes_done(id, Ok(FetchedEnvelopes::default()));
+        }
+        let two: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
+            .map(|_| control.ask_envelopes(&ask(peers[0], 2)).unwrap())
+            .collect();
+        let third = control.ask_envelopes(&ask(peers[0], 1)).unwrap_err();
+        assert_eq!((third, two.len()), (EnvelopeNotAsked::NoPeer, 2));
     }
 
     /// The peer that was asked least often goes first. A new peer begins at the lowest count of those
