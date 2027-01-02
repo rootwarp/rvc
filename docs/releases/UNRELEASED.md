@@ -1314,3 +1314,19 @@ cl-chain asked a second peer only when the next block waited for the payload. At
 cl-chain also writes one INFO line when the requests by root for such a block end: `a fetch by root for a block near the head ended`, with `root`, `slot`, `what` (`columns` or `envelope`), `why` (`needed`, `suspected`, `after_gossip_wait`, `lost_gossip_column`, `no_subscription`), `found` (the columns are checked and stored, or the core has a verdict on the payload of the envelope), `ms` from the first request to the answer that counted, `requests`, and `by_second` (the second peer brought it). A root has one line for its columns and one for its envelope, and a block that is not near the head has none. A second line, `a newPayload call is held back at the end of a slot`, names the `root` and `slot` of a payload whose call waits for the next slot start. No line names a peer.
 
 Operator action: none.
+
+## cl-chain: a gossip block that the chain core was late for is checked again
+
+A gossip message has 450 ms for its verdict. While the chain core was busy for longer, for example at the start of an epoch, a block was IGNORE (`chain_gossip_ignored_total{reason="core_deadline"}`, `core_busy` or `queue_wait`). So was a block that waited in the stream behind such a message until its own deadline passed (`deadline_before_validation`). Gossip brings a block one time, so cl-chain got that block only when its child named it as its parent: on Hoodi one block at an epoch start was imported 17 s after its slot start, where the reference node had it after 1 s.
+
+cl-chain now keeps the message of such a block, and of such an execution payload envelope, and validates it again when the core is free, with the signature check. A block that passes is imported, and an envelope goes to its import, in the same slot. The verdict that the network gets is IGNORE as before: a timeout is never ACCEPT.
+
+- Only a message of the current slot or of the slot before is kept, or of the slot that starts within 500 ms. Blocks and envelopes have a share each: 4 messages with 10 MiB together. In its share a peer has one message, and a message has one copy.
+- The later check starts when the core let go of the first check. It has the 450 ms of a gossip message, and there are at most two tries. The second try comes when the core is free again, or after 450 ms if the first one had no place in the queue of the core. A kept message waits for the core for 4 s at most.
+- A block whose later check ends with IGNORE is asked for by root, but not one that `Seen` has already. So is a block that has no place. At most 16 such blocks of a slot, and one of a peer, are decoded only for that request.
+
+The log lines are `the core was late for a message: a later check` and `the later check took the late message`.
+
+A turn of the core that takes 250 ms or more now has the log line `a turn of the chain core was slow`, with the event of the turn (`slot_start`, `import`, `confirm`, and more) and its time in milliseconds. The work between two turns has the name `votes_and_shuffles`. The line says which work held the core (#2172).
+
+Operator action: none.

@@ -187,7 +187,7 @@ impl Imports {
 }
 
 /// The output of `work`, or `None` if `stop` comes first. Work that is ready wins.
-async fn before_stop<T>(
+pub(super) async fn before_stop<T>(
     stop: &mut Option<watch::Receiver<bool>>,
     work: impl Future<Output = T>,
 ) -> Option<T> {

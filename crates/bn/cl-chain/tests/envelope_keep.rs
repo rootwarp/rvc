@@ -13,8 +13,8 @@ mod el;
 mod support;
 
 use cl_chain::core::{
-    queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_EARLY_AGE_SLOTS,
-    MAX_IMPORT_TRIES, MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
+    queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_BLOCK_CHECKS_PER_PEER,
+    MAX_EARLY_AGE_SLOTS, MAX_IMPORT_TRIES, MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
 };
 use cl_chain::da::fetch::{is_near_head, until_payload_due, ColumnFetch, Fetcher, Inputs};
 use cl_chain::da::sampling::DaStatus;
@@ -25,7 +25,8 @@ use cl_chain::fetch::envelopes::{
     import_envelope, lost_envelopes, Answer as FetchAnswer, AnswerEnd, EnvelopeFetch,
     EnvelopeQuery, GotEnvelope, SLOW_AFTER,
 };
-use cl_chain::gossip::{Dispatch, VALIDATE_TIMEOUT};
+use cl_chain::fetch::{wanted_parents, BlocksQuery, ChainView, HeldBlock, ParentFetch};
+use cl_chain::gossip::{Dispatch, LATE_WINDOW, VALIDATE_TIMEOUT};
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier, UnixClock};
 use cl_chain_columns::ColumnWriter;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
@@ -175,7 +176,7 @@ impl Live {
         answers: Vec<Answer>,
         edit: impl FnOnce(ChainCore<Minimal>) -> ChainCore<Minimal>,
     ) -> Self {
-        let slot_1 = slot_start(&f, 1);
+        let (genesis, slot_1) = (slot_start(&f, 0), slot_start(&f, 1));
         let Fixture { core, config, .. } = f;
         let verify = FakeVerify::new(Answer::Valid);
         let core = core.with_clock(tokio_clock(slot_1 + into.as_millis()));
@@ -189,6 +190,9 @@ impl Live {
         }
         let (sender, queue) = queue::<Minimal>(QUEUE);
         let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+        let wall = tokio_clock(slot_1 + into.as_millis());
+        let genesis = u64::try_from(genesis).unwrap();
+        let dispatch = dispatch.with_late_checks(genesis, config.slot_duration_ms(), wall);
         let core = edit(
             core.with_data_availability(data.clone())
                 .with_engine(Scripted(calls_tx)),
@@ -234,9 +238,9 @@ impl Live {
             .expect("gossip must answer")
     }
 
-    /// The gossip verdict on `block`.
-    async fn judge_block(&self, block: &Block) -> (Wire, String) {
-        let message = pb::GossipMessage {
+    /// The gossip message of `block`, which `peer` sent.
+    fn block_message(block: &Block, peer: &str) -> pb::GossipMessage {
+        pb::GossipMessage {
             topic: pb::Topic::BeaconBlock as i32,
             payload: Some(ethswarm_proto::common::Envelope {
                 slot: block.message.slot,
@@ -244,11 +248,25 @@ impl Live {
                 ssz: block.as_ssz_bytes(),
                 ..Default::default()
             }),
+            propagation_source: Some(ethswarm_proto::common::PeerId {
+                id: peer.to_owned(),
+            }),
             ..Default::default()
-        };
+        }
+    }
+
+    /// The gossip verdict on `block`.
+    async fn judge_block(&self, block: &Block) -> (Wire, String) {
+        let message = Self::block_message(block, "");
         within_wall(self.dispatch.verdict(message), WALL_LIMIT)
             .await
             .expect("gossip must answer")
+    }
+
+    /// The gossip verdict on `block` from `peer`, on a task of its own.
+    fn spawn_block(&self, block: &Block, peer: &str) -> tokio::task::JoinHandle<(Wire, String)> {
+        let (dispatch, message) = (self.dispatch.clone(), Self::block_message(block, peer));
+        tokio::spawn(async move { dispatch.verdict(message).await })
     }
 
     /// Gossip accepts the envelope of `block`.
@@ -2031,4 +2049,400 @@ async fn a_silent_peer_does_not_hold_up_a_suspected_envelope() {
             "commit at {commit_at:?}"
         );
     }
+}
+
+/// A core that is busy ([`HoldCore`]), in slot 1 of its clock and of the clock of gossip.
+async fn busy_core(f: Fixture, committed: &[&Block], answers: Vec<Answer>) -> (Live, HoldCore) {
+    let (hold, start_ms) = (HoldCore::default(), slot_start(&f, 1) + EARLY.as_millis());
+    let live = Live::start_verified(f, committed, EARLY, answers, |core| {
+        core.with_clock(hold.clock(tokio_clock(start_ms)))
+    })
+    .await;
+    hold.hold(&live.sender).await;
+    (live, hold)
+}
+
+/// A core that is busy from before a message comes until after its gossip deadline. Returns the core
+/// and the verdict that the network gets.
+async fn late_for_a_busy_core(
+    f: Fixture,
+    committed: &[&Block],
+    answers: Vec<Answer>,
+    message: impl std::ops::AsyncFnOnce(&Live) -> (Wire, String),
+) -> (Live, (Wire, String)) {
+    let (live, hold) = busy_core(f, committed, answers).await;
+    let (verdict, ()) = tokio::join!(message(&live), live.advance(VALIDATE_TIMEOUT));
+    hold.release();
+    (live, verdict)
+}
+
+/// The parent fetch of `live`, which tells each root that it asks a peer for.
+fn by_root(
+    live: &mut Live,
+) -> (
+    mpsc::UnboundedReceiver<Vec<Root>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (parents, wanted) = wanted_parents();
+    live.dispatch = live.dispatch.clone().with_parent_fetch(parents);
+    let view = ChainView {
+        digest_at: Arc::new(|_| [0; 4]),
+        known: Arc::new(|_| false),
+        finalized: Arc::new(|| 0),
+        head: Arc::new(|| 0),
+    };
+    let schedule = *live.config.fork_schedule();
+    let fetch = ParentFetch::<Minimal>::new(schedule, view, &mut Registry::default());
+    let (tell, asked) = mpsc::unbounded_channel();
+    let ask = move |query: BlocksQuery| {
+        tell.send(query.roots).unwrap();
+        std::future::pending()
+    };
+    let import = |block: HeldBlock| std::future::ready((block, Ok(())));
+    (asked, tokio::spawn(fetch.run(ask, import, wanted)))
+}
+
+/// Lets the tasks of gossip run, with the clock as it is.
+async fn let_run() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// #2172: the core is busy for longer than the gossip deadline when a block comes. The network gets
+/// IGNORE, as for each timeout. The node keeps the block and checks it again when the core is free,
+/// with the signature of its proposer, and imports it. So the block is the head in its own slot: no
+/// child and no request by root brings it.
+#[tokio::test(start_paused = true)]
+async fn a_block_that_the_busy_core_was_late_for_is_the_head_in_its_slot() {
+    let f = fixture();
+    let block = f.block.clone();
+    let judge = async |live: &Live| live.judge_block(&block).await;
+    let (live, (wire, why)) = late_for_a_busy_core(f, &[], vec![Answer::Valid], judge).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("chain core"), "{why}");
+    let core = live.stop().await;
+    let head = core.head();
+    // The clock of the core did not leave slot 1.
+    assert_eq!((head.block_root, head.slot), (root(&block), 1));
+    assert!(core
+        .seen()
+        .has_beacon_block(1, block.message.proposer_index));
+}
+
+/// #2172: the same for an envelope whose block is committed. Gossip brings no second copy, so the
+/// node checks the one that it has again, with the signature of its builder, and the payload goes to
+/// the EL in the same slot.
+#[tokio::test(start_paused = true)]
+async fn an_envelope_that_the_busy_core_was_late_for_goes_to_the_el() {
+    let f = fixture();
+    let p = payload_block(&f, 0x5e, 1);
+    let envelope = envelope_of(&p.0, &p.1, &f.config);
+    let judge = async |live: &Live| live.judge(&envelope).await;
+    let (mut live, (wire, why)) =
+        late_for_a_busy_core(f, &[&p.0], vec![Answer::Valid], judge).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("chain core"), "{why}");
+    let call = live.call().await;
+    assert_eq!(call.hash, hash(0x5e));
+    call.answer(ElVerdict::Valid).await;
+    let core = live.stop().await;
+    assert!(core.payload_verified(&root(&p.0)));
+}
+
+/// #2172: a block that was late for the core and fails its check later is not accepted: no import,
+/// and `Seen` does not have it, so a valid copy can still come. Its signature is proven wrong, so
+/// nobody asks for it by root.
+#[tokio::test(start_paused = true)]
+async fn a_late_block_with_a_bad_signature_changes_nothing() {
+    let f = fixture();
+    let (block, anchor) = (f.block.clone(), f.anchor.block_root);
+    let (mut live, hold) = busy_core(f, &[], vec![Answer::Invalid]).await;
+    let (mut asked, run) = by_root(&mut live);
+    let (verdict, ()) = tokio::join!(live.judge_block(&block), live.advance(VALIDATE_TIMEOUT));
+    assert_eq!(verdict.0, Wire::Ignore);
+    hold.release();
+    let verify = Arc::clone(&live.verify);
+    within_wall(verify.has_calls(1), WALL_LIMIT).await.unwrap();
+    let_run().await;
+    run.abort();
+    let core = live.stop().await;
+    assert_eq!(verify.calls().len(), 1, "the later check has the signature");
+    assert!(asked.try_recv().is_err(), "a REJECT asks for nothing");
+    assert_eq!(core.head().block_root, anchor);
+    assert_eq!(core.seen(), &gossip_validation::Seen::default());
+}
+
+/// #2172: the core stays busy for the whole time that a kept block has ([`LATE_WINDOW`]). The place of
+/// the first check is not back, so no later check starts. The block is then asked for by root, and
+/// not before.
+#[tokio::test(start_paused = true)]
+async fn a_block_that_the_core_stays_late_for_is_requested_from_a_peer() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (mut live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    let (mut asked, run) = by_root(&mut live);
+    let ((wire, why), ()) = tokio::join!(live.judge_block(&block), live.advance(VALIDATE_TIMEOUT));
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    live.advance(LATE_WINDOW - Duration::from_millis(1)).await;
+    let_run().await;
+    assert!(asked.try_recv().is_err(), "the later check has its time");
+    live.advance(Duration::from_millis(1)).await;
+    let roots = within_wall(asked.recv(), WALL_LIMIT).await.flatten();
+    assert_eq!(roots, Some(vec![root(&block)]));
+    run.abort();
+    hold.release();
+    let core = live.stop().await;
+    assert_eq!(core.seen(), &gossip_validation::Seen::default());
+}
+
+/// #2172, review: the checks have each place of the block queue while the core is busy (2 places
+/// with the queue of these tests). A second place for the first block is refused until the core lets
+/// go of the first one. So the later check waits for that place, and then the block is imported.
+///
+/// Before, the later check asked for its place at once. It ended with `core_queue_full`, and the
+/// block was lost with no request by root.
+#[tokio::test(start_paused = true)]
+async fn the_later_check_waits_until_the_place_of_the_first_check_is_back() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    let mut verdicts = vec![live.spawn_block(&block, "a")];
+    // The block of the tests is the first one that is late, so it has the place of its proposer.
+    let_run().await;
+    live.advance(Duration::from_millis(1)).await;
+    for graffiti in 1..MAX_BLOCK_CHECKS_PER_PEER {
+        let mut other = block.clone();
+        other.message.body.graffiti.0[0] ^= u8::try_from(graffiti).unwrap();
+        verdicts.push(live.spawn_block(&other, "a"));
+    }
+    let_run().await;
+    live.advance(VALIDATE_TIMEOUT).await;
+    for verdict in verdicts {
+        let (wire, why) = within_wall(verdict, WALL_LIMIT).await.unwrap().unwrap();
+        assert_eq!(wire, Wire::Ignore, "{why}");
+        assert!(why.contains("chain core"), "{why}");
+    }
+    let_run().await;
+    assert!(live.verify.calls().is_empty(), "no later check yet");
+    hold.release();
+    let core = live.stop().await;
+    assert_eq!(core.head().block_root, root(&block));
+}
+
+/// #2172, review: the later check starts when the core is free, and not before. So the core gets
+/// no item for it that ends as late again: it drops the item of the first check, and no other.
+///
+/// Before, the later check queued its item at once. After 500 ms in the queue the core dropped that
+/// one too, and a third item did the work.
+#[tokio::test(start_paused = true)]
+async fn the_later_check_queues_no_item_while_the_core_is_busy() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    let ((wire, why), ()) = tokio::join!(live.judge_block(&block), live.advance(VALIDATE_TIMEOUT));
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    let_run().await;
+    live.advance(Duration::from_secs(1)).await;
+    let_run().await;
+    hold.release();
+    let metrics = live.sender.metrics();
+    let core = live.stop().await;
+    assert_eq!(core.head().block_root, root(&block));
+    let mut registry = Registry::default();
+    metrics.register_in(&mut registry);
+    assert_eq!(dropped_blocks_of(&registry), 1);
+}
+
+/// `chain_gossip_deadline_drops_total` of the blocks in `registry`.
+fn dropped_blocks_of(registry: &Registry) -> u64 {
+    let mut text = String::new();
+    prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+    let line = "chain_gossip_deadline_drops_total{topic=\"beacon_block\"} ";
+    let count = text.lines().find_map(|found| found.strip_prefix(line));
+    count.map_or(0, |count| count.parse().unwrap())
+}
+
+/// #2172, review: a later check has the time of a gossip message, also for cl-verify. A block with no
+/// signature verdict in that time is IGNORE again. That end is no import, so the block is asked for
+/// by root then, [`VALIDATE_TIMEOUT`] after the later check started.
+///
+/// Before, the later check waited for cl-verify until the end of [`LATE_WINDOW`] with its place, and
+/// then asked for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_later_check_with_no_signature_verdict_ends_in_a_request_to_a_peer() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (mut live, hold) = busy_core(f, &[], vec![Answer::Never]).await;
+    let (mut asked, run) = by_root(&mut live);
+    let ((wire, why), ()) = tokio::join!(live.judge_block(&block), live.advance(VALIDATE_TIMEOUT));
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    hold.release();
+    let verify = Arc::clone(&live.verify);
+    within_wall(verify.has_calls(1), WALL_LIMIT).await.unwrap();
+    let_run().await;
+    assert!(
+        asked.try_recv().is_err(),
+        "cl-verify has the time of a gossip message"
+    );
+    live.advance(VALIDATE_TIMEOUT).await;
+    let roots = within_wall(asked.recv(), WALL_LIMIT).await.flatten();
+    assert_eq!(roots, Some(vec![root(&block)]));
+    run.abort();
+    let core = live.stop().await;
+    assert_eq!(core.seen(), &gossip_validation::Seen::default());
+}
+
+/// #2172, review: a block waited in the stream behind another message until its deadline passed,
+/// so its validation did not start. It is IGNORE, and it has a later check as a block that the core
+/// was late for. The core is still busy for the first try, and the second one starts when the core
+/// let go of the item of the first: the block is imported.
+#[tokio::test(start_paused = true)]
+async fn a_block_that_waited_in_the_stream_past_its_deadline_is_checked_later() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    let message = Live::block_message(&block, "a");
+    let now = tokio::time::Instant::now();
+    let (wire, why) = live.dispatch.verdict_by(message, now).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("deadline passed before"), "{why}");
+    let_run().await;
+    live.advance(VALIDATE_TIMEOUT).await;
+    let_run().await;
+    live.advance(Duration::from_secs(1)).await;
+    let_run().await;
+    assert!(live.verify.calls().is_empty(), "the core is busy");
+    hold.release();
+    let metrics = live.sender.metrics();
+    let core = live.stop().await;
+    assert_eq!(core.head().block_root, root(&block));
+    let mut registry = Registry::default();
+    metrics.register_in(&mut registry);
+    assert_eq!(dropped_blocks_of(&registry), 1, "the item of the first try");
+}
+
+/// #2172, review: only a block of the slot of the wall clock or of the slot before is kept. The
+/// clock is two slots after the block, so the block has no later check.
+#[tokio::test(start_paused = true)]
+async fn an_old_block_that_the_core_was_late_for_is_not_kept() {
+    let f = fixture();
+    let (block, anchor) = (f.block.clone(), f.anchor.block_root);
+    let (live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    live.advance(2 * SLOT).await;
+    let ((wire, why), ()) = tokio::join!(live.judge_block(&block), live.advance(VALIDATE_TIMEOUT));
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("chain core"), "{why}");
+    hold.release();
+    let verify = Arc::clone(&live.verify);
+    let core = live.stop().await;
+    assert!(verify.calls().is_empty(), "no later check");
+    assert_eq!(core.head().block_root, anchor);
+}
+
+/// A block of slot 1 on a parent that no core has, with the proposer of the block of the tests. Its
+/// check ends with no signature check.
+fn forged(block: &Block, n: u8) -> Block {
+    let mut forged = block.clone();
+    forged.message.parent_root = Root::repeat_byte(0xee);
+    forged.message.body.graffiti.0[0] ^= n;
+    forged
+}
+
+/// #2172, second review: a forged block of the slot and of the proposer comes first, and the core is
+/// late for it. The block of the proposer waited behind it in the stream until its deadline passed.
+/// Nothing of a block is verified when it is kept, so the forged one does not take the place of the
+/// other: the block is imported in its slot.
+#[tokio::test(start_paused = true)]
+async fn a_forged_block_of_the_proposer_does_not_take_the_place_of_the_block() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    let first = live.spawn_block(&forged(&block, 1), "x");
+    let_run().await;
+    live.advance(VALIDATE_TIMEOUT).await;
+    let (wire, why) = within_wall(first, WALL_LIMIT).await.unwrap().unwrap();
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("chain core"), "{why}");
+    let_run().await;
+    let (message, now) = (
+        Live::block_message(&block, "a"),
+        tokio::time::Instant::now(),
+    );
+    let (wire, why) = live.dispatch.verdict_by(message, now).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("deadline passed before"), "{why}");
+    let_run().await;
+    live.advance(VALIDATE_TIMEOUT).await;
+    let_run().await;
+    hold.release();
+    let core = live.stop().await;
+    let head = core.head();
+    assert_eq!((head.block_root, head.slot), (root(&block), 1));
+}
+
+/// #2172, second review: a block that waited in the stream past its deadline has no place, because
+/// its peer has one kept block already. Its validation did not decode it. It is decoded for its root
+/// and asked for by root at once.
+#[tokio::test(start_paused = true)]
+async fn a_block_with_no_place_and_no_decode_is_requested_from_a_peer() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (mut live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    let (mut asked, run) = by_root(&mut live);
+    let first = live.spawn_block(&forged(&block, 1), "a");
+    let_run().await;
+    live.advance(VALIDATE_TIMEOUT).await;
+    let (wire, why) = within_wall(first, WALL_LIMIT).await.unwrap().unwrap();
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    let_run().await;
+    assert!(
+        asked.try_recv().is_err(),
+        "the first block of the peer is kept"
+    );
+    let (message, now) = (
+        Live::block_message(&block, "a"),
+        tokio::time::Instant::now(),
+    );
+    let (wire, why) = live.dispatch.verdict_by(message, now).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    assert!(why.contains("deadline passed before"), "{why}");
+    let roots = within_wall(asked.recv(), WALL_LIMIT).await.flatten();
+    assert_eq!(roots, Some(vec![root(&block)]));
+    run.abort();
+    hold.release();
+    live.stop().await;
+}
+
+/// #2172, second review: a block waited in the stream past its deadline, and its first try finds no
+/// place in the block queue of the core, which is busy. That does not end the later check: the
+/// second try comes after a pause of the time of a message, and the block is imported.
+#[tokio::test(start_paused = true)]
+async fn a_later_check_that_finds_no_place_has_a_second_try() {
+    let f = fixture();
+    let block = f.block.clone();
+    let (live, hold) = busy_core(f, &[], vec![Answer::Valid]).await;
+    // The places of the checks (2 with the queue of these tests).
+    let others = [
+        live.spawn_block(&forged(&block, 1), "b"),
+        live.spawn_block(&forged(&block, 2), "c"),
+    ];
+    let_run().await;
+    let (message, now) = (
+        Live::block_message(&block, "a"),
+        tokio::time::Instant::now(),
+    );
+    let (wire, why) = live.dispatch.verdict_by(message, now).await;
+    assert_eq!(wire, Wire::Ignore, "{why}");
+    let_run().await;
+    hold.release();
+    for other in others {
+        let (wire, why) = within_wall(other, WALL_LIMIT).await.unwrap().unwrap();
+        assert_eq!(wire, Wire::Ignore, "{why}");
+        assert!(why.contains("UnknownParent"), "{why}");
+    }
+    assert!(live.verify.calls().is_empty(), "the first try had no place");
+    live.advance(VALIDATE_TIMEOUT).await;
+    let core = live.stop().await;
+    assert_eq!(core.head().block_root, root(&block));
 }

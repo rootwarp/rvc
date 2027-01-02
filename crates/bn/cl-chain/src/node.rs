@@ -98,7 +98,9 @@
 //!
 //! A frame is one copy. The decoder of a frame has a second copy while it reads the frame, which is
 //! not in the sum. Nor is a block that gossip accepted and that waits for its import: it has a
-//! signature of its proposer. Nor are the signature sets of the one import that cl-verify has.
+//! signature of its proposer. Nor are the signature sets of the one import that cl-verify has. Nor
+//! are the blocks and the envelopes that the core was late for (`gossip/dispatch/late.rs`): 10 MiB of
+//! SSZ for each kind, for 5 s at most.
 //!
 //! # Not here yet (#1503)
 //!
@@ -489,9 +491,11 @@ pub async fn serve<E: Preset>(
         views.clone(),
         stopped.clone(),
     ));
+    let genesis_ms = net.genesis().genesis_time.saturating_mul(1000);
     let dispatch = Dispatch::new(core.clone(), Arc::new(judge), schedule)
         .with_parent_fetch(parents.clone())
-        .with_columns(kzg, columns.fetch.clone());
+        .with_columns(kzg, columns.fetch.clone())
+        .with_late_checks(genesis_ms, net.config().slot_duration_ms(), steady());
     // The backbone has the custody columns, which can change.
     let subscriptions = Subscriptions::new(net, Vec::new());
     let backbone = StoreBackbone::<E>::new(Arc::clone(&columns.custody));

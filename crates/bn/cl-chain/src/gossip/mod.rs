@@ -12,6 +12,9 @@ pub mod server;
 pub mod subscriptions;
 
 pub use decoded::{MAX_ENVELOPE_DECODED_PER_BYTE, SMALL_OPERATION};
-pub use dispatch::{Dispatch, VALIDATE_TIMEOUT};
+pub use dispatch::{
+    Dispatch, LATE_WINDOW, MAX_LATE_BYTES_OF_KIND, MAX_LATE_OF_KIND, MAX_LATE_TRIES,
+    VALIDATE_TIMEOUT,
+};
 pub use imports::MAX_GOSSIP_IMPORTS;
 pub use server::{GossipServer, MAX_BATCH_MESSAGES};

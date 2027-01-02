@@ -13,7 +13,7 @@ use crate::gossip::{MAX_ENVELOPE_DECODED_PER_BYTE, MAX_GOSSIP_IMPORTS};
 use consensus_types::caps::{BLOCK_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE, MAX_PAYLOAD_SIZE};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// The most blocks and envelopes from one gossip peer between their decode and their verdict
@@ -104,6 +104,7 @@ impl Shares {
             peer,
             bytes,
             room: None,
+            back: watch::Sender::new(()),
         })
     }
 }
@@ -116,9 +117,17 @@ pub(crate) struct Place {
     peer: PeerKey,
     bytes: usize,
     room: Option<OwnedSemaphorePermit>,
+    /// Closed when this place is back. The last field: the room is free before a reader sees that.
+    back: watch::Sender<()>,
 }
 
 impl Place {
+    /// A channel that closes when this place is back: the dispatch has its verdict, and the core let
+    /// go of each item with it.
+    pub(crate) fn back(&self) -> watch::Receiver<()> {
+        self.back.subscribe()
+    }
+
     /// The decoded bytes of its message.
     pub(super) fn bytes(&self) -> usize {
         self.bytes
@@ -172,6 +181,24 @@ mod tests {
         assert_eq!(refused, Some(SubmitError::PeerShare));
         drop((held, other));
         assert!(shares.held.lock().unwrap().is_empty(), "no peer is kept");
+    }
+
+    /// The channel of a place closes when each holder dropped it, and then the peer has its share
+    /// again.
+    #[tokio::test]
+    async fn a_place_tells_when_it_is_back() {
+        let shares = Shares::of_queue(64);
+        let place = take(&shares, "a", 12 * MIB).await.expect("a place");
+        let (mut back, item) = (place.back(), Arc::clone(&place));
+        assert_eq!(
+            take(&shares, "a", 12 * MIB).await.err(),
+            Some(SubmitError::PeerShare)
+        );
+        drop(place);
+        assert!(back.has_changed().is_ok(), "the item still holds the place");
+        drop(item);
+        assert!(back.changed().await.is_err(), "the place is back");
+        assert!(take(&shares, "a", 12 * MIB).await.is_ok());
     }
 
     /// Many peers within their shares leave a place for each commit that can wait.

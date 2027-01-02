@@ -3214,11 +3214,13 @@ impl<E: Preset> ChainCore<E> {
             || self.park.has_turn()
         {
             drained &= self.paused.is_some();
+            let ahead_time = slow_turn::TurnTime::named("votes_and_shuffles");
             self.shuffle_ahead(runtime);
             // A core that stops starts no task.
             if open && !drained {
                 self.make_epoch_start(runtime);
             }
+            ahead_time.end(self.head.slot);
             let kept = self.park.next_turn(self.room_for_calls());
             // The block of a paused import goes before the update, as each block that waits.
             let confirm = self.is_confirm_due(None) && self.paused.is_none();
@@ -3262,6 +3264,7 @@ impl<E: Preset> ChainCore<E> {
                 }
                 continue;
             };
+            let turn_time = slow_turn::TurnTime::start(&event);
             let turn = self.begin_turn();
             // A core that stops does not stay up for another newPayload call.
             let stops = drained || queue.import.is_closed();
@@ -3339,6 +3342,7 @@ impl<E: Preset> ChainCore<E> {
             self.ask_waited_envelopes();
             self.report_lost();
             behind = self.is_behind(behind);
+            turn_time.end(self.head.slot);
         }
         // Nothing of that call is kept for a restart, so the stop does not wait for it.
         self.waiting.end_call();
@@ -7216,6 +7220,7 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
 }
 
 pub mod census;
+mod slow_turn;
 
 #[cfg(test)]
 #[path = "state_tests.rs"]

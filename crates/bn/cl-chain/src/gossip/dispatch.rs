@@ -29,7 +29,8 @@
 //! A data column has KZG proofs in place of signatures. After its ACCEPT, and also after an IGNORE because its
 //! block is not known or a service was late, it goes to the column fetch ([`Dispatch::with_columns`],
 //! `gossip/columns.rs`). A message that has no time left before its validation starts is IGNORE and goes
-//! nowhere, a column too.
+//! nowhere. A column is kept for its block, and a block or an envelope has a later check (see
+//! [The deadline](#the-deadline)).
 //!
 //! A block whose parent is not known is IGNORE, and goes to the parent fetch
 //! ([`Dispatch::with_parent_fetch`]). So does a block with a VALID signature on the payload of a parent
@@ -44,6 +45,13 @@
 //! waited in the stream before cl-chain read it. A message past its deadline is IGNORE. One
 //! deadline holds for each step, the core's included: a late verdict of cl-verify does not reach
 //! the core, and a core that is late does not change `Seen`.
+//!
+//! A block or an envelope that the core was late for is IGNORE too, and so is one that waited in the
+//! stream past its deadline. Gossip brings no second copy. With [`Dispatch::with_late_checks`] the
+//! dispatch keeps the message of the slot of the wall clock or of the slot before, and validates it
+//! again when the core is free, with its signature, within bounds for each peer and for each kind
+//! (`gossip/dispatch/late.rs`). A block that is not imported then is asked for by root. The verdict
+//! that the network gets does not change.
 //!
 //! A message on a block whose post-state the core does not have is IGNORE. A block or an envelope is also
 //! IGNORE while the core still has [`MAX_BLOCK_CHECKS_PER_PEER`](crate::core::MAX_BLOCK_CHECKS_PER_PEER)
@@ -89,6 +97,10 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tree_hash::TreeHash;
+
+mod late;
+
+pub use late::{LATE_WINDOW, MAX_LATE_BYTES_OF_KIND, MAX_LATE_OF_KIND, MAX_LATE_TRIES};
 
 /// The time a message has for its verdict, from its receipt by cl-p2p \[est\]: the 500 ms of
 /// cl-p2p, less the way there and back and [`COMMIT_GRACE`].
@@ -220,6 +232,8 @@ pub struct Dispatch<E: Preset, V> {
     parents: Option<ParentHandle>,
     /// `None` until [`Self::with_columns`].
     pub(super) columns: Option<Columns>,
+    /// The blocks and the envelopes that the core was late for (`gossip/dispatch/late.rs`).
+    late: late::Late,
 }
 
 impl<E: Preset, V> Clone for Dispatch<E, V> {
@@ -232,6 +246,7 @@ impl<E: Preset, V> Clone for Dispatch<E, V> {
             imports: self.imports.clone(),
             parents: self.parents.clone(),
             columns: self.columns.clone(),
+            late: self.late.clone(),
         }
     }
 }
@@ -248,6 +263,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             imports: Imports::new(),
             parents: None,
             columns: None,
+            late: late::Late::new(),
         }
     }
 
@@ -274,6 +290,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
 
     /// The same dispatch, which waits for no import once `stop` turns true or its sender is dropped.
     pub(super) fn stopping(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.late.stop = Some(stop.clone());
         self.imports = self.imports.stopping(stop);
         self
     }
@@ -289,7 +306,18 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     /// service path judges a batch.
     #[cfg(feature = "test-hooks")]
     pub async fn verdict(&self, message: pb::GossipMessage) -> (Wire, String) {
-        self.validate(&message, Instant::now() + self.timeout).await
+        self.verdict_by(message, Instant::now() + self.timeout)
+            .await
+    }
+
+    /// [`Self::verdict`] of a message whose deadline is `deadline`: one that waited in the stream.
+    #[cfg(feature = "test-hooks")]
+    pub async fn verdict_by(
+        &self,
+        message: pb::GossipMessage,
+        deadline: Instant,
+    ) -> (Wire, String) {
+        self.validate(&message, deadline).await
     }
 }
 
@@ -354,10 +382,15 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
                 return (Wire::Ignore, why);
             }
         };
-        match self.object(kind, envelope, message, deadline).await {
+        let mut tried = late::Tried::default();
+        let checked = self.object(kind, envelope, message, deadline, &mut tried);
+        match checked.await {
             Ok(()) => (Wire::Accept, format!("{rule}: ACCEPT")),
-            Err(Refusal::Ignore(kind, why)) => {
-                self.core.count_ignored(topic, &kind);
+            Err(Refusal::Ignore(reason, why)) => {
+                self.core.count_ignored(topic, &reason);
+                if late::is_late(&reason) {
+                    self.keep_late(kind, message, tried);
+                }
                 (Wire::Ignore, format!("{rule}: IGNORE {why}"))
             }
             Err(Refusal::Reject(why)) => (Wire::Reject, format!("{rule}: REJECT {why}")),
@@ -365,13 +398,14 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     }
 
     /// The validation of `envelope`, a `kind` in `message` (see the module docs). `Ok` is ACCEPT: its
-    /// key is in `Seen`.
+    /// key is in `Seen`. `tried` gets what a later check of a block or an envelope needs.
     async fn object(
         &self,
         kind: ObjectKind,
         envelope: &Envelope,
         message: &pb::GossipMessage,
         deadline: Instant,
+        tried: &mut late::Tried<E>,
     ) -> Result<(), Refusal> {
         if Instant::now() >= deadline {
             if kind == ObjectKind::DataColumnSidecar {
@@ -393,6 +427,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             }
             None => None,
         };
+        tried.took(place.as_ref());
         let (mut block, mut kept) = (None, None);
         let checked = match (kind, &place) {
             (ObjectKind::SignedExecutionPayloadEnvelope, Some(place)) => {
@@ -401,6 +436,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             (ObjectKind::SignedBeaconBlock, Some(place)) => {
                 let decoded = Arc::new(self.decode_block(envelope)?);
                 block = Some(Arc::clone(&decoded));
+                tried.block = Some(Arc::clone(&decoded));
                 let place = Arc::clone(place);
                 self.core.check_gossip_block(decoded, place, deadline)
             }
