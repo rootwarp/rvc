@@ -177,6 +177,9 @@ pub struct RestoreStats {
     pub snapshot_epoch: Option<u64>,
     /// The slot of the newest block in that row. The replay starts after it.
     pub snapshot_slot: Option<u64>,
+    /// The finalized epoch of that row. The disk keeps what a start on the row reads, so its prunes
+    /// and its restart base follow this epoch until a newer row is stored.
+    pub snapshot_finalized_epoch: Option<u64>,
     /// The first replayed slot, or the snapshot tip when nothing was replayed.
     pub replayed_from_slot: Option<u64>,
     /// The last replayed slot, or the snapshot tip when nothing was replayed.
@@ -303,6 +306,7 @@ pub fn restore_latest<E: Preset>(
                     stats: RestoreStats {
                         snapshot_epoch: Some(epoch),
                         snapshot_slot: Some(done.tip),
+                        snapshot_finalized_epoch: Some(done.finalized_epoch),
                         replayed_from_slot: Some(
                             done.replayed.first().copied().unwrap_or(done.tip),
                         ),
@@ -515,6 +519,8 @@ struct Done<E: Preset> {
     store: Store<E>,
     replayed: Vec<u64>,
     tip: u64,
+    /// The finalized epoch of the snapshot, before the tick and the replay.
+    finalized_epoch: u64,
     payloads: Vec<PayloadNote>,
     rebuilt_states: u64,
     rebuilt_transitions: u64,
@@ -576,6 +582,7 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
     persist::rebuild_indexes(&mut store).map_err(Refusal::unusable)?;
     persist::clear_proposer_boost(&mut store);
     let tip = tip_slot(&store);
+    let finalized_epoch = store.finalized_checkpoint().epoch;
     let now = now_ms.max(store.time_ms());
     let (replayed, payloads) = tick_and_replay(disk, &mut store, records, now, tip)?;
     let head = get_head(&store).map_err(Refusal::unusable)?.root;
@@ -585,6 +592,7 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
         store,
         replayed,
         tip,
+        finalized_epoch,
         payloads,
         rebuilt_states: disk.rebuilt.get(),
         rebuilt_transitions: disk.transitions.get(),
@@ -1490,6 +1498,228 @@ mod tests {
             "install_states took {} ms",
             stats.install_states_ms
         );
+    }
+
+    /// The chain of the two tests below: a block with full votes in each slot up to 17. Slot 8 and slot 16
+    /// open an epoch. With `stops`, the process stops after the commit of each block from slot 16 on and
+    /// before the end of its turn, so the snapshot of slot 16 is not stored.
+    fn to_slot_17(stops: bool) -> Driven {
+        drive_and(chained(&[1], false, None), |core, millis, _| {
+            (2..16).for_each(|slot| import_voting(core, millis, slot));
+            if stops {
+                core.hold_fork_choice_snapshots();
+            }
+            (16..18).for_each(|slot| import_voting(core, millis, slot));
+        })
+    }
+
+    /// The latest message of each validator and the equivocating validators are the same in both stores,
+    /// and some validators have a message.
+    fn assert_same_votes(one: &fork_choice::Store<Spec>, other: &fork_choice::Store<Spec>) {
+        let anchor = one.block_state(one.anchor_root()).unwrap();
+        let validators = anchor.validators.len() as u64;
+        let voted = (0..validators).filter(|index| one.latest_message(*index).is_some());
+        assert!(voted.count() > 0, "no validator voted");
+        for index in 0..validators {
+            let (left, right) = (one.latest_message(index), other.latest_message(index));
+            assert_eq!(left, right, "the latest message of validator {index}");
+        }
+        assert_eq!(one.equivocating_indices(), other.equivocating_indices());
+    }
+
+    /// The two stores encode to the same snapshot, byte for byte, but for one thing: the timeliness of the
+    /// blocks of the slots 9 to 16, which only `restored` replayed. A replay is after the slot of its block,
+    /// so it records the block as not timely, as each start does for each block that it replays. So the
+    /// clock, the checkpoints, the votes, the blocks, the payloads and the PTC votes are the same.
+    fn assert_same_bytes_but_timeliness(
+        usual: &fork_choice::Store<Spec>,
+        restored: &fork_choice::Store<Spec>,
+    ) {
+        let header = fork_choice::persist::HEADER_LEN;
+        let encoded = [usual, restored].map(fork_choice::persist::encode_snapshot);
+        let [usual_bytes, bytes] = &encoded;
+        assert_eq!(usual_bytes.len(), bytes.len());
+        // The end of the header is the hash of the body.
+        assert_eq!(usual_bytes[..header - 32], bytes[..header - 32]);
+        let differ = (header..bytes.len()).filter(|at| usual_bytes[*at] != bytes[*at]);
+        let mut replayed_only = 0;
+        for root in usual.block_roots() {
+            let slot = usual.block(root).unwrap().slot;
+            let flags = [usual, restored].map(|store| store.block_timeliness(root));
+            if flags[0] != flags[1] {
+                assert!((9..=16).contains(&slot), "the timeliness of slot {slot}");
+                replayed_only += 1;
+            }
+        }
+        assert!(
+            replayed_only > 0,
+            "the blocks of one epoch more were replayed"
+        );
+        // The timeliness of a block is one byte.
+        assert_eq!(differ.count(), replayed_only);
+    }
+
+    /// A process that stops between the commit of the block that opens an epoch and the write of the
+    /// fork-choice snapshot of that turn (#2148). The start takes the snapshot before and replays one epoch
+    /// more. Its store is the live one, and the one of a start that has the snapshot: the same head,
+    /// checkpoints, blocks, payload verdicts and votes, and the same bytes of a snapshot but for the
+    /// timeliness of the blocks of that epoch. Each vote of this chain is in a block: a vote that came
+    /// only by gossip is not on the disk, and no start has it. It then stores the snapshot that is missing, so the start
+    /// after it is on that one.
+    #[test]
+    fn a_stop_before_the_snapshot_restores_from_the_one_before() {
+        let chain = to_slot_17(true);
+        assert_eq!(snapshot_epochs(&chain.env), vec![0], "slot 16 stored one");
+
+        // The live store has the boost of the block of slot 17, which each restore drops.
+        assert_ne!(chain.live.proposer_boost_root(), Root::ZERO);
+        let mut restored = restart(&chain);
+        assert_same_chain(&chain.live, restored.fork_choice_store());
+        assert_same_votes(&chain.live, restored.fork_choice_store());
+        let stats = restored.restore_stats();
+        assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(0), 0));
+        assert_eq!(stats.snapshot_slot, Some(8));
+        assert_eq!(stats.replayed_from_slot, Some(9));
+        assert_eq!(stats.replayed_to_slot, Some(17));
+
+        // The same chain in a process that did not stop: its start is on the snapshot of slot 16.
+        let whole = to_slot_17(false);
+        assert_eq!(snapshot_epochs(&whole.env), vec![0, 1]);
+        let usual = restart(&whole);
+        assert_eq!(usual.restore_stats().snapshot_epoch, Some(1));
+        assert_eq!(usual.restore_stats().replayed_from_slot, Some(17));
+        assert_same(usual.fork_choice_store(), restored.fork_choice_store());
+        assert_same_votes(usual.fork_choice_store(), restored.fork_choice_store());
+        assert_same_bytes_but_timeliness(usual.fork_choice_store(), restored.fork_choice_store());
+        drop(usual);
+
+        restored.start_fork_choice_for_test();
+        drop(restored);
+        assert_eq!(snapshot_epochs(&chain.env), vec![0, 1]);
+        let again = restart(&chain);
+        assert_same_chain(&chain.live, again.fork_choice_store());
+        assert_same_votes(&chain.live, again.fork_choice_store());
+        let stats = again.restore_stats();
+        assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(1), 0));
+        assert_eq!(stats.snapshot_slot, Some(17));
+        assert_eq!(stats.replayed_to_slot, Some(17));
+    }
+
+    /// A start makes no snapshot due when its newest row is the one of the epoch before its head, or a
+    /// later one, and when its store begins in the epoch of its head.
+    #[test]
+    fn a_start_on_the_newest_snapshot_stores_none() {
+        let none_due = |mut restored: ChainCore<Spec>, epoch: Option<u64>| {
+            assert_eq!(restored.restore_stats().snapshot_epoch, epoch);
+            restored.hold_fork_choice_snapshots();
+            restored.start_fork_choice_for_test();
+            assert_eq!(restored.fork_choice_for_test().0, None);
+        };
+        let chain = to_slot_17(false);
+        none_due(restart(&chain), Some(1));
+        // A block of a side branch opened the next epoch: its row is newer than the one of the head.
+        let newer = fork_choice::persist::encode_snapshot(&chain.live);
+        put_snapshot(&chain.env, 2, &newer);
+        none_due(restart(&chain), Some(2));
+
+        // The restart base is the first block of the second epoch, and the head is in that epoch.
+        let chain = drive_with(chained(&[8, 9], false, None));
+        spoil_snapshots(&chain);
+        let mut first = restart(&chain);
+        let root = root_at(first.fork_choice_store(), 8);
+        first
+            .finalize_for_test(Checkpoint { epoch: 1, root })
+            .unwrap();
+        first.publish_for_test(publisher());
+        first.settle_base_for_test().unwrap();
+        drop(first);
+        assert_eq!(base_of(&chain).kind, BaseKind::Finalized);
+        none_due(restart(&chain), None);
+    }
+
+    /// The newest row is one that no start can use, and the start restored from the row before. A write
+    /// of the next snapshot that fails leaves that row, also when finality passed it.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_write_keeps_the_row_that_the_start_restored_from() {
+        let chain = to_slot_17(false);
+        put_snapshot(&chain.env, 2, &[0; 4]);
+        let mut restored = restart(&chain);
+        let stats = restored.restore_stats();
+        assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(1), 1));
+        let root = restored.head().block_root;
+        restored.set_finalized_for_test(Checkpoint { epoch: 2, root });
+        restored.fail_before_commit(|| true);
+        restored.fork_choice_due_for_test(2, false, root);
+        restored.end_turn_for_test();
+        assert_eq!(
+            restored.fork_choice_for_test(),
+            (Some(2), Some(1), 1, false)
+        );
+        assert_eq!(snapshot_epochs(&chain.env), vec![1, 2]);
+    }
+
+    /// A turn with no other work stores the snapshot that is due once the payload of its block has its
+    /// verdict. The end of a turn does not, before two thirds of the slot.
+    #[test]
+    fn an_idle_turn_stores_the_snapshot_after_the_payload_verdict() {
+        drive_and(chained(&[1], false, None), |core, millis, _| {
+            (2..16).for_each(|slot| import_voting(core, millis, slot));
+            core.hold_fork_choice_snapshots();
+            let config = clock_at(millis, 16);
+            let (block, post) = child(core, 16, 15, &config);
+            let imported = core.import_prepared_for_test(&block, &post, 15, None);
+            imported.unwrap();
+            core.release_fork_choice_for_test();
+            [true, false]
+                .into_iter()
+                .for_each(|idle| core.turn_for_test(idle));
+            assert_eq!(core.fork_choice_for_test(), (Some(1), Some(0), 0, false));
+            let root = block.message.tree_hash_root();
+            core.note_payload_for_test(root, false).unwrap();
+            core.turn_for_test(false);
+            assert_eq!(core.fork_choice_for_test().0, Some(1));
+            core.turn_for_test(true);
+            assert_eq!(core.fork_choice_for_test(), (None, Some(1), 0, false));
+        });
+    }
+
+    /// While the newest stored snapshot is of an older finalized epoch, the disk keeps what a start on it
+    /// reads: no import deletes a state row, and the restart base does not move. So that start rebuilds
+    /// no state. It stores the snapshot that is missing, and then the base moves (#2148).
+    #[test]
+    fn the_disk_follows_the_finality_of_the_newest_stored_snapshot() {
+        let chain = finalized_and(|core, millis| {
+            (34..42).for_each(|slot| import_voting(core, millis, slot));
+            // From here on the process stores no snapshot. Finality moves two times.
+            core.hold_fork_choice_snapshots();
+            (42..50).for_each(|slot| import_voting(core, millis, slot));
+            core.settle_base_for_test().unwrap();
+        });
+        let finalized = chain.live.finalized_checkpoint().root;
+        let slot = |root: [u8; 32]| chain.live.block_or_dropped(root.into()).unwrap().slot;
+        // The snapshot of slot 40 is of the time when the block of slot 16 was the finalized one.
+        assert_eq!((slot(finalized.0), slot(base_of(&chain).root)), (32, 16));
+
+        let mut restored = restart(&chain);
+        assert_same_chain(&chain.live, restored.fork_choice_store());
+        let stats = restored.restore_stats();
+        let from = (stats.snapshot_epoch, stats.snapshot_slot);
+        assert_eq!(from, (Some(4), Some(40)));
+        assert_eq!((stats.rebuilt_transitions, stats.fallbacks), (0, 0));
+        restored.publish_for_test(publisher());
+        restored.settle_base_for_test().unwrap();
+        assert_eq!(slot(base_of(&chain).root), 16);
+        restored.start_fork_choice_for_test();
+        restored.publish_for_test(publisher());
+        restored.settle_base_for_test().unwrap();
+        assert_eq!(base_of(&chain).root, finalized.0);
+    }
+
+    /// The epochs of the stored fork-choice snapshots, oldest first.
+    fn snapshot_epochs(env: &super::WriterEnv) -> Vec<u64> {
+        let rows = super::snapshot_rows(env).unwrap();
+        rows.into_iter().rev().map(|(epoch, _)| epoch).collect()
     }
 
     /// The restore stats count each state that `install_states` rebuilds, and the time of that step.
@@ -3526,6 +3756,11 @@ mod tests {
 
     fn assert_same(live: &fork_choice::Store<Spec>, restored: &fork_choice::Store<Spec>) {
         assert_eq!(live.proposer_boost_root(), restored.proposer_boost_root());
+        assert_same_chain(live, restored);
+    }
+
+    /// [`assert_same`] without the proposer boost, which a restore drops.
+    fn assert_same_chain(live: &fork_choice::Store<Spec>, restored: &fork_choice::Store<Spec>) {
         assert_eq!(live.anchor_root(), restored.anchor_root());
         let anchor = live.anchor_root();
         assert_eq!(

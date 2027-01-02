@@ -1919,6 +1919,8 @@ pub struct ChainCore<E: Preset> {
     /// The slot of the wall clock at which the last delete of parts of pruned state snapshots failed.
     /// The next one comes in a later slot, and takes one part.
     parts_failed: Option<Slot>,
+    /// The fork-choice snapshot that is due, and what the newest stored one holds ([`fc_turn`]).
+    fc: fc_turn::Snapshots,
     /// `None` until [`Self::with_floor`]: the free space stops no import.
     floor: Option<Arc<FloorWatcher>>,
     /// Told of each step of [`Self::restore_fork_choice`].
@@ -2078,6 +2080,7 @@ impl<E: Preset> ChainCore<E> {
             imports: None,
             disk_budget: None,
             parts_failed: None,
+            fc: fc_turn::Snapshots::default(),
             floor: None,
             restore_progress: None,
             import_lost: false,
@@ -2264,6 +2267,7 @@ impl<E: Preset> ChainCore<E> {
                 .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
         };
         self.restore_stats = outcome.stats;
+        self.fc.restored(&self.restore_stats);
         self.keep_operator_anchor()?;
         if let Some(store) = outcome.store {
             return self
@@ -3206,6 +3210,8 @@ impl<E: Preset> ChainCore<E> {
             self.need_payload(anchor);
             self.report_lost();
         }
+        self.fork_choice_due_at_start();
+        self.store_fork_choice_apart(When::Now);
         while open
             || self.paused.is_some()
             || !self.freed.is_empty()
@@ -3230,7 +3236,13 @@ impl<E: Preset> ChainCore<E> {
             let timer = self
                 .epoch_start_wake(runtime)
                 .map_or(timer, |at| at.min(timer));
+            let timer = self
+                .fork_choice_wake(runtime)
+                .map_or(timer, |at| at.min(timer));
             let parts = self.droppable_parts();
+            // A turn with no other work stores the fork-choice snapshot, unless too many parts wait, or
+            // the state of the next epoch start is due or in the making.
+            let snapshot = parts <= MAX_WAITING_PARTS && self.fork_choice_is_idle_work();
             let landing = &mut self.landing;
             let rebuilds = &mut self.rebuild_rx;
             let mut waits = Waits {
@@ -3241,7 +3253,7 @@ impl<E: Preset> ChainCore<E> {
                 item_first,
                 confirm,
                 statuses: &mut self.statuses_watch,
-                parts: PartsTurn::of(parts, parts_turn),
+                parts: PartsTurn::of(parts.max(usize::from(snapshot)), parts_turn),
                 judged: self.waiting.answer(),
                 // A core that stops starts no next task.
                 epoch_start: self.epoch_start.ended().filter(|_| open && !drained),
@@ -3264,7 +3276,11 @@ impl<E: Preset> ChainCore<E> {
                 }
                 continue;
             };
-            let turn_time = slow_turn::TurnTime::start(&event);
+            // The snapshot has the turn of a delete of parts, and a name of its own in the log.
+            let turn_time = match &event {
+                Event::DropParts if snapshot => slow_turn::TurnTime::named(fc_turn::TURN),
+                event => slow_turn::TurnTime::start(event),
+            };
             let turn = self.begin_turn();
             // A core that stops does not stay up for another newPayload call.
             let stops = drained || queue.import.is_closed();
@@ -3333,6 +3349,7 @@ impl<E: Preset> ChainCore<E> {
                     answer(reply, turn, Outcome::Ignored("an empty gossip item".into()));
                 }
                 Event::Backfill(item) => self.store_backfill(item),
+                Event::DropParts if snapshot => self.store_fork_choice(When::Idle),
                 Event::DropParts => self.drop_parts(),
             }
             self.settle_anchor(stops || queue.import.is_closed());
@@ -3343,7 +3360,11 @@ impl<E: Preset> ChainCore<E> {
             self.report_lost();
             behind = self.is_behind(behind);
             turn_time.end(self.head.slot);
+            // At two thirds of the slot at the latest, between two turns ([`fc_turn`]).
+            self.store_fork_choice_apart(When::TurnEnd);
         }
+        // Each import is answered, so each block of the store is on the disk.
+        self.store_fork_choice_apart(When::Now);
         // Nothing of that call is kept for a restart, so the stop does not wait for it.
         self.waiting.end_call();
         self
@@ -5223,9 +5244,10 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// Writes `block` and its import record to disk, and the epoch snapshot when this core has a
-    /// disk budget and `block` opens its epoch. The same transaction writes the fork-choice
-    /// snapshot of the epoch that just ended, when this block is the first of a later epoch.
-    /// `Err` says why the import is not on disk. A budget IGNORE still stores the block.
+    /// disk budget and `block` opens its epoch. When this block is the first of a later epoch, the
+    /// fork-choice snapshot of the epoch that just ended is due: the core stores it after this
+    /// import ([`fc_turn`]). `Err` says why the import is not on disk. A budget IGNORE still stores
+    /// the block.
     fn keep(
         &mut self,
         block: &SignedBeaconBlock<E>,
@@ -5263,19 +5285,17 @@ impl<E: Preset> ChainCore<E> {
         let anchor = self.store.block(self.store.anchor_root());
         let trusted = anchor.map(|b| (b.slot / spe, b.state_root.0));
         let window = self.envelope_window;
-        let envelopes = self
-            .finalized_block()
-            .map(|(finalized_slot, _)| envelopes::Retain {
-                finalized_slot,
-                current_epoch: get_current_slot(&self.store) / spe,
-                window: &window,
-            });
-        // Encode before `imports` is borrowed. No disk budget means no fork-choice snapshot.
-        // `fail_before_commit` arms the hook that runs after these rows and before the commit.
-        let encoded = budget.as_ref().and_then(|_| {
-            fc_snapshot::boundary_epoch(parent_slot / spe, block.message.slot / spe)
-                .map(|epoch| fork_choice::persist::Encoded::new(&self.store, epoch))
+        // The newest stored fork-choice snapshot is of an older finalized epoch: nothing that a start
+        // on it reads is deleted, until the next one is stored ([`fc_turn`]).
+        let holds = self.fork_choice_holds();
+        let finalized_block = self.finalized_block().filter(|_| !holds);
+        let envelopes = finalized_block.map(|(finalized_slot, _)| envelopes::Retain {
+            finalized_slot,
+            current_epoch: get_current_slot(&self.store) / spe,
+            window: &window,
         });
+        // No disk budget means no fork-choice snapshot.
+        let ended = fc_snapshot::boundary_epoch(parent_slot / spe, block.message.slot / spe);
         let imports = self.imports.as_mut().ok_or(NO_IMPORT_STORE)?;
         let Some(budget) = budget else {
             return imports
@@ -5288,13 +5308,18 @@ impl<E: Preset> ChainCore<E> {
         } else {
             DiskBranch::Side
         };
-        let fc = encoded.as_ref().map(fc_snapshot::Checked::from);
         let opens_epoch =
             state_snapshot::opens_epoch(Some(parent_slot), block.message.slot, spe).is_some();
+        // For the disk, finality does not move while it holds.
+        let finalized_epoch = if holds {
+            imports.pruned_through()
+        } else {
+            finalized_epoch
+        };
         let finality_moved = finalized_epoch > imports.pruned_through();
         // A prune runs when finality moves or this block opens an epoch. Other imports skip
         // the leaf walk.
-        let leaves = if opens_epoch || finality_moved {
+        let leaves = if !holds && (opens_epoch || finality_moved) {
             state_snapshot::leaf_chains(
                 self.store.block_roots().filter_map(|root| {
                     self.store
@@ -5321,7 +5346,6 @@ impl<E: Preset> ChainCore<E> {
                     budget: &budget,
                     finalized_epoch,
                     checkpoint_epoch,
-                    fc,
                     trusted,
                     envelopes,
                     leaves,
@@ -5333,7 +5357,12 @@ impl<E: Preset> ChainCore<E> {
                     self.gossip_metrics.import_failed_after_parts(parts);
                 }
                 failed.error.to_string()
-            })
+            })?;
+        // Only now: the snapshot has this block, so the block is on the disk first.
+        if let Some(epoch) = ended {
+            self.fork_choice_due(epoch, branch, block_root);
+        }
+        Ok(())
     }
 
     /// Arms `hook` so the next import stops after its rows are in the transaction and before
@@ -5359,7 +5388,9 @@ impl<E: Preset> ChainCore<E> {
         post: &mut BeaconState<E>,
         parent_slot: Slot,
     ) -> Result<(), String> {
-        self.keep(block, block_root, post, parent_slot)
+        self.keep(block, block_root, post, parent_slot)?;
+        self.end_turn_for_test();
+        Ok(())
     }
 
     /// Imports a block whose post-state the test already computed.
@@ -5397,6 +5428,7 @@ impl<E: Preset> ChainCore<E> {
             fork_choice::testing::set_justified_checkpoint(&mut self.store, checkpoint.clone());
             fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint.clone());
             self.pull_unrealized_for_test(checkpoint);
+            self.follow_finality_for_test();
         }
         self.head = store_head(&self.store).map_err(|err| err.to_string())?;
         self.finalized = self.store.finalized_checkpoint().clone();
@@ -5409,7 +5441,9 @@ impl<E: Preset> ChainCore<E> {
             *set.signature() != crate::persist::verdict_frame::INVALID_SIGNATURE
         });
         let mut saved = post.clone();
-        self.keep(block, root, &mut saved, parent_slot)
+        self.keep(block, root, &mut saved, parent_slot)?;
+        self.end_turn_for_test();
+        Ok(())
     }
 
     /// The metrics of the imports.
@@ -5612,6 +5646,7 @@ impl<E: Preset> ChainCore<E> {
         );
         fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint);
         prune_after_tick(&mut self.store);
+        self.follow_finality_for_test();
         self.head = store_head(&self.store).map_err(|err| err.to_string())?;
         self.finalized = self.store.finalized_checkpoint().clone();
         Ok(())
@@ -5963,6 +5998,10 @@ impl<E: Preset> ChainCore<E> {
     /// is on disk. So it runs after the publisher, and also at a start after a crash between the two. The
     /// write has a thread of its own, and a call here sees its end: each slot start gives one.
     fn advance_base(&mut self) -> Result<(), String> {
+        // The newest stored fork-choice snapshot needs the base that is there ([`fc_turn`]).
+        if self.fork_choice_holds() {
+            return Ok(());
+        }
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
         let Some(root) = self
             .imports
@@ -6392,6 +6431,8 @@ impl<E: Preset> ChainCore<E> {
             Some(EL_CONTRADICTION)
         } else if self.import_lost {
             Some(IMPORT_LOST)
+        } else if self.fc.is_lost() {
+            Some(fc_turn::SNAPSHOT_LOST)
         } else {
             None
         }
@@ -6850,7 +6891,8 @@ impl PartsTurn {
 /// - that accepted envelope;
 /// - at once the next tick of a store that is `behind` the wall clock;
 /// - a delete of parts of pruned state snapshots, while `open` and the import queue is. With too many
-///   of them ([`PartsTurn::Now`]) it goes before the items of `queue`.
+///   of them ([`PartsTurn::Now`]) it goes before the items of `queue`. The fork-choice snapshot that is
+///   due has the turn of such a delete ([`fc_turn`]).
 ///
 /// `None` once the queues are closed and empty and nothing is waiting.
 async fn next_event<'a, E: Preset>(
@@ -7154,7 +7196,7 @@ pub(crate) fn refusal_kind(why: &str) -> &'static str {
         TOO_LATE => "core_busy",
         QUEUE_TOO_OLD => "queue_wait",
         CALLER_GONE => "caller_gone",
-        EL_CONTRADICTION | IMPORT_LOST => "core_halted",
+        EL_CONTRADICTION | IMPORT_LOST | fc_turn::SNAPSHOT_LOST => "core_halted",
         _ => "core_refused",
     }
 }
@@ -7220,7 +7262,9 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
 }
 
 pub mod census;
+mod fc_turn;
 mod slow_turn;
+use fc_turn::When;
 
 #[cfg(test)]
 #[path = "state_tests.rs"]

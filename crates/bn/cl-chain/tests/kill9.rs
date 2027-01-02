@@ -111,6 +111,7 @@ fn random_points() {
             parks: in_advance || random.below(2) == 0,
             in_advance,
             awaits_base: false,
+            ..Point::AT_THE_END
         };
         // A new datadir has no table yet.
         let forgets = random.below(3) == 0 && has > 0;

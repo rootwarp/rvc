@@ -1,17 +1,23 @@
-//! One fork-choice snapshot per epoch boundary, in the import transaction.
+//! One fork-choice snapshot per epoch boundary, in a transaction of its own after the import that
+//! opens the next epoch.
 //!
 //! The bytes come from [`fork_choice::persist`]. This module writes them.
 //! [`super::fc_restore`] decodes the newest good row back into a store.
-//! An import takes them as [`Encoded`], which has the right header and hash. [`write()`] takes any
+//! The core gives them as [`Encoded`], which has the right header and hash. [`write()`] takes any
 //! bytes: [`fork_choice::persist::read_header`] refuses a bad schema version or a bad body hash
 //! before any row changes.
 //!
-//! The tag is the epoch that just ended (`block_epoch - 1`), written by the first import of
+//! The row is 13 bytes for each validator, so tens of megabytes on a large network. So no import
+//! transaction has it (#2148): the core stores it in a later turn (`core/actor/fc_turn.rs`). A process
+//! that stops between the two leaves the rows of before, and the next start replays from the newest of
+//! them. The disk keeps what a start on the newest row reads, until the next row is stored.
+//!
+//! The tag is the epoch that just ended (`block_epoch - 1`), written after the first import of
 //! the next epoch. A gap writes one row, for the epoch immediately before the new block.
 //! Retention keeps that finalized epoch (or the newest stored epoch at or before it) and the
 //! last [`KEPT_EPOCHS`] epochs above finality. Finalized rows are not charged. A budget
-//! IGNORE skips the new row and still leaves the block to commit. The next boundary writes
-//! its own tag; the missed epoch has no row.
+//! IGNORE skips the new row. The next boundary writes its own tag; the missed epoch has no row.
+//! A tag is never below the newest stored one, so the newest row is the newest store.
 //!
 //! Payload roots in the body are 32 bytes. The store records block roots in `payloads` and
 //! has no envelope root.
@@ -229,12 +235,28 @@ pub fn prune(txn: &RwTxn<'_>, budget: &Budget, finalized_epoch: u64) -> Result<(
     settle(budget, txn, bytes, items)
 }
 
+/// Deletes each row and sets the counter to zero. For a store that no longer keeps what its newest
+/// row needs, and has no new row: a start then replays from the restart base.
+///
+/// # Errors
+///
+/// A key is not an [`epoch_key`], or the env failed.
+pub(crate) fn clear(txn: &RwTxn<'_>, budget: &Budget) -> Result<(), Error> {
+    let table = txn.open_table(Some(FC_SNAPSHOT)).map_err(db)?;
+    for row in rows(txn)? {
+        if !txn.del(&table, epoch_key(row.epoch), None).map_err(db)? {
+            return Err(corrupt());
+        }
+    }
+    settle(budget, txn, 0, 0)
+}
+
 struct Row {
     epoch: u64,
     len: u64,
 }
 
-/// The epoch and the length of each row. It copies no value: the prune of each import calls it.
+/// The epoch and the length of each row. It copies no value.
 fn rows(txn: &RwTxn<'_>) -> Result<Vec<Row>, Error> {
     let table = txn.open_table(Some(FC_SNAPSHOT)).map_err(db)?;
     let mut found = Vec::new();
@@ -323,7 +345,6 @@ fn corrupt() -> Error {
 mod tests {
     use std::sync::Arc;
 
-    use store_schema::budget::stored;
     use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
     use store_schema::keys::decode_epoch_key;
     use store_schema::stamp::Stamp;
@@ -368,38 +389,157 @@ mod tests {
         assert_eq!(boundary_epoch(0, 0), None);
     }
 
+    /// The transaction of the import that opens an epoch has no snapshot and no charge of one. The
+    /// row comes at the end of the turn, in a transaction of its own.
     #[cfg(feature = "test-hooks")]
     #[test]
-    fn written_in_import_txn() {
+    fn the_import_writes_no_snapshot_and_the_end_of_its_turn_does() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let (dir, env) = open_stamped(MIN_MAX_SIZE);
         let budget = Arc::new(Budget::new(Caps::unlimited()));
         let mut core = core_on(&env, dir.path(), Arc::clone(&budget));
+        core.hold_fork_choice_snapshots();
         let (block, root) = block_at(16);
-        let seen = Arc::clone(&env);
-        let account = Arc::clone(&budget);
+        let charged = Arc::new(AtomicBool::new(false));
+        let (saw, account) = (Arc::clone(&charged), Arc::clone(&budget));
         core.fail_before_commit(move || {
-            let txn = seen.begin_ro_txn().unwrap();
-            let disk = stored(&txn, Kind::FcSnapshots).unwrap().unwrap_or_default();
-            let mirror = account.used(Kind::FcSnapshots);
-            assert!(
-                mirror.items > disk.items || mirror.bytes > disk.bytes,
-                "the charge is in the uncommitted transaction"
+            saw.store(
+                account.used(Kind::FcSnapshots) != Usage::default(),
+                Ordering::SeqCst,
             );
-            assert!(fc_rows(&txn).is_empty());
-            assert!(blocks::stored(&txn, &root.0).unwrap().is_none());
-            true
+            false
         });
-        let err = core
-            .keep_for_test(&block, root, &mut anchor_state(), 0)
-            .unwrap_err();
-        assert!(err.contains("stopped"), "{err}");
+        core.keep_for_test(&block, root, &mut anchor_state(), 0)
+            .unwrap();
+        assert!(
+            !charged.load(Ordering::SeqCst),
+            "the import transaction charged a fork-choice snapshot"
+        );
         let txn = env.begin_ro_txn().unwrap();
-        assert!(blocks::stored(&txn, &root.0).unwrap().is_none());
-        assert!(fc_rows(&txn).is_empty());
+        assert!(blocks::stored(&txn, &root.0).unwrap().is_some());
+        assert!(fc_rows(&txn).is_empty(), "the import stored a snapshot");
         drop(txn);
+
+        core.release_fork_choice_for_test();
+        core.end_turn_for_test();
         let txn = env.begin_ro_txn().unwrap();
-        budget.load(&txn).unwrap();
+        let rows = fc_rows(&txn);
+        assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(persist::read_header(&rows[0].1).unwrap().epoch, 1);
+        let used = budget.used(Kind::FcSnapshots);
+        assert_eq!((used.items, used.bytes), (1, len_u64(rows[0].1.len())));
+    }
+
+    /// A write that fails is counted, and is tried again at two thirds of each later slot, one time. After
+    /// it, the budget is as the tables are. Two epochs after the first failure, the core halts.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_write_is_tried_again_and_then_halts_the_core() {
+        use crate::persist::verdict_frame::{clock_at, clock_of};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Arc::new(Budget::new(Caps::unlimited()));
+        let millis = Arc::new(AtomicU64::new(0));
+        let slot_ms = clock_at(&millis, 16).slot_duration_ms();
+        let late = slot_ms * 2 / 3;
+        let clock = clock_of(Arc::clone(&millis));
+        let mut core = core_on(&env, dir.path(), Arc::clone(&budget)).with_clock(clock);
+        let fails = Arc::new(AtomicBool::new(false));
+        let stops = Arc::clone(&fails);
+        core.fail_before_commit(move || stops.load(SeqCst));
+        // The import of `slot` is on the disk and its snapshot is due. From then on, each write fails.
+        let due_at = |core: &mut ChainCore<Spec>, slot, parent| {
+            fails.store(false, SeqCst);
+            core.hold_fork_choice_snapshots();
+            let (block, root) = block_at(slot);
+            let kept = core.keep_for_test(&block, root, &mut anchor_state(), parent);
+            kept.unwrap();
+            core.release_fork_choice_for_test();
+            fails.store(true, SeqCst);
+        };
+        due_at(&mut core, 16, 0);
+        // The time after the start of slot 16, and the failures after a turn that ends then.
+        let turns = [(0, 0), (late, 1), (slot_ms - 1, 1), (slot_ms, 1)];
+        for (after, failures) in turns.into_iter().chain([(slot_ms + late, 2)]) {
+            clock_at(&millis, 16);
+            millis.fetch_add(after, SeqCst);
+            core.turn_for_test(false);
+            let found = core.fork_choice_for_test();
+            assert_eq!(found, (Some(1), None, failures, false), "{after} ms");
+        }
+        assert!(fc_rows(&env.begin_ro_txn().unwrap()).is_empty());
         assert_eq!(budget.used(Kind::FcSnapshots), Usage::default());
+        fails.store(false, SeqCst);
+        millis.fetch_add(slot_ms, SeqCst);
+        core.turn_for_test(false);
+        assert_eq!(core.fork_choice_for_test(), (None, Some(1), 2, false));
+        assert_eq!(budget.used(Kind::FcSnapshots).items, 1);
+
+        // The first failure is in epoch 3. The core halts at the first one in epoch 5.
+        due_at(&mut core, 24, 16);
+        for (slot, due, failures, lost) in [(25, Some(2), 3, false), (39, Some(2), 4, false)]
+            .into_iter()
+            .chain([(41, None, 5, true)])
+        {
+            clock_at(&millis, slot);
+            millis.fetch_add(late, SeqCst);
+            core.turn_for_test(false);
+            let found = core.fork_choice_for_test();
+            assert_eq!(found, (due, Some(1), failures, lost), "slot {slot}");
+        }
+    }
+
+    /// Below the free-space floor the core writes no snapshot and counts no failure. It looks one time in
+    /// each slot, also after two epochs, and stores the snapshot when there is room.
+    #[test]
+    fn a_snapshot_waits_below_the_free_space_floor() {
+        use crate::persist::budget::{Floor, FloorWatcher, FsSpace, FsStats};
+        use crate::persist::verdict_frame::{clock_at, clock_of};
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+        #[derive(Debug)]
+        struct Volume(Arc<AtomicU64>, Arc<AtomicU64>);
+        impl FsStats for Volume {
+            fn space(&self, _: &std::path::Path) -> std::io::Result<FsSpace> {
+                self.1.fetch_add(1, SeqCst);
+                let (free, total) = (self.0.load(SeqCst), 100);
+                Ok(FsSpace { free, total })
+            }
+        }
+        let (free, looks) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let floor = Floor {
+            min_bytes: 10,
+            percent: 0,
+            hysteresis_bytes: 0,
+            sync_over_bytes: 0,
+        };
+        let volume = Box::new(Volume(Arc::clone(&free), Arc::clone(&looks)));
+        let floor = Arc::new(FloorWatcher::new("/", volume, floor));
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let millis = Arc::new(AtomicU64::new(0));
+        let late = clock_at(&millis, 16).slot_duration_ms() * 2 / 3;
+        let budget = Arc::new(Budget::new(Caps::unlimited()));
+        let mut core = core_on(&env, dir.path(), budget).with_clock(clock_of(Arc::clone(&millis)));
+        core.hold_fork_choice_snapshots();
+        let (block, root) = block_at(16);
+        let kept = core.keep_for_test(&block, root, &mut anchor_state(), 0);
+        kept.unwrap();
+        core.release_fork_choice_for_test();
+        let mut core = core.with_floor(floor);
+        for (slot, seen) in [(16, 1), (16, 1), (17, 2), (40, 3)] {
+            clock_at(&millis, slot);
+            millis.fetch_add(late, SeqCst);
+            core.turn_for_test(false);
+            assert_eq!(core.fork_choice_for_test(), (Some(1), None, 0, false));
+            assert_eq!(looks.load(SeqCst), seen, "slot {slot}");
+        }
+        free.store(50, SeqCst);
+        clock_at(&millis, 41);
+        millis.fetch_add(late, SeqCst);
+        core.turn_for_test(false);
+        assert_eq!(core.fork_choice_for_test(), (None, Some(1), 0, false));
     }
 
     #[test]
@@ -474,8 +614,60 @@ mod tests {
             fc_rows(&txn).iter().map(|row| row.0).collect::<Vec<_>>(),
             vec![0]
         );
-        budget.load(&txn).unwrap();
         assert_eq!(budget.used(Kind::FcSnapshots), Usage::default());
+        // The snapshot that the budget refused is not a stored one, and not a failure.
+        assert_eq!(core.fork_choice_for_test(), (None, Some(0), 0, false));
+    }
+
+    /// The store is ahead of the stored row, and the budget refuses the next one. A refused row of a side
+    /// block says nothing of a canonical one, so the stored row stays. A refused canonical row deletes
+    /// it: the disk no longer keeps what it needs.
+    #[test]
+    fn a_refused_canonical_snapshot_deletes_the_rows_and_a_side_one_keeps_them() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let mut caps = Caps::unlimited();
+        caps.items[Kind::FcSnapshots as usize] = Some(0);
+        let budget = Arc::new(Budget::new(caps));
+        let mut core = core_on(&env, dir.path(), Arc::clone(&budget));
+        let (first, root) = block_at(8);
+        let kept = core.keep_for_test(&first, root, &mut anchor_state(), 0);
+        kept.unwrap();
+        core.set_finalized_for_test(consensus_types::gloas::Checkpoint { epoch: 1, root });
+        for (side, rows, stored) in [(true, vec![0], Some(0)), (false, vec![], None)] {
+            core.fork_choice_due_for_test(2, side, root);
+            core.end_turn_for_test();
+            let found = fc_rows(&env.begin_ro_txn().unwrap());
+            assert_eq!(found.iter().map(|row| row.0).collect::<Vec<_>>(), rows);
+            assert_eq!(core.fork_choice_for_test(), (None, stored, 0, false));
+        }
+        assert_eq!(budget.used(Kind::FcSnapshots), Usage::default());
+    }
+
+    /// The rows that finality passed go in a transaction of their own, before the one of the new row:
+    /// they are gone also when that one fails.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_write_still_deletes_the_rows_that_finality_passed() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Arc::new(Budget::new(Caps::unlimited()));
+        let mut core = core_on(&env, dir.path(), budget);
+        let epochs = || {
+            let rows = fc_rows(&env.begin_ro_txn().unwrap());
+            rows.iter().map(|row| row.0).collect::<Vec<_>>()
+        };
+        for slot in [8, 16, 24] {
+            let (block, root) = block_at(slot);
+            let kept = core.keep_for_test(&block, root, &mut anchor_state(), slot - 8);
+            kept.unwrap();
+        }
+        assert_eq!(epochs(), vec![0, 1, 2]);
+        let root = Root::ZERO;
+        core.set_finalized_for_test(consensus_types::gloas::Checkpoint { epoch: 2, root });
+        core.fail_before_commit(|| true);
+        core.fork_choice_due_for_test(3, false, root);
+        core.end_turn_for_test();
+        assert_eq!(epochs(), vec![2]);
+        assert_eq!(core.fork_choice_for_test(), (Some(3), Some(2), 1, false));
     }
 
     /// Hoodi-sized vote array: 1,664,885 latest messages, one shared root.

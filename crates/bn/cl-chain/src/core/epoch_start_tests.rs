@@ -112,6 +112,36 @@ fn the_first_block_of_an_epoch_imports_with_no_epoch_transition() {
     assert_eq!(epochs_as_before(&[9, LAST], &block, FIRST + 1), 1);
 }
 
+/// A fork-choice snapshot that is still due in the last slot of an epoch (#2148) does not hold the core
+/// while the state of the next epoch start is due, or while its task runs. The core stores it when it
+/// has taken that state in.
+#[test]
+fn a_due_snapshot_waits_for_the_state_of_the_epoch_start() {
+    let chain = chain(&[9, 13], Vec::new());
+    let (deposits, _signals) = Deposits::new(&[]);
+    let (mut core, millis) = restarted(&chain, LAST, &deposits);
+    let made = core.watch_epoch_start_for_test();
+    let head = core.head().block_root;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    core.fork_choice_due(1, DiskBranch::Canonical, head);
+    let waits = (Some(1), Some(0), 0, false);
+    // Two thirds of the slot are over, and the end of a turn comes before the task starts.
+    millis.fetch_add(core.config.slot_duration_ms() * 2 / 3, Ordering::Relaxed);
+    core.store_fork_choice(When::TurnEnd);
+    assert_eq!(core.fork_choice_for_test(), waits, "the state is due");
+    core.make_epoch_start(runtime.handle());
+    assert!(!core.epoch_start.wants(head, 2), "the task runs");
+    made.recv_timeout(WAIT).expect("the task ends");
+    [When::Idle, When::TurnEnd]
+        .into_iter()
+        .for_each(|when| core.store_fork_choice(when));
+    assert_eq!(core.fork_choice_for_test(), waits, "the state did not land");
+    core.land_epoch_start(runtime.handle());
+    assert_eq!(core.epoch_start.len(), 1);
+    core.store_fork_choice(When::TurnEnd);
+    assert_eq!(core.fork_choice_for_test(), (None, Some(1), 0, false));
+}
+
 /// No block comes in the last slot of the epoch. The head of slot 13 gets its state at the fixed time
 /// of slot 15, and not before: the core wakes for it. The task runs the shuffle of the committees
 /// that the epoch start reads, so the core has them before the epoch starts. The block at slot 17,

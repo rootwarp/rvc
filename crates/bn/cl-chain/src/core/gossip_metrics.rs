@@ -13,9 +13,14 @@
 //! - `chain_state_part_commit_seconds`: one part of a state snapshot, which an import commits before
 //!   that.
 //! - `chain_column_chunk_commit_seconds`: one chunk of columns.
+//! - `chain_fc_snapshot_write_seconds`: the write transactions of one fork-choice snapshot. The core
+//!   stores it after the import that opens an epoch, so this time is in no import (#2148).
+//! - `chain_fc_snapshot_seconds`: the whole of that work: the encoding of the store, its hash and those
+//!   transactions. No other work of the core runs in this time. `chain_fc_snapshot_failures_total`
+//!   counts the writes that failed.
 //!
-//! The last three have two buckets for each factor of 2, and go from the call to the return of the
-//! commit.
+//! All but the first have two buckets for each factor of 2. A write goes from the call to the return
+//! of the commit.
 //!
 //! An import that fails after it committed parts of its state has no sample in two of them,
 //! `chain_block_import_write_seconds` and `chain_state_part_commit_seconds`: its parts are no snapshot,
@@ -120,6 +125,12 @@ pub struct GossipMetrics {
     wasted_parts: Counter,
     /// Time of the delete of the parts of one of those imports.
     part_delete: Histogram,
+    /// Time of the encoding, the hash and the write of a fork-choice snapshot.
+    fc_snapshot: Histogram,
+    /// Time of the write transactions of a fork-choice snapshot.
+    fc_snapshot_write: Histogram,
+    /// Writes of a fork-choice snapshot that failed.
+    fc_snapshot_failures: Counter,
     /// The raw durations by [`Time`], if a bench asked for them.
     raw: Arc<OnceLock<RawLogs>>,
 }
@@ -148,6 +159,9 @@ impl Default for GossipMetrics {
             failed_after_parts: Counter::default(),
             wasted_parts: Counter::default(),
             part_delete: write_histogram(),
+            fc_snapshot: write_histogram(),
+            fc_snapshot_write: write_histogram(),
+            fc_snapshot_failures: Counter::default(),
             raw: Arc::default(),
         }
     }
@@ -214,6 +228,21 @@ impl GossipMetrics {
             "Time to delete the state parts of a block import that failed: the read of their keys and the write transaction, the wait for its lock included",
             self.part_delete.clone(),
         );
+        registry.register(
+            "chain_fc_snapshot_seconds",
+            "Time to store one fork-choice snapshot after the import that opens an epoch: the encoding, the hash and the write transaction",
+            self.fc_snapshot.clone(),
+        );
+        registry.register(
+            "chain_fc_snapshot_write_seconds",
+            "Time of the write transactions of one fork-choice snapshot, the wait for their lock included",
+            self.fc_snapshot_write.clone(),
+        );
+        registry.register(
+            "chain_fc_snapshot_failures",
+            "Writes of a fork-choice snapshot that failed: the core tries again in the next slot, and halts two epochs after the first one",
+            self.fc_snapshot_failures.clone(),
+        );
         registry.register_collector(Box::new(RawDurations(Arc::clone(&self.raw))));
     }
 
@@ -260,6 +289,24 @@ impl GossipMetrics {
     /// The commit of one chunk of columns took `elapsed`.
     pub(crate) fn column_chunk_written(&self, elapsed: Duration) {
         self.observe(&self.column_chunk, Time::ColumnChunk, elapsed);
+    }
+
+    /// The core stored one fork-choice snapshot in `whole`, and `write` of it was the transactions. A
+    /// snapshot that the budget refused, or whose write failed, has no sample.
+    pub(crate) fn fc_snapshot_stored(&self, whole: Duration, write: Duration) {
+        self.fc_snapshot.observe(whole.as_secs_f64());
+        self.fc_snapshot_write.observe(write.as_secs_f64());
+    }
+
+    /// A write of a fork-choice snapshot failed.
+    pub(crate) fn fc_snapshot_failed(&self) {
+        self.fc_snapshot_failures.inc();
+    }
+
+    /// The writes of a fork-choice snapshot that failed.
+    #[cfg(test)]
+    pub(crate) fn fc_snapshot_failures(&self) -> u64 {
+        self.fc_snapshot_failures.get()
     }
 
     /// An import failed after it committed `parts`.
@@ -438,6 +485,7 @@ mod tests {
             state_parts: vec![Duration::from_millis(2); 3],
         });
         metrics.column_chunk_written(Duration::from_micros(200));
+        metrics.fc_snapshot_stored(Duration::from_millis(90), Duration::from_millis(30));
     }
 
     /// An import that failed after `commits` part commits. Their delete took 3 ms, or failed.
@@ -498,6 +546,8 @@ mod tests {
             ("chain_state_part_commit_seconds", 300),
             ("chain_column_chunk_commit_seconds", 100),
             ("chain_state_part_delete_seconds", 100),
+            ("chain_fc_snapshot_seconds", 100),
+            ("chain_fc_snapshot_write_seconds", 100),
         ] {
             let line = format!("{name}_count {count}\n");
             assert!(text.contains(&line), "{line} is missing:\n{text}");

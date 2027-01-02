@@ -55,8 +55,8 @@ pub enum StoreError {
     /// The epoch snapshot could not be encoded or stored. Nothing of this import is committed.
     #[error("the state snapshot: {0}")]
     Snapshot(#[from] crate::persist::state_snapshot::Error),
-    /// The fork-choice snapshot could not be checked or stored. Nothing of this import is
-    /// committed. A budget IGNORE is not this error: the block still commits.
+    /// The fork-choice snapshot could not be checked or stored: its transaction committed nothing.
+    /// A budget IGNORE is not this error.
     #[error("the fork-choice snapshot: {0}")]
     ForkChoice(#[from] crate::persist::fc_snapshot::Error),
     /// The confirmed root is not stored.
@@ -93,18 +93,15 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     pub branch: Branch,
     /// Charged the compressed size of a new snapshot, and the block.
     pub budget: &'a Budget,
-    /// The fork-choice store's finalized epoch. A move past the last prune runs retention.
+    /// The finalized epoch that the disk follows: the one of the fork-choice store, or the last
+    /// pruned one while the newest fork-choice snapshot is of an older epoch. A move past the last
+    /// prune runs retention.
     pub finalized_epoch: u64,
     /// Epoch of the block that epoch's checkpoint root names.
     ///
     /// Below `finalized_epoch` when that epoch's boundary slot, or the whole epoch, is empty.
     /// Prune keeps the newest stored snapshot at or before this epoch.
     pub checkpoint_epoch: u64,
-    /// The fork-choice snapshot of the epoch that just ended (`block_epoch - 1`).
-    ///
-    /// `None` when this block stays in its parent's epoch. The fork-choice prune still runs
-    /// when the core passed a budget.
-    pub fc: Option<fc_snapshot::Checked<'a>>,
     /// Fork-choice anchor `(epoch, state_root)` that state prune must keep.
     ///
     /// Finality can move the kept epochs past that anchor. `None` keeps no extra key.
@@ -503,6 +500,7 @@ impl ImportStore {
     /// shared transaction makes the parts a snapshot ([`state_snapshot`]). A budget IGNORE skips the
     /// snapshot and still commits the block, which is charged and never refused. Dropping the
     /// transaction, or the test hook stopping it, leaves neither. The stamp stays `Update::Carry`.
+    /// The fork-choice snapshot is not in this transaction ([`Self::write_fc_snapshot`]).
     ///
     /// Finality is the fork-choice epoch in `snap`: the prune runs in this transaction when that
     /// epoch moves, and also when this import stores a snapshot, so a stall still drops old
@@ -619,14 +617,6 @@ impl ImportStore {
                     envelopes::prune::<E>(&txn, schedule, budget, retain, finality_moved, known)?;
                 }
             }
-            if let Some(snap) = &snap {
-                let (budget, finalized) = (snap.budget, snap.finalized_epoch);
-                if let Some(fc) = snap.fc {
-                    // Stored and Ignored both keep the block.
-                    let _outcome = fc_snapshot::put(&txn, fc, snap.branch, budget, finalized)?;
-                }
-                fc_snapshot::prune(&txn, budget, finalized)?;
-            }
             #[cfg(feature = "test-hooks")]
             if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
                 return Err(StoreError::Stopped);
@@ -670,6 +660,63 @@ impl ImportStore {
             parts: None,
         })?;
         Ok(times)
+    }
+
+    /// Stores the fork-choice snapshot `fc`, in transactions of its own ([`fc_snapshot`]). It is durable
+    /// once this returns. No import transaction has this write: the row of a large network is tens of
+    /// megabytes (#2148).
+    ///
+    /// The first transaction deletes the rows that `finalized_epoch` passed, so that a full map has
+    /// their pages before the new row asks for its own. The newest row stays in it, and so does the
+    /// row `follows`, which the core restored from or stored last: a newer row can be one that no
+    /// start can use. The second one has the row, and deletes the rows that it displaces.
+    ///
+    /// Call it only after the commit of each block that `fc` has. A stop before this call, or in it,
+    /// leaves the newest row of before, and the next start replays the imports after it.
+    /// `finalized_epoch` is the one of the fork-choice store now.
+    ///
+    /// A refusal of `budget` is no error, and gives `None`. With `drops_stale`, the older rows go in
+    /// that case: the caller no longer keeps what they need. After an error the budget is as the tables
+    /// are.
+    ///
+    /// Returns the time of the two transactions, if the row is stored.
+    pub(crate) fn write_fc_snapshot(
+        &mut self,
+        fc: fc_snapshot::Checked<'_>,
+        branch: Branch,
+        budget: &Budget,
+        finalized_epoch: u64,
+        drops_stale: bool,
+        follows: Option<u64>,
+    ) -> Result<Option<Duration>, StoreError> {
+        let Some(disk) = &self.disk else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        {
+            let charges = disk.charges(Some(budget));
+            let txn = txn::begin(&disk.env)?;
+            let passed = follows.map_or(finalized_epoch, |row| row.min(finalized_epoch));
+            fc_snapshot::prune(&txn, budget, passed)?;
+            txn::commit(txn, Update::Carry)?;
+            charges.keep();
+        }
+        let charges = disk.charges(Some(budget));
+        let txn = txn::begin(&disk.env)?;
+        let outcome = fc_snapshot::put(&txn, fc, branch, budget, finalized_epoch)?;
+        let stored = matches!(outcome, fc_snapshot::Outcome::Stored { .. });
+        if stored || !drops_stale {
+            fc_snapshot::prune(&txn, budget, finalized_epoch)?;
+        } else {
+            fc_snapshot::clear(&txn, budget)?;
+        }
+        #[cfg(feature = "test-hooks")]
+        if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
+            return Err(StoreError::Stopped);
+        }
+        txn::commit(txn, Update::Carry)?;
+        charges.keep();
+        Ok(stored.then(|| start.elapsed()))
     }
 
     /// Stores the envelope `ssz`, whose payload the EL permits, in a transaction of its own. It is

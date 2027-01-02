@@ -38,6 +38,13 @@ name = "cold-rows"
 path = "benches/cold_rows.rs"
 harness = false
 
+# The cost of the fork-choice snapshot in the write transaction of an import, and of that transaction
+# without it (#2148).
+[[bench]]
+name = "epoch-write"
+path = "benches/epoch_write.rs"
+harness = false
+
 [dependencies]
 ethswarm-proto = { workspace = true }
 ipc = { workspace = true }

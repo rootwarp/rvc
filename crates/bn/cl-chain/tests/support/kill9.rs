@@ -59,7 +59,7 @@ use tree_hash::TreeHash;
 
 const CHILD_DATA: &str = "CL_CHAIN_KILL9_DATA";
 const CHILD_ITEMS: &str = "CL_CHAIN_KILL9_ITEMS";
-/// `<steps> <park|go> <any|advance> <now|base>`: the [`Point`] of the child.
+/// `<steps> <park|go> <any|advance> <now|base|swap> <store|hold>`: the [`Point`] of the child.
 const CHILD_POINT: &str = "CL_CHAIN_KILL9_POINT";
 /// The slot of the clock of the child.
 const CHILD_SLOT: &str = "CL_CHAIN_KILL9_SLOT";
@@ -70,6 +70,9 @@ const CHILD_LIMIT: Duration = Duration::from_secs(60);
 /// How long a child waits for a restart base that it must write. Below [`CHILD_LIMIT`], so the child
 /// says what it waited for.
 const BASE_LIMIT: Duration = Duration::from_secs(40);
+/// How long a child that holds its fork-choice snapshots waits for a move of the restart base, which
+/// must not come.
+const HELD_LIMIT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------------------------
 // The chain.
@@ -527,11 +530,17 @@ pub fn child<E: Preset>(config: ChainConfig) {
         large: None,
     };
     let point: Vec<_> = point.split(' ').collect();
-    let [steps, then, of, at_the_end] = point[..] else {
+    let [steps, then, of, at_the_end, snapshots] = point[..] else {
         panic!("not a point: {point:?}");
     };
     let steps: usize = steps.parse().unwrap();
-    let (parks, in_advance) = (then == "park", of == "advance");
+    let (parks, in_advance, holds) = (then == "park", of == "advance", snapshots == "hold");
+    // The epoch that ends with each block that opens one: its import makes a fork-choice snapshot due.
+    let epoch = |index: usize| E::epoch_at_slot(setup.slots[index]);
+    let ends =
+        |index: usize| (index > 0 && epoch(index) > epoch(index - 1)).then(|| epoch(index) - 1);
+    let ends: Vec<Option<u64>> = (0..setup.slots.len()).map(ends).collect();
+    let (stored, snapshots) = mpsc::channel();
     let seen = AtomicUsize::new(0);
     let (swapped, base) = mpsc::channel();
     let hook = move |step: Step, name: &str| {
@@ -571,16 +580,19 @@ pub fn child<E: Preset>(config: ChainConfig) {
             resumed.rebuilt_states, resumed.rebuilt_transitions
         ));
     };
-    let (resumed, node) = start::<E>(
-        Path::new(&data),
-        &runtime,
-        setup,
-        hook,
-        asked,
-        found,
-        |core| core,
-    )
-    .unwrap();
+    let arm = |mut core: ChainCore<E>| {
+        core.on_fork_choice_snapshot(move |epoch| {
+            let _ = stored.send(epoch);
+        });
+        if holds {
+            core.hold_fork_choice_snapshots();
+        }
+        core
+    };
+    let (resumed, node) =
+        start::<E>(Path::new(&data), &runtime, setup, hook, asked, found, arm).unwrap();
+    // The snapshot that the import of the first block of an epoch made due.
+    let mut due = None;
     // `next` comes from the head, so it is wrong for a head that is not the last block on the disk.
     assert_eq!(
         resumed.slot, resumed.replayed_to_slot,
@@ -603,8 +615,26 @@ pub fn child<E: Preset>(config: ChainConfig) {
         };
         assert!(done, "item {index}: {outcome:?}");
         say(&format!("ACK {index}"));
+        if index % 2 == 0 {
+            due = ends[index / 2].or(due);
+            continue;
+        }
+        // The core stores it in a turn with no other work, once the payload of that block has its
+        // verdict. So each later step of this child comes after it.
+        while let Some(epoch) = due.filter(|_| !holds) {
+            let stored = snapshots.recv_timeout(BASE_LIMIT);
+            if stored.expect("no fork-choice snapshot was stored") >= epoch {
+                due = None;
+            }
+        }
     }
-    if at_the_end == "base" && !resumed.finalized_base {
+    if at_the_end == "swap" && holds {
+        let swapped = base.recv_timeout(HELD_LIMIT);
+        assert!(
+            swapped.is_err(),
+            "the restart base moved without a snapshot"
+        );
+    } else if at_the_end == "swap" || (at_the_end == "base" && !resumed.finalized_base) {
         let swapped = base.recv_timeout(BASE_LIMIT);
         swapped.expect("no finalized block became the restart base");
     }
@@ -624,6 +654,11 @@ pub struct Point {
     pub in_advance: bool,
     /// The kill after the last item waits until a finalized block is the restart base.
     pub awaits_base: bool,
+    /// That kill waits until this child moved the restart base. A child that holds its snapshots must
+    /// not move it: the kill comes when it did not for two seconds.
+    pub awaits_swap: bool,
+    /// The child stores no fork-choice snapshot, as one that stops before each such write.
+    pub holds_snapshots: bool,
 }
 
 impl Point {
@@ -633,6 +668,8 @@ impl Point {
         parks: false,
         in_advance: false,
         awaits_base: false,
+        awaits_swap: false,
+        holds_snapshots: false,
     };
 }
 
@@ -660,7 +697,16 @@ pub struct Run {
 pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Run {
     let then = if point.parks { "park" } else { "go" };
     let of = if point.in_advance { "advance" } else { "any" };
-    let at_the_end = if point.awaits_base { "base" } else { "now" };
+    let at_the_end = match (point.awaits_swap, point.awaits_base) {
+        (true, _) => "swap",
+        (false, true) => "base",
+        (false, false) => "now",
+    };
+    let snapshots = if point.holds_snapshots {
+        "hold"
+    } else {
+        "store"
+    };
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
         .env(CHILD_DATA, data)
@@ -668,7 +714,7 @@ pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Ru
         .env(CHILD_SLOT, wall_slot.to_string())
         .env(
             CHILD_POINT,
-            format!("{} {then} {of} {at_the_end}", point.steps),
+            format!("{} {then} {of} {at_the_end} {snapshots}", point.steps),
         )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -11,10 +11,10 @@
 //! import transaction, and in it the `states` row that makes them valid. It prunes them when finality
 //! moves or a new snapshot is stored: the row in the import transaction, and the parts in later turns
 //! of the core, some in each one.
-//! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot` in
-//! that same transaction, and prunes it there to the last two epochs above finality plus the
-//! finalized epoch. `deposit_verdicts` keeps the verdict of each deposit signature of an import,
-//! in that same transaction. [`envelopes`] keeps the execution payload envelope of each imported
+//! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot`, in
+//! transactions of its own after the import that opens the next epoch, and prunes it there to the last
+//! two epochs above finality plus the finalized epoch. `deposit_verdicts` keeps the verdict of each
+//! deposit signature of an import, in the import transaction. [`envelopes`] keeps the execution payload envelope of each imported
 //! payload, and prunes it in the import transaction that moves finality. [`fc_restore`] reads those rows back at startup.
 //! [`confirmed_root`] keeps the latest confirmed block of the fast confirmation rule.
 

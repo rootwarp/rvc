@@ -232,6 +232,11 @@ async fn a_slice_below_the_serve_window_replays() {
     assert!((least - 6..least + 600).contains(&behind), "{behind}");
 }
 
+thread_local! {
+    /// The `out` of the replay of [`failed`] on this thread, for its `after_block`.
+    static OUT: std::cell::RefCell<std::path::PathBuf> = std::cell::RefCell::default();
+}
+
 /// Replays the fixture after `edit`, which must fail. It gives the error and the `report.json` of the
 /// last epoch, if there is one. The log of cl-chain is there, and the column load has stopped.
 async fn failed(
@@ -246,6 +251,7 @@ async fn failed(
     seal(slice.path(), &network, &slots[1..], 9, LAST);
     let mut plan = plan(&network, anchor, slice.path(), out.path());
     plan.after_block = after_block;
+    OUT.set(out.path().into());
     let why = driver::run::<Minimal>(plan).await.unwrap_err();
     let log = std::fs::read_to_string(out.path().join("cl-chain.log")).unwrap();
     assert!(log.contains("\"metrics\":"), "{why}\n{log}");
@@ -294,9 +300,17 @@ async fn a_scrape_that_fails_ends_the_replay() {
 }
 
 /// The snapshots are counted after the first block of each epoch, and not only at the end.
+/// cl-chain stores the one of the fork choice after that import: the replay waits for its row.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_snapshots_are_counted_at_each_epoch() {
     let at_17 = |slot: u64, child: &mut host::Owned| {
+        let store = OUT.with_borrow(|out| out.join("data/store"));
+        let rows = || driver::keys(&store, store_schema::tables::FC_SNAPSHOT).unwrap();
+        let by = Instant::now() + host::WAIT;
+        while slot == 16 && !rows().contains(&store_schema::keys::epoch_key(1)[..]) {
+            assert!(Instant::now() < by, "no fork-choice snapshot of epoch 1");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         if slot == 17 {
             child.kill();
         }

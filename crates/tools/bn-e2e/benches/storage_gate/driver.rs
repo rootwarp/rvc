@@ -275,7 +275,8 @@ impl Replay<'_> {
                 self.import(entry).await?;
                 (plan.after_block)(slot, self.child);
                 self.load.as_mut().map_or(Ok(()), ColumnLoad::check)?;
-                // The first import of an epoch makes the snapshots, and finality removes them.
+                // Finality removes the snapshots. cl-chain stores the one of the fork choice after
+                // the first import of an epoch, so its count can be one behind here and at the end.
                 if slot / E::slots_per_epoch() > epoch {
                     epoch = slot / E::slots_per_epoch();
                     self.collect().await?;
@@ -461,7 +462,7 @@ impl Replay<'_> {
 }
 
 /// The keys of `table` in the env at `path`, as a reader beside its writer sees it.
-fn keys(path: &Path, table: &str) -> Result<BTreeSet<Vec<u8>>, String> {
+pub fn keys(path: &Path, table: &str) -> Result<BTreeSet<Vec<u8>>, String> {
     let read = || -> Result<_, store_schema::Error> {
         let env = open_reader(path)?;
         let txn = begin_reader_txn(&env)?;

@@ -9,8 +9,17 @@
 //! blocks. A start with no snapshot replays from its base, so the slot of the base counts. The stats
 //! also count the states that the restore rebuilds, and the transitions of those rebuilds.
 //!
-//! The first block of an epoch writes the snapshot in the transaction of its import. So the longest span
-//! is at the last slot of an epoch, and the shortest one at the block that wrote the snapshot.
+//! The core stores the snapshot of an epoch after the import of the first block of the next one, in a
+//! later turn (#2148). So the longest span is at the last slot of an epoch, and the shortest one at the
+//! block whose import made the snapshot due. A kill between the commit of that block and the write of
+//! the snapshot is the exception: that start is on the snapshot before, and replays the slots since the
+//! first block of the epoch before ([`MAX_SPAN_BETWEEN`] on this chain, whose epochs all have blocks).
+//! It stores the snapshot that is missing, so the starts after it are inside AC3 again. Such a kill
+//! comes in each epoch, also when finality moved with that block.
+//!
+//! [`a_held_snapshot_keeps_what_the_one_before_needs`] is a process that stores no snapshot after
+//! finality moved, and goes on: the states and the restart base of the snapshot before stay, so the
+//! start after it walks no block below that base.
 //!
 //! Each start prints one line `AC3 seed ..`, which `.config/nextest.toml` shows also when the test
 //! passes. `CL_CHAIN_KILL9_SEED` sets another seed.
@@ -41,6 +50,9 @@ use support::Random;
 const SEED: u64 = 0x1577;
 /// AC3: the most slots that a start replays.
 const MAX_SPAN: u64 = 32;
+/// The most slots that a start replays after a kill between the commit of the first block of an epoch
+/// and the write of the snapshot: from the first block of the epoch before.
+const MAX_SPAN_BETWEEN: u64 = 2 * MAX_SPAN - 1;
 /// The epochs whose end has kills. Finality moves the restart base in the last two.
 const EPOCHS: u64 = 4;
 
@@ -96,9 +108,10 @@ enum At {
     TheEnd,
     /// The same, once the finalized block is the restart base.
     TheEndWithBase,
-    /// In the import of its last block, when the record is in `import.log`: after the commit of the block
-    /// and the snapshot, and before the acknowledgement. The kill before this one must be at the slot
-    /// before, and no advance of the base can be under way.
+    /// In the import of its last block, when the record is in `import.log`: after the commit of the
+    /// block, and before the acknowledgement and the write of the snapshot. The kill before this one
+    /// must be at the slot before. No advance of the base is under way: the first block of an epoch
+    /// comes before the snapshot that lets the base move.
     Import,
     /// At a seeded step of its imports.
     Step,
@@ -159,11 +172,10 @@ fn kills(random: &mut Random, seeded: usize, finality: bool) -> Vec<Kill> {
             last: first + MAX_SPAN - 1,
             at: At::TheEnd,
         });
-        // The first finalized block after the anchor comes at the end of the third epoch. From there on,
-        // an advance of the base can have the first step.
+        // The first finalized block after the anchor comes at the end of the third epoch.
         kills.push(Kill {
             last: writes,
-            at: if epoch < 2 { At::Import } else { At::TheEnd },
+            at: At::Import,
         });
         kills.push(Kill {
             last: writes + 1,
@@ -179,14 +191,34 @@ fn kills(random: &mut Random, seeded: usize, finality: bool) -> Vec<Kill> {
 
 /// AC3, on what the restore stats say of a start whose head is at `head`: it replayed the slots after
 /// `from` up to `to`, on the snapshot of epoch `snapshot`. Also, the replay ends at the head, and the
-/// snapshot is the one that the first block of the epoch of the head wrote.
-fn check(head: u64, from: u64, to: u64, snapshot: Option<u64>) -> Result<(), String> {
+/// snapshot is the one of the first block of the epoch of the head.
+///
+/// `between`: the kill was between the commit of that first block and the write of its snapshot. Then
+/// the head is that block, the snapshot is the one of the first block of the epoch before, and the span
+/// is at most [`MAX_SPAN_BETWEEN`].
+fn check(
+    head: u64,
+    from: u64,
+    to: u64,
+    snapshot: Option<u64>,
+    between: bool,
+) -> Result<(), String> {
     let span = to - from;
-    if span > MAX_SPAN {
+    let max = if between { MAX_SPAN_BETWEEN } else { MAX_SPAN };
+    if span > max {
         return Err(format!("a span of {span} slots"));
     }
     let epoch = head / MAX_SPAN;
-    let want = (next_block(epoch * MAX_SPAN), head, epoch.checked_sub(1));
+    let opens = next_block(epoch * MAX_SPAN);
+    let want = if between {
+        if head != opens || epoch == 0 {
+            return Err(format!("+{head} does not open an epoch after the first"));
+        }
+        let before = epoch - 1;
+        (next_block(before * MAX_SPAN), head, before.checked_sub(1))
+    } else {
+        (opens, head, epoch.checked_sub(1))
+    };
     if (from, to, snapshot) != want {
         return Err(format!("{:?}, not {want:?}", (from, to, snapshot)));
     }
@@ -197,22 +229,37 @@ fn check(head: u64, from: u64, to: u64, snapshot: Option<u64>) -> Result<(), Str
 #[test]
 fn a_start_on_an_older_snapshot_is_refused() {
     // The last slot of an epoch, and the first slot after a snapshot.
-    assert_eq!(check(63, 32, 63, Some(0)), Ok(()));
-    assert_eq!(check(66, 65, 66, Some(1)), Ok(()));
+    assert_eq!(check(63, 32, 63, Some(0), false), Ok(()));
+    assert_eq!(check(66, 65, 66, Some(1), false), Ok(()));
     // The last slot of an epoch on the snapshot of the epoch before, or on the base.
     for (head, from, snapshot) in [(127, 64, Some(1)), (63, 0, None)] {
-        let refused = check(head, from, head, snapshot);
+        let refused = check(head, from, head, snapshot, false);
         assert_eq!(refused, Err("a span of 63 slots".into()));
     }
     // The first block of an epoch on the snapshot of the epoch before: 32 slots are not too many, but the
     // snapshot is the wrong one.
     for (head, from, snapshot) in [(128, 96, Some(2)), (32, 0, None)] {
-        let refused = check(head, from, head, snapshot).unwrap_err();
+        let refused = check(head, from, head, snapshot, false).unwrap_err();
         assert!(refused.contains(", not "), "{refused}");
     }
     // The stats name another epoch, or the replay ends before the head.
-    assert!(check(66, 65, 66, Some(0)).is_err());
-    assert!(check(66, 65, 65, Some(1)).is_err());
+    assert!(check(66, 65, 66, Some(0), false).is_err());
+    assert!(check(66, 65, 65, Some(1), false).is_err());
+}
+
+/// After a kill between the commit of the first block of an epoch and the write of its snapshot, only
+/// that block can be the head, on the snapshot of the epoch before.
+#[test]
+fn a_kill_before_the_snapshot_is_one_epoch_more() {
+    assert_eq!(check(32, 0, 32, None, true), Ok(()));
+    assert_eq!(check(65, 32, 65, Some(0), true), Ok(()));
+    assert_eq!(check(128, 96, 128, Some(2), true), Ok(()));
+    // Such a start is not on the snapshot that is missing, and not two epochs back.
+    assert!(check(65, 65, 65, Some(1), true).is_err());
+    assert!(check(128, 65, 128, Some(1), true).is_err());
+    // A later block is the head: the start before it stored the snapshot.
+    assert!(check(66, 32, 66, Some(0), true).is_err());
+    assert!(check(0, 0, 0, None, true).is_err());
 }
 
 /// Kills a child at each one of `kills`, all on one datadir, and checks the start after each kill.
@@ -233,6 +280,8 @@ fn restarts(
     // anchor has none by design, so the core asks for this one.
     let anchor_envelope = format!("ASKED {} {ANCHOR_SLOT}", chain.root_at(ANCHOR_SLOT));
     let (mut has, mut want) = (0, Some(0));
+    // The kill before this start was between the commit of a block and the write of its snapshot.
+    let mut between = false;
     let mut starts = Vec::new();
     // The last child is the start after the last kill.
     let after = Kill {
@@ -262,7 +311,9 @@ fn restarts(
             "{what}. Next kill: up to +{}, {:?}, {point:?}",
             kill.last, kill.at
         );
-        assert_eq!(check(head, from, to, snapshot), Ok(()), "{what}");
+        assert_eq!(check(head, from, to, snapshot, between), Ok(()), "{what}");
+        // No start walks the blocks below its restart base.
+        assert!(found.rebuilt_transitions <= MAX_SPAN, "{found:?}: {what}");
         assert!(
             (has..=has + 1).contains(&found.next),
             "{has} items were there, now {}. {what}",
@@ -283,18 +334,28 @@ fn restarts(
         assert_eq!(run.at_a_step, at_a_step, "{what}");
         has = run.has;
         want = (!matches!(kill.at, At::Step)).then_some(kill.last);
+        between = matches!(kill.at, At::Import);
         starts.push(found);
     }
     let spans: Vec<u64> = starts.iter().map(Resumed::span).collect();
-    println!("AC3 seed {seed}: the spans are {spans:?}, of at most {MAX_SPAN} slots");
+    println!(
+        "AC3 seed {seed}: the spans are {spans:?}, of at most {MAX_SPAN} slots, or \
+         {MAX_SPAN_BETWEEN} after a kill before the snapshot"
+    );
     // The kills at the last slot of an epoch, at the block with the snapshot, and at the slot after it.
     for span in [MAX_SPAN - 1, 0, 1] {
+        assert!(spans.contains(&span), "no span of {span}: {spans:?}");
+    }
+    // The kills before a snapshot: the first block of an epoch, from the first one of the epoch
+    // before. The third epoch starts with an empty slot.
+    for span in [MAX_SPAN, MAX_SPAN + 1] {
         assert!(spans.contains(&span), "no span of {span}: {spans:?}");
     }
     starts
 }
 
-/// 24 kills, 12 of them at seeded steps. Finality moves the restart base.
+/// 24 kills, 12 of them at seeded steps. Finality moves the restart base, and two of the kills before a
+/// snapshot come after finality moved.
 #[test]
 fn ac3_with_finality() {
     let begun = Instant::now();
@@ -326,19 +387,17 @@ fn ac3_without_finality() {
     println!("AC3: {:?}, {built:?} for the chain", begun.elapsed());
 }
 
-/// With normal finality and a block in each slot, a restart at the last slot of an epoch runs the
-/// transition of at most 32 blocks, replayed and rebuilt ones.
-#[test]
-fn ac3_full_slots_restart_runs_at_most_32_transitions() {
+/// A chain with a block and votes in each slot up to `last`, and its items.
+fn full_chain(last: u64) -> (Chain<Mainnet>, tempfile::TempDir) {
     let state = BeaconState::from_ssz_bytes(&sepolia::read(sepolia::STATE)).unwrap();
     let (mut blocks, _) = sepolia::segment();
+    // Its bid asks for no builder and no payment.
     let is_self_build = |block: &sepolia::Block| {
         let bid = &block.message.body.signed_execution_payload_bid.message;
         bid.builder_index == BUILDER_INDEX_SELF_BUILD
     };
     let template = blocks[1..].iter().find(|block| is_self_build(block));
     let template = template.unwrap().clone();
-    let last = 64;
     let slots = (1..=last).map(|slot| ANCHOR_SLOT + slot);
     let chain = Chain::on(
         config(),
@@ -350,9 +409,57 @@ fn ac3_full_slots_restart_runs_at_most_32_transitions() {
     );
     let items = tempfile::tempdir().unwrap();
     chain.write_items(items.path(), ANCHOR_SLOT + last);
+    (chain, items)
+}
+
+/// A process that stores no snapshot from the fifth epoch on, as one whose writes fail or that stops
+/// before each of them, and that goes on over the first block of the next epoch. Finality moved to
+/// the fourth epoch, and the newest stored snapshot is of the time when the third one was finalized.
+/// That process deletes no state and moves no restart base, so the start after its kill is on that
+/// snapshot, and rebuilds no state from a block below the base (#2148).
+#[test]
+fn a_held_snapshot_keeps_what_the_one_before_needs() {
+    let (chain, items) = full_chain(5 * MAX_SPAN + 4);
+    let data = chain.datadir();
+    let run = |last: u64, point| run_killed(data.path(), items.path(), ANCHOR_SLOT + last, point);
+    // It stores the snapshot of each epoch, and its restart base is the first block of the third one.
+    // Its clock is not in the last slot of an epoch, where a snapshot waits for the state of the next
+    // epoch start (#2171).
+    let _ = run(5 * MAX_SPAN - 2, Point::AT_THE_END);
+    let held = Point {
+        awaits_swap: true,
+        holds_snapshots: true,
+        ..Point::AT_THE_END
+    };
+    // The child fails if its restart base moves.
+    let before = run(5 * MAX_SPAN + 2, held).resumed;
+    assert!(before.finalized_base, "{before:?}");
+    // This start stores the snapshot that is missing, and its next import moves the base.
+    let moves = Point {
+        awaits_swap: true,
+        ..Point::AT_THE_END
+    };
+    let found = run(5 * MAX_SPAN + 4, moves).resumed;
+    println!("AC3 held snapshot: {found:?}");
+    let epoch = Mainnet::epoch_at_slot(ANCHOR_SLOT);
+    let slots = [found.slot, found.snapshot_slot, found.replayed_to_slot].map(|s| s - ANCHOR_SLOT);
+    assert_eq!(slots, [5 * MAX_SPAN + 2, 4 * MAX_SPAN, 5 * MAX_SPAN + 2]);
+    assert_eq!(found.snapshot_epoch, Some(epoch + 3), "{found:?}");
+    assert!(found.span() <= MAX_SPAN_BETWEEN, "{found:?}");
+    assert_eq!(found.rebuilt_transitions, 0, "{found:?}");
+}
+
+/// With normal finality and a block in each slot, a restart at the last slot of an epoch runs the
+/// transition of at most 32 blocks, replayed and rebuilt ones.
+#[test]
+fn ac3_full_slots_restart_runs_at_most_32_transitions() {
+    let (chain, items) = full_chain(64);
     let data = chain.datadir();
     let wall = ANCHOR_SLOT + 63;
-    // The first child writes the chain. The second one is the restart under test.
+    // The first two children write the chain: the clock of the one that stores the snapshot is not in
+    // the last slot of the epoch, where that snapshot waits for the state of the next epoch start
+    // (#2171). The third one is the restart under test.
+    let _ = run_killed(data.path(), items.path(), wall - 1, Point::AT_THE_END);
     let _ = run_killed(data.path(), items.path(), wall, Point::AT_THE_END);
     let run = run_killed(data.path(), items.path(), wall, Point::AT_THE_END);
     let found = run.resumed;

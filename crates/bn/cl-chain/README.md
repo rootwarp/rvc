@@ -270,6 +270,46 @@ delete that fails changes nothing: the same parts wait, and the delete comes aga
 wall clock, with one part. Parts without a row are the parts of no snapshot: the next start deletes them if
 the process stops first, and then sets the states counter from the stored snapshots.
 
+## The fork-choice snapshot after the import
+
+The fork-choice snapshot of an epoch is 13 bytes for each validator: 22.6 MB with the 1.74 million of
+Hoodi. Its encoding, its hash and its write were in the import of the first block of each epoch, and the
+write was in the transaction of that import (#2148). Now that import only makes the snapshot due
+(`core/actor/fc_turn.rs`). The encoding and the hash hold the core for some tenths of a second on such a
+network, so the core waits with them: it stores the snapshot in a turn with no other work once the payload
+of that block has its verdict, at two thirds of the slot at the latest, and before it stops. In the last
+slot of an epoch a snapshot that is still due waits until the core has the state of the next epoch start
+(#2171). The write is in transactions of its own. `chain_fc_snapshot_seconds` has the time of that work, and
+`chain_fc_snapshot_write_seconds` the part of its transactions. The core does no other work in that time,
+and the log line of a slow turn (#2172) names it `fork_choice_snapshot`.
+`cargo bench --locked -p cl-chain --bench epoch-write -- "$DIR"` measures the transactions, with the
+write of the pages and the sync apart.
+
+A process that stops between the two writes has the block and not the snapshot of its epoch. The rows of
+before are as they were. The next start takes the newest of them and replays the imports after it: the
+slots since the first block of the epoch before, in place of those since the first block of this epoch.
+That is at most 63 slots on the mainnet preset when each epoch has a block, and 32 more for each epoch
+with no block, which stores no snapshot. The replay gives the same blocks, checkpoints and payload
+verdicts, and the votes and slashings that blocks have. What came only by gossip after the older snapshot
+is not on the disk: votes, slashings and PTC votes of one epoch more than usual are lost, and the
+timeliness of the replayed blocks. That start then stores the snapshot that is missing, before its first
+event. So the start after it replays at most one epoch again. This is an exception to the bound of #1577
+(AC3), and `tests/ac3_restart.rs` kills a process in that place in each epoch.
+
+A start on a snapshot reads the state of the finalized block of that snapshot. So the disk follows the
+finality of the newest stored snapshot, not the one of the store in memory: while the store is ahead, no
+import deletes a state row or an envelope, and the restart base does not move. On a chain that follows the
+clock, this is one slot. In a sync the core stores at most one snapshot in a slot of the wall clock, so a
+stop in that time replays the epochs since the one before.
+
+A write that fails stops no import. `chain_fc_snapshot_failures_total` counts it, and the core tries again
+in each later slot, one time: in a turn with no other work, at two thirds of the slot at the latest. The rows that finality passed are deleted in a transaction
+before the one of the new row, so a full map gets their pages first. The row that the core restored from
+or stored last stays until the new one is stored. The core looks at the free-space floor before each write:
+below it the core waits, as the imports do. Two epochs after the first failure the core halts, as it does when the write of an
+import fails: a restart then replays at most those epochs. A refusal of the disk budget is no failure. That
+epoch has no row, and the older rows go when the store is ahead of them.
+
 ## Map size of the store
 
 `store_map_gib` in `[chain]`, default 6,144 (6 TiB). It is the size that the MDBX

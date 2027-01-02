@@ -441,7 +441,7 @@ pub async fn commit_all(
 ) -> ChainCore<Minimal> {
     let _frozen = freeze();
     for block in blocks {
-        let (outcome, next) = step(core, block_item(block), verify).await;
+        let (outcome, next) = Box::pin(step(core, block_item(block), verify)).await;
         assert_eq!(
             outcome,
             Outcome::Committed {

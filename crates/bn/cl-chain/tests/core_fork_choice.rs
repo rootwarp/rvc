@@ -986,7 +986,7 @@ struct Later {
 /// Commits `p`, imports its envelope, and waits for the answer to the forkchoiceUpdated of the
 /// FULL head `p`.
 async fn later(p_answer: Reply, fcu_answer: impl FnOnce(&BeaconState<Minimal>) -> Reply) -> Later {
-    later_with(p_answer, fcu_answer, |core| core).await
+    Box::pin(later_with(p_answer, fcu_answer, |core| core)).await
 }
 
 /// [`later`] on the core that `edit` gives before the commit of `p`, for example with a test
@@ -1234,7 +1234,7 @@ async fn with_the_payload_of_c(
     fcu_answer: Reply,
     twin: bool,
 ) -> (Later, Option<(Block, BeaconState<Minimal>)>) {
-    let mut t = later(Reply::Syncing, |_| Reply::Syncing).await;
+    let mut t = Box::pin(later(Reply::Syncing, |_| Reply::Syncing)).await;
     let (c, c_post) = &t.c;
     let twin = twin.then(|| sibling(&t.config, c, &t.p.1));
     let blocks: Vec<&Block> = [c]
@@ -1267,7 +1267,7 @@ async fn finalized_on_the_payload_of_p(
     fcu_answer: Reply,
     twin: bool,
 ) -> (Later, Option<(Block, BeaconState<Minimal>)>) {
-    let (mut t, twin) = with_the_payload_of_c(fcu_answer, twin).await;
+    let (mut t, twin) = Box::pin(with_the_payload_of_c(fcu_answer, twin)).await;
     let (c, _) = &t.c;
     let finalized = Checkpoint {
         epoch: 1,
