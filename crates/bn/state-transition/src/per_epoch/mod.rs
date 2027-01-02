@@ -280,6 +280,7 @@ pub(crate) fn process_epoch_with<E: Preset>(
     bls: &BlsContext,
     caches: &mut TransitionCaches,
 ) -> Result<(), StfError> {
+    caches.count_epoch();
     process_epoch_steps(state, bls, caches, |step, epoch| epoch.run(step))
 }
 

@@ -912,6 +912,30 @@ pub fn state_transition_with<E: Preset>(
     )
 }
 
+/// [`state_transition_with`] for a `state` that can be at the slot of the block already: the
+/// post-state of the parent after [`per_slot::process_slots`] to that slot, which a caller made
+/// before the block came. Such a state has no slot loop here, so the result is the one of
+/// [`state_transition_with`] on the state before those slots. A state before the slot of the
+/// block goes through the slot loop as there.
+///
+/// `state_transition` of the spec refuses a state at the slot of the block
+/// ([`StfError::SlotNotLater`]), and [`state_transition_with`] does so too. Call this only with a
+/// state that `process_slots` made: a post-state of a block at that slot fails the header check
+/// of the block, with `validate_result` or without it.
+pub fn state_transition_at_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    signed_block: &SignedBeaconBlock<E>,
+    validate_result: bool,
+    bls: &BlsContext,
+    caches: &mut TransitionCaches,
+) -> Result<(), StfError> {
+    if state.slot != signed_block.message.slot {
+        per_slot::process_slots_with(state, signed_block.message.slot, bls, caches)?;
+    }
+    let block_fn = per_block::process_block_with;
+    apply_at_slot(state, signed_block, validate_result, bls, caches, block_fn)
+}
+
 /// The body of [`state_transition_with`] with the block processing as a parameter, so that tests
 /// can run the slot loop, the signature check and the root check with any `block_fn`.
 fn apply_block_with<E, F>(
@@ -930,8 +954,28 @@ where
         &mut per_block::BlockContext,
     ) -> Result<(), StfError>,
 {
+    per_slot::process_slots_with(state, signed_block.message.slot, bls, caches)?;
+    apply_at_slot(state, signed_block, validate_result, bls, caches, block_fn)
+}
+
+/// [`apply_block_with`] after its slot loop: `state` is at the slot of the block.
+fn apply_at_slot<E, F>(
+    state: &mut BeaconState<E>,
+    signed_block: &SignedBeaconBlock<E>,
+    validate_result: bool,
+    bls: &BlsContext,
+    caches: &mut TransitionCaches,
+    block_fn: F,
+) -> Result<(), StfError>
+where
+    E: Preset,
+    F: FnOnce(
+        &mut BeaconState<E>,
+        &BeaconBlock<E>,
+        &mut per_block::BlockContext,
+    ) -> Result<(), StfError>,
+{
     let block = &signed_block.message;
-    per_slot::process_slots_with(state, block.slot, bls, caches)?;
     // One context for the block: the signature sets and the steps share the sync committee
     // indices. The bid step reads the blob limit of the network for the epoch of the block.
     let mut ctx = per_block::BlockContext::with_caches(caches);
@@ -960,8 +1004,10 @@ where
 mod tests {
     use super::*;
     use crate::accessors::get_domain;
-    use crate::testing::{block_at_state_slot, bls_context, genesis_state, no_bls};
-    use consensus_types::signing::{compute_signing_root, DOMAIN_BEACON_PROPOSER};
+    use crate::testing::{bid_for_state, block_at_state_slot, bls_context, genesis_state, no_bls};
+    use consensus_types::signing::{
+        compute_signing_root, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
+    };
     use consensus_types::Minimal;
     use std::cell::RefCell;
 
@@ -1301,6 +1347,97 @@ mod tests {
             state_transition(&mut post, &block, true, &bls_context(&accepting)),
             Err(StfError::BidBlockHashIsParent)
         );
+    }
+
+    /// A block at `slot` on `state` that the whole transition accepts.
+    fn whole_block(state: &BeaconState<Minimal>, slot: Slot) -> SignedBeaconBlock<Minimal> {
+        let mut at = state.clone();
+        per_slot::process_slots(&mut at, slot, &no_bls()).unwrap();
+        let mut block = block_at_state_slot(&at);
+        let mut bid = bid_for_state(&at, BUILDER_INDEX_SELF_BUILD, 0);
+        let requests = &block.message.body.parent_execution_requests;
+        bid.message.execution_requests_root = requests.tree_hash_root();
+        block.message.body.signed_execution_payload_bid = bid;
+        let mut post = state.clone();
+        state_transition(&mut post, &block, false, &no_bls()).unwrap();
+        block.message.state_root = state_root(&mut post).unwrap();
+        block
+    }
+
+    /// #2171. Slot 8 opens epoch 1 of the minimal preset. A state that `process_slots` brought
+    /// there before the block came gives the post-state of the spec, for a block at slot 8 and
+    /// for one after an empty slot 8, and the transition of the block runs no epoch transition.
+    #[test]
+    fn a_state_at_the_epoch_start_gives_the_same_post_state_with_no_epoch_transition() {
+        let state = genesis_state::<Minimal>(&[32_000_000_000; 8]);
+        let accepting = FixedBackend::new(Ok(true));
+        let bls = bls_context(&accepting);
+        let mut early = state.clone();
+        per_slot::process_slots(&mut early, 8, &no_bls()).unwrap();
+        for slot in [8, 9] {
+            let block = whole_block(&state, slot);
+            let mut caches = TransitionCaches::default();
+            let mut want = state.clone();
+            let applied = state_transition_with(&mut want, &block, true, &bls, &mut caches);
+            assert_eq!((applied, caches.epochs()), (Ok(()), 1), "slot {slot}");
+
+            let mut caches = TransitionCaches::default();
+            let mut post = early.clone();
+            let applied = state_transition_at_with(&mut post, &block, true, &bls, &mut caches);
+            assert_eq!((applied, caches.epochs()), (Ok(()), 0), "slot {slot}");
+            assert_eq!(state_root(&mut post), state_root(&mut want), "slot {slot}");
+            assert_eq!(state_root(&mut post), Ok(block.message.state_root));
+
+            // The state of the parent goes through the slot loop, as in `state_transition`.
+            let mut post = state.clone();
+            let applied = state_transition_at_with(&mut post, &block, true, &bls, &mut caches);
+            assert_eq!((applied, caches.epochs()), (Ok(()), 1), "slot {slot}");
+        }
+    }
+
+    /// `state_transition` still refuses a state at the slot of the block, as the spec does. The
+    /// other entry refuses a state after the block, and the post-state of a block at that slot.
+    #[test]
+    fn only_a_state_of_the_slot_loop_is_taken_at_the_slot_of_the_block() {
+        let state = genesis_state::<Minimal>(&[32_000_000_000; 8]);
+        let accepting = FixedBackend::new(Ok(true));
+        let bls = bls_context(&accepting);
+        let block = whole_block(&state, 8);
+        let caches = &mut TransitionCaches::default();
+        let mut early = state.clone();
+        per_slot::process_slots(&mut early, 8, &no_bls()).unwrap();
+        assert_eq!(
+            state_transition_with(&mut early.clone(), &block, true, &bls, caches),
+            Err(StfError::SlotNotLater {
+                state_slot: 8,
+                slot: 8
+            })
+        );
+        let mut later = early.clone();
+        per_slot::process_slots(&mut later, 9, &no_bls()).unwrap();
+        assert_eq!(
+            state_transition_at_with(&mut later, &block, true, &bls, caches),
+            Err(StfError::SlotNotLater {
+                state_slot: 9,
+                slot: 8
+            })
+        );
+        let mut post = early;
+        assert_eq!(
+            state_transition_at_with(&mut post, &block, true, &bls, caches),
+            Ok(())
+        );
+        for validate_result in [false, true] {
+            let again =
+                state_transition_at_with(&mut post.clone(), &block, validate_result, &bls, caches);
+            assert_eq!(
+                again,
+                Err(StfError::BlockNotNewer {
+                    block: 8,
+                    latest: 8
+                })
+            );
+        }
     }
 
     /// The number of [`StfError`] variants: one more than the largest [`variant_id`].

@@ -37,7 +37,7 @@ const JUSTIFIES: u64 = 22;
 /// A slot of the wall clock in a later epoch: a block of epoch 2 justifies with its own votes then.
 const LATER: u64 = 60;
 /// The most time that a signal takes. A test that passes does not wait that long.
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 /// The deadline of a call of cl-verify: no call of a test ends by it.
 const DEADLINE: Duration = Duration::from_secs(3600);
 /// More than the churn of one epoch (128 ETH), so the start of epoch 1 leaves the deposit in the
@@ -54,7 +54,7 @@ impl BlsVerifier for AlwaysValid {
 
 /// What the fake cl-verify does with one call for deposits.
 #[derive(Clone, Copy)]
-enum Step {
+pub(super) enum Step {
     NoVerdict,
     Panic,
     /// Waits until the test opens it, and is VALID then.
@@ -63,18 +63,18 @@ enum Step {
 }
 
 /// A cl-verify that takes one [`Step`] for each call for deposits. It has no more calls than steps.
-struct Deposits {
+pub(super) struct Deposits {
     steps: Vec<Step>,
     calls: AtomicUsize,
-    open: watch::Sender<bool>,
+    pub(super) open: watch::Sender<bool>,
     started: Sender<()>,
     dropped: Sender<()>,
 }
 
 /// Told of the start of each call, and of each call that ends before its answer.
-struct Signals {
-    started: Receiver<()>,
-    dropped: Receiver<()>,
+pub(super) struct Signals {
+    pub(super) started: Receiver<()>,
+    pub(super) dropped: Receiver<()>,
 }
 
 /// Tells of a call whose future is dropped before it answers.
@@ -95,7 +95,7 @@ impl Drop for Unanswered {
 }
 
 impl Deposits {
-    fn new(steps: &[Step]) -> (Arc<Self>, Signals) {
+    pub(super) fn new(steps: &[Step]) -> (Arc<Self>, Signals) {
         let ((started, starts), (dropped, drops)) = (channel(), channel());
         let deposits = Self {
             steps: steps.to_vec(),
@@ -111,7 +111,7 @@ impl Deposits {
         (Arc::new(deposits), signals)
     }
 
-    fn calls(&self) -> usize {
+    pub(super) fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
 }
@@ -141,7 +141,7 @@ impl DepositVerifier for Deposits {
 
 /// A deposit of the G1 generator: a key that passes `KeyValidate` and that no validator has. Its
 /// signature decodes, so only cl-verify can judge it.
-fn deposit() -> PendingDeposit {
+pub(super) fn deposit() -> PendingDeposit {
     let key = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
                6c55e83ff97a1aeffb3af00adb22c6bb";
     PendingDeposit {
@@ -184,7 +184,7 @@ fn chain() -> (Driven, Vec<SignedBeaconBlock<Spec>>) {
 
 /// Takes the stored deposit verdicts off the disk of `chain`: a store whose imports stored none for
 /// that epoch start, as one whose anchor is the block before it.
-fn forget_verdicts(chain: &Driven) {
+pub(super) fn forget_verdicts(chain: &Driven) {
     let txn = txn::begin(&chain.env).unwrap();
     let table = txn.open_table(Some(DEPOSIT_VERDICTS)).unwrap();
     let mut cursor = txn.cursor(&table).unwrap();
@@ -200,7 +200,7 @@ fn forget_verdicts(chain: &Driven) {
 
 /// The core of a new process on `chain`, at the start of the slot `wall` of the wall clock, with
 /// `deposits` as its cl-verify for deposits.
-fn restarted(
+pub(super) fn restarted(
     chain: &Driven,
     wall: u64,
     deposits: &Arc<Deposits>,
@@ -219,14 +219,14 @@ fn restarted(
 }
 
 /// The running core, and how a test gives it blocks.
-struct Running {
+pub(super) struct Running {
     runtime: tokio::runtime::Runtime,
     sender: CoreSender<Spec>,
     writer: JoinHandle<ChainCore<Spec>>,
 }
 
 impl Running {
-    fn start(core: ChainCore<Spec>) -> Self {
+    pub(super) fn start(core: ChainCore<Spec>) -> Self {
         let (sender, items) = queue::<Spec>(8);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let writer = core
@@ -241,13 +241,13 @@ impl Running {
 
     /// The answer of the core to `block`. The turn of a block is over, with the call that it starts
     /// at its end, when the answer to a later block is here.
-    fn serve(&self, block: &SignedBeaconBlock<Spec>) -> Served {
+    pub(super) fn serve(&self, block: &SignedBeaconBlock<Spec>) -> Served {
         let answer = self.sender.import(block.clone()).unwrap();
         self.runtime.block_on(answer).unwrap()
     }
 
     /// Imports `block`, which must commit.
-    fn import(&self, block: &SignedBeaconBlock<Spec>) {
+    pub(super) fn import(&self, block: &SignedBeaconBlock<Spec>) {
         let slot = block.message.slot;
         let served = self.serve(block);
         let is_committed = matches!(served.outcome, Outcome::Committed { .. });
@@ -255,7 +255,7 @@ impl Running {
     }
 
     /// The core, once it stopped, and the runtime of its calls, which still runs.
-    fn stop(self) -> (ChainCore<Spec>, tokio::runtime::Runtime) {
+    pub(super) fn stop(self) -> (ChainCore<Spec>, tokio::runtime::Runtime) {
         drop(self.sender);
         let (stopped, stops) = channel();
         let writer = self.writer;

@@ -158,6 +158,18 @@ impl DepositVerdicts {
         self.verifier = Some(verifier);
     }
 
+    /// A copy with the same verdicts and the same verifier, for a transition off the core thread.
+    pub(crate) fn copy(&self) -> Self {
+        Self {
+            verdicts: self.verdicts.clone(),
+            order: self.order.clone(),
+            max: self.max,
+            room: self.room,
+            verifier: self.verifier.clone(),
+            missed: AtomicBool::new(false),
+        }
+    }
+
     /// The verdict of `set`, for a transition. `Err` if it is missing.
     pub(crate) fn verdict(&self, set: &SignatureSet) -> Result<bool, BackendError> {
         let verdict = self.verdicts.get(&key(set)).copied();

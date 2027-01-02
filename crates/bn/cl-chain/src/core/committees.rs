@@ -16,6 +16,8 @@
 //!   votes of gossip for `e` are IGNORE until the shuffle ends.
 //! - The core, once the epoch `e` of its head is over: for `e + 2`, which the start of `e + 1` needs
 //!   for the PTC window. `e` is over with a block in its last slot, or at the start of `e + 1`.
+//!   With no block in the last slot, the core asks when it makes the state of the start of `e + 1`
+//!   for its head (`core/epoch_start.rs`), and the task of that state runs the shuffle.
 //! - A vote of gossip with no checked signature, if its target is not on the chain of the head: the
 //!   checks before it leave only the checkpoint block of a vote block that the node imported, for
 //!   the current or the previous epoch.
@@ -77,6 +79,9 @@ impl For {
 
 /// A shuffle, for a thread that is not the core thread.
 pub(super) type Shuffle = Box<dyn FnOnce() + Send>;
+
+/// The place of the result of a shuffle, and the shuffle if the holder of this has to run it.
+pub(super) type Ahead = (Arc<OnceLock<Arc<CommitteeCache>>>, Option<Shuffle>);
 
 /// What fixes the committees of an epoch: the epoch, its attester seed and its shuffling decision
 /// block ([`shuffling_decision_root`]).
@@ -219,6 +224,29 @@ impl Committees {
             result: Arc::new(OnceLock::from(Arc::clone(committees))),
         });
         self.trim(For::Head);
+    }
+
+    /// [`Self::get_ahead`] for the task that makes the state of the next epoch start after `head`
+    /// (`core/epoch_start.rs`): these committees are the only ones that `process_epoch` reads. The
+    /// task gets the place of their result, and the shuffle if this call starts it: the task runs
+    /// it, so there is one shuffle for the task and for the core. `None` if the shuffle has no
+    /// place here: the task then runs one of its own.
+    pub(super) fn take_ahead<E: Preset>(
+        &mut self,
+        head: &BeaconState<E>,
+        root: Root,
+    ) -> Option<Ahead> {
+        let of = shuffling_ahead(head, root)?;
+        let mut shuffle = None;
+        self.get_of(head, of, For::Head, |run| shuffle = Some(run));
+        let at = self.at(head, of)?;
+        Some((Arc::clone(&self.entries[at].result), shuffle))
+    }
+
+    /// `true` if the committees of [`Self::get_ahead`] for `head` are ready.
+    #[cfg(test)]
+    pub(super) fn has_ahead<E: Preset>(&self, head: &BeaconState<E>, root: Root) -> bool {
+        shuffling_ahead(head, root).is_some_and(|of| self.ready(head, of).is_some())
     }
 
     /// Gives `caches` the ready committees that a block after `parent` can need: those of the

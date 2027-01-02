@@ -41,6 +41,7 @@ pub struct TransitionCaches {
     total_active_balance: TotalActiveBalanceCache,
     no_participation: ProgressiveList<ParticipationFlags>,
     shuffles: usize,
+    epochs: usize,
     #[cfg(test)]
     pub(crate) sync_index_scans: usize,
 }
@@ -70,6 +71,16 @@ impl TransitionCaches {
     /// The number of shuffles that ran because no kept committees fitted.
     pub fn shuffles(&self) -> usize {
         self.shuffles
+    }
+
+    /// The number of epoch transitions (`process_epoch`) that started with these caches.
+    pub fn epochs(&self) -> usize {
+        self.epochs
+    }
+
+    /// An epoch transition starts with these caches.
+    pub(crate) fn count_epoch(&mut self) {
+        self.epochs += 1;
     }
 
     /// The committees of `epoch` on `state`: kept ones that fit, else of a new shuffle, which it

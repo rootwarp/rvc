@@ -2,10 +2,10 @@
 //!
 //! [`fork_choice::census`] has the method: the core drops its parts in a fixed order, and each row has
 //! the bytes that the heap lost. The order is the import store, the queues, the seen and verdict caches,
-//! the held votes, the committees, the fast confirmation, the walk states, the pre-states from the
-//! newest with their list, the fork choice store, and then the anchor pre-state field by field. A state
-//! that the LRU shares with the store is in the rows of the store, and the anchor pre-state has the
-//! trees that all states share.
+//! the held votes, the committees, the fast confirmation, the walk states, the state of the next epoch
+//! start, the pre-states from the newest with their list, the fork choice store, and then the anchor
+//! pre-state field by field. A state that the LRU shares with the store is in the rows of the store,
+//! and the anchor pre-state has the trees that all states share.
 //! The key feeds read the validators of the finalized state and live longer than the core. So the row
 //! of the validators has only the nodes that the feeds do not share, and the rest is in `left`.
 //!
@@ -98,6 +98,7 @@ fn parts<E: Preset>(core: ChainCore<E>, census: &mut Census<'_>) {
         imports,
         snapshots,
         advanced,
+        epoch_start,
         committed,
         refused,
         seen,
@@ -141,6 +142,9 @@ fn parts<E: Preset>(core: ChainCore<E>, census: &mut Census<'_>) {
     let walked = advanced.len();
     drop(advanced);
     census.dropped(STATES, format!("{walked} walk states"));
+    let early = epoch_start.len();
+    drop(epoch_start);
+    census.dropped(STATES, format!("{early} states of an epoch start"));
     let (anchor, mut recent) = snapshots.into_parts();
     while let Some((_, state)) = recent.pop() {
         let slot = state.slot;

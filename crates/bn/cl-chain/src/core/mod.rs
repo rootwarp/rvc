@@ -6,7 +6,8 @@
 //! (`shares`), its wall clock (`clock`), the hooks
 //! of its envelope import (`envelope`), the envelopes that came before it could take them (`early`), its
 //! gossip items (`gossip`), the updates of its fast
-//! confirmation (`confirm`), and what it tells the other services ([`publish`]).
+//! confirmation (`confirm`), the state of its head at the next epoch start (`epoch_start`), and what
+//! it tells the other services ([`publish`]).
 
 pub mod actor;
 pub mod advance;
@@ -18,6 +19,7 @@ mod confirm;
 mod da_metrics;
 mod early;
 mod envelope;
+mod epoch_start;
 mod gossip;
 mod gossip_metrics;
 mod park;
@@ -50,6 +52,7 @@ pub use early::{
     ENVELOPE_WAIT_BPS, LATE_ENVELOPE_WAIT_MS, MAX_EARLY_AGE_SLOTS, MAX_EARLY_ROOTS,
     MAX_EARLY_ROOTS_PER_PEER, MAX_ENVELOPE_WAITS,
 };
+pub use epoch_start::EPOCH_START_DUE_BPS;
 pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
 pub use gossip_metrics::GossipMetrics;
 pub use park::{

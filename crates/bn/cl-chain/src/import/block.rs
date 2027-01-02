@@ -38,7 +38,9 @@
 //!
 //! The pre-state is the post-state of the parent, or that state after [`process_empty_slots`]
 //! to a slot before the block: the walk of the chain core toward a block far after its parent.
-//! The walk reads the same deposit verdicts.
+//! The walk reads the same deposit verdicts. It can also be that state at the first slot of the
+//! epoch of the block, which the chain core made before the block came (`core/epoch_start.rs`):
+//! the import then runs no `process_epoch`.
 //!
 //! Before it returns the post-state, the import asks a [`PayloadImportGate`] about the payload
 //! bid of the block. A refusal is IGNORE. The chain core has no gate until one is set, and
@@ -58,7 +60,7 @@ use state_transition::caches::TransitionCaches;
 use state_transition::per_slot::process_slots_with;
 use state_transition::signatures::verify_block_signature;
 use state_transition::{
-    state_root, state_transition_with, AggregationError, BackendError, BlsContext, Preset,
+    state_root, state_transition_at_with, AggregationError, BackendError, BlsContext, Preset,
     PubkeyAggregator, SignatureBackend, SignatureSet, SignerRef, StfError,
 };
 use tree_hash::TreeHash;
@@ -112,7 +114,8 @@ pub enum NotImported {
 }
 
 /// Imports `block` on `pre`, the post-state of its parent or that state after
-/// [`process_empty_slots`] (see the module docs). `verdict` gives one cl-verify verdict for a
+/// [`process_empty_slots`] (see the module docs), to the slot of the block at most: a state at
+/// that slot has no slot loop here. `verdict` gives one cl-verify verdict for a
 /// batch of sets, or none, and `deposits` the verdict of each deposit signature. `gate` can refuse
 /// the payload bid of the block (IGNORE). `caches` can be any: the result is the same.
 pub fn import_block<E: Preset>(
@@ -126,7 +129,7 @@ pub fn import_block<E: Preset>(
 ) -> Result<Imported<E>, NotImported> {
     let mut post = pre.clone();
     let applied = with_bls(pre, config, verdict, deposits, |bls| {
-        state_transition_with(&mut post, block, true, bls, caches)
+        state_transition_at_with(&mut post, block, true, bls, caches)
     })
     .map_err(NotImported::Ignored)?;
     match applied {

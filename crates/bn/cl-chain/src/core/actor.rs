@@ -1,7 +1,8 @@
 //! The chain core: the single writer of the chain state.
 //!
 //! [`ChainCore`] holds the fork choice store and the head (see [Fork choice](#fork-choice)), the
-//! pre-states ([`Snapshots`]), the states of its walks over empty slots ([`Advanced`]) and the
+//! pre-states ([`Snapshots`]), the states of its walks over empty slots ([`Advanced`]), the state of
+//! its head at the next epoch start (see [The next epoch start](#the-next-epoch-start)) and the
 //! EL's verdicts ([`ExecutionStatuses`]). [`ChainCore::spawn`] moves
 //! it onto one dedicated OS thread, the only mutator of that state. The thread serves the
 //! queues of [`queue`] until each sender is gone, and then returns the core. Each queue is
@@ -137,6 +138,15 @@
 //! moves, the finalized block becomes the anchor of the LRU, and the pre-states before it go with their
 //! walk states. On any other outcome the head and the pre-states do not
 //! change, their order of use included. An INVALID outcome of the transition is kept.
+//!
+//! # The next epoch start
+//!
+//! The import of the first block of an epoch does not run `process_epoch` when the parent of the
+//! block is the head that the core had at the end of the epoch before. The core makes the state of
+//! that head at the first slot of the next epoch before the epoch starts, on a blocking thread, and
+//! the import starts from it (`core/epoch_start.rs` has when, what it keeps, and when the state
+//! goes). The post-state is the same with it and without it. A block with another parent, or one
+//! that comes before the state is ready, imports from the post-state of its parent as before.
 //!
 //! # A paused import
 //!
@@ -626,6 +636,7 @@ use super::confirm::{ConfirmMetrics, Now, SlotUpdates};
 use super::da_metrics::DaMetrics;
 use super::early::{is_near, EarlyEnvelopes, ENVELOPE_WAIT_BPS, LATE_ENVELOPE_WAIT_MS};
 use super::envelope::{record, EnvelopeHooks};
+use super::epoch_start::{due_epoch, due_ms, EpochStart, Job};
 use super::gossip::{
     check_column, missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart,
 };
@@ -1709,6 +1720,8 @@ enum Event<E: Preset> {
     /// The deposit verdicts that the justified state waits for. `None` if the call ended with no
     /// answer.
     Judged(Option<Judged>),
+    /// The task for the state of an epoch start ended.
+    EpochStart,
 }
 
 /// The states of one rebuild, or why it failed.
@@ -1850,6 +1863,9 @@ pub struct ChainCore<E: Preset> {
     advanced: Advanced<BeaconState<E>>,
     /// The admission budget of those walks, on the slots of `clock`.
     budget: AdvanceBudget,
+    /// The state of the head at the start of the next epoch (`core/epoch_start.rs`). On the heap:
+    /// the core moves by value.
+    epoch_start: Box<EpochStart<E>>,
     /// The root of each block the core committed, and of the anchor (see the module docs).
     committed: HashSet<Root>,
     /// The kept refusals, by block root (see the module docs).
@@ -1917,6 +1933,9 @@ pub struct ChainCore<E: Preset> {
     /// Told after each answer to the call for its deposit verdicts.
     #[cfg(test)]
     landed_watch: Option<std::sync::mpsc::Sender<()>>,
+    /// Told when a task for the state of an epoch start ends.
+    #[cfg(test)]
+    epoch_start_watch: Option<std::sync::mpsc::Sender<()>>,
     /// The key feeds of a running node. `None` until [`Self::with_key_feeds`].
     key_feeds: Option<KeyFeeds>,
     /// `None` until [`Self::with_data_availability`]: no envelope imports without it.
@@ -2031,6 +2050,7 @@ impl<E: Preset> ChainCore<E> {
             snapshots: Snapshots::new(head.block_root, state, max_pre_states::<E>()),
             advanced: Advanced::new(MAX_ADVANCED_STATES),
             budget: AdvanceBudget::new(),
+            epoch_start: Box::default(),
             committed: HashSet::from([head.block_root]),
             refused: Refused::new(MAX_REFUSED_ROOTS),
             seen: Seen::default(),
@@ -2065,6 +2085,8 @@ impl<E: Preset> ChainCore<E> {
             waiting: Waiting::default(),
             #[cfg(test)]
             landed_watch: None,
+            #[cfg(test)]
+            epoch_start_watch: None,
             key_feeds: None,
             data: None,
             park: EnvelopePark::new(),
@@ -3193,12 +3215,19 @@ impl<E: Preset> ChainCore<E> {
         {
             drained &= self.paused.is_some();
             self.shuffle_ahead(runtime);
+            // A core that stops starts no task.
+            if open && !drained {
+                self.make_epoch_start(runtime);
+            }
             let kept = self.park.next_turn(self.room_for_calls());
             // The block of a paused import goes before the update, as each block that waits.
             let confirm = self.is_confirm_due(None) && self.paused.is_none();
             // The end of a wait for an envelope wakes the core as a slot start does.
             let timer = self.envelope_wake(runtime);
             let timer = timer.map_or(slot_start, |at| at.min(slot_start));
+            let timer = self
+                .epoch_start_wake(runtime)
+                .map_or(timer, |at| at.min(timer));
             let parts = self.droppable_parts();
             let landing = &mut self.landing;
             let rebuilds = &mut self.rebuild_rx;
@@ -3212,6 +3241,8 @@ impl<E: Preset> ChainCore<E> {
                 statuses: &mut self.statuses_watch,
                 parts: PartsTurn::of(parts, parts_turn),
                 judged: self.waiting.answer(),
+                // A core that stops starts no next task.
+                epoch_start: self.epoch_start.ended().filter(|_| open && !drained),
             };
             let reads = open && !drained;
             let next = next_event(
@@ -3256,6 +3287,8 @@ impl<E: Preset> ChainCore<E> {
                 }
                 Event::Rebuilt(done) => self.install_rebuilt(done, runtime),
                 Event::Judged(judged) => self.land_for_justified(judged),
+                // The start of the next turn starts the task of the head, if it waited for this one.
+                Event::EpochStart => self.land_epoch_start(runtime),
                 Event::SlotStart => {
                     // Before the tick: a slot that starts during it gets a tick of its own.
                     slot_start = self.next_slot_start(runtime);
@@ -3758,6 +3791,109 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
+    /// The slot of the wall clock and the milliseconds of it that are over. `None` before genesis.
+    fn slot_time(&self) -> Option<(Slot, u64)> {
+        let since = (self.clock)().checked_sub(u128::from(self.genesis_time) * 1000)?;
+        let slot_ms = u128::from(self.config.slot_duration_ms());
+        let slot = Slot::try_from(since.checked_div(slot_ms)?).unwrap_or(Slot::MAX);
+        Some((slot, u64::try_from(since % slot_ms).unwrap_or(u64::MAX)))
+    }
+
+    /// Takes in the state of an epoch start that a task made, with the deposit verdicts of the
+    /// task: an import stores them as the ones that it asked for itself.
+    fn land_epoch_start(&mut self, runtime: &Handle) {
+        let verdicts = self.epoch_start.land();
+        if !verdicts.is_empty() {
+            self.deposits.keep_stored(verdicts);
+        }
+        self.drop_old_epoch_starts(runtime);
+    }
+
+    /// Drops the states of an epoch start that went, on a blocking thread of `runtime`: a drop
+    /// frees what the epoch start wrote.
+    fn drop_old_epoch_starts(&mut self, runtime: &Handle) {
+        let old = self.epoch_start.take_old();
+        if !old.is_empty() {
+            runtime.spawn_blocking(move || drop(old));
+        }
+    }
+
+    /// At the start of a turn: the state of an epoch start that is not for the head any more goes, a
+    /// task for such a state is told, and the task for the state of the head at the start of the next
+    /// epoch starts when it is due (`core/epoch_start.rs`). The task runs on a blocking thread of
+    /// `runtime`. This thread copies the state of the head, which shares its trees, and does not
+    /// wait.
+    fn make_epoch_start(&mut self, runtime: &Handle) {
+        let head = self.head.block_root;
+        let time = self.slot_time();
+        let now_epoch = time.map(|(slot, _)| slot / E::slots_per_epoch());
+        self.land_epoch_start(runtime);
+        self.epoch_start.keep_for(head, now_epoch);
+        self.drop_old_epoch_starts(runtime);
+        let Some((now, into_ms)) = time.filter(|_| self.halted().is_none()) else {
+            return;
+        };
+        let is_time = into_ms >= due_ms(self.config.slot_duration_ms());
+        let has_payload = is_payload_verified(&self.store, head);
+        let due = due_epoch(
+            self.head.slot,
+            now,
+            is_time,
+            has_payload,
+            E::slots_per_epoch(),
+        );
+        let Some(epoch) = due.filter(|epoch| self.epoch_start.wants(head, *epoch)) else {
+            return;
+        };
+        let Some(state) = self.store.block_state(head) else {
+            return;
+        };
+        let start = now_on(runtime);
+        let ends = self.epoch_start.start(head, epoch);
+        let job = Job {
+            state: Box::new(state.clone()),
+            to: E::start_slot_at_epoch(epoch),
+            config: self.config.clone(),
+            deposits: self.deposits.copy(),
+            deadline: start.checked_add(self.verify_timeout).unwrap_or(start),
+            // The head of this time is the last block of its epoch, if no other one comes.
+            ahead: self.committees.take_ahead(state, head),
+        };
+        tracing::debug!(%head, epoch, "the state of the next epoch start is made ahead");
+        let handle = runtime.clone();
+        #[cfg(test)]
+        let watch = self.epoch_start_watch.clone();
+        runtime.spawn_blocking(move || {
+            ends.run(job, &handle);
+            #[cfg(test)]
+            if let Some(watch) = watch {
+                let _ = watch.send(());
+            }
+        });
+    }
+
+    /// When the fixed time of [`Self::make_epoch_start`] comes, if the core waits for it: the wall
+    /// clock is before [`due_ms`] of its slot, and the state of the head is due then.
+    fn epoch_start_wake(&self, runtime: &Handle) -> Option<Instant> {
+        let (now, into_ms) = self.slot_time()?;
+        let due_ms = due_ms(self.config.slot_duration_ms());
+        let left = due_ms.checked_sub(into_ms).filter(|left| *left > 0)?;
+        let slots = E::slots_per_epoch();
+        let epoch = due_epoch(self.head.slot, now, true, false, slots)?;
+        if !self.epoch_start.wants(self.head.block_root, epoch) {
+            return None;
+        }
+        now_on(runtime).checked_add(Duration::from_millis(left))
+    }
+
+    /// Told when a task of [`Self::make_epoch_start`] ends.
+    #[cfg(test)]
+    pub(crate) fn watch_epoch_start_for_test(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.epoch_start_watch = Some(tx);
+        rx
+    }
+
     /// Answers a gossip item (see [Gossip](#gossip)).
     fn serve_gossip(&mut self, item: GossipItem<E>, runtime: &Handle) {
         let GossipItem {
@@ -4233,6 +4369,8 @@ impl<E: Preset> ChainCore<E> {
         if let Some(why) = self.halted() {
             return Outcome::Ignored(why.into());
         }
+        // A task can have ended since the start of the turn.
+        self.land_epoch_start(runtime);
         let bid = &block.message.body.signed_execution_payload_bid.message;
         // Only the payload that the block builds on: `on_block` has no rule for `bid.block_hash`.
         // The payload of this block can be INVALID, and then the block has only its EMPTY node.
@@ -4376,13 +4514,32 @@ impl<E: Preset> ChainCore<E> {
                 *waits = Some(block_root);
                 return outcome;
             }
+            // The state of the parent at the start of the epoch of the block, if the core made it
+            // before the block came: no `process_epoch` in this import then, and no deposit of that
+            // epoch start to ask for (`core/epoch_start.rs`).
+            let (of, wall) = ((parent, parent_state.slot), self.wall_slot());
+            let first = self
+                .epoch_start
+                .first_block(of, slot, wall, now_on(runtime));
+            let start = self.epoch_start.state(&parent, slot);
+            if let Some(first) = first {
+                tracing::info!(
+                    slot,
+                    early_state = start.is_some(),
+                    why_not = first.why_not,
+                    task_ms = first.task_ms,
+                    ready_before_ms = first.ready_before_ms,
+                    "the first block of an epoch"
+                );
+            }
+            let start = start.unwrap_or(parent_state);
             if !steps.deposits_asked.replace(true) {
-                let sets = deposits::prefetch(parent_state, block, version);
+                let sets = deposits::prefetch(start, block, version);
                 if ask_deposits(&mut self.deposits, sets, steps, runtime) {
                     return Outcome::Ignored(PAUSED.into());
                 }
             }
-            parent_state
+            start
         } else {
             // A block far after its parent: the checks before the walk cost no `process_slots`.
             let gap = match walk_slots(&self.advanced, parent, parent_state, slot) {
@@ -6648,6 +6805,8 @@ struct Waits<'a, E: Preset> {
     parts: PartsTurn,
     /// The answer to the call for the deposit verdicts of the justified state, if one is out.
     judged: Option<&'a mut oneshot::Receiver<Judged>>,
+    /// The end of the task for the state of an epoch start, if one runs.
+    epoch_start: Option<&'a mut oneshot::Receiver<()>>,
 }
 
 /// When the next turn that deletes parts of pruned state snapshots comes.
@@ -6718,6 +6877,7 @@ async fn next_event<'a, E: Preset>(
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
         Some(done) = rebuilds.recv() => Some(Event::Rebuilt(done)),
         Some(judged) = judged(&mut waits.judged) => Some(Event::Judged(judged)),
+        Some(()) = ended(&mut waits.epoch_start) => Some(Event::EpochStart),
         () = passed => Some(Event::SlotStart),
         Some(answer) = resumed(&mut waits.paused) => Some(Event::Resume(answer)),
         // Polled, and so popped, only if no verdict landed.
@@ -6851,6 +7011,13 @@ async fn hold_changed(hold: &mut Option<watch::Receiver<bool>>) {
 /// with no answer (it failed, or its task was ended). `None` if no call is out.
 async fn judged(call: &mut Option<&mut oneshot::Receiver<Judged>>) -> Option<Option<Judged>> {
     Some(call.as_mut()?.await.ok())
+}
+
+/// The end of the task for the state of an epoch start. `None` if none runs.
+async fn ended(task: &mut Option<&mut oneshot::Receiver<()>>) -> Option<()> {
+    // The task sends nothing: it drops its end.
+    let _ = task.as_mut()?.await;
+    Some(())
 }
 
 async fn resumed<E: Preset>(paused: &mut Option<&mut Paused<E>>) -> Option<Result<Answer, String>> {
@@ -7059,6 +7226,10 @@ mod state_tests;
 mod checkpoint_tests;
 
 #[cfg(test)]
+#[path = "epoch_start_tests.rs"]
+mod epoch_start_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use consensus_types::common::{AttestationData, SingleAttestation};
@@ -7128,6 +7299,7 @@ mod tests {
             statuses: &mut statuses,
             parts,
             judged: None,
+            epoch_start: None,
         };
         let far = Instant::now() + Duration::from_secs(3600);
         let next = next_event(
