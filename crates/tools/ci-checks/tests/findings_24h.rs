@@ -166,6 +166,19 @@ fn committed_findings_are_valid() {
         "hoodi-chain-restore-oom",
         "hoodi-validators-follow-decode",
         "hoodi-chain-rebuild-compress-spike",
+        "hoodi-chain-memory-high-stall",
+        "hoodi-range-sync-sleeps-past-verdict",
+        "hoodi-range-sync-fetch-per-block",
+        "hoodi-root-diff-compares-nothing",
+        "hoodi-store-state-read-oom",
+        "hoodi-import-recount-cold-rows",
+        "hoodi-import-settle-cold-rows",
+        "hoodi-import-snapshot-part-delete",
+        "hoodi-sampling-columns-not-subscribed",
+        "hoodi-early-envelope-lost",
+        "hoodi-justified-state-after-restart",
+        "hoodi-sync-last-slots-one-by-one",
+        "hoodi-silent-peer-holds-payload",
     ] {
         assert!(ids.contains(id), "{FINDINGS} lost the finding {id}");
     }

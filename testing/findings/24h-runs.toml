@@ -3,9 +3,13 @@
 #
 # - Sepolia [5.5b] (#1504) has no entry: the lead skipped that run, because Hoodi is already
 #   Gloas-forked.
-# - The entries come from the live Hoodi runs on `ethswarm-linux` (#1570, #1544, #1534, #1613).
-#   The continuous 24 h Hoodi soak (#1534, #1613) is deferred to the pre-release. Append each
-#   further finding of that soak here.
+# - The entries come from the live Hoodi runs on the soak host: the bring-up (#1570, #1544), the
+#   soak that was paused on 2026-12-31 (#1613), the 3 h run of 2027-01-01 (#1534, done), and the
+#   checks and catch-up tests after that run, to 2027-01-02.
+# - Two runs are still to come, both on Hoodi only: the 24 h run on the release candidate (#1613)
+#   and the 7-day run (#1571). Append each finding of these runs here.
+# - An issue with more than one root cause has one entry for each. When a fix is more than one
+#   commit, `fix_commit` is the last of them that changes code, and `evidence` names the others.
 #
 # Each entry has id, run, slot_range ("first..last"), symptom, root_cause, status and evidence.
 # `issue` and `pr` are links. The status adds these fields:
@@ -77,3 +81,169 @@ pr         = "https://github.com/rootwarp/rvc/pull/2098"
 fix_commit = "54ab87a363ad690abd6f1671712099e79e9dc684"
 test       = "crates/bn/cl-chain/src/core/state_tests.rs::a_rebuild_off_the_core_shares_the_trees_of_the_store"
 evidence   = "Live Hoodi, 1.74M validators, cl-chain anon: a 2.98 GiB spike and a stall before; flat at 1.99 GiB after, over slots 4706071..4706269 with lag p99 1, 0 alerts, 0 restarts and 7 of 7 epoch-root-diff matches. Heap with 20,000 validators: snapshot 10.05 MB before, 2.54 MB after; prune 1.22 MB before, 740 bytes after (a_snapshot_and_its_prune_hold_no_whole_state in crates/bn/cl-chain/tests/restore_memory.rs)."
+
+[[finding]]
+id         = "hoodi-chain-memory-high-stall"
+run        = "Hoodi catch-up after a stop of 30 minutes (#2114)"
+slot_range = "4715647..4715682"
+symptom    = "cl-chain took no block for 8 minutes at head 4715679, while it caught up 151 slots. Its anon memory was 2,107 to 2,152 MiB, over MemoryHigh=2G, with a memory pressure of 85 to 95%. The signature calls ended with no verdict by the deadline, cl-sync reported STALLED, and the head moved again only 5 s after the limit was lifted by hand. In the 3 h run before it (#1534) the service was at MemoryHigh for the full time, with 1.46 million memory.high events."
+root_cause = "The anon memory of cl-chain in a catch-up is more than MemoryHigh=2G, and the unit has no swap. So the kernel could take nothing back and delayed each new page of the core (__mem_cgroup_handle_over_high). After a restart the core also kept the states of the restore that its usual work does not keep."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2114"
+pr         = "https://github.com/rootwarp/rvc/pull/2157"
+fix_commit = "c0928176d2425c00a8672bcef7c0c2ca76307be2"
+test       = "crates/bn/cl-chain/tests/catch_up_memory.rs::a_restart_and_a_catch_up_hold_no_more_states_than_the_node_that_stopped"
+evidence   = "Live Hoodi, catch-up after a stop of 30 minutes: about 33 min to the clock slot with a stand of 8 min and 2,174 MiB anon at most before (151 slots); 9 min, 28 s at most without a new head and 1,827 MiB anon at most after (152 slots, no MemoryHigh, MemoryMax=4G), with 0 memory.events and 0 restarts. One hour after it: anon 1,779 to 1,829 MiB, 2,064 MiB at most, no alert, 0 restarts and 0 OOM kills. The test holds 18.2 MB of states without the fix against a limit of 9.7 MB, and 4.6 MB with it. An earlier change for #2114, bf134b72 (#2126), saved 83 MB and did not reach the aim."
+
+[[finding]]
+id         = "hoodi-range-sync-sleeps-past-verdict"
+run        = "Hoodi restart before the 3 h run [5.34] (#1534)"
+slot_range = "4706294..4713734"
+symptom    = "After a stop of 25 h the node imported 40 blocks in 149 s, about 0.27 blocks a second, with an almost idle CPU. At that rate the gap of 7,440 slots takes about 8 to 11 hours. 166 ImportBatch calls in that time ended with RESOURCE_UNAVAILABLE, and a call imported one block at most. From the newPayload verdict of a block to the import of the next one: p50 1.12 s, p90 3.07 s."
+root_cause = "ImportBatch refused a block while the payload of its parent was not verified. cl-sync then waited 200 ms, and twice as long after each further refusal (IMPORT_WAIT, MAX_IMPORT_WAIT), so it slept past the verdict."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2145"
+pr         = "https://github.com/rootwarp/rvc/pull/2149"
+fix_commit = "89c71ff6ba80a8a9d3f93678eb83b84ffa49d341"
+test       = "crates/bn/cl-sync/tests/range_sync.rs::a_block_goes_in_when_the_payload_of_its_parent_is_verified"
+evidence   = "slot_range is the gap from the head 4706294 (the last slot is derived from the 7,440 slots); the node imported 40 blocks of it, and the 3 h run then started from a new checkpoint. Live Hoodi, catch-up of 151 slots: from the verdict of the parent payload to the import of the next block, p50 1.12 s before and 0.13 s after. The whole rate went only from 0.27 to 0.31 blocks/s. The rest of the time is the finding hoodi-range-sync-fetch-per-block."
+
+[[finding]]
+id         = "hoodi-range-sync-fetch-per-block"
+run        = "Hoodi catch-up after a stop of 30 minutes (#2145)"
+slot_range = "4715647..4715798"
+symptom    = "With the fix of hoodi-range-sync-sleeps-past-verdict a catch-up of 151 slots still ran at 0.31 blocks/s. From the import of a block to its newPayload verdict: p50 1.44 s, p90 6.94 s, max 22 s, which is 199 of the 209 s. The execution client needs about 50 ms for a payload."
+root_cause = "cl-sync sends blocks only. cl-chain asked for the columns and the envelope of each block by root after its import, one block at a time and each from one peer, and the next block needs that payload."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2145"
+pr         = "https://github.com/rootwarp/rvc/pull/2159"
+fix_commit = "0b0d4351d0daf914e68d26034d30ef683e4b063a"
+test       = "crates/bn/cl-chain/tests/fetch_envelopes.rs::the_payloads_of_a_batch_come_ahead_of_its_blocks"
+evidence   = "No record has the last slot of that catch-up: slot_range is the 151 slots that the node was behind at its start. Live Hoodi, catch-up of 152 slots after a stop of 30 minutes: 543 s at 0.36 slots/s before, 94 s at 1.68 slots/s after, with 9 s at most without a new head. Catch-up of 1,390 slots: 990 s at 1.49 slots/s, with 0 memory.events and 0 restarts. The fix is two commits: 2784abb5 fetches the columns ahead and asks a second peer, 0b0d4351 does the same for the envelopes. The test takes 1 s, and 12 s without the change."
+
+[[finding]]
+id         = "hoodi-root-diff-compares-nothing"
+run        = "Hoodi 3 h run [5.34] (#1534)"
+slot_range = "4713823..4714722"
+symptom    = "root-diff compared nothing in the 3 h run: `run` gave 28 gaps in 28 epochs and `head-run` 900 gaps in 900 slots, both with exit code 2. So the run has no finality check of its own."
+root_cause = "`run` asked cl-chain for the state of a slot, and cl-chain serves GetStateSummary for the head state only (UNIMPLEMENTED for each other id). `head-run` took the reference status only from a read that gives the head and its status together, and /eth/v1/beacon/headers/head has no status. The tests of the tool used a stub that answers each slot."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2146"
+pr         = "https://github.com/rootwarp/rvc/pull/2151"
+fix_commit = "0a3f731e35e7d13d67b24eda24d6275c8bfbc481"
+test       = "crates/bn/cl-chain/tests/root_diff.rs::run_compares_the_checkpoints_of_the_head_state_of_the_real_query_server"
+evidence   = "On the live Hoodi node, with the commit before the second read: `run` compared 2 of 2 epochs and `head-run` 49 of 50 head roots, all equal. A recorder made the missed finality check directly after the 3 h run: 28 of 28 epochs equal (147336 to 147363)."
+
+[[finding]]
+id         = "hoodi-store-state-read-oom"
+run        = "Hoodi 3 h run [5.34] (#1534), reads by hand after the run"
+slot_range = "4714688..4714688"
+symptom    = "One GET of /eth/v1/beacon/states/4714688/finality_checkpoints took cl-store from 5 MiB to its MemoryMax of 512 MiB, and the kernel stopped it. Seen two times. Until systemd started the service again after 5 s, each read of cl-api, cl-sync and cl-p2p from the store failed, and the API answered 503."
+root_cause = "A read in cl-store inflated and decoded the whole BeaconState, also for the root, fork and finality views. With the validators of Hoodi that takes 877 MiB of heap."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2147"
+pr         = "https://github.com/rootwarp/rvc/pull/2155"
+fix_commit = "f50215b17540deb9b5ce5414fbe10cee5c853e8d"
+test       = "crates/bn/cl-store/src/state.rs::each_view_of_a_large_state_takes_a_fraction_of_its_ssz"
+evidence   = "Heap of one read of a Hoodi-size state: 877 MiB before; 27 MiB for root, fork and finality, 40 MiB for validators, 34 MiB and 10 MiB for the SSZ after. Live Hoodi, first version of the change: the read that killed the service gives 200 with a peak of 49 MiB, and the answers equal the reference. Of 12 reads at once, 2 are answered and 10 refused, with a peak of 82 MiB, and the service stays up. The fix is two commits: 47088897 (root, fork and finality) and f50215b1 (validators, SSZ, and a budget of 256 MiB for all state reads)."
+
+[[finding]]
+id         = "hoodi-import-recount-cold-rows"
+run        = "Hoodi 3 h run [5.34] (#1534)"
+slot_range = "4713823..4714722"
+symptom    = "The import write transaction of the first block of each epoch took about 100 to 1,100 ms, against about 10 ms for the other blocks: p50 11.5 ms and p99 about 440 ms (362 to 512 ms) over 853 writes. 35 writes took more than 64 ms, 33 of them in a minute with an epoch start. The bound of #1568 is 50 ms."
+root_cause = "Each time finality moved, persist::budget::recount counted the blocks and the envelopes above finality again, inside the write transaction. It asked MDBX for the length of each row, and MDBX reads the first large page of a row for that. That page is mostly not in the page cache, so each row was a page fault with read-ahead. The replay of #1568 has a warm page cache and did not show it."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2148"
+pr         = "https://github.com/rootwarp/rvc/pull/2153"
+fix_commit = "c64445fc88b0ea38ec208b57702bf728527df5e0"
+test       = "crates/bn/cl-chain/src/persist/budget.rs::a_finality_move_reads_no_row_above_finality"
+evidence   = "Bench cold-rows on the Linux VM, 192 rows of 128 KiB with a cold page cache: the lengths from the table take 64 to 313 ms with a read-ahead of 8,192 KiB and 15 to 20 ms with 128 KiB; the same count from memory takes 0.002 ms. Live Hoodi, one hour, 293 imports: import write p99 about 440 ms before, 64 to 91 ms after, with 5 writes over 50 ms. The test read 6 rows before the fix."
+
+[[finding]]
+id         = "hoodi-import-settle-cold-rows"
+run        = "Hoodi 1 h check after the 3 h run (#2148)"
+slot_range = "4715983..4716282"
+symptom    = "With the fix of hoodi-import-recount-cold-rows, 5 of 293 import writes in one hour were still over 50 ms (p99 64 to 91 ms), so the bound of #1568 was not met."
+root_cause = "The import after a move of finality ran the settle of the envelopes inside its write transaction. The settle read each newly finalized block and each envelope key from the tables, up to 33 blocks and 34 envelope keys, and those pages are mostly not in the page cache."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2148"
+pr         = "https://github.com/rootwarp/rvc/pull/2162"
+fix_commit = "f6cb0a0f7e06e9cb0b5d83c015f9dbd4614fa93e"
+test       = "crates/bn/cl-chain/src/persist/envelopes.rs::the_import_that_settles_reads_no_row_that_the_store_wrote"
+evidence   = "The cost of these reads on Hoodi is an estimate from the bench: 22 to 108 ms. The test counts row reads and measures no time. Live Hoodi, measured only together with hoodi-import-snapshot-part-delete: import write p99 64 to 91 ms and 45 to 64 ms in the two hours before; 45.3 to 49.5 ms (slots 4718778..4719077, 285 imports, read-ahead 8,192 KiB) and 32 to 45.3 ms (slots 4719125..4719424, 282 writes, read-ahead 128 KiB) in the two hours after. About one write in 140 is still over 50 ms, each in a minute with an epoch start."
+
+[[finding]]
+id         = "hoodi-import-snapshot-part-delete"
+run        = "Hoodi 1 h check after the 3 h run (#2148)"
+slot_range = "4715983..4716282"
+symptom    = "The same writes over 50 ms as in hoodi-import-settle-cold-rows: 5 of 293 import writes in one hour, p99 64 to 91 ms."
+root_cause = "The import that opens an epoch also deleted the parts of each pruned state snapshot inside its write transaction, about 17 cold pages for each snapshot."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2148"
+pr         = "https://github.com/rootwarp/rvc/pull/2163"
+fix_commit = "caef865258aabb1b7dddea150e73e0417e8f6ac3"
+test       = "crates/bn/cl-chain/src/persist/state_snapshot.rs::an_import_leaves_the_parts_of_a_pruned_snapshot_for_a_later_delete"
+evidence   = "The cost of the delete on Hoodi is an estimate from the bench: 6 to 55 ms. The test checks that the import deletes no part, and measures no time. The live figures with the whole fix are in hoodi-import-settle-cold-rows. Left in the import that opens an epoch, as an estimate: 6 to 8 ms, two fork choice snapshots (7 ms) and one fdatasync (3 to 16 ms)."
+
+[[finding]]
+id         = "hoodi-sampling-columns-not-subscribed"
+run        = "Hoodi 3 h run [5.34] (#1534)"
+slot_range = "4713823..4714722"
+symptom    = "The payload of most blocks with blobs was verified about 8 s late. In the 3 h run the node asked for columns by root 534 times. The times are from the 42 minutes directly after the run (203 slots, after slot_range): the head event with the payload came 9.91 s into the slot (p50; p90 13.44 s), against 1.74 s on the reference. After that, sampled 4 s into the slot, the payload status differed from the reference in 45 of 49 slots. A validator on this node would vote that the payload is not there."
+root_cause = "With 4 custody groups the node samples 8 columns, and the payload waits for all of them. cl-p2p subscribed only the subnets of the 4 custody columns. The column fetch asked peers for the other 4 only at the end of its gossip wait, when the payload attestation is due, 9 s into the slot."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2150"
+pr         = "https://github.com/rootwarp/rvc/pull/2152"
+fix_commit = "a1219efead45ef3f9f73ee3328617ad572c50d14"
+test       = "crates/bn/cl-p2p/tests/gossip_config.rs::the_columns_of_a_block_come_by_gossip_and_no_peer_is_asked"
+evidence   = "Live Hoodi, one hour, `full` head event in the slot: p50 9.9 s before and 1.93 s after (reference 1.63 s). In the same slot our event is 0.06 s after the one of the reference (p50, 255 slots). 39 slots were still later than 9 s, which is the finding hoodi-early-envelope-lost. Without the fix the test fails with the data available 9 s into the slot. The fix is two commits: a1219efe (the code and the test) and 2c1011b9 (the proto re-baseline, in its own commit)."
+
+[[finding]]
+id         = "hoodi-early-envelope-lost"
+run        = "Hoodi 1 h check after the 3 h run (#2150)"
+slot_range = "4715983..4716282"
+symptom    = "In 36 of 293 compared slots the payload_status was `empty` where the reference had `full`, and the `full` head event came about 13.8 s after the slot start, after the next block. The late slots came in runs of 5 to 16 or more slots, and most runs start at the first slot of an epoch. In a run, cl-p2p counted IGNORE for nearly every gossip block, envelope and column. A validator on this node would vote wrong in such a run."
+root_cause = "The import of the first block of an epoch is slow (3.1 s after the slot start at slot 4716096), so its envelope and its columns came by gossip before the import ended. They were IGNORE, and gossip does not bring them again: the block was not in the store yet, or they waited behind the busy core past their deadline. Nothing asked for the envelope after the import: the fetch by root started only with the next block. That block was IGNORE too, because the payload of its parent was not verified, and so each slot made the next one late."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2158"
+pr         = "https://github.com/rootwarp/rvc/pull/2160"
+fix_commit = "477160a52d9ea4d1f51712e385e79e69635af309"
+test       = "crates/bn/cl-chain/tests/envelope_keep.rs::a_slow_import_at_an_epoch_start_does_not_make_the_next_blocks_late"
+evidence   = "Live Hoodi, one hour of 300 slots each: 36 slots in runs of late slots before, 0 after (slots 4716985..4717284). 0 of 243 `full` events came later than 9 s into the slot (p50 1.82 s, p99 4.56 s, max 5.51 s; reference 1.70, 4.22 and 5.58 s), and the head root was equal in 299 of 299 compared slots. 2 first slots of an epoch had another payload_status when head-run read them; their payloads came 4.56 s and 4.10 s into the slot, and the slot after each was on time."
+
+[[finding]]
+id         = "hoodi-justified-state-after-restart"
+run        = "Hoodi long-stop test of #2145, stop of 3 hours"
+slot_range = "4717279..4717302"
+symptom    = "After a stop of 3 hours the node imported 9 blocks in 18 s and then took no block for 50 minutes, until it was stopped. The head stayed at 4717302, cl-sync went between RANGE and STALLED, and 445 imports failed with no checkpoint state of epoch 147415. Nothing in the node ended this state; a restart of cl-chain did."
+root_cause = "Slot 4717280, the first slot of epoch 147415, is empty. So the state of that checkpoint is the post-state of the block of slot 4717279, moved over the epoch boundary. That boundary reads the signature verdict of each pending deposit of a new key. The running core had these verdicts only in memory, only the prefetch of a block import asked for them, and no block after the restart crossed that boundary. When the epoch got justified, keep_justified_state and get_head failed, and then each import failed in on_block."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2164"
+pr         = "https://github.com/rootwarp/rvc/pull/2166"
+fix_commit = "46f2584dd2c504629c8b9771cbe7b85e65216b69"
+test       = "crates/bn/cl-chain/src/core/checkpoint_tests.rs::a_restart_inside_an_epoch_with_an_empty_first_slot_imports_past_its_justification"
+evidence   = "The test restarts the core in an epoch with an empty first slot and imports past its justification. It fails before the fix. The stuck store of Hoodi got on after a restart on the same build, which does not have the fix, with no new sync, and caught up 1,390 slots in 990 s. Not shown on a live network: a running node that meets this case and gets on without a restart."
+
+[[finding]]
+id         = "hoodi-sync-last-slots-one-by-one"
+run        = "Hoodi long-stop test of #2145, catch-up of 1,390 slots"
+slot_range = "4718743..4718775"
+symptom    = "The range sync went at 1.72 slots/s to slot 4718743, 18 slots before the clock. Then came no new head for 40 s, 11 blocks at 2 to 4 s each, and no new head for 43 s: the last 18 slots took 2 min 47 s. In that time cl-sync says SYNCED and the head is up to 23 slots old."
+root_cause = "Not known yet. cl-sync says SYNCED and stops the range sync when the head is at most 32 slots before the target. The rest comes by gossip and by the parent fetch of cl-chain, one block at a time. Likely the parent fetch starts only with a gossip block and walks back to the head."
+status     = "tracked"
+issue      = "https://github.com/rootwarp/rvc/issues/2165"
+evidence   = "The last slot of slot_range is derived: the clock slot was 4718761 when the range sync stopped, and the 2 min 47 s after it are 14 slots. Measured one time, on 2027-01-02. A catch-up from 152 slots behind did not show it: it came to the clock slot in 94 s. Not a blocker for the release: the node gets to the head by itself."
+
+[[finding]]
+id         = "hoodi-silent-peer-holds-payload"
+run        = "Hoodi 1 h check of 2027-01-02 (#2148, #2167)"
+slot_range = "4719125..4719424"
+symptom    = "In one hour 252 of 253 payloads had their verdict in time. The one of slot 4719323 had it 14.3 s after the start of its slot, in the next slot; the reference had it at 3.5 s. The block was imported 3.5 s into the slot, and the newPayload verdict came 10.7 s later. The next block was IGNORE one time, then imported 0.8 s after the verdict, and its own payload came in time."
+root_cause = "Not proven for that slot: no counter and no log line named the request. Known from the code: a second peer was asked only while another block waited for the payload, and at the head no block waits in the slot of the payload. So one peer that did not answer held a request on two paths: the columns of a block near the head, for the 10 s of a request, and a suspected envelope, until the next block needed it. Which of the two that slot took is not known. In that minute the envelope and the columns came before the block (2 envelopes IGNORE with unknown_block, and 32 columns in place of 10). The requests at the commit for such an early envelope had their second peer already."
+status     = "fixed"
+issue      = "https://github.com/rootwarp/rvc/issues/2167"
+pr         = "https://github.com/rootwarp/rvc/pull/2168"
+fix_commit = "f498b7ab500ec505f618d44f46403e4480f6569e"
+test       = "crates/bn/cl-chain/tests/envelope_keep.rs::a_silent_peer_does_not_hold_up_the_columns_of_a_block_near_the_head"
+evidence   = "No live run shows the fix yet. In the test a peer does not answer the request for the columns of a block near the head, and a second peer is asked after 1 s, not after the 10 s of a request. With the rules of the fix off, 6 of the 8 tests for the second peer fail; the 2 that pass are those of an early envelope at the commit. New INFO lines say how the requests by root for a block near the head ended (why they went, if they found it, the time, the number of requests, and if the second peer brought it), and that a newPayload call is held back at the end of a slot. So the next such slot names its cause. In the hour of slots 4716985..4717284, 243 of 243 payloads came in time."
