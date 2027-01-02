@@ -189,6 +189,37 @@ def _workflow_texts() -> list[tuple[Path, str]]:
     return [(path, path.read_text(encoding="utf-8")) for path in paths]
 
 
+# A relative path in a `run:` text, for example `scripts/x.sh` or `./testing/x.sh`.
+_RUN_PATH = re.compile(r"(?<![\w./$~{}-])(?:\./)?((?:[\w.-]+/)+[\w.-]+)")
+
+
+def repository_files_of_step(step: dict) -> list[str]:
+    """Return the files of the repository that a step needs: a local action, and the paths in `run`.
+
+    A path in `run` counts when it is a file of this repository or starts with `scripts/`.
+    """
+    uses = normalize_uses(step.get("uses", ""))
+    found = [uses] if uses.startswith("./") else []
+    paths = {match.group(1) for match in _RUN_PATH.finditer(str(step.get("run", "")))}
+    found += sorted(p for p in paths if p.startswith("scripts/") or (ROOT / p).is_file())
+    return found
+
+
+def steps_before_checkout(steps: list[dict]) -> list[tuple[str, list[str]]]:
+    """Return each step that needs a file of the repository before the job has a checkout.
+
+    A checkout with an `if` does not count, because the runner can skip it.
+    """
+    found = []
+    for step in steps:
+        if action_name(step.get("uses", "")) == "actions/checkout" and "if" not in step:
+            break
+        files = repository_files_of_step(step)
+        if files:
+            found.append((str(step.get("name", "")), files))
+    return found
+
+
 def _pinned_version(text: str, uses: str) -> tuple[int, ...] | None:
     """Return the version in the comment on the line of the `uses:` ref, or None."""
     ref = uses.rsplit("@", 1)[-1]
@@ -1676,19 +1707,91 @@ def test_release_publishes_only_the_scanned_images():
     assert push["runs-on"] == "ubuntu-24.04", "The push needs the skopeo of this runner."
     for step in build["steps"] + push["steps"]:
         assert not {"if", "continue-on-error"} & step.keys(), step["name"]
+    # The checkout is first: a later checkout deletes the images that the job downloaded.
     assert [action_name(step.get("uses", "")) for step in push["steps"]] == [
+        "actions/checkout",
         "actions/download-artifact",
         "docker/setup-buildx-action",
         "docker/login-action",
         "docker/metadata-action",
         "",
     ]
-    download, _, _, metadata, publish = push["steps"]
+    checkout, download, _, _, metadata, publish = push["steps"]
+    assert checkout["with"] == {"persist-credentials": False}
     assert download["with"] == {"pattern": "image-*"}
     assert metadata["with"]["images"].split("\n")[:-1] == [
         f"${{{{ env.IMAGE_PREFIX }}}}/{target}" for target in TARGETS
     ]
     assert publish["env"] == {"TAGS": "${{ steps.meta.outputs.tags }}"}
+
+
+_CHECKOUT = {"name": "Checkout", "uses": "actions/checkout@" + "0" * 40}
+_DOWNLOAD = {"name": "Download", "uses": "actions/download-artifact@" + "0" * 40}
+_PUSH = {"name": "Push", "run": "bash -eo pipefail scripts/push-images.sh"}
+_PROTOC = {"name": "Install protoc", "uses": "./.github/actions/install-protoc"}
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        pytest.param([_DOWNLOAD, _PUSH], [("Push", ["scripts/push-images.sh"])], id="no-checkout"),
+        pytest.param([_CHECKOUT, _DOWNLOAD, _PUSH], [], id="checkout-first"),
+        pytest.param([_PUSH, _CHECKOUT], [("Push", ["scripts/push-images.sh"])], id="late"),
+        pytest.param(
+            [{**_CHECKOUT, "if": "github.event_name == 'push'"}, _PUSH],
+            [("Push", ["scripts/push-images.sh"])],
+            id="checkout-with-if",
+        ),
+        pytest.param(
+            [_PROTOC, _CHECKOUT],
+            [("Install protoc", ["./.github/actions/install-protoc"])],
+            id="local-action",
+        ),
+        pytest.param(
+            [{"name": "Fetch", "run": "PRESETS=minimal ./testing/fetch-vectors.sh\n"}],
+            [("Fetch", ["testing/fetch-vectors.sh"])],
+            id="file-of-another-folder",
+        ),
+        pytest.param(
+            [{"name": "Gone", "run": "python3 scripts/no_such_file.py"}],
+            [("Gone", ["scripts/no_such_file.py"])],
+            id="scripts-path-that-is-not-a-file",
+        ),
+        pytest.param(
+            [_DOWNLOAD, {"name": "Tools", "run": "cargo --version && ls image/index.json"}],
+            [],
+            id="no-repository-file",
+        ),
+    ],
+)
+def test_steps_before_checkout_finds_a_repository_file_without_a_checkout(steps, expected):
+    assert steps_before_checkout(steps) == expected
+
+
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.yml")), ids=lambda path: path.name)
+def test_no_job_runs_a_repository_file_before_its_checkout(path: Path):
+    """A job starts in an empty folder. A file of the repository is there after a checkout."""
+    jobs = load_workflow(path.read_text(encoding="utf-8"))["jobs"]
+    missing = {
+        job_id: found
+        for job_id, job in jobs.items()
+        if (found := steps_before_checkout(job.get("steps") or []))
+    }
+    assert missing == {}
+
+
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.yml")), ids=lambda path: path.name)
+def test_each_sarif_upload_of_a_matrix_job_has_its_own_category(path: Path):
+    """Code scanning keeps one report for each category. Legs without one replace each other."""
+    jobs = load_workflow(path.read_text(encoding="utf-8"))["jobs"]
+    for job_id, job in jobs.items():
+        keys = (job.get("strategy") or {}).get("matrix") or {}
+        for step in job.get("steps") or []:
+            if action_name(step.get("uses", "")) != "github/codeql-action/upload-sarif" or not keys:
+                continue
+            category = str(step["with"].get("category", ""))
+            absent = [key for key in keys if f"${{{{ matrix.{key} }}}}" not in category]
+            assert absent == [], f"{job_id}: the category {category!r} does not name {absent}"
 
 
 def _run_push(tmp_path, manifests: int = 1, skopeo_exit: int = 0):
