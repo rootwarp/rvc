@@ -25,6 +25,7 @@
 //!
 //! The column fetch also asks for nothing before `data_column_serve_range` ([`window`]), and waits for
 //! gossip until the payload is due ([`gossip_wait`]). Both have the clock of the core and of our Status.
+//! A block near the head by that clock ([`near`]) gets a second peer when the first one does not answer.
 //!
 //! # What leaves
 //!
@@ -54,7 +55,9 @@ use super::custody::NodeCustody;
 use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
 use crate::core::GossipMetrics;
-use crate::da::fetch::{until_payload_due, ColumnFetch, Fetcher, GossipWait, Inputs, Window};
+use crate::da::fetch::{
+    is_near_head, until_payload_due, ColumnFetch, Fetcher, GossipWait, Inputs, Near, Window,
+};
 use crate::da::reconstruct::{Reconstruct, ReconstructBounds};
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
@@ -94,6 +97,8 @@ pub(super) struct Source {
     pub gossip_wait: GossipWait,
     /// The first slot whose columns peers must serve.
     pub window: Window,
+    /// The slots of the blocks near the head.
+    pub near: Near,
     /// Memory and queue bounds of reconstruction.
     pub reconstruct: ReconstructBounds,
     /// Offers reconstructed columns to cl-p2p for publish.
@@ -148,7 +153,10 @@ impl Columns {
             .with_reconstruct(reconstruct)
             .with_publisher(source.publisher);
         Ok(Self {
-            fetch: fetcher.with_window(source.window).spawn(),
+            fetch: fetcher
+                .with_window(source.window)
+                .with_near(source.near)
+                .spawn(),
             custody,
             used: budget.used(Kind::Columns),
             writer,
@@ -231,6 +239,15 @@ pub(super) async fn follow<E: Preset>(
 /// The first slot of `data_column_serve_range` by `clock`. Before Fulu each slot is in the window.
 pub(super) fn window(clock: impl ServeClock) -> Window {
     Arc::new(move || clock.serve_range().map_or(0, |(from, _)| from))
+}
+
+/// The slots of the blocks near the head by `clock`: their requests get a second peer with no block
+/// that waits ([`is_near_head`]).
+pub(super) fn near(genesis_ms: u64, slot_ms: u64, clock: UnixClock) -> Near {
+    Arc::new(move |slot| {
+        let now = u64::try_from(clock()).unwrap_or(u64::MAX);
+        is_near_head(genesis_ms, slot_ms, slot, now)
+    })
 }
 
 /// How long the fetch of a block waits for gossip by `clock`: until the payload of its slot is due.

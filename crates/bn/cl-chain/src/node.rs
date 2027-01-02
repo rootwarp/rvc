@@ -257,22 +257,25 @@ pub async fn serve<E: Preset>(
     let next_roots = lost.clone();
     let column_publish = crate::gossip::publish::Publisher::new(net.clone());
     let (core, items) = queue::<E>(CORE_QUEUE);
-    let source = {
+    let (source, near) = {
         let (genesis_ms, slot_ms) = (
             net.genesis().genesis_time.saturating_mul(1000),
             net.config().slot_duration_ms(),
         );
-        Source {
+        let near = columns::near(genesis_ms, slot_ms, steady());
+        let source = Source {
             peers: P2pColumns::new(p2p.clone(), link.clone()),
             kzg: verify_client(net, verify.clone()),
             head: head_seen,
             finalized: final_seen.clone(),
             gossip_wait: columns::gossip_wait(genesis_ms, slot_ms, steady()),
+            near: Arc::clone(&near),
             window: columns::window(clock.clone()),
             reconstruct: settings.reconstruct,
             publisher: column_publish.clone(),
             metrics: core.metrics(),
-        }
+        };
+        (source, near)
     };
 
     // A client of its own: a late verdict closes no stream of the fetch.
@@ -445,7 +448,7 @@ pub async fn serve<E: Preset>(
     {
         let data = columns.fetch.statuses();
         let fetch = EnvelopeFetch::<E>::new(digests(&link), data, metrics);
-        let fetch = fetch.with_decoding(Arc::clone(&decoding));
+        let fetch = fetch.with_decoding(Arc::clone(&decoding)).with_near(near);
         let (peers, core) = (peers.clone(), core.clone());
         let ask = move |query: EnvelopeQuery| {
             let peers = peers.clone();

@@ -1492,6 +1492,118 @@ async fn a_root_has_one_second_request_in_an_attempt() {
     assert_eq!(next.exclude, ["a", "b"]);
 }
 
+/// #2167: a root that the core only suspects near the head gets a second request too, when its
+/// request is out for [`SLOW_AFTER`]: if the payload is there, one peer that does not answer does not
+/// hold it up until a block needs it. A root that a block waits for goes first. The suspected root
+/// keeps its one round: with peers that do not answer it has two requests in each attempt, and then
+/// it leaves the queue.
+#[tokio::test]
+async fn a_suspected_root_of_a_slow_request_goes_to_a_second_peer() {
+    let mut fetch = fetch();
+    let now = Instant::now();
+    fetch.enqueue_once(root(2), BLOCK_SLOT - 1);
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    let first = fetch.next_query(now).expect("a request");
+    assert_eq!(first.roots.len(), 2);
+    assert_eq!(fetch.next_wake(now), Some(now + SLOW_AFTER));
+    let slow = now + SLOW_AFTER;
+    let needed = fetch.next_query(slow).expect("a second peer");
+    assert_eq!(needed.roots, [root(1)], "a block waits for this one");
+    assert!(fetch.next_query(slow).is_none(), "one second request");
+    let one = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "fast");
+    assert_eq!(fetch.on_answer(needed.id, one, slow), None);
+    let suspected = fetch.next_query(slow).expect("a second peer");
+    assert_eq!(suspected.roots, [root(2)]);
+    let one = chunks(vec![chunk(root(2), digest_at(BLOCK_SLOT - 1))], "fast");
+    assert_eq!(fetch.on_answer(suspected.id, one, slow), None);
+    // The core gets the envelope of the lower slot first.
+    for want in [root(2), root(1)] {
+        let ready = fetch.hooked_next_ready(slow).expect("the envelope");
+        assert_eq!((ready.root, ready.peer.as_deref()), (want, Some("fast")));
+        fetch.imported(want);
+    }
+
+    let mut fetch = self::fetch();
+    fetch.enqueue_once(root(1), BLOCK_SLOT);
+    let attempt = REQUEST_TIME + SLOW_AFTER;
+    let round = attempt * u32::from(MAX_ATTEMPTS);
+    let sent = silent(&mut fetch, now, round);
+    assert_eq!(sent.len(), 2 * usize::from(MAX_ATTEMPTS), "{sent:?}");
+    fetch.on_time(now + round);
+    assert!(fetch.is_empty(), "one round");
+}
+
+/// #2161: while the requests that leave out a peer for its limit go one at a time, a second request
+/// that leaves one out waits as they do. It goes when that peer has room for its root.
+#[tokio::test]
+async fn a_second_request_waits_while_a_request_looks_for_a_peer_with_room() {
+    let start = Instant::now();
+    let mut fetch = fetch_of((0..PEER_ROOTS + MAX_ROOTS).map(numbered));
+    for n in 0..PEER_ROOTS {
+        fetch.enqueue(numbered(n), BLOCK_SLOT);
+    }
+    while let Some(query) = fetch.next_query(start) {
+        let items = query.roots.iter().map(|root| chunk(*root, BLOCK_DIGEST));
+        assert_eq!(
+            fetch.on_answer(query.id, chunks(items.collect(), "p"), start),
+            None
+        );
+    }
+    for n in PEER_ROOTS..PEER_ROOTS + MAX_ROOTS {
+        fetch.enqueue(numbered(n), BLOCK_SLOT);
+    }
+    assert_eq!(fetch.next_query(start).expect("a call").exclude, ["p"]);
+    answer(&mut fetch, Answer::NoPeer, start);
+    let now = start + LIMITED_WAIT;
+    let out = fetch.next_query(now).expect("one at a time");
+    assert_eq!((out.roots.len(), out.exclude.len()), (MAX_ROOTS, 1));
+
+    // No answer says yet that this request found a peer.
+    let slow = now + SLOW_AFTER;
+    assert!(
+        fetch.next_query(slow).is_none(),
+        "a second request that leaves out the peer at its limit"
+    );
+    let has_room = start + PEER_ROOT_EVERY * (MAX_ROOTS as u32 + 1);
+    let second = fetch.next_query(has_room).expect("a second request");
+    assert_eq!((second.roots.len(), second.exclude.len()), (1, 0));
+}
+
+/// #2167: the end of the requests for a root near the head has one log line. It says why the root
+/// was asked for, if the core took its envelope, the time from the first request to that answer,
+/// the number of requests, and if the second peer gave the envelope. A root that is not near the head has no line, and a
+/// root has its line once.
+#[tokio::test]
+async fn the_requests_of_a_root_near_the_head_have_one_log_line() {
+    let mut fetch = fetch().with_near(Arc::new(|slot| slot == BLOCK_SLOT));
+    let now = Instant::now();
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    fetch.enqueue(root(2), BLOCK_SLOT + 9);
+    fetch.enqueue_once(root(3), BLOCK_SLOT);
+    let first = fetch.next_query(now).expect("a request");
+    assert_eq!(first.roots.len(), 3);
+    let slow = now + SLOW_AFTER;
+    let second = fetch.next_query(slow).expect("a second request");
+    assert_eq!(second.roots, [root(1)]);
+    let one = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "fast");
+    assert_eq!(fetch.on_answer(second.id, one, slow), None);
+    assert_eq!(fetch.hooked_told(), [], "the core did not take it yet");
+    let ready = fetch.hooked_next_ready(slow).expect("the envelope");
+    fetch.imported(ready.root);
+    let ms = SLOW_AFTER.as_millis() as u64;
+    let needed = (root(1), "needed", true, ms, 2, true);
+    assert_eq!(fetch.hooked_told(), [needed]);
+
+    assert_eq!(fetch.on_answer(first.id, Answer::NoPeer, slow), None);
+    let suspected = (root(3), "suspected", false, ms, 1, false);
+    assert_eq!(fetch.hooked_told(), [needed, suspected]);
+    fetch.enqueue_once(root(3), BLOCK_SLOT);
+    let again = fetch.next_query(slow).expect("a request");
+    assert_eq!(again.roots, [root(3)]);
+    assert_eq!(fetch.on_answer(again.id, Answer::NoPeer, slow), None);
+    assert_eq!(fetch.hooked_told().len(), 2, "one line for a root");
+}
+
 /// cl-p2p has no second peer: the other roots of that request get no second request, so one
 /// connected peer is not asked once for each root.
 #[tokio::test]

@@ -136,12 +136,20 @@
 //!
 //! # A slow peer
 //!
-//! A peer that does not answer held a request for [`FetchLimits::request_time`]. When another
-//! block waits for the payload ([`ColumnFetch::needed`]) and the request is out for
-//! [`FetchLimits::hedge_after`], a second request for the same columns goes out beside it, in the
-//! place of a request ahead if it must. cl-p2p does not ask a peer for a column that it is already
-//! asked for, so the second request is for another peer. Each answer is checked as it comes, and
-//! the first that completes the block ends both. A job has at most one second request at a time.
+//! A peer that does not answer held a request for [`FetchLimits::request_time`]. When the request
+//! is out for [`FetchLimits::hedge_after`], a second request for the same columns goes out beside
+//! it, in the place of a request ahead if it must. Two kinds of blocks get one:
+//!
+//! - a block whose payload another block waits for ([`ColumnFetch::needed`]);
+//! - a block near the head ([`Fetcher::with_near`]: at most [`NEAR_HEAD_SLOTS`] slots behind the
+//!   wall clock), for a request after the wait for gossip (#2167). The payload attestation and
+//!   the head need its data in its own slot, and no block waits for it before the next slot. A
+//!   request in the wait for gossip gets no second one: before the payload is due, no peer must
+//!   have the columns.
+//!
+//! cl-p2p does not ask a peer for a column that it is already asked for, so the second request is
+//! for another peer. Each answer is checked as it comes, and the first that completes the block
+//! ends both. A job has at most one second request at a time.
 //!
 //! When the first request ends and the block is not complete, the second one is the request of
 //! the job from then on. The job asks for nothing, and does not end, while that answer is on its
@@ -155,6 +163,8 @@
 //! for the first request that is out. So one round of a block sends at most
 //! [`FetchLimits::max_attempts`] (3) requests that bring no new column, with peers that have no
 //! column and with peers that do not answer, and one more for each column that a request brought.
+//! That holds near the head too: a block whose payload is withheld costs the requests of its
+//! rounds as before, and only in less time.
 //! Before the commit, a block that a batch names gets at most 3 requests ahead, one peer after the
 //! other, each time it is named. A call that cl-p2p sent to no peer is not a request: it is tried
 //! again after [`FetchLimits::retry_every`].
@@ -647,8 +657,8 @@ pub struct FetchLimits {
     pub retry_every: Duration,
     /// Blocks whose columns are asked for before the core has them \[est\].
     pub max_ahead: usize,
-    /// How long the request of a block that another one needs is out before a second peer is
-    /// asked \[est\].
+    /// How long the request of a block that another one needs, or of a block near the head, is out
+    /// before a second peer is asked \[est\].
     pub hedge_after: Duration,
 }
 
@@ -676,11 +686,112 @@ pub fn until_payload_due(genesis_ms: u64, slot_ms: u64, slot: Slot, now_ms: u64)
     Duration::from_millis(start.saturating_add(due).saturating_sub(now_ms))
 }
 
+/// How many slots behind the slot of the wall clock a block is still near the head \[est\]. The
+/// core has the same rule for an early envelope
+/// ([`MAX_EARLY_AGE_SLOTS`](crate::core::MAX_EARLY_AGE_SLOTS) is this number).
+pub const NEAR_HEAD_SLOTS: u64 = 2;
+
+/// `true` if `slot` is at most [`NEAR_HEAD_SLOTS`] behind the slot of the wall clock at `now_ms`.
+/// Before genesis each slot is.
+#[must_use]
+pub fn is_near_head(genesis_ms: u64, slot_ms: u64, slot: Slot, now_ms: u64) -> bool {
+    let wall = now_ms.saturating_sub(genesis_ms) / slot_ms.max(1);
+    slot.saturating_add(NEAR_HEAD_SLOTS) >= wall
+}
+
+/// The requests by root for the columns or for the envelope of a block near the head, for the one
+/// log line of their end (#2167). It names no peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Requests {
+    why: &'static str,
+    first: Instant,
+    count: u32,
+    /// The id of the last second request.
+    second: Option<u64>,
+    /// The last answer that brought something was the one to `second`, and when it came.
+    by_second: bool,
+    answered: Option<Instant>,
+    /// What the line said, once it is written.
+    pub(crate) told: Option<Ended>,
+}
+
+/// What the log line of [`Requests::end`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub why: &'static str,
+    pub found: bool,
+    pub ms: u64,
+    pub requests: u32,
+    pub by_second: bool,
+}
+
+impl Requests {
+    /// The first request went out at `now`, for `why`.
+    pub(crate) fn first(why: &'static str, now: Instant) -> Self {
+        let (second, by_second, answered, told) = (None, false, None, None);
+        Self {
+            why,
+            first: now,
+            count: 1,
+            second,
+            by_second,
+            answered,
+            told,
+        }
+    }
+
+    /// One more request went out. `second` is the id of a second request.
+    pub(crate) fn again(&mut self, second: Option<u64>) {
+        self.count = self.count.saturating_add(1);
+        self.second = second.or(self.second);
+    }
+
+    /// The answer to the request `id` brought something at `now`.
+    pub(crate) fn brought(&mut self, id: u64, now: Instant) {
+        (self.by_second, self.answered) = (self.second == Some(id), Some(now));
+    }
+
+    /// Writes the line of `what` (`columns` or `envelope`) of block `root`, once. `found` says that
+    /// the columns are checked and stored, or that the core has a verdict on the payload of the
+    /// envelope: not only that an answer came. The time is from the first request to the last
+    /// answer that brought something, or to `now` without one. Then the number of requests, and if
+    /// a second peer brought what was found.
+    pub(crate) fn end(
+        &mut self,
+        (what, root, slot): (&'static str, Root, Slot),
+        found: bool,
+        now: Instant,
+    ) -> Option<Ended> {
+        if self.told.is_some() {
+            return None;
+        }
+        let end = self.answered.filter(|_| found).unwrap_or(now);
+        let ms = end.saturating_duration_since(self.first).as_millis();
+        let ms = u64::try_from(ms).unwrap_or(u64::MAX);
+        let (why, requests, by_second) = (self.why, self.count, found && self.by_second);
+        tracing::info!(
+            %root, slot, what, why, found, ms, requests, by_second,
+            "a fetch by root for a block near the head ended"
+        );
+        self.told = Some(Ended {
+            why,
+            found,
+            ms,
+            requests,
+            by_second,
+        });
+        self.told
+    }
+}
+
 /// The gossip wait of a block of a slot, from now.
 pub type GossipWait = Arc<dyn Fn(Slot) -> Duration + Send + Sync>;
 
 /// The first slot whose columns peers must serve, by the clock of now.
 pub type Window = Arc<dyn Fn() -> Slot + Send + Sync>;
+
+/// `true` if a block of this slot is near the head, by the clock of now ([`is_near_head`]).
+pub type Near = Arc<dyn Fn(Slot) -> bool + Send + Sync>;
 
 /// What the fetcher follows of the node.
 #[derive(Debug, Clone)]
@@ -1138,6 +1249,8 @@ struct Block {
     /// The builder sent the payload ([`ColumnFetch::released`]), or a gossip column of the block was
     /// dropped before its check: no wait for gossip.
     released: bool,
+    /// Its requests by root, if the block was near the head at the first one.
+    requests: Option<Requests>,
     /// Rounds that ended without each column.
     rounds: u32,
     /// The end of the last of them.
@@ -1173,15 +1286,18 @@ impl Block {
         self.job.is_none() && !self.closed
     }
 
-    /// When the request that is out gets a second peer, `after` it went: only while another block
-    /// needs the payload of this one, once for a request, and only while the round has an attempt
-    /// for each of the two requests (`max_attempts`). So a second request is one of the requests of
-    /// the round, and not one more.
-    fn hedge_at(&self, after: Duration, max_attempts: usize) -> Option<Instant> {
-        let job = self.job.as_ref().filter(|_| self.needed)?;
+    /// When the request that is out gets a second peer, `after` it went: while another block needs
+    /// the payload of this one, or while the block is near the head (`near`) and the request did
+    /// not go out in the wait for gossip. Once for a request, and only while the round has an
+    /// attempt for each of the two requests (`max_attempts`). So a second request is one of the
+    /// requests of the round, and not one more.
+    fn hedge_at(&self, after: Duration, max_attempts: usize, near: &Near) -> Option<Instant> {
+        let job = self.job.as_ref()?;
         let waits = job.phase == Phase::ByRoot && !job.checks && job.task.is_some();
         let has_attempts = job.attempts.saturating_add(2) <= max_attempts;
-        (waits && has_attempts && !job.hedged && job.spare.is_none()).then(|| job.asked_at + after)
+        let is_open = waits && has_attempts && !job.hedged && job.spare.is_none();
+        let hurries = is_open && (self.needed || (!job.asked_early && near(self.slot)));
+        hurries.then(|| job.asked_at + after)
     }
 }
 
@@ -1236,6 +1352,8 @@ pub struct Fetcher<E: EthSpec, S, V> {
     /// The columns that gossip can bring. `None`: each one.
     subscribed: Option<watch::Receiver<BTreeSet<ColumnIndex>>>,
     window: Window,
+    /// The slots of the blocks near the head. Without [`Self::with_near`]: none.
+    near: Near,
     /// What `window` gave at the last look.
     window_from: Slot,
     limits: FetchLimits,
@@ -1291,6 +1409,7 @@ where
             gossip_wait,
             subscribed: None,
             window: Arc::new(|| 0),
+            near: Arc::new(|_| false),
             window_from: 0,
             limits: FetchLimits::default(),
             on_bad_column: Arc::new(|bad| tracing::warn!(?bad, "a peer sent a bad column")),
@@ -1340,6 +1459,15 @@ where
     #[must_use]
     pub fn with_window(mut self, window: Window) -> Self {
         self.window = window;
+        self
+    }
+
+    /// The same fetcher, which knows the blocks near the head: `near` is `true` for their slots
+    /// ([`is_near_head`]). The request of such a block gets a second peer with no block that waits
+    /// for its payload (see the module docs, "A slow peer"). Without it no block is near the head.
+    #[must_use]
+    pub fn with_near(mut self, near: Near) -> Self {
+        self.near = near;
         self
     }
 
@@ -1485,8 +1613,8 @@ where
                 Some(job) => Some(match job.phase {
                     Phase::AwaitGossip(at) | Phase::Retry(at) => at.min(job.deadline),
                     Phase::ByRoot => {
-                        let hedge =
-                            block.hedge_at(self.limits.hedge_after, self.limits.max_attempts);
+                        let (after, most) = (self.limits.hedge_after, self.limits.max_attempts);
+                        let hedge = block.hedge_at(after, most, &self.near);
                         hedge.map_or(job.deadline, |at| at.min(job.deadline))
                     }
                 }),
@@ -1721,6 +1849,7 @@ where
                 needed: false,
                 due,
                 released,
+                requests: None,
                 rounds: 0,
                 ended: None,
                 again: None,
@@ -2158,6 +2287,10 @@ where
     fn finish(&mut self, root: Root, result: FetchResult) {
         let ended = self.blocks.get_mut(&root).map(|block| {
             tracing::debug!(%root, slot = block.slot, ?result, "a column fetch ended");
+            if let Some(requests) = &mut block.requests {
+                let found = result == FetchResult::Complete;
+                requests.end(("columns", root, block.slot), found, Instant::now());
+            }
             Self::end_job(block, &mut self.late);
             match result {
                 FetchResult::Complete => {
@@ -2432,10 +2565,13 @@ where
         let (mut late, mut due, mut rounds) = (Vec::new(), Vec::new(), Vec::new());
         let mut slow = Vec::new();
         for (root, block) in &self.blocks {
-            let hedge = block.hedge_at(self.limits.hedge_after, self.limits.max_attempts);
+            let (after, most) = (self.limits.hedge_after, self.limits.max_attempts);
+            let hedge = block.hedge_at(after, most, &self.near);
             match &block.job {
                 Some(job) if job.deadline <= now => late.push(*root),
-                Some(_) if hedge.is_some_and(|at| at <= now) => slow.push(*root),
+                Some(_) if hedge.is_some_and(|at| at <= now) => {
+                    slow.push((!block.needed, block.slot, *root));
+                }
                 Some(ColumnJob {
                     phase: Phase::AwaitGossip(at) | Phase::Retry(at),
                     ..
@@ -2449,7 +2585,9 @@ where
         for root in late {
             self.finish(root, FetchResult::GaveUp);
         }
-        for root in slow {
+        // A block that another one waits for first: the places can end before the last one.
+        slow.sort_unstable();
+        for (.., root) in slow {
             self.hedge(root);
         }
         for root in due {
@@ -2516,6 +2654,19 @@ where
         }
         job.phase = Phase::ByRoot;
         job.asked_early = waits;
+        let why = match (block.needed, waits, block.released) {
+            (true, ..) => "needed",
+            (_, true, _) => "no_subscription",
+            (.., true) => "lost_gossip_column",
+            _ => "after_gossip_wait",
+        };
+        match &mut block.requests {
+            Some(requests) => requests.again(None),
+            None if (self.near)(block.slot) => {
+                block.requests = Some(Requests::first(why, Instant::now()));
+            }
+            None => {}
+        }
         (job.checks, job.hedged, job.asked_at) = (false, false, Instant::now());
         let left = job.deadline.saturating_duration_since(Instant::now());
         let (id, exclude) = (job.id, block.tried.iter().cloned().collect());
@@ -2530,10 +2681,11 @@ where
     }
 
     /// Asks a second peer for the missing columns of `root`, whose request is out for
-    /// [`FetchLimits::hedge_after`] while another block needs its payload. Both requests go on, and
-    /// the columns of both answers count. cl-p2p does not give a second request for a block to the
-    /// peer that has the first one. A request for a block that is ahead makes the place of its
-    /// answer. Without such a place there is no second request.
+    /// [`FetchLimits::hedge_after`] while another block needs its payload, or while the block is
+    /// near the head. Both requests go on, and the columns of both answers count. cl-p2p does not
+    /// give a second request for a block to the peer that has the first one. A request for a block
+    /// that is ahead makes the place of its answer. Without such a place there is no second
+    /// request.
     fn hedge(&mut self, root: Root) {
         let has_place = self.requests_out() < self.limits.max_jobs || self.stop_one_ahead();
         let (id, left) = (self.next_job, self.limits.request_time);
@@ -2552,6 +2704,10 @@ where
         }
         self.next_job += 1;
         let task = self.request(root, id, missing, exclude, left);
+        let block = self.blocks.get_mut(&root);
+        if let Some(requests) = block.and_then(|block| block.requests.as_mut()) {
+            requests.again(Some(id));
+        }
         let job = self
             .blocks
             .get_mut(&root)
@@ -2825,6 +2981,9 @@ where
             };
             if let Some(job) = block.job.as_mut().filter(|job| new > 0 && is_of(job)) {
                 job.attempts = job.attempts.saturating_sub(1);
+            }
+            if let (true, Some(id), Some(requests)) = (new > 0, id, block.requests.as_mut()) {
+                requests.brought(id, Instant::now());
             }
             if let Some(job) = block.job.as_mut() {
                 job.spare.take_if(|spare| Some(spare.id) == id);
@@ -4004,6 +4163,186 @@ mod tests {
         assert_eq!(start.elapsed(), limits.hedge_after);
         assert_eq!(asked.count(), 3);
         assert_eq!(store.reader().columns_for_root(&ROOT.0).unwrap().len(), 2);
+    }
+
+    /// A fetcher that samples the columns 3 and 9 and does not wait for gossip. It is not spawned:
+    /// the test calls it.
+    fn at_hand(dir: &std::path::Path) -> Fetcher<Minimal, Empty, NoKzg> {
+        let store = Arc::new(ColumnWriter::open_seeded(dir).unwrap());
+        let inputs = Inputs {
+            sampling: watch::channel([3, 9].into()).1,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        };
+        let wait: GossipWait = Arc::new(|_| Duration::ZERO);
+        Fetcher::new(Arc::new(Empty), Arc::new(NoKzg), store, inputs, wait)
+    }
+
+    /// With one place left for a second request, the block that another one waits for gets it, and
+    /// not a block that is only near the head, also when that one has the lower slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_needed_block_gets_its_second_request_before_a_block_near_the_head() {
+        const NEEDED: Root = Root::repeat_byte(8);
+        // The table of the blocks has another order each time.
+        for _ in 0..16 {
+            let dir = tempfile::tempdir().unwrap();
+            let limits = FetchLimits {
+                max_jobs: 3,
+                ..FetchLimits::default()
+            };
+            let near: Near = Arc::new(|_| true);
+            let mut fetcher = at_hand(dir.path()).with_limits(limits).with_near(near);
+            fetcher.on_committed(commit(ROOT, SLOT));
+            fetcher.on_needed(commit(NEEDED, SLOT + 1));
+            fetcher.on_timer();
+            tokio::time::advance(limits.hedge_after).await;
+            fetcher.on_timer();
+            let has_second = |root| {
+                let job = fetcher.blocks[&root].job.as_ref().expect("a job");
+                job.spare.is_some()
+            };
+            assert_eq!((has_second(NEEDED), has_second(ROOT)), (true, false));
+        }
+    }
+
+    /// A block is near the head while its slot is at most [`NEAR_HEAD_SLOTS`] behind the slot of the
+    /// wall clock, and each block is before genesis.
+    #[test]
+    fn a_block_is_near_the_head_for_two_slots_after_its_own() {
+        let (genesis, slot_ms) = (1_000_000, 12_000);
+        let at = |slot: u64, ms: u64| genesis + slot * slot_ms + ms;
+        for (slot, now, near) in [
+            (10, at(10, 0), true),
+            (10, at(12, 11_999), true),
+            (10, at(13, 0), false),
+            (10, at(3, 0), true),
+            (0, at(2, 11_999), true),
+            (0, at(3, 0), false),
+            (0, genesis - 1, true),
+            (7, 0, true),
+            (u64::MAX, at(13, 0), true),
+        ] {
+            let is_near = is_near_head(genesis, slot_ms, slot, now);
+            assert_eq!(is_near, near, "slot {slot} at {now}");
+        }
+        // A slot of no time divides by 1 ms.
+        assert!(is_near_head(genesis, 0, 10, genesis + 12));
+        assert!(!is_near_head(genesis, 0, 10, genesis + 13));
+    }
+
+    /// #2167: the end of the requests by root for a block near the head has one log line. It says why
+    /// the first request went, if the columns are stored, the time from that request, the number of
+    /// requests, and if the second peer brought the columns. A block that is not near the head has
+    /// no line.
+    #[tokio::test(start_paused = true)]
+    async fn the_requests_of_a_block_near_the_head_have_one_log_line() {
+        const FAR: Root = Root::repeat_byte(8);
+        let dir = tempfile::tempdir().unwrap();
+        let mut fetcher = at_hand(dir.path()).with_near(Arc::new(|slot| slot == SLOT));
+        fetcher.on_committed(commit(ROOT, SLOT));
+        fetcher.on_committed(commit(FAR, SLOT - 1));
+        fetcher.on_timer();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        fetcher.hedge(ROOT);
+        fetcher.hedge(FAR);
+        let job = fetcher.blocks[&ROOT].job.as_ref().expect("a job");
+        let second = job.spare.as_ref().expect("a second request").id;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for root in [ROOT, FAR] {
+            fetcher.on_stored(root, Some(second), &[3, 9], None);
+        }
+        let told = |root| {
+            fetcher.blocks[&root]
+                .requests
+                .and_then(|requests| requests.told)
+        };
+        let (why, found, by_second) = ("after_gossip_wait", true, true);
+        let line = Ended {
+            why,
+            found,
+            ms: 1500,
+            requests: 2,
+            by_second,
+        };
+        assert_eq!((told(ROOT), told(FAR)), (Some(line), None));
+    }
+
+    /// [`fetch_from`], for which a block of [`SLOT`] or later is near the head.
+    fn fetch_near_the_head(
+        source: Turns,
+        wait: Duration,
+        subscribed: Option<BTreeSet<ColumnIndex>>,
+    ) -> (ColumnFetch, Arc<ColumnWriter>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let inputs = Inputs {
+            sampling: watch::channel([3, 9].into()).1,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        };
+        let (source, kzg) = (Arc::new(source), Arc::new(ValidKzg));
+        let wait = Arc::new(move |_| wait);
+        let mut fetcher =
+            Fetcher::<Minimal, _, _>::new(source, kzg, Arc::clone(&store), inputs, wait)
+                .with_near(Arc::new(|slot| slot >= SLOT));
+        if let Some(subscribed) = subscribed {
+            fetcher = fetcher.with_subscribed(watch::channel(subscribed).1);
+        }
+        (fetcher.spawn(), store, dir)
+    }
+
+    /// #2167: the columns of a block near the head are known to be missing once gossip had its
+    /// time. A peer that does not answer gets a second peer beside it after
+    /// [`FetchLimits::hedge_after`], with no block that waits for the payload. A block that is not
+    /// near the head gets none. The second requests are of the requests of the round, as those of
+    /// a block that another one waits for.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_near_the_head_gets_a_second_peer_with_no_block_that_waits() {
+        let limits = FetchLimits::default();
+        let (source, asked) = turns([Turn::Never, Turn::Never], Turn::After(NOW));
+        let (fetch, store, _dir) = fetch_near_the_head(source, NOW, None);
+        fetch.committed(commit(Root::repeat_byte(8), SLOT - 1));
+        tokio::time::sleep(4 * limits.hedge_after).await;
+        assert_eq!(asked.count(), 1, "not near the head");
+
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        complete(&fetch, ROOT).await;
+        assert_eq!(start.elapsed(), limits.hedge_after);
+        assert_eq!(asked.count(), 3);
+        assert_eq!(store.reader().columns_for_root(&ROOT.0).unwrap().len(), 2);
+
+        let (source, asked) = turns([], Turn::Never);
+        let (fetch, _store, _dir) = fetch_near_the_head(source, NOW, None);
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        ended(&fetch, ROOT, FetchResult::GaveUp).await;
+        let silent = limits.request_time + ANSWER_GRACE;
+        assert_eq!(
+            (asked.count(), start.elapsed()),
+            (limits.max_attempts, 2 * silent)
+        );
+    }
+
+    /// Before the payload is due no peer must have the columns, so a request in the wait for gossip
+    /// gets no second peer near the head. The first request after that wait gets one.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_in_the_wait_for_gossip_gets_no_second_peer_near_the_head() {
+        let limits = FetchLimits::default();
+        let due = Duration::from_secs(9);
+        let (source, asked) = turns([Turn::Never, Turn::Never], Turn::After(NOW));
+        let (fetch, _store, _dir) = fetch_near_the_head(source, due, Some([3].into()));
+        let start = Instant::now();
+        fetch.committed(commit(ROOT, SLOT));
+        tokio::time::sleep(due).await;
+        assert_eq!(*asked.all.lock().unwrap(), [(ROOT, [9].into())]);
+        complete(&fetch, ROOT).await;
+        // The request of the wait ends, and the next one has its second peer.
+        let silent = limits.request_time + ANSWER_GRACE;
+        assert_eq!(
+            (asked.count(), start.elapsed()),
+            (3, silent + limits.hedge_after)
+        );
     }
 
     /// The block that another one waits for takes the place of a request for a block that is

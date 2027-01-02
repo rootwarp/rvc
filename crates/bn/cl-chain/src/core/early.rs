@@ -51,8 +51,9 @@ pub const MAX_EARLY_ROOTS: usize = 64;
 pub const MAX_EARLY_ROOTS_PER_PEER: usize = 2;
 
 /// How many slots after its slot a root is kept, and how far behind the wall clock a block is near
-/// the head \[est\]. cl-sync brings the envelope of an older block with its batch.
-pub const MAX_EARLY_AGE_SLOTS: u64 = 2;
+/// the head \[est\]. cl-sync brings the envelope of an older block with its batch. The column fetch
+/// has the same rule for its second requests.
+pub const MAX_EARLY_AGE_SLOTS: u64 = crate::da::fetch::NEAR_HEAD_SLOTS;
 
 /// How far into its slot a block waits for its envelope on gossip, in basis points of the slot
 /// \[est\]: half of the slot. The rest of the time until `PAYLOAD_ATTESTATION_DUE_BPS` is for the

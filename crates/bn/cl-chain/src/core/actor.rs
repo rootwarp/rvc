@@ -5021,9 +5021,19 @@ impl<E: Preset> ChainCore<E> {
         match (hooks.send.get(), checked) {
             // Each check before the engine passed.
             (Some(true), _) => Ok(Start { bid, engine, room }),
-            (Some(false), _) => Err(EnvelopeFail::NoVerdict(Outcome::Ignored(
-                TIMEOUT_UNSENT.into(),
-            ))),
+            (Some(false), _) => {
+                if self.park.is_first_held_back(root) {
+                    let slot = signed.message.payload.slot_number;
+                    tracing::info!(
+                        %root, slot,
+                        "a newPayload call is held back at the end of a slot: it starts after \
+                         the next slot start"
+                    );
+                }
+                Err(EnvelopeFail::NoVerdict(Outcome::Ignored(
+                    TIMEOUT_UNSENT.into(),
+                )))
+            }
             // The status can flap while the signature is checked. The permit is dropped.
             (None, Err(fork_choice::Error::DataUnavailable(_))) => Err(EnvelopeFail::NoData),
             // A block that fork choice no longer holds: no proof about the envelope.

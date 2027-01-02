@@ -16,14 +16,14 @@ use cl_chain::core::{
     queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_EARLY_AGE_SLOTS,
     MAX_IMPORT_TRIES, MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
 };
-use cl_chain::da::fetch::{until_payload_due, ColumnFetch, Fetcher, Inputs};
+use cl_chain::da::fetch::{is_near_head, until_payload_due, ColumnFetch, Fetcher, Inputs};
 use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::{NewPayload, NewPayloadFuture};
 use cl_chain::engine::verdict::{ElVerdict, ExecutionStatus, Reason};
 use cl_chain::fetch::envelopes::{
     import_envelope, lost_envelopes, Answer as FetchAnswer, AnswerEnd, EnvelopeFetch,
-    EnvelopeQuery, GotEnvelope,
+    EnvelopeQuery, GotEnvelope, SLOW_AFTER,
 };
 use cl_chain::gossip::{Dispatch, VALIDATE_TIMEOUT};
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier, UnixClock};
@@ -1389,9 +1389,10 @@ impl KzgVerifier for ValidKzg {
     }
 }
 
-/// A peer that has each column of the block at [`EPOCH_START`], and the requests that it got.
+/// Peers that have each column of the block at [`EPOCH_START`], and the requests that they got. The
+/// first requests, as many as the number says, get no answer.
 #[derive(Default)]
-struct ColumnPeer(Mutex<Vec<BTreeSet<ColumnIndex>>>);
+struct ColumnPeer(Mutex<Vec<BTreeSet<ColumnIndex>>>, usize);
 
 impl ColumnSource for ColumnPeer {
     async fn by_root(
@@ -1401,7 +1402,14 @@ impl ColumnSource for ColumnPeer {
         _: Vec<String>,
         _: Duration,
     ) -> Fetched {
-        self.0.lock().unwrap().push(columns.clone());
+        let nth = {
+            let mut asked = self.0.lock().unwrap();
+            asked.push(columns.clone());
+            asked.len()
+        };
+        if nth <= self.1 {
+            std::future::pending::<()>().await;
+        }
         let sidecars = columns.into_iter().map(|index| column(root, index));
         Fetched {
             peer: Some("c".into()),
@@ -1438,9 +1446,13 @@ fn column_fetch(
     };
     let ms = |ms: u128| u64::try_from(ms).unwrap();
     let slot_ms = ms(LONG_SLOT.as_millis());
-    let wait = move |slot| until_payload_due(ms(genesis_ms), slot_ms, slot, ms(clock()));
+    let now = Arc::clone(&clock);
+    let wait = move |slot| until_payload_due(ms(genesis_ms), slot_ms, slot, ms(now()));
+    let near = move |slot| is_near_head(ms(genesis_ms), slot_ms, slot, ms(clock()));
     let kzg = Arc::new(ValidKzg);
-    Fetcher::<Minimal, _, _>::new(Arc::clone(peer), kzg, store, inputs, Arc::new(wait)).spawn()
+    Fetcher::<Minimal, _, _>::new(Arc::clone(peer), kzg, store, inputs, Arc::new(wait))
+        .with_near(Arc::new(near))
+        .spawn()
 }
 
 /// The gossip verdict of `dispatch` on column `index` of the block `root`.
@@ -1784,4 +1796,239 @@ async fn an_ignore_counts_by_the_kind_of_its_reason() {
         assert!(text.contains(&line), "{line} is not in:\n{text}");
     }
     live.stop_with(vec![call]).await;
+}
+
+/// A node at the start of slot [`EPOCH_START`], on slots of 12 s, with the real fetch of the
+/// columns and of the envelopes. The block of that slot has one blob, and the core does not have
+/// it yet.
+struct AtHead {
+    live: Live,
+    gossip: Dispatch<Minimal, FakeVerify>,
+    block: (Block, State),
+    /// The requests for columns.
+    columns: Arc<ColumnPeer>,
+    /// The roots of each request for envelopes.
+    envelopes: Arc<Mutex<Vec<Vec<Root>>>>,
+    driver: tokio::task::JoinHandle<()>,
+    _finality: watch::Sender<u64>,
+    _dir: tempfile::TempDir,
+}
+
+impl AtHead {
+    /// The first `silent_columns` requests for columns get no answer, and the first
+    /// `silent_envelopes` requests for envelopes. Each later one has a peer that answers at once.
+    async fn start(n: u8, silent_columns: usize, silent_envelopes: usize) -> Self {
+        let f = fixture_on(config_with_slots(12_000));
+        let (first, mut chain) = epoch_chain(&f, n, 0, true);
+        let block = chain.remove(0);
+        let (genesis_ms, start_ms) = (slot_start(&f, 0), slot_start(&f, 1) + EARLY.as_millis());
+        let peer = Arc::new(ColumnPeer(Mutex::default(), silent_columns));
+        let dir = tempfile::tempdir().unwrap();
+        let (roots, lost) = lost_envelopes();
+        let mut columns = None;
+        let live = Live::start_with(f, &[&first.0], EARLY, |core| {
+            let clock = tokio_clock(start_ms);
+            let fetch = column_fetch(genesis_ms, Arc::clone(&clock), dir.path(), &peer);
+            columns = Some(fetch.clone());
+            core.with_clock(clock)
+                .with_column_fetch(fetch)
+                .with_lost_envelopes(roots.hook())
+                .with_suspected_envelopes(roots.once_hook())
+        })
+        .await;
+        let columns = columns.unwrap();
+        let ssz = envelope_of(&block.0, &block.1, &live.config).as_ssz_bytes();
+        let envelopes = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&envelopes);
+        let ask = move |query: EnvelopeQuery| {
+            let nth = {
+                let mut asked = log.lock().unwrap();
+                asked.push(query.roots.clone());
+                asked.len()
+            };
+            let chunk = |root: &Root| GotEnvelope {
+                digest: [1; 4],
+                beacon_block_root: *root,
+                ssz: ssz.clone(),
+            };
+            let chunks = query.roots.iter().map(chunk).collect();
+            async move {
+                if nth <= silent_envelopes {
+                    std::future::pending::<()>().await;
+                }
+                FetchAnswer::Chunks {
+                    peer: Some("p".into()),
+                    chunks,
+                    end: AnswerEnd::Short,
+                }
+            }
+        };
+        let core = live.sender.clone();
+        let import_of = move |envelope| {
+            let core = core.clone();
+            async move { import_envelope(&core, envelope).await }
+        };
+        let (finality, finalized) = watch::channel(0);
+        let fetch = EnvelopeFetch::new(
+            Arc::new(|_| [1; 4]),
+            columns.statuses(),
+            &mut Registry::default(),
+        );
+        let driver = tokio::spawn(fetch.run(ask, import_of, lost, finalized));
+        let gossip = live.dispatch.clone();
+        let gossip = gossip.with_columns(Arc::new(ValidKzg), columns);
+        live.advance(LONG_SLOT * 7 - EARLY).await;
+        live.settle().await;
+        Self {
+            live,
+            gossip,
+            block,
+            columns: peer,
+            envelopes,
+            driver,
+            _finality: finality,
+            _dir: dir,
+        }
+    }
+
+    /// Gossip brings the envelope of the block, with the verdict `wire`.
+    async fn envelope(&self, wire: Wire) {
+        let envelope = envelope_of(&self.block.0, &self.block.1, &self.live.config);
+        let (judged, why) = self.live.judge(&envelope).await;
+        assert_eq!(judged, wire, "{why}");
+    }
+
+    /// The core commits the block.
+    async fn commit(&self) {
+        let outcome = import(&self.live, &self.block.0).await;
+        let committed = matches!(outcome, Outcome::Committed { .. });
+        assert!(committed, "{outcome:?}");
+    }
+
+    /// Waits until `count` requests for columns went out. The clock does not move.
+    async fn column_requests(&self, count: usize, what: &str) {
+        let wall = std::time::Instant::now();
+        while self.columns.0.lock().unwrap().len() < count {
+            assert!(wall.elapsed() < WALL_LIMIT, "{what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Waits until `count` requests for envelopes went out. The clock does not move.
+    async fn envelope_requests(&self, count: usize, what: &str) {
+        let wall = std::time::Instant::now();
+        while self.envelopes.lock().unwrap().len() < count {
+            assert!(wall.elapsed() < WALL_LIMIT, "{what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The payload of the block has its newPayload call and its verdict. The clock does not move.
+    async fn verified(mut self) {
+        self.live.call().await.answer(ElVerdict::Valid).await;
+        self.live.settle().await;
+        self.driver.abort();
+        let _ = self.driver.await;
+        drop(self.gossip);
+        let core = self.live.stop().await;
+        assert!(core.payload_verified(&root(&self.block.0)));
+    }
+}
+
+/// The time of the column fetch before it asks a second peer.
+const HEDGE_AFTER: Duration = Duration::from_secs(1);
+
+/// #2167: gossip brought the envelope of a block before the block, and no block builds on it yet.
+/// At the commit the columns are asked for by root, and the peer does not answer. A second peer is
+/// asked after 1 s, so the payload has its call 1 s after the commit and not after the 10 s of a
+/// request.
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_does_not_hold_up_the_columns_of_an_early_envelope() {
+    let node = AtHead::start(0xe0, 1, 0).await;
+    node.envelope(Wire::Ignore).await;
+    node.live.advance(Duration::from_secs(3)).await;
+    node.commit().await;
+    let commit = tokio::time::Instant::now();
+    node.column_requests(1, "the columns are asked for at the commit")
+        .await;
+    node.live.advance(HEDGE_AFTER).await;
+    node.column_requests(2, "a second peer is asked for the columns")
+        .await;
+    node.verified().await;
+    assert_eq!(commit.elapsed(), HEDGE_AFTER);
+}
+
+/// #2167: the same for the envelope. Its first peer does not answer, and a second one is asked
+/// after [`SLOW_AFTER`].
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_does_not_hold_up_an_early_envelope() {
+    let node = AtHead::start(0xe4, 0, 1).await;
+    node.envelope(Wire::Ignore).await;
+    node.live.advance(Duration::from_secs(3)).await;
+    node.commit().await;
+    let commit = tokio::time::Instant::now();
+    node.envelope_requests(1, "the envelope is asked for at the commit")
+        .await;
+    node.live.advance(SLOW_AFTER).await;
+    node.envelope_requests(2, "a second peer is asked for the envelope")
+        .await;
+    node.verified().await;
+    assert_eq!(commit.elapsed(), SLOW_AFTER);
+}
+
+/// #2167: gossip brought the envelope of a block near the head after its commit, and no column:
+/// the columns came before the block. The job of the block asks for them when the payload is due,
+/// and the peer does not answer. No block builds on the payload yet. A second peer is asked after
+/// 1 s. For a block that comes when the payload is due, that is 1 s after the commit.
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_does_not_hold_up_the_columns_of_a_block_near_the_head() {
+    let due = LONG_SLOT * 3 / 4;
+    for (seed, commit_at) in [(0xe8, Duration::from_secs(3)), (0xf0, due)] {
+        let node = AtHead::start(seed, 1, 0).await;
+        node.live.advance(commit_at).await;
+        node.commit().await;
+        node.envelope(Wire::Accept).await;
+        node.live.advance(due - commit_at).await;
+        let asked = tokio::time::Instant::now();
+        node.column_requests(1, "the columns are asked for when the payload is due")
+            .await;
+        node.live.advance(HEDGE_AFTER).await;
+        node.column_requests(2, "a second peer is asked for the columns")
+            .await;
+        node.verified().await;
+        assert_eq!(asked.elapsed(), HEDGE_AFTER, "commit at {commit_at:?}");
+    }
+}
+
+/// #2167: gossip brought no envelope of a block near the head by half of its slot, and for a late
+/// block in 1 s, so the envelope is asked for in one round. Its first peer does not answer. A
+/// second one is asked after [`SLOW_AFTER`], in that round: for the late block that is 3 s after
+/// its commit.
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_does_not_hold_up_a_suspected_envelope() {
+    let late = Duration::from_secs(7);
+    for (seed, commit_at) in [(0xec, Duration::from_secs(3)), (0xf4, late)] {
+        let node = AtHead::start(seed, 0, 1).await;
+        node.live.advance(commit_at).await;
+        node.commit().await;
+        let commit = tokio::time::Instant::now();
+        let block = root(&node.block.0);
+        for index in 1..=4 {
+            let wire = judge_column(&node.gossip, block, index).await;
+            assert_eq!(wire, Wire::Accept, "column {index}");
+        }
+        let wait = (LONG_SLOT / 2).max(commit_at + Duration::from_secs(1)) - commit_at;
+        node.live.advance(wait).await;
+        node.envelope_requests(1, "the envelope is asked for after its time on gossip")
+            .await;
+        node.live.advance(SLOW_AFTER).await;
+        node.envelope_requests(2, "a second peer is asked for the envelope")
+            .await;
+        node.verified().await;
+        assert_eq!(
+            commit.elapsed(),
+            wait + SLOW_AFTER,
+            "commit at {commit_at:?}"
+        );
+    }
 }

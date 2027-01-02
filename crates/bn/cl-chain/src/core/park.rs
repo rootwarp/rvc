@@ -167,6 +167,8 @@ pub(super) struct EnvelopePark {
     cap: usize,
     /// The block roots for [`Self::take_lost`]. The core takes them in each turn.
     lost: Vec<Root>,
+    /// The last roots of [`Self::is_first_held_back`], at most [`MAX_PARKED_ENVELOPES`].
+    held_back: VecDeque<Root>,
     dropped: Counter,
     /// `da_envelopes_parked`: how many envelopes wait.
     parked: ParkedGauge,
@@ -179,6 +181,7 @@ impl EnvelopePark {
             bytes: 0,
             cap: MAX_PARKED_ENVELOPES,
             lost: Vec::new(),
+            held_back: VecDeque::new(),
             dropped: Counter::default(),
             parked: ParkedGauge::default(),
         }
@@ -397,6 +400,19 @@ impl EnvelopePark {
                 None
             }
         }
+    }
+
+    /// `true` the first time for block `root`: the core held its newPayload call back at the end of
+    /// a slot, and says so in the log once.
+    pub(super) fn is_first_held_back(&mut self, root: Root) -> bool {
+        if self.held_back.contains(&root) {
+            return false;
+        }
+        if self.held_back.len() >= MAX_PARKED_ENVELOPES {
+            self.held_back.pop_front();
+        }
+        self.held_back.push_back(root);
+        true
     }
 
     /// Counts a try of the envelope of block `root`.
@@ -627,6 +643,18 @@ mod tests {
             Vec::<Root>::new(),
             "each one is told once"
         );
+    }
+
+    /// #2167: the log line of a call that is held back at the end of a slot is written once for a
+    /// root, and the roots that are remembered for it are bounded.
+    #[test]
+    fn a_held_back_call_is_told_once_for_a_block() {
+        let mut park = EnvelopePark::new();
+        let root = |n: usize| Root::repeat_byte(n as u8);
+        assert!(park.is_first_held_back(root(0)) && !park.is_first_held_back(root(0)));
+        let first = (1..=2 * MAX_PARKED_ENVELOPES).filter(|n| park.is_first_held_back(root(*n)));
+        assert_eq!(first.count(), 2 * MAX_PARKED_ENVELOPES);
+        assert_eq!(park.held_back.len(), MAX_PARKED_ENVELOPES);
     }
 
     /// The envelope comes back as it was. It keeps its place and its bytes while its try is out.
