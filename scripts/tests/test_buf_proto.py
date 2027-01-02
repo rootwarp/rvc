@@ -49,13 +49,13 @@ def _buf_version(buf: str) -> str:
     return proc.stdout.strip()
 
 
-def test_workspace_registers_ethswarm_proto_at_0_9_0() -> None:
-    """The crate is a member, and the workspace dependency pins version 0.9.0."""
+def test_workspace_registers_ethswarm_proto_at_the_workspace_version() -> None:
+    """The crate is a member, and the workspace dependency pins the workspace version."""
     cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     assert "crates/bn/ethswarm-proto" in cargo["workspace"]["members"]
     dep = cargo["workspace"]["dependencies"]["ethswarm-proto"]
     assert dep["path"] == "crates/bn/ethswarm-proto"
-    assert dep["version"] == "0.9.0"
+    assert dep["version"] == cargo["workspace"]["package"]["version"]
     manifest = tomllib.loads(
         (ROOT / "crates/bn/ethswarm-proto/Cargo.toml").read_text(encoding="utf-8")
     )

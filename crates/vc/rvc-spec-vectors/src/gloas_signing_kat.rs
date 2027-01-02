@@ -10,8 +10,8 @@
 //! provenance-python: 3.13.7
 //! provenance-argv: --out crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --gloas-out crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml --fork-version 0x07000001 --genesis-validators-root 0x0000000000000000000000000000000000000000000000000000000000000000 --spec-tag v1.7.0-beta.4
 //! provenance-generated: id=gloas-signing-roots sha256=946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
-//! provenance-generator: gen-spec-kat 0.9.0
-//! provenance-date: 2026-12-11
+//! provenance-generator: gen-spec-kat 1.0.0-rc.1
+//! provenance-date: 2027-01-02
 //! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
 //! provenance-input-spec: phase0+gloas beacon-chain.md sha256:7e5dcd5064d465be2338494213ee16b0f39839cc259fb985f0debd4c918b1bc4
 //! provenance-fork-version: 0x07000001

@@ -9,8 +9,8 @@
 //! provenance-generated: id=gloas-signing-roots sha256=946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
 //! provenance-generated: id=progressive sha256=af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-generated: id=signing-roots sha256=5ce74ca84a46a56d067328d479d930fd2b98a8b5617a6f41c498962f20e92dd9
-//! provenance-generator: gen-spec-kat 0.9.0
-//! provenance-date: 2026-12-11
+//! provenance-generator: gen-spec-kat 1.0.0-rc.1
+//! provenance-date: 2027-01-02
 //! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/duty-signing-roots/signing_roots.yaml sha256:af1341ee5af1febbe77f9edc7b381dd89a798e183b4696bc001095fd29349c6a
 //! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/gloas-signing-roots/signing_roots.yaml sha256:946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
 //! provenance-input: crates/vc/rvc-spec-vectors/vectors-generated/progressive/roots.yaml sha256:af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f

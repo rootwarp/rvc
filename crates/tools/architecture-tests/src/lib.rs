@@ -1210,14 +1210,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn store_schema_workspace_dependency_pins_version_0_9_0() {
+    fn store_schema_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "store-schema = { path = \"crates/bn/store-schema\", version = \"0.9.0\" }"
+                "store-schema = { path = \"crates/bn/store-schema\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin store-schema at version 0.9.0"
+            "workspace dependency must pin store-schema at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/store-schema\""),
@@ -1306,14 +1306,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_chain_columns_workspace_dependency_pins_version_0_9_0() {
+    fn cl_chain_columns_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "cl-chain-columns = { path = \"crates/bn/cl-chain-columns\", version = \"0.9.0\" }"
+                "cl-chain-columns = { path = \"crates/bn/cl-chain-columns\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin cl-chain-columns at version 0.9.0"
+            "workspace dependency must pin cl-chain-columns at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-chain-columns\""),
@@ -1385,14 +1385,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_verify_cache_workspace_dependency_pins_version_0_9_0() {
+    fn cl_verify_cache_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "cl-verify-cache = { path = \"crates/bn/cl-verify-cache\", version = \"0.9.0\" }"
+                "cl-verify-cache = { path = \"crates/bn/cl-verify-cache\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin cl-verify-cache at version 0.9.0"
+            "workspace dependency must pin cl-verify-cache at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-verify-cache\""),
@@ -1431,12 +1431,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn ipc_workspace_dependency_pins_version_0_9_0() {
+    fn ipc_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("ipc = { path = \"crates/bn/ipc\", version = \"0.9.0\" }"),
-            "workspace dependency must pin ipc at version 0.9.0"
+            text.contains("ipc = { path = \"crates/bn/ipc\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin ipc at version 1.0.0-rc.1"
         );
         assert!(text.contains("\"crates/bn/ipc\""), "workspace members must include crates/bn/ipc");
         assert!(text.contains("http = \"1\""), "workspace dependencies must provide http 1");
@@ -1501,14 +1501,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn fork_choice_workspace_dependency_pins_version_0_9_0() {
+    fn fork_choice_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "fork-choice = { path = \"crates/bn/fork-choice\", version = \"0.9.0\" }"
+                "fork-choice = { path = \"crates/bn/fork-choice\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin fork-choice at version 0.9.0"
+            "workspace dependency must pin fork-choice at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/fork-choice\""),
@@ -1517,12 +1517,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_verify_workspace_dependency_pins_version_0_9_0() {
+    fn cl_verify_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-verify = { path = \"crates/bn/cl-verify\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-verify at version 0.9.0"
+            text.contains(
+                "cl-verify = { path = \"crates/bn/cl-verify\", version = \"1.0.0-rc.1\" }"
+            ),
+            "workspace dependency must pin cl-verify at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-verify\""),
@@ -1630,12 +1632,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_engine_workspace_dependency_pins_version_0_9_0() {
+    fn cl_engine_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-engine = { path = \"crates/bn/cl-engine\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-engine at version 0.9.0"
+            text.contains(
+                "cl-engine = { path = \"crates/bn/cl-engine\", version = \"1.0.0-rc.1\" }"
+            ),
+            "workspace dependency must pin cl-engine at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-engine\""),
@@ -1697,14 +1701,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn gossip_validation_workspace_dependency_pins_version_0_9_0() {
+    fn gossip_validation_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "gossip-validation = { path = \"crates/bn/gossip-validation\", version = \"0.9.0\" }"
+                "gossip-validation = { path = \"crates/bn/gossip-validation\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin gossip-validation at version 0.9.0"
+            "workspace dependency must pin gossip-validation at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/gossip-validation\""),
@@ -1775,14 +1779,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn spec_tests_workspace_dependency_pins_version_0_9_0() {
+    fn spec_tests_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "spec-tests = { path = \"crates/tools/spec-tests\", version = \"0.9.0\" }"
+                "spec-tests = { path = \"crates/tools/spec-tests\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin spec-tests at version 0.9.0"
+            "workspace dependency must pin spec-tests at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/tools/spec-tests\""),
@@ -1857,14 +1861,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn svc_runtime_workspace_dependency_pins_version_0_9_0() {
+    fn svc_runtime_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
             text.contains(
-                "svc-runtime = { path = \"crates/bn/svc-runtime\", version = \"0.9.0\" }"
+                "svc-runtime = { path = \"crates/bn/svc-runtime\", version = \"1.0.0-rc.1\" }"
             ),
-            "workspace dependency must pin svc-runtime at version 0.9.0"
+            "workspace dependency must pin svc-runtime at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/svc-runtime\""),
@@ -1873,12 +1877,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn ci_checks_workspace_dependency_pins_version_0_9_0() {
+    fn ci_checks_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("ci-checks = { path = \"crates/tools/ci-checks\", version = \"0.9.0\" }"),
-            "workspace dependency must pin ci-checks at version 0.9.0"
+            text.contains(
+                "ci-checks = { path = \"crates/tools/ci-checks\", version = \"1.0.0-rc.1\" }"
+            ),
+            "workspace dependency must pin ci-checks at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/tools/ci-checks\""),
@@ -1983,12 +1989,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_discv5_workspace_dependency_pins_version_0_9_0() {
+    fn cl_discv5_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-discv5 = { path = \"crates/bn/cl-discv5\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-discv5 at version 0.9.0"
+            text.contains(
+                "cl-discv5 = { path = \"crates/bn/cl-discv5\", version = \"1.0.0-rc.1\" }"
+            ),
+            "workspace dependency must pin cl-discv5 at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-discv5\""),
@@ -2096,12 +2104,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_sync_workspace_dependency_pins_version_0_9_0() {
+    fn cl_sync_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-sync = { path = \"crates/bn/cl-sync\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-sync at version 0.9.0"
+            text.contains("cl-sync = { path = \"crates/bn/cl-sync\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin cl-sync at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-sync\""),
@@ -2187,12 +2195,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_chain_workspace_dependency_pins_version_0_9_0() {
+    fn cl_chain_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-chain = { path = \"crates/bn/cl-chain\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-chain at version 0.9.0"
+            text.contains("cl-chain = { path = \"crates/bn/cl-chain\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin cl-chain at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-chain\""),
@@ -2300,12 +2308,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_store_workspace_dependency_pins_version_0_9_0() {
+    fn cl_store_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-store = { path = \"crates/bn/cl-store\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-store at version 0.9.0"
+            text.contains("cl-store = { path = \"crates/bn/cl-store\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin cl-store at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-store\""),
@@ -2396,12 +2404,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_api_workspace_dependency_pins_version_0_9_0() {
+    fn cl_api_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-api = { path = \"crates/bn/cl-api\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-api at version 0.9.0"
+            text.contains("cl-api = { path = \"crates/bn/cl-api\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin cl-api at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-api\""),
@@ -2418,12 +2426,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn cl_p2p_workspace_dependency_pins_version_0_9_0() {
+    fn cl_p2p_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("cl-p2p = { path = \"crates/bn/cl-p2p\", version = \"0.9.0\" }"),
-            "workspace dependency must pin cl-p2p at version 0.9.0"
+            text.contains("cl-p2p = { path = \"crates/bn/cl-p2p\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin cl-p2p at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/cl-p2p\""),
@@ -2577,12 +2585,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn testkit_workspace_dependency_pins_version_0_9_0() {
+    fn testkit_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("testkit = { path = \"crates/tools/testkit\", version = \"0.9.0\" }"),
-            "workspace dependency must pin testkit at version 0.9.0"
+            text.contains(
+                "testkit = { path = \"crates/tools/testkit\", version = \"1.0.0-rc.1\" }"
+            ),
+            "workspace dependency must pin testkit at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/tools/testkit\""),
@@ -2659,12 +2669,14 @@ mod unit_tests {
     }
 
     #[test]
-    fn engine_api_workspace_dependency_pins_version_0_9_0() {
+    fn engine_api_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("engine-api = { path = \"crates/bn/engine-api\", version = \"0.9.0\" }"),
-            "workspace dependency must pin engine-api at version 0.9.0"
+            text.contains(
+                "engine-api = { path = \"crates/bn/engine-api\", version = \"1.0.0-rc.1\" }"
+            ),
+            "workspace dependency must pin engine-api at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/engine-api\""),
@@ -2724,12 +2736,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn p2p_wire_workspace_dependency_pins_version_0_9_0() {
+    fn p2p_wire_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("p2p-wire = { path = \"crates/bn/p2p-wire\", version = \"0.9.0\" }"),
-            "workspace dependency must pin p2p-wire at version 0.9.0"
+            text.contains("p2p-wire = { path = \"crates/bn/p2p-wire\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin p2p-wire at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/p2p-wire\""),
@@ -2824,12 +2836,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn node_key_workspace_dependency_pins_version_0_9_0() {
+    fn node_key_workspace_dependency_pins_version_1_0_0_rc_1() {
         let path = workspace_root().join("Cargo.toml");
         let text = std::fs::read_to_string(&path).expect("root Cargo.toml");
         assert!(
-            text.contains("node-key = { path = \"crates/bn/node-key\", version = \"0.9.0\" }"),
-            "workspace dependency must pin node-key at version 0.9.0"
+            text.contains("node-key = { path = \"crates/bn/node-key\", version = \"1.0.0-rc.1\" }"),
+            "workspace dependency must pin node-key at version 1.0.0-rc.1"
         );
         assert!(
             text.contains("\"crates/bn/node-key\""),

@@ -15,7 +15,7 @@ resolver = "2"
 unsafe_code = "deny"
 
 [workspace.package]
-version = "0.9.0"
+version = "1.0.0-rc.1"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -25,65 +25,65 @@ repository = "https://github.com/rootwarp/rvc"
 # Internal path crates. Each entry names the workspace version.
 # A path dependency with no version is a wildcard, and [bans] denies wildcards.
 # allow-wildcard-paths does not cover a normal dependency of a public crate.
-rvc = { path = "crates/vc/rvc", version = "0.9.0" }
-rvc-config = { path = "crates/vc/rvc-config", version = "0.9.0" }
-beacon = { path = "crates/vc/beacon", version = "0.9.0" }
-eth-types = { path = "crates/vc/eth-types", package = "rvc-eth-types", version = "0.9.0" }
-metrics = { path = "crates/vc/metrics", package = "rvc-metrics", version = "0.9.0" }
-slashing = { path = "crates/vc/slashing", package = "rvc-slashing", version = "0.9.0" }
-timing = { path = "crates/vc/timing", package = "rvc-timing", version = "0.9.0" }
-crypto = { path = "crates/vc/crypto", package = "rvc-crypto", version = "0.9.0" }
-remote-signer-client = { path = "crates/vc/remote-signer-client", package = "rvc-remote-signer-client", version = "0.9.0" }
-observability = { path = "crates/vc/observability", package = "rvc-observability", version = "0.9.0" }
-duty-tracker = { path = "crates/vc/duty-tracker", package = "rvc-duty-tracker", version = "0.9.0" }
-signer = { path = "crates/vc/signer", package = "rvc-signer", version = "0.9.0" }
-validator-store = { path = "crates/vc/validator-store", package = "rvc-validator-store", version = "0.9.0" }
-block-service = { path = "crates/vc/block-service", package = "rvc-block-service", version = "0.9.0" }
-bn-manager = { path = "crates/vc/bn-manager", package = "rvc-bn-manager", version = "0.9.0" }
-builder = { path = "crates/vc/builder", package = "rvc-builder", version = "0.9.0" }
-doppelganger = { path = "crates/vc/doppelganger", package = "rvc-doppelganger", version = "0.9.0" }
-keymanager-api = { path = "crates/vc/keymanager-api", package = "rvc-keymanager-api", version = "0.9.0" }
-telemetry = { path = "crates/vc/telemetry", package = "rvc-telemetry", version = "0.9.0" }
-secret-provider = { path = "crates/vc/secret-provider", package = "rvc-secret-provider", version = "0.9.0" }
-grpc-signer = { path = "crates/vc/grpc-signer", package = "rvc-grpc-signer", version = "0.9.0" }
-signer-registry = { path = "crates/vc/signer-registry", package = "rvc-signer-registry", version = "0.9.0" }
-web3signer-wire = { path = "crates/vc/web3signer-wire", package = "rvc-web3signer-wire", version = "0.9.0" }
-signer-proto = { path = "crates/vc/signer-proto", package = "rvc-signer-proto", version = "0.9.0" }
-signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server", version = "0.9.0" }
-rvc-test-support = { path = "crates/vc/rvc-test-support", version = "0.9.0" }
-rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "0.9.0" }
-repo-root = { path = "crates/tools/repo-root", version = "0.9.0" }
-consensus-types = { path = "crates/common/consensus-types", version = "0.9.0" }
-crypto-bls = { path = "crates/common/crypto-bls", version = "0.9.0" }
-network-config = { path = "crates/common/network-config", version = "0.9.0" }
-beacon-api-types = { path = "crates/common/beacon-api-types", version = "0.9.0" }
-common-metrics = { path = "crates/common/metrics", version = "0.9.0" }
-cl-verify-cache = { path = "crates/bn/cl-verify-cache", version = "0.9.0" }
-crypto-kzg = { path = "crates/bn/crypto-kzg", version = "0.9.0" }
-engine-api = { path = "crates/bn/engine-api", version = "0.9.0" }
-ethswarm-proto = { path = "crates/bn/ethswarm-proto", version = "0.9.0" }
-ipc = { path = "crates/bn/ipc", version = "0.9.0" }
-p2p-wire = { path = "crates/bn/p2p-wire", version = "0.9.0" }
-state-transition = { path = "crates/bn/state-transition", version = "0.9.0" }
-store-schema = { path = "crates/bn/store-schema", version = "0.9.0" }
-cl-chain-columns = { path = "crates/bn/cl-chain-columns", version = "0.9.0" }
-node-key = { path = "crates/bn/node-key", version = "0.9.0" }
-fork-choice = { path = "crates/bn/fork-choice", version = "0.9.0" }
-cl-engine = { path = "crates/bn/cl-engine", version = "0.9.0" }
-gossip-validation = { path = "crates/bn/gossip-validation", version = "0.9.0" }
-cl-verify = { path = "crates/bn/cl-verify", version = "0.9.0" }
-svc-runtime = { path = "crates/bn/svc-runtime", version = "0.9.0" }
-cl-discv5 = { path = "crates/bn/cl-discv5", version = "0.9.0" }
-cl-sync = { path = "crates/bn/cl-sync", version = "0.9.0" }
-cl-chain = { path = "crates/bn/cl-chain", version = "0.9.0" }
-cl-store = { path = "crates/bn/cl-store", version = "0.9.0" }
-cl-api = { path = "crates/bn/cl-api", version = "0.9.0" }
-cl-p2p = { path = "crates/bn/cl-p2p", version = "0.9.0" }
-cl-node = { path = "crates/bn/cl-node", version = "0.9.0" }
-testkit = { path = "crates/tools/testkit", version = "0.9.0" }
-spec-tests = { path = "crates/tools/spec-tests", version = "0.9.0" }
-ci-checks = { path = "crates/tools/ci-checks", version = "0.9.0" }
-devnet-probe = { path = "crates/tools/devnet-probe", version = "0.9.0" }
+rvc = { path = "crates/vc/rvc", version = "1.0.0-rc.1" }
+rvc-config = { path = "crates/vc/rvc-config", version = "1.0.0-rc.1" }
+beacon = { path = "crates/vc/beacon", version = "1.0.0-rc.1" }
+eth-types = { path = "crates/vc/eth-types", package = "rvc-eth-types", version = "1.0.0-rc.1" }
+metrics = { path = "crates/vc/metrics", package = "rvc-metrics", version = "1.0.0-rc.1" }
+slashing = { path = "crates/vc/slashing", package = "rvc-slashing", version = "1.0.0-rc.1" }
+timing = { path = "crates/vc/timing", package = "rvc-timing", version = "1.0.0-rc.1" }
+crypto = { path = "crates/vc/crypto", package = "rvc-crypto", version = "1.0.0-rc.1" }
+remote-signer-client = { path = "crates/vc/remote-signer-client", package = "rvc-remote-signer-client", version = "1.0.0-rc.1" }
+observability = { path = "crates/vc/observability", package = "rvc-observability", version = "1.0.0-rc.1" }
+duty-tracker = { path = "crates/vc/duty-tracker", package = "rvc-duty-tracker", version = "1.0.0-rc.1" }
+signer = { path = "crates/vc/signer", package = "rvc-signer", version = "1.0.0-rc.1" }
+validator-store = { path = "crates/vc/validator-store", package = "rvc-validator-store", version = "1.0.0-rc.1" }
+block-service = { path = "crates/vc/block-service", package = "rvc-block-service", version = "1.0.0-rc.1" }
+bn-manager = { path = "crates/vc/bn-manager", package = "rvc-bn-manager", version = "1.0.0-rc.1" }
+builder = { path = "crates/vc/builder", package = "rvc-builder", version = "1.0.0-rc.1" }
+doppelganger = { path = "crates/vc/doppelganger", package = "rvc-doppelganger", version = "1.0.0-rc.1" }
+keymanager-api = { path = "crates/vc/keymanager-api", package = "rvc-keymanager-api", version = "1.0.0-rc.1" }
+telemetry = { path = "crates/vc/telemetry", package = "rvc-telemetry", version = "1.0.0-rc.1" }
+secret-provider = { path = "crates/vc/secret-provider", package = "rvc-secret-provider", version = "1.0.0-rc.1" }
+grpc-signer = { path = "crates/vc/grpc-signer", package = "rvc-grpc-signer", version = "1.0.0-rc.1" }
+signer-registry = { path = "crates/vc/signer-registry", package = "rvc-signer-registry", version = "1.0.0-rc.1" }
+web3signer-wire = { path = "crates/vc/web3signer-wire", package = "rvc-web3signer-wire", version = "1.0.0-rc.1" }
+signer-proto = { path = "crates/vc/signer-proto", package = "rvc-signer-proto", version = "1.0.0-rc.1" }
+signer-server = { path = "crates/vc/signer-server", package = "rvc-signer-server", version = "1.0.0-rc.1" }
+rvc-test-support = { path = "crates/vc/rvc-test-support", version = "1.0.0-rc.1" }
+rvc-spec-vectors = { path = "crates/vc/rvc-spec-vectors", version = "1.0.0-rc.1" }
+repo-root = { path = "crates/tools/repo-root", version = "1.0.0-rc.1" }
+consensus-types = { path = "crates/common/consensus-types", version = "1.0.0-rc.1" }
+crypto-bls = { path = "crates/common/crypto-bls", version = "1.0.0-rc.1" }
+network-config = { path = "crates/common/network-config", version = "1.0.0-rc.1" }
+beacon-api-types = { path = "crates/common/beacon-api-types", version = "1.0.0-rc.1" }
+common-metrics = { path = "crates/common/metrics", version = "1.0.0-rc.1" }
+cl-verify-cache = { path = "crates/bn/cl-verify-cache", version = "1.0.0-rc.1" }
+crypto-kzg = { path = "crates/bn/crypto-kzg", version = "1.0.0-rc.1" }
+engine-api = { path = "crates/bn/engine-api", version = "1.0.0-rc.1" }
+ethswarm-proto = { path = "crates/bn/ethswarm-proto", version = "1.0.0-rc.1" }
+ipc = { path = "crates/bn/ipc", version = "1.0.0-rc.1" }
+p2p-wire = { path = "crates/bn/p2p-wire", version = "1.0.0-rc.1" }
+state-transition = { path = "crates/bn/state-transition", version = "1.0.0-rc.1" }
+store-schema = { path = "crates/bn/store-schema", version = "1.0.0-rc.1" }
+cl-chain-columns = { path = "crates/bn/cl-chain-columns", version = "1.0.0-rc.1" }
+node-key = { path = "crates/bn/node-key", version = "1.0.0-rc.1" }
+fork-choice = { path = "crates/bn/fork-choice", version = "1.0.0-rc.1" }
+cl-engine = { path = "crates/bn/cl-engine", version = "1.0.0-rc.1" }
+gossip-validation = { path = "crates/bn/gossip-validation", version = "1.0.0-rc.1" }
+cl-verify = { path = "crates/bn/cl-verify", version = "1.0.0-rc.1" }
+svc-runtime = { path = "crates/bn/svc-runtime", version = "1.0.0-rc.1" }
+cl-discv5 = { path = "crates/bn/cl-discv5", version = "1.0.0-rc.1" }
+cl-sync = { path = "crates/bn/cl-sync", version = "1.0.0-rc.1" }
+cl-chain = { path = "crates/bn/cl-chain", version = "1.0.0-rc.1" }
+cl-store = { path = "crates/bn/cl-store", version = "1.0.0-rc.1" }
+cl-api = { path = "crates/bn/cl-api", version = "1.0.0-rc.1" }
+cl-p2p = { path = "crates/bn/cl-p2p", version = "1.0.0-rc.1" }
+cl-node = { path = "crates/bn/cl-node", version = "1.0.0-rc.1" }
+testkit = { path = "crates/tools/testkit", version = "1.0.0-rc.1" }
+spec-tests = { path = "crates/tools/spec-tests", version = "1.0.0-rc.1" }
+ci-checks = { path = "crates/tools/ci-checks", version = "1.0.0-rc.1" }
+devnet-probe = { path = "crates/tools/devnet-probe", version = "1.0.0-rc.1" }
 
 # External
 async-trait = "0.1.92"

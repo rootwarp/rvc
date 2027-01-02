@@ -30,7 +30,7 @@ def test_ci_runs_the_feature_script_and_the_compile_fail_gate() -> None:
 def test_workspace_pins_the_crate_blst_getrandom_and_trybuild() -> None:
     text = WORKSPACE.read_text(encoding="utf-8")
     assert '"crates/common/crypto-bls"' in text
-    assert 'crypto-bls = { path = "crates/common/crypto-bls", version = "0.9.0" }' in text
+    assert 'crypto-bls = { path = "crates/common/crypto-bls", version = "1.0.0-rc.1" }' in text
     assert 'blst = "0.3.17"' in text
     assert 'getrandom = "0.3"' in text
     assert 'trybuild = "=1.0.122"' in text

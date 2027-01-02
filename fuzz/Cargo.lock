@@ -630,7 +630,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "beacon-api-types"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "cl-api"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "axum",
  "beacon-api-types",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "cl-chain"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "cl-chain-columns",
  "consensus-types",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "cl-chain-columns"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "libmdbx",
  "store-schema",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "cl-discv5"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-rlp",
  "consensus-types",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "cl-engine"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "engine-api",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "cl-p2p"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "consensus-types",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "cl-store"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "cl-chain-columns",
  "consensus-types",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "cl-sync"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "bs58",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "cl-verify"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "cl-verify-cache",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "cl-verify-cache"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "consensus-types"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "ethereum_hashing",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "crypto-bls"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "thiserror 2.0.21",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "crypto-kzg"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "c-kzg",
  "hex",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "engine-api"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "ethswarm-proto"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "prost",
  "tonic",
@@ -2103,7 +2103,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fork-choice"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_ssz",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "gossip-validation"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_hashing",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethswarm-proto",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "network-config"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "rustix",
  "sha2 0.10.9",
@@ -3821,7 +3821,7 @@ dependencies = [
 
 [[package]]
 name = "node-key"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "rustix",
  "thiserror 2.0.21",
@@ -3920,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-wire"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_ssz",
@@ -5295,7 +5295,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "state-transition"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_hashing",
@@ -5315,7 +5315,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store-schema"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "libmdbx",
@@ -5336,7 +5336,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "svc-runtime"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "axum",
  "bytes",

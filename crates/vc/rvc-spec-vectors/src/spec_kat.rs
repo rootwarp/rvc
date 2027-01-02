@@ -9,8 +9,8 @@
 //! provenance-generated: id=gloas-signing-roots sha256=946530f68c5f73acc645bba6397ce1102869d0c6c3a8edb5392a51f7cbc26847
 //! provenance-generated: id=progressive sha256=af96bc7dcab81b76427d50bec50944ec72eda3d33ce8426bf8569acebc6bd97f
 //! provenance-generated: id=signing-roots sha256=5ce74ca84a46a56d067328d479d930fd2b98a8b5617a6f41c498962f20e92dd9
-//! provenance-generator: gen-spec-kat 0.9.0
-//! provenance-date: 2026-12-11
+//! provenance-generator: gen-spec-kat 1.0.0-rc.1
+//! provenance-date: 2027-01-02
 //! provenance-input: crates/vc/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/ContributionAndProof/ssz_random/case_0/roots.yaml sha256:96d2e75a2e9bef7569c3c45246f62068695c6286cabaf701c57343e3918601d4
 //! provenance-input: crates/vc/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/ContributionAndProof/ssz_random/case_0/serialized.ssz_snappy sha256:791beefd95babde94f934d07a2bb65a63cf9941783ac83d6e1054a3c49f180de
 //! provenance-input: crates/vc/rvc-spec-vectors/tests/fixtures/tests/mainnet/altair/ssz_static/SyncCommitteeContribution/ssz_random/case_0/roots.yaml sha256:ad56165952629af0eae8f06f29a8e60b7e1183a3aa4b4cb1ce5a150834d5870b

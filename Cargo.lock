@@ -749,7 +749,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "beacon"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "beacon-api-types",
  "bytes",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-api-types"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "bn-e2e"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "bn-e2e",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "ci-checks"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "tempfile",
  "toml 0.8.23",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "cl-api"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "axum",
  "beacon-api-types",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "cl-chain"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "cl-chain",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "cl-chain-columns"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "cl-chain-columns",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "cl-discv5"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-rlp",
  "cl-discv5",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "cl-engine"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "cl-engine",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "cl-node"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "cl-node",
  "ethswarm-proto",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "cl-p2p"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bs58",
  "bytes",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "cl-store"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "cl-chain",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "cl-sync"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "bs58",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "cl-verify"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "cl-verify",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "cl-verify-cache"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "consensus-types",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "common-metrics"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "prometheus-client",
 ]
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "consensus-types"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "ethereum_hashing",
@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "crypto-bls"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blst",
  "getrandom 0.3.4",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "crypto-kzg"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "c-kzg",
  "hex",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "devnet-probe"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "cl-chain",
  "cl-chain-columns",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "engine-api"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "ethswarm-proto"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -2721,7 +2721,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fork-choice"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_ssz",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "gossip-validation"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "crypto-kzg",
@@ -3806,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethswarm-proto",
@@ -4818,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "network-config"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "proptest",
  "rustix",
@@ -4840,7 +4840,7 @@ dependencies = [
 
 [[package]]
 name = "node-key"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "data-encoding",
  "rustix",
@@ -5091,7 +5091,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "p2p-wire"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_ssz",
@@ -5886,7 +5886,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "repo-root"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "tempfile",
@@ -6256,7 +6256,7 @@ dependencies = [
 
 [[package]]
 name = "rvc"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6327,7 +6327,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-architecture-tests"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "ra-ap-rustc_lexer",
  "repo-root",
@@ -6342,7 +6342,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-bin"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "beacon",
@@ -6375,7 +6375,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-block-service"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "beacon",
@@ -6402,7 +6402,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-bn-manager"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "beacon",
@@ -6428,7 +6428,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-builder"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -6449,7 +6449,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-config"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "clap",
  "rvc-eth-types",
@@ -6462,7 +6462,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-crypto"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -6502,7 +6502,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-doppelganger"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "hex",
  "libc",
@@ -6522,7 +6522,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-duty-tracker"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "beacon",
  "common-metrics",
@@ -6540,7 +6540,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-eth-types"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_serde_utils",
@@ -6561,7 +6561,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-grpc-signer"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -6590,7 +6590,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-keygen"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -6613,7 +6613,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-keymanager-api"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6645,7 +6645,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-metrics"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "axum",
  "common-metrics",
@@ -6659,7 +6659,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-observability"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -6672,7 +6672,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-remote-signer-client"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -6696,7 +6696,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-secret-provider"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6720,7 +6720,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-signer"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "common-metrics",
@@ -6753,7 +6753,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-signer-bin"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "clap",
  "hex",
@@ -6776,7 +6776,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-signer-proto"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "prost",
  "repo-root",
@@ -6788,11 +6788,11 @@ dependencies = [
 
 [[package]]
 name = "rvc-signer-registry"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 
 [[package]]
 name = "rvc-signer-server"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6849,7 +6849,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-slashing"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "common-metrics",
  "hex",
@@ -6872,7 +6872,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-spec-vectors"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "flate2",
  "hex",
@@ -6890,7 +6890,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-telemetry"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6918,7 +6918,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-test-support"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "rcgen",
  "rustls",
@@ -6931,7 +6931,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-timing"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "rvc-eth-types",
  "thiserror 2.0.21",
@@ -6940,7 +6940,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-validator-store"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "hex",
  "libc",
@@ -6959,7 +6959,7 @@ dependencies = [
 
 [[package]]
 name = "rvc-web3signer-wire"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "hex",
  "rvc-eth-types",
@@ -7474,7 +7474,7 @@ dependencies = [
 
 [[package]]
 name = "spec-tests"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "consensus-types",
@@ -7566,7 +7566,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "state-transition"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "consensus-types",
  "ethereum_hashing",
@@ -7599,7 +7599,7 @@ dependencies = [
 
 [[package]]
 name = "store-schema"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alloy-primitives",
  "consensus-types",
@@ -7651,7 +7651,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "svc-runtime"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "axum",
  "bytes",
@@ -7817,7 +7817,7 @@ dependencies = [
 
 [[package]]
 name = "testkit"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "blst",
@@ -8620,7 +8620,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vc-bn-e2e"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "beacon",
  "cl-api",

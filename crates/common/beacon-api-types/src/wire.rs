@@ -262,7 +262,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
 
         let version = DataResponse {
-            data: NodeVersionData { version: "ethswarm/0.9.0/x86_64-linux".to_owned() },
+            data: NodeVersionData { version: "ethswarm/1.0.0-rc.1/x86_64-linux".to_owned() },
         };
         let version_schema = spec
             .json_schema(spec.response("/eth/v1/node/version", 200).expect("version"))

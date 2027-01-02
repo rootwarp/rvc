@@ -31,7 +31,7 @@ def test_ci_runs_the_bash_test_the_script_and_shellcheck() -> None:
 def test_workspace_pins_crypto_kzg_and_c_kzg() -> None:
     text = WORKSPACE.read_text(encoding="utf-8")
     assert '"crates/bn/crypto-kzg"' in text
-    assert 'crypto-kzg = { path = "crates/bn/crypto-kzg", version = "0.9.0" }' in text
+    assert 'crypto-kzg = { path = "crates/bn/crypto-kzg", version = "1.0.0-rc.1" }' in text
     assert 'c-kzg = { version = "2.1.8", default-features = false }' in text
     assert 'trybuild = "=1.0.122"' in text
     _assert_no_portable_feature(text)
